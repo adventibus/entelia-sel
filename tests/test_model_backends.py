@@ -29,7 +29,7 @@ def test_a_target_is_resolved_by_the_worker_or_refused_never_replaced(tmp_path):
     cfg = {"model_services": {"a": {"endpoint": "http://a.internal/v1", "secret": "k"}},
            "model_endpoints": ["https://allowed.example/"], "resource_secrets_file": str(secrets)}
     assert targets.connection({"driver": "openai-compatible", "service": "a"}, cfg) == \
-        {"endpoint": "http://a.internal/v1", "secret": "s3cret"}
+        {"endpoint": "http://a.internal/v1", "secret": "s3cret", "ambient": False}
     assert targets.connection({"driver": "openai-compatible", "endpoint": "https://allowed.example/v1"}, cfg)["endpoint"]
     for target, why in [({"driver": "nope"}, "no model driver"),
                         ({"driver": "openai-compatible", "service": "b"}, "no model service"),
@@ -38,6 +38,61 @@ def test_a_target_is_resolved_by_the_worker_or_refused_never_replaced(tmp_path):
                          "not both")]:
         with pytest.raises(targets.Unresolvable, match=why):
             targets.resolve(target, cfg)
+
+
+def test_allowed_endpoints_match_whole_hosts_and_path_segments():
+    allow = ["https://allowed.example/v1", "http://10.0.0.5:8000/"]
+    assert targets.allowed("https://allowed.example/v1", allow)
+    assert targets.allowed("https://allowed.example/v1/chat", allow)
+    assert targets.allowed("http://10.0.0.5:8000/v1", allow)
+    for url in ["https://allowed.example.evil/v1", "https://allowed.example/v10", "https://allowed.example/v1/../x",
+                "http://allowed.example/v1", "https://allowed.example:444/v1", "https://u@allowed.example/v1",
+                "http://10.0.0.5:8001/v1", "http://10.0.0.5/v1", "https://allowed.example/v1?x=1"]:
+        assert not targets.allowed(url, allow), url
+
+
+def test_a_target_has_exactly_one_form():
+    from entelia import initialization
+    ok = [{"driver": "d"}, {"driver": "d", "service": "s"}, {"driver": "d", "endpoint": "https://e/v1"}]
+    bad = [{"driver": "d", "service": "s", "endpoint": "https://e/v1"}, {"service": "s"}, {"driver": "d", "x": 1}]
+    for t in ok:
+        initialization.check(targets.TARGET_SCHEMA, t)
+    for t in bad:
+        with pytest.raises(initialization.InitError):
+            initialization.check(targets.TARGET_SCHEMA, t)
+
+
+def test_credentials_only_as_the_connection_names_them():
+    from entelia_model.claude import ClaudeBackend
+    with pytest.raises(targets.Unresolvable, match="secret"):
+        ClaudeBackend({}, {"endpoint": "https://allowed.example/v1", "secret": None, "ambient": False}).client()
+
+
+def test_a_malformed_response_is_a_backend_error_never_repaired():
+    import http.server
+    import threading
+
+    class Bad(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"id": "c1", "function": {"name": "t", "arguments": "{not json"}}]}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bad)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(targets.BackendError):
+            ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1", "secret": None}).infer(
+                "m", {"messages": [{"role": "user", "text": "hi"}], "tools": [], "options": {}})
+    finally:
+        server.shutdown()
 
 
 def test_the_chat_completions_adapter_speaks_the_inference_contract():

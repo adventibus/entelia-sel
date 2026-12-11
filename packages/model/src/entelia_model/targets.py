@@ -5,17 +5,22 @@ A Model executor's ``target`` is one of
 
 - ``{"driver": d, "service": name}``: a named service of the Worker's configuration;
 - ``{"driver": d, "endpoint": url}``: a direct address, served only if the Worker's configuration
-  allows its prefix (``model_endpoints``);
+  allows it (``model_endpoints``: an allowed URL matches on scheme, host and port exactly, and on
+  its path as a whole-segment prefix);
 - ``{"driver": d}``: a driver that needs no address (``scripted``).
 
 Worker configuration (physical, never in a state)::
 
     model_drivers:  {driver: "module:Class"}       # adapters beyond the package's own (DRIVERS)
-    model_services: {name: {endpoint, secret?}}    # secret: a name in resource_secrets_file
+    model_services: {name: {endpoint, secret?, ambient?}}
+                    # secret: a name in resource_secrets_file; ambient: true lets the adapter use
+                    # its SDK's own credential (environment, profile) — only when named here
     model_endpoints: [prefix…]                     # direct endpoints this Worker may reach
 
-An adapter is ``Class(cfg, connection)`` with ``connection = {"endpoint", "secret"}`` and
-``infer(model, request) -> result``. **No fallback:** a target this Worker cannot resolve — an
+An adapter is ``Class(cfg, connection)`` with ``connection = {"endpoint", "secret", "ambient"}``
+and ``infer(model, request) -> result``; a response it cannot map to the contract raises
+``BackendError`` (answered ``backend_error``, never repaired). A credential is used only as the
+connection names it: an endpoint target has none. **No fallback:** a target this Worker cannot resolve — an
 unknown driver, an unknown service, an endpoint outside its allowed prefixes — raises
 ``Unresolvable``. The call is then neither answered nor recorded: the activation fails and is
 released with a growing retry hint, the reason in the Worker's log, and another Worker (or this one,
@@ -27,6 +32,7 @@ from __future__ import annotations
 import importlib
 import json
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +42,15 @@ DRIVERS = {
     "openai-compatible": "entelia_model.chat_completions:ChatCompletions",
 }
 
-TARGET_SCHEMA = {  # the public initialization parameter (a provider's policy narrows it)
-    "type": "object",
-    "properties": {"driver": {"type": "string", "maxLength": 64},
-                   "service": {"type": "string", "maxLength": 128},
-                   "endpoint": {"type": "string", "maxLength": 512, "pattern": "^https?://"}},
-    "required": ["driver"],
-    "additionalProperties": False,
+_DRIVER = {"type": "string", "maxLength": 64}
+TARGET_SCHEMA = {  # the public initialization parameter (a provider's policy narrows it): one form
+    "oneOf": [
+        {"type": "object", "required": ["driver", "service"], "additionalProperties": False,
+         "properties": {"driver": _DRIVER, "service": {"type": "string", "maxLength": 128}}},
+        {"type": "object", "required": ["driver", "endpoint"], "additionalProperties": False,
+         "properties": {"driver": _DRIVER, "endpoint": {"type": "string", "maxLength": 512, "pattern": "^https?://"}}},
+        {"type": "object", "required": ["driver"], "additionalProperties": False, "properties": {"driver": _DRIVER}},
+    ],
 }
 
 _lock = threading.Lock()
@@ -53,6 +61,27 @@ class Unresolvable(RuntimeError):
     """This Worker cannot reach the target the executor selected."""
 
 
+class BackendError(RuntimeError):
+    """The backend answered something the inference contract cannot represent."""
+
+
+def allowed(url: str, prefixes: list[str]) -> bool:
+    """``url`` is under one of ``prefixes``: the same scheme, host and port, and a path equal to the
+    prefix's or below it at a segment boundary (``https://a.example/v1`` does not allow
+    ``https://a.example.evil/…`` or ``https://a.example/v10``)."""
+    u = urllib.parse.urlsplit(url)
+    if u.username or u.password or u.query or u.fragment or ".." in u.path.split("/"):
+        return False
+    for prefix in prefixes:
+        p = urllib.parse.urlsplit(prefix)
+        if (u.scheme, u.hostname, u.port) != (p.scheme, p.hostname, p.port):
+            continue
+        base = p.path.rstrip("/")
+        if u.path.rstrip("/") == base or u.path.startswith(base + "/"):
+            return True
+    return False
+
+
 def connection(target: dict, cfg: dict[str, Any]) -> dict[str, Any]:
     """The physical connection for ``target`` under this Worker's configuration."""
     if "service" in target and "endpoint" in target:
@@ -61,13 +90,14 @@ def connection(target: dict, cfg: dict[str, Any]) -> dict[str, Any]:
         svc = (cfg.get("model_services") or {}).get(target["service"])
         if not isinstance(svc, dict):
             raise Unresolvable(f"this Worker has no model service {target['service']!r}")
-        return {"endpoint": svc.get("endpoint"), "secret": _secret(svc.get("secret"), cfg)}
+        return {"endpoint": svc.get("endpoint"), "secret": _secret(svc.get("secret"), cfg),
+                "ambient": svc.get("ambient") is True}
     if "endpoint" in target:
         url = target["endpoint"]
-        if not any(url.startswith(p) for p in cfg.get("model_endpoints") or []):
+        if not isinstance(url, str) or not allowed(url, cfg.get("model_endpoints") or []):
             raise Unresolvable(f"this Worker may not reach {url!r}")
-        return {"endpoint": url, "secret": None}
-    return {"endpoint": None, "secret": None}
+        return {"endpoint": url, "secret": None, "ambient": False}
+    return {"endpoint": None, "secret": None, "ambient": False}
 
 
 def resolve(target: dict, cfg: dict[str, Any]) -> Any:

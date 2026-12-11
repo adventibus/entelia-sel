@@ -33,26 +33,58 @@
    "type": "object"
   },
   "target": {
-   "additionalProperties": false,
-   "properties": {
-    "driver": {
-     "maxLength": 64,
-     "type": "string"
+   "oneOf": [
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      },
+      "service": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver",
+      "service"
+     ],
+     "type": "object"
     },
-    "endpoint": {
-     "maxLength": 512,
-     "pattern": "^https?://",
-     "type": "string"
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      },
+      "endpoint": {
+       "maxLength": 512,
+       "pattern": "^https?://",
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver",
+      "endpoint"
+     ],
+     "type": "object"
     },
-    "service": {
-     "maxLength": 128,
-     "type": "string"
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver"
+     ],
+     "type": "object"
     }
-   },
-   "required": [
-    "driver"
-   ],
-   "type": "object"
+   ]
   }
  },
  "state": {

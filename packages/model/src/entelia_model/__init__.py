@@ -43,8 +43,11 @@ class Model(ToolService):
         if why is not None:
             return P.refused(why)
         backend: ModelBackend = targets.resolve(s.target, runtime.config())  # Unresolvable: no answer
-        out = backend.infer(s.model, {"system": req.get("system", ""), "messages": req["messages"],
-                                      "tools": req.get("tools", []), "options": s.options})
+        try:
+            out = backend.infer(s.model, {"system": req.get("system", ""), "messages": req["messages"],
+                                          "tools": req.get("tools", []), "options": s.options})
+        except targets.BackendError:
+            return P.refused("backend_error")
         if not isinstance(out, dict) or out.get("stop") not in STOPS:
             return P.refused("backend_error")
         return P.ok(out)

@@ -9,6 +9,7 @@ import urllib.request
 from typing import Any
 
 from .protocol import result
+from .targets import BackendError
 
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
@@ -50,13 +51,19 @@ class ChatCompletions:
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
             answer = json.loads(r.read())
-        choice = answer["choices"][0]
-        msg = choice.get("message") or {}
-        calls = []
-        for c in msg.get("tool_calls") or []:
-            try:
+        try:
+            choice = answer["choices"][0]
+            msg = choice.get("message") or {}
+            calls = []
+            for c in msg.get("tool_calls") or []:
                 args = json.loads(c["function"].get("arguments") or "{}")
-            except ValueError:
-                args = {}
-            calls.append({"id": c["id"], "name": c["function"]["name"], "input": args if isinstance(args, dict) else {}})
-        return result(msg.get("content") or "", calls, STOPS.get(choice.get("finish_reason")))
+                if not isinstance(args, dict) or not isinstance(c.get("id"), str) \
+                        or not isinstance(c["function"].get("name"), str):
+                    raise ValueError("not a call")
+                calls.append({"id": c["id"], "name": c["function"]["name"], "input": args})
+            text = msg.get("content") or ""
+            if not isinstance(text, str):
+                raise ValueError("not a text")
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
+            raise BackendError(f"the response is not an inference result: {e}") from None
+        return result(text, calls, STOPS.get(choice.get("finish_reason")))

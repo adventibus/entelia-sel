@@ -1,8 +1,9 @@
 """The Claude backend: the inference contract (``protocol``) as a Messages request, the response
 back as a result. It adds nothing of its own to the request — the system text and the tools are the
-caller's. The credential is the connection's secret when the target names a service with one, else
-the SDK's own (``ANTHROPIC_API_KEY`` or an ``ant auth login`` profile in the Worker's environment):
-never in a state, a message or the journal (security.md §2). Configuration: ``claude_effort``
+caller's. The credential is the connection's secret, or the SDK's own (``ANTHROPIC_API_KEY`` or an
+``ant auth login`` profile in the Worker's environment) only when the service is configured
+``ambient: true``; with neither, the target is unresolvable. Never in a state, a message or the
+journal (security.md §2). Configuration: ``claude_effort``
 (default ``medium``)."""
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ class ClaudeBackend:
     def client(self) -> Any:
         if self._client is None:
             import anthropic
+            if not self.conn.get("secret") and not self.conn.get("ambient"):
+                from .targets import Unresolvable
+                raise Unresolvable("an anthropic target needs a service with a secret, or one configured ambient")
             given = {k: v for k, v in (("api_key", self.conn.get("secret")), ("base_url", self.conn.get("endpoint"))) if v}
             self._client = anthropic.Anthropic(**given)
         return self._client

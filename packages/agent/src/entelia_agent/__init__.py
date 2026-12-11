@@ -50,6 +50,8 @@ def next_move(a: Any) -> str | None:
     s = a.state
     if s.task is None or s.waiting is not None:
         return None
+    if s.action is not None and s.action.get("action") == "final":  # decided, e.g. no Model to be had
+        return "finish"
     if "model" not in s.tools:
         src = s.model_source
         if src.get("mode") == "provision" and src["provider"] in s.tools:

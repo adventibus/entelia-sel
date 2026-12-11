@@ -104,8 +104,10 @@ after a call may have started follows the Tool's effect class (§5).
 **Model follows the contract** (`entelia_model.targets`): `ModelState.target` (`{driver, service}`,
 `{driver, endpoint}` or `{driver}`), `model`, `options`; the Worker's `model_drivers` (adapters
 beyond the package's `scripted`, `anthropic`, `openai-compatible`), `model_services` (`{endpoint,
-secret?}`, the secret a name in `resource_secrets_file`) and `model_endpoints` (allowed prefixes for
-direct endpoints). An unresolvable target raises `Unresolvable`: no answer, no record, the
+secret?, ambient?}`, the secret a name in `resource_secrets_file`; `ambient: true` alone lets an
+adapter use its SDK's own credential) and `model_endpoints` (allowed URLs for direct endpoints:
+scheme, host and port exact, path by whole segments). A target has exactly one form. A response the
+adapter cannot map to the contract is answered `backend_error`, never repaired. An unresolvable target raises `Unresolvable`: no answer, no record, the
 activation released and logged. The Agent selects its Model by `model_source` (§12).
 
 **Not yet** (Workspace and Sandbox in M2-D, MCP and Auth in M2-E; sel-target.md §12): each Worker
