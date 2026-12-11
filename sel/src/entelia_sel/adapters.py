@@ -160,6 +160,13 @@ def _bwrap(scratch: str) -> list[str]:
     return args + ["--setenv", "PATH", "/usr/bin:/bin", "--"]
 
 
+def hold_while(path: str | None, limit_s: float = 60.0) -> None:
+    """Tests: holds the calling backend while the file ``path`` exists (at most ``limit_s``)."""
+    deadline = time.monotonic() + limit_s
+    while path and Path(path).exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
 def sandbox_run(argv: list[str], attached: dict | None, tag: Any = None, timeout_s: float = 30.0) -> dict:
     """Runs ``argv`` in a scratch directory holding a copy of the attached scope. ``sandbox_runtime``:
     ``local`` (the default; not an isolation boundary) or ``bwrap`` (isolated, ``_bwrap``). ``sandbox_log`` (configuration) records every start, for tests
@@ -173,10 +180,7 @@ def sandbox_run(argv: list[str], attached: dict | None, tag: Any = None, timeout
         if cfg.get("sandbox_log"):
             with open(cfg["sandbox_log"], "a") as f:
                 f.write(json.dumps({"argv": argv, "tag": tag, "right": runtime.current_right()}) + "\n")
-        hold = Path(cfg["sandbox_hold_file"]) if cfg.get("sandbox_hold_file") else None
-        deadline = time.monotonic() + 60
-        while hold is not None and hold.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        hold_while(cfg.get("sandbox_hold_file"))
         command, cwd = (_bwrap(scratch) + argv, None) if cfg.get("sandbox_runtime") == "bwrap" else (argv, scratch)
         try:
             r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout_s, check=False,
@@ -226,7 +230,14 @@ def script(name: str) -> Callable:
 
 
 def scripted_model(name: str, transcript: list[dict]) -> dict:
-    """A deterministic model: the next action as a function of the transcript."""
+    """A deterministic model: the next action as a function of the transcript. ``model_log``
+    (configuration) records every inference, ``model_hold_file`` holds one while the file exists
+    (tests)."""
+    cfg = runtime.config()
+    if cfg.get("model_log"):
+        with open(cfg["model_log"], "a") as f:
+            f.write(json.dumps({"steps": len(transcript), "right": runtime.current_right()}) + "\n")
+    hold_while(cfg.get("model_hold_file"))
     if name not in SCRIPTS:
         return {"action": "final", "text": f"no model script {name!r}"}
     return SCRIPTS[name](transcript)

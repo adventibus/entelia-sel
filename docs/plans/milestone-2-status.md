@@ -318,6 +318,42 @@ SDK's `entelia-worker` runs SEL packages on a `StdWorker`. Behaviour is unchange
 tests pass here against `entelia-server` and `oracle-check` built from `entelia`, and the two
 server-addition tests pass in `entelia`.
 
+## 2026-12-11 — M2-B: configurator and system definitions
+
+The SEL target (`sel-target.md`) was approved in principle with four corrections, made in its §5,
+§6.1, §8.1–8.2, §13 and §14. M2-B implements them:
+
+- **`std.configurator`** (`entelia/core`): runs a plan by keyed calls in dependency order; each
+  step's status is committed state (`waiting`, `sent`, `done`, `failed`); a step is sent at most
+  once; ends from answers are owned under the step's id until given away; `refused` or `uncertain`
+  fails the run without retry; a plan that can no longer progress fails as `blocked`.
+- **System definitions** (`entelia_sel.definitions`, `definitions/standard-agent-system.yaml`):
+  `SystemDefinition` YAML with parameters, compiled into a plan of `create` steps on Root.
+  `standard.bootstrap(plan)` replaces `standard.configure()`: `grantAdmin` (SEL-14), create the
+  configurator, look it up, `run(plan)` giving it the admin end. Every end-to-end test now builds
+  the standard system this way from `M0 = {u, Root}`.
+- **Initialization policies** (`entelia_sel.policy`): a provider's configuration is a template per
+  type plus override schemas; ends are named by object tokens only the template may contain; a
+  caller's `def` outside the overrides, invalid, or naming an end is refused `not_allowed`.
+- **Keyed provisioning records** (`base.repeated`/`keep`): the provider's `prov` and the
+  registry's `create`, `register`, `unregister`, `grantAdmin` answer a repeated call from the
+  record — no second spawn or entry, and an end already transferred is named, not transferred.
+- **Registry** `members` and `unregister` (SEL5.2).
+- **Tests** (32 in all, every history conforming on the oracle):
+  - `test_configurator_resumes_after_each_kind_of_failure`: the configurator's Worker killed with a
+    step sent and unanswered, with its answer written and unread, and holding an end not yet
+    given; the plan finishes with every executor and entry once, contracts checked;
+  - `test_a_repeated_call_acts_once`: one key sent several times to the provider and the registry,
+    one spawn, one entry, one end, `conflict` for the other request;
+  - `test_agent_worker_recovers_at_each_harness_boundary`: the Agent alone in its pool, its Worker
+    killed while waiting for the model, while waiting for the Sandbox, and with the Sandbox's
+    answer unread; each task completes, the command ran once;
+  - the initialization policy cases in `test_provision_deliver_member_migrate_and_list`.
+
+Not in M2-B: tenant registries and their forwarding rule (sel-target.md §14.1, M2-E), schema'd
+service descriptions (M2-C), reconfiguration by a later definition (needs a diff of definitions;
+`unregister` is its base).
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

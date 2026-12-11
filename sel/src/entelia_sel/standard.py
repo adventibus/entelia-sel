@@ -1,11 +1,8 @@
-"""The standard configuration (docs/spec/programs.md §14): the initial configuration ``M0`` of a
-system offering Sessions, and the administrator's calls that build it (until system definitions,
-M2-B). Programs are referred to by type; they come from the installed packages (``packages``).
-
-``M0``: the Session Provider (exposed as ``sessions``) holds one end toward each standard service —
-Model, Workspace, the Sandbox provider (a Sandbox per session), MCP, Auth — whose initial states
-record that end as the Workspace's root scope and the Auth Service's admin end. Everything else (sessions, their registries, User
-executors, User Interaction services, Agents) is created at run time.
+"""The standard configuration (docs/spec/programs.md §14; docs/plans/sel-target.md §8): the minimal
+initial configuration ``M0 = {Admin User, Root}``, and the Admin User's calls that start the
+configurator on a plan compiled from a system definition (``entelia_sel.definitions``;
+``definitions/standard-agent-system.yaml``). Programs are referred to by type; they come from the
+installed packages.
 """
 
 from __future__ import annotations
@@ -17,8 +14,6 @@ from entelia import codec
 
 from entelia.packages import program
 
-SERVICES = ["model", "workspace", "sandbox", "mcp", "auth"]
-
 
 def init_ref(k: int, sign: str) -> dict:
     return {"chan": {"init": k}, "sign": sign}
@@ -26,7 +21,7 @@ def init_ref(k: int, sign: str) -> dict:
 
 def m0() -> dict[str, Any]:
     """``M0 = {u, Root}`` (programs.md §4): the administrator's User executor (exposed as ``admin``)
-    holding Root's only admin end; everything else is created by ``configure``'s calls."""
+    holding Root's only admin end; everything else is built by the configurator (``bootstrap``)."""
     u, root = program("std.admin")(), program("std.registry")()
     states = [(u, {"ends": {"root": init_ref(1, "+")}}), (root, {"admins": [init_ref(1, "-")]})]
     executors = []
@@ -38,25 +33,27 @@ def m0() -> dict[str, Any]:
             "exposure": {"admin": 0}}
 
 
-def configure(*, workspace_root: str, mcp_command: list[str], model_script: str = "summarize") -> list[list[dict]]:
-    """The administrator's calls that build the standard configuration under Root (C11.1 Create), in
-    two stages — each stage's answers awaited before the next, since a channel's messages are a
-    multiset with no order: the services, then the Session Provider with a new end to each service
-    and the Workspace's root scope and the Auth admin end moved to it (Root keeps neither)."""
-    def create(name: str, type_: str, init: dict, move: list[str] | None = None) -> dict:
-        return {"op": "call", "key": f"create-{name}", "to": "root",
-                "req": {"op": "create", "name": name, "type": type_, "init": init, "move": move or []}}
+DEFINITION = "standard-agent-system.yaml"  # in the repository's definitions/
 
-    return [[
-        create("model", "std.model", {"script": model_script}),
-        create("workspace", "std.workspace", {"root": workspace_root, "scopes": [["$self", "/", "rw"]]}),
-        create("sandbox", "std.provider", {"types": ["std.sandbox"]}),  # one Sandbox per session
-        create("mcp", "std.mcp", {"command": mcp_command}),
-        create("auth", "std.auth", {"admins": ["$self"]}),
-    ], [
-        create("sessions", "std.sessions", {"grants": {n: f"$grant:{n}" for n in SERVICES}},
-               move=["workspace", "auth"]),
-    ]]
+
+def bootstrap(plan: list[dict]) -> list[list[dict]]:
+    """The Admin User's calls that start the configurator on ``plan`` (docs/plans/sel-target.md
+    §8.1), in stages, each stage's answers awaited before the next (a channel's messages are a
+    multiset with no order): a new admin end of Root (``grantAdmin``, SEL-14) and the configurator
+    created in Root; an end to the configurator; ``run(plan)``, giving it the admin end. The last
+    answer comes when the plan has finished or failed. Every call is keyed: the Admin User never
+    sends a key twice, so a bootstrap repeated by the operator does nothing new."""
+    def call(key: str, to: str, req: dict, give: str | None = None) -> dict:
+        c = {"op": "call", "key": key, "to": to, "req": req}
+        return {**c, "give": give} if give else c
+
+    return [
+        [call("bootstrap:admin", "root", {"op": "grantAdmin"}),
+         call("bootstrap:create", "root", {"op": "create", "name": "configurator", "type": "std.configurator",
+                                           "init": {}})],
+        [call("bootstrap:lookup", "root", {"op": "lookup", "name": "configurator"})],
+        [call("bootstrap:run", "bootstrap:lookup", {"op": "run", "plan": plan}, give="bootstrap:admin")],
+    ]
 
 
 def state_of(data_json: list[dict]) -> tuple[str, Any] | None:

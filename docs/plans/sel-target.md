@@ -53,9 +53,9 @@ start as Workspace and Agent features.
 | Package | Type | Purpose | Lifetime | State |
 |---|---|---|---|---|
 | `entelia/core` | `std.admin` | bootstrap administrator | system | built |
-| | `std.registry` | registration and discovery | system, tenant, session | built except `members`, `unregister` (§5) |
-| | `std.provider` | configured provisioning | system, tenant | built (SEL6) |
-| | `std.configurator` | runs a system definition | configuration task | planned (M2-B) |
+| | `std.registry` | registration and discovery | system, tenant, session | built (M2-B added `members`, `unregister`) |
+| | `std.provider` | configured provisioning | system, tenant | built (SEL6; M2-B: initialization policies, keyed record) |
+| | `std.configurator` | runs a system definition | configuration task | built (M2-B) |
 | `entelia/session` | `std.sessions` | Session Provider | system, tenant | built |
 | | `std.session` | User executor | session | built |
 | `entelia/agent` | `std.agent` | general agent harness | task, conversation | partial (§6.3) |
@@ -101,9 +101,9 @@ Engine gives dots no meaning.
 (bounded upward search, SEL5.3), `register`, `create`, `grantAdmin`; member records (SEL5.4: the
 `member` notice, `leave`, removal of ends no longer owned) and member migration (SEL5.5:
 `migrateOut`, offer, consent, detach, attach), tested by
-`test_provision_deliver_member_migrate_and_list`. **Not built:** the `members` query (admin; answers
-`M_r`) and `unregister` (admin; removes `D(n)` and `Δ(n)`; the endpoint stays owned: not Stop, not
-revocation) — M2-B.
+`test_provision_deliver_member_migrate_and_list`; and, since M2-B, the `members` query (admin;
+answers `M_r`) and `unregister` (admin; removes `D(n)` and `Δ(n)`; the endpoint stays owned: not
+Stop, not revocation).
 
 **Root registry.** The system's initial composition, never reachable by users. Example names:
 `system.auth`, `system.model.default`, `providers.{registry,agent,workspace,sandbox,mcp,interaction,workflow}`,
@@ -129,10 +129,10 @@ composes exactly that; forwarding must preserve it (§14.1).
 `std.registry` as §5. `std.provider` creates executors from its configuration and hands them
 over; callers never inject endpoints, admin authority or internal state.
 
-Today the provider checks only that the type is allowed and that the `$grant:` names in the
-caller's `def` are its grants, then passes `def` into the child's initial state: a caller can set
-any field, authority fields included. M2-B replaces this with a **provider-controlled
-initialization policy**, per allowed type:
+Before M2-B the provider checked only that the type was allowed and that the `$grant:` names in
+the caller's `def` were its grants, then passed `def` into the child's initial state: a caller
+could set any field, authority fields included. M2-B replaced this with a **provider-controlled
+initialization policy**, per allowed type (built, `entelia_sel.policy`):
 
 - `init`: the provider's template — every field the caller may not set, including every end
   (`$self`, `$handover`, `$grant:<name>`). Only the provider's configuration names grants.
@@ -441,8 +441,9 @@ M2-G is the maintainer's added step for product integration; its parts may land 
 ## 13. Completion gate (acceptance tests, none passed yet unless marked)
 
 **System composition**
-1. The standard system is built from the minimal M0.
-2. A configurator failing mid-way resumes.
+1. The standard system is built from the minimal M0 — *built (M2-B: every end-to-end test
+   bootstraps from `definitions/standard-agent-system.yaml`)*.
+2. A configurator failing mid-way resumes — *built (M2-B: `test_configurator_resumes_after_each_kind_of_failure`)*.
 3. Package install and removal are independent of registry registration.
 
 **Agent**
@@ -466,8 +467,9 @@ M2-G is the maintainer's added step for product integration; its parts may land 
 
 **Recovery**
 19. Agent Worker failure recovered at the harness's boundaries: while waiting for the model,
-    while waiting for a tool, and while taking a result in. *Not yet shown*: the pools test kills
-    the **tools** Worker during a Sandbox run; the Agent Worker needs its own tests (M2-B).
+    while waiting for a tool, and while taking a result in — *built (M2-B:
+    `test_agent_worker_recovers_at_each_harness_boundary`; the pools test covers the tools Worker
+    only)*.
 20. Tool Worker failure with `uncertain` — *built (pools test: the tools Worker killed during a
     Sandbox run, replaced, the call settled `uncertain`)*.
 21. State kept across an Engine restart — *built*.
@@ -487,9 +489,8 @@ M2-G is the maintainer's added step for product integration; its parts may land 
    If a session registry forwards to the tenant registry, a session reaches services the Session
    Provider excluded. The session registry therefore has no upward forwarding end, or forwards
    only to a registry composed for that session's allowed set. Decide in M2-B; test in M2-E.
-2. **Registry operations.** Member records, `leave` and member migration are built (SEL5.4–5.5).
-   Missing are the `members` query and `unregister` (SEL5.2); M2-B adds both — reconfiguration
-   needs `unregister`.
+2. **Registry operations.** Member records, `leave` and member migration were built (SEL5.4–5.5);
+   M2-B added the `members` query and `unregister` (SEL5.2) — reconfiguration needs `unregister`.
 3. **Configurator recovery** does not rest on request keys alone: the provider today keeps no
    record of what it provisioned, so a repeated `prov` would spawn again. §8.2 defines the
    protocol: the configurator never re-sends a committed step; provider and registry keep keyed

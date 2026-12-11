@@ -26,9 +26,14 @@ POOLS = {
     "agents": ["entelia/agent", "entelia/model", "entelia/interaction"],
     "tools": ["entelia/workspace", "entelia/sandbox", "entelia/mcp", "entelia/auth"],
 }
+# other layouts a test may start instead (the Agent alone: its Worker can fail on its own)
+SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
 
 from entelia_session.gateway import Gateway  # noqa: E402
-from entelia_sel.standard import configure, m0, state_of  # noqa: E402
+from entelia_sel.definitions import load  # noqa: E402
+from entelia_sel.standard import DEFINITION, bootstrap, m0, state_of  # noqa: E402
+
+DEFINITIONS = HERE.parent / "definitions"
 
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
@@ -67,7 +72,7 @@ class Deployment:
         self.logs.append(path)
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
-            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join(POOLS[pool]), self.server.url,
+            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT}[pool]), self.server.url,
              str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log)
 
     def start_pools(self, generation: int = 1) -> None:
@@ -150,6 +155,23 @@ class Deployment:
                      timeout, f"request {key} done")
 
 
+def configure(server: Any, admin_token: str, plan: list[dict], timeout: float = 90.0) -> dict:
+    """The Admin User's bootstrap calls (``standard.bootstrap``), each stage awaited; the answers."""
+    admin = {"Authorization": f"Bearer {admin_token}"}
+
+    def results():
+        return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
+
+    for stage in bootstrap(plan):
+        for c in stage:
+            raw = base64.b64encode(json.dumps(c).encode()).decode()
+            httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
+                       headers=admin).raise_for_status()
+        got = until(lambda: all(c["key"] in results() for c in stage) and results(), timeout, "configured")
+        assert all("ok" in got[c["key"]] for c in stage), got
+    return got
+
+
 @pytest.fixture
 def deployment(request, start_server, tmp_path: Path):
     d = tmp_path / "deploy"
@@ -167,6 +189,7 @@ def deployment(request, start_server, tmp_path: Path):
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
+        "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
         "sandbox_runtime": "bwrap" if shutil.which("bwrap") else "local"}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
@@ -175,19 +198,8 @@ def deployment(request, start_server, tmp_path: Path):
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
     dep.start_pools()
-    # the operator builds the standard configuration through Root, from M0 = {u, Root}
-    admin = {"Authorization": f"Bearer {gw.alias_token('admin')}"}
-
-    def results():
-        return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
-
-    for stage in configure(**spec):
-        for c in stage:
-            raw = base64.b64encode(json.dumps(c).encode()).decode()
-            httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
-                       headers=admin).raise_for_status()
-        got = until(lambda: all(c["key"] in results() for c in stage) and results(), 60, "configured")
-        assert all(got[c["key"]] == {"ok": {}} for c in stage), got
+    # the operator starts the configurator on the standard definition, from M0 = {u, Root}
+    configure(server, gw.alias_token("admin"), load(DEFINITIONS / DEFINITION, spec))
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

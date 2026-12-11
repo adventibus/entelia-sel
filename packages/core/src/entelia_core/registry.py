@@ -28,6 +28,16 @@ marks the parent's end as a migration end (MigAllow).
 ``list(filter)`` answers every ``(n, Δ⊥(n))`` of the table whose description has every key/value of
 the filter (``{}``: all), sound and complete over the table committed with the reply.
 
+``unregister(name)`` through an admin end removes ``D(name)`` and ``Δ(name)``; the endpoint stays
+owned (kept in ``retired``): unregister is not Stop and not revocation. ``members`` through an
+admin end answers the member record ``M``.
+
+**Keyed record** (docs/plans/sel-target.md §8.2 (4)): ``create``, ``register``, ``unregister`` and
+``grantAdmin`` are recorded by ``(end, key)`` with their answers. A repeated call with the same
+request gets the recorded answer and has no second effect (no second child, entry or admin end;
+an end the answer names is not transferred again); the same key with another request is refused
+``conflict``.
+
 **Member record (SEL5.4).** ``M`` (``members``): an end is added only in a commit that reads a
 ``member`` notice through it, or by an Attach of a migration; removed on ``leave``, by Detach, or
 when the registry no longer owns it.
@@ -47,10 +57,11 @@ from typing import Any
 
 from entelia import Endpoint, handle, transition
 from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState
+from entelia_sel.base import Std, StdState, keep, repeated
 from entelia.packages import installed_type
 
 SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
+RECORDED = ("register", "unregister", "grantAdmin", "create")  # effectful: kept in the keyed record
 
 
 def _placeholders(v: Any) -> set[str]:
@@ -83,6 +94,8 @@ class RegistryState(StdState):
     mig: list[Endpoint] = []  # migration ends (MigAllow)
     offers: list[list] = []  # [μ, member end, migration end, job]: offers made, awaiting consent
     consents: list[list] = []  # [μ, member end, migration end]: consents given, awaiting moved
+    retired: list[Endpoint] = []  # ends of unregistered names: still owned (not Stop, not revocation)
+    record: list[list] = []  # [end, key, request, answer] of the RECORDED requests
 
 
 class Registry(Std):
@@ -101,14 +114,20 @@ class Registry(Std):
         if op == "resolve":
             b = req.get("budget")
             return None if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else "bad_request"
-        if op in ("register", "grantAdmin", "create", "migrateOut"):
+        if op in ("register", "unregister", "grantAdmin", "create", "migrateOut", "members"):
             return None if c.via in c.state.admins else "not_admin"
         return "unknown_op"
 
     def serve(self, tx: Any, job: dict) -> None:
         op = job["req"]["op"]
+        if op in RECORDED and repeated(tx, job, tx.state.record):
+            return
         if op == "list":
             self.listing(tx, job)
+        elif op == "members":
+            self.answer(tx, job, P.ok({"members": [P.ref(m) for m in tx.state.members]}))
+        elif op == "unregister":
+            self.unregister(tx, job)
         elif op == "register":
             self.register(tx, job)
         elif op == "grantAdmin":
@@ -133,22 +152,40 @@ class Registry(Std):
         listing = [[e[0], s.desc.get(e[0])] for e in sorted(s.D) if matches(s.desc.get(e[0]))]
         self.answer(tx, job, P.ok({"entries": listing}))
 
+    def settle(self, tx: Any, job: dict, out: dict) -> None:
+        """Answers ``job``; a RECORDED request's answer is kept in the keyed record."""
+        if job["req"]["op"] in RECORDED:
+            keep(tx.state.record, job, out)
+        self.answer(tx, job, out)
+
     def register(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
         name, e = req.get("name"), req.get("ep")
         if not isinstance(name, str) or not tx.owns(P.ep(e)) or self.entry(s, name) is not None:
-            return self.answer(tx, job, P.refused("bad_register"))
+            return self.settle(tx, job, P.refused("bad_register"))
         s.D.append([name, e, req.get("mode", "dup")])
         if "desc" in req:
             s.desc[name] = req["desc"]
-        self.answer(tx, job, P.ok())
+        self.settle(tx, job, P.ok())
+
+    def unregister(self, tx: Any, job: dict) -> None:
+        s = tx.state
+        e = self.entry(s, job["req"].get("name"))
+        if e is None:
+            return self.settle(tx, job, P.refused("not_found"))
+        s.D.remove(e)
+        s.desc.pop(e[0], None)
+        end = P.ep(e[1])
+        if tx.owns(end) and all(d[1] != e[1] for d in s.D):  # an alias may still name it
+            s.retired.append(end)
+        self.settle(tx, job, P.ok())
 
     def grant_admin(self, tx: Any, job: dict) -> None:
         via = P.ep(job["via"])
         if tx.owns(via):
             f = tx.dup(via)
             tx.state.admins.append(f)
-            self.answer(tx, job, P.ok({"ep": P.ref(f.dual)}))
+            self.settle(tx, job, P.ok({"ep": P.ref(f.dual)}))
 
     def lookup(self, tx: Any, job: dict) -> None:
         """``lookup`` and ``resolve``: a new end to the named service, or a forward upstream."""
@@ -189,16 +226,16 @@ class Registry(Std):
         move = req.get("move", [])
         if not isinstance(name, str) or self.entry(s, name) is not None or program is None \
                 or not isinstance(init, dict) or not isinstance(move, list):
-            return self.answer(tx, job, P.refused("bad_create"))
+            return self.settle(tx, job, P.refused("bad_create"))
         wanted = sorted(_placeholders(init))
         entries = {n: self.entry(s, n) for n in wanted}
         if any(e is None or not tx.owns(P.ep(e[1])) for e in entries.values()) or not set(move) <= set(wanted):
-            return self.answer(tx, job, P.refused("bad_grant"))
+            return self.settle(tx, job, P.refused("bad_grant"))
         try:  # the child's initial state must be one of its program's (checked again in the commit)
             child = program()
             child.initial_state(child.initial(**_subst(init, {n: SELF_PLACEHOLDER for n in wanted}, SELF_PLACEHOLDER)))
         except Exception:  # noqa: BLE001
-            return self.answer(tx, job, P.refused("bad_init"))
+            return self.settle(tx, job, P.refused("bad_init"))
         via = P.ep(job["via"])
         if not tx.owns(via):
             return
@@ -206,7 +243,7 @@ class Registry(Std):
         q = tx.spawn(program, lambda ends: program().initial(**_subst(init, given, P.ref(ends.spawn))))
         for g in given.values():
             tx.xfer(P.ep(g), q)
-        self.answer(tx, job, P.ok())
+        self.settle(tx, job, P.ok())
         s.D = [d for d in s.D if d[0] not in move] + [[name, P.ref(q), req.get("mode", "dup")]]
         s.desc = {k: v for k, v in s.desc.items() if k not in move}
         if "desc" in req:

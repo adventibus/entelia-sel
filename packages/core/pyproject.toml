@@ -9,6 +9,7 @@ dependencies = ["entelia-sel"]
 "std.registry" = "entelia_core.registry:Registry"
 "std.provider" = "entelia_core.provider:ConfiguredProvider"
 "std.admin" = "entelia_core.admin:AdminUser"
+"std.configurator" = "entelia_core.configurator:Configurator"
 
 [build-system]
 requires = ["hatchling"]

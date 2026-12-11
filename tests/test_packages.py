@@ -16,7 +16,7 @@ from entelia import packages
 ALICE = "tok-alice"
 REPO = Path(__file__).resolve().parents[1]
 EXPECTED = {
-    "entelia/core": {"std.registry", "std.provider", "std.admin"},
+    "entelia/core": {"std.registry", "std.provider", "std.admin", "std.configurator"},
     "entelia/session": {"std.sessions", "std.session"},
     "entelia/agent": {"std.agent"},
     "entelia/model": {"std.model"},

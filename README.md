@@ -11,7 +11,8 @@ M2-A). Boundaries: `entelia/docs/plans/platform-design.md` §12.
 
 | Path | What |
 |---|---|
-| `sel/` | `entelia-sel`, the shared library: SEL protocol, program base, Tool record, the SEL Worker runtime (`entelia_sel.runtime:serve`), adapters, contract checkers, the standard configuration (`m0`, `configure`) |
+| `sel/` | `entelia-sel`, the shared library: SEL protocol, program base, Tool record, the SEL Worker runtime (`entelia_sel.runtime:serve`), adapters, contract checkers, initialization policies, the definition compiler, the standard bootstrap (`m0`, `bootstrap`) |
+| `definitions/` | system definitions run by the configurator: `standard-agent-system.yaml` |
 | `packages/<name>/` | the nine executor packages `entelia-<name>` (core, session, agent, model, workspace, sandbox, mcp, auth, interaction): manifest `entelia.yaml`, one entry point per program type in `entelia.programs`. A package never imports another; it creates another's type by name |
 | `tests/` | contract checkers, runtime, Sandbox, provisioning, the end-to-end scenarios and the M2-A acceptance (three Worker pools on one Engine) |
 | `docs/spec/` | `programs.md` (the packages as built), `security.md`, `user-api.md`, `integration-review.md` |
@@ -47,5 +48,6 @@ A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-ur
 
 ## Status
 
-Milestone 2: M2-A (packages, type-aware acquire, Worker pools) done; M2-B next. The target and
+Milestone 2: M2-A (packages, type-aware acquire, Worker pools) and M2-B (configurator, system
+definitions) done; M2-C next. The target and
 its completion gate: `docs/plans/sel-target.md`; progress: `docs/plans/milestone-2-status.md`. No release yet: work stays on `develop`.

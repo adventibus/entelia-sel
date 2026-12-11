@@ -23,7 +23,7 @@ concept; everything below is ordinary programs.
 
 | Package | Types | Formal |
 |---|---|---|
-| `entelia/core` (`entelia_core`) | `std.registry` (the Generic Registry with the SEL5 protocols; Root is an instance), `std.provider` (`ConfiguredProvider`), `std.admin` (the administrator's User executor `u`) | C4.1, C5, C11.1, SEL5, SEL6, SEL8 |
+| `entelia/core` (`entelia_core`) | `std.registry` (the Generic Registry with the SEL5 protocols; Root is an instance), `std.provider` (`ConfiguredProvider`), `std.admin` (the administrator's User executor `u`), `std.configurator` (runs a system definition's plan) | C4.1, C5, C11.1, SEL5, SEL6, SEL8 |
 | `entelia/session` (`entelia_session`) | `std.sessions` (Session Provider), `std.session` (the User executor `U`); the user-facing gateway ([`user-api.md`](user-api.md)), outside the model, never commits | SEL7, K4, SEL7.3, SEL21.4 |
 | `entelia/agent` | `std.agent`: the pure Agent | SEL13, SEL14 |
 | `entelia/model` | `std.model`; the demonstration model script | SEL16 |
@@ -36,11 +36,13 @@ concept; everything below is ordinary programs.
 | `entelia-sel` module | Content | Formal |
 |---|---|---|
 | `entelia_sel.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_sel.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types) | C6.1, SEL3, SEL5.4 |
+| `entelia_sel.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests | C6.1, SEL3, SEL5.4 |
 | `entelia_sel.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
 | `entelia_sel.adapters` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
 | `entelia_sel.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
-| `entelia_sel.standard` | `m0()` (`{u, Root}`), `configure()` (the operator's calls, until system definitions), `state_of` | C7, SEL18 |
+| `entelia_sel.standard` | `m0()` (`{u, Root}`), `bootstrap(plan)` (the operator's calls that start the configurator), `state_of` | C7, SEL18 |
+| `entelia_sel.definitions` | system definitions (YAML) compiled into the configurator's plan | SEL18 |
+| `entelia_sel.policy` | providers' initialization policies: templates, end tokens, override schemas | SEL6 |
 | `entelia_sel.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
 
 **Independence.** Every program is an ordinary Standard Program (C9): any of them can be replaced
@@ -122,8 +124,12 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | | `register` (admin) | `name, ep, desc?, mode?` | `{}` | C5.1, SEL5.2 |
 | | `create` (admin) | `name, type, init, desc?, move?, mig?` (`"$self"`, `"$grant:<n>"` in `init`) | `{}` | C5.1 E1, C11.1 |
 | | `grantAdmin` (admin) | — | `{"ep": e}` | SEL5.2, SEL-14 |
+| | `unregister` (admin) | `name` | `{}` | SEL5.2 |
+| | `members` (admin) | — | `{"members": [ē…]}` | SEL5.2, SEL5.4 |
 | | `migrateOut` (admin) | `ep, to` | `{}` | SEL5.5 |
-| Configured provider | `prov` | `type, def` (`"$self"`, `"$grant:<n>"`, `"$handover"`) | `{"ep": g}` (the handover) | C4.1, SEL6 |
+| Configured provider | `prov` | `type, def` (only the policy's override fields; no end) | `{"ep": g}` (the handover) | C4.1, SEL6 |
+| Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"steps": n}` when the plan finished | SEL18 |
+| | `status` | — | `{"phase", "steps", "failed"}` | — |
 | Model | `infer` | `transcript` | the next action | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
@@ -143,9 +149,18 @@ their fields.
 ### 3.1 Registry, Root
 
 - **State:** `D` (`[name, end, mode]`, distinct names), `admins` (`Mgmt`), `desc` (`Δ`),
-  `members` (`M`), `mig` (`MigAllow`), migration `offers`/`consents`, RegistryRef.
-- **Allow** at intake: `lookup`, `resolve`, `list` through any end; `register`, `create`,
-  `grantAdmin`, `migrateOut` only through an end in `admins`; effect conditions at the transition.
+  `members` (`M`), `mig` (`MigAllow`), migration `offers`/`consents`, `retired` (ends of
+  unregistered names, still owned), `record` (keyed record), RegistryRef.
+- **Allow** at intake: `lookup`, `resolve`, `list` through any end; `register`, `unregister`,
+  `create`, `grantAdmin`, `members`, `migrateOut` only through an end in `admins`; effect
+  conditions at the transition.
+- **Keyed record** (sel-target.md §8.2 (4)): `create`, `register`, `unregister`, `grantAdmin` are
+  recorded by `(end, key)` with their answers; a repeat of the same request gets the recorded
+  answer with no second effect (no end transferred again), another request under the key is
+  refused `conflict`. The record is not `D`, `Δ`, `Mgmt` or `M`: SEL5.2's effect obligation is
+  unaffected.
+- **`unregister(n)`** removes `D(n)` and `Δ(n)`; the end stays owned (`retired`). **`members`**
+  answers `M`.
 - **Lookup** is a `dup` across `D(n)` (or a `derive` call to a scoped service) and the `xfer` of the
   new end over the request's end, with the reply in the same commit.
 - **Root** is a `Registry` whose only admin end is `e₀⁻`; RegistryRef Self.
@@ -164,7 +179,7 @@ until then.
   `{"op":"deliver","to","registry"}` gives a provisioned child its registry by inheritance (E3).
   Replies are recorded in `results` under the administrator's key (observed with G1).
 - **`M0`** (`standard.m0()`): executors `u`, Root; channel `e₀` with `e₀⁺` at `u`, `e₀⁻` at Root;
-  exposure `{"admin": u}`. Everything else is created by `configure()`'s calls through Root.
+  exposure `{"admin": u}`. Everything else is built by the configurator (§13).
 
 ## 4. Standard registry protocols [F: SEL5, SEL8]
 
@@ -200,12 +215,17 @@ until then.
 
 ## 6. Configured provisioning [F: SEL6]
 
-`ConfiguredProvider(grants, types)`: `prov(τ, def)` is accepted iff `τ ∈ types` and every
-`"$grant:<n>"` in `def` names a grant (`Ok`). One commit: `dup` of each named grant, the child
-spawned in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced by its actual
-initial ends (`InitLinked`) and, right after it, the handover `g` made by `dup` across the spawn end
-(`Transaction.spawn(links=1)`), `xfer` of the grant ends to the child, `xfer` of `g` to the
-requester, reply `ok {"ep": g}`. A child
+`ConfiguredProvider(grants, policies)`: `prov(τ, def)` is accepted iff `τ` has a policy and is
+installed, and `def` sets only the policy's `overrides`, each valid under its schema, with no end
+token (`Ok`; `entelia_sel.policy`; sel-target.md §6.1). The child's fields are the policy's
+template with `def` over it; the template names ends by object tokens `{"$ref": "self"}`,
+`{"$ref": "handover"}`, `{"$ref": "grant:<n>"}` — never the caller, and untouched by a registry's
+`create`, so a provider's policies pass through the definition that creates it. One commit: `dup`
+of each grant the template names, the child spawned in that state with the tokens replaced by its
+actual initial ends (`InitLinked`) and, right after it, the handover `g` made by `dup` across the
+spawn end (`Transaction.spawn(links=1)`), `xfer` of the grant ends to the child, `xfer` of `g` to
+the requester, reply `ok {"ep": g}`, recorded by `(end, key)`: a repeat of the same request gets
+that answer with no second spawn and no second transfer. A child
 that uses an environment starts `Pending(h)` (E3); the requester delivers it (`deliver`, §3.3).
 
 ## 7. Session Provider and User executor [F: SEL7]
@@ -305,11 +325,19 @@ committed by `U` under BoundAuthorized (§7.2).
 
 ## 13. Standard configuration [F: SEL18]
 
-`standard.configure(workspace_root, mcp_command, model_script)` returns the administrator's calls
-to Root, in two stages, each awaited (a channel's messages are a multiset): `create` the services
-(`model`, `workspace`, `sandbox` — a provider of per-session Sandboxes —, `mcp`, `auth`), then the Session Provider with a new end to each
-service, the Workspace root scope and the Auth admin end moved to it. Its Worker exposes it as
-`sessions`. Secrets stay in files the Worker configuration names, never in the calls.
+The standard system is a **system definition**, `definitions/standard-agent-system.yaml`
+(sel-target.md §8): the services `model`, `workspace`, `sandbox` (a provider of per-session
+Sandboxes), `mcp`, `auth`, then the Session Provider with a new end to each service, the Workspace
+root scope and the Auth admin end moved to it. Its Worker exposes it as `sessions`. Secrets stay in
+files the Worker configuration names, never in a definition.
+
+`definitions.load(path, parameters)` compiles it into a plan: one `create` on Root per service,
+after the services its `"$grant:"` placeholders name. `standard.bootstrap(plan)` gives the Admin
+User's calls, in stages: `grantAdmin` on Root and `create` the configurator; `lookup` it; `run(plan)`
+giving it the new admin end (SEL-14). The configurator (`std.configurator`) sends each step once,
+in dependency order, keeps the ends answers give until a step gives them away, fails the run on a
+`refused` or `uncertain` answer (no retry), and answers `run` at the end. Its recovery protocol:
+sel-target.md §8.2.
 
 ## 14. Deployment [I]
 
@@ -342,7 +370,7 @@ The Phase 0 draft of this document specified more than the SEL needs for the acc
 scenarios. Not implemented, each optional for the formal contracts (a registry or service may
 refuse an operation it does not offer):
 
-- Registry `unregister` and `members` requests; Stop (C3.5) handling;
+- Stop (C3.5) handling;
 - a separate Core Generic Provider program (`ConfiguredProvider` is the only provider);
 - the User executor's `lookup` and `list` inputs, and target resolution by `resolve` calls to `R`
   (a task's target is always a new Agent under `R`);

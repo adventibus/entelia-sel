@@ -6,7 +6,8 @@ programs:
   - {type: std.registry, entrypoint: "entelia_core.registry:Registry"}
   - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider"}
   - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser"}
-provides: [registry/v1, provider/v1, admin/v1]
+  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator"}
+provides: [registry/v1, provider/v1, admin/v1, configurator/v1]
 requires: []
 permissions: []  # requested, not granted
 runtime: {language: python, worker: "entelia_sel.runtime:serve"}

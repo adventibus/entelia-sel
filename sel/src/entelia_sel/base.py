@@ -163,6 +163,23 @@ class Std(Program[StdState]):
         tx.send(via, P.Call(key, req))
 
 
+def repeated(tx: Any, job: dict, record: list) -> bool:
+    """A keyed record of effectful requests (docs/plans/sel-target.md §8.2 (4)): if ``job``'s call
+    ``(end, key)`` was answered before, answers it again — the recorded answer for the same request,
+    ``conflict`` for another — and returns ``True``. A recorded answer is sent as it was: an end it
+    names is not transferred again."""
+    e = next((r for r in record if r[0] == job["via"] and r[1] == job["key"]), None)
+    if e is None:
+        return False
+    Std.answer(tx, job, e[3] if e[2] == job["req"] else P.refused("conflict"))
+    return True
+
+
+def keep(record: list, job: dict, out: dict) -> None:
+    """Records ``job``'s answer in a keyed record, in the commit that sends it."""
+    record.append([job["via"], job["key"], job["req"], out])
+
+
 def _call_of(c: Any, m: P.Reply) -> dict | None:
     """The outstanding call a reply read through ``c.via`` answers."""
     via = P.ref(c.via)
