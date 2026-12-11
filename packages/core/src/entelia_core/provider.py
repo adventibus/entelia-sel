@@ -2,8 +2,9 @@
 docs/plans/sel-target.md §6.1, §8.2).
 
 ``prov(type, def)`` through any end, admitted by ``Ok``: ``type`` has a policy here and is
-installed, and ``def`` sets only the fields the policy's ``overrides`` allow, with valid values and
-no end tokens (``entelia_sel.policy``). One commit spawns the child in the policy's template with
+installed, and ``def`` sets only fields the policy's ``overrides`` allow **and** the program declares
+public (``PARAMS``), each valid under both schemas, with no end token and nothing shaped like an end
+(``entelia_sel.policy``). One commit spawns the child in the policy's template with
 those fields, and hands the requester a new end ``g`` toward it. The template names the child's
 initial ends ``N = (ē, f⃗, h)`` by object tokens, never the caller:
 
@@ -52,9 +53,10 @@ class ConfiguredProvider(Std):
         if req["op"] != "prov":
             return "unknown_op"
         pol = c.state.policies.get(req.get("type")) if isinstance(req.get("type"), str) else None
-        if pol is None or installed_type(req["type"]) is None:
+        program = installed_type(req["type"]) if pol is not None else None
+        if program is None:
             return "not_allowed"  # Ok
-        return policy.refusal(req.get("def"), pol)
+        return policy.refusal(req.get("def"), pol, getattr(program, "PARAMS", {}))
 
     def serve(self, tx: Any, job: dict) -> None:
         s = tx.state

@@ -101,6 +101,30 @@ PLAN = [  # an end received (s2), used (s3), then given away (s4)
 ]
 
 
+def start_plan(server, w: Workers, plan: list[dict], kill_root: bool) -> None:
+    """Bootstraps the configurator and sends ``run``; with ``kill_root`` Root's Worker is down first."""
+    w.start("R1", "std.registry", "std.provider")
+    w.start("C1", "std.configurator", "std.admin")
+    first, second, run = bootstrap(plan)
+    for stage in (first, second):
+        admin_calls(server, stage)
+        until(lambda: all(c["key"] in admin_results(server) for c in stage), 60, "bootstrap")
+    if kill_root:
+        w.kill("R1")
+    admin_calls(server, run)
+
+
+def returned(server, out: dict) -> None:
+    """The run's answer gave back every end the configurator held: it holds none now, the
+    administrator owns them."""
+    [conf] = of(server, "std.configurator")
+    assert conf["ends"] == {} and "ep" in out["ok"]
+    owners = history(server)[-1]
+    admin = next(e for e, t, _ in states(server) if t == "std.admin")
+    for r in [out["ok"]["ep"], *out["ok"]["left"].values()]:
+        assert owners.owner(r) == admin
+
+
 def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path):
     """The configurator's Worker is killed (i) with a step sent and unanswered, (ii) with its answer
     written and unread, (iii) holding an end an answer gave, not yet given away. Each time a new
@@ -109,14 +133,7 @@ def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path)
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     (server.dir / "aliases" / "admin").write_text("admin-alias")
     w = Workers(server, tmp_path)
-    w.start("R1", "std.registry", "std.provider")
-    w.start("C1", "std.configurator", "std.admin")
-    first, second, run = bootstrap(PLAN)
-    for stage in (first, second):
-        admin_calls(server, stage)
-        until(lambda: all(c["key"] in admin_results(server) for c in stage), 60, "bootstrap")
-    w.kill("R1")  # Root is gone: the first step's call will wait on its channel
-    admin_calls(server, run)
+    start_plan(server, w, PLAN, kill_root=True)  # Root is gone: the first step's call waits
 
     until(lambda: step(server, "s1") == "sent", 60, "s1 sent")
     w.kill("C1")  # (i) sent, unanswered
@@ -130,17 +147,73 @@ def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path)
     w.start("C3", "std.configurator", "std.admin")
     w.start("M1", "std.model")
     out = until(lambda: admin_results(server).get("bootstrap:run"), 90, "the plan finished")
-    assert out == {"ok": {"steps": 4}}
-
-    [conf] = of(server, "std.configurator")
-    assert conf["phase"] == "done" and {v["st"] for v in conf["steps"].values()} == {"done"}
-    assert conf["ends"].keys() == {"root"}  # s2's end was given away
+    assert out["ok"]["phase"] == "done" and set(out["ok"]["steps"].values()) == {"done"}
+    assert out["ok"]["left"] == {}  # s2's end was given away by s4
+    returned(server, out)  # Root's admin end is back with the administrator
     [root] = [x for x in of(server, "std.registry")]
     assert sorted(d[0] for d in root["D"]) == ["configurator", "model", "model.alias"]  # each once
     assert len(of(server, "std.model")) == 1  # created once
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
     assert checks.all_checks(history(server), lambda p, a: False) == []
+
+
+def test_engine_restart_during_configuration(start_server, tmp_path):
+    """The Engine restarts twice during a run: with a step sent and unanswered (Root down), and
+    with an end received and a call through it waiting (no model Worker). The Workers reconnect
+    and the plan finishes from the committed state, every executor and entry made once."""
+    server = start_server(m0(), {"lease.reaper_interval_ms": 200})
+    (server.dir / "aliases" / "admin").write_text("admin-alias")
+    w = Workers(server, tmp_path)
+    start_plan(server, w, PLAN, kill_root=True)
+    until(lambda: step(server, "s1") == "sent", 60, "s1 sent")
+    server.restart()
+    w.start("R2", "std.registry", "std.provider")
+    until(lambda: step(server, "s3") == "sent", 60, "s3 sent")
+    server.restart()
+    w.start("M1", "std.model")
+    out = until(lambda: admin_results(server).get("bootstrap:run"), 90, "the plan finished")
+    assert out["ok"]["phase"] == "done" and set(out["ok"]["steps"].values()) == {"done"}
+    returned(server, out)
+    [root] = of(server, "std.registry")
+    assert sorted(d[0] for d in root["D"]) == ["configurator", "model", "model.alias"]
+    assert len(of(server, "std.model")) == 1
+    logs = w.stop()
+    assert "Traceback" not in logs, logs[-4000:]
+    assert checks.all_checks(history(server), lambda p, a: False) == []
+
+
+def test_a_failed_plan_drains_its_sent_steps(start_server, tmp_path):
+    """One step is refused while an independent one is still outstanding: no further step is sent,
+    the run is answered only after the outstanding step settles, with every step's final status.
+    Nothing is undone; the ends held are given back."""
+    plan = [
+        {"id": "s0", "to": "root", "req": {"op": "create", "name": "model", "type": "std.model",
+                                           "init": {"script": "echo"}}},
+        {"id": "look", "to": "root", "req": {"op": "lookup", "name": "model"}, "after": ["s0"]},
+        {"id": "slow", "to": "look", "req": {"op": "infer", "transcript": [{"role": "user", "text": "hi"}]},
+         "after": ["look"]},  # outstanding: no model Worker yet
+        {"id": "bad", "to": "root", "req": {"op": "create", "name": "model", "type": "std.model",
+                                            "init": {"script": "echo"}}, "after": ["look"]},  # taken
+        {"id": "next", "to": "root", "req": {"op": "lookup", "name": "model"}, "after": ["bad"]},
+    ]
+    server = start_server(m0(), {"lease.reaper_interval_ms": 200})
+    (server.dir / "aliases" / "admin").write_text("admin-alias")
+    w = Workers(server, tmp_path)
+    start_plan(server, w, plan, kill_root=False)
+    until(lambda: (c := of(server, "std.configurator")) and c[0]["phase"] == "failing", 60, "failing")
+    [conf] = of(server, "std.configurator")
+    assert conf["steps"]["slow"]["st"] == "sent" and conf["failed"] == "bad"
+    assert "bootstrap:run" not in admin_results(server)  # not answered while a step is outstanding
+    w.start("M1", "std.model")
+    out = until(lambda: admin_results(server).get("bootstrap:run"), 60, "the run answered")["ok"]
+    assert out["phase"] == "failed" and out["failed"] == "bad"
+    assert out["steps"] == {"s0": "done", "look": "done", "slow": "done", "bad": "failed", "next": "waiting"}
+    assert set(out["left"]) == {"look"}
+    returned(server, {"ok": out})
+    assert [d[0] for d in of(server, "std.registry")[0]["D"] if d[0] == "model"] == ["model"]  # not undone
+    logs = w.stop()
+    assert "Traceback" not in logs, logs[-4000:]
 
 
 class RepeaterState(State):

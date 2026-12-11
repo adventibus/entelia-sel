@@ -63,6 +63,9 @@ class Std(Program[StdState]):
 
     idle = Idle.REST  # a waiting program rests (E12); exposed programs set Idle.RELEASE (K4)
     uses_env = True  # the C6.1 child's side applies
+    # The public initialization parameters: the fields a provider's policy may let a caller set,
+    # each with its schema (entelia_sel.policy). Internal and authority fields are never here.
+    PARAMS: dict[str, dict] = {}
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)

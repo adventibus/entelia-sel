@@ -19,6 +19,7 @@ class Model(ToolService):
     type = "std.model"
     State = ModelState
     EFFECTS = {"infer": "read"}
+    PARAMS = {"script": {"type": "string", "maxLength": 64}}
 
     def invoke(self, s: ModelState, job: dict) -> dict:
         transcript = job["req"].get("transcript")

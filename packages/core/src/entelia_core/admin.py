@@ -87,3 +87,7 @@ class AdminUser(Std):
         end = P.ep(P.ok_end(m.out))
         if end is not None and c.owns(end):
             c.state.ends[key] = end
+        left = m.out["ok"].get("left") if P.outcome(m.out) == "ok" and isinstance(m.out["ok"], dict) else None
+        for name, r in (left.items() if isinstance(left, dict) else []):  # other ends given back with it
+            if c.owns(P.ep(r)):
+                c.state.ends[f"{key}:{name}"] = P.ep(r)

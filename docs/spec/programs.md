@@ -128,7 +128,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | | `members` (admin) | — | `{"members": [ē…]}` | SEL5.2, SEL5.4 |
 | | `migrateOut` (admin) | `ep, to` | `{}` | SEL5.5 |
 | Configured provider | `prov` | `type, def` (only the policy's override fields; no end) | `{"ep": g}` (the handover) | C4.1, SEL6 |
-| Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"steps": n}` when the plan finished | SEL18 |
+| Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"phase": "done"\|"failed", "failed", "steps": {id: status}, "ep", "left"}` once ended; `ep` and `left` are transferred back | SEL18 |
 | | `status` | — | `{"phase", "steps", "failed"}` | — |
 | Model | `infer` | `transcript` | the next action | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
@@ -216,8 +216,9 @@ until then.
 ## 6. Configured provisioning [F: SEL6]
 
 `ConfiguredProvider(grants, policies)`: `prov(τ, def)` is accepted iff `τ` has a policy and is
-installed, and `def` sets only the policy's `overrides`, each valid under its schema, with no end
-token (`Ok`; `entelia_sel.policy`; sel-target.md §6.1). The child's fields are the policy's
+installed, and `def` sets only fields that are in the policy's `overrides` and in the program's
+public parameters (`PARAMS`), each valid under both schemas, with no end token and nothing shaped
+like an end reference at any depth (`Ok`; `entelia_sel.policy`; sel-target.md §6.1). The child's fields are the policy's
 template with `def` over it; the template names ends by object tokens `{"$ref": "self"}`,
 `{"$ref": "handover"}`, `{"$ref": "grant:<n>"}` — never the caller, and untouched by a registry's
 `create`, so a provider's policies pass through the definition that creates it. One commit: `dup`
@@ -335,8 +336,10 @@ files the Worker configuration names, never in a definition.
 after the services its `"$grant:"` placeholders name. `standard.bootstrap(plan)` gives the Admin
 User's calls, in stages: `grantAdmin` on Root and `create` the configurator; `lookup` it; `run(plan)`
 giving it the new admin end (SEL-14). The configurator (`std.configurator`) sends each step once,
-in dependency order, keeps the ends answers give until a step gives them away, fails the run on a
-`refused` or `uncertain` answer (no retry), and answers `run` at the end. Its recovery protocol:
+in dependency order, keeps the ends answers give until a step gives them away, and fails the run on
+a `refused` or `uncertain` answer (no retry), then sends nothing more and waits for every sent step
+to settle. Its answer to `run` reports every step's status and transfers Root's admin end and any
+end still held back to the administrator: afterwards it holds no authority. Its recovery protocol:
 sel-target.md §8.2.
 
 ## 14. Deployment [I]

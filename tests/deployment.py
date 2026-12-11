@@ -169,6 +169,7 @@ def configure(server: Any, admin_token: str, plan: list[dict], timeout: float = 
                        headers=admin).raise_for_status()
         got = until(lambda: all(c["key"] in results() for c in stage) and results(), timeout, "configured")
         assert all("ok" in got[c["key"]] for c in stage), got
+    assert got["bootstrap:run"]["ok"]["phase"] == "done", got
     return got
 
 

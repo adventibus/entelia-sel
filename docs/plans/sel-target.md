@@ -132,7 +132,12 @@ over; callers never inject endpoints, admin authority or internal state.
 Before M2-B the provider checked only that the type was allowed and that the `$grant:` names in
 the caller's `def` were its grants, then passed `def` into the child's initial state: a caller
 could set any field, authority fields included. M2-B replaced this with a **provider-controlled
-initialization policy**, per allowed type (built, `entelia_sel.policy`):
+initialization policy**, per allowed type (built, `entelia_sel.policy`). Each program declares
+its **public initialization parameters** (`PARAMS`, a schema per field); internal and authority
+fields (`env`, `ctr`, `calls`, `work`, `record`, `admins`, `grants`, `scopes`, …) are never among
+them, so no policy can open them to a caller. An override must be both in the policy and public,
+valid under both schemas, and nothing in `def` may be an end token or shaped like an end reference
+(`{"chan", "sign"}`) at any depth:
 
 - `init`: the provider's template — every field the caller may not set, including every end
   (`$self`, `$handover`, `$grant:<name>`). Only the provider's configuration names grants.
@@ -355,9 +360,13 @@ to its call. The configurator, the provider and the registry each carry part of 
 2. **Endpoint ownership is state, never an assumption.** An end in an answer is owned by the
    configurator under the step's id; a later step that gives it transfers it in the commit that
    sends that step, and from then on the configurator no longer owns it.
-3. **No automatic retry.** A step answered `refused` or `uncertain` fails the run: an `uncertain`
-   create may have happened. The configurator answers `run` with the failed step and its answer,
-   and stops. The operator decides; a reconfiguration is a new plan.
+3. **No automatic retry; failure drains.** A step answered `refused` or `uncertain` fails the run:
+   an `uncertain` create may have happened. Independent steps can be outstanding together, so a
+   failure does not mean the others have settled: from the failure on, no step is sent, and the
+   run is answered only when every sent step has been answered (a step never answered keeps the
+   run open, visible in `status`). The answer gives every step's final status — `done`, `failed`,
+   or `waiting` (never sent). Configuration is not a transaction: a failure undoes nothing; steps
+   done before or alongside it stay done. The operator decides; a reconfiguration is a new plan.
 4. **Effectful requests are recorded by their services.** The provider (`prov`) and the registry
    (`create`, `register`, `unregister`, `grantAdmin`) keep a keyed record `(end, key) → (request,
    answer)`, as the Tool record does (SEL4). A repeated call — same end, same key, same request —
@@ -366,13 +375,24 @@ to its call. The configurator, the provider and the registry each carry part of 
    already transferred names it again **without transferring anything**: the end has one owner,
    the requester that read the first answer; a repeat never creates a second end.
 5. **Restore.** Restore removes a suffix of the journal for every executor at once: the
-   configurator's state and the services' effects go back to one earlier point together, so a
-   step the restored state shows as `waiting` has no effect in it, and sending it again is the
-   first send in that history.
+   configurator's state, the services' keyed records and every executor, entry and end they made
+   go back to one earlier point together, so a step the restored state shows as `waiting` has no
+   effect **in the retained logical state**, and sending it again is the first send in that
+   history. This holds for committed state only: an external effect or resource made after that
+   point — a process, a file, a call to an outside service, a Sandbox command — is not rolled
+   back, and the restored records no longer show it.
+6. **Authority is returned.** The configurator holds Root's admin end only for the run. Its answer
+   to `run` — success or failure — transfers that end and every end still held back to the
+   caller in the same commit (`ok {"phase", "failed", "steps", "ep", "left"}`). Afterwards the
+   configurator holds no authority; it stays as the record of what it did (`status`) until
+   cooperative Stop (M2-C) lets it end. The administrator's own admin end was never given away.
 
 The M2-B recovery test kills the configurator's Worker after each kind of step (sent and
 unanswered; answered and unread; an end received and not yet given) and checks that the finished
-system has each executor and entry exactly once, and that no end has two owners.
+system has each executor and entry exactly once, and that no end has two owners. A second test
+restarts the Engine twice during a run (a step sent and unanswered; an end received and a call
+through it waiting); a third has a step refused while another is outstanding and checks the
+drain, the reported statuses and the returned ends.
 
 ## 9. Extension scenario: a third-party tool
 

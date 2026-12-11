@@ -2,8 +2,20 @@
 (``entelia_sel.definitions``), by ordinary keyed calls. Nothing here knows what the calls build.
 
 ``run(plan)`` with an end given in the same commit (C3.3, ``ep``): the administrator's admin end of
-Root (§8.1, obtained by ``grantAdmin``), kept as the end ``root``. Accepted once; answered when the
-plan has finished (``ok {"steps": n}``) or failed (``refused "step_failed:<id>"``).
+Root (§8.1, obtained by ``grantAdmin``), kept as the end ``root``. Accepted once; answered once the
+run has ended — every step done, or a step failed and every sent step settled — with
+``ok {"phase": "done" | "failed", "failed": id | None, "steps": {id: status}, "ep": root,
+"left": {name: end}}``. The answer reports the plan's outcome; ``ok`` means the run has ended.
+
+**Authority is returned** (§8.2 (6)): the answer transfers ``root`` and every end still held back
+to the caller in the same commit. Afterwards the configurator holds no end but the one it was
+reached through: it stays as the record of what it did (``status``), with no authority.
+
+**Partial failure** (§8.2 (3)): steps without dependencies between them are outstanding together.
+When one fails, no further step is sent; the run is answered only after every sent step has been
+answered, and the answer gives every step's final status — ``done``, ``failed``, or ``waiting``
+(never sent). Configuration is not a transaction: steps done before or alongside the failure stay
+done; nothing is undone.
 
 A **plan** is a list of steps ``{"id", "to", "req", "give"?, "after"?}``: a call ``req`` through
 the end named ``to`` — ``root``, or the id of an earlier step whose answer gave an end — after the
@@ -18,7 +30,7 @@ most once; a configurator whose Worker fails resumes from its last commit, and t
 sent steps are read on their channels. An end an answer names is owned under the step's id until
 a later step gives it. A step answered ``refused`` or ``uncertain`` fails the run: no automatic
 retry. A plan whose waiting steps can no longer become ready (an end it names is not owned) fails
-as ``blocked``.
+as ``blocked``. A sent step that is never answered keeps the run open: ``status`` shows it.
 
 ``status`` (read) answers the run's phase and every step's status.
 """
@@ -33,7 +45,7 @@ from entelia_sel.base import Std, StdState, free
 
 
 class ConfiguratorState(StdState):
-    phase: str = "idle"  # idle, running, done, failed
+    phase: str = "idle"  # idle, running, failing (draining sent steps), done, failed
     plan: list = []
     steps: dict = {}  # id → {"st": waiting | sent | done | failed, "out": answer}
     ends: dict[str, Endpoint] = {}  # by name: "root", and the ends answers gave, by step id
@@ -69,6 +81,13 @@ def ready(g: Any) -> dict | None:
         if all(n in s.ends and g.owns(s.ends[n]) for n in names):
             return st
     return None
+
+
+def ended(g: Any) -> bool:
+    """Every step done, or a failure with no sent step left unanswered."""
+    s = g.state
+    sts = [v["st"] for v in s.steps.values()]
+    return (s.phase == "running" and all(st == "done" for st in sts)) or (s.phase == "failing" and "sent" not in sts)
 
 
 def blocked(g: Any) -> bool:
@@ -130,7 +149,7 @@ class Configurator(Std):
         if P.outcome(m.out) != "ok":
             s.steps[sid] = {"st": "failed", "out": m.out}
             if s.phase == "running":
-                s.phase, s.failed = "failed", sid
+                s.phase, s.failed = "failing", sid
             return
         s.steps[sid] = {"st": "done", "out": m.out}
         end = P.ep(P.ok_end(m.out))
@@ -140,17 +159,24 @@ class Configurator(Std):
     @transition(when=lambda g: free(g) and blocked(g))
     def block(self, tx: Any) -> None:
         s = tx.state
-        s.phase, s.failed = "failed", next(i for i, v in s.steps.items() if v["st"] == "waiting")
+        s.phase, s.failed = "failing", next(i for i, v in s.steps.items() if v["st"] == "waiting")
         s.steps[s.failed] = {"st": "failed", "out": P.refused("blocked")}
 
-    @transition(when=lambda g: free(g) and g.state.run is not None and (
-        g.state.phase == "failed" or (g.state.phase == "running" and all(v["st"] == "done" for v in g.state.steps.values()))))
+    @transition(when=lambda g: free(g) and g.state.run is not None and ended(g))
     def finish(self, tx: Any) -> None:
-        """Answers ``run``: every step done, or the step that failed."""
+        """Answers ``run`` once it has ended, returning every end held (§8.2 (6))."""
         s = tx.state
-        if s.phase == "running":
-            s.phase = "done"
-            self.answer(tx, s.run, P.ok({"steps": len(s.plan)}))
-        else:
-            self.answer(tx, s.run, P.refused(f"step_failed:{s.failed}"))
+        s.phase = "done" if s.phase == "running" else "failed"
+        via = P.ep(s.run["via"])
+        held = {n: e for n, e in s.ends.items() if tx.owns(e)}
+        root = held.pop("root", None)
+        result = {"phase": s.phase, "failed": s.failed, "steps": {i: v["st"] for i, v in s.steps.items()},
+                  "left": {n: P.ref(e) for n, e in held.items()}}
+        if root is not None:
+            result["ep"] = P.ref(root)
+        if tx.owns(via):
+            for e in ([root] if root is not None else []) + list(held.values()):
+                tx.xfer(e, via)
+            s.ends = {}
+        self.answer(tx, s.run, P.ok(result))
         s.run = None

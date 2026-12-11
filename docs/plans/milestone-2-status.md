@@ -339,7 +339,7 @@ The SEL target (`sel-target.md`) was approved in principle with four corrections
   registry's `create`, `register`, `unregister`, `grantAdmin` answer a repeated call from the
   record — no second spawn or entry, and an end already transferred is named, not transferred.
 - **Registry** `members` and `unregister` (SEL5.2).
-- **Tests** (32 in all, every history conforming on the oracle):
+- **Tests** (37 in all after the review corrections, every history conforming on the oracle; the full suite passed 3 runs in a row on 2026-12-11):
   - `test_configurator_resumes_after_each_kind_of_failure`: the configurator's Worker killed with a
     step sent and unanswered, with its answer written and unread, and holding an end not yet
     given; the plan finishes with every executor and entry once, contracts checked;
@@ -349,6 +349,17 @@ The SEL target (`sel-target.md`) was approved in principle with four corrections
     killed while waiting for the model, while waiting for the Sandbox, and with the Sandbox's
     answer unread; each task completes, the command ran once;
   - the initialization policy cases in `test_provision_deliver_member_migrate_and_list`.
+
+**Review corrections (closing M2-B):**
+
+- the configurator returns Root's admin end and every end it still holds with its answer to
+  `run`, success or failure, and holds no authority afterwards (sel-target.md §8.2 (6));
+- a failure drains: no further step is sent, the answer waits for every sent step and reports
+  every step's status; nothing is undone (§8.2 (3));
+- programs declare public initialization parameters (`PARAMS`); overrides must be public and in
+  the policy, and end-shaped values are refused at any depth (§6.1; `tests/test_policy.py`);
+- restore rolls back retained logical state only, never external effects (§8.2 (5));
+- `test_engine_restart_during_configuration` and `test_a_failed_plan_drains_its_sent_steps`.
 
 Not in M2-B: tenant registries and their forwarding rule (sel-target.md §14.1, M2-E), schema'd
 service descriptions (M2-C), reconfiguration by a later definition (needs a diff of definitions;
