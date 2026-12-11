@@ -9,7 +9,8 @@ from entelia_std.tool import ToolService, ToolState
 class Echo(ToolService):
     type = "acme.echo"
     State = ToolState
-    EFFECTS = {"echo": "read"}
+    EFFECT = "read"
+    OPS = {"echo": "invoke"}
 
     def invoke(self, s: ToolState, job: dict) -> dict:
         text = job["req"].get("text")

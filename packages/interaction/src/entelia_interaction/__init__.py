@@ -22,7 +22,8 @@ class UserInteraction(ToolService):
 
     type = "std.ui"
     State = InteractionState
-    EFFECTS = {"ask": "interaction"}
+    EFFECT = "nonrepeatable"  # SEL10: the intent comes first; H_NR is vacuous (it invokes nothing)
+    OPS = {"ask": "local"}
 
     def serve(self, tx: Any, job: dict) -> None:
         if self.recorded(tx.state, job) is not None:

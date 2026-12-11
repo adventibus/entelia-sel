@@ -228,18 +228,36 @@ until then.
 ## 5. Tool [F: SEL4, SEL15]
 
 `record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`, never removed
-(T0); replies only from the record (T1). Effect classes (`EFFECTS`, per operation) [I, D8]:
+(T0); replies only from the record (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
+`EFFECT`, the most demanding of its operations', and every invocation runs under it. `OPS` names each
+operation `invoke` (an invocation of `F_T`) or `local` (a change of the service's own state that
+invokes nothing — narrowing, binding, asking a person — served by the subclass). Classes [I, D8]:
+
+| Tool | `EFFECT` | `local` ops |
+|---|---|---|
+| Model, acme echo | read | — |
+| Workspace | idempotent (writes, deletes; reads take the same class) | `narrow`, `derive` |
+| Auth | idempotent | `session`, `derive` |
+| MCP | deduplicated (`list` takes the same class) | — |
+| Sandbox | nonrepeatable | `bind` |
+| User Interaction | nonrepeatable (vacuous: it invokes nothing) | `ask` |
 
 - **read / idempotent:** invoked in the commit that reads the call; `done` and the reply in that
   commit.
 - **deduplicated:** as idempotent, with the idempotency key `sha256([type, via, key])`, fixed by the
   call; MCP `tools/call` carries it in `_meta.idempotencyKey`.
 - **non-repeatable** ($H_{\mathrm{NR}}$): a transition records `intent` with the right `x` it runs
-  under; a later commit under the same `x` invokes at most once (`runtime.once`) and records `done`.
-  Under any other right the open intent is answered `uncertain` and never invoked.
-- **scope / bind:** the service makes a new end across the caller's (`dup`), records its scope or
-  principal before any message can arrive on it, and replies with it, in one commit.
-- **interaction:** User Interaction (§9).
+  under; a later commit's computation under the same `x` invokes at most once and records `done`.
+  `runtime.once` marks the start **before** the invocation runs: a computation again under `x`
+  (a rejected commit, a concurrent one) gets the result, or — if the invocation raised or is still
+  running — `uncertain`, never a second start. No invocation starts once the activation is known to
+  have ended (`runtime.activation_live`). Under any other right the open intent is answered
+  `uncertain` and never invoked. **Not enforced:** the check before the call narrows, but does not
+  close, the window between the Engine revoking `x` and the Worker starting the call; H_NR item 3 is
+  a trusted Worker assumption with that race (sel-target.md §12, conformance statuses).
+- **local operations:** scope and bind make a new end across the caller's (`dup`), record its scope
+  or principal before any message can arrive on it, and reply with it, in one commit; `ask` is
+  User Interaction (§9).
 
 ## 6. Configured provisioning [F: SEL6]
 
@@ -288,7 +306,7 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
 
 - **Data:** `principal` (`u₀`), `session`, `alias`, `delegations` (`Del`: `[u, σ]`, σ ⊆
   {`task`, `respond`}), `requests` (key → `{op, by, digest, status, out, …}`), `conflicts`,
-  `prompts` (`{iota, question, answer, by}`), `refused`, `r` (`e⁺`), `scoped`, `children`, `target`.
+  `prompts` (`{iota, question, status, answer?, by?}`), `refused`, `r` (`e⁺`), `scoped`, `children`, `target`.
 - **Ingress (BoundAuthorized):** an input is committed only if its assertion verifies to `u`
   (`Auth(k) = (u, c)`), `Allow(u, session:<op>)`, and `u = u₀` or a recorded delegation `(u, σ)`
   has `op ∈ σ`. Otherwise only the `refused` count changes; the assertion is never committed.
@@ -303,9 +321,14 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
   and answers `task`.
 - **Prompts:** a `prompt` read through an end from `UI` is recorded with its channel ι. Its
   external identity is ι's name (`alloc.x.n.i`), never reused, restores included (CEM G3). A
-  `respond` names it; a response for a name not in the record (dropped by a restore) or already
-  answered is recorded `refused: unknown_prompt`. An accepted response is sent through ι with its
-  responder.
+  `respond` names it. A prompt is `pending` or `resolved` (with `answer` and `by`). A response to a
+  pending prompt resolves it, is sent through ι with its responder, and is answered with the
+  resolution; a response to a resolved prompt from an allowed responder (admitted for `respond`:
+  the principal or a delegate whose scope covers it, `A`) is answered with the recorded resolution
+  and changes nothing; a name not in the record (dropped by a restore) is `refused:
+  unknown_prompt`. A request not admitted is not committed (only counted), so anyone else learns
+  nothing. Observers (`Obs` ⊇ `A`: the same principals, through the gateway) see each prompt's
+  status and, once resolved, its resolution.
 - **Exposure:** the Worker hosting `U` binds `session.<id>` with the exposure credential under `U`'s
   current right (§1.1). `U` is exposed and never rests (K4).
 

@@ -159,7 +159,10 @@ class Gateway:
         if principal != x["principal"] and not (self.delegated(x, principal, "respond")
                                                 and self.allowed(principal, "respond")):
             return 200, {"prompts": [], **meta}
-        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "answered": p["answer"] is not None}
+        # Obs: the principal and the delegates allowed to respond (A ⊆ Obs); what they see is the
+        # committed record: the question, its status and, once resolved, the resolution (SEL10)
+        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
+                    **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}
                    for p in x["prompts"]]
         return 200, {"prompts": prompts, **meta}
 

@@ -51,6 +51,17 @@ def test_session_task_with_every_service(deployment):
     assert not str(prompts[0]["prompt"]).isdigit()  # its channel's name, not a position
     status, _ = answer(d, ALICE, sid, "r1", "yes")
     assert status == 202
+    resolved = {"ok": {"answer": "yes", "by": "alice"}}
+    assert d.done(ALICE, sid, "r1")["result"] == resolved
+
+    # SEL10: the prompt is resolved once; a responder in A answering again gets the recorded
+    # resolution and changes nothing; observers see its status and resolution
+    pid = prompts[0]["prompt"]
+    again = d.call("POST", f"/v1/sessions/{sid}/prompts/{pid}", ALICE, {"key": "r2", "answer": "no"})
+    assert again[0] == 202, again
+    assert d.done(ALICE, sid, "r2")["result"] == resolved
+    [seen] = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
+    assert seen["status"] == "resolved" and seen["answer"] == "yes" and seen["by"] == "alice", seen
 
     result = d.done(ALICE, sid, "t1")
     text = result["result"]["ok"]["text"]
@@ -187,7 +198,7 @@ def test_restore_shows_the_retained_state(deployment):
     r = d.request(ALICE, sid, "t1")
     assert r["status"] == "dispatched" and r["journal_length"] >= before, r
     prompts = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
-    assert prompts and not prompts[0]["answered"], prompts
+    assert prompts and prompts[0]["status"] == "pending", prompts
     assert len((d.dir / "sandbox.log").read_text().splitlines()) == 1  # not undone, not repeated
     answer(d, ALICE, sid, "r2", "after restore")
     assert "style: after restore" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
@@ -210,7 +221,7 @@ def test_stale_response_after_restore(deployment):
     assert [p["prompt"] for p in new] != [old], (new, old)
     d.call("POST", f"/v1/sessions/{sid}/prompts/{old}", ALICE, {"key": "stale", "answer": "stale"})
     assert d.done(ALICE, sid, "stale")["result"] == {"refused": "unknown_prompt"}
-    assert not d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["answered"]
+    assert d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["status"] == "pending"
     answer(d, ALICE, sid, "r1", "fresh")
     assert "style: fresh" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
 

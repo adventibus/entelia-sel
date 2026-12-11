@@ -27,7 +27,8 @@ class Model(ToolService):
 
     type = "std.model"
     State = ModelState
-    EFFECTS = {"infer": "read"}
+    EFFECT = "read"
+    OPS = {"infer": "invoke"}
     PARAMS = {"model": {"type": "string", "maxLength": 64}}
 
     def invoke(self, s: ModelState, job: dict) -> dict:

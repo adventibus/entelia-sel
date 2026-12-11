@@ -273,6 +273,11 @@ def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
     return None
 
 
+def resolution(prompt: dict) -> dict:
+    """A resolved prompt's recorded resolution: the answer and its responder."""
+    return P.ok({"answer": prompt["answer"], "by": prompt["by"]})
+
+
 def prompt_id(iota: P.Ref) -> str:
     """A prompt's external identity: the name of its channel ι, allocated once and never again,
     restores included (CEM G3), so no later prompt can take it."""
@@ -291,7 +296,7 @@ class SessionState(StdState):
     delegations: list = []  # [principal, scope]
     requests: dict = {}  # the ingress record, by the client's key
     conflicts: list = []
-    prompts: list = []  # {iota, question, answer, by?}
+    prompts: list = []  # {iota, question, status: pending|resolved, answer?, by?} (SEL10)
     refused: int = 0
 
 
@@ -332,10 +337,13 @@ class UserSession(Std):
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
         if op == "task" and isinstance(value.get("text"), str):
             s.requests[key] = {**entry, "text": value["text"], "status": "accepted"}
-        elif op == "respond" and prompt is not None and prompt["answer"] is None:
-            prompt.update(answer=value.get("answer"), by=u)
+        elif op == "respond" and prompt is not None and prompt["status"] == "pending":
+            prompt.update(status="resolved", answer=value.get("answer"), by=u)
             s.requests[key] = {**entry, "prompt": value["prompt"], "status": "accepted"}
-        elif op == "respond":  # not in the record (e.g. dropped by a restore), or already answered
+        elif op == "respond" and prompt is not None:  # SEL10: an allowed responder (admitted for
+            # respond, so in A) gets the recorded resolution, and nothing changes
+            s.requests[key] = {**entry, "status": "done", "out": resolution(prompt)}
+        elif op == "respond":  # not in the record (e.g. dropped by a restore)
             s.requests[key] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and isinstance(value.get("scope"), list) and value["scope"] \
@@ -348,7 +356,7 @@ class UserSession(Std):
 
     @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts))
     def take_prompt(self, c: Any, m: P.Prompt) -> None:
-        c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "answer": None})
+        c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "status": "pending"})
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         r = c.state.requests.get(call.get("request"))
@@ -369,8 +377,9 @@ class UserSession(Std):
             self.derive(tx, key, r)
         elif r["op"] == "task":
             self.dispatch(tx, key, r)
-        else:  # respond: the answer through ι, carrying the responder
-            r.update(status="done", out=P.ok())
+        else:  # respond: the answer through ι, carrying the responder; answered with the resolution
+            r.update(status="done", out=resolution(next(p for p in tx.state.prompts
+                                                         if prompt_id(p["iota"]) == r["prompt"])))
             prompt = next(p for p in tx.state.prompts if prompt_id(p["iota"]) == r["prompt"])
             iota = P.ep(prompt["iota"])
             if tx.owns(iota):

@@ -30,7 +30,7 @@ from typing import Any, Sequence
 
 from entelia.client import ExposureClient
 from entelia.codec import decode_typed
-from entelia.worker import Backoff, Worker, current
+from entelia.worker import ActivationOver, Backoff, Worker, current
 
 log = logging.getLogger("entelia_std")
 
@@ -85,17 +85,46 @@ def backend(kind: str, default: str) -> Any:
     return b
 
 
+class InvocationFailed(Exception):
+    """An invocation started and raised: its external effect is unknown."""
+
+
+_STARTED = object()
+
+
+def activation_live() -> None:
+    """Returns if the calling activation still holds its right, else raises the SDK's
+    ``ActivationOver``: an ended activation starts no invocation (H_NR 3)."""
+    ctx = current()
+    if ctx is not None and ctx.ended:
+        raise ActivationOver("the activation has ended: no invocation")
+
+
 def once(x: int, key: Any, invoke: Any) -> Any:
-    """``invoke()`` at most once for ``(x, key)``: a transition computed again under the same right,
-    in the same activation, sees the first result (H_NR). Entries go when the activation ends: a
-    later activation runs under another right, for which the intent is no longer invocable."""
+    """``invoke()`` at most once for ``(x, key)`` (H_NR 2). The start is marked before it runs, so a
+    computation of the same transition again under the same right — after a rejected commit, or
+    concurrently — never invokes a second time: it gets the result, or ``InvocationFailed`` if the
+    invocation raised or is still running. Entries go when the activation ends: a later activation
+    runs under another right, for which the intent is no longer invocable."""
     k = (x, json.dumps(key, sort_keys=True))
     with _lock:
-        if k in _invoked:
-            return _invoked[k]
-    result = invoke()
+        prior = _invoked.get(k)
+        if prior is None:
+            _invoked[k] = _STARTED
+    if prior is _STARTED or isinstance(prior, InvocationFailed):
+        raise prior if isinstance(prior, InvocationFailed) else InvocationFailed("already started")
+    if prior is not None:
+        return prior[0]
+    try:
+        result = invoke()
+    except Exception as e:  # noqa: BLE001 — any failure after the start leaves the effect unknown
+        failed = InvocationFailed(repr(e))
+        with _lock:
+            _invoked[k] = failed
+        raise failed from e
     with _lock:
-        return _invoked.setdefault(k, result)
+        _invoked[k] = (result,)
+    return result
 
 
 def _forget(x: int) -> None:

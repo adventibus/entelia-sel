@@ -22,7 +22,8 @@ class Auth(ToolService):
 
     type = "std.auth"
     State = AuthState
-    EFFECTS = {"session": "bind", "derive": "bind", "acquireCredential": "idempotent"}
+    EFFECT = "idempotent"
+    OPS = {"session": "local", "derive": "local", "acquireCredential": "invoke"}
 
     @staticmethod
     def principal(s: AuthState, via: P.Ref) -> str | None:
@@ -30,7 +31,7 @@ class Auth(ToolService):
 
     def serve(self, tx: Any, job: dict) -> None:
         req = job["req"]
-        if self.EFFECTS[req["op"]] != "bind" or self.recorded(tx.state, job) is not None:
+        if self.OPS[req["op"]] != "local" or self.recorded(tx.state, job) is not None:
             return super().serve(tx, job)
         via = P.ep(job["via"])
         if req["op"] == "session":

@@ -23,7 +23,8 @@ class Mcp(ToolService):
 
     type = "std.mcp"
     State = McpState
-    EFFECTS = {"list": "read", "invoke": "deduplicated"}
+    EFFECT = "deduplicated"  # tool calls carry the idempotency key; listing takes the same class
+    OPS = {"list": "invoke", "invoke": "invoke"}
 
     def invoke(self, s: McpState, job: dict) -> dict:
         req = job["req"]

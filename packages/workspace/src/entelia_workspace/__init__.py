@@ -26,8 +26,9 @@ class Workspace(ToolService):
 
     type = "std.workspace"
     State = WorkspaceState
-    EFFECTS = {"read": "read", "list": "read", "stat": "read", "attach": "read",
-               "write": "idempotent", "delete": "idempotent", "narrow": "scope", "derive": "scope"}
+    EFFECT = "idempotent"  # writes and deletes are idempotent; reads take the Tool's one class (SEL4)
+    OPS = {"read": "invoke", "list": "invoke", "stat": "invoke", "attach": "invoke", "write": "invoke",
+           "delete": "invoke", "narrow": "local", "derive": "local"}
     PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
 
     @staticmethod
@@ -36,7 +37,7 @@ class Workspace(ToolService):
 
     def serve(self, tx: Any, job: dict) -> None:
         req = job["req"]
-        if self.EFFECTS[req["op"]] != "scope" or self.recorded(tx.state, job) is not None:
+        if self.OPS[req["op"]] != "local" or self.recorded(tx.state, job) is not None:
             return super().serve(tx, job)
         s = self.scope(tx.state, job["via"])
         if s is None:

@@ -35,7 +35,8 @@ class Sandbox(ToolService):
 
     type = "std.sandbox"
     State = SandboxState
-    EFFECTS = {"run": "nonrepeatable", "bind": "bind"}
+    EFFECT = "nonrepeatable"
+    OPS = {"run": "invoke", "bind": "local"}
 
     def serve(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state

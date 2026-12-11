@@ -57,8 +57,8 @@ is a User executor of that session and principal before using it (§3).
 | `GET /v1/sessions/{id}` → `{ready}` | ready once `U` is exposed and its data shows the session accepted |
 | `POST /v1/sessions/{id}/requests` `{key, op, …}` → `202` | submits `{op, key, assertion, …}` to `session.<id>`; the key is the client's (I2) |
 | `GET /v1/sessions/{id}/requests/{key}` → `{status: accepted|dispatched|done|conflict|unknown, result?}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user |
-| `GET /v1/sessions/{id}/prompts` → `[{iota, question}]` | User Interaction prompts addressed to the user, from `U`'s outbox |
-| `POST /v1/sessions/{id}/prompts/{iota}` `{key, answer}` | a `respond` request to `U` |
+| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts addressed to the user, from `U`'s record: `pending`, or `resolved` with its resolution |
+| `POST /v1/sessions/{id}/prompts/{iota}` `{key, answer}` | a `respond` request to `U`; its result is the prompt's resolution (the recorded one if it was already resolved) |
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,
