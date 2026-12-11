@@ -42,7 +42,6 @@ from typing import Any
 
 from entelia import Endpoint, Idle, handle, on_input, transition
 from entelia import initial as initial_predicate
-from entelia.packages import program
 from entelia_std import authz
 from entelia_std import protocol as P
 from entelia_std.base import Std, StdState, free, json_input
@@ -236,16 +235,15 @@ class SessionProvider(Std):
                 moved.append(P.ep(p["ends"][name]))
             else:
                 if kind == "session":  # its parent is U: U keeps the spawn end, the table a new end
-                    t = program(svc["type"])  # another package's type, by name (platform-design.md §3.2)
-                    children[name] = tx.spawn(t, lambda ends, t=t: t().initial(parent=P.ref(ends.spawn)))
+                    # another package's type, by name, from its descriptor (worker-package.md §5)
+                    children[name] = tx.spawn(svc["type"], lambda ends: {"parent": P.ref(ends.spawn)})
                     f = tx.dup(children[name])
                 else:
                     f = tx.dup(s.grants[svc["grant"]])
                 table.append([name, P.ref(f), "dup"])
                 moved.append(f)
         desc = {n: s.descriptions[n] for n, _, _ in table if n in s.descriptions}
-        registry = program("std.registry")
-        q_r = tx.spawn(registry, lambda ends: registry().initial(D=table, desc=desc, admins=[P.ref(ends.spawn)]))
+        q_r = tx.spawn("std.registry", lambda ends: {"D": table, "desc": desc, "admins": [P.ref(ends.spawn)]})
         for e in moved:
             tx.xfer(e, q_r)
         q_u = tx.spawn(UserSession, SessionState(principal=principal, session=sid, alias=f"session.{sid}",
@@ -391,9 +389,8 @@ class UserSession(Std):
         derived scoped ends — and the task, in one commit."""
         f = tx.dup(tx.state.r)
         tools = {n: P.ep(e) for n, e in (r.pop("ends", None) or {}).items() if e is not None and tx.owns(P.ep(e))}
-        target = program(tx.state.target["type"])
-        q_a = tx.spawn(target, target().initial(env=P.endpoint_env(P.ref(f)),
-                                                tools={n: P.ref(e) for n, e in tools.items()}))
+        q_a = tx.spawn(tx.state.target["type"], {"env": P.endpoint_env(P.ref(f)),
+                                                 "tools": {n: P.ref(e) for n, e in tools.items()}})
         tx.xfer(f, q_a)
         for e in tools.values():
             tx.xfer(e, q_a)

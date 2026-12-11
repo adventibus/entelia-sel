@@ -19,6 +19,13 @@ Each service becomes a step ``create`` on Root (``create:<name>``): ``init`` as 
 ``"$self"`` and ``"$grant:<entry>"`` for the registry's ``create`` (Core C11.1), ``move`` and
 ``description``. A service runs after every service its ``"$grant:"`` placeholders name. Parameter
 values are checked against their schemas (``entelia_core.policy``) before anything is sent.
+
+``diagnose(plan)`` reads the installed packages' manifests (never their code) for the program
+types the plan names — the services' types, every ``type`` in their inits (what they create:
+``std.sandbox``, ``std.agent``, …) and the bootstrap's — and reports types not known here and
+interfaces none of them provides. It is a diagnostic only (worker-package.md §4): a type may be
+installed on another machine, and an interface may be served by an executor outside the plan,
+reached through an existing registry, a provider or an end delivered later. Nothing is refused for it.
 """
 
 from __future__ import annotations
@@ -28,7 +35,11 @@ from typing import Any
 
 import yaml
 
+from entelia import packages
+
 from . import policy
+
+BOOTSTRAP_TYPES = ["std.admin", "std.registry", "std.configurator"]
 
 
 class DefinitionError(Exception):
@@ -103,6 +114,35 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
         done.add(name)
         pending.remove(name)
     return plan
+
+
+def types(plan: list[dict]) -> list[str]:
+    """The program types a plan composes: each created type and every ``type`` its init names."""
+    found: list[str] = list(BOOTSTRAP_TYPES)
+
+    def walk(v: Any) -> None:
+        if isinstance(v, dict):
+            if isinstance(v.get("type"), str):
+                found.append(v["type"])
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    for step in plan:
+        found.append(step["req"]["type"])
+        walk(step["req"]["init"])
+    return sorted(set(found))
+
+
+def diagnose(plan: list[dict]) -> list[str]:
+    """Notes on the plan's types from the manifests known here; never a refusal."""
+    t = types(plan)
+    notes = [f"type {x} is not known here (installed elsewhere?)" for x in packages.unknown(t)]
+    notes += [f"{i}, required by {', '.join(ts)}, is provided by no type of the plan: it must come from "
+              "outside it (an existing registry, a provider, a later delivery)" for i, ts in packages.unmet(t).items()]
+    return notes
 
 
 def load(path: str | Path, given: dict[str, Any] | None = None) -> list[dict]:

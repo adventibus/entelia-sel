@@ -1,0 +1,76 @@
+{
+ "params": {
+  "alias": {
+   "type": "string"
+  },
+  "children": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "conflicts": {
+   "type": "array"
+  },
+  "delegations": {
+   "type": "array"
+  },
+  "principal": {
+   "type": "string"
+  },
+  "prompts": {
+   "type": "array"
+  },
+  "r": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "refused": {
+   "type": "integer"
+  },
+  "requests": {
+   "type": "object"
+  },
+  "scoped": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "session": {
+   "type": "string"
+  },
+  "target": {
+   "type": "object"
+  }
+ },
+ "public": {},
+ "state": {
+  "alias": "",
+  "calls": [],
+  "children": {},
+  "conflicts": [],
+  "ctr": 0,
+  "delegations": [],
+  "env": null,
+  "member": null,
+  "principal": "",
+  "prompts": [],
+  "r": null,
+  "refused": 0,
+  "requests": {},
+  "scoped": {},
+  "session": "",
+  "target": {
+   "type": "std.agent"
+  },
+  "work": []
+ },
+ "type": "std.session"
+}

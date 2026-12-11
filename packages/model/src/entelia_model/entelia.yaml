@@ -1,9 +1,10 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: entelia/model, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
+interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.model, entrypoint: "entelia_model:Model"}
+  - {type: std.model, entrypoint: "entelia_model:Model", init: init/std.model.json}
 provides: [model/v1]
 requires: []
 permissions: [network, credentials]  # requested, not granted

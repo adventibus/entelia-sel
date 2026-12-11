@@ -393,6 +393,32 @@ the storage backends); the Sandbox is still a per-run copy (M2-D); backends are 
 not per resource (a resource → backend map when a Worker needs two storage backends); the
 Formal conformance pass is next.
 
+## 2026-12-11 — Worker packages (entelia `feature/worker-package`)
+
+The packaging contract is the platform's: `entelia/docs/spec/worker-package.md`, realized by the
+Python SDK. SEL supplies standard worker packages and has no packaging of its own.
+
+- **Physical, not logical.** `kind: WorkerPackage`. Installing or running a Worker creates,
+  registers or connects nothing; composition is ordinary execution.
+- **Metadata, initialization, implementation apart.** A Worker loads only the code it hosts. Every
+  standard type except `std.sessions` ships an initialization descriptor (`init/<type>.json`,
+  `scripts/descriptors.py`), verified against its code (`tests/test_descriptors.py`). Registry,
+  Provider, Session Provider and `U` create types by name from descriptors (`tx.spawn("type", …)`):
+  the same two steps as before, InitLinked as before.
+- **Logical dependencies are diagnostics.** `provides`/`requires` per type; `definitions.diagnose`
+  reports, never refuses.
+- **Manifests:** `compatibility: {api: v1, sdk}`, `interop: {sel: v1}`.
+- **Acceptance** (`test_a_worker_package_is_composed_into_a_non_root_registry_by_ordinary_executions`):
+  only the acme pool has acme's code; the others know it by a metadata-only copy
+  (`ENTELIA_CATALOG`). The Admin User has Root create a registry provider. It provisions a registry,
+  whose admin end comes back by handover. That registry creates `acme.echo` on a Worker without acme's
+  code. The admin discovers it by description and name, and calls it. acme's Worker is killed and
+  replaced, and the same executor continues its record.
+- Requires the SDK of entelia `feature/worker-package`.
+
+Not done (worker-package.md §10): catalog, installer, retention, signed bundles, per-package
+environments, per-Worker execution rights, configuration definitions shipped in packages.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

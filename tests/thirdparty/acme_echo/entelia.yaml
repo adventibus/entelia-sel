@@ -1,9 +1,10 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: acme/echo, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}
+interop: {sel: v1}
 programs:
-  - {type: acme.echo, entrypoint: "acme_echo:Echo"}
+  - {type: acme.echo, entrypoint: "acme_echo:Echo", init: init/acme.echo.json}
 provides: [echo/v1]
 requires: []
 permissions: []

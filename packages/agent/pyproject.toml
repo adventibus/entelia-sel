@@ -1,7 +1,7 @@
 [project]
 name = "entelia-agent"
 version = "0.1.0"
-description = "Entelia executor package entelia/agent (manifest: src/entelia_agent/entelia.yaml)."
+description = "Entelia worker package entelia/agent (manifest: src/entelia_agent/entelia.yaml)."
 requires-python = ">=3.11"
 dependencies = ["entelia-std"]
 

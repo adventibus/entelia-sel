@@ -31,8 +31,9 @@ EXPECTED = {
 def test_the_installed_packages_are_found_by_their_entry_points():
     found = packages.installed()
     assert {n: set(p.programs) for n, p in found.items()} == EXPECTED
-    for p in found.values():  # every required interface is provided by an installed package
-        assert set(p.requires) <= {i for q in found.values() for i in q.provides}, p.name
+    # the standard types together leave no interface to others: a property of this set, reported by
+    # the diagnostic, never required of a Worker's environment (worker-package.md §4)
+    assert packages.unmet([t for p in found.values() for t in p.programs]) == {}
     # the pools of the tests are disjoint and cover every installed package
     pooled = [n for names in POOLS.values() for n in names]
     assert sorted(pooled) == sorted(found) and len(pooled) == len(set(pooled))
@@ -48,12 +49,12 @@ def test_a_worker_hosts_only_the_packages_it_is_given():
 
 
 def test_no_program_list_and_no_imports_between_packages():
-    """The shared library names no program, and a package imports no other package: they refer to
-    each other's types by name (``entelia.packages.program``)."""
+    """The shared library names no program, and a package imports no other package: they create
+    each other's types by name, from their descriptors (worker-package.md §5)."""
     import entelia_std
     assert not hasattr(entelia_std, "PROGRAMS")
     modules = {f"entelia_{d.name}" for d in (REPO / "packages").iterdir() if d.is_dir()}
-    for path in [*(REPO / "sel" / "src").rglob("*.py"), *(REPO / "packages").rglob("*.py")]:
+    for path in [*(REPO / "std" / "src").rglob("*.py"), *(REPO / "packages").rglob("*.py")]:
         own = next((m for m in modules if m in path.parts), None)
         for node in ast.walk(ast.parse(path.read_text())):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else \

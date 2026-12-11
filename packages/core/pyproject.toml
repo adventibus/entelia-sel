@@ -1,7 +1,7 @@
 [project]
 name = "entelia-core"
 version = "0.1.0"
-description = "Entelia executor package entelia/core (manifest: src/entelia_core/entelia.yaml)."
+description = "Entelia worker package entelia/core (manifest: src/entelia_core/entelia.yaml)."
 requires-python = ">=3.11"
 dependencies = ["entelia-std", "pyyaml>=6"]
 

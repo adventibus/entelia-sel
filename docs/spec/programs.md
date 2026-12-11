@@ -8,16 +8,22 @@ Security obligations: [`security.md`](security.md). User-facing integration:
 
 Labels: **[F]** formal (cited, never restated as a new rule), **[I]** implementation choice.
 
-## 1. Package architecture [I, D1; packages: platform-design.md §3]
+## 1. Package architecture [I, D1; worker packages: entelia docs/spec/worker-package.md]
 
-The programs are **executor packages** in `packages/<name>/`, each an independently built Python
+The programs are **worker packages** in `packages/<name>/`, each an independently built Python
 distribution `entelia-<name>` with a manifest `src/entelia_<name>/entelia.yaml` and one entry point
-per program type in the group `entelia.programs`. They share one library, `entelia-sel`
-(`sel/`), which depends only on the SDK distribution `entelia` (its Program API over the
+per program type in the group `entelia.programs`, and, for every type whose initial states its
+parameters describe exactly, an initialization descriptor `init/<type>.json` (written by
+`scripts/descriptors.py`, verified against the code by `tests/test_descriptors.py`). They share one
+library, `entelia-std` (`std/`), which depends only on the SDK distribution `entelia` (its Program API over the
 Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`, `wire`, the clients). Nothing
 lists the programs: the SDK's loader (`entelia.packages`, sdk.md §9) finds what the environment's distributions
 declare. A package imports no other package; it creates another package's type by name
-(`packages.program("std.registry")`), which needs that package *installed*, not hosted. Nothing
+(`tx.spawn("std.registry", params)`), from that type's descriptor: the other package need only be
+known by its metadata. `std.sessions` has no descriptor (its configuration is checked by an initial
+predicate of its own), so it is created where `entelia-session` is installed. Manifests declare
+`compatibility: {api, sdk}`, `interop: {sel: v1}` and, per type, `provides`/`requires`; a
+definition's `requires` are diagnosed (`definitions.diagnose`), never enforced. Nothing
 here knows a Worker identity, a physical placement or `entelia-app`. The SDK contains no SEL
 concept; everything below is ordinary programs.
 
@@ -36,7 +42,7 @@ concept; everything below is ordinary programs.
 | `entelia-std` module (shared by every standard executor) | Content | Formal |
 |---|---|---|
 | `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests | C6.1, SEL3, SEL5.4 |
+| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests; `Std.descriptor()` (a type's initialization descriptor: parameters, public parameters `PARAMS`, default state) and `init_info(type)` (what a creator needs, without the type's code when it has a descriptor) | C6.1, SEL3, SEL5.4, SEL6 |
 | `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
 | `entelia_std.authz` | external authorization: identity (`Auth(k)`) and policy (`Allow`, deny by default) backend interfaces, local implementations | SEL2 |
 | `entelia_std.credentials` | credential mediation: the credential store interface (issue ι, resolve at the using service), the local vault | SEL9, H_cred |

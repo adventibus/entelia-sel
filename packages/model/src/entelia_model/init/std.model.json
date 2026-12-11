@@ -1,0 +1,29 @@
+{
+ "params": {
+  "model": {
+   "type": "string"
+  },
+  "record": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  }
+ },
+ "public": {
+  "model": {
+   "maxLength": 64,
+   "type": "string"
+  }
+ },
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "member": null,
+  "model": "echo",
+  "record": [],
+  "work": []
+ },
+ "type": "std.model"
+}

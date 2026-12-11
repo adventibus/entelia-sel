@@ -13,6 +13,17 @@ A standard program is a declared ``Program`` (``entelia.declarative``) whose sta
   reused on any channel, restores included (the counter is committed with the writes it numbers);
 - **work**: a transition takes the head of ``work`` and answers it or gives it to ``serve``.
 
+**Initialization** (worker-package.md §5): a standard type's initialization parameters are its
+state's fields except the internal ones (``ctr``, ``calls``, ``work``, ``member``; ``env`` only
+for a program with ``uses_env``), each with the schema its codec gives (``env``: exactly the
+RegistryRef forms). Its initial state is the default state with the given fields. For a type with
+no initial predicate beyond ``Std``'s, every state so built from schema-valid parameters is
+initial: work and calls are empty, ``ctr`` is 0, and the environment is well formed. So its
+package ships a descriptor (``descriptor()``), and a creator needs only that, never its code.
+A type with an initial predicate of its own (the Session Provider's configuration) has none and
+is created where its code is installed. ``init_info(type)`` answers what a creator needs either
+way.
+
 A program's own transitions come before these (the SDK's rule order: subclass first); those that
 must wait for the queued work say so with ``free``. Handlers only change the state; every write is
 in a transition.
@@ -23,7 +34,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from entelia import Idle, Program, State, handle, invariant, transition
+from entelia import Idle, Program, State, handle, initialization, invariant, packages, transition
 from entelia import initial as initial_predicate
 from entelia.errors import ProgramError
 from entelia.program import NOT_DECODED
@@ -31,6 +42,12 @@ from entelia.program import NOT_DECODED
 from . import protocol as P
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
+INTERNAL = ("ctr", "calls", "work", "member")  # never an initialization parameter
+ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [P.SELF]},
+                        {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
+                         "required": ["endpoint"], "additionalProperties": False},
+                        {"type": "object", "properties": {"pending": {"type": "endpoint"}},
+                         "required": ["pending"], "additionalProperties": False}]}
 
 
 class StdState(State):
@@ -66,6 +83,22 @@ class Std(Program[StdState]):
     # The public initialization parameters: the fields a provider's policy may let a caller set,
     # each with its schema (entelia_core.policy). Internal and authority fields are never here.
     PARAMS: dict[str, dict] = {}
+
+    @classmethod
+    def descriptor(cls) -> dict | None:
+        """The type's initialization descriptor, or ``None`` if its initial states are not exactly
+        those its parameters build (an initial predicate of its own)."""
+        prog = cls()
+        if [n for n in prog._initials if n != "no_work_yet"] or [n for n in prog._invariants if n != "valid"]:
+            return None
+        params = {k: v for k, v in cls.State.field_schemas().items() if k not in INTERNAL}
+        if cls.uses_env:
+            params["env"] = ENV_SCHEMA
+        else:
+            params.pop("env")
+        d = initialization.describe(cls, params)
+        d["public"] = dict(cls.PARAMS)  # what a provisioning policy may let a requester choose
+        return d
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)
@@ -187,3 +220,15 @@ def _call_of(c: Any, m: P.Reply) -> dict | None:
     """The outstanding call a reply read through ``c.via`` answers."""
     via = P.ref(c.via)
     return next((k for k in c.state.calls if k["via"] == via and k["key"] == m.key), None)
+
+
+def init_info(type_: str) -> dict:
+    """What a creator needs of a type, without its code when it has a descriptor:
+    ``{"params": [field…], "public": {field: schema}, "env": bool}``. ``PackageError`` or
+    ``InitError`` if the type is unknown here or cannot be initialized here."""
+    d = packages.descriptor(type_)
+    if d is not None:
+        return {"params": sorted(d["params"]), "public": d.get("public", {}), "env": "env" in d["params"]}
+    cls = packages.program(type_)  # programmatic: its code must be installed here
+    return {"params": sorted(set(cls.State.field_schemas()) - set(INTERNAL)), "public": dict(getattr(cls, "PARAMS", {})),
+            "env": bool(getattr(cls, "uses_env", False))}

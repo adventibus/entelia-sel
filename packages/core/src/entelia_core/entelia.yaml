@@ -1,13 +1,14 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: entelia/core, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
+interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.registry, entrypoint: "entelia_core.registry:Registry"}
-  - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider"}
-  - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser"}
-  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator"}
-provides: [registry/v1, provider/v1, admin/v1, configurator/v1]
+  - {type: std.registry, entrypoint: "entelia_core.registry:Registry", init: init/std.registry.json, provides: [registry/v1]}
+  - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider", init: init/std.provider.json, provides: [provider/v1]}
+  - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser", init: init/std.admin.json, provides: [admin/v1]}
+  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, provides: [configurator/v1]}
+provides: []  # per program above
 requires: []
 permissions: []  # requested, not granted
 runtime: {language: python, worker: "entelia_std.runtime:serve"}

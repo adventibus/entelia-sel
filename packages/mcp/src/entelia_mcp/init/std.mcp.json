@@ -1,0 +1,28 @@
+{
+ "params": {
+  "record": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "resource": {
+   "type": "string"
+  },
+  "server": {
+   "type": "string"
+  }
+ },
+ "public": {},
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "member": null,
+  "record": [],
+  "resource": "mcp",
+  "server": "",
+  "work": []
+ },
+ "type": "std.mcp"
+}

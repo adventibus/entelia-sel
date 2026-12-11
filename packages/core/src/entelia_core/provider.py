@@ -2,8 +2,8 @@
 docs/plans/sel-target.md §6.1, §8.2).
 
 ``prov(type, def)`` through any end, admitted by ``Ok``: ``type`` has a policy here and is
-installed, and ``def`` sets only fields the policy's ``overrides`` allow **and** the program declares
-public (``PARAMS``), each valid under both schemas, with no end token and nothing shaped like an end
+known here (its descriptor, or its code), and ``def`` sets only fields the policy's ``overrides`` allow **and** the program declares
+public (its descriptor's ``public``, from ``PARAMS``), each valid under both schemas, with no end token and nothing shaped like an end
 (``entelia_core.policy``). One commit spawns the child in the policy's template with
 those fields, and hands the requester a new end ``g`` toward it. The template names the child's
 initial ends ``N = (ē, f⃗, h)`` by object tokens, never the caller:
@@ -29,11 +29,21 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint
-from entelia.packages import installed_type
+from entelia import packages
+from entelia.initialization import InitError
+from entelia_std.base import init_info
 from entelia_std import protocol as P
 from entelia_std.base import Std, StdState, keep, repeated
 
 from entelia_core import policy
+
+def info_of(type_: str) -> dict | None:
+    """``init_info`` of a type known here, or ``None``."""
+    try:
+        return init_info(type_)
+    except (InitError, packages.PackageError):
+        return None
+
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of the state is checked
 
@@ -54,17 +64,20 @@ class ConfiguredProvider(Std):
         if req["op"] != "prov":
             return "unknown_op"
         pol = c.state.policies.get(req.get("type")) if isinstance(req.get("type"), str) else None
-        program = installed_type(req["type"]) if pol is not None else None
-        if program is None:
-            return "not_allowed"  # Ok
-        return policy.refusal(req.get("def"), pol, getattr(program, "PARAMS", {}))
+        info = info_of(req["type"]) if pol is not None else None
+        if info is None:
+            return "not_allowed"  # Ok: a policy for a type known here
+        return policy.refusal(req.get("def"), pol, info["public"])
 
     def serve(self, tx: Any, job: dict) -> None:
         s = tx.state
         if repeated(tx, job, s.record):
             return
         req = job["req"]
-        pol, program = s.policies[req["type"]], installed_type(req["type"])
+        type_ = req["type"]
+        pol, info = s.policies[type_], info_of(type_)
+        if info is None:  # a type not known here
+            return self.settle(tx, job, P.refused("bad_init"))
         template = pol.get("init") or {}
         wanted = policy.tokens(template)
         grants = sorted(t[len("grant:"):] for t in wanted if t.startswith("grant:"))
@@ -72,10 +85,9 @@ class ConfiguredProvider(Std):
                 not all(n in s.grants and tx.owns(s.grants[n]) for n in grants):
             return self.settle(tx, job, P.refused("not_granted"))  # the provider's own configuration
         fields = {**template, **req["def"]}
-        try:  # the child's initial state must be one of its program's (checked again in the commit)
-            child = program()
-            child.initial_state(child.initial(**policy.fill(fields, {t: PROBE for t in wanted})))
-        except Exception:  # noqa: BLE001
+        try:  # the child's initial state, from its descriptor or its code (worker-package.md §5)
+            packages.initial_payload(type_, policy.fill(fields, {t: PROBE for t in wanted}))
+        except (InitError, packages.PackageError):
             return self.settle(tx, job, P.refused("bad_init"))
         via = P.ep(job["via"])
         if not tx.owns(via):
@@ -85,11 +97,11 @@ class ConfiguredProvider(Std):
         def child_state(ends: Any) -> Any:
             h = P.ref(ends.links[0])
             init = policy.fill(fields, {**given, "self": P.ref(ends.spawn), "handover": h})
-            if program.uses_env:
+            if info["env"]:  # it takes an environment: Pending(h) (E3)
                 init = {**init, "env": P.pending_env(h)}
-            return program().initial(**init)
+            return init
 
-        q, (g,) = tx.spawn(program, child_state, links=1)
+        q, (g,) = tx.spawn(type_, child_state, links=1)
         for f in given.values():
             tx.xfer(P.ep(f), q)
         tx.xfer(g, via)

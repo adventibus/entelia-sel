@@ -1,0 +1,54 @@
+{
+ "params": {
+  "ends": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "failed": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "phase": {
+   "type": "string"
+  },
+  "plan": {
+   "type": "array"
+  },
+  "run": {
+   "anyOf": [
+    {
+     "type": "object"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "steps": {
+   "type": "object"
+  }
+ },
+ "public": {},
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "ends": {},
+  "env": null,
+  "failed": null,
+  "member": null,
+  "phase": "idle",
+  "plan": [],
+  "run": null,
+  "steps": {},
+  "work": []
+ },
+ "type": "std.configurator"
+}

@@ -1,0 +1,34 @@
+{
+ "params": {
+  "admins": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  },
+  "bound": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  },
+  "record": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  }
+ },
+ "public": {},
+ "state": {
+  "admins": [],
+  "bound": [],
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "member": null,
+  "record": [],
+  "work": []
+ },
+ "type": "std.auth"
+}

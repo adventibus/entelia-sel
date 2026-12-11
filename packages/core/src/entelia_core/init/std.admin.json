@@ -1,0 +1,28 @@
+{
+ "params": {
+  "ends": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "pending": {
+   "type": "object"
+  },
+  "results": {
+   "type": "object"
+  }
+ },
+ "public": {},
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "ends": {},
+  "env": null,
+  "member": null,
+  "pending": {},
+  "results": {},
+  "work": []
+ },
+ "type": "std.admin"
+}

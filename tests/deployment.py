@@ -29,7 +29,7 @@ POOLS = {
 }
 # other layouts a test may start instead (the Agent alone: its Worker can fail on its own)
 SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
-THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: installed on every Worker, hosted by its own pool
+THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: its code only in its own pool's environment
 
 from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
@@ -68,6 +68,26 @@ class Deployment:
     gateway_url: str
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
     logs: list[Path] = field(default_factory=list)
+    admin_token: str = ""
+
+    def worker_env(self, pool: str) -> dict:
+        """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
+        package by its metadata only (a copy of its manifest and descriptor, ENTELIA_CATALOG)."""
+        if pool in THIRD_PARTY:
+            return {**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"}
+        return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
+
+    def admin(self, key: str, to: str, req: dict, give: str | None = None, timeout: float = 60.0) -> dict:
+        """One keyed call by the Admin User through its end ``to``; its answer."""
+        h = {"Authorization": f"Bearer {self.admin_token}"}
+        c = {"op": "call", "key": key, "to": to, "req": req, **({"give": give} if give else {})}
+        httpx.post(f"{self.server.url}/v1/external/admin/inputs", headers=h,
+                   json={"input": base64.b64encode(json.dumps(c).encode()).decode()}).raise_for_status()
+
+        def answer():
+            data = httpx.get(f"{self.server.url}/v1/external/admin/data", headers=h).json()["data"]
+            return state_of(data)[1]["results"].get(key)
+        return until(answer, timeout, f"admin {key}")
 
     def start_worker(self, name: str, pool: str) -> None:
         """A Worker of ``pool``: it hosts that pool's packages only (``entelia-worker --packages``)."""
@@ -77,7 +97,7 @@ class Deployment:
         self.workers[name] = subprocess.Popen(
             [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
              str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log,
-            env={**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"})  # fixtures; a third party's package
+            env=self.worker_env(pool))
 
     def start_pools(self, generation: int = 1) -> None:
         for pool in POOLS:
@@ -204,7 +224,9 @@ def deployment(request, start_server, tmp_path: Path):
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server()
     threading.Thread(target=http.serve_forever, daemon=True).start()
-    dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
+    dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
+    catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
+    shutil.copytree(HERE / "thirdparty" / "acme_echo", catalog, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
     dep.start_pools()
     # the operator starts the configurator on the standard definition, from M0 = {u, Root}
     # a test may change the definition as an operator would (``@pytest.mark.definition(change, params)``)
@@ -216,7 +238,7 @@ def deployment(request, start_server, tmp_path: Path):
         definition = d / "definition.yaml"
         definition.write_text(yaml.safe_dump(doc))
         spec.update(marker.args[1] if len(marker.args) > 1 else {})
-    configure(server, gw.alias_token("admin"), load(definition, spec))
+    configure(server, dep.admin_token, load(definition, spec))
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

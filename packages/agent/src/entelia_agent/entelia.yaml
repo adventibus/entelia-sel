@@ -1,9 +1,10 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: entelia/agent, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
+interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.agent, entrypoint: "entelia_agent:Agent"}
+  - {type: std.agent, entrypoint: "entelia_agent:Agent", init: init/std.agent.json}
 provides: [agent/v1]
 requires: [registry/v1, model/v1]
 permissions: []  # requested, not granted

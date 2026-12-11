@@ -1,0 +1,31 @@
+{
+ "params": {
+  "record": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "ws": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  }
+ },
+ "public": {},
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "member": null,
+  "record": [],
+  "work": [],
+  "ws": null
+ },
+ "type": "std.sandbox"
+}

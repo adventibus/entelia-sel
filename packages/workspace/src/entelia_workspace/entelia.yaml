@@ -1,9 +1,10 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: entelia/workspace, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
+interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.workspace, entrypoint: "entelia_workspace:Workspace"}
+  - {type: std.workspace, entrypoint: "entelia_workspace:Workspace", init: init/std.workspace.json}
 provides: [workspace/v1]
 requires: []
 permissions: [storage]  # requested, not granted

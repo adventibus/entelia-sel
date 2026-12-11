@@ -53,9 +53,18 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, handle, transition
-from entelia.packages import installed_type
+from entelia import packages
+from entelia.initialization import InitError
 from entelia_std import protocol as P
 from entelia_std.base import Std, StdState, keep, repeated
+
+def known(type_: Any) -> bool:
+    """A program type some package known here has (its code need not be installed here)."""
+    try:
+        return isinstance(type_, str) and packages.spec(type_) is not None
+    except packages.PackageError:
+        return False
+
 
 SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
 RECORDED = ("register", "unregister", "grantAdmin", "create")  # effectful: kept in the keyed record
@@ -216,25 +225,24 @@ class Registry(Std):
 
     def create(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
-        name, program, init = req.get("name"), installed_type(req.get("type")), req.get("init", {})
+        name, type_, init = req.get("name"), req.get("type"), req.get("init", {})
         move = req.get("move", [])
-        if not isinstance(name, str) or self.entry(s, name) is not None or program is None \
+        if not isinstance(name, str) or self.entry(s, name) is not None or not known(type_) \
                 or not isinstance(init, dict) or not isinstance(move, list):
             return self.settle(tx, job, P.refused("bad_create"))
         wanted = sorted(_placeholders(init))
         entries = {n: self.entry(s, n) for n in wanted}
         if any(e is None or not tx.owns(P.ep(e[1])) for e in entries.values()) or not set(move) <= set(wanted):
             return self.settle(tx, job, P.refused("bad_grant"))
-        try:  # the child's initial state must be one of its program's (checked again in the commit)
-            child = program()
-            child.initial_state(child.initial(**_subst(init, {n: SELF_PLACEHOLDER for n in wanted}, SELF_PLACEHOLDER)))
-        except Exception:  # noqa: BLE001
+        try:  # the child's initial state, from its descriptor or its code (worker-package.md §5)
+            packages.initial_payload(type_, _subst(init, {n: SELF_PLACEHOLDER for n in wanted}, SELF_PLACEHOLDER))
+        except (InitError, packages.PackageError):
             return self.settle(tx, job, P.refused("bad_init"))
         via = P.ep(job["via"])
         if not tx.owns(via):
             return
         given = {n: entries[n][1] if n in move else P.ref(tx.dup(P.ep(entries[n][1]))) for n in wanted}
-        q = tx.spawn(program, lambda ends: program().initial(**_subst(init, given, P.ref(ends.spawn))))
+        q = tx.spawn(type_, lambda ends: _subst(init, given, P.ref(ends.spawn)))  # InitLinked: its own ends
         for g in given.values():
             tx.xfer(P.ep(g), q)
         self.settle(tx, job, P.ok())

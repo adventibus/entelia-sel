@@ -1,0 +1,35 @@
+{
+ "params": {
+  "grants": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "made": {
+   "type": "integer"
+  },
+  "policies": {
+   "type": "object"
+  },
+  "record": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  }
+ },
+ "public": {},
+ "state": {
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "grants": {},
+  "made": 0,
+  "member": null,
+  "policies": {},
+  "record": [],
+  "work": []
+ },
+ "type": "std.provider"
+}

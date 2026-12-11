@@ -1,0 +1,97 @@
+{
+ "params": {
+  "action": {
+   "anyOf": [
+    {
+     "type": "object"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "env": {
+   "anyOf": [
+    {
+     "type": "null"
+    },
+    {
+     "enum": [
+      {
+       "self": true
+      }
+     ]
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "endpoint": {
+       "type": "endpoint"
+      }
+     },
+     "required": [
+      "endpoint"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "pending": {
+       "type": "endpoint"
+      }
+     },
+     "required": [
+      "pending"
+     ],
+     "type": "object"
+    }
+   ]
+  },
+  "result": {},
+  "task": {
+   "anyOf": [
+    {
+     "type": "object"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "tools": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "transcript": {
+   "type": "array"
+  },
+  "waiting": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  }
+ },
+ "public": {},
+ "state": {
+  "action": null,
+  "calls": [],
+  "ctr": 0,
+  "env": null,
+  "member": null,
+  "result": null,
+  "task": null,
+  "tools": {},
+  "transcript": [],
+  "waiting": null,
+  "work": []
+ },
+ "type": "std.agent"
+}

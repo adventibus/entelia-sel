@@ -11,7 +11,7 @@ code found.
 > Entelia SEL is a complete, extensible standard agent system composed entirely of ordinary
 > Entelia executors, connected through registries, providers, and explicitly granted capabilities.
 
-SEL is neither an agent library nor a new Engine: it is a set of standard executor packages and
+SEL is neither an agent library nor a new Engine: it is a set of standard worker packages and
 the standard distribution that composes them into a working agent system. Nothing here adds an
 Engine feature for agents.
 
@@ -27,14 +27,14 @@ Installing SEL is enough to build an agent system with:
 - user approval, questions, answers and stopping work;
 - context compaction and long-term memory;
 - recovery of work after Worker and Engine failures;
-- extension by installing independent executor packages;
+- extension by installing independent worker packages;
 - one User API for the desktop and server deployments of `entelia-app`.
 
 ## 2. Terms
 
 | Term | Meaning |
 |---|---|
-| Executor package | the installable distribution unit of programs |
+| Worker package | the installable distribution unit of programs |
 | Program type | the state and behaviour contract of an executor |
 | Executor | a logical actor that exists in the system |
 | Provider | a program that creates executors |
@@ -289,8 +289,8 @@ compatibility checks (generic: they belong to the `entelia` SDK, §14.6).
 
 | Step | What | By |
 |---|---|---|
-| Install | the package artifact is placed | runtime installer (`entelia-app` `common/package-manager`) |
-| Load | manifest and entry points checked | SDK |
+| Install | the package artifact is placed | the platform's installer (`entelia`, worker-package.md §6); `entelia-app` is its experience, SEL has no packaging of its own |
+| Load | manifest, compatibility and entry points checked; only hosted code loaded | SDK |
 | Host | Workers for its types started | runtime supervisor |
 | Provision | an executor with its initial state and ends created | provider, registry |
 | Register | name, description and end registered | registry administrator |
@@ -417,8 +417,9 @@ discovers it (`list` → `tools.pdf` → `lookup`) and uses it.
 | security | auth | authorization and credentials |
 | interaction | interaction | the user's part |
 
-The desktop may merge them into a few processes; servers scale them out. A Worker needs
-*installed* every type it creates, not only those it hosts. Pools are not a security boundary:
+The desktop may merge them into a few processes; servers scale them out. A Worker creates a
+type from its descriptor, knowing its package by its metadata only; only a type without a
+descriptor (`std.sessions`) needs its code where it is created (worker-package.md §5). Pools are not a security boundary:
 type-aware acquire is a scheduling filter, so untrusted executor code runs in its own Engine trust
 domain.
 

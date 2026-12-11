@@ -1,11 +1,13 @@
 apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage
+kind: WorkerPackage
 metadata: {name: entelia/session, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
+interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.sessions, entrypoint: "entelia_session.session:SessionProvider"}
-  - {type: std.session, entrypoint: "entelia_session.session:UserSession"}
-provides: [sessions/v1]
-requires: [registry/v1, agent/v1, interaction/v1, workspace/v1, auth/v1, provider/v1]
+  - {type: std.sessions, entrypoint: "entelia_session.session:SessionProvider",
+     provides: [sessions/v1], requires: [registry/v1]}  # no descriptor: its configuration is checked by its code
+  - {type: std.session, entrypoint: "entelia_session.session:UserSession", init: init/std.session.json, provides: [session/v1], requires: [registry/v1]}
+provides: []  # per program above
+requires: []  # per program above; the sessions' services come from their configuration
 permissions: [ingress]  # requested, not granted
 runtime: {language: python, worker: "entelia_std.runtime:serve"}
