@@ -1,6 +1,7 @@
 # Construction review: the SDK's declarative API and SEL's programs
 
-**Status:** review, for decision (2026-12-11). Basis: `entelia` `5be975b` (SDK), `entelia-sel`
+**Status:** R1 approved (2026-12-12) with the refinements in §3.1 and §4.1; R2 started. Written
+2026-12-11. Basis: `entelia` `5be975b` (SDK), `entelia-sel`
 `46746ef`. No code changed by it; one finding reproduced (F1). Nothing here changes Formal, the
 Engine or the C9 translation.
 
@@ -71,6 +72,28 @@ translation stay the same.
 | S5 | **View invariants.** `@view_invariant(view, x)` is checked by `translate` on the view after the commit, for example "the ends in `tools` are owned or recorded as given". It is kept apart from the C9 state invariant. | Check at the execution boundary | Agent, Session, Tools |
 | S6 | **Trace.** `Commit.rules`: which handler or transition produced each fragment. Also a way to explain why an event was declined (no rule, source, or guard). | Data on `Commit` | Tests, conformance |
 
+### 3.1 Refinements (R1 decision)
+
+- **S1: field components and projections are two mechanisms.** A component that is a state field
+  can have its target set by the SDK, as today. A projection, a function of the state, generally
+  cannot be inverted, so the SDK never sets it. The program builds the successor state, and the
+  SDK checks that `(π(x), π(x'))` is a declared edge. The two are not unified.
+- **S2: a rule may move several entries.** Session end, Configurator failure cleanup and Agent Stop
+  move many pending entries in one commit. A rule declares the edges it may take. The check
+  compares the entries before and after the rule: every entry that changed status, appeared or
+  disappeared took a declared edge. There is no limit of one entry per rule.
+- **S3: explicit composition.** A program lists its fragments (`fragments = (Caller, Intake,
+  Environment, …)`) in an order that is its rule priority. The SDK builds the rules from that list,
+  not from the MRO. Changing base classes alone cannot reorder or add rules, and `describe()`
+  shows the list.
+- **S5: what a view invariant means.** It is a condition on the observation a commit was built on
+  and on the execution built from it: the LocalView before the commit and the steps the commit
+  makes. It says nothing about the current global state: other executors' states, messages that
+  arrived after the observation, or external backends. `sdk.md` states this limit with S5.
+- **Method:** construct the Session Provider, the Configurator and the Agent with the present API
+  first. Extract into the SDK only what the present C9 API cannot express cleanly. S1–S6 are the
+  expected extractions, not a commitment to build all six.
+
 Not added: a workflow engine, an actor framework, hierarchical states, a DSL, `await`-style
 effects. Two reference programs decide what is actually needed: `examples/python/orders.py`
 (simple, unchanged) and a composite one — the Session Provider (S2 and S3), then the Agent (S1 and
@@ -88,8 +111,9 @@ S3). An item no reference needs is dropped.
      deferred, not read (F2).
    - *Keyed record*: repeated calls and conflicts (SEL4 T1–T3; the registry's and provider's
      records).
-   - *Tool by effect class*: read, idempotent, deduplicated and non-repeatable as separate graphs.
-     Only non-repeatable has the intent → invocation → done/uncertain machine. `UserInteraction`
+   - *Tool by effect class*: one keyed record and one observation intake, shared; each class adds
+     only its own edges (read, idempotent and deduplicated: `absent → done` in the serving commit;
+     non-repeatable: `absent → intent → done | uncertain`). Not four implementations. `UserInteraction`
      uses the keyed record and its own prompt graph, not `ToolService` (F6).
 2. **No blanket drop.** A program reads what it admits. A message that is not yet admissible stays
    (P-3). A malformed message, or a reply without an outstanding call, is read by an explicit
@@ -99,7 +123,14 @@ S3). An item no reference needs is dropped.
    step: the Agent's task is `accepted` at intake; a second task is refused `busy`.
 4. **Decisions are recorded (F4).** The Session Provider evaluates `A(u,c,Λ)` once, at intake, and
    records the allowed services in the pending session. Later steps read that record, never the
-   policy. The same applies wherever an external decision justifies several commits.
+   policy. The same applies wherever an external decision justifies several commits. Recording the
+   decision does not by itself give TableGranted. SEL7.2 evaluates `Prov_Session` on the view at
+   the spawn, so the construction must state how the recorded decision relates to that view.
+   `Allow` is an external hypothesis (C3.7) that is fixed for the session's construction: the
+   decision is the policy's answer at intake, assumed stable until the spawn. Alternatively, the
+   spawn commit re-checks the recorded names against the policy and refuses on any difference.
+   Which of the two is chosen is stated in the Session Provider's construction (R4) and in the
+   conformance status (R5).
 5. **Each program declares its graph**, using components and keyed machines where its structure
    has them and a single state where it does not (§5).
 

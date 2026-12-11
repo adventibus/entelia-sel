@@ -465,9 +465,22 @@ Next: 4. Model reference (MR), then 5. conformance D–H.
   Sandbox, MCP and Auth each to show the backend contract (gates 43–49); General Agent gates 50–56.
   `entelia` `docs/plans/journal-storage.md`: physical journal encoding, measured first.
 
-Next: the construction review (`construction-review.md`): F1 reproduced (two task calls in one
-commit — the second overwrites the first). Proposed order R1–R6; conformance D–H after R4. Awaiting
-decision.
+## 2026-12-12 — R1 decided; Model corrections
+
+- **R1 approved** with refinements (`construction-review.md` §3.1, §4): field components versus
+  projections, rules moving several keyed entries, fragment composition by an explicit list,
+  view invariants limited to the observation, shared Tool record, and how the recorded authorization
+  decision relates to TableGranted.
+- **Model corrections** (found by review): allowed endpoints match scheme, host, port and whole
+  path segments, not a string prefix; a target has exactly one form (`oneOf`); an ambient SDK
+  credential only for a service configured `ambient: true`; a malformed provider response is
+  `backend_error`, never repaired into `{}`; an Agent whose Model cannot be had finishes instead of
+  asking again.
+- **Tests:** SEL full suite 66 passed, oracle 21 histories conform (after the Model reference and
+  these corrections; the earlier "55 passed" predates both).
+
+Next: R2 (SDK construction layer), from constructing the Session Provider, the Configurator and the
+Agent with the present API.
 
 ## Remaining limitations
 
