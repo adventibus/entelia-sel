@@ -419,6 +419,21 @@ Python SDK. SEL supplies standard worker packages and has no packaging of its ow
 Not done (worker-package.md §10): catalog, installer, retention, signed bundles, per-package
 environments, per-Worker execution rights, configuration definitions shipped in packages.
 
+## 2026-12-11 — plan revised: backends, then the conformance pass
+
+`sel-target.md` revised: backends are selected by executors and connected by Workers, with no
+backend manager (§6.0); roadmap WP → BK → MR → CP → M2-C → M2-D → M2-E (§12); backend gate items
+29–40 (§13). Conformance pass in progress on `chore/executor-packages`, **not committed**:
+
+- (A) one effect class per Tool (`EFFECT`), operations named `invoke` or `local` (`OPS`);
+- (B) H_NR: `runtime.once` marks the start, a failed or repeated computation is `uncertain` and
+  never invokes again; an ended activation starts no invocation (`activation_live`);
+- (C) SEL10: prompts `pending`/`resolved`; a repeated answer from an allowed responder gets the
+  recorded resolution; observers see status and resolution.
+
+Targeted tests pass (`test_tool_contract.py`, `test_descriptors.py`, `test_e2e.py` 9/9); the full
+suite has not been run on these changes. D–H open (`sel-target.md` §12, CP).
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

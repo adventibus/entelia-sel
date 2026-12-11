@@ -8,6 +8,11 @@ Workflow package are **product design**, not formal rules and not yet built; eac
 **built**, **partial** or **planned**. §14 lists what the check against the formal model and the
 code found.
 
+**Revised 2026-12-11** after the worker-package correction and the backend review: backends are
+selected by executors and connected by Workers, with no backend manager (§6.0); the roadmap
+(§12) puts the backend contract, the Model reference and the Formal conformance pass before
+M2-C; the backend acceptance gate is §13 items 29–40.
+
 > Entelia SEL is a complete, extensible standard agent system composed entirely of ordinary
 > Entelia executors, connected through registries, providers, and explicitly granted capabilities.
 
@@ -39,7 +44,11 @@ Installing SEL is enough to build an agent system with:
 | Executor | a logical actor that exists in the system |
 | Provider | a program that creates executors |
 | Registry | the capability directory: service names and the endpoints they give |
-| Backend | an external service or library an executor uses |
+| Backend | an external service an executor uses (inference server, S3, Kubernetes, Vault, an MCP server); independent of Entelia, shareable by many Workers and executor types |
+| Backend interface | the package's contract with a kind of backend (`ModelBackend`, `StorageBackend`) |
+| Backend adapter | the package's code for one kind (`openai-compatible`, `s3`, `filesystem`) |
+| Target | the part of an executor's state (or of a recorded request) that selects its backend and names the external resource |
+| Worker configuration | what a Worker can reach: named services, the adapters it has, how it resolves secrets |
 | Worker | a physical process running executor programs |
 
 One installed `entelia/workspace` package serves many Workspace executors, one per user or
@@ -64,7 +73,7 @@ start as Workspace and Agent features.
 | `entelia/sandbox` | `std.sandbox` | external execution | session, task | partial: host, bwrap, per session |
 | `entelia/auth` | `std.auth` | identity, policy, credential mediation | system, tenant, user | partial: assertions, file vault |
 | `entelia/mcp` | `std.mcp` | external MCP servers | tenant, user | partial: stdio |
-| `entelia/interaction` | `std.ui` | questions and approvals | session | built (SEL10, repeated answer pending) |
+| `entelia/interaction` | `std.ui` | questions and approvals | session | built (SEL10; repeated answer in the conformance pass) |
 | `entelia/workflow` | `std.workflow` | composing executors | workflow run | planned |
 
 The general `std.provider`, configured with allowed types, an initialization policy and grants,
@@ -123,6 +132,75 @@ composes exactly that; forwarding must preserve it (§14.1).
 
 ## 6. Package targets
 
+### 6.0 Backends: selected by executors, connected by Workers (all packages)
+
+Physically Entelia is the Engine and Workers; logically, executors and channels. Backends are
+outside both: deployed and supervised by the deployment (Compose, Helm, systemd, the desktop
+supervisor), never by the Engine, never by a central manager. The Engine consumes its own store
+through its implementation contract; a Worker consumes the backends of the programs it runs through
+their packages' contracts, the same way. **No backend manager, no global backend registry, no
+`RuntimeDefinition`, no shared backend base class, no Engine change.**
+
+| Question | Answer |
+|---|---|
+| Who runs a backend? | the deployment, or an external provider |
+| Who selects it? | the executor: its initial state, an authorized provisioning definition, or a recorded request when its contract allows it |
+| Who connects to it? | the Worker running that executor, with its package's adapter |
+| Who defines the interface? | the program's package (`ModelBackend` in `entelia/model`, …) |
+| Who decides access? | the logical contracts (ends, scopes, SEL11–12) and the backend's own physical access policy |
+| May Workers share a backend? | yes; sharing a backend is not sharing authority |
+| Does the Engine know it? | no |
+
+**Selection** happens at one of three points, by the program's contract:
+
+1. *system configuration*: a system definition creates the executor with its target (an
+   organization's Auth, a shared Workspace);
+2. *provisioning*: a provider's policy lets a requester choose among allowed targets
+   (a Model executor on `local-inference`);
+3. *per request*: a long-lived service lets the caller choose per call (`infer` with a model
+   name); the choice is part of the request, so it is in the Tool record (T0) and a recovery never
+   changes it.
+
+**What a target holds.** Driver (`openai-compatible`, `s3`), service location — a direct endpoint
+or a named service the Worker configuration resolves — and the resource identity (a model, a
+bucket and prefix, a runtime id). No secret: a credential is a reference resolved by the Worker
+(§6.7). Each package defines its own target schema; nothing forces one universal shape. Where
+recovery depends on it (Workspace, Sandbox), the resource identity is in committed state; a
+Worker on another machine reaches the same resource through its own configuration. Changing what a
+named service points to is a data migration, not a configuration change.
+
+**Worker configuration** says what a Worker can reach and how it resolves names and secrets
+(`services: {local-inference: {endpoint, secretRef}}`); it never replaces the backend an executor
+selected. The generic part of that contract — that a Worker gets configuration and secret
+resolution from its deployment — is `entelia`'s (worker-package.md); every backend meaning stays in
+its package.
+
+**No fallback.** A Worker that lacks the adapter or cannot resolve the target never uses another
+backend. It neither answers nor records an intent: it gives up the activation and reports why, so
+a suitable Worker takes it (deployment places Workers so that every Worker of a type reaches that
+type's backends; backend-aware scheduling is not planned). A temporary connection failure before
+any effect is retried or answered `unavailable`; after an effect may have started, SEL4 applies:
+`uncertain`, never repeated (H_NR).
+
+| Situation | Outcome |
+|---|---|
+| invalid initialization parameters, disallowed target | provisioning refused |
+| adapter missing on this Worker, target unresolvable here | activation given up, diagnosed; no answer, no intent |
+| backend temporarily unreachable, nothing started | retried, or `unavailable` |
+| authentication failed | refused (or a renewal, by the contract) |
+| effect may have happened | `uncertain` |
+| effect done | the recorded result |
+
+**Validation.** A provider override is checked with the same JSON Schema as initialization
+descriptors (`entelia.initialization.check`), not a separate subset; combinations (this target
+allows these models) are the type's: a descriptor schema with `oneOf` per target, or programmatic
+initialization when the rule is not a schema. The generic provider never learns what a field means.
+A requester-chosen endpoint is checked by provider policy and again by the Worker (allowed hosts,
+no internal networks, no local commands from a URL).
+
+`entelia_std.runtime.backend(kind, default)` — one implementation per kind per Worker, with a
+default in the code — is removed once every package resolves its own target (§12).
+
 ### 6.1 `entelia/core`
 
 `std.admin` holds the first administrator authority and requests system composition.
@@ -174,6 +252,12 @@ returns the existing task, never a second agent (built: keyed grounding, SEL3).
 
 ### 6.3 `entelia/agent` — the general harness
 
+**Model selection (with the Model reference, §12).** The Agent's state names how it gets its
+model: an existing service by registry name (`{mode: service, name: model.coding}`), or a new
+Model executor from a provider (`{mode: provision, provider: providers.model, def: {target,
+model}}`), made once and kept for the task (SEL16's two patterns). The Agent Worker never
+connects to inference and holds no inference credential.
+
 Today: a Model–Tool loop (about 135 lines) that delegates every external action to service
 executors, sends the whole transcript to the model, and looks up the tool name the model asked
 for. Target:
@@ -198,22 +282,33 @@ for. Target:
 
 A pure client of external inference: `describe`, `infer`. The inference engine is never an
 executor (weights, GPU, KV cache and scheduling are an external system's). Default integration:
-an OpenAI-compatible API; other provider adapters where needed.
+an OpenAI-compatible API; other provider adapters where needed. **The reference for §6.0**
+(planned, §12): one Model Worker runs executors on different backends.
 
 ```yaml
 type: std.model
-init: {modelId: default-coding, backendRef: local-inference, model: coding-model}
-# Worker configuration:
-backends:
-  local-inference: {adapter: openai-compatible, endpoint: "http://127.0.0.1:8080/v1", credentialRef: inference-token}
+init:
+  target: {driver: openai-compatible, service: local-inference}   # or endpoint: https://…/v1
+  model: qwen
+  options: {maxTokens: 16000}
+# Worker configuration (physical; not the executor's state):
+services:
+  local-inference: {endpoint: "http://127.0.0.1:8080/v1"}
+  company-anthropic: {endpoint: "https://api.anthropic.com", secretRef: anthropic-key}
 ```
 
-One type, many registered services: `model.default`, `model.reasoning`, `model.coding`,
-`model.vision`.
+The generic `std.provider` creates Model executors from an authorized definition (override schema
+on `target` and `model`, combinations checked by the type, §6.0). One type, many registered
+services: `model.default`, `model.reasoning`, `model.coding`, `model.vision`.
 
 ### 6.5 `entelia/workspace`
 
-Outlives sessions; each session gets a scoped end. Operations: `list`, `stat`, `read`, `write`,
+Outlives sessions; each session gets a scoped end. **Target** (M2-D): `storage: {driver, service}`
+and a stable `resource` (`{bucket, prefix}`, or a name the Worker maps to a host path) in committed
+state; the Workspace provider chooses them by policy, never a caller's host path or another
+tenant's bucket. `attach` becomes the backend's: a limited credential or a restricted mount for the
+scope, not only a `{resource, prefix, mode}` description — a Sandbox whose Worker can reach the same
+storage gets only the attached scope. Operations: `list`, `stat`, `read`, `write`,
 `narrow`, `attach` (built), `delete`, `mkdir`, `move`/`copy` where the backend supports them
 (planned). Backends: local filesystem (built), S3-compatible storage, Kubernetes PVC. Many
 Workspace executors may share one physical storage; each keeps a clear resource identity and
@@ -223,7 +318,13 @@ through Engine payloads, and never around the Workspace's checks.
 
 ### 6.6 `entelia/sandbox`
 
-Created per session or task by a provider. Operations: `bind` (once, at provisioning), `run`
+Created per session or task by a provider. **Target** (M2-D): `runtime_target: {driver,
+service}`, an execution `profile`, and a stable `runtime_id` in committed state. Creating,
+attaching and disposing a persistent runtime are the Sandbox's own external effects under SEL4:
+a replacement Worker finds the runtime by its id (or by the creation identity recorded with the
+intent) and never makes a second one. The deployment runs the cluster or daemon; the Sandbox
+executor decides when its runtime exists. The per-run copy runtime stays as an ephemeral backend
+that claims no persistence. Operations: `bind` (once, at provisioning), `run`
 (built); `status`, `cancel`, `dispose` (planned). Backends: host shell (approval-based, **no
 isolation claimed**, said so in its description), bubblewrap (built), containers, OpenSandbox,
 Kubernetes pods. Physical runtimes may be shared; logical sandboxes holding different users'
@@ -238,6 +339,16 @@ confirmed; it never claims to undo an effect.
 | Policy | what is allowed | local policy, external policy |
 | Credentials | mediated external access | OS keychain, Vault, IAM |
 
+**Trust configuration** (M2-E): an Auth executor's identity, policy and credential stores are in
+its state (`trust_domain`, `identity: {driver: oidc, issuer, audience}`, `policy`, `credentials:
+{driver: vault, service, namespace}`), chosen by system configuration or an approved tenant
+definition — never by the requester who is being authenticated. The Session Provider and the
+gateway use the same explicit ingress trust configuration (the gateway builds `LocalIdentity` and
+`LocalPolicy` itself today). Credential references name their issuer, resource, audience,
+principal, scope and expiry, and are checked against the issuer, not trusted from the message;
+the Worker calling the external function resolves them. A reference usable as a bearer secret is
+not ordinary journal data.
+
 Operations: `authenticate`, `authorize`, `validateDelegation`, `acquireCredential`,
 `resolveCredential`, `refreshCredential`. IdP servers, including the small local one, are
 deployment-runtime services, not Auth executors. Secrets, long-lived tokens and API keys never
@@ -247,11 +358,17 @@ expiry and who may resolve it; it is never a bare bearer reference (SEL9; retain
 ### 6.8 `entelia/mcp`
 
 One package, many services: each MCP server is its own `std.mcp` executor
-(`init: {backendRef: github-mcp}`) registered under its own name. Operations: `list` (tools and
+(`init: {target: {transport: streamable-http, endpoint: …} | {transport: stdio, profile:
+approved-…}, authentication: {resource, issuer}}`, M2-E) registered under its own name. A stdio
+target names an approved profile, never a command; an HTTP endpoint is checked by provider policy
+and by the Worker. The connection cache is the Worker's; no logical recovery depends on an MCP
+session in memory. Operations: `list` (tools and
 schemas), `invoke`, `describe`. Transports: stdio (built), Streamable HTTP. Tools are discovered
 and their schemas passed to the model; a new MCP server needs no agent change. An operation the
 server does not make idempotent is not declared deduplicated: it runs under SEL4's actual effect
-contract (§14.4).
+contract (§14.4). The effect class is fixed per executor at creation: `deduplicated` only when its
+target declares that the server honours the idempotency key, else `nonrepeatable` (conformance
+pass).
 
 ### 6.9 `entelia/interaction`
 
@@ -259,7 +376,7 @@ All human-in-the-loop goes through it: `ask` (built), `confirm`, `select`, `requ
 product extensions of the one SEL10 contract. It keeps the question id, allowed responders,
 allowed observers and pending/resolved state; questions survive app closes and Worker failures
 and reappear in **Needs You**. An allowed repeated answer to a resolved question returns the
-recorded resolution and never overwrites it (retained item, before M2-C).
+recorded resolution and never overwrites it (conformance pass: built, not yet committed).
 
 ### 6.10 `entelia/workflow`
 
@@ -335,6 +452,13 @@ obtains ends by ordinary requests and answers and registers or passes them legal
 
 A definition runs at first install and on explicit reconfiguration only — never again on each
 app start.
+
+The configuration inputs stay separate: **infrastructure** (the deployment's: which backends run
+where), **Worker configuration** (what each Worker can reach, its adapters and secrets), the
+**system definition** (which executors, providers, registries and policies exist, including which
+backend choices each provider allows), and **provisioning requests** at run time. Starting
+infrastructure or Workers never provisions or registers an executor; the configurator is an
+ordinary executor started by an explicit administrator request.
 
 ### 8.1 Bootstrap
 
@@ -450,14 +574,23 @@ builds on them.
 | Step | Goal | Done when |
 |---|---|---|
 | M2-A | packages | independent packages on Worker pools — **done** |
-| M2-B | configurator, system definitions; provider initialization policy; keyed provisioning records; registry `members`, `unregister`; Agent Worker recovery tests | the whole system is built from the minimal M0 by a definition, and survives Worker failures mid-way with every executor and entry made once (§8.2) |
+| M2-B | configurator, system definitions; provider initialization policy; keyed provisioning records; registry `members`, `unregister`; Agent Worker recovery tests | the whole system is built from the minimal M0 by a definition, and survives Worker failures mid-way with every executor and entry made once (§8.2) — **done** |
+| WP | WorkerPackage contract (`entelia` worker-package.md), lazy loading, initialization descriptors, spawn by name, dependency diagnostics | a Worker without a package's code creates its type in a non-Root registry; Worker replaced, executor unchanged — **done, pushed, no PR** |
+| BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; Engine unaware); SEL `programs.md` §1.3 rewritten | written and reviewed; no code in `entelia` |
+| MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (override schemas by `initialization.check`); Agent model selection (service or provision) | gate items 29, 30, 36, 38, 40 for Model |
+| CP | Formal conformance pass: (A) one effect class per Tool; (B) H_NR at most once, not after the activation ended, failure `uncertain`; (C) SEL10 statuses and repeated responses; (D) SEL7.2 strict TableGranted, U a member of R, failure cleanup recorded; (E) a target lacking `env`/`tools` refused; (F) contract-driven checkers; (G) SEL-21 premise checker over steps; (H) `docs/verification/conformance.md`; plus the MCP effect class by target | A–C built and tested, not committed; D–H open |
 | M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
-| M2-D | Workspace, Sandbox, Model, MCP | real backends, skills, external effect contracts |
-| M2-E | Auth, tenants, sessions | OIDC, policy, per-user isolation, session end |
+| M2-D | Workspace, Sandbox | storage target and resource identity, backend-specific scoped attachment, persistent sandbox runtime identity and lifecycle; filesystem and S3; skills |
+| M2-E | MCP, Auth, tenants, sessions | dynamic MCP targets (HTTP endpoints, approved stdio profiles), per-executor trust domains, issuer-bound credential references, gateway trust configuration, OIDC, per-user isolation, session end; `runtime.backend()` removed |
 | M2-G | product integration | workflows, the complete User API, conversation and task management |
 | M2-F, M2.5 | deployment and app | offline install and the product end to end (`entelia-app`) |
 
 M2-G is the maintainer's added step for product integration; its parts may land inside M2-C–E.
+
+**Order.** WP → BK → MR → CP → M2-C → M2-D → M2-E. BK and MR come before CP so the conformance
+pass is done once over the Tool shape that stays (the MCP effect class depends on the target);
+the alternative — CP before BK/MR — is open for the maintainer's decision. Production Workspace,
+Sandbox, MCP and Auth backends wait for CP.
 
 ## 13. Completion gate (acceptance tests, none passed yet unless marked)
 
@@ -498,6 +631,22 @@ M2-G is the maintainer's added step for product integration; its parts may land 
 23. Duplicate requests do not repeat external effects wrongly.
 24. Repeated answers to a resolved question.
 
+**Backends** (§6.0)
+29. One Model Worker runs two Model executors on different inference endpoints.
+30. An Agent gets a new Model executor from a provider with a target and model; the Agent Worker
+    has no inference access.
+31. One Workspace Worker runs a filesystem and a remote-storage Workspace.
+32. A Workspace and a Sandbox Worker share one storage; the Sandbox reaches only the attached
+    scope.
+33. A new MCP endpoint connected by an allowed provider request.
+34. Two Auth executors with different trust domains; credentials not usable across them.
+35. A credential reference for another issuer, resource or audience refused.
+36. A disallowed backend, model, URL or resource choice refused by the provider.
+37. After a Worker replacement the executor continues on the same resource and runtime identity.
+38. An unreachable or unresolvable backend: no fallback to another.
+39. An uncertain non-repeatable operation is not run again by another Worker.
+40. A new backend and package need no Engine or Core change.
+
 **Product integration**
 25. The complete user gateway API.
 26. The same app on desktop and server.
@@ -519,17 +668,26 @@ M2-G is the maintainer's added step for product integration; its parts may land 
    it. M2-B.
 4. **MCP `invoke` is declared deduplicated today** (`programs.md`). That claim holds only for
    servers that honour the key; otherwise it is non-repeatable (`uncertain` after a failure).
-   Retained item, M2-D.
+   Fixed per executor by its target in the conformance pass (§6.8).
 5. **Backends move into their packages.** Today `sel/src/entelia_std/adapters.py` holds identity,
    authorization, the file vault, local storage, host and bwrap execution, stdio MCP and the
    models. Each moves to `packages/<name>/…/backends/`; the shared library keeps the protocol,
    program base, Tool record, runtime and checkers. Where two packages need the same mechanism
    (the gateway checks assertions Auth issues), the shared library holds only the interface, or
    the call goes to the Auth executor. Workers then install only their own packages' dependencies
-   (no `anthropic` on a Workspace Worker). Before M2-D.
+   (no `anthropic` on a Workspace Worker). Done for the adapters; selection still goes through
+   `runtime.backend(kind, default)`, one per Worker with a silent default — replaced by targets in
+   each package (§6.0; Model in MR, the rest in M2-D/E).
 6. **Generic manifest fields** (`compatibility`, `configuration.schema`, artifacts) belong to the
    `entelia` SDK loader, not to SEL.
 7. **Journal growth.** Context in Workspace artifacts (§6.3) keeps executor data small; the
    Engine's journal retention and compaction is `entelia`'s, tracked there.
-8. **Trust domains** (§10) are a deployment matter (`entelia-app` profiles): one Engine per trust
+8. **Trust domains** (§10) are a deployment matter for the Engine (`entelia-app` profiles): one Engine per trust
    domain until the formal model says otherwise.
+9. **No backend manager.** A runtime manager that runs and binds every backend, or a central
+   backend registry, was considered and rejected (§6.0): it would make one component understand
+   every backend's meaning. Deployment tools start infrastructure; executors select; Workers
+   connect.
+10. **Silent default backends are a recovery hazard.** A Worker missing its configuration uses the
+    default in the code today; a replacement Worker could serve the same Workspace from another
+    store with no error. Removed with `runtime.backend()`.
