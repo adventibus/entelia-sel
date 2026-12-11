@@ -1,0 +1,447 @@
+# Entelia SEL — target architecture
+
+**Status:** the maintainer's target for `entelia-sel` (2026-12-11), adopted as the completion goal
+of Milestone 2. It extends `docs/spec/programs.md` (what is built), `entelia`
+`docs/plans/platform-design.md` (packages, Workers, repositories) and formal SEL `v0.1.1`
+(`entelia-formal` `spec/sel.md`). New operations, manifest fields, registry names and the
+Workflow package are **product design**, not formal rules and not yet built; each is marked
+**built**, **partial** or **planned**. §14 lists what the check against the formal model and the
+code found.
+
+> Entelia SEL is a complete, extensible standard agent system composed entirely of ordinary
+> Entelia executors, connected through registries, providers, and explicitly granted capabilities.
+
+SEL is neither an agent library nor a new Engine: it is a set of standard executor packages and
+the standard distribution that composes them into a working agent system. Nothing here adds an
+Engine feature for agents.
+
+## 1. Goal
+
+Installing SEL is enough to build an agent system with:
+
+- authentication, authorization and several tenants;
+- persistent per-user workspaces and sessions;
+- conversational agents, long tasks, subagents and workflows;
+- models, tools, MCP servers and skills registered at run time;
+- code execution and file work in external sandboxes;
+- user approval, questions, answers and stopping work;
+- context compaction and long-term memory;
+- recovery of work after Worker and Engine failures;
+- extension by installing independent executor packages;
+- one User API for the desktop and server deployments of `entelia-app`.
+
+## 2. Terms
+
+| Term | Meaning |
+|---|---|
+| Executor package | the installable distribution unit of programs |
+| Program type | the state and behaviour contract of an executor |
+| Executor | a logical actor that exists in the system |
+| Provider | a program that creates executors |
+| Registry | the capability directory: service names and the endpoints they give |
+| Backend | an external service or library an executor uses |
+| Worker | a physical process running executor programs |
+
+One installed `entelia/workspace` package serves many Workspace executors, one per user or
+project; several Workers run them, possibly over one S3 backend.
+
+## 3. Packages and program types
+
+The nine packages stay; Core gains the configurator; Workflow is a new package. Skills and memory
+start as Workspace and Agent features.
+
+| Package | Type | Purpose | Lifetime | State |
+|---|---|---|---|---|
+| `entelia/core` | `std.admin` | bootstrap administrator | system | built |
+| | `std.registry` | registration and discovery | system, tenant, session | partial (§5) |
+| | `std.provider` | configured provisioning | system, tenant | built (SEL6) |
+| | `std.configurator` | runs a system definition | configuration task | planned (M2-B) |
+| `entelia/session` | `std.sessions` | Session Provider | system, tenant | built |
+| | `std.session` | User executor | session | built |
+| `entelia/agent` | `std.agent` | general agent harness | task, conversation | partial (§6.3) |
+| `entelia/model` | `std.model` | external inference calls | system, tenant | partial: scripted, Anthropic |
+| `entelia/workspace` | `std.workspace` | persistent files and resources | tenant, user, project | partial: local filesystem |
+| `entelia/sandbox` | `std.sandbox` | external execution | session, task | partial: host, bwrap, per session |
+| `entelia/auth` | `std.auth` | identity, policy, credential mediation | system, tenant, user | partial: assertions, file vault |
+| `entelia/mcp` | `std.mcp` | external MCP servers | tenant, user | partial: stdio |
+| `entelia/interaction` | `std.ui` | questions and approvals | session | built (SEL10, repeated answer pending) |
+| `entelia/workflow` | `std.workflow` | composing executors | workflow run | planned |
+
+The general `std.provider`, configured with allowed types, an initialization policy and grants,
+creates most executors: no provider per kind. The Session Provider stays a specialized program:
+authentication, policy evaluation and session composition are its own policy. Roles (general,
+coding, research agent) are provider configurations of `std.agent`, not new types; a new type only
+when the harness or the state contract differs.
+
+## 4. Logical structure
+
+```
+Admin User
+  └─ Root Registry
+       ├─ system services: Auth, Model
+       ├─ providers: sessions, agents, workspaces, sandboxes, MCP, interaction, workflows
+       └─ tenant registries ── authorized provisioning and grants
+            Tenant A Registry
+              ├─ Tenant Session Provider
+              └─ per session: User executor + Session Registry
+                   → Agent, subagents, Sandbox, Interaction, Workspace access, Model access
+            Tenant B Registry … (the same)
+```
+
+Edges are composition; access is only the endpoints actually passed. A tenant is not a formal
+primitive: it is a registry, providers and policy. The desktop configures one personal tenant;
+servers add tenants.
+
+## 5. Registries
+
+A registry is a capability directory, not a list of executors. Names are local to a registry; the
+Engine gives dots no meaning.
+
+**Operations** (formal SEL5.2): `list` (with descriptions, SEL8), `lookup`, `resolve` (bounded
+upward search, SEL5.3), `register`, `create`, `grantAdmin` — **built**; `unregister` (removes the
+name from later discovery; the endpoint stays owned: not Stop, not revocation), `members`,
+`leave`, member migration — **in the formal contract, not yet built**.
+
+**Root registry.** The system's initial composition, never reachable by users. Example names:
+`system.auth`, `system.model.default`, `providers.{registry,agent,workspace,sandbox,mcp,interaction,workflow}`,
+`tenants.personal`, `tenants.organization-a`. Root's admin end and broad resource ends never pass
+to a tenant or a session.
+
+**Tenant registry.** What one organization or person may use: `sessions` (`std.sessions`),
+`model.default`, `model.coding`, `workspace.shared`, `agents.general`, `agents.coding` (agent
+providers), `tools.github` (`std.mcp`), `tools.search`, `workflows.default`.
+
+**Session registry.** What the user's agent actually discovers and uses — only the services
+allowed for that session: `model`, `workspace` (the user's scope), `sandbox` (this session's),
+`auth` (bound to the user), `interaction`, `agents.general` (subagent creation), `tools.github`,
+`workflows`. The agent never reaches Root or the whole tenant: it discovers and calls only
+through the registry end it was given. The Session Provider computes SEL7.2's allowed set `A` and
+composes exactly that; forwarding must preserve it (§14.1).
+
+## 6. Package targets
+
+### 6.1 `entelia/core`
+
+`std.admin` holds the first administrator authority and requests system composition.
+`std.registry` as §5. `std.provider` creates executors from its configuration and hands them
+over; callers never inject endpoints, admin authority or internal state:
+
+```yaml
+type: std.provider
+configuration:
+  allowedTypes: [std.agent]
+  defaults: {harness: general, maxSteps: 100}
+  allowedOverrides: [instructionsRef, contextBudget]
+```
+
+`std.configurator` replaces `standard.configure()`: an ordinary program that runs a system
+definition by ordinary requests (§8).
+
+### 6.2 `entelia/session`
+
+**Session Provider** (`std.sessions`): verifies the identity result, evaluates policy, prepares
+grants, and creates the session registry (allowed services only), the User executor, Interaction
+and the session's Sandbox. The user's existing Workspace is reused: the session gets a scoped end
+only.
+
+**User executor** (`std.session`; formal SEL7.3 — a session stays a composition of registry, User
+and policy, not a new primitive). Operations: `task` (built), `respond` (built), and planned
+`continue`, `stop`, `approve`/`deny`, `delegate` (built as SEL2 delegation), `endSession`. It
+records request key, requester, target, result and status; the same request under the same key
+returns the existing task, never a second agent (built: keyed grounding, SEL3).
+
+### 6.3 `entelia/agent` — the general harness
+
+Today: a Model–Tool loop (about 135 lines) that delegates every external action to service
+executors, sends the whole transcript to the model, and looks up the tool name the model asked
+for. Target:
+
+- **Dynamic tool discovery:** tool schemas built from registry descriptions (§7.3); no tool list
+  in the agent's code.
+- **Subagents:** the same `std.agent` (or a compatible type) created through a provider end the
+  parent holds; the child gets only the workspace and tool scope it needs, never all of the
+  parent's authority.
+- **Context:** durable state of the shape
+  `task, phase, pendingCalls, workingContext, summary, transcriptRef, memoryRefs, artifactRefs,
+  contextBudget, stopping` — no full history rewritten on every commit; large results as
+  immutable or versioned Workspace artifact references. Policies: context budget, automatic
+  summarization, tool result size limit, maximum steps, maximum concurrent subagents.
+- **Memory:** Workspace data and a search tool first; a memory executor only when it needs its
+  own meaning.
+- **Ending work:** after Stop, no new work and no new tool calls; existing external effects are
+  reported as they are. A returned result does not end the executor: reused and ending agents
+  have distinct lifecycle policies.
+
+### 6.4 `entelia/model`
+
+A pure client of external inference: `describe`, `infer`. The inference engine is never an
+executor (weights, GPU, KV cache and scheduling are an external system's). Default integration:
+an OpenAI-compatible API; other provider adapters where needed.
+
+```yaml
+type: std.model
+init: {modelId: default-coding, backendRef: local-inference, model: coding-model}
+# Worker configuration:
+backends:
+  local-inference: {adapter: openai-compatible, endpoint: "http://127.0.0.1:8080/v1", credentialRef: inference-token}
+```
+
+One type, many registered services: `model.default`, `model.reasoning`, `model.coding`,
+`model.vision`.
+
+### 6.5 `entelia/workspace`
+
+Outlives sessions; each session gets a scoped end. Operations: `list`, `stat`, `read`, `write`,
+`narrow`, `attach` (built), `delete`, `mkdir`, `move`/`copy` where the backend supports them
+(planned). Backends: local filesystem (built), S3-compatible storage, Kubernetes PVC. Many
+Workspace executors may share one physical storage; each keeps a clear resource identity and
+scope. `dup` never copies a scope: the service issues a narrowed end, which then moves by legal
+transfer. Large files move through an authenticated streaming path or a limited credential, not
+through Engine payloads, and never around the Workspace's checks.
+
+### 6.6 `entelia/sandbox`
+
+Created per session or task by a provider. Operations: `bind` (once, at provisioning), `run`
+(built); `status`, `cancel`, `dispose` (planned). Backends: host shell (approval-based, **no
+isolation claimed**, said so in its description), bubblewrap (built), containers, OpenSandbox,
+Kubernetes pods. Physical runtimes may be shared; logical sandboxes holding different users'
+workspace authority never merge into one executor. `cancel` reports only what the backend
+confirmed; it never claims to undo an effect.
+
+### 6.7 `entelia/auth`
+
+| Area | Function | Backends |
+|---|---|---|
+| Identity | who the user is | local OIDC, Keycloak |
+| Policy | what is allowed | local policy, external policy |
+| Credentials | mediated external access | OS keychain, Vault, IAM |
+
+Operations: `authenticate`, `authorize`, `validateDelegation`, `acquireCredential`,
+`resolveCredential`, `refreshCredential`. IdP servers, including the small local one, are
+deployment-runtime services, not Auth executors. Secrets, long-lived tokens and API keys never
+enter executor state or the journal. A credential reference names its holder, resource, scope,
+expiry and who may resolve it; it is never a bare bearer reference (SEL9; retained item, M2-E).
+
+### 6.8 `entelia/mcp`
+
+One package, many services: each MCP server is its own `std.mcp` executor
+(`init: {backendRef: github-mcp}`) registered under its own name. Operations: `list` (tools and
+schemas), `invoke`, `describe`. Transports: stdio (built), Streamable HTTP. Tools are discovered
+and their schemas passed to the model; a new MCP server needs no agent change. An operation the
+server does not make idempotent is not declared deduplicated: it runs under SEL4's actual effect
+contract (§14.4).
+
+### 6.9 `entelia/interaction`
+
+All human-in-the-loop goes through it: `ask` (built), `confirm`, `select`, `requestInput` —
+product extensions of the one SEL10 contract. It keeps the question id, allowed responders,
+allowed observers and pending/resolved state; questions survive app closes and Worker failures
+and reappear in **Needs You**. An allowed repeated answer to a resolved question returns the
+recorded resolution and never overwrites it (retained item, before M2-C).
+
+### 6.10 `entelia/workflow`
+
+An ordinary program, not new semantics: sequence, parallel branches, conditions, passing
+results, user approval, failure recovery (e.g. research agent → analysis agent and data tool →
+report agent → approval → save to workspace). Definitions are data; a workflow executor calls only
+the agents and tools it was given. No general workflow DSL before the Program API proves
+insufficient.
+
+### 6.11 Skills
+
+A skill is not an executor: `SKILL.md`, `references/`, `scripts/`, `assets/`, installed in a
+Workspace scope (system, tenant, user, project) and discovered and read by the agent. Skill code
+never runs in the agent's Worker: only through an allowed Sandbox or tool. Installing a skill
+grants no new authority.
+
+## 7. From package to use
+
+### 7.1 Manifest
+
+Built (M2-A, `entelia` sdk.md §9): `apiVersion`, `kind`, `metadata`, `programs`, `provides`,
+`requires`, `permissions`, `runtime` (`worker`), entry points in `entelia.programs`. Planned:
+`compatibility` (`protocol: sel/v1`, `sdk`), `configuration.schema`, package artifacts and
+compatibility checks (generic: they belong to the `entelia` SDK, §14.6).
+
+### 7.2 Lifecycle — eight independent steps
+
+| Step | What | By |
+|---|---|---|
+| Install | the package artifact is placed | runtime installer (`entelia-app` `common/package-manager`) |
+| Load | manifest and entry points checked | SDK |
+| Host | Workers for its types started | runtime supervisor |
+| Provision | an executor with its initial state and ends created | provider, registry |
+| Register | name, description and end registered | registry administrator |
+| Grant | ends passed to the allowed tenants and sessions | Session Provider, service |
+| Discover | listed with its schema | agent |
+| Invoke | used through the end obtained | agent, user, workflow |
+
+Installing a package never makes its tools available to every agent.
+
+### 7.3 Service description
+
+Every callable service registers a description of one shape (`kind`, `interface`, `name`,
+`description`, `operations` with `inputSchema`, `outputSchema`, `effect`, and `capabilities`).
+The agent builds the model's tool definitions from it. A description grants nothing: the service
+checks scope, policy and input on every call. (SEL8 descriptions today are free maps filtered by
+equality; the schema is M2-C.)
+
+## 8. Standard system definition
+
+`definitions/`: `standard-agent-system.yaml`, `personal-environment.yaml`,
+`tenant-environment.yaml`, `general-agent.yaml`, `coding-agent.yaml`, `research-agent.yaml`.
+
+**Initial state stays minimal:** the Admin User (`std.admin`) with its admin channel, and the Root
+Registry. Everything else is built by the configurator.
+
+A definition (`kind: SystemDefinition`; the schema is M2-B's work) names `services` (auth,
+model), `providers` (`allowedTypes` each), `registries`, `sessionProviders` (environment,
+services, authorities) and `exposure`. Names in a definition are not endpoints: the configurator
+obtains ends by ordinary requests and answers and registers or passes them legally.
+
+| # | Step | By |
+|---|---|---|
+| 1 | Admin User and Root initialized | Engine init |
+| 2 | configurator created, given admin authority | Admin User |
+| 3 | registries and service providers created | configurator |
+| 4 | Auth and Model configured | configurator |
+| 5 | tenant registries and resources | configurator |
+| 6 | tenant Session Providers | configurator |
+| 7 | limited grants to the Session Providers | registry, provider |
+| 8 | Session Provider exposed | its executor's Worker |
+| 9 | result checked, done | configurator |
+
+A configurator killed mid-way resumes on a new Worker from its last commit. A definition runs at
+first install and on explicit reconfiguration only — never again on each app start.
+
+## 9. Extension scenario: a third-party tool
+
+`acme/pdf-tools` (type `acme.pdf`; `extractText`, `getMetadata`, `renderPage`; `provides:
+pdf-tools/v1`, `requires: workspace/v1`, `permissions: workspace:read`). The administrator
+installs it and starts its Worker, creates an `acme.pdf` executor through a provider, passes it a
+scoped Workspace end, and registers it as `tools.pdf` in a tenant or session registry. The agent
+discovers it (`list` → `tools.pdf` → `lookup`) and uses it.
+
+**Done when this works with no change to the Engine, the SDK, the agent or the app.**
+
+## 10. Worker placement
+
+| Pool | Packages | Role |
+|---|---|---|
+| control | core, session | registries, provisioning, users |
+| agent | agent, workflow | agents and workflows |
+| model | model | inference requests |
+| storage | workspace | workspace work |
+| execution | sandbox | external code |
+| integration | mcp | external services |
+| security | auth | authorization and credentials |
+| interaction | interaction | the user's part |
+
+The desktop may merge them into a few processes; servers scale them out. A Worker needs
+*installed* every type it creates, not only those it hosts. Pools are not a security boundary:
+type-aware acquire is a scheduling filter, so untrusted executor code runs in its own Engine trust
+domain.
+
+## 11. User API
+
+| Area | Needed | Today |
+|---|---|---|
+| Identity | sign-in, current user, permissions | assertion only |
+| Sessions | create, list, detail, end | create, readiness |
+| Conversations | history, send, follow-up | — |
+| Tasks | run, status, result, stop | run, status, result |
+| Agents | discover, configure, create, use | — |
+| Workspaces | list, read, upload, download, edit | — |
+| Skills | list, install, select, remove | — |
+| Tools | available tools and schemas | — |
+| Workflows | definitions, run, status, result | — |
+| Interaction | questions, approvals, answers | prompts, answer |
+| Events | state changes filtered by permission | — |
+
+Desktop and server use the same API. The gateway forwards authenticated requests to the User
+executor and never uses the Admin API; it owns no agent or workflow state. A user's history is
+the agents' conversations and tasks, never the Engine journal, which stays the console's
+administrator domain. These contracts are written in `docs/spec/user-api.md` before the app
+builds on them.
+
+## 12. Roadmap and completion criteria
+
+| Step | Goal | Done when |
+|---|---|---|
+| M2-A | packages | independent packages on Worker pools — **done** |
+| M2-B | configurator, system definitions | the whole system is built from the minimal M0 and survives failures mid-way |
+| M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
+| M2-D | Workspace, Sandbox, Model, MCP | real backends, skills, external effect contracts |
+| M2-E | Auth, tenants, sessions | OIDC, policy, per-user isolation, session end |
+| M2-G | product integration | workflows, the complete User API, conversation and task management |
+| M2-F, M2.5 | deployment and app | offline install and the product end to end (`entelia-app`) |
+
+M2-G is the maintainer's added step for product integration; its parts may land inside M2-C–E.
+
+## 13. Completion gate (acceptance tests, none passed yet unless marked)
+
+**System composition**
+1. The standard system is built from the minimal M0.
+2. A configurator failing mid-way resumes.
+3. Package install and removal are independent of registry registration.
+
+**Agent**
+4. Conversation with a real OpenAI-compatible model.
+5. Dynamic tool discovery and schema-based calls.
+6. A new third-party tool used with no agent change (§9).
+7. Subagents with limited authority.
+8. Context compaction and long conversations.
+9. Skills discovered and executed.
+10. Workflows with user approval.
+11. Cooperative Stop and legal executor ending.
+
+**Resources and security**
+12. Local OIDC and external Keycloak.
+13. Two tenants isolated in data and access.
+14. Workspaces kept after the session ends.
+15. Filesystem and S3/PVC backends checked.
+16. Sandboxes of different sessions isolated — *partial: per-session Sandbox built*.
+17. Credential authority, scope and expiry checked.
+18. MCP over stdio and HTTP — *stdio built*.
+
+**Recovery**
+19. Agent Worker failure recovered — *built (pools test)*.
+20. Tool Worker failure with `uncertain` — *built (H_NR test)*.
+21. State kept across an Engine restart — *built*.
+22. Restore checks resource and package compatibility.
+23. Duplicate requests do not repeat external effects wrongly.
+24. Repeated answers to a resolved question.
+
+**Product integration**
+25. The complete user gateway API.
+26. The same app on desktop and server.
+27. Runtime and packages installed without internet.
+28. Integration with an independent inference process.
+
+## 14. Notes from the check against formal SEL v0.1.1 and the code
+
+1. **Forwarding preserves `A`.** SEL5.3 resolution forwards a miss to the parent with a budget.
+   If a session registry forwards to the tenant registry, a session reaches services the Session
+   Provider excluded. The session registry therefore has no upward forwarding end, or forwards
+   only to a registry composed for that session's allowed set. Decide in M2-B; test in M2-E.
+2. **Registry operations.** `unregister`, `members`, `leave` and migration are formal (SEL5.2,
+   SEL5.4–5.5) but not built; M2-B needs `unregister` for reconfiguration.
+3. **Configurator idempotence.** "Runs once, resumes after failure" rests on keyed grounding
+   (SEL3): every request the configurator sends carries a key derived from the definition and the
+   step, so a resumed run gets the recorded answers instead of creating twice.
+4. **MCP `invoke` is declared deduplicated today** (`programs.md`). That claim holds only for
+   servers that honour the key; otherwise it is non-repeatable (`uncertain` after a failure).
+   Retained item, M2-D.
+5. **Backends move into their packages.** Today `sel/src/entelia_sel/adapters.py` holds identity,
+   authorization, the file vault, local storage, host and bwrap execution, stdio MCP and the
+   models. Each moves to `packages/<name>/…/backends/`; the shared library keeps the protocol,
+   program base, Tool record, runtime and checkers. Where two packages need the same mechanism
+   (the gateway checks assertions Auth issues), the shared library holds only the interface, or
+   the call goes to the Auth executor. Workers then install only their own packages' dependencies
+   (no `anthropic` on a Workspace Worker). Before M2-D.
+6. **Generic manifest fields** (`compatibility`, `configuration.schema`, artifacts) belong to the
+   `entelia` SDK loader, not to SEL.
+7. **Journal growth.** Context in Workspace artifacts (§6.3) keeps executor data small; the
+   Engine's journal retention and compaction is `entelia`'s, tracked there.
+8. **Trust domains** (§10) are a deployment matter (`entelia-app` profiles): one Engine per trust
+   domain until the formal model says otherwise.

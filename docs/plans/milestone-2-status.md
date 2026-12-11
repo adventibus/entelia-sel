@@ -1,6 +1,7 @@
 # Milestone 2 — status
 
-Plan: [`milestone-2.md`](milestone-2.md). Formal baseline `entelia-formal` `v0.1.1`.
+Plan: [`milestone-2.md`](milestone-2.md); target: [`sel-target.md`](sel-target.md) (the completion
+goal, adopted 2026-12-11). Formal baseline `entelia-formal` `v0.1.1`.
 
 ## 2026-12-11 — first end-to-end realization
 

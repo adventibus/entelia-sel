@@ -47,5 +47,5 @@ A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-ur
 
 ## Status
 
-Milestone 2: M2-A (packages, type-aware acquire, Worker pools) done; M2-B–E next
-(`docs/plans/milestone-2-status.md`). No release yet: work stays on `develop`.
+Milestone 2: M2-A (packages, type-aware acquire, Worker pools) done; M2-B next. The target and
+its completion gate: `docs/plans/sel-target.md`; progress: `docs/plans/milestone-2-status.md`. No release yet: work stays on `develop`.
