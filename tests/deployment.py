@@ -31,6 +31,7 @@ POOLS = {
 SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
 THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: its code only in its own pool's environment
 
+from fixtures import fake_inference  # noqa: E402
 from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
@@ -42,7 +43,7 @@ SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
 SESSION = ["session:task", "session:respond"]
 POLICY = {"allow": {
-    "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
+    "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
               "use:acme", "credential:mcp", *SESSION, "session:delegate"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
     "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
@@ -69,6 +70,7 @@ class Deployment:
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
     logs: list[Path] = field(default_factory=list)
     admin_token: str = ""
+    inference: dict = field(default_factory=dict)  # the fake inference servers' requests, by service
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
@@ -204,7 +206,8 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "ws" / "users" / "bob").mkdir(parents=True)
     (d / "ws" / "users" / "alice" / "notes" / "plan.md").write_text(PLAN)
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
-    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET}))
+    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token"}))
+    inference = {name: fake_inference.serve(name) for name in ("inference-a", "inference-b")}
     (d / "users.json").write_text(json.dumps(USERS))
     spec: dict = {}  # the definition's defaults: model summarize, storage users, MCP server tools
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
@@ -217,14 +220,17 @@ def deployment(request, start_server, tmp_path: Path):
         "storage": {"users": str(d / "ws")},
         "mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}},
         "model_scripts": ["fixtures.model_scripts"],
-        "backends": {"model": "fixtures.backends:HeldModel",
-                     "sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"}}))
+        "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
+        "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
+                           "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"}},
+        "backends": {"sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"}}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server()
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
+    dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
     shutil.copytree(HERE / "thirdparty" / "acme_echo", catalog, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
     dep.start_pools()

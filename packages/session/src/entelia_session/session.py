@@ -42,6 +42,8 @@ from typing import Any
 
 from entelia import Endpoint, Idle, handle, on_input, transition
 from entelia import initial as initial_predicate
+from entelia import packages
+from entelia.initialization import InitError
 from entelia_std import authz
 from entelia_std import protocol as P
 from entelia_std.base import Std, StdState, free, json_input
@@ -255,6 +257,7 @@ class SessionProvider(Std):
         s.sessions[sid] = {"status": "created", "principal": principal}
 
 
+PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
 DELEGABLE = ("task", "respond")  # the requests a delegation may cover (its scope σ)
 
 
@@ -292,7 +295,8 @@ class SessionState(StdState):
     r: Endpoint | None = None  # e⁺ toward the session's registry R: its first admin end
     scoped: dict[str, Endpoint] = {}  # the session's scoped ends, by service name
     children: dict[str, Endpoint] = {}  # the executors made for the session (their parent is U)
-    target: dict = {"type": "std.agent"}  # what tasks go to: a type taking ``env`` and ``tools``
+    target: dict = {"type": "std.agent"}  # what tasks go to: a type taking ``env`` and ``tools``,
+    # and ``init``: further initialization parameters of every task's executor (e.g. its model_source)
     delegations: list = []  # [principal, scope]
     requests: dict = {}  # the ingress record, by the client's key
     conflicts: list = []
@@ -396,10 +400,18 @@ class UserSession(Std):
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new executor of the target type — its environment a new end to ``R``, its tools the
         derived scoped ends — and the task, in one commit."""
+        target, given = tx.state.target["type"], tx.state.target.get("init") or {}
+        tools = {n: P.ep(e) for n, e in (r.get("ends") or {}).items() if e is not None and tx.owns(P.ep(e))}
+        try:  # the target's own initialization contract decides; nothing is done if it refuses
+            packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),
+                                              "tools": {n: PROBE for n in tools}})
+        except (InitError, packages.PackageError):
+            r.update(status="done", out=P.refused("bad_target"))  # the derived ends stay held, in r
+            return
+        r.pop("ends", None)
         f = tx.dup(tx.state.r)
-        tools = {n: P.ep(e) for n, e in (r.pop("ends", None) or {}).items() if e is not None and tx.owns(P.ep(e))}
-        q_a = tx.spawn(tx.state.target["type"], {"env": P.endpoint_env(P.ref(f)),
-                                                 "tools": {n: P.ref(e) for n, e in tools.items()}})
+        q_a = tx.spawn(target, {**given, "env": P.endpoint_env(P.ref(f)),
+                                "tools": {n: P.ref(e) for n, e in tools.items()}})
         tx.xfer(f, q_a)
         for e in tools.values():
             tx.xfer(e, q_a)

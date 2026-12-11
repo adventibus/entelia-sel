@@ -6,6 +6,12 @@ environment registry (A1–A3), each answer appended to its transcript. The harn
 a Tool, an operation and its input; an answer without a call is the final text. The Agent transfers no end with a call: the session's Sandbox is
 bound to the session's Workspace scope when it is made (services.py, ``Sandbox``). Everything outside the Engine — the model, the files, the commands, the MCP
 server, the user — is reached only through services (H_pure, H_svc).
+
+**Model selection** (``model_source``; sel-target.md §6.3, SEL16's two patterns): an existing Model
+service by its name in the environment registry (``{"mode": "service", "name": "model"}``, the
+default), or a new Model executor from a provider it finds there (``{"mode": "provision",
+"provider": name, "def": {...}}``: one ``prov(std.model, def)``, the Model end handed over and kept
+for the Agent's life). The Agent's Worker never connects to inference.
 """
 
 from __future__ import annotations
@@ -19,7 +25,16 @@ from entelia_std.base import Std, StdState, free
 from . import harness
 
 
+MODEL_SOURCE = {"oneOf": [
+    {"type": "object", "properties": {"mode": {"const": "service"}, "name": {"type": "string", "maxLength": 128}},
+     "required": ["mode", "name"], "additionalProperties": False},
+    {"type": "object", "properties": {"mode": {"const": "provision"}, "provider": {"type": "string", "maxLength": 128},
+                                      "def": {"type": "object"}},
+     "required": ["mode", "provider", "def"], "additionalProperties": False}]}
+
+
 class AgentState(StdState):
+    model_source: dict = {"mode": "service", "name": "model"}  # how it gets its Model (above)
     task: dict | None = None  # the job being worked on
     transcript: list = []
     tools: dict[str, Endpoint] = {}  # by name: ends given at creation (scoped access) and lookups
@@ -36,6 +51,9 @@ def next_move(a: Any) -> str | None:
     if s.task is None or s.waiting is not None:
         return None
     if "model" not in s.tools:
+        src = s.model_source
+        if src.get("mode") == "provision" and src["provider"] in s.tools:
+            return "provision" if a.owns(s.tools[src["provider"]]) else None
         return lookup_or_wait(a)
     act = s.action
     if act is None:
@@ -55,11 +73,14 @@ def lookup_or_wait(a: Any) -> str | None:
     return "lookup" if a.owns(P.ep(P.env_ref(a.state.env))) else None
 
 
-def needed(s: AgentState) -> str:
-    """The name the Agent looks up next: the model, the action's tool, or the workspace."""
+def needed(s: AgentState) -> tuple[str, str]:
+    """The registry name the Agent looks up next, and the name it keeps the end under: its Model
+    service (kept as ``model``) or Model provider, the action's tool, or the workspace."""
     if "model" not in s.tools:
-        return "model"
-    return s.action["tool"] if s.action["tool"] not in s.tools else "workspace"
+        src = s.model_source
+        return (src["provider"], src["provider"]) if src.get("mode") == "provision" else (src["name"], "model")
+    name = s.action["tool"] if s.action["tool"] not in s.tools else "workspace"
+    return name, name
 
 
 def move(name: str) -> Any:
@@ -70,6 +91,7 @@ def move(name: str) -> Any:
 class Agent(Std):
     type = "std.agent"
     State = AgentState
+    PARAMS = {"model_source": MODEL_SOURCE}  # what a provider's policy may let a requester choose
 
     def accept(self, c: Any, req: dict) -> str | None:
         if req["op"] != "task" or not isinstance(req.get("text"), str):
@@ -83,9 +105,17 @@ class Agent(Std):
     @transition(when=move("lookup"))
     def lookup(self, tx: Any) -> None:
         """Asks the registry for the end of a service the Agent needs (A1)."""
-        s, name = tx.state, needed(tx.state)
+        s, (name, key) = tx.state, needed(tx.state)
         s.waiting = "lookup"
-        self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": name}, tag="lookup", name=name)
+        self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": name}, tag="lookup", name=name, keep=key)
+
+    @transition(when=move("provision"))
+    def provision(self, tx: Any) -> None:
+        """Asks its Model provider for a Model executor of its definition (SEL16, provisioning)."""
+        s, src = tx.state, tx.state.model_source
+        s.waiting = "provision"
+        self.send_call(tx, s.tools[src["provider"]], {"op": "prov", "type": "std.model", "def": src["def"]},
+                       tag="provision")
 
     @transition(when=move("infer"))
     def infer(self, tx: Any) -> None:
@@ -123,11 +153,18 @@ class Agent(Std):
         s.waiting = None
         end = P.ep(P.ok_end(out))
         if tag == "lookup":
+            key = call.get("keep", call["name"])
+            model_needed = "model" not in s.tools and key in ("model", s.model_source.get("provider"))
             if c.owns(end):
-                s.tools[call["name"]] = end
+                s.tools[key] = end
             else:
                 s.transcript.append({"role": "tool", "tool": call["name"], "op": "lookup", "out": out})
-                s.action = None if call["name"] != "model" else {"action": "final", "text": "no model"}
+                s.action = {"action": "final", "text": "no model"} if model_needed else None
+        elif tag == "provision":
+            if c.owns(end):
+                s.tools["model"] = end
+            else:
+                s.action = {"action": "final", "text": f"no model: {P.outcome(out)}"}
         elif tag == "infer":
             s.action = harness.action(out)
         elif tag == "tool":

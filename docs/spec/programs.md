@@ -101,17 +101,24 @@ different resource than the one in committed state is refused, checked by the re
 identity. States name resources and references, never host paths, commands or secrets. Recovery
 after a call may have started follows the Tool's effect class (§5).
 
-**As built today** (moving to the contract package by package: Model first, then Workspace and
-Sandbox, then MCP and Auth; sel-target.md §12): each Worker binds one implementation per kind
-(`runtime.backend(kind, default)`, `backends: {kind: "module:Class"}`), with a default in the code
-when its configuration names none — the silent fallback the contract forbids.
+**Model follows the contract** (`entelia_model.targets`): `ModelState.target` (`{driver, service}`,
+`{driver, endpoint}` or `{driver}`), `model`, `options`; the Worker's `model_drivers` (adapters
+beyond the package's `scripted`, `anthropic`, `openai-compatible`), `model_services` (`{endpoint,
+secret?}`, the secret a name in `resource_secrets_file`) and `model_endpoints` (allowed prefixes for
+direct endpoints). An unresolvable target raises `Unresolvable`: no answer, no record, the
+activation released and logged. The Agent selects its Model by `model_source` (§12).
+
+**Not yet** (Workspace and Sandbox in M2-D, MCP and Auth in M2-E; sel-target.md §12): each Worker
+binds one implementation per kind (`runtime.backend(kind, default)`, `backends: {kind:
+"module:Class"}`), with a default in the code when its configuration names none — the silent
+fallback the contract forbids.
 
 | Package | Interface (`kind`) | Local implementation | Resources in the Worker's configuration |
 |---|---|---|---|
 | `entelia/workspace` | `StorageBackend` (`storage`): read, write, list, stat, delete, each within a scope prefix, refusing a physical target outside it | `LocalStorage` | `storage: {resource: directory}` |
 | `entelia/sandbox` | `SandboxBackend` (`sandbox`): run over an attachment `{resource, prefix, mode}` | `LocalRuntime` (no isolation), `BwrapRuntime` (H_S) | `storage` (the same binding) |
 | `entelia/mcp` | `McpClient` (`mcp`): one session, initialize first | `StdioClient` (minimal environment) | `mcp_servers: {name: {command, env}}` |
-| `entelia/model` | `ModelBackend` (`model`): the inference contract (`entelia_model.protocol`) | `ScriptedBackend` (scripts from `model_scripts`), `ClaudeBackend` | the SDK's own credential |
+| `entelia/model` | `ModelBackend`: the inference contract (`entelia_model.protocol`), selected by the executor's `target` (above) | `ScriptedBackend` (scripts from `model_scripts`), `ClaudeBackend`, `ChatCompletions` (OpenAI-compatible) | `model_drivers`, `model_services`, `model_endpoints` |
 | `entelia-std` | `IdentityBackend` (`identity`), `PolicyBackend` (`policy`), `CredentialBackend` (`credentials`) | `LocalIdentity`, `LocalPolicy`, `LocalVault` | `assertion_key_file`, `policy`, `vault_dir`, `resource_secrets_file` |
 
 The Model knows nothing of the Agent: the Agent's harness (`entelia_agent.harness`) owns the
@@ -381,16 +388,24 @@ committed by `U` under BoundAuthorized (§7.2).
 
 ## 11. Model and MCP [F: SEL15, SEL16]
 
-- **Model:** a read-only Tool; `infer(transcript)` returns the next action. Scripts (`echo`,
-  `summarize`) for tests; `script: claude` calls Claude through the Anthropic SDK with one client
-  tool `use` (service, operation, input), the credential from the Worker's environment.
+- **Model:** a read-only Tool; `infer` takes the inference contract and returns the next action.
+  Its backend is the executor's `target` (§1.3): `scripted` (scripts `echo`, `summarize` for
+  tests), `anthropic` (Claude through the Anthropic SDK; the Agent's harness offers one client tool
+  `use`: service, operation, input), `openai-compatible` (Chat Completions). One Worker serves
+  executors on different targets; secrets are the Worker's.
 - **MCP:** `list` (`tools/list`) and `invoke` (`tools/call`, deduplicated) over stdio. A call needing
   credentials carries a reference ι, resolved by the adapter's Worker.
 
 ## 12. Agent [F: SEL13, SEL14]
 
-- **State:** `task`, `transcript`, `tools` (name → end looked up in the environment), `action`,
-  `waiting`.
+- **State:** `model_source`, `task`, `transcript`, `tools` (name → end looked up in the
+  environment), `action`, `waiting`.
+- **Model selection** (`model_source`, public): `{mode: service, name}` (default `model`), the end
+  looked up and kept as `model`; or `{mode: provision, provider, def}`: the provider looked up, then
+  one `prov(std.model, def)`, the handed-over end kept as `model` for the Agent's life. A refused
+  lookup or provisioning ends the task "no model". The Session Provider's `target.init` gives every
+  task's Agent its parameters (U checks them against the target's initialization contract first:
+  `bad_target` if refused).
 - **Pure** (SEL14): no external input; every model inference, file, command, MCP call and user
   question is a keyed call to a service looked up through its environment registry; replies are
   appended to the transcript (A1–A3). A step after `uncertain` asks again under a new key.

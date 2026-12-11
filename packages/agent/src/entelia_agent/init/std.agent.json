@@ -48,6 +48,9 @@
     }
    ]
   },
+  "model_source": {
+   "type": "object"
+  },
   "result": {},
   "task": {
    "anyOf": [
@@ -79,13 +82,60 @@
    ]
   }
  },
- "public": {},
+ "public": {
+  "model_source": {
+   "oneOf": [
+    {
+     "additionalProperties": false,
+     "properties": {
+      "mode": {
+       "const": "service"
+      },
+      "name": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "mode",
+      "name"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "def": {
+       "type": "object"
+      },
+      "mode": {
+       "const": "provision"
+      },
+      "provider": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "mode",
+      "provider",
+      "def"
+     ],
+     "type": "object"
+    }
+   ]
+  }
+ },
  "state": {
   "action": null,
   "calls": [],
   "ctr": 0,
   "env": null,
   "member": null,
+  "model_source": {
+   "mode": "service",
+   "name": "model"
+  },
   "result": null,
   "task": null,
   "tools": {},

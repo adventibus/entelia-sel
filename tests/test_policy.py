@@ -61,3 +61,13 @@ def test_one_checker_fail_closed_with_rules_across_fields():
 
 def refused_by(pol: dict, d: dict) -> bool:
     return policy.refusal(d, pol, PARAMS) == "not_allowed"
+
+
+def test_the_rule_across_fields_sees_the_template_too():
+    # the template fixes the script; the caller may set a budget only if the script is "summarize"
+    pol = {"init": {"script": "echo", "model": {"$ref": "grant:model"}},
+           "overrides": {"budget": {"type": "integer"}},
+           "all": {"anyOf": [{"properties": {"script": {"const": "summarize"}}},
+                             {"type": "object", "properties": {"budget": False}}]}}
+    assert policy.refusal({}, pol, PARAMS) is None
+    assert refused_by(pol, {"budget": 5})  # the merged parameters say "echo"

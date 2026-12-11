@@ -16,7 +16,7 @@ def echo(request: dict) -> dict:
 
 
 class ScriptedBackend:
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], conn: dict[str, Any] | None = None) -> None:
         self.scripts: dict[str, Callable[[dict], dict]] = {"echo": echo}
         for module in cfg.get("model_scripts") or []:
             self.scripts.update(importlib.import_module(module).SCRIPTS)

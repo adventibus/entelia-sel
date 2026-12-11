@@ -1,0 +1,150 @@
+"""Backends selected by executors, connected by Workers (sel-target.md §6.0, the Model reference;
+gate items 29, 30, 36, 38): one Model Worker serves executors on different inference services;
+the generic provider makes Model executors within its policy; an Agent gets its own Model from a
+provider; a target the Worker cannot resolve is never served by another backend."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from entelia_model import targets
+from entelia_model.chat_completions import ChatCompletions
+from fixtures import fake_inference
+
+ALICE = "tok-alice"
+REQ = {"op": "infer", "messages": [{"role": "user", "text": "hello"}]}
+
+
+def models(d) -> dict:
+    return {e: x for e, t, x, _ in d.states() if t == "std.model"}
+
+
+# ---- the package's own resolution -------------------------------------------------------------
+
+
+def test_a_target_is_resolved_by_the_worker_or_refused_never_replaced(tmp_path):
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text(json.dumps({"k": "s3cret"}))
+    cfg = {"model_services": {"a": {"endpoint": "http://a.internal/v1", "secret": "k"}},
+           "model_endpoints": ["https://allowed.example/"], "resource_secrets_file": str(secrets)}
+    assert targets.connection({"driver": "openai-compatible", "service": "a"}, cfg) == \
+        {"endpoint": "http://a.internal/v1", "secret": "s3cret"}
+    assert targets.connection({"driver": "openai-compatible", "endpoint": "https://allowed.example/v1"}, cfg)["endpoint"]
+    for target, why in [({"driver": "nope"}, "no model driver"),
+                        ({"driver": "openai-compatible", "service": "b"}, "no model service"),
+                        ({"driver": "openai-compatible", "endpoint": "http://10.0.0.1/v1"}, "may not reach"),
+                        ({"driver": "openai-compatible", "service": "a", "endpoint": "https://allowed.example/"},
+                         "not both")]:
+        with pytest.raises(targets.Unresolvable, match=why):
+            targets.resolve(target, cfg)
+
+
+def test_the_chat_completions_adapter_speaks_the_inference_contract():
+    server, url, seen = fake_inference.serve("x")
+    try:
+        out = ChatCompletions({}, {"endpoint": url, "secret": "t"}).infer(
+            "m1", {"system": "be brief", "messages": [{"role": "user", "text": "hi"}], "tools": [],
+                   "options": {"maxTokens": 10}})
+    finally:
+        server.shutdown()
+    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end"}
+    [r] = seen
+    assert r["path"] == "/v1/chat/completions" and r["auth"] == "Bearer t"
+    assert r["body"]["max_tokens"] == 10 and r["body"]["messages"][0] == {"role": "system", "content": "be brief"}
+
+
+# ---- one Worker, several backends; no fallback (gate 29, 38) ----------------------------------
+
+
+def test_one_model_worker_serves_executors_on_different_backends(deployment):
+    d = deployment
+    for name, service, model in [("model-a", "inference-a", "qwen"), ("model-b", "inference-b", "llama"),
+                                 ("model-x", "nowhere", "qwen")]:
+        init = {"target": {"driver": "openai-compatible", "service": service}, "model": model}
+        assert "ok" in d.admin(f"create:{name}", "root", {"op": "create", "name": name, "type": "std.model",
+                                                          "init": init})
+        assert "ok" in d.admin(name, "root", {"op": "lookup", "name": name})
+    assert d.admin("infer:a", "model-a", REQ)["ok"]["text"] == "inference-a/qwen: hello"
+    assert d.admin("infer:b", "model-b", REQ)["ok"]["text"] == "inference-b/llama: hello"
+    assert [r["auth"] for r in d.inference["inference-b"]] == ["Bearer b-token"]  # the Worker's secret
+    assert [r["auth"] for r in d.inference["inference-a"]] == [None]
+    states = models(d)
+    assert "b-token" not in json.dumps(states)  # never in committed state
+
+    # the Model Worker replaced: the same executors, their selected targets unchanged, still served
+    before = {e: x["target"] for e, x in models(d).items()}
+    d.kill_worker("agents-1")
+    d.start_worker("agents-2", "agents")
+    assert d.admin("infer:b2", "model-b", REQ)["ok"]["text"] == "inference-b/llama: hello"
+    assert {e: x["target"] for e, x in models(d).items()} == before
+    assert [r["auth"] for r in d.inference["inference-b"]] == ["Bearer b-token"] * 2
+
+    # a target this Worker cannot resolve: no answer, nothing recorded, no other backend used
+    with pytest.raises(AssertionError, match="timed out"):
+        d.admin("infer:x", "model-x", REQ, timeout=5)
+    [x] = [s for s in models(d).values() if s["target"].get("service") == "nowhere"]
+    assert x["record"] == []
+    assert len(d.inference["inference-a"]) == 1 and len(d.inference["inference-b"]) == 2
+    logs = "".join(p.read_text(errors="replace") for p in d.logs)
+    assert "this Worker has no model service 'nowhere'" in logs
+
+
+# ---- the generic provider makes Model executors within its policy (gate 36) -------------------
+
+
+def test_the_provider_allows_only_the_policys_backend_and_model_pairs(deployment):
+    d = deployment
+    pol = {"std.model": {
+        "init": {},
+        "overrides": {"target": {"type": "object"}, "model": {"type": "string"}},
+        "all": {"oneOf": [
+            {"properties": {"target": {"properties": {"service": {"const": "inference-a"}}, "required": ["service"]},
+                            "model": {"enum": ["qwen", "llama"]}}, "required": ["target", "model"]},
+            {"properties": {"target": {"properties": {"service": {"const": "inference-b"}}, "required": ["service"]},
+                            "model": {"const": "big"}}, "required": ["target", "model"]}]}}}
+    assert "ok" in d.admin("models", "root", {"op": "create", "name": "models", "type": "std.provider",
+                                              "init": {"policies": pol}})
+    assert "ok" in d.admin("models:end", "root", {"op": "lookup", "name": "models"})
+
+    def prov(key: str, service: str, model: str) -> dict:
+        return d.admin(key, "models:end", {"op": "prov", "type": "std.model", "def": {
+            "target": {"driver": "openai-compatible", "service": service}, "model": model}})
+
+    assert prov("p:bad-pair", "inference-b", "qwen") == {"refused": "not_allowed"}
+    assert prov("p:bad-host", "inference-a", "big") == {"refused": "not_allowed"}
+    assert d.admin("p:secret", "models:end", {"op": "prov", "type": "std.model", "def": {
+        "target": {"driver": "openai-compatible", "service": "inference-a", "secret": "x"}, "model": "qwen"}}) \
+        == {"refused": "not_allowed"}  # a field the type's own schema does not have
+    assert "ep" in prov("p:b", "inference-b", "big")["ok"]
+    assert d.admin("infer:p", "p:b", REQ)["ok"]["text"] == "inference-b/big: hello"
+
+
+# ---- an Agent gets its own Model from a provider (gate 30) ------------------------------------
+
+
+def provisioned_models(doc: dict) -> None:
+    """The operator's definition: a Model provider granted to sessions, no shared Model; every
+    task's Agent provisions its own."""
+    doc["services"]["models"] = {"type": "std.provider", "init": {"policies": {"std.model": {
+        "init": {"target": {"driver": "scripted"}},
+        "overrides": {"model": {"type": "string", "enum": ["echo"]}}}}}}
+    sessions = doc["services"]["sessions"]["init"]
+    sessions["grants"]["models"] = "$grant:models"
+    sessions["services"] = [s for s in sessions["services"] if s["name"] != "model"]
+    sessions["services"].append({"name": "models", "kind": "shared", "grant": "models"})
+    sessions["target"] = {"type": "std.agent", "init": {"model_source": {
+        "mode": "provision", "provider": "models", "def": {"model": "echo"}}}}
+
+
+@pytest.mark.definition(provisioned_models, {})
+def test_an_agent_provisions_its_own_model(deployment):
+    d = deployment
+    sid = d.session(ALICE)
+    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "say this back"})
+    assert status == 202, body
+    assert "say this back" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    used = [s for s in models(d).values() if s["record"]]
+    assert len(used) == 1 and used[0]["model"] == "echo"  # the provisioned Model, not Root's
+    [agent] = [x for _, t, x, _ in d.states() if t == "std.agent"]
+    assert agent["model_source"]["mode"] == "provision" and "model" in agent["tools"]

@@ -9,7 +9,8 @@ A policy for one type is ``{"init": template, "overrides": {field: schema}, "all
   untouched by a registry's ``create``, which substitutes only the texts ``"$self"`` and
   ``"$grant:…"``, so a provider's templates pass through the definition that creates it.
 - the **overrides** are the fields a caller may set, each with a schema; ``all``, optional, is a
-  schema over the caller's whole ``def``, for rules across fields. Schemas are checked by the SDK's
+  schema over the final parameters — the template with the caller's ``def`` over it, every end
+  token standing for an end — for rules across fields. Schemas are checked by the SDK's
   one checker (``entelia.initialization``: the same vocabulary as initialization descriptors,
   fail-closed). A policy using a keyword outside it is malformed: a definition carrying it is
   refused when loaded (``malformed``), and a provider holding it refuses every ``prov`` for that
@@ -116,6 +117,12 @@ def refusal(definition: Any, policy: Any, params: dict[str, Any]) -> str | None:
             return "not_allowed"
         if not valid(value, overrides[field]) or not valid(value, params[field]):
             return "not_allowed"
-    if "all" in policy and not valid(definition, policy["all"]):
-        return "not_allowed"
+    if "all" in policy:  # over the final parameters: the template with the def over it
+        template = policy.get("init") or {}
+        merged = fill({**template, **definition}, {t: PROBE for t in tokens(template)})
+        if not valid(merged, policy["all"]):
+            return "not_allowed"
     return None
+
+
+PROBE = {"chan": {"init": 0}, "sign": "+"}  # stands for an end in a check; the spawn uses its own

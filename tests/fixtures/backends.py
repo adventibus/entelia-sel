@@ -24,8 +24,8 @@ def started(cfg: dict, kind: str, entry: dict, limit_s: float = 60.0) -> None:
 
 
 class HeldModel(ScriptedBackend):
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        super().__init__(cfg)
+    def __init__(self, cfg: dict[str, Any], conn: dict[str, Any] | None = None) -> None:
+        super().__init__(cfg, conn)
         self.cfg = cfg
 
     def infer(self, model: str, request: dict) -> dict:
