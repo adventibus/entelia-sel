@@ -450,6 +450,23 @@ suite has not been run on these changes. D–H open (`sel-target.md` §12, CP).
 
 Next: 4. Model reference (MR), then 5. conformance D–H.
 
+## 2026-12-11 — step 4: Model reference; plan extended for M2-C–E
+
+- **Model reference** (SEL `ca6d587`): `std.model` selects its backend (`target`, `model`,
+  `options`); `entelia_model.targets` resolves against the Worker's drivers, services (secret by
+  name) and allowed endpoints; an OpenAI-compatible adapter; no fallback (unresolvable: no answer,
+  no record, logged). The Agent's `model_source` takes a service by name or provisions its own
+  Model; `U` passes `target.init` and refuses `bad_target`. Provider `all` rules check the template
+  with the def over it. Tests: two inference services in one Worker, Worker replaced with targets
+  unchanged, provider pairs, an Agent provisioning its Model (gates 29, 30, 36, 38).
+- **Plan** (`sel-target.md`): the General Agent as a C9 construction with subgraphs, written first
+  (`docs/spec/agent.md`, M2-C0); Workspace as the Agent's environment; skills by progressive
+  disclosure; bounded context and compaction as a protocol; basic dynamic MCP in M2-C4; Workspace,
+  Sandbox, MCP and Auth each to show the backend contract (gates 43–49); General Agent gates 50–56.
+  `entelia` `docs/plans/journal-storage.md`: physical journal encoding, measured first.
+
+Next: 5. conformance D–H.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

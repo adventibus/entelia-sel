@@ -265,7 +265,63 @@ returns the existing task, never a second agent (built: keyed grounding, SEL3).
 
 ### 6.3 `entelia/agent` — the general harness
 
-**Model selection (with the Model reference, §12).** The Agent's state names how it gets its
+**A construction first** (M2-C0, `docs/spec/agent.md`, before the M2-C harness). The General Agent is
+an Entelia distributed state machine, not an application workflow that happens to persist its
+state: a Standard Program `P = (S, D, Init, T, H)` (Core C9), with its control states, durable
+data, initial states, admission, handlers, transitions, rest condition, invariants and a
+refinement projection onto a small base graph (`Initialized, Working, Settling, Completed,
+Stopping`), written before the code. It is composed of **subgraphs** — construction units of the one
+program, not executor kinds, not a workflow engine:
+
+| Subgraph | Concern |
+|---|---|
+| Environment | environment acceptance; required ends (registry; scoped Workspace) |
+| Discovery | instructions, skills (metadata), Model, tool descriptions |
+| Context | working context, transcript archive, compaction |
+| Reasoning | Model requests, observed answers, the next action |
+| Invocation | tool calls and their results |
+| Delegation | subagent provisioning, environment and scope handed on |
+| Recovery | policies for `refused`, `uncertain`, invalid observations |
+| Ending | Stop, pending work settled, ends returned, legal `term` |
+
+Each subgraph states its entry condition, durable control, admitted events, handler edges,
+transition edges, invariants, exit condition, rest condition and failure policy; the program's
+`R_h`, `R_t` are their union lifted onto the whole state, each preserving the others' parts and the
+global invariant. The control state is a product of the subgraphs' components constrained by the
+invariant, never an enumerated product. Rules the construction keeps:
+
+- **Distributed observation.** Sending a request, the service doing the work, the service
+  committing its reply and the Agent observing it are four facts. Transitions depend only on
+  committed state and the Agent's LocalView; no FIFO assumption; replies matched by end and key.
+  Handlers consume observations; transitions perform channel operations (C9).
+- **One caller construction** (SEL3): `pending: {key → {end, request, purpose}}`; `purpose`
+  (`skill.metadata`, `context.archive`, `context.summarize`, `reasoning.infer`, `tool.invoke`,
+  `delegation.provision`, …) says which subgraph the reply is for; the caller code knows no
+  service's meaning.
+- **Failures are edges.** A missing reply is not a failure; `refused`, `uncertain` and invalid
+  replies have explicit edges per subgraph; a Worker failure is not an Agent transition. An
+  `uncertain` external effect is never silently turned into a new invocation: the Agent checks by a
+  safe request, asks the user, or returns the uncertainty. No timeout from the Worker's clock; a
+  deadline is an observed message of a service whose contract says so.
+- **Initialization is a graph, the constructor pure.** For the standard Agent, a scoped Workspace
+  is required before inference: given by the requester by legal transfer after handover (SEL6), or
+  obtained through an authorized service protocol — never duplicated as a provider grant.
+  `InitReady = EnvAccepted ∧ WorkspaceAccepted ∧ OwnsRequiredEnds`; arrival order is free. A
+  requester that never supplies the Workspace leaves the Agent waiting (Formal does not oblige it):
+  the product defines refusal or an observable cancel.
+- **Stop is a request** (C3.5–C3.6): `Running → Stopping → Draining → Settling → Terminated`; no new
+  tool work after Stop; started effects are not cancelled by it; cancelling a task and ending the
+  executor are separate operations.
+- **Verification by the construction:** graph conformance, view agreement, endpoint ownership,
+  keyed grounding, event deferral, reordered replies, no inference before `InitReady`, recovery at
+  every commit boundary, legal rest and ending, refinement to the base graph, purity (SEL14).
+
+**Workspace is the Agent's execution environment** (M2-C1), not a tool found on demand: skills,
+instructions, memory, transcripts and artifacts live there; existing scopes are reused, a new
+Workspace is never provisioned needlessly; initialization fails explicitly when the required
+authority cannot be obtained.
+
+**Model selection (built with the Model reference, §12).** The Agent's state names how it gets its
 model: an existing service by registry name (`{mode: service, name: model.coding}`), or a new
 Model executor from a provider (`{mode: provision, provider: providers.model, def: {target,
 model}}`), made once and kept for the task (SEL16's two patterns). The Agent Worker never
@@ -280,11 +336,21 @@ for. Target:
 - **Subagents:** the same `std.agent` (or a compatible type) created through a provider end the
   parent holds; the child gets only the workspace and tool scope it needs, never all of the
   parent's authority.
-- **Context:** durable state of the shape
-  `task, phase, pendingCalls, workingContext, summary, transcriptRef, memoryRefs, artifactRefs,
-  contextBudget, stopping` — no full history rewritten on every commit; large results as
-  immutable or versioned Workspace artifact references. Policies: context budget, automatic
-  summarization, tool result size limit, maximum steps, maximum concurrent subagents.
+- **Context** (M2-C3): bounded working context — `summary_ref`, `transcript_ref`, recent messages,
+  memory, skill and artifact references, a revision and a token budget — never an indefinitely
+  growing transcript in state. The full transcript is append-oriented or immutable, versioned
+  Workspace data with stable event identities; a reference is committed only after the storage
+  acknowledgement is observed (`Discard(e) ⇒ ArchiveAcknowledged(e)`), and a repeated write of the
+  same identity is safe. Compaction is a distributed protocol of the Agent, Workspace and Model,
+  each step its own commit; pending calls, authority, unresolved work, tool-call/result pairs,
+  active instructions and observed uncertainty stay structured durable state, never entrusted to a
+  summary (a summary's faithfulness is the Model's contract, not Formal's). Policies: context
+  budget, compaction thresholds, tool-result size limit, maximum steps, maximum concurrent
+  subagents.
+- **Inference requests grow the journal too:** a bounded Agent state alone does not bound it, since
+  each `infer` message and the Model's record carry the context. M2-C sends bounded inline context;
+  reference-based context (an artifact and its digest, read through an authorized Workspace scope —
+  a reference grants nothing) follows with M2-D.
 - **Memory:** Workspace data and a search tool first; a memory executor only when it needs its
   own meaning.
 - **Ending work:** after Stop, no new work and no new tool calls; existing external effects are
@@ -404,7 +470,12 @@ insufficient.
 A skill is not an executor: `SKILL.md`, `references/`, `scripts/`, `assets/`, installed in a
 Workspace scope (system, tenant, user, project) and discovered and read by the agent. Skill code
 never runs in the agent's Worker: only through an allowed Sandbox or tool. Installing a skill
-grants no new authority.
+grants no new authority. **Progressive disclosure** (M2-C2): compact metadata (name, description,
+path, version) discovered at initialization — searched or paged when the catalog is large, never
+all injected into every request; a selected `SKILL.md` loaded when relevant; references, scripts
+and assets read on demand; all through ordinary Workspace requests (Discovery subgraph), no Skill
+Manager, no host filesystem access from the Agent's Worker. Executing skill scripts through a
+Sandbox completes in M2-D.
 
 ## 7. From package to use
 
@@ -465,8 +536,11 @@ creation, no clock or randomness — creating an external resource belongs to th
 execution, under its Tool contract. Both ways keep the typed initial data, the codec round trip
 (decode, encode to the same bytes), the type's invariants and initial predicates, and InitLinked
 (the ends are the spawn's own, passed by `f(ends)`). **Committed** (`entelia` `f170a79`): the SDK
-computes the constructor twice and refuses differing bytes; freedom from effects is the author's
-obligation, not checked.
+computes the constructor twice and refuses differing bytes — a diagnostic for nondeterminism, not a
+proof of purity (a constructor could repeat an effect and return the same bytes); determinism and
+freedom from effects are the constructor's contract. The pre-check of a creator (provider, `U`)
+builds the state with placeholder ends; the spawn itself names the ends its commit allocates
+(InitLinked).
 
 ### 7.3 Service description
 
@@ -630,18 +704,24 @@ builds on them.
 | 1. SDK | (a) one fail-closed schema checker for descriptors and provider policies, vocabulary §7.4, whole-object schemas; `policy.py` calls it; (b) program constructors (`construct`), deterministic and effect-free; (c) metadata compatibility by format version, execution compatibility by SDK | unsupported keywords refused at any depth; existing bounds kept; a cross-field rule refuses a bad pair; a type with no default state created by its constructor; a metadata-only package of another SDK version accepted when its format matches — **committed** (`entelia` `f170a79`, SEL `5f3e066`) |
 | 2. BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; resource identity, not address; Engine unaware); SEL `programs.md` §1.3 rewritten | **committed** (`entelia` worker-package.md §6.1, SEL programs.md §1.3); no code |
 | 3. CP A–C | (A) one effect class per Tool (`EFFECT`, `OPS`); (B) H_NR: at most once per introducing activation, failure `uncertain`, no start after the activation is known to have ended; (C) SEL10 statuses and repeated responses | **committed** (SEL `3e7e954`; full suite 55 passed) |
-| 4. MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (shared checker, whole-object rule for target/model); Agent model selection (service or provision) | gate items 29, 30, 36, 38, 40, 41 for Model — **planned** |
+| 4. MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (shared checker, whole-object rule for target/model); Agent model selection (service or provision) | gate items 29, 30, 36, 38 for Model, and Worker replacement with targets unchanged — **committed** (SEL `ca6d587`). Model is the first reference only: it does not establish the architecture for the other packages (gates 43–51) |
 | 5. CP D–H | (D) SEL7.2 strict TableGranted, U a member of R, failure cleanup recorded; (E) a target type checked by its declared initialization parameters (descriptor), not its internal state; (F) contract-driven checkers; (G) SEL-21 premise checker over steps; (H) `docs/verification/conformance.md`; MCP effect class by target | **planned** |
-| M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
-| M2-D | Workspace, Sandbox | storage target and resource identity, backend-specific scoped attachment, persistent sandbox runtime identity and lifecycle; filesystem and S3; skills |
-| M2-E | MCP, Auth, tenants, sessions | dynamic MCP targets (HTTP endpoints, approved stdio profiles), per-executor trust domains, issuer-bound credential references, gateway trust configuration, OIDC, per-user isolation, session end; `runtime.backend()` removed |
+| M2-C0 | Agent construction specification | `docs/spec/agent.md`: the C9 program, its subgraphs, base graph and refinement (§6.3), reviewed before code |
+| M2-C1 | Agent initialization | Environment and Workspace subgraphs; `InitReady`; recovery at every boundary |
+| M2-C2 | skills and instructions | Workspace-based discovery, progressive disclosure, versioned references |
+| M2-C3 | context | bounded working context, transcript archive, budgets, compaction as a protocol |
+| M2-C4 | general tool discovery | native SEL tools, third-party package tools and MCP tools by registry descriptions and operation schemas, no hardcoded server or operation names; **basic dynamic MCP**: an MCP executor connected at run time (approved stdio profile or Streamable HTTP endpoint), initialization and capability negotiation, real `tools/list` schemas, invocation, structured results |
+| M2-C5 | agent lifecycle | conversations, subagents, Stop and ending, recovery |
+| M2-D | Workspace, Sandbox | Workspace: local filesystem and S3-compatible (MinIO in tests), storage target, stable resource identity, backend-specific scoped attachment; Sandbox: local/bubblewrap and a container runtime, persistent runtime identity, provisioning, attachment, execution, recovery after Worker replacement, explicit disposal; Workspace and Sandbox Workers share storage without sharing authority; large artifacts by reference; skill scripts through a Sandbox |
+| M2-E | MCP production, Auth, tenants, sessions | MCP authentication (configured credentials, OAuth), connection lifecycle and reconnection, `resources` and `prompts` (support documented), effect class by server contract; per-executor trust domains, issuer-bound credential references, gateway trust configuration, OIDC, per-user isolation, session end; `runtime.backend()` removed |
 | M2-G | product integration | workflows, the complete User API, conversation and task management |
 | M2-F, M2.5 | deployment and app | offline install and the product end to end (`entelia-app`) |
 
 M2-G is the maintainer's added step for product integration; its parts may land inside M2-C–E.
 
 **Order** (approved 2026-12-11): WP → 1. SDK → 2. BK → 3. CP A–C → 4. MR → 5. CP D–H → M2-C →
-M2-D → M2-E. Production Workspace, Sandbox, MCP and Auth backends wait for step 5. Each step is
+M2-D → M2-E. Production Workspace, Sandbox, MCP and Auth backends, and the General Agent, wait for
+step 5. Within M2-C the construction specification (C0) comes before the harness (C1–C5). Each step is
 bounded: no new framework, manager, executor kind or Engine operation; no Formal change to fit the
 implementation.
 
@@ -719,6 +799,40 @@ the Worker respects).
     whose configuration reaches a different resource refuses it. Checked by the resource's own
     identity, not by equal service names or endpoints.
 
+**Backends across packages** (Model is only the first reference; each package shows the items that
+apply to its contract, against actual backend implementations, not only scripted fixtures)
+43. Workspace: one Worker serves a filesystem and an S3-compatible Workspace; stable resource
+    identity, persistent data and scoped access across Worker replacement.
+44. Sandbox: local and container runtimes; runtime provisioning, stable runtime identity, scoped
+    Workspace attachment, execution, recovery after Worker replacement, explicit disposal.
+45. Workspace and Sandbox Workers share physical storage without sharing unrestricted authority; an
+    unsupported storage/attachment pair is refused, the Agent's calls unchanged.
+46. MCP: executors connected at run time over approved stdio profiles and Streamable HTTP;
+    initialization, capability negotiation, tool discovery with schemas, invocation, structured
+    results; authentication, lifecycle and recovery by the server's actual contract.
+47. Auth: identity, policy and credential stores selected per trusted configuration (34–35).
+48. Per applicable package: several targets in one Worker; authorized dynamic provisioning;
+    backend and Worker deployed independently; no silent fallback; effect recovery by class.
+49. Adding an adapter changes no Engine, Core or unrelated executor (41, per package).
+
+**General Agent** (M2-C)
+50. Native, third-party and MCP tools used by the Agent through descriptions and schemas, with no
+    hardcoded server or operation names; a newly connected MCP server's real schemas are read and
+    called.
+51. Agent initialization (registry, scoped Workspace, discovery, Model) recovers after Worker
+    replacement at every boundary; no inference before `InitReady`.
+52. Skills discovered from the Workspace without hardcoded paths in the harness and without loading
+    every skill into the prompt; skill scripts run only through authorized services.
+53. Long conversations keep bounded working state and inference context; the full transcript and
+    artifacts stay reachable through authorized Workspace operations; compaction survives Worker and
+    Engine failures.
+54. Restore leaves no unresolved artifact reference within the supported retention horizon; no
+    artifact of one history overwritten by another.
+55. Journal growth measured under long Agent workloads: bytes per commit, state size, replay time,
+    storage amplification.
+56. Construction checks on the Agent: graph conformance, view agreement, keyed grounding, event
+    deferral, reordered replies, legal rest and ending, refinement to the base graph.
+
 **Product integration**
 25. The complete user gateway API.
 26. The same app on desktop and server.
@@ -752,8 +866,14 @@ the Worker respects).
    each package (§6.0; Model in MR, the rest in M2-D/E).
 6. **Generic manifest fields** (`compatibility`, `configuration.schema`, artifacts) belong to the
    `entelia` SDK loader, not to SEL.
-7. **Journal growth.** Context in Workspace artifacts (§6.3) keeps executor data small; the
-   Engine's journal retention and compaction is `entelia`'s, tracked there.
+7. **Journal growth.** The journal records realized steps, but a Standard Program's state is one
+   complete encoded value per `comp`, and each `infer` carries its context: an append-only
+   transcript makes storage grow as O(n²) in turns. Four separate levels: the LLM context (tokens),
+   the executor state (bounded, §6.3), the physical journal encoding (`entelia`: lossless payload
+   deduplication first, compression, binary delta only when measured; the Engine never interprets
+   program state; replay and restore identical — `entelia` `docs/plans/journal-storage.md`), and
+   retention (checkpoints are not retention; any horizon must keep the restore contract and the
+   external artifacts restored states refer to).
 8. **Trust domains** (§10) are a deployment matter for the Engine (`entelia-app` profiles): one Engine per trust
    domain until the formal model says otherwise.
 9. **No backend manager.** A runtime manager that runs and binds every backend, or a central
