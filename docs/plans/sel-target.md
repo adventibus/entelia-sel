@@ -53,7 +53,7 @@ start as Workspace and Agent features.
 | Package | Type | Purpose | Lifetime | State |
 |---|---|---|---|---|
 | `entelia/core` | `std.admin` | bootstrap administrator | system | built |
-| | `std.registry` | registration and discovery | system, tenant, session | partial (§5) |
+| | `std.registry` | registration and discovery | system, tenant, session | built except `members`, `unregister` (§5) |
 | | `std.provider` | configured provisioning | system, tenant | built (SEL6) |
 | | `std.configurator` | runs a system definition | configuration task | planned (M2-B) |
 | `entelia/session` | `std.sessions` | Session Provider | system, tenant | built |
@@ -97,10 +97,13 @@ servers add tenants.
 A registry is a capability directory, not a list of executors. Names are local to a registry; the
 Engine gives dots no meaning.
 
-**Operations** (formal SEL5.2): `list` (with descriptions, SEL8), `lookup`, `resolve` (bounded
-upward search, SEL5.3), `register`, `create`, `grantAdmin` — **built**; `unregister` (removes the
-name from later discovery; the endpoint stays owned: not Stop, not revocation), `members`,
-`leave`, member migration — **in the formal contract, not yet built**.
+**Operations** (formal SEL5.2). **Built:** `list` (with descriptions, SEL8), `lookup`, `resolve`
+(bounded upward search, SEL5.3), `register`, `create`, `grantAdmin`; member records (SEL5.4: the
+`member` notice, `leave`, removal of ends no longer owned) and member migration (SEL5.5:
+`migrateOut`, offer, consent, detach, attach), tested by
+`test_provision_deliver_member_migrate_and_list`. **Not built:** the `members` query (admin; answers
+`M_r`) and `unregister` (admin; removes `D(n)` and `Δ(n)`; the endpoint stays owned: not Stop, not
+revocation) — M2-B.
 
 **Root registry.** The system's initial composition, never reachable by users. Example names:
 `system.auth`, `system.model.default`, `providers.{registry,agent,workspace,sandbox,mcp,interaction,workflow}`,
@@ -124,14 +127,28 @@ composes exactly that; forwarding must preserve it (§14.1).
 
 `std.admin` holds the first administrator authority and requests system composition.
 `std.registry` as §5. `std.provider` creates executors from its configuration and hands them
-over; callers never inject endpoints, admin authority or internal state:
+over; callers never inject endpoints, admin authority or internal state.
+
+Today the provider checks only that the type is allowed and that the `$grant:` names in the
+caller's `def` are its grants, then passes `def` into the child's initial state: a caller can set
+any field, authority fields included. M2-B replaces this with a **provider-controlled
+initialization policy**, per allowed type:
+
+- `init`: the provider's template — every field the caller may not set, including every end
+  (`$self`, `$handover`, `$grant:<name>`). Only the provider's configuration names grants.
+- `overrides`: the fields a caller may set, each with a schema (type, bounds, enumerations); a
+  `def` with any other field, or any `$`-placeholder, is refused `not_allowed`.
+- the child's initial state is the template with the validated overrides, checked against the
+  program's initial predicate before the commit.
 
 ```yaml
 type: std.provider
 configuration:
-  allowedTypes: [std.agent]
-  defaults: {harness: general, maxSteps: 100}
-  allowedOverrides: [instructionsRef, contextBudget]
+  std.agent:
+    init: {harness: general, maxSteps: 100, model: "$grant:model", env: "$handover"}
+    overrides:
+      instructionsRef: {type: string}
+      contextBudget: {type: integer, minimum: 1000, maximum: 200000}
 ```
 
 `std.configurator` replaces `standard.configure()`: an ordinary program that runs a system
@@ -311,8 +328,51 @@ obtains ends by ordinary requests and answers and registers or passes them legal
 | 8 | Session Provider exposed | its executor's Worker |
 | 9 | result checked, done | configurator |
 
-A configurator killed mid-way resumes on a new Worker from its last commit. A definition runs at
-first install and on explicit reconfiguration only — never again on each app start.
+A definition runs at first install and on explicit reconfiguration only — never again on each
+app start.
+
+### 8.1 Bootstrap
+
+From `M0 = {Admin User, Root}`, the operator makes four keyed Admin User calls, each awaited
+before the next: `grantAdmin` on Root (SEL-14: admin authority comes only from `grantAdmin`);
+`create("configurator", std.configurator, {plan})` on Root; `lookup("configurator")`; and
+`run` on the configurator, giving it the new admin end in the same commit (C3.3). The configurator
+accepts one `run`, and answers it when the plan has finished or failed; the answer is kept in the
+Admin User's data for the operator. Root's ends stay with the Admin User and the configurator:
+definitions give services their environment from tenant registries, never from Root.
+
+### 8.2 Recovery protocol
+
+Reusing a request key does not by itself make provisioning idempotent: a key only matches a reply
+to its call. The configurator, the provider and the registry each carry part of the guarantee:
+
+1. **The configurator never re-sends.** A plan is a list of steps, each a call `{id, to, req,
+   give?, after}`. Each step's status is in the configurator's committed state: `waiting`, then
+   `sent` — in the commit that writes the call — then `done(out)` or `failed(out)` in the commit
+   that reads the reply. A step is sent at most once. A configurator whose Worker fails resumes
+   from its last commit on another Worker; the replies to sent steps are on their channels and are
+   read there. Nothing is sent again.
+2. **Endpoint ownership is state, never an assumption.** An end in an answer is owned by the
+   configurator under the step's id; a later step that gives it transfers it in the commit that
+   sends that step, and from then on the configurator no longer owns it.
+3. **No automatic retry.** A step answered `refused` or `uncertain` fails the run: an `uncertain`
+   create may have happened. The configurator answers `run` with the failed step and its answer,
+   and stops. The operator decides; a reconfiguration is a new plan.
+4. **Effectful requests are recorded by their services.** The provider (`prov`) and the registry
+   (`create`, `register`, `unregister`, `grantAdmin`) keep a keyed record `(end, key) → (request,
+   answer)`, as the Tool record does (SEL4). A repeated call — same end, same key, same request —
+   gets the recorded answer and has no second effect: no second spawn, no second entry. The same
+   key with a different request is refused `conflict`. A recorded answer naming an end that was
+   already transferred names it again **without transferring anything**: the end has one owner,
+   the requester that read the first answer; a repeat never creates a second end.
+5. **Restore.** Restore removes a suffix of the journal for every executor at once: the
+   configurator's state and the services' effects go back to one earlier point together, so a
+   step the restored state shows as `waiting` has no effect in it, and sending it again is the
+   first send in that history.
+
+The M2-B recovery test kills the configurator's Worker after each kind of step (sent and
+unanswered; answered and unread; an end received and not yet given) and checks that the finished
+system has each executor and entry exactly once, and that no end has two owners.
 
 ## 9. Extension scenario: a third-party tool
 
@@ -369,7 +429,7 @@ builds on them.
 | Step | Goal | Done when |
 |---|---|---|
 | M2-A | packages | independent packages on Worker pools — **done** |
-| M2-B | configurator, system definitions | the whole system is built from the minimal M0 and survives failures mid-way |
+| M2-B | configurator, system definitions; provider initialization policy; keyed provisioning records; registry `members`, `unregister`; Agent Worker recovery tests | the whole system is built from the minimal M0 by a definition, and survives Worker failures mid-way with every executor and entry made once (§8.2) |
 | M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
 | M2-D | Workspace, Sandbox, Model, MCP | real backends, skills, external effect contracts |
 | M2-E | Auth, tenants, sessions | OIDC, policy, per-user isolation, session end |
@@ -405,8 +465,11 @@ M2-G is the maintainer's added step for product integration; its parts may land 
 18. MCP over stdio and HTTP — *stdio built*.
 
 **Recovery**
-19. Agent Worker failure recovered — *built (pools test)*.
-20. Tool Worker failure with `uncertain` — *built (H_NR test)*.
+19. Agent Worker failure recovered at the harness's boundaries: while waiting for the model,
+    while waiting for a tool, and while taking a result in. *Not yet shown*: the pools test kills
+    the **tools** Worker during a Sandbox run; the Agent Worker needs its own tests (M2-B).
+20. Tool Worker failure with `uncertain` — *built (pools test: the tools Worker killed during a
+    Sandbox run, replaced, the call settled `uncertain`)*.
 21. State kept across an Engine restart — *built*.
 22. Restore checks resource and package compatibility.
 23. Duplicate requests do not repeat external effects wrongly.
@@ -424,11 +487,14 @@ M2-G is the maintainer's added step for product integration; its parts may land 
    If a session registry forwards to the tenant registry, a session reaches services the Session
    Provider excluded. The session registry therefore has no upward forwarding end, or forwards
    only to a registry composed for that session's allowed set. Decide in M2-B; test in M2-E.
-2. **Registry operations.** `unregister`, `members`, `leave` and migration are formal (SEL5.2,
-   SEL5.4–5.5) but not built; M2-B needs `unregister` for reconfiguration.
-3. **Configurator idempotence.** "Runs once, resumes after failure" rests on keyed grounding
-   (SEL3): every request the configurator sends carries a key derived from the definition and the
-   step, so a resumed run gets the recorded answers instead of creating twice.
+2. **Registry operations.** Member records, `leave` and member migration are built (SEL5.4–5.5).
+   Missing are the `members` query and `unregister` (SEL5.2); M2-B adds both — reconfiguration
+   needs `unregister`.
+3. **Configurator recovery** does not rest on request keys alone: the provider today keeps no
+   record of what it provisioned, so a repeated `prov` would spawn again. §8.2 defines the
+   protocol: the configurator never re-sends a committed step; provider and registry keep keyed
+   records of effectful requests; a repeat names an already-transferred end without transferring
+   it. M2-B.
 4. **MCP `invoke` is declared deduplicated today** (`programs.md`). That claim holds only for
    servers that honour the key; otherwise it is non-repeatable (`uncertain` after a failure).
    Retained item, M2-D.
