@@ -82,7 +82,8 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
             value = schema["default"]
         else:
             raise DefinitionError(f"parameter {name!r} is required")
-        if not policy.valid(value, schema):
+        bare = {k: v for k, v in schema.items() if k != "default"} if isinstance(schema, dict) else schema
+        if not policy.valid(value, bare):  # the SDK's checker; ``default`` is the definition's own
             raise DefinitionError(f"parameter {name!r}: {value!r} does not match {schema}")
         values[name] = value
     if given:
@@ -100,6 +101,11 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
         if not isinstance(svc, dict) or not isinstance(svc.get("type"), str):
             raise DefinitionError(f"service {name!r}: no type")
         init = _params(svc.get("init") or {}, values)
+        if svc["type"] == "std.provider":  # its policies' schemas, checked when configured
+            for t, pol in (init.get("policies") or {}).items():
+                why = policy.malformed(pol)
+                if why is not None:
+                    raise DefinitionError(f"service {name!r}: the policy for {t}: {why}")
         needs = sorted(_grants(init))
         unknown = [n for n in needs if n not in services]
         if unknown:

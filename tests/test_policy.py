@@ -38,3 +38,26 @@ def test_no_end_in_any_form_at_any_depth():
     assert refused({"options": {"x": "$self"}})
     assert refused({"options": {"deep": [{"chan": {"init": 1}, "sign": "+"}]}})
     assert policy.refusal({"options": {"chan": "a name, not an end"}}, POLICY, PARAMS) is None
+
+
+def test_one_checker_fail_closed_with_rules_across_fields():
+    # a keyword the checker does not have refuses the policy, at any depth, never ignored
+    loose = {"init": {}, "overrides": {"budget": {"type": "integer", "multipleOf": 10}}}
+    assert policy.malformed(loose) and policy.refusal({"budget": 7}, loose, PARAMS) == "bad_policy"
+    deep = {"init": {}, "overrides": {"options": {"type": "object",
+                                                  "properties": {"x": {"format": "uri"}}}}}
+    assert policy.refusal({}, deep, PARAMS) == "bad_policy"
+    # a rule over the whole def: a script with a budget only for "summarize"
+    pol = {**POLICY, "all": {"anyOf": [{"properties": {"script": {"const": "summarize"}}},
+                                       {"not_budget": True}]}}
+    assert policy.malformed(pol)  # "not_budget" is no keyword
+    pol = {**POLICY, "all": {"anyOf": [{"properties": {"script": {"const": "summarize"}}, "required": ["script"]},
+                                       {"type": "object", "properties": {"budget": False}}]}}
+    assert policy.malformed(pol) is None
+    assert policy.refusal({"script": "summarize", "budget": 5}, pol, PARAMS) is None
+    assert policy.refusal({"script": "echo"}, pol, PARAMS) is None
+    assert refused_by(pol, {"script": "echo", "budget": 5})
+
+
+def refused_by(pol: dict, d: dict) -> bool:
+    return policy.refusal(d, pol, PARAMS) == "not_allowed"

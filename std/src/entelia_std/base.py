@@ -113,6 +113,11 @@ class Std(Program[StdState]):
             raise ProgramError(f"{self.type}: not a state: {init!r}")
         return x
 
+    def construct(self, params: dict[str, Any]) -> Any:
+        """The SDK's constructor (programmatic initialization): ``initial`` already takes encoded
+        field values, so the parameters go to it as they are."""
+        return self.initial(**params)
+
     @initial_predicate
     def no_work_yet(self, s: StdState) -> bool:
         return s.work == [] and s.calls == []
