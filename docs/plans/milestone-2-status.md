@@ -419,11 +419,13 @@ Python SDK. SEL supplies standard worker packages and has no packaging of its ow
 Not done (worker-package.md §10): catalog, installer, retention, signed bundles, per-package
 environments, per-Worker execution rights, configuration definitions shipped in packages.
 
-## 2026-12-11 — plan revised: backends, then the conformance pass
+## 2026-12-11 — plan revised: backends, initialization, then the conformance pass
 
-`sel-target.md` revised: backends are selected by executors and connected by Workers, with no
-backend manager (§6.0); roadmap WP → BK → MR → CP → M2-C → M2-D → M2-E (§12); backend gate items
-29–40 (§13). Conformance pass in progress on `chore/executor-packages`, **not committed**:
+`sel-target.md` revised (committed): backends are selected by executors and connected by Workers,
+with no backend manager (§6.0); one fail-closed schema checker and program constructors (§7.4);
+approved order WP → 1. SDK fixes → 2. backend contract → 3. conformance A–C → 4. Model reference →
+5. conformance D–H → M2-C (§12); backend gate items 29–42 (§13). Conformance pass in progress on
+`chore/executor-packages`, **uncommitted**:
 
 - (A) one effect class per Tool (`EFFECT`), operations named `invoke` or `local` (`OPS`);
 - (B) H_NR: `runtime.once` marks the start, a failed or repeated computation is `uncertain` and

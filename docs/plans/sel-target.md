@@ -8,10 +8,12 @@ Workflow package are **product design**, not formal rules and not yet built; eac
 **built**, **partial** or **planned**. §14 lists what the check against the formal model and the
 code found.
 
-**Revised 2026-12-11** after the worker-package correction and the backend review: backends are
-selected by executors and connected by Workers, with no backend manager (§6.0); the roadmap
-(§12) puts the backend contract, the Model reference and the Formal conformance pass before
-M2-C; the backend acceptance gate is §13 items 29–40.
+**Revised 2026-12-11** after the worker-package correction and two reviews of it: backends are
+selected by executors and connected by Workers, with no backend manager (§6.0); initialization is
+validated by one fail-closed schema checker and may use a program's own constructor (§7.4); the
+roadmap (§12) is SDK fixes → backend contract → conformance A–C → Model reference → conformance
+D–H → M2-C; the backend gate is §13 items 29–42. Every item is marked **committed** (on a pushed
+branch), **uncommitted** (in a working tree only) or **planned**.
 
 > Entelia SEL is a complete, extensible standard agent system composed entirely of ordinary
 > Entelia executors, connected through registries, providers, and explicitly granted capabilities.
@@ -166,8 +168,15 @@ or a named service the Worker configuration resolves — and the resource identi
 bucket and prefix, a runtime id). No secret: a credential is a reference resolved by the Worker
 (§6.7). Each package defines its own target schema; nothing forces one universal shape. Where
 recovery depends on it (Workspace, Sandbox), the resource identity is in committed state; a
-Worker on another machine reaches the same resource through its own configuration. Changing what a
-named service points to is a data migration, not a configuration change.
+Worker on another machine reaches the same resource through its own configuration.
+
+**Resource identity, not address.** What must stay stable is the external resource, not how it is
+reached. A new endpoint, DNS name or failover address for the same bucket, model or runtime is an
+ordinary operations change. Pointing a name at a different resource (an empty bucket, another
+cluster) changes the resource: the Worker refuses to serve the executor on it, and moving the data
+is an explicit migration. A package checks identity by the resource itself — a marker or id the
+backend reports (a bucket's identity object, a runtime id, a server's stated id) — never by
+comparing service names or addresses.
 
 **Worker configuration** says what a Worker can reach and how it resolves names and secrets
 (`services: {local-inference: {endpoint, secretRef}}`); it never replaces the backend an executor
@@ -179,8 +188,10 @@ its package.
 backend. It neither answers nor records an intent: it gives up the activation and reports why, so
 a suitable Worker takes it (deployment places Workers so that every Worker of a type reaches that
 type's backends; backend-aware scheduling is not planned). A temporary connection failure before
-any effect is retried or answered `unavailable`; after an effect may have started, SEL4 applies:
-`uncertain`, never repeated (H_NR).
+any effect is retried or answered `unavailable`. After an effect may have started, recovery follows
+the Tool's SEL4 effect class: a `read` or `idempotent` call may run again; a `deduplicated` call
+may run again with its idempotency key, only where the server is known to honour it (`H_F_T`); a
+`nonrepeatable` intent is never started again — `uncertain` (H_NR).
 
 | Situation | Outcome |
 |---|---|
@@ -188,18 +199,20 @@ any effect is retried or answered `unavailable`; after an effect may have starte
 | adapter missing on this Worker, target unresolvable here | activation given up, diagnosed; no answer, no intent |
 | backend temporarily unreachable, nothing started | retried, or `unavailable` |
 | authentication failed | refused (or a renewal, by the contract) |
-| effect may have happened | `uncertain` |
+| effect may have happened | by class: run again (`read`, `idempotent`, honoured `deduplicated`), else `uncertain` |
 | effect done | the recorded result |
 
-**Validation.** A provider override is checked with the same JSON Schema as initialization
-descriptors (`entelia.initialization.check`), not a separate subset; combinations (this target
-allows these models) are the type's: a descriptor schema with `oneOf` per target, or programmatic
-initialization when the rule is not a schema. The generic provider never learns what a field means.
+**Validation.** A provider override is checked by the same schema checker as initialization
+descriptors (§7.4), not a separate implementation; combinations (this target allows these models)
+are the type's: a schema over the whole parameter object (`oneOf` per target), or the program's
+constructor when the rule is not a schema. The generic provider never learns what a field means.
 A requester-chosen endpoint is checked by provider policy and again by the Worker (allowed hosts,
 no internal networks, no local commands from a URL).
 
 `entelia_std.runtime.backend(kind, default)` — one implementation per kind per Worker, with a
-default in the code — is removed once every package resolves its own target (§12).
+default in the code — is removed once every package resolves its own target (§12). Nothing replaces
+it with a framework: each package has a small resolver for its own targets; shared code is limited
+to configuration access and secret resolution.
 
 ### 6.1 `entelia/core`
 
@@ -397,10 +410,14 @@ grants no new authority.
 
 ### 7.1 Manifest
 
-Built (M2-A, `entelia` sdk.md §9): `apiVersion`, `kind`, `metadata`, `programs`, `provides`,
-`requires`, `permissions`, `runtime` (`worker`), entry points in `entelia.programs`. Planned:
-`compatibility` (`protocol: sel/v1`, `sdk`), `configuration.schema`, package artifacts and
-compatibility checks (generic: they belong to the `entelia` SDK, §14.6).
+**Committed** (`entelia` worker-package.md, `d9c917c`; SEL `1206c53`): `kind: WorkerPackage`,
+`metadata`, `programs[]` with `entrypoint`, `init` (descriptor), per-type `provides`/`requires`,
+`compatibility: {api, sdk}` (strict), `interop: {sel: v1}` (never read by the SDK), entry points
+in `entelia.programs`, metadata-only packages through `ENTELIA_CATALOG`. **Planned** (SDK fixes,
+§12 step 1): metadata compatibility separate from execution compatibility — a Worker that only
+reads a package's metadata checks the manifest and descriptor **format** version, never that
+package's SDK version, which binds only the Worker that runs its code. Package artifacts and
+`configuration.schema` stay planned (worker-package.md §10).
 
 ### 7.2 Lifecycle — eight independent steps
 
@@ -416,6 +433,38 @@ compatibility checks (generic: they belong to the `entelia` SDK, §14.6).
 | Invoke | used through the end obtained | agent, user, workflow |
 
 Installing a package never makes its tools available to every agent.
+
+### 7.4 Initialization: schema, constructor, authorization, access
+
+Four checks, kept apart; none stands in for another:
+
+| Check | Question | By |
+|---|---|---|
+| schema validation | are these parameters well formed? | the shared checker |
+| initiality | is the resulting state an initial state of the type (InitLinked included)? | the program (descriptor verified against it, or its constructor) |
+| provisioning authorization | may this requester choose these values here? | the provider's policy |
+| physical backend access | can a Worker reach that resource? | the Worker, at execution |
+
+**One schema checker, fail-closed** (planned, SDK fixes). `entelia.initialization` is the only
+checker: descriptors and provider policies both use it (`policy.py` keeps the policy's structure —
+template, overrides, end tokens — and calls it). Its vocabulary is fixed and written down: `type`
+(with `endpoint`, `bytes`), `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `properties`, `required`,
+`additionalProperties`, `items`, `prefixItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
+`minItems`, `maxItems`, `pattern`. A schema with any other keyword, at any depth, is refused when it
+is loaded (a descriptor) or configured (a provider policy) — never silently ignored. The bounds the
+provider checks today (`minimum`, `maximum`, `maxLength`, `maxItems`) are kept. A descriptor may
+give a schema for the whole parameter object (`"all"`), checked after the per-field schemas, so
+cross-field rules (allowed target/model pairs) are enforceable; a provider policy may do the same
+for its overrides.
+
+**Programmatic initialization by the program's constructor** (planned, SDK fixes). A program may
+define `construct(params) → State`; the SDK uses it when present instead of overriding fields of
+`initial()`'s state, and a program with required inputs need not have a default state at all.
+Initialization stays deterministic and free of external effects: no backend call, no resource
+creation, no clock or randomness — creating an external resource belongs to the executor's
+execution, under its Tool contract. Both ways keep the typed initial data, the codec round trip
+(decode, encode to the same bytes), the type's invariants and initial predicates, and InitLinked
+(the ends are the spawn's own, passed by `f(ends)`).
 
 ### 7.3 Service description
 
@@ -575,10 +624,12 @@ builds on them.
 |---|---|---|
 | M2-A | packages | independent packages on Worker pools — **done** |
 | M2-B | configurator, system definitions; provider initialization policy; keyed provisioning records; registry `members`, `unregister`; Agent Worker recovery tests | the whole system is built from the minimal M0 by a definition, and survives Worker failures mid-way with every executor and entry made once (§8.2) — **done** |
-| WP | WorkerPackage contract (`entelia` worker-package.md), lazy loading, initialization descriptors, spawn by name, dependency diagnostics | a Worker without a package's code creates its type in a non-Root registry; Worker replaced, executor unchanged — **done, pushed, no PR** |
-| BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; Engine unaware); SEL `programs.md` §1.3 rewritten | written and reviewed; no code in `entelia` |
-| MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (override schemas by `initialization.check`); Agent model selection (service or provision) | gate items 29, 30, 36, 38, 40 for Model |
-| CP | Formal conformance pass: (A) one effect class per Tool; (B) H_NR at most once, not after the activation ended, failure `uncertain`; (C) SEL10 statuses and repeated responses; (D) SEL7.2 strict TableGranted, U a member of R, failure cleanup recorded; (E) a target lacking `env`/`tools` refused; (F) contract-driven checkers; (G) SEL-21 premise checker over steps; (H) `docs/verification/conformance.md`; plus the MCP effect class by target | A–C built and tested, not committed; D–H open |
+| WP | WorkerPackage contract (`entelia` worker-package.md), lazy loading, initialization descriptors, spawn by name, dependency diagnostics | a Worker without a package's code creates its type in a non-Root registry; Worker replaced, executor unchanged — **committed** (`entelia` `d9c917c`, SEL `1206c53`; no PR) |
+| 1. SDK | (a) one fail-closed schema checker for descriptors and provider policies, vocabulary §7.4, whole-object schemas; `policy.py` calls it; (b) program constructors (`construct`), deterministic and effect-free; (c) metadata compatibility by format version, execution compatibility by SDK | unsupported keywords refused at any depth; existing bounds kept; a cross-field rule refuses a bad pair; a type with no default state created by its constructor with InitLinked ends; a metadata-only package of another SDK version accepted when its format matches — **planned** |
+| 2. BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; resource identity, not address; Engine unaware); SEL `programs.md` §1.3 rewritten | reviewed — **planned**; no code in `entelia` beyond step 1 |
+| 3. CP A–C | (A) one effect class per Tool (`EFFECT`, `OPS`); (B) H_NR: at most once per introducing activation, failure `uncertain`, no start after the activation is known to have ended; (C) SEL10 statuses and repeated responses | full suite green, then committed — **uncommitted** (targeted tests pass) |
+| 4. MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (shared checker, whole-object rule for target/model); Agent model selection (service or provision) | gate items 29, 30, 36, 38, 40, 41 for Model — **planned** |
+| 5. CP D–H | (D) SEL7.2 strict TableGranted, U a member of R, failure cleanup recorded; (E) a target type checked by its declared initialization parameters (descriptor), not its internal state; (F) contract-driven checkers; (G) SEL-21 premise checker over steps; (H) `docs/verification/conformance.md`; MCP effect class by target | **planned** |
 | M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
 | M2-D | Workspace, Sandbox | storage target and resource identity, backend-specific scoped attachment, persistent sandbox runtime identity and lifecycle; filesystem and S3; skills |
 | M2-E | MCP, Auth, tenants, sessions | dynamic MCP targets (HTTP endpoints, approved stdio profiles), per-executor trust domains, issuer-bound credential references, gateway trust configuration, OIDC, per-user isolation, session end; `runtime.backend()` removed |
@@ -587,10 +638,20 @@ builds on them.
 
 M2-G is the maintainer's added step for product integration; its parts may land inside M2-C–E.
 
-**Order.** WP → BK → MR → CP → M2-C → M2-D → M2-E. BK and MR come before CP so the conformance
-pass is done once over the Tool shape that stays (the MCP effect class depends on the target);
-the alternative — CP before BK/MR — is open for the maintainer's decision. Production Workspace,
-Sandbox, MCP and Auth backends wait for CP.
+**Order** (approved 2026-12-11): WP → 1. SDK → 2. BK → 3. CP A–C → 4. MR → 5. CP D–H → M2-C →
+M2-D → M2-E. Production Workspace, Sandbox, MCP and Auth backends wait for step 5. Each step is
+bounded: no new framework, manager, executor kind or Engine operation; no Formal change to fit the
+implementation.
+
+**Conformance statuses** (`conformance.md`, step 5). Each Formal property is one of: *enforced*
+(checked by code or a checker on every history), *trusted implementation assumption* (our code is
+relied on, tests only), *external hypothesis* (a backend's: `H_F_T`, `H_W`, `H_K`, `H_S`,
+`H_MCP`), or *outstanding violation*. Documenting a gap is not conformance: H_NR item 3 (no
+invocation after the activation ends) is a Worker obligation the Engine cannot see; the check
+before the call (`activation_live`) narrows the window between the Engine revoking the right and
+the Worker starting the call but does not close it, so H_NR stays a trusted assumption with that
+race stated, not an enforced property, until the start is fenced (for example by a lease margin
+the Worker respects).
 
 ## 13. Completion gate (acceptance tests, none passed yet unless marked)
 
@@ -598,7 +659,10 @@ Sandbox, MCP and Auth backends wait for CP.
 1. The standard system is built from the minimal M0 — *built (M2-B: every end-to-end test
    bootstraps from `definitions/standard-agent-system.yaml`)*.
 2. A configurator failing mid-way resumes — *built (M2-B: `test_configurator_resumes_after_each_kind_of_failure`)*.
-3. Package install and removal are independent of registry registration.
+3. Package install and removal are independent of registry registration — *built for Worker
+   start and replacement (`test_a_worker_package_is_composed_into_a_non_root_registry_by_ordinary_executions`);
+   the separate environment is an import path, not an installed wheel in its own virtual
+   environment, and the caller is the Admin User, not an Agent (those parts remain).*
 
 **Agent**
 4. Conversation with a real OpenAI-compatible model.
@@ -646,6 +710,12 @@ Sandbox, MCP and Auth backends wait for CP.
 38. An unreachable or unresolvable backend: no fallback to another.
 39. An uncertain non-repeatable operation is not run again by another Worker.
 40. A new backend and package need no Engine or Core change.
+41. A new backend adapter in a package needs no change to any other executor's implementation, the
+    Engine, or the generic provisioning contracts (provider, registry, initialization); deployment
+    configuration and the package's dependencies may change.
+42. Two Workers reaching one resource by different addresses serve the same executor; a Worker
+    whose configuration reaches a different resource refuses it. Checked by the resource's own
+    identity, not by equal service names or endpoints.
 
 **Product integration**
 25. The complete user gateway API.

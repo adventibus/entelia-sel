@@ -5,6 +5,8 @@ of [`milestone-1.md`](https://github.com/adventibus/entelia/blob/develop/docs/pl
 
 **Continuation (approved 2026-12-11):** [`platform-design.md`](https://github.com/adventibus/entelia/blob/develop/docs/plans/platform-design.md): executor
 packages, runtime configuration, system definitions and backends, with a revised roadmap from M2-A on.
+The current roadmap and completion gate are [`sel-target.md`](sel-target.md) §12–§13 (revised
+2026-12-11); [`milestone-2-status.md`](milestone-2-status.md) records what is committed.
 
 **Goal.** The production Core and SEL programs as independent Worker program libraries
 (`entelia-sel`), usable without the app, on local and remote systems, with production
