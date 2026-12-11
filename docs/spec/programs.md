@@ -90,10 +90,21 @@ contracts; `entelia_conformance.checks` checks them on any history.
 
 ### 1.3 Backends [I]
 
-A program names the external functionality it needs by an interface in its own package; the
-Worker's configuration binds the implementation (`backends: {kind: "module:Class"}`) and the
-external resources it uses. States name resources (a storage resource, an MCP server, a model),
-never host paths, commands or secrets.
+**The contract** (`entelia` worker-package.md §6.1; sel-target.md §6.0): an executor **selects** its
+backend — by its initial state (its *target*: driver, a named service or a direct endpoint, and the
+resource identity), by an authorized provisioning definition, or per request where its contract
+allows it, the choice then being in the Tool record. The Worker running it **connects**, with its
+package's adapter and its runtime configuration (named services, adapters, secret resolution).
+Configuration never replaces a selected backend; a Worker that cannot resolve a target gives up the
+activation without answering or recording an intent (no fallback); a target that reaches a
+different resource than the one in committed state is refused, checked by the resource's own
+identity. States name resources and references, never host paths, commands or secrets. Recovery
+after a call may have started follows the Tool's effect class (§5).
+
+**As built today** (moving to the contract package by package: Model first, then Workspace and
+Sandbox, then MCP and Auth; sel-target.md §12): each Worker binds one implementation per kind
+(`runtime.backend(kind, default)`, `backends: {kind: "module:Class"}`), with a default in the code
+when its configuration names none — the silent fallback the contract forbids.
 
 | Package | Interface (`kind`) | Local implementation | Resources in the Worker's configuration |
 |---|---|---|---|

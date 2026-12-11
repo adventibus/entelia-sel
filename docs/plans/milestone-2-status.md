@@ -424,8 +424,8 @@ environments, per-Worker execution rights, configuration definitions shipped in 
 `sel-target.md` revised (committed): backends are selected by executors and connected by Workers,
 with no backend manager (§6.0); one fail-closed schema checker and program constructors (§7.4);
 approved order WP → 1. SDK fixes → 2. backend contract → 3. conformance A–C → 4. Model reference →
-5. conformance D–H → M2-C (§12); backend gate items 29–42 (§13). Conformance pass in progress on
-`chore/executor-packages`, **uncommitted**:
+5. conformance D–H → M2-C (§12); backend gate items 29–42 (§13). Conformance pass, then
+uncommitted (committed since as `3e7e954`, below):
 
 - (A) one effect class per Tool (`EFFECT`), operations named `invoke` or `local` (`OPS`);
 - (B) H_NR: `runtime.once` marks the start, a failed or repeated computation is `uncertain` and
@@ -435,6 +435,20 @@ approved order WP → 1. SDK fixes → 2. backend contract → 3. conformance A�
 
 Targeted tests pass (`test_tool_contract.py`, `test_descriptors.py`, `test_e2e.py` 9/9); the full
 suite has not been run on these changes. D–H open (`sel-target.md` §12, CP).
+
+## 2026-12-11 — steps 1–3: schema checker, constructors, backend contract, conformance A–C
+
+- **1. SDK** (`entelia` `f170a79`): one fail-closed schema checker (`entelia.initialization`;
+  unknown keywords refused at any depth; `oneOf`, `allOf`, `const`, bounds, lengths, item counts,
+  `pattern`; `all` for rules across fields); programmatic initialization by the program's
+  constructor `construct(params)`, computed twice; metadata-only packages bound by format and Engine
+  API, not by `sdk`. SEL `5f3e066`: `policy.py` uses that checker; malformed policies refused when a
+  definition loads and `bad_policy` at `prov`.
+- **2. Backend contract** (docs): `entelia` worker-package.md §6.1, SEL programs.md §1.3.
+- **3. Conformance A–C** (SEL `3e7e954`, the work listed above, now committed).
+- Tests: SEL 55 passed; SDK 314 passed; `entelia` tests and examples 24 passed.
+
+Next: 4. Model reference (MR), then 5. conformance D–H.
 
 ## Remaining limitations
 

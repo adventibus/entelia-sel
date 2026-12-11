@@ -414,9 +414,9 @@ grants no new authority.
 `metadata`, `programs[]` with `entrypoint`, `init` (descriptor), per-type `provides`/`requires`,
 `compatibility: {api, sdk}` (strict), `interop: {sel: v1}` (never read by the SDK), entry points
 in `entelia.programs`, metadata-only packages through `ENTELIA_CATALOG`. **Planned** (SDK fixes,
-§12 step 1): metadata compatibility separate from execution compatibility — a Worker that only
+§12 step 1, now committed): metadata compatibility separate from execution compatibility — a Worker that only
 reads a package's metadata checks the manifest and descriptor **format** version, never that
-package's SDK version, which binds only the Worker that runs its code. Package artifacts and
+package's SDK version, which binds only the Worker that runs its code (**committed**, `f170a79`). Package artifacts and
 `configuration.schema` stay planned (worker-package.md §10).
 
 ### 7.2 Lifecycle — eight independent steps
@@ -455,7 +455,7 @@ is loaded (a descriptor) or configured (a provider policy) — never silently ig
 provider checks today (`minimum`, `maximum`, `maxLength`, `maxItems`) are kept. A descriptor may
 give a schema for the whole parameter object (`"all"`), checked after the per-field schemas, so
 cross-field rules (allowed target/model pairs) are enforceable; a provider policy may do the same
-for its overrides.
+for its overrides. **Committed** (`entelia` `f170a79`, SEL `5f3e066`).
 
 **Programmatic initialization by the program's constructor** (planned, SDK fixes). A program may
 define `construct(params) → State`; the SDK uses it when present instead of overriding fields of
@@ -464,7 +464,9 @@ Initialization stays deterministic and free of external effects: no backend call
 creation, no clock or randomness — creating an external resource belongs to the executor's
 execution, under its Tool contract. Both ways keep the typed initial data, the codec round trip
 (decode, encode to the same bytes), the type's invariants and initial predicates, and InitLinked
-(the ends are the spawn's own, passed by `f(ends)`).
+(the ends are the spawn's own, passed by `f(ends)`). **Committed** (`entelia` `f170a79`): the SDK
+computes the constructor twice and refuses differing bytes; freedom from effects is the author's
+obligation, not checked.
 
 ### 7.3 Service description
 
@@ -625,9 +627,9 @@ builds on them.
 | M2-A | packages | independent packages on Worker pools — **done** |
 | M2-B | configurator, system definitions; provider initialization policy; keyed provisioning records; registry `members`, `unregister`; Agent Worker recovery tests | the whole system is built from the minimal M0 by a definition, and survives Worker failures mid-way with every executor and entry made once (§8.2) — **done** |
 | WP | WorkerPackage contract (`entelia` worker-package.md), lazy loading, initialization descriptors, spawn by name, dependency diagnostics | a Worker without a package's code creates its type in a non-Root registry; Worker replaced, executor unchanged — **committed** (`entelia` `d9c917c`, SEL `1206c53`; no PR) |
-| 1. SDK | (a) one fail-closed schema checker for descriptors and provider policies, vocabulary §7.4, whole-object schemas; `policy.py` calls it; (b) program constructors (`construct`), deterministic and effect-free; (c) metadata compatibility by format version, execution compatibility by SDK | unsupported keywords refused at any depth; existing bounds kept; a cross-field rule refuses a bad pair; a type with no default state created by its constructor with InitLinked ends; a metadata-only package of another SDK version accepted when its format matches — **planned** |
-| 2. BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; resource identity, not address; Engine unaware); SEL `programs.md` §1.3 rewritten | reviewed — **planned**; no code in `entelia` beyond step 1 |
-| 3. CP A–C | (A) one effect class per Tool (`EFFECT`, `OPS`); (B) H_NR: at most once per introducing activation, failure `uncertain`, no start after the activation is known to have ended; (C) SEL10 statuses and repeated responses | full suite green, then committed — **uncommitted** (targeted tests pass) |
+| 1. SDK | (a) one fail-closed schema checker for descriptors and provider policies, vocabulary §7.4, whole-object schemas; `policy.py` calls it; (b) program constructors (`construct`), deterministic and effect-free; (c) metadata compatibility by format version, execution compatibility by SDK | unsupported keywords refused at any depth; existing bounds kept; a cross-field rule refuses a bad pair; a type with no default state created by its constructor; a metadata-only package of another SDK version accepted when its format matches — **committed** (`entelia` `f170a79`, SEL `5f3e066`) |
+| 2. BK | backend contract (§6.0): `entelia` worker-package.md section on Worker configuration (connectivity, adapters, secret resolution; no fallback; resource identity, not address; Engine unaware); SEL `programs.md` §1.3 rewritten | **committed** (`entelia` worker-package.md §6.1, SEL programs.md §1.3); no code |
+| 3. CP A–C | (A) one effect class per Tool (`EFFECT`, `OPS`); (B) H_NR: at most once per introducing activation, failure `uncertain`, no start after the activation is known to have ended; (C) SEL10 statuses and repeated responses | **committed** (SEL `3e7e954`; full suite 55 passed) |
 | 4. MR | Model reference: `ModelState.target/model/options`; package-own resolution replacing `runtime.backend("model")`; two backend configurations in one Worker; generic provider creates Model executors (shared checker, whole-object rule for target/model); Agent model selection (service or provision) | gate items 29, 30, 36, 38, 40, 41 for Model — **planned** |
 | 5. CP D–H | (D) SEL7.2 strict TableGranted, U a member of R, failure cleanup recorded; (E) a target type checked by its declared initialization parameters (descriptor), not its internal state; (F) contract-driven checkers; (G) SEL-21 premise checker over steps; (H) `docs/verification/conformance.md`; MCP effect class by target | **planned** |
 | M2-C | general agent | dynamic discovery, subagents, Stop, context budget |
