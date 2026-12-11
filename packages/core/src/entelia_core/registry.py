@@ -1,13 +1,10 @@
 """The registry (Core C5, C6; SEL5): a table of names to endpoints.
 
-``lookup(name)`` gives the requester a new endpoint to the named service:
-
-- ``dup`` entries: a ``dup`` across the entry (the service gets one end), the other end transferred
-  to the requester with the reply, in one commit;
-- ``derive`` entries (scoped or principal-bound services: Workspace, Auth): a ``derive`` call to the
-  service through the entry, whose reply carries a new end **the service** made and recorded with
-  the entry's scope (SEL11 fail-closed: a duplicated end would have no scope); that end is then
-  transferred to the requester with the reply.
+``lookup(name)`` gives the requester a new endpoint to the named service: a ``dup`` across the
+entry (the service gets one end), the other end transferred to the requester with the reply, in one
+commit (R-5). A lookup is never more than that: a registry knows nothing of the services it lists.
+Scoped access (a Workspace scope, an Auth binding) is made only by the service itself and passed on
+by whoever holds it (SEL11, SEL18 item 9), never through a registry.
 
 ``resolve(name, budget)`` is ``lookup`` that, for a name not in the table, forwards upstream to the
 environment registry with ``budget − 1`` (SEL5.3): never with budget 0, never without an
@@ -87,7 +84,7 @@ def _subst(v: Any, given: dict, me: Any) -> Any:
 
 
 class RegistryState(StdState):
-    D: list[list] = []  # [name, end, "dup" | "derive"]
+    D: list[list] = []  # [name, end, "dup"]
     admins: list[Endpoint] = []
     desc: dict = {}  # Δ: name → description
     members: list[Endpoint] = []  # M (SEL5.4)
@@ -163,7 +160,7 @@ class Registry(Std):
         name, e = req.get("name"), req.get("ep")
         if not isinstance(name, str) or not tx.owns(P.ep(e)) or self.entry(s, name) is not None:
             return self.settle(tx, job, P.refused("bad_register"))
-        s.D.append([name, e, req.get("mode", "dup")])
+        s.D.append([name, e, "dup"])
         if "desc" in req:
             s.desc[name] = req["desc"]
         self.settle(tx, job, P.ok())
@@ -202,21 +199,18 @@ class Registry(Std):
         via = P.ep(job["via"])
         if not tx.owns(via):
             return
-        if e[2] == "derive":
-            return self.send_call(tx, e[1], {"op": "derive"}, job=job)
         f = tx.dup(P.ep(e[1]))
         tx.xfer(f, via)
         self.answer(tx, job, P.ok({"ep": P.ref(f)}))
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        """The answer to a forward or a ``derive``: queued, to be given or refused by a transition."""
+        """The answer to a forward: queued, to be given or refused by a transition."""
         job = call.get("job")
         if job is None:
             return
         end = P.ok_end(m.out)
         if P.outcome(m.out) != "ok" or not c.owns(P.ep(end)):
-            why = m.out.get("refused", "uncertain") if call["req"]["op"] == "resolve" else "derive_failed"
-            c.state.work.append({**job, "out": P.refused(why)})
+            c.state.work.append({**job, "out": P.refused(m.out.get("refused", "uncertain"))})
         else:
             c.state.work.append({**job, "give": end})
 
@@ -244,7 +238,7 @@ class Registry(Std):
         for g in given.values():
             tx.xfer(P.ep(g), q)
         self.settle(tx, job, P.ok())
-        s.D = [d for d in s.D if d[0] not in move] + [[name, P.ref(q), req.get("mode", "dup")]]
+        s.D = [d for d in s.D if d[0] not in move] + [[name, P.ref(q), "dup"]]
         s.desc = {k: v for k, v in s.desc.items() if k not in move}
         if "desc" in req:
             s.desc[name] = req["desc"]
@@ -335,7 +329,7 @@ class Registry(Std):
 
     @transition(when=lambda g: bool(g.state.work) and "give" in g.state.work[0])
     def give(self, tx: Any) -> None:
-        """A forwarded or derived end, given to the requester with the reply."""
+        """A forwarded end, given to the requester with the reply."""
         job = tx.state.work.pop(0)
         d, via = P.ep(job["give"]), P.ep(job["via"])
         if tx.owns(via) and tx.owns(d):

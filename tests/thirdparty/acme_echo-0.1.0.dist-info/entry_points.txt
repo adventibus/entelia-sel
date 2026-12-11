@@ -1,0 +1,2 @@
+[entelia.programs]
+acme.echo = acme_echo:Echo

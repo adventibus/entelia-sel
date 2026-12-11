@@ -365,6 +365,34 @@ Not in M2-B: tenant registries and their forwarding rule (sel-target.md §14.1, 
 service descriptions (M2-C), reconfiguration by a later definition (needs a diff of definitions;
 `unregister` is its base).
 
+## 2026-12-11 — Executor packages, backends, configurable sessions
+
+SEL is the set of executor packages; the shared library (`std/`, `entelia_std`) holds only what
+every standard executor needs above the SDK (call protocol, program base, Tool record and H_NR,
+scope order, SEL2 authorization, SEL9 credential mediation). Branch `chore/executor-packages`:
+
+- **Backends** (programs.md §1.3): each package names the interface it needs; the Worker's
+  configuration binds the implementation and the resources. States name resources, never host
+  paths, commands or secrets. Storage refuses physical targets outside a scope; the Sandbox copies
+  links as links; the MCP client follows the lifecycle and gives servers a minimal environment;
+  policy denies by default everywhere.
+- **Model is not the Agent**: a neutral inference contract; the prompt and the `use` tool are the
+  Agent's harness.
+- **Sessions from configuration** (§7.1): the Session Provider's `services` (`shared`, `scoped`,
+  `provisioned`, `session`), `descriptions` and `target` come from the definition. `R` gets the
+  descriptions and its own spawn end as its first admin end (AdminInitial). The Registry's
+  `derive` lookups are gone (a lookup is a `dup`, R-5): `U` holds the scoped ends and derives one
+  per task for the target (SEL18 item 9).
+- **Acceptance:** `test_a_third_party_tool_is_discovered_and_used` — a package outside
+  `packages/` (`tests/thirdparty`, `acme/echo`) is installed, created and granted by a changed
+  definition, and used by an Agent, with no change to any standard executor.
+- 44 tests; the full suite passed twice in a row.
+
+Open from the reviews: a Workspace path checked and then opened is not atomic (TOCTOU, M2-D with
+the storage backends); the Sandbox is still a per-run copy (M2-D); backends are bound per kind,
+not per resource (a resource → backend map when a Worker needs two storage backends); the
+Formal conformance pass is next.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

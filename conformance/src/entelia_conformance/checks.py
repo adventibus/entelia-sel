@@ -7,7 +7,7 @@ replace the Engine oracle, which checks the history against the DEM.
   removed; ``done`` and ``uncertain`` never change; an intent keeps its request; a non-repeatable
   operation enters the record as an intent, never directly as done (H_NR's precondition);
 - ``ingress`` (SEL7.3 I0–I4): per User executor, a request's key is never removed, its digest and
-  requester never change, its status only advances (accepted → dispatched → done), a done answer
+  requester never change, its status only advances (accepted → deriving → ready → dispatched → done), a done answer
   never changes; a new entry is recorded for its requester only with ``Allow`` and as the principal
   or under a delegation recorded before it covering its operation; a delegation is added only with
   the principal's ``delegate`` entry of that commit and never removed; a dispatch is one call
@@ -31,7 +31,7 @@ from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
-ORDER = {"accepted": 0, "dispatched": 1, "done": 2}
+ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "dispatched": 3, "done": 4}
 
 
 class Snapshot:
@@ -129,7 +129,7 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
                     bad.append(f"J≤{i} {cre}: request {k} went back from {r['status']} to {n['status']}")
                 if r["status"] == "done" and n["out"] != r["out"]:
                     bad.append(f"J≤{i} {cre}: the answer of {k} changed")
-                if r["status"] == "accepted" and n["status"] == "dispatched":  # I1
+                if r["status"] != "dispatched" and n["status"] == "dispatched":  # I1
                     bad += _dispatch(s, i, cre, after, k, n)
             for k, n in after["requests"].items():
                 if k in b["requests"]:
@@ -157,67 +157,84 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     agent = s.peer(calls[0]["via"])
     env = s.states.get(agent, ("", {}))[1].get("env") if agent in s.states else None
     reg = s.peer(x["r"]) if x["r"] else None
-    if s.states.get(agent, ("",))[0] != "std.agent" or not isinstance(env, dict) \
+    if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
-        return [f"J≤{i} {cre}: dispatch of {k} not to an Agent of this session's registry"]
+        return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
     return []
 
 
+def service_kinds(s: Snapshot) -> dict[str, dict]:
+    """Every Session Provider's service configurations, by name (the definition's, committed)."""
+    return {svc["name"]: svc for x in s.of("std.sessions").values() for svc in x["services"]}
+
+
 def sessions(s: Snapshot) -> dict[str, str]:
-    """Executor → principal, for the members of every session: ``U``, its registry, its User
-    Interaction service, its Sandbox (the registry's ``sandbox`` entry leads to it) and the Agents
-    whose environment is an end to that registry."""
+    """Executor → principal, for the members of every session: ``U``, its registry, the executors
+    made for the session (its ``session`` and ``provisioned`` entries lead to them) and the
+    executors whose environment is an end to that registry."""
     member: dict[str, str] = {}
+    kinds = service_kinds(s)
     for u, x in s.of("std.session").items():
         member[u] = x["principal"]
-        for ref in (x["r"], x["ui"]):
-            peer = s.peer(ref) if ref else None
-            if peer is not None:
-                member[peer] = x["principal"]
         r = s.peer(x["r"]) if x["r"] else None
+        if r is None:
+            continue
+        member[r] = x["principal"]
         for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
-            sandbox = s.peer(end) if name == "sandbox" else None
-            if sandbox is not None and s.states.get(sandbox, ("",))[0] == "std.sandbox":
-                member[sandbox] = x["principal"]
-    for a, x in s.of("std.agent").items():
-        env = x["env"].get("endpoint") if isinstance(x["env"], dict) else None
+            if kinds.get(name, {}).get("kind") in ("session", "provisioned") and s.peer(end) is not None:
+                member[s.peer(end)] = x["principal"]
+    for a, x in s.states.items():
+        env = x[1].get("env", {}).get("endpoint") if isinstance(x[1], dict) and isinstance(x[1].get("env"), dict) else None
         peer = s.peer(env) if env else None
         if peer in member and s.states.get(peer, ("",))[0] == "std.registry":
             member[a] = member[peer]
     return member
 
 
-SERVICE_TYPES = {"model": "std.model", "workspace": "std.workspace", "sandbox": "std.sandbox",
-                 "mcp": "std.mcp", "auth": "std.auth", "ui": "std.ui"}
-
-
 def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    """TableGranted (SEL7): a session registry's names are exactly those its principal is allowed
-    (sound and complete), and each entry is an end the registry owns whose other end is held by a
-    service of that name's type; ``ui`` is the session's own User Interaction service. That the
-    Workspace and Auth ends are the principal's is ``confinement``'s."""
-    bad = []
+    """SEL7.2 at each session's creation (the commit that makes ``R`` and ``U``; the table may change
+    later by its admin's calls): TableGranted — ``R``'s names are exactly the principal's allowed
+    ``shared``, ``provisioned`` and ``session`` services, each entry an end ``R`` owns leading to that
+    service (a ``shared`` one to the service the Provider's grant leads to, a ``session`` one to a new
+    executor of its type); ``Δ_T = Δ_SP`` restricted to them; AdminInitial — ``R``'s admin ends are
+    exactly its end of the channel whose other end ``U`` holds; and ``U`` holds the allowed ``scoped``
+    services' ends. That the scoped ends are the principal's is ``confinement``'s."""
+    bad, seen = [], set()
     for i, s in enumerate(h):
+        providers = list(s.of("std.sessions").values())
         for u, x in s.of("std.session").items():
+            if u in seen or not providers:
+                continue
             r = s.peer(x["r"]) if x["r"] else None
             if r is None or r not in s.states:
                 continue
-            table = s.states[r][1]["D"]
-            names = [name for name, _, _ in table]
-            want = [n for n in SERVICE_TYPES if allow(x["principal"], "use:" + n)]
-            for name in names:
-                if name not in want:
-                    bad.append(f"J≤{i} {r}: name {name!r} not allowed to {x['principal']}")
-            for name in want:
-                if name not in names:
-                    bad.append(f"J≤{i} {r}: allowed name {name!r} missing for {x['principal']}")
-            for name, end, _ in table:
-                if s.owner(end) != r:
-                    continue  # given up in this commit
+            seen.add(u)
+            sp = next(p for p in providers if any(v.get("status") == "created" and v["principal"] == x["principal"]
+                                                  for v in p["sessions"].values()))
+            svcs = [v for v in sp["services"] if allow(x["principal"], "use:" + v["name"])]
+            rx = s.states[r][1]
+            table = {name: end for name, end, _ in rx["D"]}
+            want = {v["name"]: v for v in svcs if v["kind"] != "scoped"}
+            if set(table) != set(want):
+                bad.append(f"J≤{i} {r}: names {sorted(table)} are not the allowed {sorted(want)}")
+            for name, v in want.items():
+                end = table.get(name)
+                if end is None:
+                    continue
                 holder = s.peer(end)
-                if s.states.get(holder, ("",))[0] != SERVICE_TYPES.get(name) \
-                        or (name == "ui" and holder != (s.peer(x["ui"]) if x["ui"] else None)):
-                    bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the session's {name} service")
+                if s.owner(end) != r:
+                    bad.append(f"J≤{i} {r}: entry {name!r} not owned by the registry")
+                elif v["kind"] == "shared" and holder != s.peer(sp["grants"][v["grant"]]):
+                    bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the granted service")
+                elif v["kind"] == "session" and s.states.get(holder, ("",))[0] != v["type"]:
+                    bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a {v['type']}")
+            if rx.get("desc", {}) != {n: sp["descriptions"][n] for n in table if n in sp["descriptions"]}:
+                bad.append(f"J≤{i} {r}: descriptions are not the Provider's for its names")
+            if len(rx["admins"]) != 1 or s.owner(rx["admins"][0]) != r or s.peer(rx["admins"][0]) != u:
+                bad.append(f"J≤{i} {r}: admin ends are not exactly its end toward U (AdminInitial)")
+            if set(x["scoped"]) != {v["name"] for v in svcs if v["kind"] == "scoped"} \
+                    or any(s.owner(e) != u for e in x["scoped"].values()):
+                bad.append(f"J≤{i} {u}: scoped ends are not the allowed scoped services'")
     return bad
 
 

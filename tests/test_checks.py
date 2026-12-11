@@ -33,7 +33,7 @@ def test_tool_records():
 
 
 def user(**requests):
-    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "ui": None,
+    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "scoped": {}, "children": {}, "target": {"type": "std.agent"},
             "delegations": [], "calls": []}
 
 
@@ -80,25 +80,43 @@ def test_dispatch_grounding():
     assert any("carrying the accepted" in v for v in
                checks.ingress([snap(states, channels), snap({**states, "u": ("std.session", wrong)}, channels)], allow))
     elsewhere = {**channels, "alloc:3:0:1": chan("a", "x")}
-    assert any("not to an Agent of this session" in v for v in
+    assert any("not to a std.agent of this session" in v for v in
                checks.ingress([snap(states, elsewhere), snap({**states, "u": ("std.session", disp)}, elsewhere)], allow))
 
 
 def test_table_and_confinement():
-    u1 = {**user(), "r": ref(1, "+"), "ui": None}
-    u2 = {**user(), "principal": "bob", "alias": "session.b", "r": ref(2, "+"), "ui": None}
-    states = {"u1": ("std.session", u1), "r1": ("std.registry", {"D": [["sandbox", ref(9, "+"), "dup"]]}),
-              "u2": ("std.session", u2), "r2": ("std.registry", {"D": []}),
+    sp = {"grants": {"model": ref(5, "+"), "sandbox": ref(6, "+"), "workspace": ref(7, "+")},
+          "services": [{"name": "model", "kind": "shared", "grant": "model"},
+                       {"name": "sandbox", "kind": "provisioned", "grant": "sandbox", "call": {}},
+                       {"name": "workspace", "kind": "scoped", "grant": "workspace", "call": {}}],
+          "descriptions": {"model": {"kind": "model"}},
+          "sessions": {"a": {"status": "created", "principal": "alice"}, "b": {"status": "created", "principal": "bob"}}}
+    u1 = {**user(), "r": ref(1, "+"), "scoped": {"workspace": ref(11, "+")}}
+    u2 = {**user(), "principal": "bob", "alias": "session.b", "r": ref(2, "+")}
+    r1 = {"D": [["model", ref(10, "+"), "dup"], ["sandbox", ref(9, "+"), "dup"]], "desc": {"model": {"kind": "model"}},
+          "admins": [ref(1, "-")]}
+    states = {"sp": ("std.sessions", sp), "u1": ("std.session", u1), "r1": ("std.registry", r1),
+              "u2": ("std.session", u2), "r2": ("std.registry", {"D": [], "admins": [ref(2, "-")]}),
+              "m": ("std.model", {}), "sb": ("std.sandbox", {}),
               "w": ("std.workspace", {"scopes": [[ref(4, "-"), "/users/bob", "rw"]]})}
-    channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"),
-                "alloc:3:0:1": chan("r1", "u2"), "alloc:4:0:1": chan("r1", "w"), "alloc:9:0:1": chan("r1", "w")}
+    channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"), "alloc:3:0:1": chan("r1", "u2"),
+                "alloc:4:0:1": chan("r1", "w"), "alloc:5:0:1": chan("sp", "m"), "alloc:6:0:1": chan("sp", "p"),
+                "alloc:7:0:1": chan("sp", "w"), "alloc:9:0:1": chan("r1", "sb"), "alloc:10:0:1": chan("r1", "m"),
+                "alloc:11:0:1": chan("u1", "w")}
+    every = lambda p, a: True  # noqa: E731
+
+    def at_r1(states, channels=channels, allow=every):
+        return [v for v in checks.table_granted([snap(states, channels)], allow) if "r1" in v or "u1" in v]
+
     s = snap(states, channels)
-    assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "u2": "bob", "r2": "bob"}
-    assert any("'sandbox' not allowed" in v for v in checks.table_granted([s], lambda p, a: False))
-    found = checks.table_granted([s], allow)
-    assert any("'sandbox' does not lead to the session's sandbox service" in v for v in found)  # provenance
-    assert not any("missing" in v for v in found)
-    assert any("allowed name 'model' missing" in v for v in checks.table_granted([s], lambda p, a: p == "alice"))
+    assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "sb": "alice", "u2": "bob", "r2": "bob"}
+    assert at_r1(states) == []
+    assert any("are not the allowed" in v for v in at_r1(states, allow=lambda p, a: a != "use:sandbox"))
+    assert any("scoped ends" in v for v in at_r1(states, allow=lambda p, a: a != "use:workspace"))
+    assert any("does not lead to the granted service" in v
+               for v in at_r1(states, {**channels, "alloc:10:0:1": chan("r1", "sb")}))  # provenance
+    assert any("descriptions" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "desc": {}})}))
+    assert any("AdminInitial" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "admins": []})}))
     found = checks.confinement([s])
     assert any("joins sessions of alice and bob" in v for v in found)
     assert any("/users/bob reachable from alice" in v for v in found)

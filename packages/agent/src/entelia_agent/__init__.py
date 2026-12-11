@@ -22,7 +22,7 @@ from . import harness
 class AgentState(StdState):
     task: dict | None = None  # the job being worked on
     transcript: list = []
-    tools: dict[str, Endpoint] = {}  # ends the registry gave, by name
+    tools: dict[str, Endpoint] = {}  # by name: ends given at creation (scoped access) and lookups
     action: dict | None = None  # the Model's next action, until done
     waiting: str | None = None  # the tag of the outstanding call
     result: Any = None

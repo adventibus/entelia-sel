@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 
 HERE = Path(__file__).resolve().parent
 # Worker pools (platform-design.md §4): disjoint sets of installed packages, each its own Workers.
@@ -28,6 +29,7 @@ POOLS = {
 }
 # other layouts a test may start instead (the Agent alone: its Worker can fail on its own)
 SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
+THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: installed on every Worker, hosted by its own pool
 
 from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
@@ -41,7 +43,7 @@ USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave
 SESSION = ["session:task", "session:respond"]
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
-              "credential:mcp", *SESSION, "session:delegate"],
+              "use:acme", "credential:mcp", *SESSION, "session:delegate"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
     "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
 }}
@@ -73,9 +75,9 @@ class Deployment:
         self.logs.append(path)
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
-            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT}[pool]), self.server.url,
+            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
              str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log,
-            env={**os.environ, "PYTHONPATH": str(HERE)})  # the fixtures the configuration binds
+            env={**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"})  # fixtures; a third party's package
 
     def start_pools(self, generation: int = 1) -> None:
         for pool in POOLS:
@@ -205,7 +207,16 @@ def deployment(request, start_server, tmp_path: Path):
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
     dep.start_pools()
     # the operator starts the configurator on the standard definition, from M0 = {u, Root}
-    configure(server, gw.alias_token("admin"), load(DEFINITIONS / DEFINITION, spec))
+    # a test may change the definition as an operator would (``@pytest.mark.definition(change, params)``)
+    marker = request.node.get_closest_marker("definition")
+    definition = DEFINITIONS / DEFINITION
+    if marker is not None:
+        doc = yaml.safe_load(definition.read_text())
+        marker.args[0](doc)
+        definition = d / "definition.yaml"
+        definition.write_text(yaml.safe_dump(doc))
+        spec.update(marker.args[1] if len(marker.args) > 1 else {})
+    configure(server, gw.alias_token("admin"), load(definition, spec))
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

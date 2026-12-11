@@ -66,3 +66,14 @@ def summarize(request: dict) -> dict:
 
 
 SCRIPTS = {"summarize": summarize}
+
+
+def acme(request: dict) -> dict:
+    """Uses the third party's ``acme`` tool on the task's text, then answers with its result."""
+    echoed = last(request, "acme", "echo")
+    if echoed is None:
+        return use("acme", "echo", {"text": request["messages"][0]["text"]}, request)
+    return result(f"acme said {echoed.get('ok', {}).get('echo', echoed)}")
+
+
+SCRIPTS["acme"] = acme

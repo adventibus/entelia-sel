@@ -38,4 +38,24 @@ services:
     init:
       grants: {model: "$grant:model", workspace: "$grant:workspace", sandbox: "$grant:sandbox",
                mcp: "$grant:mcp", auth: "$grant:auth"}
+      # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
+      services:
+        - {name: model, kind: shared, grant: model}
+        - {name: mcp, kind: shared, grant: mcp}
+        - name: workspace  # the principal's own scope, held by the User executor
+          kind: scoped
+          grant: workspace
+          call: {op: narrow, prefix: "/users/{principal}", mode: rw}
+        - name: auth  # an Auth end bound to the principal
+          kind: scoped
+          grant: auth
+          call: {op: session, principal: "{principal}"}
+        - name: sandbox  # the session's own Sandbox, bound to the principal's scope
+          kind: provisioned
+          grant: sandbox
+          call: {op: prov, type: std.sandbox, def: {}}
+          bind: {op: bind, field: ws, grant: workspace, call: {op: narrow, prefix: "/users/{principal}", mode: rw}}
+        - {name: ui, kind: session, type: std.ui}
+      descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction}}
+      target: {type: std.agent}
     move: [workspace, auth]

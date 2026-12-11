@@ -1,0 +1,10 @@
+apiVersion: entelia.adventibus.com/v1
+kind: ExecutorPackage
+metadata: {name: acme/echo, version: 0.1.0}
+compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+programs:
+  - {type: acme.echo, entrypoint: "acme_echo:Echo"}
+provides: [echo/v1]
+requires: []
+permissions: []
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

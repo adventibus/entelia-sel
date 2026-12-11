@@ -139,7 +139,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 
 | Program | `op` | Arguments | ok-result | Formal |
 |---|---|---|---|---|
-| Registry | `lookup` | `name` | `{"ep": g}` (by `dup`, or `derive` for scoped services) | C5.2(3) |
+| Registry | `lookup` | `name` | `{"ep": g}` (by `dup`, R-5) | C5.2(3) |
 | | `resolve` | `name, budget` | `{"ep": g}` | SEL5.3 |
 | | `list` | `filter` (equalities on the description) | `{"entries": [[n, δ or null]…]}` | SEL8 D1 |
 | | `register` (admin) | `name, ep, desc?, mode?` | `{}` | C5.1, SEL5.2 |
@@ -152,7 +152,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"phase": "done"\|"failed", "failed", "steps": {id: status}, "ep", "left"}` once ended; `ep` and `left` are transferred back | SEL18 |
 | | `status` | — | `{"phase", "steps", "failed"}` | — |
 | Model | `infer` | `transcript` | the next action | SEL16 |
-| Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
+| Workspace | `read`, `list`, `stat`, `write`, `delete`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{"kind", "size"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (deduplicated) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
@@ -182,8 +182,9 @@ their fields.
   unaffected.
 - **`unregister(n)`** removes `D(n)` and `Δ(n)`; the end stays owned (`retired`). **`members`**
   answers `M`.
-- **Lookup** is a `dup` across `D(n)` (or a `derive` call to a scoped service) and the `xfer` of the
-  new end over the request's end, with the reply in the same commit.
+- **Lookup** is a `dup` across `D(n)` and the `xfer` of the new end over the request's end, with the
+  reply in the same commit (R-5). A registry knows nothing of the services it lists: scoped access is
+  made by the service and passed on by its holder (SEL11, SEL18 item 9), never through a lookup.
 - **Root** is a `Registry` whose only admin end is `e₀⁻`; RegistryRef Self.
 - **R-2.** The registry never returns, closes or transfers a designated endpoint.
 
@@ -254,34 +255,46 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
 
 ### 7.1 Session Provider (`std.sessions`)
 
-- **Data:** `grants` (name → its own end to each standard service), `sessions` (id → status,
-  principal), pending creations.
+- **Data:** `grants` (name → its own end to a service, from the definition), `services` (what a
+  session gets; below), `descriptions` (`Δ_SP`), `target` (the type tasks go to), `sessions`
+  (id → status, principal), pending creations. A configuration that is not one is refused at
+  creation (an initial predicate).
 - **Entry:** external input `createSession {assertion, session}`. The assertion is verified in
   Compute (`Auth`) and `Allow(u, createSession)` by policy; otherwise nothing but a count is
   committed (refused) or the session is recorded `denied`.
-- **Creation:** keyed calls obtain a Workspace end narrowed to `/users/<u>` and an Auth end bound to
-  `u`, and, if `Allow(u, use:sandbox)`, the session's own Sandbox (§10): a `prov` call to the Sandbox
-  provider gives its handover end `g`, a second Workspace end narrowed to `/users/<u>` is sent with
-  `bind` through `g`, and its answer awaited; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
-  table of exactly the names `u` is allowed (`TableGranted`: each a new end to the named service, the
-  narrowed Workspace and bound Auth ends, the end to `UI`), and `U` holding `e⁺` toward `R` and the
-  end toward `UI`; transfers `R`'s and `UI`'s ends and `U`'s own spawn end to `U`. It keeps none of
-  the session's ends.
+- **Services** (each under `Allow(u, use:<name>)`; `{principal}` in a call is filled in):
+
+  | `kind` | What the session gets | Example |
+  |---|---|---|
+  | `shared` | a table entry: a new end to the service of `grant` | `model`, `mcp` |
+  | `scoped` | an end the service makes for `u` (a keyed `call` to `grant`), held by `U`, never in the table | `workspace` (`narrow` to `/users/{principal}`), `auth` (`session`) |
+  | `provisioned` | a table entry: the handover end of a new executor (a keyed `call` to a provider `grant`); with `bind`, an end from another `grant` sent through it (`{op, <field>: end}`) | `sandbox` |
+  | `session` | a new executor of `type` made for the session, `U` its parent; the table gets a new end to it | `ui` |
+
+- **Creation:** once every end has come and every bind is answered, one commit spawns the session's
+  executors, `R` with the table of exactly the allowed non-scoped names (`TableGranted`), their
+  descriptions (`Δ_T = Δ_SP` restricted to them) and its own spawn end as its only admin end
+  (`AdminInitial`), and `U` holding `e⁺` (the admin end's dual), the scoped ends and the session
+  executors' ends. It keeps none of the session's ends. Adding a service to sessions is a change of
+  the definition only (`tests/test_third_party.py`).
 
 ### 7.2 User executor `U` (`std.session`)
 
 - **Data:** `principal` (`u₀`), `session`, `alias`, `delegations` (`Del`: `[u, σ]`, σ ⊆
   {`task`, `respond`}), `requests` (key → `{op, by, digest, status, out, …}`), `conflicts`,
-  `prompts` (`{iota, question, answer, by}`), `refused`, `r`, `ui`.
+  `prompts` (`{iota, question, answer, by}`), `refused`, `r` (`e⁺`), `scoped`, `children`, `target`.
 - **Ingress (BoundAuthorized):** an input is committed only if its assertion verifies to `u`
   (`Auth(k) = (u, c)`), `Allow(u, session:<op>)`, and `u = u₀` or a recorded delegation `(u, σ)`
   has `op ∈ σ`. Otherwise only the `refused` count changes; the assertion is never committed.
   `delegate {to, scope}` is admitted only from `u₀` and adds the delegation in that commit (I4).
 - **Record (I0–I2):** an entry per key, recording its requester `by`; statuses advance
-  `accepted → dispatched → done` and never go back; a repeated key with an equal request changes
+  `accepted → deriving → ready → dispatched → done` and never go back; a repeated key with an equal request changes
   nothing; with another request it is recorded as a conflict.
-- **Dispatch (I1):** a `task` is dispatched, in the commit that changes it to `dispatched`, as one
-  call to a new Agent spawned with a new end to `R` as its environment; its reply makes it `done`.
+- **Dispatch (I1):** for a `task`, `U` first asks each scoped service for a new end of the same
+  scope (`derive`, made by the service); then, in the commit that changes it to `dispatched`, one
+  call to a new executor of the `target` type spawned with a new end to `R` as its environment and
+  the derived ends as its `tools`; its reply makes it `done`. A target type takes `env` and `tools`
+  and answers `task`.
 - **Prompts:** a `prompt` read through an end from `UI` is recorded with its channel ι. Its
   external identity is ι's name (`alloc.x.n.i`), never reused, restores included (CEM G3). A
   `respond` names it; a response for a name not in the record (dropped by a restore) or already
@@ -350,11 +363,12 @@ committed by `U` under BoundAuthorized (§7.2).
 The standard system is a **system definition**, `definitions/standard-agent-system.yaml`
 (sel-target.md §8): the services `model`, `workspace`, `sandbox` (a provider of per-session
 Sandboxes), `mcp`, `auth`, then the Session Provider with a new end to each service, the Workspace
-root scope and the Auth admin end moved to it. Its Worker exposes it as `sessions`. Secrets stay in
-files the Worker configuration names, never in a definition.
+root scope and the Auth admin end moved to it, and its `services` (§7.1). Its Worker exposes it as
+`sessions`. A definition names resources (a storage resource, an MCP server, a model), never host
+paths, commands or secrets: the Workers' configuration binds them (§1.3).
 
 `definitions.load(path, parameters)` compiles it into a plan: one `create` on Root per service,
-after the services its `"$grant:"` placeholders name. `standard.bootstrap(plan)` gives the Admin
+after the services its `"$grant:"` placeholders name. `entelia_core.bootstrap.bootstrap(plan)` gives the Admin
 User's calls, in stages: `grantAdmin` on Root and `create` the configurator; `lookup` it; `run(plan)`
 giving it the new admin end (SEL-14). The configurator (`std.configurator`) sends each step once,
 in dependency order, keeps the ends answers give until a step gives them away, and fails the run on
