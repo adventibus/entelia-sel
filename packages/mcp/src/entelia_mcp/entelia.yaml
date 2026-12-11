@@ -1,0 +1,10 @@
+apiVersion: entelia.io/v1
+kind: ExecutorPackage
+metadata: {name: entelia/mcp, version: 0.1.0}
+compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+programs:
+  - {type: std.mcp, entrypoint: "entelia_mcp:Mcp"}
+provides: [mcp/v1]
+requires: [auth/v1]
+permissions: [network, credentials]  # requested, not granted
+runtime: {language: python, worker: "entelia_sel.runtime:serve"}

@@ -1,0 +1,10 @@
+apiVersion: entelia.io/v1
+kind: ExecutorPackage
+metadata: {name: entelia/interaction, version: 0.1.0}
+compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+programs:
+  - {type: std.ui, entrypoint: "entelia_interaction:UserInteraction"}
+provides: [interaction/v1]
+requires: []
+permissions: []  # requested, not granted
+runtime: {language: python, worker: "entelia_sel.runtime:serve"}

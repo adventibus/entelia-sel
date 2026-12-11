@@ -1,0 +1,10 @@
+apiVersion: entelia.io/v1
+kind: ExecutorPackage
+metadata: {name: entelia/model, version: 0.1.0}
+compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+programs:
+  - {type: std.model, entrypoint: "entelia_model:Model"}
+provides: [model/v1]
+requires: []
+permissions: [network, credentials]  # requested, not granted
+runtime: {language: python, worker: "entelia_sel.runtime:serve"}

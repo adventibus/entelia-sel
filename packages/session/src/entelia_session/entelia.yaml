@@ -1,0 +1,11 @@
+apiVersion: entelia.io/v1
+kind: ExecutorPackage
+metadata: {name: entelia/session, version: 0.1.0}
+compatibility: {protocol: sel/v1, sdk: ">=0.1"}
+programs:
+  - {type: std.sessions, entrypoint: "entelia_session.session:SessionProvider"}
+  - {type: std.session, entrypoint: "entelia_session.session:UserSession"}
+provides: [sessions/v1]
+requires: [registry/v1, agent/v1, interaction/v1, workspace/v1, auth/v1, provider/v1]
+permissions: [ingress]  # requested, not granted
+runtime: {language: python, worker: "entelia_sel.runtime:serve"}

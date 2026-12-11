@@ -1,0 +1,16 @@
+[project]
+name = "entelia-workspace"
+version = "0.1.0"
+description = "Entelia executor package entelia/workspace (manifest: src/entelia_workspace/entelia.yaml)."
+requires-python = ">=3.11"
+dependencies = ["entelia-sel"]
+
+[project.entry-points."entelia.programs"]
+"std.workspace" = "entelia_workspace:Workspace"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/entelia_workspace"]

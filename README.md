@@ -1,0 +1,51 @@
+# entelia-sel
+
+The standard Agent System of Entelia (SEL): Core and SEL programs as **executor packages**, run by
+Workers on an unchanged `entelia` Engine. Sessions, Agents, Model, Workspace, Sandbox, MCP, Auth
+and Interaction services are ordinary programs on the public API; the Engine knows none of them.
+
+Split from [`adventibus/entelia`](https://github.com/adventibus/entelia) at `02ce4aa` (Milestone 2,
+M2-A). Boundaries: `entelia/docs/plans/platform-design.md` §12.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `sel/` | `entelia-sel`, the shared library: SEL protocol, program base, Tool record, the SEL Worker runtime (`entelia_sel.runtime:serve`), adapters, contract checkers, the standard configuration (`m0`, `configure`) |
+| `packages/<name>/` | the nine executor packages `entelia-<name>` (core, session, agent, model, workspace, sandbox, mcp, auth, interaction): manifest `entelia.yaml`, one entry point per program type in `entelia.programs`. A package never imports another; it creates another's type by name |
+| `tests/` | contract checkers, runtime, Sandbox, provisioning, the end-to-end scenarios and the M2-A acceptance (three Worker pools on one Engine) |
+| `docs/spec/` | `programs.md` (the packages as built), `security.md`, `user-api.md`, `integration-review.md` |
+| `docs/plans/` | Milestone 2 plan and status |
+
+## What it uses from `entelia`
+
+Only the public SDK (`entelia`, Python) and the server's public API:
+
+- the Program API, Worker runtime, clients and codec;
+- `entelia.packages` and the `entelia-worker` command: finding installed packages by entry point
+  and running a Worker for chosen packages (the manifests name `entelia_sel.runtime:serve` as
+  their Worker runtime);
+- `entelia.testing`, the test harness: a real `entelia-server` per test behind a recorder, the
+  whole history checked on the oracle.
+
+Engine, API, SDK and verification specs (`engine.md`, `api.md`, `sdk.md`, `worker.md`,
+`verification.md`, …) cited here are in `entelia/docs/spec/`.
+
+## Develop
+
+With an `entelia` checkout beside this one (`../entelia`, or set `ENTELIA`):
+
+```sh
+scripts/dev-setup.sh          # .venv, editable SDK + library + packages; builds the binaries
+export ENTELIA_SERVER_BIN=../entelia/target/debug/entelia-server
+export ENTELIA_ORACLE_BIN=../entelia/target/release/oracle-check
+.venv/bin/python -m pytest -q
+.venv/bin/entelia-worker --list   # the installed packages and their types
+```
+
+A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-url> <token-file> [config.json] [worker-id]`.
+
+## Status
+
+Milestone 2: M2-A (packages, type-aware acquire, Worker pools) done; M2-B–E next
+(`docs/plans/milestone-2-status.md`). No release yet: work stays on `develop`.

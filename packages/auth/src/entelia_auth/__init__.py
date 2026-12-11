@@ -1,0 +1,54 @@
+"""Auth (SEL9): principal-bound ends and credential references."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from entelia import Endpoint
+from entelia_sel import adapters as A
+from entelia_sel import protocol as P
+from entelia_sel.tool import ToolService, ToolState
+
+
+class AuthState(ToolState):
+    admins: list[Endpoint] = []
+    bound: list[list] = []  # [end, principal]
+
+
+class Auth(ToolService):
+    """Credential mediation (SEL9): ends bound to a principal, made only by the service
+    (``session`` through an admin end, ``derive`` through a bound end); ``acquireCredential``
+    answers a credential reference ι, never the secret (H_cred), under ``Allow``."""
+
+    type = "std.auth"
+    State = AuthState
+    EFFECTS = {"session": "bind", "derive": "bind", "acquireCredential": "idempotent"}
+
+    @staticmethod
+    def principal(s: AuthState, via: P.Ref) -> str | None:
+        return next((b[1] for b in s.bound if b[0] == via), None)
+
+    def serve(self, tx: Any, job: dict) -> None:
+        req = job["req"]
+        if self.EFFECTS[req["op"]] != "bind" or self.recorded(tx.state, job) is not None:
+            return super().serve(tx, job)
+        via = P.ep(job["via"])
+        if req["op"] == "session":
+            principal = req.get("principal") if via in tx.state.admins else None
+        else:
+            principal = self.principal(tx.state, job["via"])
+        if not isinstance(principal, str) or not tx.owns(via):
+            return self.answer(tx, job, P.refused("not_allowed"))
+        self.issue_end(tx, job, tx.state.bound, [principal])
+
+    def invoke(self, s: AuthState, job: dict) -> dict:
+        principal = self.principal(s, job["via"])
+        resource = job["req"].get("resource")
+        if principal is None or not isinstance(resource, str):
+            return P.refused("unbound")
+        if not A.allow(principal, "credential:" + resource):
+            return P.refused("denied")
+        try:
+            return P.ok({"cred": A.vault_issue(resource, principal)})
+        except KeyError:
+            return P.refused("unknown_resource")

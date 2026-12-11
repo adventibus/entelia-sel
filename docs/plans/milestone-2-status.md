@@ -1,0 +1,333 @@
+# Milestone 2 — status
+
+Plan: [`milestone-2.md`](milestone-2.md). Formal baseline `entelia-formal` `v0.1.1`.
+
+## 2026-12-11 — first end-to-end realization
+
+The maintainer set the goal "implement the SEL and finish end to end test". This is the first
+implementation, on branch `feature/std-core`. It follows the Phase 0 documents, and the deviations
+are listed below. The integration gate (conditions 3 and 4) still awaits the maintainer's approval,
+and every decision listed there remains open to change.
+
+### Implemented
+
+- **Server additions G1 and G2** (`user-api.md` §2). G1: `GET /v1/external/{alias}/data` on the
+  alias credential, plus the read accessor `Engine::exposed_data`, a read transaction that leaves
+  semantics unchanged. G2: an optional `exposure_token_file` (narrowed after review,
+  below). Both are documented in `api.md` and `openapi.yaml`.
+- **`programs/python` (`entelia-sel`):**
+  - the protocol and the program base;
+  - the Tool record with the read, idempotent and non-repeatable invocation rules (H_NR through the
+    right identity);
+  - the registry (`lookup` by `dup` or `derive`, `list`, `register`);
+  - Model (scripted), Workspace (scopes, `narrow`, `derive`, `attach`, fail-closed), Sandbox
+    (non-repeatable, attached scope), MCP (stdio, `tools/list`, `tools/call` with a vault-resolved
+    credential reference), Auth (principal-bound ends, credential references, `Allow`) and User
+    Interaction (identity channel allocated in the intent commit, responses through it only);
+  - the Session Provider (assertion verification, `Allow`, a narrowed Workspace end and a bound
+    Auth end, the session `(R, U, UI)` created in one commit and none of its ends kept);
+  - the User executor (ingress record keyed by the client's key, `BoundAuthorized`, conflicts,
+    dispatch to a new Agent, prompts and responses);
+  - the pure, step-local Agent with a model-driven tool loop;
+  - the gateway (identity provider, short-lived ingress assertions, `Visible` filtering, no Admin
+    API);
+  - the Worker runtime (current right, alias binding).
+- **Tests** (`programs/python/tests`). Each runs a real server, Worker processes and the gateway,
+  and the history is checked on the oracle:
+  - 5-a: the whole flow through every service; a retry with the same key changes nothing, and a
+    different request under the key is a conflict;
+  - another user sees nothing of the first user's session, and their scope excludes the first
+    user's files;
+  - the store scan finds no secret, user token or assertion key;
+  - an unauthenticated user is refused; a user without `Allow(createSession)` gets no session;
+  - 5-b / 2-b: every Worker is killed during a non-repeatable run. The replacement answers
+    `uncertain`, the Agent asks again under a new key, and no call ever ran twice;
+  - 5-c: a restore to before the user's answer. The gateway shows the request dispatched and the
+    question open, the command's run is not undone, and answering again completes the task;
+  - G1 and G2: what each credential can do.
+- **Milestone 1 suites unchanged and green** on the modified server: the SDK (271 tests, 73
+  histories) and the system tests (13 tests, 13 histories).
+
+### Found and fixed by the tests
+
+- An exposed program must never rest. In the Milestone 1 realization of K4, an exposed executor
+  whose empty commit recorded its view is not offered again, so a pending input waits forever.
+  `programs.md` §8 already said this; the base now applies it to every exposed program.
+- An intent must be introduced by a transition, never at intake. Intake and the transition share a
+  commit, so an intent recorded at intake let the invocation happen in the commit that introduced
+  it. The kill test caught a command run twice for the same call.
+
+### Added the same day
+
+- **Bootstrap through Root** (Phase 1). `standard.m0()` is `M0 = {u, Root}`. The
+  administrator's User executor `std.admin` is exposed as `admin`; its keyed calls go through its
+  ends, and their answers are kept in its data. `standard.configure()` is the administrator's calls:
+  - Root's `create` (C11.1, the E1 environment) makes each service;
+  - then it makes the Session Provider, giving it a new end to each service and moving the
+    Workspace's root scope and the Auth admin end to it (a scoped end is moved, never duplicated);
+  - the stages are awaited in order, since a channel's messages have no order.
+
+  The full user flow runs on this configuration. (The first, static `M0` with every service
+  written into it was removed after review.)
+- **Registry protocols** (Phase 2, SEL5): `resolve` with upstream forwarding (budget,
+  `Fwd = ⊥`, refusals passed back, concurrent forwards), `grantAdmin`, `register` of a transferred
+  end, `list`.
+- **Contract checkers** (`entelia_sel.checks`). They run on the retained history of every test,
+  after the oracle:
+  - Tool records (T1–T3, and non-repeatable entries entering as intents);
+  - ingress (I0–I4);
+  - TableGranted;
+  - confinement (no channel joins two principals' sessions; every scope and Auth binding reachable
+    from a session is its principal's).
+
+  Each checker is shown to catch an injected fault, and the session membership it relies on is
+  asserted on a real run.
+
+### Completed the same day
+
+- **Configured provisioning** (SEL6, `std.provider`):
+  - `prov(type, def)` admitted by `Ok` (the allowed types);
+  - one commit spawns the child in `init_τ(def, N)`, where `"$self"`, `"$grant:<name>"` and
+    `"$handover"` name the child's actual initial ends (`InitLinked`);
+  - children that use an environment start `Pending(h)`.
+- **E3 delivery** (C6.1): the administrator's `deliver` gives the registry by inheritance; the
+  child accepts it and writes its member notice.
+- **Member records and migration** (SEL5.4, SEL5.5):
+  - members are added only from a notice read through the end, or by an Attach;
+  - `migrateOut` runs Offer (μ allocated in the commit), Consent, Detach+Transfer (accepted requests
+    and forwards answered, every record of `ē` removed, `moved` written) and Attach;
+  - offers through ends outside `MigAllow` are ignored. Registries never write member notices, so
+    no registry's end is ever migrated.
+- **Discovery** (SEL8): descriptions `Δ`, and `list(filter)` sound and complete over the table.
+- **Deduplicated effect class** (SEL4): invoked in the reading commit with an idempotency key fixed
+  by the call. MCP `tools/call` carries it in `_meta`, and the e2e test checks it arrives.
+- **Checker `member_records`** (SEL-12): every recorded member has the registry as its parent.
+  Shown to catch a stale record.
+- **Tests:** `test_provisioning.py` covers `Ok`, E3 with `InitLinked`, delivery, the member
+  record, listing with and without a filter, a refused and a successful migration (Agent untouched,
+  `ē` owned by the target, offers and consents cleared), and a Workspace whose root scope is on the
+  handover end. `programs/python/tests`: 12 passed, three runs in a row, every history conforming
+  and every contract checker clean.
+- **Isolating sandbox runtime** (SEL12, $H_S$): `sandbox_runtime: bwrap` runs every command under
+  bubblewrap, with every namespace unshared (no network, no host processes), system directories
+  read-only, and only the attached copy at `/work` and a private `/tmp`. The e2e deployment uses it
+  whenever `bwrap` is installed. `test_sandbox_runtime.py` shows that host files are absent, the pid
+  namespace is private and the only network interface is loopback, while the `local` runtime reads
+  the host file.
+- **Claude model adapter** (SEL16): `std.model` with `script: claude` rebuilds the transcript into a
+  Messages request at every inference, with one strict client tool `use` (service, operation,
+  input). The request uses `claude-opus-5-5`, adaptive thinking, effort `medium` (both
+  configurable) and server-side refusal fallbacks. A refusal, an invalid call or a truncated answer
+  becomes a final text and is never a guessed action. The credential is the SDK's own (environment
+  or profile), never in a state, a message or the journal. Tests use a fake client, so no live call
+  or billing.
+- **Checker `acyclic`** (SEL-A, optional): the parent relation has no cycle in any retained state.
+  Shown to catch one.
+- **Milestone 1 suites:** SDK 271 passed. `tests/system` `test_11_worker_independence` failed
+  intermittently, on the unchanged develop server as well (1 run in 6). Two causes, both in the
+  test scenario:
+  - a rest is a recorded commit, and the SDK Leaf rests when it is offered `L` before the
+    requester's next call;
+  - the scenario's phases advanced on an API-only rest.
+
+  Both now count only commits with steps, the rule every trigger in the harness already follows.
+  The asserted alternation (API-only, SDK, API-only, each continuing from the other's state) is
+  unchanged.
+
+## 2026-12-11 — review corrections (PR #47 review)
+
+The implementation was reviewed against the Core and SEL contracts, not the PR description. G1 is
+approved as a read-only committed-data observation interface.
+
+- **BoundAuthorized** (SEL7.3). `U` now commits an input only if the assertion verifies to `u`,
+  `Allow(u, session:<op>)` holds, and `u = u₀` or a recorded delegation covers the operation.
+  Principal authentication alone no longer admits. Delegation is implemented: `delegate {to,
+  scope}` from `u₀` only, scope ⊆ {`task`, `respond`}; a delegate's entries record their requester
+  `by`; a delegated response carries its responder. The gateway checks `Allow` first (`403`) and
+  shows a session to its principal and its delegates only.
+- **Prompt identity** (SEL10). A prompt's external identity is its identity channel's name, never
+  reused (CEM G3), not an array position. A response for a prompt not in the record — dropped by a
+  restore — or already answered is refused (`unknown_prompt`).
+- **G2 authority narrowed.** The exposure credential's only operation is `PUT
+  /v1/exposure/{alias}` `{executor, worker, right}`. It binds only under the executor's current
+  right, never rebinds an alias bound to another executor, never unbinds, never lists. Admin
+  exposure routes take the admin token only. The gateway holds no exposure credential: G1 answers
+  `404` for an unbound alias, and the gateway trusts an alias only for the User executor of that
+  session. Trust assumption: `user-api.md` §2.2.
+- **Checkers say what they check** (`programs.md` §15):
+  - `ingress` checks `Allow` and the delegation rule on every new entry, that a delegation is
+    added only with `u₀`'s `delegate` entry of that commit, and dispatch grounding: one call
+    carrying the accepted request, to an Agent of the session's `R`;
+  - `table_granted` checks completeness and the provenance of each entry, not just soundness;
+  - assertion verification is not checkable from committed data (the assertion is never
+    committed), and is shown by the negative end-to-end tests.
+- **Acceptance scenarios completed:**
+  - negative authorization: a user without `session:task` is refused at the gateway and by `U`;
+    another principal's credential is refused on a session; a delegate's task and delegation are
+    refused; a third user sees nothing;
+  - delegation: a delegate answers a prompt and the answer carries the delegate;
+  - stale response after restore: a response for a prompt the restore dropped is refused, and the
+    re-asked prompt has a new identity.
+- **Removed:** the prompt index ids, the gateway's exposure listing and token, the exposure token
+  on `/v1/admin/exposure`, the static `M0`, `spawn_named`, and `docs/spec/core-protocol.md`.
+- **Documents reconciled** with the package as built: `programs.md` (structure, requests,
+  checkers, and §16, the Phase 0 design not implemented), `user-api.md`, `api.md`, `openapi.yaml`,
+  `security.md`, `integration-review.md`.
+
+## 2026-12-11 — SDK developer experience and runtime integration
+
+From the SDK review. No Engine change; no SEL concept in the SDK.
+
+- **Activation context and lifecycle hooks** (`sdk.md` §6.1). `entelia.worker.current()` gives
+  the read-only activation context: executor, worker, right, commit count, ended, stopping.
+  `Worker.on_activation` runs before the first commit; its failure is the activation's failure,
+  and the right is released with the failure hint. `Worker.on_activation_end` always runs before
+  release. `entelia-sel`'s runtime now uses only these: no private method is overridden, the
+  per-right cache is dropped at the end of the activation, and configuration is per Worker.
+- **Exposed programs**: `StandardProgram.exposed(x)`, per executor. The SDK never rests an
+  exposed executor (K4); this replaces each program's own `rest` override.
+- **Typed spawn**: `spawn_typed` takes a state function of the new channel's parent end, and
+  `Execution.next_name(after)` names a later allocation, so no program counts steps.
+- **Clients**: `ExternalClient.data(alias)` (G1), `ExposureClient.claim(...)` (G2), and
+  `errors.Ended`.
+- **Payload**: immutable (`copy` and `deepcopy` return it), and `size` counts beyond `len()`'s
+  bound.
+- **Not done**: performance work. Nothing was measured on real SEL work, so nothing was
+  optimized. Tutorials: the SDK and `entelia-sel` READMEs give the entry points; full tutorials
+  are future work.
+
+## 2026-12-11 — Program API; entelia-sel written with it
+
+From the SDK design review: two developer levels, the **Program API** and the **Raw API**
+(`sdk.md` §7). A program is a `State` class and a `Program` with `@handle` / `@on_input` handlers,
+`@transition` bodies building one commit through a `Transaction`, `@invariant` / `@initial`
+predicates and an `idle` policy. It compiles into the existing C9 translation, so no execution rule
+is added. Codec, initial state, `Admit`, `H`, `T`, `R_h` and `R_t` are derived from the
+declaration.
+
+- **Equivalence:** declared programs and hand-written C9 twins give the same commit, step for step,
+  refusals included (`test_declarative.py`).
+- **entelia-sel** is written with the Program API. No `Transition`, `StateAfter`, fragment or step
+  counting is left. Committed states and messages are byte-identical, so the checkers, the
+  gateway and every end-to-end scenario run unchanged and pass.
+- **Differences:**
+  - the provider's handover channel is made right after the spawn (`spawn(links=1)`), so its name
+    differs;
+  - malformed protocol messages (extra keys, wrong types) are now read and dropped instead of
+    partly processed.
+
+## 2026-12-11 — Program API review corrections
+
+- **Each rule keeps to its own target.** A handler changed the state the SDK compared it against,
+  so a handler without a target could change the control state, and one with a target could set
+  another value that was then silently overwritten. Where another handler declared that edge, the
+  C9 graph check let it through. A handler now works on a copy; both cases are refused. A
+  regression test reproduces it (`test_each_handler_keeps_to_its_own_target`), and `sdk.md` §7.1
+  states the rule.
+- **`entelia.declarative` split** into `schema` (records and their encoding), `rules`
+  (decorators, `Idle`), `transaction` (guard and handler contexts, `Transaction`) and
+  `declarative` (the compilation to C9). All internal; `entelia` still exports the same Program
+  API, and the two developer levels are unchanged.
+- **Agent made readable.** `next_move` now only names the move. Each move is its own transition:
+  `lookup`, `infer`, `finish`, `give_up`, `attach`, `call_tool`. On 1 152 generated states (task,
+  action, tools, waiting, attached end, owned ends) the old and new Agents give identical commits,
+  rests and refusals.
+- **Tutorial and example:** `docs/tutorial.md` walks through `examples/python/orders.py`, the
+  dispatcher declared with the Program API, which is tested on a server like the other examples.
+
+## 2026-12-11 — recovery and authorization review (independent)
+
+An independent review of `entelia_sel` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
+recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and the authorization
+paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
+
+- **The Sandbox kept callers' Workspace ends** and ran any caller's command over any end it
+  held. This was confirmed on a server: the administrator read Alice's file. A first fix lent each
+  end to one call, but the reviewers rejected it, because it still told ends apart by their names:
+  a name is not a secret and not proof of delegation. The fix is now structural (2026-12-11, second
+  round). No Sandbox is shared: the Session Provider makes one per session through a Sandbox
+  provider and binds it once, through its handover end, to a Workspace end of the session's
+  principal. Only that session's registry gets the handover end. `run` takes `dir`, a path inside
+  the bound scope, instead of an end, and the Agent no longer transfers ends with calls. Tests:
+  `test_each_session_has_its_own_sandbox` and `test_sandbox_calls.py`. The `confinement` checker
+  counts the Sandbox as a member of its session.
+- **Two intents for one call** when the call was read twice during its attach (SEL4 T0). The
+  attach path now checks the record first; `test_sandbox_calls.py`.
+- **The `session` claim of a createSession assertion** was minted but never checked; now it must
+  match.
+- **Principals must be one path segment** (they name `/users/<principal>`); `..` would have
+  reached the root.
+- **Gateway observation by a delegate** now also needs `Allow` for the operation (SEL7.3: the same
+  binding).
+
+Kept for the phase that implements each one (the reviewers' list; contract gaps, not new audits):
+
+| Item | Contract | Phase |
+|---|---|---|
+| A resolved prompt asked again answers `unknown_prompt`; SEL10 returns the recorded resolution | SEL10 | before M2-C |
+| A non-repeatable invocation must not start after its activation ended (`runtime.once` checks the right, not that the activation is live) | H_NR | before M2-D |
+| MCP effect class and idempotency: the key is `(type, via, κ)` with no request digest; `security.md` says `(spawn channel, end, κ)` | SEL15, H_F_T | M2-D |
+| Workspace `write` is declared `idempotent`; a repeated overwrite after a restore can undo a later write. Match the backend's real consistency and deduplication | SEL11 Restore | M2-D |
+| Credential references are bearer: `vault_resolve` does not check the grant's principal; `acquireCredential` issues a new grant per repetition; no lifetime | SEL9 | M2-E |
+| A provider restored away keeps its exposure alias; the recreated one fails `claim` | K4, restore | before M2-E |
+
+## 2026-12-11 — M2-A: packages and Worker pools (PR #50)
+
+- **Type-aware acquire** (engine.md §7.1): acquire `types`; a server-configured classifier
+  (`typed-state`) keeps the Engine codec-free. Classes are physical offer metadata, recomputed on
+  every data write, after reclassification on open, and after every restore (tested from M0 and
+  from a checkpoint). The filter is a scheduling hint, not an authorization.
+- **SQLite schema v2**, upgraded from v1 on open after an automatic pre-upgrade copy
+  (`<store>.v1-<seconds>`). Downgrade only through that copy, and only if nothing used the
+  upgraded store (store-sqlite.md §4.1).
+- **Nine executor packages** in `packages/` (core, session, agent, model, workspace, sandbox, mcp,
+  auth, interaction), each with an `entelia.yaml` manifest and `entelia.programs` entry points.
+  `entelia-sel` keeps the protocol, base, tool record, runtime, adapters, checkers, the loader and
+  `entelia-worker`. No program list remains. Packages create each other's types by name
+  (`packages.program`) and import none of each other (tested by an import scan).
+- **`entelia-worker --packages`**: a Worker loads every installed package and hosts the named
+  ones, naming their types in acquire.
+- **Acceptance.** The system tests run three disjoint pools (control, agents, tools) on one Engine.
+  In `test_pools_run_their_own_types_and_recover_after_replacement`, the tools Worker is killed
+  during a Sandbox run. No other pool takes the Sandbox, and a replacement tools Worker settles
+  the call (H_NR: `uncertain`, then a new call). Every Worker log is checked: none was offered a
+  type its pool does not host.
+
+Not in M2-A: package artifacts, install by the Server, retention for restore points (M2-F); system
+definitions (M2-B). Dependencies between packages are declared as interfaces
+(`provides`/`requires`); a spawned type must be *installed* where its creator runs.
+
+## 2026-12-11 — repository split
+
+`entelia-sel` became its own repository, split from `adventibus/entelia` at `02ce4aa`
+(platform-design.md §12). Paths and names in the sections above are those before the split:
+
+| Before (in `entelia`) | Now |
+|---|---|
+| `programs/python/src/entelia_std` (`entelia-std`) | `sel/src/entelia_sel` (`entelia-sel`) |
+| `programs/python/tests` | `tests/` |
+| `packages/` | `packages/` |
+| `entelia_std.packages`, `entelia_std.worker_cli` (`entelia-worker`) | the SDK: `entelia.packages`, `entelia-worker` (sdk.md §9) |
+| the SDK's test fixtures (`sdk/python/tests/conftest.py`, `recorder.py`) | the SDK's harness `entelia.testing` (sdk.md §8) |
+| `test_server_additions.py` (Engine API, no SEL) | `entelia/sdk/python/tests/` |
+| `docs/spec/{programs,security,user-api,integration-review}.md`, `docs/plans/milestone-2*.md` | `docs/` here |
+
+Every manifest names the SEL Worker runtime (`runtime.worker: entelia_sel.runtime:serve`), so the
+SDK's `entelia-worker` runs SEL packages on a `StdWorker`. Behaviour is unchanged: the same 29
+tests pass here against `entelia-server` and `oracle-check` built from `entelia`, and the two
+server-addition tests pass in `entelia`.
+
+## Remaining limitations
+
+- **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
+  This includes Stop (C3.5): `protocol.Stop` is defined, but no standard program handles it, so
+  ending an Agent's work on request is a product policy still to decide.
+- **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
+  (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
+  Engine-enforced. `security.md` §2 lists the obligations.
+- **No exactly-once, no external rollback.** A non-repeatable call whose activation is lost is
+  `uncertain`; restore undoes no external effect (K4). The tests show this; nothing claims more.
+- **Scheduling**: a failed exposed executor is offered again on a new input, or after
+  `idle_offer_interval_ms` (60 s by default). This is the Milestone 1 `fair` policy, unchanged.
+- **User screens and the Entelia App**: unchanged until the user-facing Gateway contracts are
+  complete. Sandbox resource limits are the deployment's (cgroups), outside bubblewrap.

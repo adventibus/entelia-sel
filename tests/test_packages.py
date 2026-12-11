@@ -1,0 +1,97 @@
+"""M2-A acceptance (docs/plans/platform-design.md §11): independently packaged programs are loaded
+through entry points, with no hard-coded program list, and executed by different Worker pools on
+the same Engine; work of a pool waits for that pool and resumes after its Worker is replaced."""
+
+from __future__ import annotations
+
+import ast
+import json
+import time
+from pathlib import Path
+
+import pytest
+from deployment import POOLS, until
+from entelia import packages
+
+ALICE = "tok-alice"
+REPO = Path(__file__).resolve().parents[1]
+EXPECTED = {
+    "entelia/core": {"std.registry", "std.provider", "std.admin"},
+    "entelia/session": {"std.sessions", "std.session"},
+    "entelia/agent": {"std.agent"},
+    "entelia/model": {"std.model"},
+    "entelia/workspace": {"std.workspace"},
+    "entelia/sandbox": {"std.sandbox"},
+    "entelia/mcp": {"std.mcp"},
+    "entelia/auth": {"std.auth"},
+    "entelia/interaction": {"std.ui"},
+}
+
+
+def test_the_installed_packages_are_found_by_their_entry_points():
+    found = packages.installed()
+    assert {n: set(p.programs) for n, p in found.items()} == EXPECTED
+    for p in found.values():  # every required interface is provided by an installed package
+        assert set(p.requires) <= {i for q in found.values() for i in q.provides}, p.name
+    # the pools of the tests are disjoint and cover every installed package
+    pooled = [n for names in POOLS.values() for n in names]
+    assert sorted(pooled) == sorted(found) and len(pooled) == len(set(pooled))
+
+
+def test_a_worker_hosts_only_the_packages_it_is_given():
+    hosting = packages.hosted(["entelia/sandbox", "entelia/model"])
+    assert hosting.worker == "entelia_sel.runtime:serve"  # the SEL Worker runtime, named by the manifests
+    types = sorted(p.type for p in hosting.programs)
+    assert types == ["std.model", "std.sandbox"]
+    with pytest.raises(packages.PackageError, match="not installed: entelia/nope"):
+        packages.hosted(["entelia/nope"])
+
+
+def test_no_program_list_and_no_imports_between_packages():
+    """The shared library names no program, and a package imports no other package: they refer to
+    each other's types by name (``entelia.packages.program``)."""
+    import entelia_sel
+    assert not hasattr(entelia_sel, "PROGRAMS")
+    modules = {f"entelia_{d.name}" for d in (REPO / "packages").iterdir() if d.is_dir()}
+    for path in [*(REPO / "sel" / "src").rglob("*.py"), *(REPO / "packages").rglob("*.py")]:
+        own = next((m for m in modules if m in path.parts), None)
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else []
+            for name in names:
+                top = name.split(".")[0]
+                assert top not in modules or top == own, f"{path.relative_to(REPO)} imports {name}"
+
+
+def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
+    """The tools pool's Worker is killed while the Sandbox command runs. No other pool takes the
+    Sandbox: its call stays open (the right is offered only to Workers hosting ``std.sandbox``).
+    A replacement tools Worker answers ``uncertain`` (H_NR), the Agent asks again, and the task
+    completes. Every Worker's log is checked when the deployment stops: none was offered a type
+    its pool does not host."""
+    d = deployment
+    hold = d.dir / "hold"
+    hold.write_text("")
+    sid = d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    log = d.dir / "sandbox.log"
+    until(lambda: log.exists() and log.read_text().strip(), what="the run started")
+    d.kill_worker("tools-1")
+    hold.unlink()
+    time.sleep(4)  # two leases: the Sandbox is offerable, but no Worker left hosts its type
+
+    def sandbox_runs() -> list[dict]:
+        return [e for _, t, x, _ in d.states() if t == "std.sandbox" for e in x["record"] if e["req"]["op"] == "run"]
+    assert [e["st"] for e in sandbox_runs()] == ["intent"], sandbox_runs()
+    assert d.request(ALICE, sid, "t1")["status"] == "dispatched"
+
+    d.start_worker("tools-2", "tools")
+    prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]  # the agents pool asks the user
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", ALICE, {"key": "r1", "answer": "yes"})
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert "lines: 3" in text, text
+    runs = [json.loads(r) for r in log.read_text().splitlines()]
+    assert len(runs) == 2 and runs[0]["tag"] != runs[1]["tag"], runs  # never the same call twice
+    assert [e["st"] for e in sandbox_runs()] == ["uncertain", "done"]
+    hosting = {p.name: p.read_text() for p in d.logs}
+    assert all("hosting " in text for text in hosting.values()), hosting.keys()
