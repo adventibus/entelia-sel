@@ -1,8 +1,11 @@
-"""The Sandbox's runtimes (H_K; H_S is met by ``bwrap``, NOT by ``local``: security.md §5)."""
+"""The Sandbox's local runtimes. Each run gets a scratch copy of the attached scope: links are
+copied as links, never followed, and a scope whose physical directory lies outside its resource is
+not attached. Changes are not written back (a persistent runtime with the Workspace attached is
+M2-D, sel-target.md §12). ``LocalRuntime`` is not an isolation boundary; ``BwrapRuntime`` is
+(H_S on Linux, security.md §5)."""
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -10,46 +13,53 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from entelia_std import runtime
+ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
-def host_path(root: str, path: str) -> Path:
-    """Where an attached scope is on the host: the attachment credential's ``root`` and a path in it
-    (SEL12; the Workspace's local storage layout)."""
-    return Path(root) / path.lstrip("/")
+class LocalRuntime:
+    isolated = False
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.dirs = dict(cfg.get("storage") or {})
+        self.timeout_s = float(cfg.get("sandbox_timeout_s", 30))
+
+    def source(self, attached: dict | None) -> Path | None:
+        """The attached scope's physical directory, if it is inside its resource."""
+        if not attached or attached.get("resource") not in self.dirs:
+            return None
+        base = os.path.realpath(self.dirs[attached["resource"]])
+        src = os.path.realpath(Path(base) / str(attached.get("prefix", "/")).lstrip("/"))
+        return Path(src) if src == base or src.startswith(base.rstrip("/") + "/") else None
+
+    def command(self, scratch: str, argv: list[str]) -> tuple[list[str], str | None]:
+        return argv, scratch
+
+    def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
+        with tempfile.TemporaryDirectory(prefix="entelia-sandbox-") as scratch:
+            src = self.source(attached)
+            if src is not None and src.is_dir():
+                shutil.copytree(src, scratch, symlinks=True, dirs_exist_ok=True)
+            command, cwd = self.command(scratch, argv)
+            try:
+                r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=self.timeout_s,
+                                   check=False, env=ENV)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return {"exit": -1, "stdout": "", "stderr": str(e)}
+            return {"exit": r.returncode, "stdout": r.stdout[-8192:], "stderr": r.stderr[-8192:]}
 
 
-def _bwrap(scratch: str) -> list[str]:
-    """The ``bwrap`` runtime (H_S on Linux): every namespace unshared (no network, no host processes),
-    system directories read-only, nothing of the host's files but those, the attached copy at
-    ``/work`` and a private ``/tmp``; the process dies with the Worker."""
-    args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-            "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--bind", scratch, "/work", "--chdir", "/work"]
-    for link in ("bin", "lib", "lib64", "sbin"):
-        if Path(f"/{link}").is_symlink():
-            args += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
-    return args + ["--setenv", "PATH", "/usr/bin:/bin", "--"]
+class BwrapRuntime(LocalRuntime):
+    """Every namespace unshared (no network, no host processes), system directories read-only,
+    nothing of the host's files but those, the scratch copy at ``/work`` and a private ``/tmp``; the
+    process dies with the Worker."""
 
+    isolated = True
 
-def run(argv: list[str], attached: dict | None, tag: Any = None, timeout_s: float = 30.0) -> dict:
-    """Runs ``argv`` in a scratch directory holding a copy of the attached scope. ``sandbox_runtime``:
-    ``local`` (the default; not an isolation boundary) or ``bwrap`` (isolated, ``_bwrap``). ``sandbox_log`` (configuration) records every start, for tests
-    and audit; ``sandbox_hold_file`` holds a started run while the file exists (tests)."""
-    with tempfile.TemporaryDirectory(prefix="entelia-sandbox-") as scratch:
-        if attached is not None:
-            src = host_path(attached["root"], attached["prefix"])
-            if src.is_dir():
-                shutil.copytree(src, scratch, dirs_exist_ok=True)
-        cfg = runtime.config()
-        if cfg.get("sandbox_log"):
-            with open(cfg["sandbox_log"], "a") as f:
-                f.write(json.dumps({"argv": argv, "tag": tag, "right": runtime.current_right()}) + "\n")
-        runtime.hold_while(cfg.get("sandbox_hold_file"))
-        command, cwd = (_bwrap(scratch) + argv, None) if cfg.get("sandbox_runtime") == "bwrap" else (argv, scratch)
-        try:
-            r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout_s, check=False,
-                               env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"} if cwd is None else None)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return {"exit": -1, "stdout": "", "stderr": str(e)}
-        return {"exit": r.returncode, "stdout": r.stdout[-8192:], "stderr": r.stderr[-8192:]}
+    def command(self, scratch: str, argv: list[str]) -> tuple[list[str], str | None]:
+        args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+                "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                "--bind", scratch, "/work", "--chdir", "/work"]
+        for link in ("bin", "lib", "lib64", "sbin"):
+            if Path(f"/{link}").is_symlink():
+                args += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
+        return args + ["--setenv", "PATH", "/usr/bin:/bin", "--"] + argv, None

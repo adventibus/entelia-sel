@@ -33,17 +33,19 @@ concept; everything below is ordinary programs.
 | `entelia/auth` | `std.auth` | SEL9 |
 | `entelia/interaction` | `std.ui` | SEL10 |
 
-| `entelia-sel` module | Content | Formal |
+| `entelia-std` module (shared by every standard executor) | Content | Formal |
 |---|---|---|
 | `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
 | `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests | C6.1, SEL3, SEL5.4 |
 | `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
-| `the packages' backends` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
-| `entelia_std.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
+| `entelia_std.authz` | external authorization: identity (`Auth(k)`) and policy (`Allow`, deny by default) backend interfaces, local implementations | SEL2 |
+| `entelia_std.credentials` | credential mediation: the credential store interface (issue ι, resolve at the using service), the local vault | SEL9, H_cred |
+| `entelia_std.scope` | the scope order (`norm`, `within`) | SEL11 |
+| `entelia_std.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1); `backend(kind, default)`, the Worker's backend binding (§1.3) | H_NR, K4 |
 | `entelia_core.bootstrap` | `m0()` (`{u, Root}`), `bootstrap(plan)` (the operator's calls that start the configurator), `state_of` | C7, SEL18 |
 | `entelia_core.definitions` | system definitions (YAML) compiled into the configurator's plan | SEL18 |
 | `entelia_core.policy` | providers' initialization policies: templates, end tokens, override schemas | SEL6 |
-| `entelia_conformance.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
+| `entelia_conformance.checks` (package `entelia-sel-conformance`: verification tooling, not run by executors) | contract checkers over committed histories (§15) | SEL20–SEL22 |
 
 **Independence.** Every program is an ordinary Standard Program (C9): any of them can be replaced
 by one written in any language that speaks §2. Interoperability rests on §2 only.
@@ -79,6 +81,25 @@ child's own ends (`InitLinked`).
 
 A program written without these parts is equally standard if its committed histories meet the
 contracts; `entelia_conformance.checks` checks them on any history.
+
+### 1.3 Backends [I]
+
+A program names the external functionality it needs by an interface in its own package; the
+Worker's configuration binds the implementation (`backends: {kind: "module:Class"}`) and the
+external resources it uses. States name resources (a storage resource, an MCP server, a model),
+never host paths, commands or secrets.
+
+| Package | Interface (`kind`) | Local implementation | Resources in the Worker's configuration |
+|---|---|---|---|
+| `entelia/workspace` | `StorageBackend` (`storage`): read, write, list, stat, delete, each within a scope prefix, refusing a physical target outside it | `LocalStorage` | `storage: {resource: directory}` |
+| `entelia/sandbox` | `SandboxBackend` (`sandbox`): run over an attachment `{resource, prefix, mode}` | `LocalRuntime` (no isolation), `BwrapRuntime` (H_S) | `storage` (the same binding) |
+| `entelia/mcp` | `McpClient` (`mcp`): one session, initialize first | `StdioClient` (minimal environment) | `mcp_servers: {name: {command, env}}` |
+| `entelia/model` | `ModelBackend` (`model`): the inference contract (`entelia_model.protocol`) | `ScriptedBackend` (scripts from `model_scripts`), `ClaudeBackend` | the SDK's own credential |
+| `entelia-std` | `IdentityBackend` (`identity`), `PolicyBackend` (`policy`), `CredentialBackend` (`credentials`) | `LocalIdentity`, `LocalPolicy`, `LocalVault` | `assertion_key_file`, `policy`, `vault_dir`, `resource_secrets_file` |
+
+The Model knows nothing of the Agent: the Agent's harness (`entelia_agent.harness`) owns the
+system text, the `use` tool and the meaning of a call; the Model converts a neutral request and
+result. Test scenarios and fault injection (`tests/fixtures`) are bound the same way.
 
 ## 2. Protocol and encoding [I, D2, D3]
 

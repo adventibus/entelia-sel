@@ -74,7 +74,8 @@ class Deployment:
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
             [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT}[pool]), self.server.url,
-             str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log)
+             str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log,
+            env={**os.environ, "PYTHONPATH": str(HERE)})  # the fixtures the configuration binds
 
     def start_pools(self, generation: int = 1) -> None:
         for pool in POOLS:
@@ -183,8 +184,7 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
     (d / "secrets.json").write_text(json.dumps({"mcp": SECRET}))
     (d / "users.json").write_text(json.dumps(USERS))
-    spec = {"workspace_root": str(d / "ws"),
-            "mcp_command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
+    spec: dict = {}  # the definition's defaults: model summarize, storage users, MCP server tools
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -192,7 +192,11 @@ def deployment(request, start_server, tmp_path: Path):
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
-        "sandbox_runtime": "bwrap" if shutil.which("bwrap") else "local"}))
+        "storage": {"users": str(d / "ws")},
+        "mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}},
+        "model_scripts": ["fixtures.model_scripts"],
+        "backends": {"model": "fixtures.backends:HeldModel",
+                     "sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"}}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias

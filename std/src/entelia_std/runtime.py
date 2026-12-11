@@ -11,17 +11,20 @@ Worker-side obligations the programs rely on:
   before it runs (the SDK's ``on_activation`` hook). Identities of spawned
   executors are the Engine's (``at(η, record, step)``), known to the Worker that holds their right.
 
-Adapters are configured per Worker in a JSON file (``config``); secrets stay there or in files it
-names, never in committed data.
+- **backends** (``backend(kind, default)``): each package names the interface it needs; the Worker's
+  configuration binds an implementation and the external resources it uses.
+
+The configuration is per Worker, a JSON file (``config``); secrets stay there or in files it names,
+never in committed data.
 """
 
 from __future__ import annotations
 
 import contextvars
+import importlib
 import json
 import logging
 import threading
-import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -33,6 +36,7 @@ log = logging.getLogger("entelia_std")
 
 _default: dict[str, Any] = {}  # outside any Worker's activation (tools, tests)
 _worker_config: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("entelia_std_config", default=None)
+_backends: dict[tuple[int, str], Any] = {}  # (configuration, kind) → backend
 _invoked: dict[tuple, Any] = {}  # (x, key) → result, for the rights of running activations only
 _lock = threading.Lock()
 
@@ -57,17 +61,28 @@ def setting(name: str) -> Any:
     return value
 
 
-def hold_while(path: str | None, limit_s: float = 60.0) -> None:
-    """Tests: holds the calling backend while the file ``path`` exists (at most ``limit_s``)."""
-    deadline = time.monotonic() + limit_s
-    while path and Path(path).exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-
-
 def configure(values: dict[str, Any]) -> None:
     """The default configuration, used outside any Worker (tools and tests)."""
     _default.clear()
     _default.update(values)
+    with _lock:
+        for k in [k for k in _backends if k[0] == id(_default)]:
+            del _backends[k]
+
+
+def backend(kind: str, default: str) -> Any:
+    """The backend the calling Worker binds for ``kind``: its configuration's
+    ``backends: {kind: "module:Class"}``, else ``default``; made once per configuration, from it.
+    A program names only the interface it needs; which implementation runs, and over which
+    external resources, is the Worker's (docs/spec/programs.md §1.3)."""
+    cfg = config()
+    spec = (cfg.get("backends") or {}).get(kind, default)
+    with _lock:
+        b = _backends.get((id(cfg), kind))
+        if b is None:
+            module, _, name = spec.partition(":")
+            b = _backends[(id(cfg), kind)] = getattr(importlib.import_module(module), name)(cfg)
+    return b
 
 
 def once(x: int, key: Any, invoke: Any) -> Any:

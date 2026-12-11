@@ -1,8 +1,13 @@
-"""External authorization (SEL2): the ingress assertion ``Auth(k)`` and the policy ``Allow``.
-Shared by the executors that admit external principals (the Session Provider, the User executor,
-the gateway that mints assertions) and those that decide on a principal's behalf (Auth). The
-backend here — an HMAC assertion and a policy map from the Worker's configuration — is the local
-one; a deployment replaces it with its identity provider (security.md §2)."""
+"""External authorization (SEL2): who a request comes from (``Auth(k)``, an identity backend) and
+what that principal may do (``Allow``, a policy backend). Shared by the executors that admit
+external principals (the Session Provider, the User executor), the gateway that issues assertions,
+and Auth. The Worker's configuration binds the backends (``backends: {identity: …, policy: …}``);
+the local ones here are an HMAC assertion and a policy map. A deployment binds its identity provider
+and policy engine (security.md §2).
+
+**The policy denies by default**: a principal or action not granted is refused, including when no
+policy is configured at all. Every component that asks ``Allow`` asks this one backend with its own
+configuration, so the gateway and the executors cannot disagree on the default."""
 
 from __future__ import annotations
 
@@ -12,42 +17,75 @@ import hmac
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from . import runtime
 
 
-def _key(path: str | None = None) -> bytes:
-    return Path(path or runtime.setting("assertion_key_file")).read_bytes().strip()
+class IdentityBackend(Protocol):
+    def verify(self, assertion: Any, audience: str) -> dict | None:
+        """The verified claims (``sub`` is the principal), or ``None``."""
+        ...
 
 
-def mint_assertion(key: bytes, sub: str, aud: str, ttl_s: float = 60.0, **claims: Any) -> str:
-    """A signed, short-lived ingress assertion (the gateway's side)."""
-    body = {"iss": "entelia-sel-gateway", "sub": sub, "aud": aud, "exp": time.time() + ttl_s, **claims}
-    raw = base64.urlsafe_b64encode(json.dumps(body, sort_keys=True).encode()).decode()
-    sig = hmac.new(key, raw.encode(), hashlib.sha256).hexdigest()
-    return f"{raw}.{sig}"
+class PolicyBackend(Protocol):
+    def allow(self, principal: str, action: str) -> bool: ...
 
 
-def verify_assertion(token: Any, aud: str) -> dict | None:
-    """The verified principal and claims, or ``None``: bad signature, expired, wrong audience."""
-    if not isinstance(token, str) or token.count(".") != 1:
-        return None
-    raw, sig = token.split(".")
-    if not hmac.compare_digest(hmac.new(_key(), raw.encode(), hashlib.sha256).hexdigest(), sig):
-        return None
-    try:
-        body = json.loads(base64.urlsafe_b64decode(raw.encode()))
-    except ValueError:
-        return None
-    if body.get("aud") != aud or not isinstance(body.get("exp"), (int, float)) or body["exp"] < time.time():
-        return None
-    return {k: v for k, v in body.items() if k not in ("aud", "exp")}
+class LocalIdentity:
+    """Short-lived HMAC assertions with a shared key (``assertion_key_file``)."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.key_file = cfg.get("assertion_key_file")
+
+    def key(self) -> bytes:
+        if not self.key_file:
+            raise RuntimeError("entelia_std: the configuration has no 'assertion_key_file'")
+        return Path(self.key_file).read_bytes().strip()
+
+    def mint(self, sub: str, aud: str, ttl_s: float = 60.0, **claims: Any) -> str:
+        """An assertion for ``sub`` to ``aud`` (the issuer's side: the gateway)."""
+        body = {"iss": "entelia-gateway", "sub": sub, "aud": aud, "exp": time.time() + ttl_s, **claims}
+        raw = base64.urlsafe_b64encode(json.dumps(body, sort_keys=True).encode()).decode()
+        return f"{raw}.{hmac.new(self.key(), raw.encode(), hashlib.sha256).hexdigest()}"
+
+    def verify(self, assertion: Any, audience: str) -> dict | None:
+        if not isinstance(assertion, str) or assertion.count(".") != 1:
+            return None
+        raw, sig = assertion.split(".")
+        if not hmac.compare_digest(hmac.new(self.key(), raw.encode(), hashlib.sha256).hexdigest(), sig):
+            return None
+        try:
+            body = json.loads(base64.urlsafe_b64decode(raw.encode()))
+        except ValueError:
+            return None
+        if body.get("aud") != audience or not isinstance(body.get("exp"), (int, float)) or body["exp"] < time.time():
+            return None
+        return {k: v for k, v in body.items() if k not in ("aud", "exp")}
+
+
+class LocalPolicy:
+    """``{"policy": {"allow": {principal: [action, …]}}}``; ``"*"`` grants every action. Deny by default."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.rules = ((cfg.get("policy") or {}).get("allow") or {})
+
+    def allow(self, principal: str, action: str) -> bool:
+        granted = self.rules.get(principal, [])
+        return "*" in granted or action in granted
+
+
+def identity() -> IdentityBackend:
+    return runtime.backend("identity", "entelia_std.authz:LocalIdentity")
+
+
+def policy() -> PolicyBackend:
+    return runtime.backend("policy", "entelia_std.authz:LocalPolicy")
+
+
+def verify_assertion(assertion: Any, audience: str) -> dict | None:
+    return identity().verify(assertion, audience)
 
 
 def allow(principal: str, action: str) -> bool:
-    """``Allow(principal, action)`` from the Worker's policy: ``{"allow": {principal: [action, …]}}``,
-    ``"*"`` for every action."""
-    rules = runtime.config().get("policy", {}).get("allow", {})
-    granted = rules.get(principal, [])
-    return "*" in granted or action in granted
+    return policy().allow(principal, action)

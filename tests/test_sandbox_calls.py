@@ -21,7 +21,7 @@ def replies(commit) -> list[bytes]:
 def test_one_intent_per_call_when_the_call_is_read_twice():
     """SEL4 T0: the same call(κ, q) read twice while its attach was outstanding gives two attach
     replies; only the first records an intent (found by review)."""
-    job = {"via": VIA.to_json(), "key": 7, "req": {"op": "run", "argv": ["true"]}, "attached": {"root": "/x"}}
+    job = {"via": VIA.to_json(), "key": 7, "req": {"op": "run", "argv": ["true"]}, "attached": {"resource": "x"}}
     s = SandboxState(ws=WS, work=[dict(job), dict(job)])
     s = run(s).states[-1]
     s = run(s).states[-1]
@@ -43,7 +43,7 @@ def test_bound_once_and_unbound_refuses_to_run():
 def test_a_run_stays_within_the_bound_scope():
     s = SandboxState(ws=WS)
     job = {"via": VIA.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"], "dir": "/users/bob"},
-           "attached": {"root": "/x", "prefix": "/users/alice", "mode": "rw"}}
+           "attached": {"resource": "x", "prefix": "/users/alice", "mode": "rw"}}
     assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
     job["req"]["dir"] = "/users/alice/../bob"
     assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}

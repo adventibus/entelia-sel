@@ -42,7 +42,8 @@ class Gateway:
         self.cfg = cfg
         self.http = httpx.Client(base_url=cfg["engine"], timeout=30)
         self.alias_dir = Path(cfg["alias_dir"])
-        self.key = Path(cfg["assertion_key_file"]).read_bytes().strip()
+        self.identity = authz.LocalIdentity(cfg)  # the assertions it issues
+        self.policy = authz.LocalPolicy(cfg)
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
 
@@ -81,10 +82,9 @@ class Gateway:
                 decoded if decoded else None)
 
     def allowed(self, principal: str, op: str) -> bool:
-        if "policy" not in self.cfg:
-            return True
-        granted = self.cfg["policy"].get("allow", {}).get(principal, [])
-        return "*" in granted or f"session:{op}" in granted
+        """``Allow(principal, session:<op>)`` from the gateway's policy: the same backend and the same
+        deny-by-default as the executors (``entelia_std.authz``)."""
+        return self.policy.allow(principal, f"session:{op}")
 
     @staticmethod
     def delegated(x: dict, principal: str, op: str | None = None) -> bool:
@@ -110,7 +110,7 @@ class Gateway:
 
     def create_session(self, principal: str) -> tuple[int, dict]:
         sid = secrets.token_hex(8)
-        assertion = authz.mint_assertion(self.key, principal, "sessions", session=sid)
+        assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
         return (202, {"session": sid}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
 
@@ -129,7 +129,7 @@ class Gateway:
         if not self.allowed(principal, str(body.get("op"))):
             return 403, {"error": "forbidden"}
         alias = f"session.{sid}"
-        assertion = authz.mint_assertion(self.key, principal, alias)
+        assertion = self.identity.mint(principal, alias)
         status = self.submit(alias, {**{k: v for k, v in body.items() if k != "assertion"}, "assertion": assertion})
         return (202, {"key": key}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
 

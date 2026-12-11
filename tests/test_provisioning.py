@@ -28,7 +28,7 @@ def data(program, **params):
     return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
 
 
-def m0(ws):
+def m0():
     # 0 admin, 1 root, 2 model, 3 provider, 4 registry R2
     # channels: 1 u–root (admin), 2 root–model (entry), 3 u–provider, 4 provider–model (grant),
     #           5 root–R2 (entry "r2", a migration end on both sides), 6 u–R2 (admin)
@@ -36,14 +36,14 @@ def m0(ws):
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "provider": init_ref(3, "+"), "r2": init_ref(6, "+")}}),
         (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(2, "+"), "dup"], ["r2", init_ref(5, "+"), "dup"]],
                       "desc": {"model": {"kind": "model", "text": "echo"}}, "mig": [init_ref(5, "+")]}),
-        (Model(), {"script": "echo"}),
+        (Model(), {"model": "echo"}),
         (ConfiguredProvider(), {"grants": {"model": init_ref(4, "+")}, "policies": {
             "std.agent": {"init": {}, "overrides": {}},
             # InitLinked for a Workspace: its root scope on the handover end; only the mode is the caller's
-            "std.workspace": {"init": {"root": str(ws), "scopes": [[{"$ref": "handover"}, "/a", "r"]]},
+            "std.workspace": {"init": {"resource": "files", "scopes": [[{"$ref": "handover"}, "/a", "r"]]},
                               "overrides": {}},
-            "std.model": {"init": {"script": "summarize"},
-                          "overrides": {"script": {"type": "string", "enum": ["summarize", "echo"]}}}}}),
+            "std.model": {"init": {"model": "summarize"},
+                          "overrides": {"model": {"type": "string", "enum": ["summarize", "echo"]}}}}}),
         (Registry(), {"admins": [init_ref(6, "-")], "mig": [init_ref(5, "-")]}),
     ]
     owners = {1: (0, 1), 2: (1, 2), 3: (0, 3), 4: (3, 2), 5: (1, 4), 6: (0, 4)}
@@ -55,9 +55,9 @@ def m0(ws):
 
 @pytest.fixture
 def system(start_server, tmp_path):
-    server = start_server(m0(tmp_path / "ws"), {"lease.reaper_interval_ms": 200})
+    server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     cfg = tmp_path / "worker.json"
-    cfg.write_text(json.dumps({"lease_ms": 2000}))
+    cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}}))
     workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
                                  str(server.dir / "worker.token"), str(cfg), f"w{i}"],
                                 env=os.environ,
@@ -144,14 +144,14 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     (ws / "a").mkdir(parents=True)
     (ws / "a" / "f.txt").write_text("content")
     # the initialization policy: a caller sets no field outside the overrides and names no end
-    call("w0", "provider", {"op": "prov", "type": "std.workspace", "def": {"root": "/", "scopes": []}})
-    call("w5", "provider", {"op": "prov", "type": "std.model", "def": {"script": {"$ref": "grant:model"}}})
-    call("w6", "provider", {"op": "prov", "type": "std.model", "def": {"script": "$grant:model"}})
-    call("w7", "provider", {"op": "prov", "type": "std.model", "def": {"script": "other"}})
+    call("w0", "provider", {"op": "prov", "type": "std.workspace", "def": {"resource": "other", "scopes": []}})
+    call("w5", "provider", {"op": "prov", "type": "std.model", "def": {"model": {"$ref": "grant:model"}}})
+    call("w6", "provider", {"op": "prov", "type": "std.model", "def": {"model": "$grant:model"}})
+    call("w7", "provider", {"op": "prov", "type": "std.model", "def": {"model": "other"}})
     assert [result(k) for k in ("w0", "w5", "w6", "w7")] == [{"refused": "not_allowed"}] * 4
-    call("w8", "provider", {"op": "prov", "type": "std.model", "def": {"script": "echo"}})  # a valid override
+    call("w8", "provider", {"op": "prov", "type": "std.model", "def": {"model": "echo"}})  # a valid override
     assert "ok" in result("w8")
-    call("w9", "w8", {"op": "infer", "transcript": [{"role": "user", "text": "hi"}]})
+    call("w9", "w8", {"op": "infer", "messages": [{"role": "user", "text": "hi"}]})
     assert "ok" in result("w9")
     call("w1", "provider", {"op": "prov", "type": "std.workspace", "def": {}})
     assert "ok" in result("w1")

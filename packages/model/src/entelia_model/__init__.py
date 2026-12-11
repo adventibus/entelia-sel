@@ -1,18 +1,25 @@
-"""Model (SEL16): inference as a read-only Tool; its backend is an adapter (scripted or Claude)."""
+"""Model (SEL16): inference as a read-only Tool. The request and result are the inference contract
+(``protocol``), the same for every backend; the state names the ``model`` the backend runs; the
+Worker binds the backend (``backends: {model: "entelia_model.claude:ClaudeBackend"}``, default the
+scripted one)."""
 
 from __future__ import annotations
 
+from typing import Protocol
+
 from entelia_std import protocol as P
+from entelia_std import runtime
 from entelia_std.tool import ToolService, ToolState
 
-from . import (
-    backends,
-    scripts,  # noqa: F401  (registers the demonstration scripts)
-)
+from .protocol import STOPS, request_error
+
+
+class ModelBackend(Protocol):
+    def infer(self, model: str, request: dict) -> dict: ...
 
 
 class ModelState(ToolState):
-    script: str = "echo"
+    model: str = "echo"  # the model, by its backend's name for it
 
 
 class Model(ToolService):
@@ -21,12 +28,16 @@ class Model(ToolService):
     type = "std.model"
     State = ModelState
     EFFECTS = {"infer": "read"}
-    PARAMS = {"script": {"type": "string", "maxLength": 64}}
+    PARAMS = {"model": {"type": "string", "maxLength": 64}}
 
     def invoke(self, s: ModelState, job: dict) -> dict:
-        transcript = job["req"].get("transcript")
-        if not isinstance(transcript, list):
-            return P.refused("bad_request")
-        if s.script == "claude":
-            return P.ok(backends.claude_model(transcript))
-        return P.ok(backends.scripted_model(s.script, transcript))
+        req = job["req"]
+        why = request_error(req)
+        if why is not None:
+            return P.refused(why)
+        backend: ModelBackend = runtime.backend("model", "entelia_model.scripted:ScriptedBackend")
+        out = backend.infer(s.model, {"system": req.get("system", ""), "messages": req["messages"],
+                                      "tools": req.get("tools", [])})
+        if not isinstance(out, dict) or out.get("stop") not in STOPS:
+            return P.refused("backend_error")
+        return P.ok(out)

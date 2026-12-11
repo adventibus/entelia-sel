@@ -1,4 +1,5 @@
-"""Workspace (SEL11): scoped file storage; new scoped ends only by the service."""
+"""Workspace (SEL11): scoped file storage; new scoped ends only by the service. The state names the
+storage ``resource``; the Worker binds the storage backend (``backend.StorageBackend``)."""
 
 from __future__ import annotations
 
@@ -8,11 +9,13 @@ from entelia_std import protocol as P
 from entelia_std import scope as S
 from entelia_std.tool import ToolService, ToolState
 
-from . import storage
+from entelia_std import runtime
+
+from .backend import OutOfScope, StorageBackend
 
 
 class WorkspaceState(ToolState):
-    root: str = ""
+    resource: str = ""  # the storage resource, bound to a backend by the Worker
     scopes: list[list] = []  # [end, prefix, mode]
 
 
@@ -24,7 +27,8 @@ class Workspace(ToolService):
     type = "std.workspace"
     State = WorkspaceState
     EFFECTS = {"read": "read", "list": "read", "stat": "read", "attach": "read",
-               "write": "idempotent", "narrow": "scope", "derive": "scope"}
+               "write": "idempotent", "delete": "idempotent", "narrow": "scope", "derive": "scope"}
+    PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
 
     @staticmethod
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:
@@ -54,19 +58,33 @@ class Workspace(ToolService):
             return P.refused("no_scope")
         _, prefix, mode = scope
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
-            return P.ok({"root": s.root, "prefix": prefix, "mode": mode})
+            return P.ok({"resource": s.resource, "prefix": prefix, "mode": mode})
         path = S.norm(req.get("path"))
         if path is None or not S.within(path, prefix):
             return P.refused("out_of_scope")
-        if req["op"] == "read":
-            text = storage.read(s.root, path)
+        store: StorageBackend = runtime.backend("storage", "entelia_workspace.storage:LocalStorage")
+        try:
+            return self.operate(store, s.resource, prefix, mode, path, req)
+        except OutOfScope:
+            return P.refused("out_of_scope")
+
+    @staticmethod
+    def operate(store: StorageBackend, resource: str, prefix: str, mode: str, path: str, req: dict) -> dict:
+        op = req["op"]
+        if op == "read":
+            text = store.read(resource, prefix, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
-        if req["op"] in ("list", "stat"):
-            return P.ok({"names": storage.list_dir(s.root, path)})
+        if op == "list":
+            return P.ok({"names": store.list(resource, prefix, path)})
+        if op == "stat":
+            st = store.stat(resource, prefix, path)
+            return P.ok(st) if st is not None else P.refused("not_found")
         if mode != "rw":
             return P.refused("read_only")
+        if op == "delete":
+            return P.ok({"deleted": store.delete(resource, prefix, path)})
         text = req.get("text")
         if not isinstance(text, str):
             return P.refused("bad_request")
-        storage.write(s.root, path, text)
+        store.write(resource, prefix, path, text)
         return P.ok()

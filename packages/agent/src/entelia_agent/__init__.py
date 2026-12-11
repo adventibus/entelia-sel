@@ -1,9 +1,9 @@
 """The standard Agent (SEL13, SEL14; docs/spec/programs.md §13): a pure, step-local program.
 
 Its only interaction is through Engine steps: keyed calls to services it looks up in its
-environment registry (A1–A3), each answer appended to its transcript. The harness loop: ask the
-Model for the next action on the transcript; an action names a Tool, an operation and its input;
-a final action answers the task. The Agent transfers no end with a call: the session's Sandbox is
+environment registry (A1–A3), each answer appended to its transcript. The harness loop
+(``harness``): ask the Model, through its neutral inference contract, what to do next; a call names
+a Tool, an operation and its input; an answer without a call is the final text. The Agent transfers no end with a call: the session's Sandbox is
 bound to the session's Workspace scope when it is made (services.py, ``Sandbox``). Everything outside the Engine — the model, the files, the commands, the MCP
 server, the user — is reached only through services (H_pure, H_svc).
 """
@@ -15,6 +15,8 @@ from typing import Any
 from entelia import Endpoint, transition
 from entelia_std import protocol as P
 from entelia_std.base import Std, StdState, free
+
+from . import harness
 
 
 class AgentState(StdState):
@@ -90,7 +92,7 @@ class Agent(Std):
         """Asks the Model for the next action on the transcript."""
         s = tx.state
         s.waiting = "infer"
-        self.send_call(tx, s.tools["model"], {"op": "infer", "transcript": s.transcript}, tag="infer")
+        self.send_call(tx, s.tools["model"], harness.request(s.transcript), tag="infer")
 
     @transition(when=move("finish"))
     def finish(self, tx: Any) -> None:
@@ -113,12 +115,12 @@ class Agent(Std):
         s, act = tx.state, tx.state.action
         tool = act["tool"]
         s.waiting = "tool"
-        self.send_call(tx, s.tools[tool], {**(act.get("input") or {}), "op": act["op"]}, tag="tool", tool=tool)
+        self.send_call(tx, s.tools[tool], {**(act.get("input") or {}), "op": act["op"]}, tag="tool", tool=tool,
+                       id=act.get("id"))
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         s, tag, out = c.state, call.get("tag"), m.out
         s.waiting = None
-        ok = out.get("ok") if P.outcome(out) == "ok" else None
         end = P.ep(P.ok_end(out))
         if tag == "lookup":
             if c.owns(end):
@@ -127,8 +129,9 @@ class Agent(Std):
                 s.transcript.append({"role": "tool", "tool": call["name"], "op": "lookup", "out": out})
                 s.action = None if call["name"] != "model" else {"action": "final", "text": "no model"}
         elif tag == "infer":
-            s.action = ok if isinstance(ok, dict) else {"action": "final", "text": "the model failed"}
+            s.action = harness.action(out)
         elif tag == "tool":
             req = call["req"]
-            s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": out})
+            s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": out,
+                                 "id": call.get("id")})
             s.action = None

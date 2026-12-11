@@ -25,8 +25,8 @@ def direct(d, principal, sid, body):
     (past the gateway's own checks): only the executor's BoundAuthorized stands in the way."""
     from entelia_std import authz
     alias = f"session.{sid}"
-    key = (d.dir / "assertion.key").read_bytes().strip()
-    raw = json.dumps({**body, "assertion": authz.mint_assertion(key, principal, alias)}).encode()
+    issuer = authz.LocalIdentity({"assertion_key_file": str(d.dir / "assertion.key")})
+    raw = json.dumps({**body, "assertion": issuer.mint(principal, alias)}).encode()
     tok = (d.server.dir / "aliases" / alias).read_text()
     import httpx
     r = httpx.post(f"{d.server.url}/v1/external/{alias}/inputs", json={"input": base64.b64encode(raw).decode()},
@@ -258,12 +258,12 @@ def test_create_session_needs_an_assertion_for_that_session(deployment):
     import httpx
     from entelia_std import authz
     d = deployment
-    key = (d.dir / "assertion.key").read_bytes().strip()
+    issuer = authz.LocalIdentity({"assertion_key_file": str(d.dir / "assertion.key")})
     tok = (d.server.dir / "aliases" / "sessions").read_text()
 
     def create(sid, claim):
         raw = json.dumps({"op": "createSession", "session": sid,
-                          "assertion": authz.mint_assertion(key, "alice", "sessions", session=claim)}).encode()
+                          "assertion": issuer.mint("alice", "sessions", session=claim)}).encode()
         r = httpx.post(f"{d.server.url}/v1/external/sessions/inputs", json={"input": base64.b64encode(raw).decode()},
                        headers={"Authorization": f"Bearer {tok}"})
         assert r.status_code in (200, 201, 202), r.text

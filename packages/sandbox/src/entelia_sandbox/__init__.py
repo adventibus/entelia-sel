@@ -6,10 +6,11 @@ from typing import Any
 
 from entelia import Endpoint
 from entelia_std import protocol as P
+from entelia_std import runtime
 from entelia_std import scope as S
 from entelia_std.tool import ToolService, ToolState
 
-from . import runtimes
+from .backend import SandboxBackend
 
 
 class SandboxState(ToolState):
@@ -28,8 +29,9 @@ class Sandbox(ToolService):
     outside the session can reach it once ``g`` is in the session's registry. The first ``bind``
     holds; later ones are refused.
 
-    ``run(argv, dir?)`` attaches the bound end (H_K) and runs over a copy of ``dir`` (a path
-    within the bound scope; the whole scope by default)."""
+    ``run(argv, dir?)`` attaches the bound end (H_K) and runs, on the runtime the Worker binds
+    (``backend.SandboxBackend``), over ``dir`` (a path within the bound scope; the whole scope by
+    default)."""
 
     type = "std.sandbox"
     State = SandboxState
@@ -83,4 +85,5 @@ class Sandbox(ToolService):
             if attached is None or where is None or not S.within(where, attached["prefix"]):
                 return P.refused("out_of_scope")
             attached = {**attached, "prefix": where}
-        return P.ok(runtimes.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+        rt: SandboxBackend = runtime.backend("sandbox", "entelia_sandbox.runtimes:LocalRuntime")
+        return P.ok(rt.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))

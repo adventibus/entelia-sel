@@ -1,33 +1,50 @@
-"""The ``bwrap`` sandbox runtime isolates (H_S, SEL12): the attached scope only, no host files, no
-network, no host processes; the ``local`` runtime does not (stated, security.md §5)."""
+"""The Sandbox runtimes (H_S, SEL12): ``BwrapRuntime`` isolates — the attached scope only, no host
+files, no network, no host processes; ``LocalRuntime`` does not (stated, security.md §5). Neither
+follows a link out of the attached scope."""
 
+import os
 import shutil
 
 import pytest
-from entelia_sandbox import runtimes
-from entelia_std import runtime
+from entelia_sandbox.runtimes import BwrapRuntime, LocalRuntime
 
-pytestmark = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
-
-
-def run(argv, attached, mode):
-    runtime.configure({"sandbox_runtime": mode})
-    try:
-        return runtimes.run(argv, attached)
-    finally:
-        runtime.configure({})
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
 
 
-def test_bwrap_isolates(tmp_path):
+@pytest.fixture
+def store(tmp_path):
     (tmp_path / "scope").mkdir()
     (tmp_path / "scope" / "f.txt").write_text("a\nb\n")
-    secret = tmp_path / "outside.txt"
-    secret.write_text("host secret")
-    attached = {"root": str(tmp_path), "prefix": "/scope", "mode": "r"}
-    assert run(["wc", "-l", "f.txt"], attached, "bwrap")["stdout"].split()[0] == "2"
-    assert run(["cat", str(secret)], attached, "bwrap")["exit"] != 0  # the host's files are not there
-    assert run(["cat", "/etc/hostname"], attached, "bwrap")["exit"] != 0
-    assert run(["ls", "/proc"], attached, "bwrap")["stdout"].split() .count("1") == 1  # its own pid namespace
-    net = run(["cat", "/proc/net/dev"], attached, "bwrap")["stdout"]
-    assert [l.split(":")[0].strip() for l in net.splitlines()[2:]] == ["lo"]  # no network but loopback
-    assert run(["cat", str(secret)], attached, "local")["stdout"] == "host secret"  # local: no isolation
+    (tmp_path / "outside.txt").write_text("host secret")
+    return tmp_path
+
+
+@needs_bwrap
+def test_bwrap_isolates(store):
+    rt, attached = BwrapRuntime({"storage": {"r": str(store)}}), {"resource": "r", "prefix": "/scope", "mode": "r"}
+    secret = str(store / "outside.txt")
+    assert rt.run(["wc", "-l", "f.txt"], attached)["stdout"].split()[0] == "2"
+    assert rt.run(["cat", secret], attached)["exit"] != 0  # the host's files are not there
+    assert rt.run(["cat", "/etc/hostname"], attached)["exit"] != 0
+    assert rt.run(["ls", "/proc"], attached)["stdout"].split().count("1") == 1  # its own pid namespace
+    net = rt.run(["cat", "/proc/net/dev"], attached)["stdout"]
+    assert [line.split(":")[0].strip() for line in net.splitlines()[2:]] == ["lo"]  # no network but loopback
+    assert LocalRuntime({"storage": {"r": str(store)}}).run(["cat", secret], attached)["stdout"] == "host secret"
+
+
+def test_a_scope_whose_directory_is_outside_its_resource_is_not_attached(store, tmp_path_factory):
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    (elsewhere / "x.txt").write_text("not this resource")
+    os.symlink(elsewhere, store / "scope" / "out")
+    rt = LocalRuntime({"storage": {"r": str(store)}})
+    assert rt.source({"resource": "r", "prefix": "/scope", "mode": "r"}) == store / "scope"
+    assert rt.source({"resource": "r", "prefix": "/scope/out", "mode": "r"}) is None
+    assert rt.source({"resource": "other", "prefix": "/", "mode": "r"}) is None
+    assert rt.run(["ls"], {"resource": "r", "prefix": "/scope/out", "mode": "r"})["stdout"] == ""
+
+
+@needs_bwrap
+def test_links_are_copied_as_links_and_lead_nowhere(store):
+    os.symlink(store / "outside.txt", store / "scope" / "link.txt")
+    rt, attached = BwrapRuntime({"storage": {"r": str(store)}}), {"resource": "r", "prefix": "/scope", "mode": "r"}
+    assert rt.run(["cat", "link.txt"], attached)["exit"] != 0

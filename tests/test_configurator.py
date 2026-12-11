@@ -94,9 +94,9 @@ def step(server, sid: str) -> str | None:
 
 PLAN = [  # an end received (s2), used (s3), then given away (s4)
     {"id": "s1", "to": "root", "req": {"op": "create", "name": "model", "type": "std.model",
-                                       "init": {"script": "echo"}}},
+                                       "init": {"model": "echo"}}},
     {"id": "s2", "to": "root", "req": {"op": "lookup", "name": "model"}, "after": ["s1"]},
-    {"id": "s3", "to": "s2", "req": {"op": "infer", "transcript": [{"role": "user", "text": "hi"}]},
+    {"id": "s3", "to": "s2", "req": {"op": "infer", "messages": [{"role": "user", "text": "hi"}]},
      "after": ["s2"]},
     {"id": "s4", "to": "root", "req": {"op": "register", "name": "model.alias"}, "give": "s2", "after": ["s3"]},
 ]
@@ -190,12 +190,12 @@ def test_a_failed_plan_drains_its_sent_steps(start_server, tmp_path):
     Nothing is undone; the ends held are given back."""
     plan = [
         {"id": "s0", "to": "root", "req": {"op": "create", "name": "model", "type": "std.model",
-                                           "init": {"script": "echo"}}},
+                                           "init": {"model": "echo"}}},
         {"id": "look", "to": "root", "req": {"op": "lookup", "name": "model"}, "after": ["s0"]},
-        {"id": "slow", "to": "look", "req": {"op": "infer", "transcript": [{"role": "user", "text": "hi"}]},
+        {"id": "slow", "to": "look", "req": {"op": "infer", "messages": [{"role": "user", "text": "hi"}]},
          "after": ["look"]},  # outstanding: no model Worker yet
         {"id": "bad", "to": "root", "req": {"op": "create", "name": "model", "type": "std.model",
-                                            "init": {"script": "echo"}}, "after": ["look"]},  # taken
+                                            "init": {"model": "echo"}}, "after": ["look"]},  # taken
         {"id": "next", "to": "root", "req": {"op": "lookup", "name": "model"}, "after": ["bad"]},
     ]
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
@@ -237,8 +237,8 @@ class Repeater(Program[RepeaterState]):
         s = tx.state
         s.sent = True
         a = {"op": "prov", "type": "std.model", "def": {}}
-        b = {"op": "prov", "type": "std.model", "def": {"script": "echo"}}
-        c = {"op": "create", "name": "m", "type": "std.model", "init": {"script": "echo"}}
+        b = {"op": "prov", "type": "std.model", "def": {"model": "echo"}}
+        c = {"op": "create", "name": "m", "type": "std.model", "init": {"model": "echo"}}
         for req, to in ((a, s.provider), (a, s.provider), (b, s.provider), (c, s.registry), (c, s.registry)):
             tx.send(P.ep(to), P.Call("k", req))
 
@@ -249,8 +249,8 @@ class Repeater(Program[RepeaterState]):
 
 @pytest.fixture
 def repeated(start_server, tmp_path):
-    pol = {"std.model": {"init": {"script": "summarize"},
-                         "overrides": {"script": {"type": "string", "enum": ["summarize", "echo"]}}}}
+    pol = {"std.model": {"init": {"model": "summarize"},
+                         "overrides": {"model": {"type": "string", "enum": ["summarize", "echo"]}}}}
     rep = Repeater()
     x = RepeaterState.from_value({**RepeaterState().to_value(), "provider": init_ref(1, "+"),
                                   "registry": init_ref(2, "+")})

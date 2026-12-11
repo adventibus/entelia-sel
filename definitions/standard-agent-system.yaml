@@ -1,23 +1,25 @@
 # The standard agent system (docs/plans/sel-target.md §8): run by the configurator from
 # M0 = {Admin User, Root}. Each service is a Root entry; "$self" and "$grant:<entry>" are the
 # registry create's placeholders (Core C11.1), "${name}" a parameter given at install.
+# States name external resources (a storage resource, an MCP server, a model); the Workers'
+# configuration binds them to backends. No host path, command or secret is in a definition.
 apiVersion: entelia.adventibus.com/v1
 kind: SystemDefinition
 metadata: {name: standard-agent-system, version: 0.1.0}
 
 parameters:
-  workspace_root: {type: string}
-  mcp_command: {type: array}
-  model_script: {type: string, default: summarize}
+  model: {type: string, default: summarize}
+  storage: {type: string, default: users}
+  mcp_server: {type: string, default: tools}
 
 services:
   model:
     type: std.model
-    init: {script: "${model_script}"}
+    init: {model: "${model}"}
     description: {kind: model}
   workspace:  # the users' storage; its root scope moves to the Session Provider
     type: std.workspace
-    init: {root: "${workspace_root}", scopes: [["$self", "/", "rw"]]}
+    init: {resource: "${storage}", scopes: [["$self", "/", "rw"]]}
     description: {kind: workspace}
   sandbox:  # one Sandbox per session, made on the Session Provider's request
     type: std.provider
@@ -26,7 +28,7 @@ services:
         std.sandbox: {init: {}, overrides: {}}
   mcp:
     type: std.mcp
-    init: {command: "${mcp_command}"}
+    init: {server: "${mcp_server}"}
     description: {kind: mcp}
   auth:  # its admin end moves to the Session Provider
     type: std.auth
