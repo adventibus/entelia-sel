@@ -1,6 +1,6 @@
 # Construction review: the SDK's declarative API and SEL's programs
 
-**Status:** R1 approved (2026-12-12) with the refinements in §3.1 and §4.1; R2 started. Written
+**Status:** R1 approved (2026-12-12) with the refinements in §3.1 and §4.1; R2 done (`entelia` `519c05d`). Written
 2026-12-11. Basis: `entelia` `5be975b` (SDK), `entelia-sel`
 `46746ef`. No code changed by it; one finding reproduced (F1). Nothing here changes Formal, the
 Engine or the C9 translation.

@@ -479,8 +479,16 @@ Next: 4. Model reference (MR), then 5. conformance D–H.
 - **Tests:** SEL full suite 66 passed, oracle 21 histories conform (after the Model reference and
   these corrections; the earlier "55 passed" predates both).
 
-Next: R2 (SDK construction layer), from constructing the Session Provider, the Configurator and the
-Agent with the present API.
+- **R2 SDK construction layer** (`entelia` `519c05d`, sdk.md §7.5): keyed machines with declared
+  moves (several entries per rule), fragments with write scopes composed by an explicit list,
+  `derived` control checked but never set, `Commit.rules` trace, `Program.describe()`. All compile
+  into `StandardProgram`. View checks are deferred to the first program that needs one (S5). What
+  drove it: the Configurator cannot declare `control = "phase"` while it inherits `Std`, because
+  `idle → running` happens in `serve`, under a generic transition with no target. SDK suite 321
+  passed (80 histories conform).
+
+Next: R3 — SEL `Std` split into fragments (Caller, Intake, Environment, keyed record, Tool by
+class), no blanket drop, F1 and F4 fixed; the Configurator and Session Provider first.
 
 ## Remaining limitations
 
