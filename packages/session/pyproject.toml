@@ -3,7 +3,7 @@ name = "entelia-session"
 version = "0.1.0"
 description = "Entelia executor package entelia/session (manifest: src/entelia_session/entelia.yaml)."
 requires-python = ">=3.11"
-dependencies = ["entelia-sel"]
+dependencies = ["entelia-std"]
 
 [project.entry-points."entelia.programs"]
 "std.sessions" = "entelia_session.session:SessionProvider"

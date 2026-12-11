@@ -155,3 +155,11 @@ def env_kind(e: Any) -> str:
 
 def env_ref(e: Any) -> Ref | None:
     return e.get("endpoint") if env_kind(e) == "endpoint" else None
+
+
+def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
+    """``(type, state)`` of executor data as the External API returns it (``[{msg, count}]``)."""
+    from entelia import codec
+    from entelia.wire import Payload
+
+    return codec.decode_typed(Payload.from_json(data_json))

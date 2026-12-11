@@ -56,9 +56,9 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, handle, transition
-from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState, keep, repeated
 from entelia.packages import installed_type
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, keep, repeated
 
 SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
 RECORDED = ("register", "unregister", "grantAdmin", "create")  # effectful: kept in the keyed record

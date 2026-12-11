@@ -1,7 +1,7 @@
-"""Initialization policies (entelia_sel.policy; sel-target.md §6.1): what a caller may set in an
+"""Initialization policies (entelia_core.policy; sel-target.md §6.1): what a caller may set in an
 executor a provider makes for it."""
 
-from entelia_sel import policy
+from entelia_core import policy
 
 PARAMS = {"script": {"type": "string", "maxLength": 64}, "budget": {"type": "integer", "minimum": 1},
           "options": {"type": "object"}}

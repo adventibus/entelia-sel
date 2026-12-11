@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ENTELIA="${ENTELIA:-../entelia}"
 uv venv -q --python 3.12 .venv
-VIRTUAL_ENV=.venv uv pip install -q -e "$ENTELIA/sdk/python[test]" -e sel $(for p in packages/*/; do echo "-e $p"; done) anthropic
+VIRTUAL_ENV=.venv uv pip install -q -e "$ENTELIA/sdk/python[test]" -e std -e conformance $(for p in packages/*/; do echo "-e $p"; done) anthropic
 (cd "$ENTELIA" && cargo build -q -p entelia-server && cargo build -q --release -p entelia-test-oracle --bin oracle-check)
 E="$(cd "$ENTELIA" && pwd)/target"
 echo "export ENTELIA_SERVER_BIN=$E/debug/entelia-server ENTELIA_ORACLE_BIN=$E/release/oracle-check"

@@ -1,6 +1,6 @@
-"""The standard configuration (docs/spec/programs.md §14; docs/plans/sel-target.md §8): the minimal
+"""Bootstrapping a system (docs/spec/programs.md §14; docs/plans/sel-target.md §8): the minimal
 initial configuration ``M0 = {Admin User, Root}``, and the Admin User's calls that start the
-configurator on a plan compiled from a system definition (``entelia_sel.definitions``;
+configurator on a plan compiled from a system definition (``entelia_core.definitions``;
 ``definitions/standard-agent-system.yaml``). Programs are referred to by type; they come from the
 installed packages.
 """
@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-
-from entelia import codec
 
 from entelia.packages import program
 
@@ -54,9 +52,3 @@ def bootstrap(plan: list[dict]) -> list[list[dict]]:
         [call("bootstrap:lookup", "root", {"op": "lookup", "name": "configurator"})],
         [call("bootstrap:run", "bootstrap:lookup", {"op": "run", "plan": plan}, give="bootstrap:admin")],
     ]
-
-
-def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
-    """``(type, state)`` of executor data as the External API returns it (``[{msg, count}]``)."""
-    from entelia.wire import Payload
-    return codec.decode_typed(Payload.from_json(data_json))

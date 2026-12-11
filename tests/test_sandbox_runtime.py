@@ -4,7 +4,8 @@ network, no host processes; the ``local`` runtime does not (stated, security.md 
 import shutil
 
 import pytest
-from entelia_sel import adapters, runtime
+from entelia_sandbox import runtimes
+from entelia_std import runtime
 
 pytestmark = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")
 
@@ -12,7 +13,7 @@ pytestmark = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewra
 def run(argv, attached, mode):
     runtime.configure({"sandbox_runtime": mode})
     try:
-        return adapters.sandbox_run(argv, attached)
+        return runtimes.run(argv, attached)
     finally:
         runtime.configure({})
 

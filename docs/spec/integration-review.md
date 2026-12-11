@@ -36,9 +36,9 @@ developer could replace.
 | Place | What | Where |
 |---|---|---|
 | **E — Engine and SDK (Milestone 1)** | DEM transitions, legality, canonical names, Executable, journal, restore, External API inbox/outbox, Standard Program Model C9, Worker runtime | `crates/`, `sdk/python` (`entelia`) |
-| **C — production Core library** | the shared protocol (C3.4 answers, C3.5 Stop, C6.1 `env`), Generic Registry with Root, Generic Provider, environment clauses E0–E3 and acceptance, User (C11.1), bootstrap `{u, Root}` | new distribution `entelia-sel`: `entelia_sel.registry`, `.provider`, `.admin`, `.standard` (`programs.md` §1) |
-| **S — SEL library** | SEL1–SEL19 programs and contracts | `entelia_sel.session`, `.services`, `.agent`, `.tool` |
-| **X — external implementation** | IdP and policy, credential vault, models, MCP servers, storage, sandbox runtime, the human | adapters in `entelia_sel.adapters`; the services themselves are outside |
+| **C — production Core library** | the shared protocol (C3.4 answers, C3.5 Stop, C6.1 `env`), Generic Registry with Root, Generic Provider, environment clauses E0–E3 and acceptance, User (C11.1), bootstrap `{u, Root}` | new distribution `entelia-sel`: `entelia_std.registry`, `.provider`, `.admin`, `.standard` (`programs.md` §1) |
+| **S — SEL library** | SEL1–SEL19 programs and contracts | `entelia_std.session`, `.services`, `.agent`, `.tool` |
+| **X — external implementation** | IdP and policy, credential vault, models, MCP servers, storage, sandbox runtime, the human | adapters in `the packages' backends`; the services themselves are outside |
 | **P — product / Example System** | identity provider choice, `Allow` rules, UI, harness prompts, workflows, packaging | `entelia-app` (later milestone), deployments, `examples/` |
 
 ### 2.1 Core (`core.md`)
@@ -54,7 +54,7 @@ developer could replace.
 | C5.1/C5.2 Generic Registry, contract R, R-1–R-6 | C | mechanized; R-2 recorded; R-5′, R-6 conditional | R-1 needs CanonicalNames for the registry's commits: the SDK's canonical names are always used |
 | C6.0–C6.4 environments, E0–E3, acceptance, X4 | C | mechanized (`environment_delivery_correctness`, `persistent_access_of_retention`), conditional on H1–H3 and retention | one `env` per handover end (H2) is a requester obligation the library's requester helper keeps |
 | C6.5 reconfiguration, dismantling | C | derived | no atomic replacement claimed |
-| C7 bootstrap `{u, Root}`, `u` the only initial exposure | C | definitional | `entelia_sel.standard.m0()`; the `M0` file `entelia-server init` takes |
+| C7 bootstrap `{u, Root}`, `u` the only initial exposure | C | definitional | `entelia_core.bootstrap.m0()`; the `M0` file `entelia-server init` takes |
 | C8 guarantees C-1–C-7, C8.2 | — | mechanized/derived as labelled | cited, never restated as unconditional |
 | C9 Standard Program Model | E | mechanized (P-1–P-7) | Milestone 1 SDK, unchanged |
 | C11.1 User | C | mechanized for the bootstrap run | production User: administrator's entry; `H_admin` is the deployment's control of the `admin` alias credential |
@@ -87,7 +87,7 @@ developer could replace.
 | SEL15 descriptions, $H_{\mathrm{ops}}$, MCP adapter, file interface, SEL-20 | S + X | SEL-20 derived | described Tools check $\mathrm{In}_o$ / $\mathrm{Out}_o$ on every accepted call and result |
 | SEL16 Model and Tool patterns | S | derived | long-lived Model service invoked by keyed calls (the S5-G pattern) |
 | SEL17 optional execution patterns | S | optional | the standard Agent follows $P_{\mathrm{step}}$ and $P_{\mathrm{act}}$; nothing depends on it |
-| SEL18 standard configuration | C/S | derived | `entelia_sel.standard.configure()` builds it by ordinary commits from `{u, Root}` |
+| SEL18 standard configuration | C/S | derived | `entelia_core.bootstrap.configure()` builds it by ordinary commits from `{u, Root}` |
 | SEL19 confinement, SEL-21 | S | mechanized, conditional | a run check, not a runtime mechanism |
 | SEL21.4 authorized observation | S + P | mechanized on U's history | the gateway shows only `Visible` items, read from committed data |
 | SEL23 Example System | P | design goals | only the slices the acceptance runs need |
@@ -124,12 +124,12 @@ developer could replace.
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | Production libraries are a separate Python distribution **`entelia-sel`** (`programs/python/`), depending only on the SDK `entelia`; packages `entelia_sel.protocol`, `.core`, `.sel`, `.sel.adapters`, `.gateway` | the SDK stays program-agnostic (`overview.md` §3); Core and SEL are replaceable programs; no dependency on `entelia-app` or Worker identity |
+| D1 | Production libraries are a separate Python distribution **`entelia-sel`** (`programs/python/`), depending only on the SDK `entelia`; packages `entelia_std.protocol`, `.core`, `.sel`, `.sel.adapters`, `.gateway` | the SDK stays program-agnostic (`overview.md` §3); Core and SEL are replaceable programs; no dependency on `entelia-app` or Worker identity |
 | D2 | **One message envelope** for every request of a standard program: `call(κ, q)` and `reply(κ, q, out)` with `out ∈ {ok(r), refused(why), uncertain}`; the reply carries its request | Core's `ans` is then a function of the reply alone (X1), and SEL3's keyed grounding holds per key; refusals are never ok-replies, so grounding constrains only what it should |
 | D3 | Deterministic CBOR (`architecture.md` §3.7), maps with text keys, endpoint references `Endpoint.to_json()`, typed state `{"type", "state"}` | already normative for program data |
 | D4 | One registry program (Core Generic Registry + SEL5 protocols); Root is its instance with `Mgmt = {e₀⁻}`, `Fwd = ⊥`, no members, no migration | `sel.md` SEL5.2: "No other registry type exists" |
 | D5 | `Auth`, `Allow`, the credential vault, models, MCP servers, workspace storage and sandbox runtimes are **adapters** (Python protocols) evaluated in Compute; the library ships one local implementation of each for development and tests | C3.7; SEL is contracts, not implementations |
-| D6 | The user-facing **gateway** (`entelia_sel.gateway`) is a deployment component outside the model: it authenticates users, submits inputs to User executors through the External API, and serves `Visible` items read from committed data (G1). It never commits and never uses the Admin API for observation | K4 ("may host it in a gateway"), SEL7.3 egress, SEL21.4 |
+| D6 | The user-facing **gateway** (`entelia_std.gateway`) is a deployment component outside the model: it authenticates users, submits inputs to User executors through the External API, and serves `Visible` items read from committed data (G1). It never commits and never uses the Admin API for observation | K4 ("may host it in a gateway"), SEL7.3 egress, SEL21.4 |
 | D7 | Secrets never enter committed data or the inbox: the gateway exchanges a user's credential for a short-lived signed **ingress assertion** bound to one session; U commits the verified principal, never the assertion | `security.md` §2 ($H_{\mathrm{cred}}$) |
 | D8 | $H_{\mathrm{NR}}$ is implemented in the Tool program: an intent records the right `x` of its introducing commit; the external call happens only in a later commit of that same activation | `programs.md` §5; rights are never reissued (D-2) |
 | D9 | The standard Agent is pure (SEL14) and step-local ($P_{\mathrm{step}}$); its harness is an adapter $(h,\iota)\mapsto(h',o)$; the library's default harness is a model-driven tool loop | SEL13–SEL17 |

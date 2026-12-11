@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from .standard import state_of
+from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}

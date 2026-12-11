@@ -14,12 +14,13 @@ import sys
 import httpx
 import pytest
 from deployment import until
+from entelia_conformance import checks
 from entelia_core.admin import AdminUser
+from entelia_core.bootstrap import init_ref
 from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
 from entelia_model import Model
-from entelia_sel import checks
-from entelia_sel.standard import init_ref, state_of
+from entelia_std.protocol import state_of
 
 
 def data(program, **params):

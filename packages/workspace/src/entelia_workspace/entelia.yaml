@@ -7,4 +7,4 @@ programs:
 provides: [workspace/v1]
 requires: []
 permissions: [storage]  # requested, not granted
-runtime: {language: python, worker: "entelia_sel.runtime:serve"}
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

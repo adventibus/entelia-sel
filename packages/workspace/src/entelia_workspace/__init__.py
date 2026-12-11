@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia_sel import adapters as A
-from entelia_sel import protocol as P
-from entelia_sel.tool import ToolService, ToolState
+from entelia_std import protocol as P
+from entelia_std import scope as S
+from entelia_std.tool import ToolService, ToolState
+
+from . import storage
 
 
 class WorkspaceState(ToolState):
@@ -37,9 +39,9 @@ class Workspace(ToolService):
             return self.answer(tx, job, P.refused("no_scope"))
         prefix, mode = s[1], s[2]
         if req["op"] == "narrow":
-            prefix = A.norm(req.get("prefix"))
+            prefix = S.norm(req.get("prefix"))
             mode = req.get("mode", s[2])
-            if prefix is None or not A.within(prefix, s[1]) or mode not in ("r", "rw") \
+            if prefix is None or not S.within(prefix, s[1]) or mode not in ("r", "rw") \
                     or (mode == "rw" and s[2] != "rw"):
                 return self.answer(tx, job, P.refused("beyond_scope"))
         if tx.owns(P.ep(job["via"])):
@@ -53,18 +55,18 @@ class Workspace(ToolService):
         _, prefix, mode = scope
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
             return P.ok({"root": s.root, "prefix": prefix, "mode": mode})
-        path = A.norm(req.get("path"))
-        if path is None or not A.within(path, prefix):
+        path = S.norm(req.get("path"))
+        if path is None or not S.within(path, prefix):
             return P.refused("out_of_scope")
         if req["op"] == "read":
-            text = A.storage_read(s.root, path)
+            text = storage.read(s.root, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
         if req["op"] in ("list", "stat"):
-            return P.ok({"names": A.storage_list(s.root, path)})
+            return P.ok({"names": storage.list_dir(s.root, path)})
         if mode != "rw":
             return P.refused("read_only")
         text = req.get("text")
         if not isinstance(text, str):
             return P.refused("bad_request")
-        A.storage_write(s.root, path, text)
+        storage.write(s.root, path, text)
         return P.ok()

@@ -5,7 +5,7 @@ API (no credential, nothing billed)."""
 from types import SimpleNamespace as NS
 
 import pytest
-from entelia_sel import adapters
+from entelia_model import backends
 
 
 class Fake:
@@ -22,7 +22,7 @@ class Fake:
 def fake(monkeypatch):
     def install(response):
         client = Fake(response)
-        monkeypatch.setattr(adapters, "_claude_client", client)
+        monkeypatch.setattr(backends, "_claude_client", client)
         return client
     return install
 
@@ -39,7 +39,7 @@ def test_request_and_tool_action(fake):
     c = fake(NS(stop_reason="tool_use", content=[
         NS(type="thinking", thinking=""),
         NS(type="tool_use", name="use", input={"tool": "sandbox", "op": "run", "input": {"argv": ["wc", "-l"]}})]))
-    assert adapters.claude_model(TRANSCRIPT) == {"action": "tool", "tool": "sandbox", "op": "run",
+    assert backends.claude_model(TRANSCRIPT) == {"action": "tool", "tool": "sandbox", "op": "run",
                                                  "input": {"argv": ["wc", "-l"]}}
     r = c.requests[0]
     assert r["model"] == "claude-opus-5-5" and r["thinking"] == {"type": "adaptive"}
@@ -55,8 +55,8 @@ def test_request_and_tool_action(fake):
 
 def test_final_refusal_and_invalid(fake):
     fake(NS(stop_reason="end_turn", content=[NS(type="text", text="2 lines")]))
-    assert adapters.claude_model(TRANSCRIPT[:1]) == {"action": "final", "text": "2 lines"}
+    assert backends.claude_model(TRANSCRIPT[:1]) == {"action": "final", "text": "2 lines"}
     fake(NS(stop_reason="refusal", content=[]))
-    assert adapters.claude_model(TRANSCRIPT[:1])["text"] == "the model declined the task"
+    assert backends.claude_model(TRANSCRIPT[:1])["text"] == "the model declined the task"
     fake(NS(stop_reason="tool_use", content=[NS(type="tool_use", name="use", input={"op": 3})]))
-    assert adapters.claude_model(TRANSCRIPT[:1])["text"] == "the model gave an invalid call"
+    assert backends.claude_model(TRANSCRIPT[:1])["text"] == "the model gave an invalid call"

@@ -1,5 +1,5 @@
 """The configurator (docs/plans/sel-target.md §8): runs a system definition, compiled into a plan
-(``entelia_sel.definitions``), by ordinary keyed calls. Nothing here knows what the calls build.
+(``entelia_core.definitions``), by ordinary keyed calls. Nothing here knows what the calls build.
 
 ``run(plan)`` with an end given in the same commit (C3.3, ``ep``): the administrator's admin end of
 Root (§8.1, obtained by ``grantAdmin``), kept as the end ``root``. Accepted once; answered once the
@@ -40,8 +40,8 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, transition
-from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState, free
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, free
 
 
 class ConfiguratorState(StdState):

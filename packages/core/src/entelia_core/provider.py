@@ -4,7 +4,7 @@ docs/plans/sel-target.md §6.1, §8.2).
 ``prov(type, def)`` through any end, admitted by ``Ok``: ``type`` has a policy here and is
 installed, and ``def`` sets only fields the policy's ``overrides`` allow **and** the program declares
 public (``PARAMS``), each valid under both schemas, with no end token and nothing shaped like an end
-(``entelia_sel.policy``). One commit spawns the child in the policy's template with
+(``entelia_core.policy``). One commit spawns the child in the policy's template with
 those fields, and hands the requester a new end ``g`` toward it. The template names the child's
 initial ends ``N = (ē, f⃗, h)`` by object tokens, never the caller:
 
@@ -30,9 +30,10 @@ from typing import Any
 
 from entelia import Endpoint
 from entelia.packages import installed_type
-from entelia_sel import policy
-from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState, keep, repeated
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, keep, repeated
+
+from entelia_core import policy
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of the state is checked
 

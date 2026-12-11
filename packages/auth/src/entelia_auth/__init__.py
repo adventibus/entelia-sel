@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint
-from entelia_sel import adapters as A
-from entelia_sel import protocol as P
-from entelia_sel.tool import ToolService, ToolState
+from entelia_std import authz, credentials
+from entelia_std import protocol as P
+from entelia_std.tool import ToolService, ToolState
 
 
 class AuthState(ToolState):
@@ -46,9 +46,9 @@ class Auth(ToolService):
         resource = job["req"].get("resource")
         if principal is None or not isinstance(resource, str):
             return P.refused("unbound")
-        if not A.allow(principal, "credential:" + resource):
+        if not authz.allow(principal, "credential:" + resource):
             return P.refused("denied")
         try:
-            return P.ok({"cred": A.vault_issue(resource, principal)})
+            return P.ok({"cred": credentials.issue(resource, principal)})
         except KeyError:
             return P.refused("unknown_resource")

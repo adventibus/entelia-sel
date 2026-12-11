@@ -3,7 +3,7 @@ injected fault."""
 
 import copy
 
-from entelia_sel import checks
+from entelia_conformance import checks
 
 
 def snap(states: dict, channels: dict | None = None) -> checks.Snapshot:

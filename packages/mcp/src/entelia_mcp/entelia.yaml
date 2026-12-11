@@ -7,4 +7,4 @@ programs:
 provides: [mcp/v1]
 requires: [auth/v1]
 permissions: [network, credentials]  # requested, not granted
-runtime: {language: python, worker: "entelia_sel.runtime:serve"}
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

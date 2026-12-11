@@ -6,7 +6,7 @@ from __future__ import annotations
 import posixpath
 import re
 
-from entelia_sel import adapters as A
+from . import backends
 
 
 def _last(transcript: list[dict], tool: str, op: str) -> dict | None:
@@ -16,7 +16,7 @@ def _last(transcript: list[dict], tool: str, op: str) -> dict | None:
     return None
 
 
-@A.script("summarize")
+@backends.script("summarize")
 def summarize(transcript: list[dict]) -> dict:
     """Summarize a file named in the task: read it, count its lines in the session's sandbox over
     the file's directory, ask the MCP tool for word statistics with a credential reference, ask the user a

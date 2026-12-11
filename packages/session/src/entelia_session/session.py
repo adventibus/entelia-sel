@@ -33,10 +33,10 @@ import re
 from typing import Any
 
 from entelia import Endpoint, Idle, handle, on_input, transition
-from entelia_sel import adapters as A
-from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState, free, json_input
 from entelia.packages import program
+from entelia_std import authz
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, free, json_input
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
@@ -84,14 +84,14 @@ class SessionProvider(Std):
     def take_input(self, c: Any, body: bytes) -> None:
         value, s = json_input(body), c.state
         sid = value.get("session")
-        claims = A.verify_assertion(value.get("assertion"), "sessions")
+        claims = authz.verify_assertion(value.get("assertion"), "sessions")
         if value.get("op") != "createSession" or claims is None or not isinstance(sid, str) \
                 or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid:
             s.refused += 1
             return
         sub = claims["sub"]
         # the principal names the user's Workspace scope /users/<sub>: it must be one path segment
-        if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not A.allow(sub, "createSession"):
+        if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not authz.allow(sub, "createSession"):
             s.sessions[sid] = {"status": "denied", "principal": sub}
             return
         s.sessions[sid] = {"status": "pending", "principal": sub}
@@ -118,7 +118,7 @@ class SessionProvider(Std):
                        session=sid, what="workspace")
         self.send_call(tx, s.grants["auth"], {"op": "session", "principal": p["principal"]},
                        session=sid, what="auth")
-        if A.allow(p["principal"], "use:sandbox"):  # the session's own Sandbox (SEL12, SEL-21)
+        if authz.allow(p["principal"], "use:sandbox"):  # the session's own Sandbox (SEL12, SEL-21)
             p.update(sandbox=None, sandbox_ws=None, bound=False)
             self.send_call(tx, s.grants["sandbox"], {"op": "prov", "type": "std.sandbox", "def": {}},
                            session=sid, what="sandbox")
@@ -157,7 +157,7 @@ class SessionProvider(Std):
         s = tx.state
         p = s.pending.pop(sid)
         principal = p["principal"]
-        allowed = [n for n in NAMES if A.allow(principal, "use:" + n)]
+        allowed = [n for n in NAMES if authz.allow(principal, "use:" + n)]
         ui = program("std.ui")  # other packages' types, by name (platform-design.md §3.2)
         q_ui = tx.spawn(ui, lambda ends: ui().initial(parent=P.ref(ends.spawn)))
         table, moved = [], []
@@ -199,7 +199,7 @@ def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
     if claims is None or not isinstance(op, str):
         return None
     u = claims["sub"]
-    if not A.allow(u, f"session:{op}"):
+    if not authz.allow(u, f"session:{op}"):
         return None
     if u == s.principal or any(d == u and op in scope for d, scope in s.delegations):
         return u
@@ -248,7 +248,7 @@ class UserSession(Std):
     def take_input(self, c: Any, body: bytes) -> None:
         value, s = json_input(body), c.state
         key = value.get("key")
-        u = admitted(s, A.verify_assertion(value.get("assertion"), s.alias), value.get("op"))
+        u = admitted(s, authz.verify_assertion(value.get("assertion"), s.alias), value.get("op"))
         if u is None or not isinstance(key, str) or not P.is_key(key):
             s.refused += 1  # not BoundAuthorized: nothing of it is committed but the count
             return

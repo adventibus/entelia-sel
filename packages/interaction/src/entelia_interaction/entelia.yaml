@@ -7,4 +7,4 @@ programs:
 provides: [interaction/v1]
 requires: []
 permissions: []  # requested, not granted
-runtime: {language: python, worker: "entelia_sel.runtime:serve"}
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

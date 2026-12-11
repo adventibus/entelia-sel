@@ -1,7 +1,7 @@
 """The standard runtime's own state (runtime.py): the per-right invocation cache lives only while
 the right's activation runs, and configuration is per Worker."""
 
-from entelia_sel import runtime
+from entelia_std import runtime
 
 
 def test_once_per_right_and_forgotten_at_the_end():

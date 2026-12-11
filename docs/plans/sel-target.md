@@ -132,7 +132,7 @@ over; callers never inject endpoints, admin authority or internal state.
 Before M2-B the provider checked only that the type was allowed and that the `$grant:` names in
 the caller's `def` were its grants, then passed `def` into the child's initial state: a caller
 could set any field, authority fields included. M2-B replaced this with a **provider-controlled
-initialization policy**, per allowed type (built, `entelia_sel.policy`). Each program declares
+initialization policy**, per allowed type (built, `entelia_core.policy`). Each program declares
 its **public initialization parameters** (`PARAMS`, a schema per field); internal and authority
 fields (`env`, `ctr`, `calls`, `work`, `record`, `admins`, `grants`, `scopes`, …) are never among
 them, so no policy can open them to a caller. An override must be both in the policy and public,
@@ -519,7 +519,7 @@ M2-G is the maintainer's added step for product integration; its parts may land 
 4. **MCP `invoke` is declared deduplicated today** (`programs.md`). That claim holds only for
    servers that honour the key; otherwise it is non-repeatable (`uncertain` after a failure).
    Retained item, M2-D.
-5. **Backends move into their packages.** Today `sel/src/entelia_sel/adapters.py` holds identity,
+5. **Backends move into their packages.** Today `sel/src/entelia_std/adapters.py` holds identity,
    authorization, the file vault, local storage, host and bwrap execution, stdio MCP and the
    models. Each moves to `packages/<name>/…/backends/`; the shared library keeps the protocol,
    program base, Tool record, runtime and checkers. Where two packages need the same mechanism

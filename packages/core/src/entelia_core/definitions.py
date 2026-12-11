@@ -18,7 +18,7 @@ services:                        # Root entries, created in the order their gran
 Each service becomes a step ``create`` on Root (``create:<name>``): ``init`` as written, with
 ``"$self"`` and ``"$grant:<entry>"`` for the registry's ``create`` (Core C11.1), ``move`` and
 ``description``. A service runs after every service its ``"$grant:"`` placeholders name. Parameter
-values are checked against their schemas (``entelia_sel.policy``) before anything is sent.
+values are checked against their schemas (``entelia_core.policy``) before anything is sent.
 """
 
 from __future__ import annotations

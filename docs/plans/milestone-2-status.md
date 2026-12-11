@@ -73,7 +73,7 @@ and every decision listed there remains open to change.
 - **Registry protocols** (Phase 2, SEL5): `resolve` with upstream forwarding (budget,
   `Fwd = ⊥`, refusals passed back, concurrent forwards), `grantAdmin`, `register` of a transferred
   end, `list`.
-- **Contract checkers** (`entelia_sel.checks`). They run on the retained history of every test,
+- **Contract checkers** (`entelia_conformance.checks`). They run on the retained history of every test,
   after the oracle:
   - Tool records (T1–T3, and non-repeatable entries entering as intents);
   - ingress (I0–I4);
@@ -238,7 +238,7 @@ declaration.
 
 ## 2026-12-11 — recovery and authorization review (independent)
 
-An independent review of `entelia_sel` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
+An independent review of `entelia_std` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
 recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and the authorization
 paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
 
@@ -305,7 +305,7 @@ definitions (M2-B). Dependencies between packages are declared as interfaces
 
 | Before (in `entelia`) | Now |
 |---|---|
-| `programs/python/src/entelia_std` (`entelia-std`) | `sel/src/entelia_sel` (`entelia-sel`) |
+| `programs/python/src/entelia_std` (`entelia-std`) | `sel/src/entelia_std` (`entelia-sel`) |
 | `programs/python/tests` | `tests/` |
 | `packages/` | `packages/` |
 | `entelia_std.packages`, `entelia_std.worker_cli` (`entelia-worker`) | the SDK: `entelia.packages`, `entelia-worker` (sdk.md §9) |
@@ -313,7 +313,7 @@ definitions (M2-B). Dependencies between packages are declared as interfaces
 | `test_server_additions.py` (Engine API, no SEL) | `entelia/sdk/python/tests/` |
 | `docs/spec/{programs,security,user-api,integration-review}.md`, `docs/plans/milestone-2*.md` | `docs/` here |
 
-Every manifest names the SEL Worker runtime (`runtime.worker: entelia_sel.runtime:serve`), so the
+Every manifest names the SEL Worker runtime (`runtime.worker: entelia_std.runtime:serve`), so the
 SDK's `entelia-worker` runs SEL packages on a `StdWorker`. Behaviour is unchanged: the same 29
 tests pass here against `entelia-server` and `oracle-check` built from `entelia`, and the two
 server-addition tests pass in `entelia`.
@@ -327,12 +327,12 @@ The SEL target (`sel-target.md`) was approved in principle with four corrections
   step's status is committed state (`waiting`, `sent`, `done`, `failed`); a step is sent at most
   once; ends from answers are owned under the step's id until given away; `refused` or `uncertain`
   fails the run without retry; a plan that can no longer progress fails as `blocked`.
-- **System definitions** (`entelia_sel.definitions`, `definitions/standard-agent-system.yaml`):
+- **System definitions** (`entelia_core.definitions`, `definitions/standard-agent-system.yaml`):
   `SystemDefinition` YAML with parameters, compiled into a plan of `create` steps on Root.
   `standard.bootstrap(plan)` replaces `standard.configure()`: `grantAdmin` (SEL-14), create the
   configurator, look it up, `run(plan)` giving it the admin end. Every end-to-end test now builds
   the standard system this way from `M0 = {u, Root}`.
-- **Initialization policies** (`entelia_sel.policy`): a provider's configuration is a template per
+- **Initialization policies** (`entelia_core.policy`): a provider's configuration is a template per
   type plus override schemas; ends are named by object tokens only the template may contain; a
   caller's `def` outside the overrides, invalid, or naming an end is refused `not_allowed`.
 - **Keyed provisioning records** (`base.repeated`/`keep`): the provider's `prov` and the

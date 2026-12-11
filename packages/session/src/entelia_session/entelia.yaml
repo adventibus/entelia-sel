@@ -8,4 +8,4 @@ programs:
 provides: [sessions/v1]
 requires: [registry/v1, agent/v1, interaction/v1, workspace/v1, auth/v1, provider/v1]
 permissions: [ingress]  # requested, not granted
-runtime: {language: python, worker: "entelia_sel.runtime:serve"}
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

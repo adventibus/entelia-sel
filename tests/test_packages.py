@@ -40,7 +40,7 @@ def test_the_installed_packages_are_found_by_their_entry_points():
 
 def test_a_worker_hosts_only_the_packages_it_is_given():
     hosting = packages.hosted(["entelia/sandbox", "entelia/model"])
-    assert hosting.worker == "entelia_sel.runtime:serve"  # the SEL Worker runtime, named by the manifests
+    assert hosting.worker == "entelia_std.runtime:serve"  # the SEL Worker runtime, named by the manifests
     types = sorted(p.type for p in hosting.programs)
     assert types == ["std.model", "std.sandbox"]
     with pytest.raises(packages.PackageError, match="not installed: entelia/nope"):
@@ -50,8 +50,8 @@ def test_a_worker_hosts_only_the_packages_it_is_given():
 def test_no_program_list_and_no_imports_between_packages():
     """The shared library names no program, and a package imports no other package: they refer to
     each other's types by name (``entelia.packages.program``)."""
-    import entelia_sel
-    assert not hasattr(entelia_sel, "PROGRAMS")
+    import entelia_std
+    assert not hasattr(entelia_std, "PROGRAMS")
     modules = {f"entelia_{d.name}" for d in (REPO / "packages").iterdir() if d.is_dir()}
     for path in [*(REPO / "sel" / "src").rglob("*.py"), *(REPO / "packages").rglob("*.py")]:
         own = next((m for m in modules if m in path.parts), None)

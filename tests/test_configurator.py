@@ -17,11 +17,12 @@ import pytest
 from deployment import until
 from entelia import Idle, Program, State, handle, transition
 from entelia.worker import Worker
+from entelia_conformance import checks
+from entelia_core.bootstrap import bootstrap, init_ref, m0
 from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
-from entelia_sel import checks
-from entelia_sel import protocol as P
-from entelia_sel.standard import bootstrap, init_ref, m0, state_of
+from entelia_std import protocol as P
+from entelia_std.protocol import state_of
 
 HERE = Path(__file__).resolve().parent
 

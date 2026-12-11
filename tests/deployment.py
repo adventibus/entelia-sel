@@ -29,9 +29,10 @@ POOLS = {
 # other layouts a test may start instead (the Agent alone: its Worker can fail on its own)
 SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
 
+from entelia_core.bootstrap import DEFINITION, bootstrap, m0
+from entelia_core.definitions import load  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
-from entelia_sel.definitions import load  # noqa: E402
-from entelia_sel.standard import DEFINITION, bootstrap, m0, state_of  # noqa: E402
+from entelia_std.protocol import state_of  # noqa: E402
 
 DEFINITIONS = HERE.parent / "definitions"
 
@@ -106,7 +107,7 @@ class Deployment:
 
     def states(self) -> list[tuple[str, Any, Any, bool]]:
         """Every executor's decoded state, read by the test (operator's view, not recorded)."""
-        from entelia_sel.standard import state_of
+        from entelia_std.protocol import state_of
         r = httpx.get(f"{self.server.direct_url}/v1/admin/executors", timeout=30,
                       headers={"Authorization": f"Bearer {self.server.token('admin.token')}"})
         out = []
@@ -117,7 +118,7 @@ class Deployment:
 
     def history(self) -> list:
         """The states after every prefix of the retained journal (operator's view, not recorded)."""
-        from entelia_sel import checks
+        from entelia_conformance import checks
         headers = {"Authorization": f"Bearer {self.server.token('admin.token')}"}
 
         def get(i: int) -> dict:
@@ -129,7 +130,7 @@ class Deployment:
         return checks.history(get, get(0)["journal_length"])
 
     def contract_violations(self) -> list[str]:
-        from entelia_sel import checks
+        from entelia_conformance import checks
         allowed = POLICY["allow"]
         return checks.all_checks(self.history(), lambda p, a: a in allowed.get(p, []))
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, handle
-from entelia_sel import protocol as P
-from entelia_sel.tool import ToolService, ToolState
+from entelia_std import protocol as P
+from entelia_std.tool import ToolService, ToolState
 
 
 class InteractionState(ToolState):

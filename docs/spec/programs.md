@@ -35,22 +35,22 @@ concept; everything below is ordinary programs.
 
 | `entelia-sel` module | Content | Formal |
 |---|---|---|
-| `entelia_sel.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_sel.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests | C6.1, SEL3, SEL5.4 |
-| `entelia_sel.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
-| `entelia_sel.adapters` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
-| `entelia_sel.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
-| `entelia_sel.standard` | `m0()` (`{u, Root}`), `bootstrap(plan)` (the operator's calls that start the configurator), `state_of` | C7, SEL18 |
-| `entelia_sel.definitions` | system definitions (YAML) compiled into the configurator's plan | SEL18 |
-| `entelia_sel.policy` | providers' initialization policies: templates, end tokens, override schemas | SEL6 |
-| `entelia_sel.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
+| `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
+| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests | C6.1, SEL3, SEL5.4 |
+| `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
+| `the packages' backends` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
+| `entelia_std.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
+| `entelia_core.bootstrap` | `m0()` (`{u, Root}`), `bootstrap(plan)` (the operator's calls that start the configurator), `state_of` | C7, SEL18 |
+| `entelia_core.definitions` | system definitions (YAML) compiled into the configurator's plan | SEL18 |
+| `entelia_core.policy` | providers' initialization policies: templates, end tokens, override schemas | SEL6 |
+| `entelia_conformance.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
 
 **Independence.** Every program is an ordinary Standard Program (C9): any of them can be replaced
 by one written in any language that speaks §2. Interoperability rests on §2 only.
 
 ### 1.1 Hosting [I]
 
-`entelia_sel.serve(engine, token, programs, cfg)` returns a `StdWorker`, an SDK `Worker` whose
+`entelia_std.serve(engine, token, programs, cfg)` returns a `StdWorker`, an SDK `Worker` whose
 lifecycle hooks (`sdk.md` §6.1) carry the two Worker-side obligations:
 
 - **the current right** (H_NR): programs read the right's identity from the SDK's activation
@@ -78,7 +78,7 @@ programs declare `idle = Idle.RELEASE` and are never rested (K4); the others res
 child's own ends (`InitLinked`).
 
 A program written without these parts is equally standard if its committed histories meet the
-contracts; `entelia_sel.checks` checks them on any history.
+contracts; `entelia_conformance.checks` checks them on any history.
 
 ## 2. Protocol and encoding [I, D2, D3]
 
@@ -218,7 +218,7 @@ until then.
 `ConfiguredProvider(grants, policies)`: `prov(τ, def)` is accepted iff `τ` has a policy and is
 installed, and `def` sets only fields that are in the policy's `overrides` and in the program's
 public parameters (`PARAMS`), each valid under both schemas, with no end token and nothing shaped
-like an end reference at any depth (`Ok`; `entelia_sel.policy`; sel-target.md §6.1). The child's fields are the policy's
+like an end reference at any depth (`Ok`; `entelia_core.policy`; sel-target.md §6.1). The child's fields are the policy's
 template with `def` over it; the template names ends by object tokens `{"$ref": "self"}`,
 `{"$ref": "handover"}`, `{"$ref": "grant:<n>"}` — never the caller, and untouched by a registry's
 `create`, so a provider's policies pass through the definition that creates it. One commit: `dup`
@@ -345,7 +345,7 @@ sel-target.md §8.2.
 ## 14. Deployment [I]
 
 The SDK's `entelia-worker [--packages entelia/agent,entelia/model] <engine> <token file> <config>
-[name]` runs a `StdWorker` (every package's manifest names the runtime `entelia_sel.runtime:serve`) hosting the named installed packages (all
+[name]` runs a `StdWorker` (every package's manifest names the runtime `entelia_std.runtime:serve`) hosting the named installed packages (all
 of them by default); it names their types in acquire (engine.md §7.1), so a pool of Workers is
 offered only its own types. `entelia-worker --list` lists the installed packages.
 `python -m entelia_session gateway <config> <port>` runs the gateway.
@@ -354,7 +354,7 @@ offered only its own types. `entelia-worker --list` lists the installed packages
 
 Focused tests per program on a real server (the SDK harness, every history replayed on the
 oracle), end-to-end scenarios ([`milestone-2.md`](../plans/milestone-2.md)), and the checkers of
-`entelia_sel.checks` on every committed history at the end of each scenario:
+`entelia_conformance.checks` on every committed history at the end of each scenario:
 
 | Checker | What it checks | Not checked (why) |
 |---|---|---|

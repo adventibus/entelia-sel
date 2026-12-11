@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint
-from entelia_sel import adapters as A
-from entelia_sel import protocol as P
-from entelia_sel.tool import ToolService, ToolState
+from entelia_std import protocol as P
+from entelia_std import scope as S
+from entelia_std.tool import ToolService, ToolState
+
+from . import runtimes
 
 
 class SandboxState(ToolState):
@@ -77,8 +79,8 @@ class Sandbox(ToolService):
     def invoke(self, s: ToolState, job: dict) -> dict:
         attached, where = job.get("attached"), job["req"].get("dir")
         if where is not None:  # a part of the bound scope
-            where = A.norm(where)
-            if attached is None or where is None or not A.within(where, attached["prefix"]):
+            where = S.norm(where)
+            if attached is None or where is None or not S.within(where, attached["prefix"]):
                 return P.refused("out_of_scope")
             attached = {**attached, "prefix": where}
-        return P.ok(A.sandbox_run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+        return P.ok(runtimes.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))

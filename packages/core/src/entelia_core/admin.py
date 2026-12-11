@@ -17,8 +17,8 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, Idle, on_input, transition
-from entelia_sel import protocol as P
-from entelia_sel.base import Std, StdState, free, json_input
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, free, json_input
 
 
 class AdminState(StdState):

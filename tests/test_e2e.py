@@ -23,10 +23,10 @@ def answer(d, token, sid, key, text):
 def direct(d, principal, sid, body):
     """An input with a valid assertion for ``principal``, submitted to the User executor directly
     (past the gateway's own checks): only the executor's BoundAuthorized stands in the way."""
-    from entelia_sel import adapters as A
+    from entelia_std import authz
     alias = f"session.{sid}"
     key = (d.dir / "assertion.key").read_bytes().strip()
-    raw = json.dumps({**body, "assertion": A.mint_assertion(key, principal, alias)}).encode()
+    raw = json.dumps({**body, "assertion": authz.mint_assertion(key, principal, alias)}).encode()
     tok = (d.server.dir / "aliases" / alias).read_text()
     import httpx
     r = httpx.post(f"{d.server.url}/v1/external/{alias}/inputs", json={"input": base64.b64encode(raw).decode()},
@@ -80,7 +80,7 @@ def test_session_task_with_every_service(deployment):
     assert "cannot read" in out and "out_of_scope" in out, out
 
     # the contract checkers (run on every history at teardown) see each session's members
-    from entelia_sel import checks
+    from entelia_conformance import checks
     final = d.history()[-1]
     members = checks.sessions(final)
     kinds = {(p, final.states[c][0]) for c, p in members.items()}
@@ -218,7 +218,7 @@ def test_stale_response_after_restore(deployment):
 def admin_call(d, body):
     """A call by the administrator's User executor (exposed as ``admin``), and its result."""
     import httpx
-    from entelia_sel.standard import state_of
+    from entelia_std.protocol import state_of
     tok = (d.server.dir / "aliases" / "admin").read_text()
     raw = base64.b64encode(json.dumps(body).encode()).decode()
     httpx.post(f"{d.server.url}/v1/external/admin/inputs", json={"input": raw},
@@ -256,14 +256,14 @@ def test_create_session_needs_an_assertion_for_that_session(deployment):
     """The gateway's assertion names the session it was minted for; one minted for another
     session is refused (found by review: the claim was minted and never checked)."""
     import httpx
-    from entelia_sel import adapters as A
+    from entelia_std import authz
     d = deployment
     key = (d.dir / "assertion.key").read_bytes().strip()
     tok = (d.server.dir / "aliases" / "sessions").read_text()
 
     def create(sid, claim):
         raw = json.dumps({"op": "createSession", "session": sid,
-                          "assertion": A.mint_assertion(key, "alice", "sessions", session=claim)}).encode()
+                          "assertion": authz.mint_assertion(key, "alice", "sessions", session=claim)}).encode()
         r = httpx.post(f"{d.server.url}/v1/external/sessions/inputs", json={"input": base64.b64encode(raw).decode()},
                        headers={"Authorization": f"Bearer {tok}"})
         assert r.status_code in (200, 201, 202), r.text

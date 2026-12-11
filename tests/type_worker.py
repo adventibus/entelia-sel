@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from entelia.packages import program
-from entelia_sel.runtime import serve
+from entelia_std.runtime import serve
 
 engine, token_file, config, name, *types = sys.argv[1:]
 cfg = json.loads(Path(config).read_text())

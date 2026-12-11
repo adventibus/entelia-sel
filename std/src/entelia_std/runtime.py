@@ -21,6 +21,7 @@ import contextvars
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -28,10 +29,10 @@ from entelia.client import ExposureClient
 from entelia.codec import decode_typed
 from entelia.worker import Backoff, Worker, current
 
-log = logging.getLogger("entelia_sel")
+log = logging.getLogger("entelia_std")
 
 _default: dict[str, Any] = {}  # outside any Worker's activation (tools, tests)
-_worker_config: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("entelia_sel_config", default=None)
+_worker_config: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("entelia_std_config", default=None)
 _invoked: dict[tuple, Any] = {}  # (x, key) → result, for the rights of running activations only
 _lock = threading.Lock()
 
@@ -46,6 +47,21 @@ def config() -> dict[str, Any]:
     """The configuration of the Worker the calling activation runs on, else the default."""
     cfg = _worker_config.get()
     return cfg if cfg is not None else _default
+
+
+def setting(name: str) -> Any:
+    """A required key of the Worker's configuration."""
+    value = config().get(name)
+    if value is None:
+        raise RuntimeError(f"entelia_std: the Worker configuration has no {name!r}")
+    return value
+
+
+def hold_while(path: str | None, limit_s: float = 60.0) -> None:
+    """Tests: holds the calling backend while the file ``path`` exists (at most ``limit_s``)."""
+    deadline = time.monotonic() + limit_s
+    while path and Path(path).exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
 
 def configure(values: dict[str, Any]) -> None:

@@ -29,8 +29,8 @@ from typing import Any
 from urllib.parse import unquote
 
 import httpx
-from entelia_sel import adapters as A
-from entelia_sel.standard import state_of
+from entelia_std import authz
+from entelia_std.protocol import state_of
 
 from .session import prompt_id
 
@@ -110,7 +110,7 @@ class Gateway:
 
     def create_session(self, principal: str) -> tuple[int, dict]:
         sid = secrets.token_hex(8)
-        assertion = A.mint_assertion(self.key, principal, "sessions", session=sid)
+        assertion = authz.mint_assertion(self.key, principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
         return (202, {"session": sid}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
 
@@ -129,7 +129,7 @@ class Gateway:
         if not self.allowed(principal, str(body.get("op"))):
             return 403, {"error": "forbidden"}
         alias = f"session.{sid}"
-        assertion = A.mint_assertion(self.key, principal, alias)
+        assertion = authz.mint_assertion(self.key, principal, alias)
         status = self.submit(alias, {**{k: v for k, v in body.items() if k != "assertion"}, "assertion": assertion})
         return (202, {"key": key}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
 
