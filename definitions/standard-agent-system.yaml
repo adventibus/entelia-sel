@@ -1,7 +1,7 @@
 # The standard agent system (docs/plans/sel-target.md §8): run by the configurator from
 # M0 = {Admin User, Root}. Each service is a Root entry; "$self" and "$grant:<entry>" are the
 # registry create's placeholders (Core C11.1), "${name}" a parameter given at install.
-apiVersion: entelia.io/v1
+apiVersion: entelia.adventibus.com/v1
 kind: SystemDefinition
 metadata: {name: standard-agent-system, version: 0.1.0}
 

@@ -3,7 +3,7 @@ configurator runs (``std.configurator``). Names in a definition are not ends: ev
 by the configurator's ordinary calls.
 
 ```yaml
-apiVersion: entelia.io/v1
+apiVersion: entelia.adventibus.com/v1
 kind: SystemDefinition
 metadata: {name: standard-agent-system}
 parameters:                      # values given at install; "${name}" as a whole value
@@ -60,7 +60,7 @@ def _grants(v: Any) -> set[str]:
 
 def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict]:
     """The configurator's plan for definition ``d`` with parameter values ``given``."""
-    if not isinstance(d, dict) or d.get("apiVersion") != "entelia.io/v1" or d.get("kind") != "SystemDefinition":
+    if not isinstance(d, dict) or d.get("apiVersion") != "entelia.adventibus.com/v1" or d.get("kind") != "SystemDefinition":
         raise DefinitionError("not a SystemDefinition")
     given = dict(given or {})
     values = {}

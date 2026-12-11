@@ -1,4 +1,4 @@
-apiVersion: entelia.io/v1
+apiVersion: entelia.adventibus.com/v1
 kind: ExecutorPackage
 metadata: {name: entelia/session, version: 0.1.0}
 compatibility: {protocol: sel/v1, sdk: ">=0.1"}
