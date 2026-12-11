@@ -465,7 +465,9 @@ Next: 4. Model reference (MR), then 5. conformance D–H.
   Sandbox, MCP and Auth each to show the backend contract (gates 43–49); General Agent gates 50–56.
   `entelia` `docs/plans/journal-storage.md`: physical journal encoding, measured first.
 
-Next: 5. conformance D–H.
+Next: the construction review (`construction-review.md`): F1 reproduced (two task calls in one
+commit — the second overwrites the first). Proposed order R1–R6; conformance D–H after R4. Awaiting
+decision.
 
 ## Remaining limitations
 

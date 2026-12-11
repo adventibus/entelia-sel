@@ -720,7 +720,9 @@ builds on them.
 M2-G is the maintainer's added step for product integration; its parts may land inside M2-C–E.
 
 **Order** (approved 2026-12-11): WP → 1. SDK → 2. BK → 3. CP A–C → 4. MR → 5. CP D–H → M2-C →
-M2-D → M2-E. Production Workspace, Sandbox, MCP and Auth backends, and the General Agent, wait for
+**Construction review first** (`construction-review.md`, for decision): SDK construction layer (R2),
+`Std` split and the admission/decision fixes (R3), declared graphs (R4), then step 5 (R5) and
+M2-C0 (R6). M2-D → M2-E. Production Workspace, Sandbox, MCP and Auth backends, and the General Agent, wait for
 step 5. Within M2-C the construction specification (C0) comes before the harness (C1–C5). Each step is
 bounded: no new framework, manager, executor kind or Engine operation; no Formal change to fit the
 implementation.
