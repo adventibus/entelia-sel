@@ -63,7 +63,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia import ABSENT, OWN, Endpoint, Keyed, handle, transition
+from entelia import ABSENT, OWN, Endpoint, Keyed, handle, invariant, transition
 from entelia import packages
 from entelia.initialization import InitError
 from entelia_std import protocol as P
@@ -85,9 +85,7 @@ OPS = {"lookup", "list", "resolve", *ADMIN_OPS}
 
 
 def forwarded_are_outstanding(s: Any) -> bool:
-    """Every forwarded request has exactly one outstanding forward. Checked by the construction
-    tests; it reads only internal fields, so it is not declared an ``invariant`` until A4 lets a
-    type with parameters ship a descriptor with invariants (production.md A4)."""
+    """Every forwarded request has exactly one outstanding forward."""
     return {job_id(j) for j in s.work if j["status"] == "forwarded"} == \
         {k["job"] for k in s.calls if k["purpose"] == "forward"}
 
@@ -157,6 +155,10 @@ class Registry(Standard):
     @staticmethod
     def entry(s: RegistryState, name: Any) -> list | None:
         return next((e for e in s.D if e[0] == name), None) if isinstance(name, str) else None
+
+    @invariant(reads=("work", "calls"))
+    def forwards_outstanding(self, s: RegistryState) -> bool:
+        return forwarded_are_outstanding(s)
 
     @staticmethod
     def refusal(c: Any, req: dict) -> str | None:

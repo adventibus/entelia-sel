@@ -87,7 +87,17 @@ class Standard(Program[StdState]):
         """The type's initialization descriptor, or ``None`` if its initial states are not exactly
         those its parameters build (an initial predicate of its own)."""
         prog = cls()
-        if [n for n in prog._initials if n != "no_work_yet"] or [n for n in prog._invariants if n != "valid"]:
+        # An invariant that declares it reads no field a creator may set (enforced by the SDK)
+        # holds for every state built from parameters exactly when it holds for the default:
+        # those fields are the same in all of them. Any other invariant or initial predicate of its own
+        # needs INIT = (): one initial state, checked here.
+        settable = cls.init_fields() | ({"env"} if cls.uses_env else set())
+        own = [n for n in prog._invariants if n != "valid"
+               and (cls.invariant_reads(n) is None or set(cls.invariant_reads(n)) & settable)]
+        internal = [n for n in prog._invariants if n != "valid" and n not in own]
+        if internal and not all(prog.invariant_holds(n, prog.initial()) for n in internal):
+            return None
+        if [n for n in prog._initials if n != "no_work_yet"] or own:
             x = prog.initial()
             if cls.INIT != () or not prog.is_initial(x) or not prog.invariant(x):
                 return None

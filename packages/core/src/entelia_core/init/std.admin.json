@@ -5,12 +5,6 @@
     "type": "endpoint"
    },
    "type": "object"
-  },
-  "pending": {
-   "type": "object"
-  },
-  "results": {
-   "type": "object"
   }
  },
  "public": {},

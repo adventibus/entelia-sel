@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia import ABSENT, OWN, Endpoint, Idle, Keyed, handle, on_input, transition
+from entelia import ABSENT, OWN, Endpoint, Idle, Keyed, handle, invariant, on_input, transition
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
 from entelia_std.fragments import Caller, Invalid, Server
@@ -36,8 +36,7 @@ class AdminState(StdState):
 
 
 def answered_once(s: Any) -> bool:
-    """A key is never both pending and answered. Checked by the construction tests; declared an
-    ``invariant`` once A4 lets a type with parameters ship a descriptor with one (production.md A4)."""
+    """A key is never both pending and answered."""
     return not set(s.pending) & set(s.results)
 
 
@@ -53,6 +52,11 @@ class AdminUser(Standard):
     uses_env = False
     keyed = (Keyed("pending", status="status"),)
     fragments = (Server(set()), OWN, Caller, Invalid)
+    INIT = ("ends",)  # the operator's operations and answers start empty
+
+    @invariant(reads=("pending", "results"))
+    def keys_answered_once(self, s: AdminState) -> bool:
+        return answered_once(s)
 
     @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves={"pending": [(ABSENT, "queued")]})
     def take_input(self, c: Any, body: bytes) -> None:

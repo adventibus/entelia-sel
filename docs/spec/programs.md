@@ -488,16 +488,16 @@ messages counted), `Tool(effect, ops)` (§5: intake, `repeat`, and the class's i
 No program has a blanket drop: a well-formed message no rule admits stays unread (C9 P-3).
 
 Common to all: initial predicate `no_work_yet` (no work, calls or answers), invariant `valid`
-(a well-formed environment, `ctr ≥ 0`). "Checked" invariants below are checked by the
-construction tests; they become declared invariants with A4 (a type with parameters cannot yet
-ship a descriptor with invariants of its own).
+(a well-formed environment, `ctr ≥ 0`). An invariant that declares its reads
+(`@invariant(reads=…)`, enforced by the SDK) and reads no field a creator may set keeps the
+type's descriptor (sdk.md §7.5).
 
 | Program | Keyed machines (edges) and control | Observations (handlers) | Transitions | Invariants | Rest | External hypotheses |
 |---|---|---|---|---|---|---|
 | Configurator `std.configurator` | control `phase`: `idle → running → done`, `running → failing → failed`; `steps`: `ABSENT → waiting → sent → done \| failed`, `waiting → done \| failed` | `start`, `refuse_run`, `status`, `step_done`, `step_failed`, `another_failed` | `send_step`, `block`, `finish`, `finish_failed` | `sent_steps_are_outstanding` (declared; `INIT = ()`) | rests | — |
-| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `accepted → forwarded → given \| failed → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `repeat`, `query`, `forward`, `change`, `offer`, `give`, `send_consent`, `detach`, `forget_lost_members` | `forwarded_are_outstanding` (checked) | rests | — |
+| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `accepted → forwarded → given \| failed → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `repeat`, `query`, `forward`, `change`, `offer`, `give`, `send_consent`, `detach`, `forget_lost_members` | `forwards_outstanding` (reads `work`, `calls`) | rests | — |
 | Provider `std.provider` | `work[(end, key)]`: `ABSENT → accepted → ABSENT` | `take_prov` (Ok at intake) | `repeat`, `provision` | — | rests | the policy (`policies`) is configuration |
-| Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `answered_once` (checked) | released (K4) | the operator's alias credential |
+| Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `keys_answered_once` (reads `pending`, `results`; `INIT = (ends)`) | released (K4) | the operator's alias credential |
 | Session Provider `std.sessions` | `sessions[sid]`: `ABSENT → pending \| denied`, `pending → asking → created \| failed` | `take_input` (external; `A(u,c,Λ)` recorded), `end_came`, `bound`, `call_failed`, `late_reply` | `ask`, `bind`, `create_session` | `pending_exactly_in_progress` (declared; no descriptor: `configured`) | released | assertion verification (VerifiedAuth), the policy |
 | User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
 | Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |

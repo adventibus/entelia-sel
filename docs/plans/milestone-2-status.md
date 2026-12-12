@@ -548,6 +548,9 @@ graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_j
   allows one only with `INIT = ()`). The Registry's `forwarded_are_outstanding` and Admin's
   `answered_once` are therefore construction-test checks until A4 separates public initialization
   from internal state construction.
+  **Resolved (A4, first part)**: the SDK's `@invariant(reads=…)` (`entelia` `db9a71f`) declares
+  and enforces the fields an invariant reads; an invariant that reads no settable field keeps the
+  descriptor. Both are declared invariants again; Admin's descriptor now takes only `ends`.
 - A second call with the same end and key now stays unread while the first is in progress (the
   keyed machine has one entry per call), where `Std` queued it twice.
 
