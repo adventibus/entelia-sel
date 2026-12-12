@@ -40,6 +40,7 @@ from entelia import packages
 from . import policy
 
 BOOTSTRAP_TYPES = ["std.admin", "std.registry", "std.configurator"]
+SCHEMAS = ("descriptions", "overrides", "operations")  # JSON Schemas and descriptions: their "type" is not a program's
 
 
 class DefinitionError(Exception):
@@ -67,6 +68,38 @@ def _grants(v: Any) -> set[str]:
     if isinstance(v, list):
         return set().union(*(_grants(w) for w in v)) if v else set()
     return set()
+
+
+def type_description(type_: str) -> dict:
+    """What a type's package declares callers see of it (its manifest's ``description``: e.g. its
+    operations with their input schemas): ``{}`` for a type not known here or declaring none. A
+    description grants nothing (SEL8)."""
+    try:
+        pkg, _ = packages.spec(type_)
+    except packages.PackageError:
+        return {}
+    d = next((p.get("description") for p in pkg.manifest.get("programs") or [] if p.get("type") == type_), None)
+    return dict(d) if isinstance(d, dict) else {}
+
+
+def described(type_: str | None, desc: Any) -> Any:
+    """A definition's description of a service, over its type's own (the definition's keys win)."""
+    return {**type_description(type_), **desc} if isinstance(type_, str) and isinstance(desc, dict) else desc
+
+
+def session_descriptions(init: dict, services: dict) -> dict:
+    """A Session Provider's descriptions, each over the type of the service it names: a shared or
+    scoped entry's granted service, a provisioned entry's ``call.type``, a session entry's ``type``."""
+    def type_of(entry: dict) -> str | None:
+        if entry.get("kind") in ("shared", "scoped"):
+            grant = (init.get("grants") or {}).get(entry.get("grant"))
+            name = grant[len("$grant:"):] if isinstance(grant, str) and grant.startswith("$grant:") else None
+            return (services.get(name) or {}).get("type") if name else None
+        if entry.get("kind") == "provisioned":
+            return (entry.get("call") or {}).get("type")
+        return entry.get("type")
+    types = {e.get("name"): type_of(e) for e in init.get("services") or [] if isinstance(e, dict)}
+    return {n: described(types.get(n), d) for n, d in (init.get("descriptions") or {}).items()}
 
 
 def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict]:
@@ -101,6 +134,8 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
         if not isinstance(svc, dict) or not isinstance(svc.get("type"), str):
             raise DefinitionError(f"service {name!r}: no type")
         init = _params(svc.get("init") or {}, values)
+        if svc["type"] == "std.sessions" and isinstance(init.get("descriptions"), dict):
+            init = {**init, "descriptions": session_descriptions(init, services)}
         if svc["type"] == "std.provider":  # its policies' schemas, checked when configured
             for t, pol in (init.get("policies") or {}).items():
                 why = policy.malformed(pol)
@@ -115,7 +150,7 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
             raise DefinitionError(f"service {name!r} moves what it is not granted: {move}")
         req = {"op": "create", "name": name, "type": svc["type"], "init": init, "move": move}
         if "description" in svc:
-            req["desc"] = svc["description"]
+            req["desc"] = described(svc["type"], svc["description"])
         plan.append({"id": f"create:{name}", "to": "root", "req": req, "after": [f"create:{n}" for n in needs]})
         done.add(name)
         pending.remove(name)
@@ -130,8 +165,9 @@ def types(plan: list[dict]) -> list[str]:
         if isinstance(v, dict):
             if isinstance(v.get("type"), str):
                 found.append(v["type"])
-            for x in v.values():
-                walk(x)
+            for k, x in v.items():
+                if k not in SCHEMAS:
+                    walk(x)
         elif isinstance(v, list):
             for x in v:
                 walk(x)

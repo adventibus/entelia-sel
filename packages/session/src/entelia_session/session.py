@@ -299,7 +299,9 @@ class SessionProvider(Standard):
         # U is a member of R (SEL5.4): its environment is its end toward R, and its first commit
         # writes the member notice through it, which R records
         q_u = tx.spawn(UserSession, SessionState(principal=principal, session=sid, alias=f"session.{sid}",
-                                                 r=q_r, scoped=scoped, children=children, target=dict(s.target),
+                                                 r=q_r, scoped=scoped, children=children,
+                                                 target=fill(dict(s.target), principal),
+                                                 descs={n: s.descriptions[n] for n in scoped if n in s.descriptions},
                                                  env=P.endpoint_env(P.ref(q_r)), member="due"))
         tx.xfer(q_r, q_u)
         for e in [*scoped.values(), *children.values()]:
@@ -308,7 +310,7 @@ class SessionProvider(Standard):
 
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
-DELEGABLE = ("task", "respond")  # the requests a delegation may cover (its scope σ)
+DELEGABLE = ("task", "respond", "open", "message", "stop", "close")  # the requests a delegation may cover (its scope σ)
 
 
 def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
@@ -352,14 +354,27 @@ class SessionState(StdState):
     conflicts: list = []
     prompts: list = []  # {iota, question, status: pending|resolved, answer?, by?} (SEL10)
     refused: int = 0
+    descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
+    conversations: dict = {}  # id (the opening request's key) → {status: open|closing|closed, end}
+    spawned: list = []  # U's ends of the channels to the Agents it made, until each ends (closed then)
+    ending: bool = False  # an ``end`` request was admitted: nothing new is opened or sent
 
 
-def first(g: Any, status: str, op: str) -> str | None:
-    """The first request in ``status`` of operation ``op``."""
-    return next((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] == op), None)
+def first(g: Any, status: str, *ops: str) -> str | None:
+    """The first request in ``status`` of one of the operations ``ops``."""
+    return next((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] in ops), None)
 
 
 REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done")], "prompts": [("pending", "resolved")]}
+STARTS = ("task", "open")  # the requests that make an Agent
+RELAYED = ("message", "stop", "close")  # calls to an open conversation's Agent
+
+
+def reclaimable(g: Any, e: Any) -> bool:
+    """A spawn channel whose Agent has ended: both ends ours, nothing unread, no call outstanding."""
+    end = P.ep(e)
+    return g.owns(end) and g.owns(end.dual) and not len(g.view.endpoints[end]) \
+        and not len(g.view.endpoints[end.dual]) and not any(c["via"] == e for c in g.state.calls)
 
 
 class UserSession(Standard):
@@ -374,7 +389,8 @@ class UserSession(Standard):
     State = SessionState
     idle = Idle.RELEASE  # exposed: never rests (K4)
     uses_env = False
-    keyed = (Keyed("requests", status="status"), Keyed("prompts", status="status", key=lambda p: prompt_id(p["iota"])))
+    keyed = (Keyed("requests", status="status"), Keyed("prompts", status="status", key=lambda p: prompt_id(p["iota"])),
+             Keyed("conversations", status="status"))
     fragments = (Server(set()), OWN, Caller, Environment, Invalid)
 
     @staticmethod
@@ -397,8 +413,25 @@ class UserSession(Standard):
         op = value["op"]
         entry = {"op": op, "by": u, "digest": d, "out": None}
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
-        if op == "task" and isinstance(value.get("text"), str):
+        conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
+        if s.ending and op in (*STARTS, *RELAYED, "end"):
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("ended")}
+        elif op == "task" and isinstance(value.get("text"), str):
             s.requests[key] = {**entry, "text": value["text"], "status": "accepted"}
+        elif op == "open":
+            s.requests[key] = {**entry, "status": "accepted"}
+        elif op in RELAYED and conv is None:
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("unknown_conversation")}
+        elif op in RELAYED and conv["status"] != "open":
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("closed")}
+        elif op == "message" and not isinstance(value.get("text"), str):
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
+        elif op in RELAYED:
+            s.requests[key] = {**entry, "conversation": value["conversation"], "status": "accepted",
+                               **({"text": value["text"]} if op == "message" else {})}
+        elif op == "end" and u == s.principal:
+            s.ending = True
+            s.requests[key] = {**entry, "status": "accepted"}
         elif op == "respond" and prompt is not None and prompt["status"] == "pending":
             prompt.update(status="resolved", answer=value.get("answer"), by=u)
             s.requests[key] = {**entry, "prompt": value["prompt"], "status": "accepted"}
@@ -448,27 +481,27 @@ class UserSession(Standard):
             tx.send(iota, P.Respond(answer=prompt["answer"], principal=r["by"]))
 
     @transition(moves={"requests": [("accepted", "deriving"), ("accepted", "ready")]},
-                when=lambda g: g.owns(g.state.r) and first(g, "accepted", "task") is not None)
+                when=lambda g: g.owns(g.state.r) and first(g, "accepted", *STARTS) is not None)
     def derive(self, tx: Any) -> None:
         """Asks each scoped service for a new end of the same scope for the task's executor (SEL11
         W1: made by the service; the session keeps its own)."""
-        key = first(tx, "accepted", "task")
+        key = first(tx, "accepted", *STARTS)
         r = tx.state.requests[key]
         held = {n: e for n, e in tx.state.scoped.items() if tx.owns(e)}
         r.update(status="ready" if not held else "deriving", ends={}, asked=len(held))
         for name, e in held.items():
             Caller.send(tx, e, {"op": "derive"}, "derive", request=key, derive=name)
 
-    @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")]},
-                when=lambda g: g.owns(g.state.r) and first(g, "ready", "task") is not None)
+    @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")], "conversations": [(ABSENT, "open")]},
+                when=lambda g: g.owns(g.state.r) and first(g, "ready", *STARTS) is not None)
     def dispatch_task(self, tx: Any) -> None:
-        key = first(tx, "ready", "task")
+        key = first(tx, "ready", *STARTS)
         self.dispatch(tx, key, tx.state.requests[key])
 
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new executor of the target type — its environment a new end to ``R``, its tools the
         derived scoped ends — and the task, in one commit."""
-        target, given = tx.state.target["type"], tx.state.target.get("init") or {}
+        target, given = tx.state.target["type"], self.agent_init(tx.state, key, r["op"])
         tools = {n: P.ep(e) for n, e in (r.get("ends") or {}).items() if e is not None and tx.owns(P.ep(e))}
         try:  # the target's own initialization contract decides; nothing is done if it refuses
             packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),
@@ -484,5 +517,80 @@ class UserSession(Standard):
         for e in tools.values():
             tx.xfer(e, q_a)
         r.pop("asked", None)
+        tx.state.spawned.append(P.ref(q_a))
+        if r["op"] == "open":  # a conversation: open until closed; its messages are relayed
+            tx.state.conversations[key] = {"status": "open", "end": P.ref(q_a)}
+            r.update(status="done", out=P.ok({"conversation": key}))
+            return
         r["status"] = "dispatched"
         Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
+
+    @staticmethod
+    def agent_init(s: Any, key: str, op: str) -> dict:
+        """The target's initialization: the configured fields; for an Agent (a type taking
+        ``home``), its conversation's archive under the configured ``home``, the scoped services'
+        descriptions, and ``once`` for a one-shot task."""
+        given = dict(s.target.get("init") or {})
+        if "home" in given:
+            given["home"] = f"{given['home'].rstrip('/')}/conversations/{key}"
+            given["descs"] = dict(s.descs)
+            given["once"] = op == "task"
+        return given
+
+    @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")],
+                       "conversations": [("open", "closing")]},
+                when=lambda g: first(g, "accepted", *RELAYED) is not None)
+    def relay(self, tx: Any) -> None:
+        """A message, stop or close to the conversation's Agent; answered with its answer."""
+        s = tx.state
+        key = first(tx, "accepted", *RELAYED)
+        r = s.requests[key]
+        conv = s.conversations[r["conversation"]]
+        end = P.ep(conv["end"])
+        if conv["status"] != "open" or not tx.owns(end):
+            r.update(status="done", out=P.refused("closed"))
+            return
+        if r["op"] == "close":
+            conv["status"] = "closing"
+        r["status"] = "dispatched"
+        Caller.send(tx, end, {"op": r["op"], **({"text": r["text"]} if r["op"] == "message" else {})}, "conv",
+                    request=key)
+
+    @handle(P.Reply, moves={"requests": [("dispatched", "done")], "conversations": [("closing", "closed")]},
+            when=Caller.replies("conv"))
+    def conv_answered(self, c: Any, m: P.Reply) -> None:
+        s, call = c.state, Caller.take(c, m)
+        r = s.requests[call["request"]]
+        r.update(status="done", out=m.out)
+        if r["op"] == "close":
+            s.conversations[r["conversation"]]["status"] = "closed"
+
+    @transition(moves={"conversations": [("open", "closing")]},
+                when=lambda g: g.state.ending and any(v["status"] == "open" for v in g.state.conversations.values()))
+    def end_conversations(self, tx: Any) -> None:
+        """``end``: every open conversation closed (its Agent returns everything and ends)."""
+        s = tx.state
+        k = next(k for k, v in s.conversations.items() if v["status"] == "open")
+        s.conversations[k]["status"] = "closing"
+        end = P.ep(s.conversations[k]["end"])
+        if tx.owns(end):
+            Caller.send(tx, end, {"op": "close"}, "conv.end", conversation=k)
+
+    @handle(P.Reply, moves={"conversations": [("closing", "closed")]}, when=Caller.replies("conv.end"))
+    def conv_ended(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.conversations[call["conversation"]]["status"] = "closed"
+
+    @transition(moves={"requests": [("accepted", "done")]},
+                when=lambda g: first(g, "accepted", "end") is not None
+                and all(v["status"] == "closed" for v in g.state.conversations.values())
+                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values()))
+    def ended(self, tx: Any) -> None:
+        tx.state.requests[first(tx, "accepted", "end")].update(status="done", out=P.ok())
+
+    @transition(when=lambda g: any(reclaimable(g, e) for e in g.state.spawned))
+    def reclaim(self, tx: Any) -> None:
+        """An Agent that has ended returned its end of the spawn channel: the channel is closed."""
+        e = next(e for e in tx.state.spawned if reclaimable(tx, e))
+        tx.state.spawned.remove(e)
+        tx.close(P.ep(e))

@@ -56,6 +56,7 @@ is a User executor of that session and principal before using it (§3).
 | `POST /v1/sessions` with `Authorization: Bearer <user credential>` → `202 {session}` | authenticates with the IdP adapter; mints a `sessions` assertion; submits `createSession` to the `sessions` alias; writes the token file of alias `session.<id>` |
 | `GET /v1/sessions/{id}` → `{ready}` | ready once `U` is exposed and its data shows the session accepted |
 | `POST /v1/sessions/{id}/requests` `{key, op, …}` → `202` | submits `{op, key, assertion, …}` to `session.<id>`; the key is the client's (I2) |
+| — the requests `U` takes ([`agent.md`](agent.md) §8) | `task {text}` (the default op: a one-shot conversation), `open` → `{conversation}`, `message {conversation, text}`, `stop {conversation}`, `close {conversation}`, `end`, `respond`, `delegate`; each answered in the request's result |
 | `GET /v1/sessions/{id}/requests/{key}` → `{status: accepted|dispatched|done|conflict|unknown, result?}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user |
 | `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts addressed to the user, from `U`'s record: `pending`, or `resolved` with its resolution |
 | `POST /v1/sessions/{id}/prompts/{iota}` `{key, answer}` | a `respond` request to `U`; its result is the prompt's resolution (the recorded one if it was already resolved) |

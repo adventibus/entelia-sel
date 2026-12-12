@@ -145,6 +145,14 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
                     bad.append(f"J≤{i} {cre}: request {k} of {u} recorded without Allow")
                 if u != after["principal"] and not any(d == u and op in sc for d, sc in b["delegations"]):
                     bad.append(f"J≤{i} {cre}: request {k} of {u}, neither the principal nor delegated for {op}")
+            for c, conv in after.get("conversations", {}).items():  # opened only by its admitted ``open``
+                if c in b.get("conversations", {}):
+                    continue
+                r = after["requests"].get(c)
+                if r is None or r["op"] != "open" or r["status"] != "done" or r["out"] != {"ok": {"conversation": c}}:
+                    bad.append(f"J≤{i} {cre}: conversation {c} opened without its open request")
+                else:
+                    bad += _agent(s, i, cre, after, c, conv["end"])
             for d in new_del:  # I4: only by the principal's delegate request admitted in this commit
                 if not any(k not in b["requests"] and n.get("op") == "delegate" and n.get("by") == after["principal"]
                            for k, n in after["requests"].items()):
@@ -156,9 +164,21 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     """I1 and effect correspondence: the dispatch is the call for ``k`` carrying the accepted
     request, to an Agent whose environment is an end to this session's registry ``R``."""
     calls = [c for c in x["calls"] if c.get("request") == k]
-    if len(calls) != 1 or calls[0]["req"] != {"op": "task", "text": r["text"]}:
+    wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
+    if len(calls) != 1 or calls[0]["req"] != wanted:
         return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
-    agent = s.peer(calls[0]["via"])
+    if r["op"] != "task":  # a relayed request: to its own conversation's Agent
+        conv = x.get("conversations", {}).get(r.get("conversation"))
+        if conv is None or calls[0]["via"] != conv["end"]:
+            return [f"J≤{i} {cre}: {r['op']} {k} not sent to its conversation's Agent"]
+        return []
+    return _agent(s, i, cre, x, k, calls[0]["via"])
+
+
+def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[str]:
+    """The executor at the other end of ``via`` is of the target type, in this session's registry,
+    with the declared initialization."""
+    agent = s.peer(via)
     env = s.states.get(agent, ("", {}))[1].get("env") if agent in s.states else None
     reg = s.peer(x["r"]) if x["r"] else None
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
@@ -182,6 +202,9 @@ def _declared_init(s: Snapshot, i: int, agent: str, target: dict) -> list[str]:
     bad = [f"J≤{i} {agent}: initialization parameter {n!r} is not {target['type']}'s"
            for n in [*(target.get("init") or {}), "env", "tools"] if n not in params]
     for n, v in (target.get("init") or {}).items():
+        if n == "home" and isinstance(v, str) and isinstance(x.get(n), str) \
+                and x[n].startswith(v.rstrip("/") + "/conversations/"):
+            continue  # the session gives each conversation its own directory under the target's home
         if n in params and x.get(n) != v:
             bad.append(f"J≤{i} {agent}: initialization parameter {n!r} is {x.get(n)!r}, not the target's {v!r}")
     for n, e in (x.get("tools") or {}).items():
@@ -351,9 +374,11 @@ def confinement(h: list[Snapshot]) -> list[str]:
 
 
 def member_records(h: list[Snapshot]) -> list[str]:
-    """SEL-12 on this configuration (standard members keep their environment end): every recorded
-    member end ``ē`` of a registry ``r`` is owned by ``r``, and the owner of its dual ``d`` has
-    ``Endpoint(d)`` as its RegistryRef: ``parent(a) = r``."""
+    """SEL-12 on this configuration (standard members keep their environment end while they run):
+    every recorded member end ``ē`` of a registry ``r`` is owned by ``r``, and the owner of its dual
+    ``d`` has ``Endpoint(d)`` as its RegistryRef: ``parent(a) = r``. A member that ended returned
+    ``d`` to ``r`` (an Agent's Ending, C6.5): ``EnvKept`` no longer holds, so SEL-12 claims nothing,
+    and the record goes when ``r`` reads the member's ``leave`` (m2)."""
     bad = []
     for i, s in enumerate(h):
         for r, x in s.of("std.registry").items():
@@ -361,6 +386,8 @@ def member_records(h: list[Snapshot]) -> list[str]:
                 if s.owner(e) != r:
                     continue  # given up in this commit; dropped by the registry's next commit
                 d = {"chan": e["chan"], "sign": "-" if e["sign"] == "+" else "+"}
+                if s.owner(d) == r:  # the member ended and returned its environment end (xfer d d):
+                    continue  # outside SEL-12's EnvKept; its leave notice removes the record (m2)
                 a = s.peer(e)
                 env = s.states.get(a, ("", {}))[1].get("env") if a in s.states else None
                 if env != {"endpoint": d}:

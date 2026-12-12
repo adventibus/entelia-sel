@@ -12,8 +12,17 @@
   "conflicts": {
    "type": "array"
   },
+  "conversations": {
+   "type": "object"
+  },
   "delegations": {
    "type": "array"
+  },
+  "descs": {
+   "type": "object"
+  },
+  "ending": {
+   "type": "boolean"
   },
   "principal": {
    "type": "string"
@@ -46,6 +55,9 @@
   "session": {
    "type": "string"
   },
+  "spawned": {
+   "type": "array"
+  },
   "target": {
    "type": "object"
   }
@@ -55,7 +67,10 @@
   "alias": "",
   "children": {},
   "conflicts": [],
+  "conversations": {},
   "delegations": [],
+  "descs": {},
+  "ending": false,
   "env": null,
   "principal": "",
   "prompts": [],
@@ -64,6 +79,7 @@
   "requests": {},
   "scoped": {},
   "session": "",
+  "spawned": [],
   "target": {
    "type": "std.agent"
   }

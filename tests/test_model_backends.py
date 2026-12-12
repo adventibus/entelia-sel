@@ -196,7 +196,10 @@ def provisioned_models(doc: dict) -> None:
 def test_an_agent_provisions_its_own_model(deployment):
     d = deployment
     sid = d.session(ALICE)
-    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "say this back"})
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "c1", "op": "open"})[0] == 202
+    d.done(ALICE, sid, "c1")
+    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,  # a turn: the Agent stays
+                          {"key": "t1", "op": "message", "conversation": "c1", "text": "say this back"})
     assert status == 202, body
     assert "say this back" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     used = [s for s in models(d).values() if s["record"]]

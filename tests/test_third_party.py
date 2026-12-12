@@ -34,7 +34,8 @@ def test_a_third_party_tool_is_discovered_and_used(deployment):
     assert d.done(ALICE, sid, "t1")["result"]["ok"]["text"] == "acme said HELLO ACME"
     [r] = [x for _, t, x, _ in d.states() if t == "std.registry" and any(e[0] == "acme" for e in x["D"])
            and "ui" in [e[0] for e in x["D"]]]  # the session's registry
-    assert r["desc"]["acme"] == {"kind": "echo", "text": "echoes text in capitals"}
+    # the definition's description, over the type's own (its package's operations): the Agent's catalog
+    assert r["desc"]["acme"]["text"] == "echoes text in capitals" and "echo" in r["desc"]["acme"]["operations"]
 
 
 def acme_executors(d) -> dict:

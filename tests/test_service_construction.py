@@ -1,7 +1,6 @@
 """The remaining constructions (production.md A2; programs.md §17), on the program alone: Model
 (read: invoked in the reading commit, repeated from the record), MCP (the configured effect
-class), Auth (ends bound by the service; credentials under the binding) and the Agent (its
-moves, the step budget, and no automatic repeat of an uncertain call)."""
+class), Auth (ends bound by the service; credentials under the binding). The Agent: ``test_agent.py``."""
 
 from __future__ import annotations
 
@@ -10,7 +9,6 @@ from entelia import initialization
 from entelia.initialization import InitError
 from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
-from entelia_agent import MAX_TOOL_CALLS, Agent, AgentState, next_move
 from entelia_auth import Auth, AuthState
 from entelia_mcp import Mcp, McpState
 from entelia_model import Model, ModelState
@@ -108,68 +106,3 @@ def test_auth_binds_ends_only_through_admins_and_bound_ends(monkeypatch):
     assert [m.out for m in written([c], bound)] == [P.ok({"cred": "cred-alice-mcp"})]
     s2, commits = settle(Auth(), s, a=calls((2, {"op": "acquireCredential", "resource": "mcp"})))
     assert [m.out for m in written(commits, A)] == [P.refused("unbound")]  # the admin end is not bound
-
-
-# ---- Agent ------------------------------------------------------------------------------------------------
-
-RUN = {"action": "tool", "tool": "sandbox", "op": "run", "input": {"argv": ["true"]}, "id": "c1"}
-
-
-class Guard:
-    def __init__(self, s, owned=(A, B, ENV)):
-        self.state, self._owned = s, set(owned)
-
-    def owns(self, e):
-        return P.ep(e) in self._owned
-
-
-def agent(**kw) -> AgentState:
-    task = {"via": P.ref(A), "key": 1, "req": {"op": "task", "text": "t"}}
-    base = {"env": P.endpoint_env(P.ref(ENV)), "task": task, "transcript": [{"role": "user", "text": "t"}],
-            "tools": {"model": B, "sandbox": B}}
-    return AgentState(**{**base, **kw})
-
-
-def test_agent_moves():
-    assert next_move(Guard(AgentState())) is None  # no task
-    assert next_move(Guard(agent(tools={}))) == "lookup"  # its Model first
-    assert next_move(Guard(agent(tools={}), owned=())) is None  # no environment end: waits
-    assert next_move(Guard(agent())) == "infer"
-    assert next_move(Guard(agent(action=RUN))) == "call_tool"
-    assert next_move(Guard(agent(action={**RUN, "tool": "mcp"}))) == "lookup"
-    assert next_move(Guard(agent(action={**RUN, "op": None}))) == "give_up"
-    assert next_move(Guard(agent(action={"action": "final", "text": "x"}))) == "finish"
-    assert next_move(Guard(agent(action=RUN, waiting="tool"))) is None
-
-
-def step_of(s: AgentState):
-    view = View(Agent().typed_state(s), {A: Payload([]), B: Payload([]), ENV: Payload([])})
-    return translate(Agent(), view, x=7, n=1, trace=True)
-
-
-UNCERTAIN_RUN = {"role": "tool", "tool": "sandbox", "op": "run", "req": {"argv": ["true"], "op": "run"},
-                 "out": P.UNCERTAIN, "id": "c0"}
-
-
-def test_agent_does_not_repeat_an_uncertain_call_and_reports_it():
-    s = agent(action=RUN, transcript=[{"role": "user", "text": "t"}, UNCERTAIN_RUN])
-    assert next_move(Guard(s)) == "decline"
-    c = step_of(s)
-    x = c.states[-1]
-    assert not written([c], B, P.Call)  # no call made
-    assert x.transcript[-1]["out"] == P.refused("uncertain_not_repeated") and x.action is None
-    other = agent(action={**RUN, "input": {"argv": ["false"]}}, transcript=[{"role": "user", "text": "t"}, UNCERTAIN_RUN])
-    assert next_move(Guard(other)) == "call_tool"  # another call is the Model's to make
-    done = step_of(agent(action={"action": "final", "text": "lines: ?"},
-                         transcript=[{"role": "user", "text": "t"}, UNCERTAIN_RUN]))
-    [reply] = written([done], A)
-    assert reply.out == P.ok({"text": "lines: ?", "uncertain": [{"tool": "sandbox", "req": UNCERTAIN_RUN["req"]}]})
-
-
-def test_agent_stops_after_its_tool_call_budget():
-    steps = [{"role": "tool", "tool": "sandbox", "op": "run", "req": {"op": "run", "n": i}, "out": P.ok(), "id": f"c{i}"}
-             for i in range(MAX_TOOL_CALLS)]
-    s = agent(action=RUN, transcript=[{"role": "user", "text": "t"}, *steps])
-    assert next_move(Guard(s)) == "give_up"
-    x = step_of(s).states[-1]
-    assert x.action == {"action": "final", "text": f"stopped after {MAX_TOOL_CALLS} tool calls"}

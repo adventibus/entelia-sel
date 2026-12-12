@@ -4,7 +4,15 @@ metadata: {name: acme/echo, version: 0.1.0}
 compatibility: {api: v1, sdk: ">=0.1"}
 interop: {sel: v1}
 programs:
-  - {type: acme.echo, entrypoint: "acme_echo:Echo", init: init/acme.echo.json}
+  - type: acme.echo
+    entrypoint: "acme_echo:Echo"
+    init: init/acme.echo.json
+    description:
+      kind: echo
+      operations:
+        echo:
+          description: Echo the text back.
+          input_schema: {type: object, required: [text], properties: {text: {type: string}}}
 provides: [echo/v1]
 requires: []
 permissions: []

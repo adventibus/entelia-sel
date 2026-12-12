@@ -1,7 +1,9 @@
 # The General Agent: construction (production.md B0)
 
-Status: **for approval**. B1–B5 implement this document and nothing else; a change found necessary
-while implementing comes back here first.
+Status: **approved 2026-12-12, implemented (B1–B5)** in `packages/agent` (`__init__.py`: state,
+base graph, invariants; `subgraphs.py`: the fragments; `harness.py`: the pure harness) and
+`packages/session` (U's conversations). Where implementing changed the approved text, the change
+and its reason are marked **(as built)**.
 
 `std.agent` is a Standard Program `P = (S, D, Init, T, H)` (Core C9) meeting SEL13 (A1–A3) and
 SEL14 (purity). This document is its construction: control, durable data, initial states,
@@ -29,7 +31,7 @@ everything here is SEL's implementation choice.
 |---|---|---|
 | Follow-up | user → `U` → Agent `message` | queued in the Agent's inbox; served in arrival order, one turn at a time (§5.2) |
 | Stop task | user → `U` → Agent `stop` | the current turn ends: no new tool call, no new inference; outstanding calls are still observed (late replies recorded, not acted on); queued follow-ups stay; the Agent stays |
-| Close conversation | user → `U` → Agent `close` | the current turn is stopped, queued follow-ups refused `closed`, outstanding calls drained, the Agent leaves its registry, returns its ends to `U` and terminates |
+| Close conversation | user → `U` → Agent `close` | the current turn is stopped, queued follow-ups refused `closed`, outstanding calls drained, the Agent writes its leave notice, returns every end to the owner of its dual and terminates (§5.8) |
 | End session | user → `U` `end` | `U` refuses new requests, closes every conversation, and records the session ended when every Agent has terminated |
 | Worker restart | the Engine (a new right) | nothing: every fact is committed; any Worker continues from committed state (A1, P-7) |
 | App shutdown | the deployment | nothing logical: Workers stop, rights end by lease; the conversation is the committed Agent and its archive |
@@ -48,6 +50,7 @@ the answer. Subagents use it.
 | `model_source` | `{mode: service, name}` or `{mode: provision, provider, def}` (SEL16) |
 | `home` | the Workspace directory of this conversation (transcript archive), inside the workspace scope |
 | `skills` | the Workspace directory of the principal's skills (`<skill>/SKILL.md`) |
+| `descs` | the descriptions of the ends in `tools` (the session's scoped services, from the Session Provider through `U`) |
 | `limits` | `turn_tool_calls` (32), `parallel_calls` (4), `context_chars` (24 000), `keep_chars` (8 000), `result_chars` (4 000), `subagents` (2), `depth` (1) |
 | `once` | `true` for a one-shot task: the Agent closes after its first answer |
 
@@ -57,11 +60,11 @@ the SEL fields (`ctr`, `calls`, `work`, `member`, `answers`, `strays`), and per 
 | Subgraph | Fields |
 |---|---|
 | Environment | `member` (SEL5.4), `ready` steps: which required ends are held |
-| Discovery | `catalog` `{tool name → {service, op, description, input_schema}}`, `services` `{name → description}`, `skill_index` `[{name, description, path}]`, `disc` (status) |
-| Conversation | `inbox` `[{via, key, req, seq, status}]`, `turn` `{msg, steps, stopped}` or none, `closing` status, `next_seq` |
-| Context | `events` `[{seq, kind, …, arch}]` (the recent window), `summary`, `summary_through`, `archived_through` |
+| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
+| Conversation | `inbox` `[{id, via, key, req, st}]` (keyed), `turn` `{msg, seq, calls, stopped, end}` or none, `closing`, `closer` |
+| Context | `events` `[{seq, kind, …, arch}]` (keyed by `seq`, the recent window), `next_seq`, `summary`, `summary_through`, `archived_through`, `compact_failed` |
 | Reasoning | the outstanding inference is a `calls` entry of purpose `reasoning.infer` |
-| Invocation | `invocations` `{id → {tool, service, op, input, status, out?}}`, `creds` `{resource → ι}` |
+| Invocation | `invocations` `{id → {st, cid, turn, service, req, mcp}}` (keyed; only live ones: a result leaves the record and enters `events`), `next_inv`, `creds` `{service → credential reference}` |
 | Delegation | `subagents` `{id → {status, task, end?, out?}}` |
 | Recovery | `uncertain` `[{service, op, input}]` of the current conversation |
 
@@ -88,7 +91,10 @@ Initializing → Idle | Closing        Idle → Working | Closing
 Working → Idle | Closing             Closing → (terminate)
 ```
 
-`InitReady = EnvAccepted ∧ owns(workspace) ∧ owns(model) ∧ disc = done`. A message may arrive in
+`InitReady = member = sent ∧ model ∈ tools ∧ fin(list) ∧ ∀ MCP service: fin(mcp:svc) ∧ (skills = "" ∨
+fin(skills) ∧ ∀ skill: fin(skill:k))`, from state alone (so the projection is a function of the
+state). **(as built)** the workspace is not required: without it the Agent has no archive and no
+skills (a subagent receives its workspace with its task, after initialization). A message may arrive in
 `Initializing`; it is queued and served after. A turn starts only in `Idle` (so never before
 `InitReady`), ends in `Idle`, and `Closing` is entered from any phase and never left.
 
@@ -140,13 +146,16 @@ operations (C9).
      `name`, `description` into `skill_index` (the body is not read: progressive disclosure).
 - **Catalog:** the Model's tool definitions are built from it alone: one tool per
   `(service, operation)` of a description's `operations` (name `<service>__<op>`, its
-  `description`, `input_schema`), one per MCP tool (`mcp__<tool>`, invoked as `invoke {operation,
-  input, cred}`), plus the Agent's own `skill__load {name}` and, with `depth > 0` and an `agents`
+  `description`, `input_schema`), one per MCP tool (`<service>__<tool>` **(as built)**: two MCP
+  services may list the same tool name; invoked as `invoke {operation, input, cred}`), plus the Agent's own `skill__load {name}` and, with `depth > 0` and an `agents`
   provider, `agent__delegate {task, tools, prefix}`. No tool name is in the Agent's code except its
   own.
-- **Descriptions come from packages:** a package declares its types' `operations` in its manifest;
-  the definition loader puts them in the description it registers (an operator step, outside the
-  Engine). A description grants nothing (SEL8): the service checks scope and input on every call.
+- **Descriptions come from packages:** a package declares its types' `description` (with
+  `operations` and their `input_schema`, or `interface: mcp`) in its manifest; the definition
+  loader (`entelia_core.definitions.described`) puts it under the definition's own description,
+  for Root's entries and for a Session Provider's `descriptions` (each name resolved to its
+  service's type). The scoped services' descriptions go from the Session Provider to `U` and with
+  each Agent's initialization (`descs`): scoped ends are not in `R`. A description grants nothing (SEL8): the service checks scope and input on every call.
 - **Failure:** a refused `list` or `read` leaves that part out (recorded in `disc_errors`); Discovery
   still ends. Rediscovery: `refresh` at the start of a turn when the turn's message asks for it is
   not provided (out of scope; a new conversation sees new services).
@@ -211,34 +220,43 @@ operations (C9).
 
 - **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's tool names,
   `prefix` inside the parent's workspace scope).
-- **Steps** (purposes `dlg.*`): provision `std.agent` from the `agents` provider in `R` with
-  `{model_source, limits: {…, depth: depth − 1}, once: true}`; `narrow` the parent's workspace to
-  `prefix` (`r` or `rw` as the parent holds) for the child; `dup` across `env` an end to `R` and
-  deliver it as the child's environment (SEL6 `deliver`); transfer the narrowed workspace end and
-  each requested tool end the parent may give (its own scoped ends are kept: the child gets
-  derived ones, `derive`), then `task {task}` to the child. The child's answer is the tool result.
+- **Steps** (purposes `dlg.*`): provision `std.agent` from the provider whose description is
+  `kind: agents` with `{model_source, limits: {…, depth: depth − 1}, once: true}`; `narrow` the
+  parent's workspace to `prefix` (`r`, or `rw` with `write`) for the child; then one commit: `dup`
+  across `env` an end to `R` delivered as the child's environment (C6.1, `env` through the handover
+  end), the narrowed workspace end transferred, and `task {text, tools: {workspace}, descs, allow}`.
+  The child's answer is the tool result. **(as built)** the child gets the registry and the
+  narrowed workspace only (no Auth end: its MCP calls carry no credential; no archive, `home` is
+  empty); `allow` limits its catalog to the tools the parent named.
 - **Authority:** the child holds only what was transferred to it and what its registry gives;
   never the parent's ends themselves. At most `limits.subagents` at once; `depth = 0` has no
   delegate tool.
-- **Failure:** any refused step → the tool result `refused(<step>)`, ends obtained so far returned
-  to the provider's handover end or kept and listed. Stop: running subagents get `stop`; Close:
-  `close`.
+- **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing →
+  the tool result, and the child (already made) is told to `close`. Stop: running subagents get
+  `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are
+  the parent's and the parent closes it (only when nothing is unread on either, so a call the child
+  never read is read back and dropped first).
 
 ### 5.8 Ending (B5)
 
 - **Entry:** `close` admitted, or `once` and the first turn answered.
-- **Control:** `closing: stopping → draining → leaving → returning`.
-  - `stopping`: the turn stopped; queued messages answered `refused(closed)`; subagents told to
-    close.
-  - `draining`: waits until no call is outstanding (replies observed or the service's answers
-    received); nothing is sent but archive writes of the remaining events.
-  - `leaving`: a `leave` call to `R` through `env` (SEL5.4); its ok answer means `R` no longer
-    records the Agent as a member.
-  - `returning`: one commit transfers every end the Agent owns to `U` over the end the conversation
-    was opened through (that end last, over itself), answers `close`, and terminates (`term`,
-    owning nothing, SEL16).
-- **`U`'s side:** it closes channels whose two ends it now owns and records the conversation
-  `closed`.
+- **Control (as built):** `closing: stopping → draining → ended`.
+  - `stopping`: the turn stopped (answered `closed`); queued messages answered `refused(closed)`;
+    running subagents told to close.
+  - `draining`: waits until no call is outstanding, no answer queued, no invocation or subagent
+    left and every event archived; archive writes still go.
+  - one commit: the `close` answered, the `leave` notice written through `env` (SEL5.4; R removes
+    the member record when it reads it, (m2)), and **every end returned to the owner of its dual**
+    (`xfer e e`, Core C6.5's leaf-child ending): the Agent owns nothing → `ended`.
+  - `term`, which needs an activation's first commit from a closed view (worker.md §7): the SDK
+    drops it from the returning activation, and the next activation commits it.
+  **(as built)** the approved text returned every end to `U` and used an answered `leave` call. `term`
+  cannot follow the returns in one activation, and an end can only be closed by the owner of both:
+  returning each end to its own peer is the Formal ending, and leaves nothing for `U` to hold.
+- **`U`'s side:** the close answer records the conversation `closed`; when the Agent's end of the
+  spawn channel comes back, `U` owns both ends and closes the channel (`reclaim`).
+- **Known limit:** a registry or service that gets its peer end back now owns both ends of that
+  channel and does not close it yet (one channel per ended Agent and per service it held).
 
 ### 5.9 Recovery
 
@@ -253,19 +271,23 @@ operations (C9).
 
 ## 6. Invariants (declared, `@invariant(reads=…)`, checked at every commit)
 
-1. **One turn:** `turn` set ⇔ exactly one `inbox` entry `active`, and it is the turn's message.
-2. **Calls by purpose:** every outstanding call has a purpose of this document; at most one
+Each reads internal fields only, so the type still ships an initialization descriptor.
+
+1. `one_turn`: `turn` set ⇔ exactly one `inbox` entry `active`, and it is the turn's message.
+2. `calls_by_purpose`: every outstanding call has a purpose of this document; at most one
    `reasoning.infer` and one `ctx.summarize`; an invocation is `sent` ⇔ a `tool.invoke` call for it
    is outstanding.
-3. **No inference before readiness:** a `reasoning.infer` call ⇒ `InitReady`.
-4. **No new work after Stop:** a stopped turn has no `pending` invocation and no `reasoning.infer`
-   call made after the stop.
-5. **Archive before discard:** `summary_through ≤ archived_through`, and every seq up to
-   `summary_through` is out of `events`.
-6. **Rounds kept whole:** every tool-result event in `events` has its call event in `events`.
-7. **Bounds:** `len(events)` chars ≤ `2 · context_chars + result_chars`; subagents running ≤
-   `limits.subagents`.
-8. **Closing is final:** `closing` set ⇒ no `queued` inbox entry and no turn started after it.
+3. `no_inference_before_discovery`: a `reasoning.infer` call ⇒ the registry's listing is done.
+4. `nothing_new_after_stop`: a stopped turn has no `pending` or `cred` invocation.
+5. `archived_before_discarded`: `summary_through ≤ archived_through`, and every event in the
+   window is after `summary_through`.
+6. `rounds_whole`: every tool result in the window has its call in the window.
+7. `closing_is_final`: past `stopping`, no message is queued.
+
+By construction (not a declared invariant, since it reads the `limits` parameter): the window is
+compacted past `context_chars`, and a turn ends `the context is full` past twice that.
+Keyed machines (`inbox`, `invocations`, `subagents`, `boot`, `events`) have every rule's edges
+declared and checked; the base graph is checked as a projection at every rule (P-2).
 
 ## 7. Purity, observation, authority
 
@@ -278,24 +300,28 @@ operations (C9).
 
 ## 8. `U` (the User executor) changes (B5)
 
-`U`'s ingress gains `open {conversation?}`, `message {conversation, text}`, `stop {conversation}`,
+`U`'s ingress gains `open`, `message {conversation, text}`, `stop {conversation}`,
 `close {conversation}` and `end`, each a keyed request (I0–I4 unchanged; the delegable scope adds
-`message`, `stop`). `conversations[cid].status`: `ABSENT → opening → open → closing → closed`.
-`open` derives the scoped ends and spawns the Agent with `home =
-<workspace scope>/.entelia/conversations/<cid>`; `message`, `stop` and `close` are calls to that
-Agent, each answered into the request. `task` stays: `open` with `once`. The User API (D) adds the
-conversation endpoints over these requests.
+`open`, `message`, `stop`, `close`). A conversation's id is its `open` request's key.
+`conversations[cid].status`: `ABSENT → open → closing → closed`. `open` derives the scoped ends and
+spawns the Agent with `home = <target home>/conversations/<cid>` (the target's `{principal}` filled
+in by the Session Provider), `descs`, `once = false`; it is answered `ok {conversation}`.
+`message`, `stop` and `close` are relayed to that Agent (`relay`) and answered with its answer.
+`task` is a one-shot conversation (`once = true`). `end` closes every open conversation, then
+refuses everything new (`ended`). The User API carries these as ordinary requests
+(`POST /v1/sessions/{id}/requests {key, op, …}`); dedicated endpoints are D's.
 
 ## 9. Verification (what B's tests show)
 
-Graph conformance and refinement (SDK P-2, every commit); the declared invariants; reordered and
-duplicated replies; no inference before `InitReady`; follow-ups during a turn; Stop with calls
-outstanding (late replies); Close draining and terminating owning nothing; recovery at every commit
-boundary (a Worker killed after each commit of a full conversation, the conversation completing
-the same); compaction with archive acknowledgement; a refused archive write; parallel calls
-answered out of order; an `uncertain` call not repeated; a subagent holding only what it was
-given; purity (no input rule); the conformance checkers on every end-to-end history. The scripted
-Model plays the reference backend; C replaces it without changing this construction.
+| Test | Shows |
+|---|---|
+| `tests/test_agent.py` (program alone: real SDK commits, `check` on every one) | the member notice first; discovery from descriptions, MCP listing and skills' front matter; no inference before readiness; parallel calls answered in any order; MCP credentials by reference; follow-ups queued; Stop with a call outstanding (late reply recorded); uncertain effects declined and reported; the turn budget; compaction archive-before-discard, its own commits; a refused archive keeps events; Close draining, returning every end (`xfer e e`), `term` only at a fresh activation; one-shot tasks; a missing Model; a subagent's narrowed workspace and its channel closed; skills loaded on demand |
+| `tests/test_conversations.py` (a deployment, the User API) | one Agent across turns with its context; Stop during a held inference; Close: the Agent ends, U closes the channel; the transcript archive; `end` |
+| `tests/test_e2e.py`, `test_agent_recovery.py`, `test_packages.py`, `test_third_party.py` | the earlier guarantees on the new Agent: every service, Worker loss at each boundary, nonrepeatable runs, restores, third-party tools discovered from their package's description |
+| `tests/test_real_model.py` (opt-in) | `openai/gpt-oss-20b` through OpenRouter (`openai-compatible` driver): it uses `sandbox__run` and `workspace__read` from the discovered catalog and keeps the conversation; the Agent is unchanged from the scripted runs |
+
+Every deployment history is checked by the oracle and by the SEL contract checkers, which now
+include the conversation requests (`ingress`).
 
 ## 10. Out of scope here
 

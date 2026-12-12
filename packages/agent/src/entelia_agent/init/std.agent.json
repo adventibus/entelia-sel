@@ -1,14 +1,7 @@
 {
  "params": {
-  "action": {
-   "anyOf": [
-    {
-     "type": "object"
-    },
-    {
-     "type": "null"
-    }
-   ]
+  "descs": {
+   "type": "object"
   },
   "env": {
    "anyOf": [
@@ -48,41 +41,70 @@
     }
    ]
   },
+  "home": {
+   "type": "string"
+  },
+  "limits": {
+   "type": "object"
+  },
   "model_source": {
    "type": "object"
   },
-  "result": {},
-  "task": {
-   "anyOf": [
-    {
-     "type": "object"
-    },
-    {
-     "type": "null"
-    }
-   ]
+  "once": {
+   "type": "boolean"
+  },
+  "skills": {
+   "type": "string"
   },
   "tools": {
    "additionalProperties": {
     "type": "endpoint"
    },
    "type": "object"
-  },
-  "transcript": {
-   "type": "array"
-  },
-  "waiting": {
-   "anyOf": [
-    {
-     "type": "string"
-    },
-    {
-     "type": "null"
-    }
-   ]
   }
  },
  "public": {
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "context_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "depth": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "keep_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "parallel_calls": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "result_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "subagents": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "turn_tool_calls": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  },
   "model_source": {
    "oneOf": [
     {
@@ -124,20 +146,23 @@
      "type": "object"
     }
    ]
+  },
+  "once": {
+   "type": "boolean"
   }
  },
  "state": {
-  "action": null,
+  "descs": {},
   "env": null,
+  "home": "",
+  "limits": {},
   "model_source": {
    "mode": "service",
    "name": "model"
   },
-  "result": null,
-  "task": null,
-  "tools": {},
-  "transcript": [],
-  "waiting": null
+  "once": false,
+  "skills": "",
+  "tools": {}
  },
  "type": "std.agent"
 }

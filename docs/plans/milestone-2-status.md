@@ -592,3 +592,30 @@ graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_j
   with at most 4 GB (notes/2026-12-12-oom-incident.md).
 
 Next: report step A; B0 needs approval before B1.
+
+### 2026-12-12 — B: the General Agent (B0 approved; B1–B5 implemented)
+
+- **B0** [`docs/spec/agent.md`](../spec/agent.md): approved; the implementation's changes are marked
+  "(as built)" there (Ending returns each end to its own peer and `term`s in a fresh activation;
+  the workspace is optional for readiness; MCP tools as `<service>__<tool>`; subagents get the
+  registry and a narrowed workspace only).
+- **The Agent** (`packages/agent`): subgraphs as SDK fragments (Discovery, Conversation, Context,
+  Invocation, Delegation, Reasoning, Ending), a base-graph projection checked at every rule, five
+  keyed machines, seven declared invariants; the harness pure (`harness.py`).
+- **B1/B2/B4** initialization as a graph: member notice, Model (service or provisioned), the
+  registry's listing, each MCP server's tools, skills by front matter (bodies on `skill__load`);
+  tools only from descriptions, which packages declare in their manifests and the definition loader
+  registers; several calls outstanding (`parallel_calls`), MCP credentials by reference.
+- **B3** transcript archived per event in the Workspace; the window compacted by the Model in its
+  own commits, an event removed only once archived and acknowledged.
+- **B5** conversations in `U` (`open`, `message`, `stop`, `close`, `end`; `task` one-shot): follow-ups
+  queued, Stop ends the turn at once (late replies recorded), Close drains and ends the Agent owning
+  nothing; subagents from a `kind: agents` provider; limits.
+- **Checks:** SEL suite 114 passed, 22 histories conform (oracle) and the SEL contract checkers
+  (extended: conversations in `ingress`; SEL-12 under `EnvKept`). **Real model:**
+  `tests/test_real_model.py` (opt-in, `ENTELIA_REAL_MODEL=1`, `OPENROUTER_KEY`) passed with
+  `openai/gpt-oss-20b` through OpenRouter: `sandbox__run` then `workspace__read` from the discovered
+  catalog, the second turn answered from the conversation's context.
+- **Open:** a registry or service that gets an ended Agent's end back keeps both ends of that
+  channel (not yet closed); subagents get no Auth end; dedicated User API endpoints for
+  conversations are D's.

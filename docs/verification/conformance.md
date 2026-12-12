@@ -29,7 +29,7 @@ violation.
 | SEL-4 | call correspondence | enforced | its hypotheses (C1)–(C3) are SEL3 and T0–T3 above |
 | SEL5.2, SEL-14 | registry admin authority; registry-side ends | enforced | admin ops refused unless through `admins` (`Server` intake); `forwards_outstanding` invariant; AdminInitial in `table_granted` |
 | SEL5.3, SEL-11 | resolution (a)–(e): bounded forwarding, local refusal, attenuation with provenance, nearest binding | trusted implementation assumption | `registry.py` `query`/`forward`; `test_registry.py`, `test_core_construction.py` |
-| SEL5.4, SEL-12 | member record grounding and soundness | enforced | `member_records`, `registered_members` |
+| SEL5.4, SEL-12 | member record grounding and soundness | enforced (under `EnvKept`: a member that ended and returned its environment end to the registry is outside SEL-12's hypotheses until the registry reads its `leave`, (m2)) | `member_records`, `registered_members` |
 | SEL5.5, SEL-13 | member migration | trusted implementation assumption | `registry.py` `offer`/`give`/`send_consent`/`detach`; construction tests |
 | SEL5.6, SEL-A | acyclicity (optional) | enforced on this configuration | `acyclic` |
 | SEL6, SEL-9 | configured provisioning: `Ok`, linked initialization, handover, one child per request | enforced (`Ok`, linkage); trusted (once per request) | `entelia_core.policy` refuses at intake (fail-closed schema); keyed `work`; `test_provisioning.py` |
@@ -37,7 +37,7 @@ violation.
 | SEL7.2 | `U` a member of `R` | enforced | `U` is spawned with `R` as its environment and sends its member notice; `table_granted`, `registered_members` |
 | SEL7.2 | a failed construction records the ends it leaves | enforced | `sessions[sid].left`; `table_granted` |
 | SEL7.2 (C3.7) | the decision `A(u, c, Λ)` still holds at the spawn | external hypothesis | the decision is taken once, at intake, and recorded; that the policy did not withdraw it meanwhile is the policy's |
-| SEL7.3 I0–I4, SEL-15, SEL-16, SEL-2 for `U` | keyed ingress, delegations, at most one dispatch, dispatch grounded in acceptance | enforced | `ingress` |
+| SEL7.3 I0–I4, SEL-15, SEL-16, SEL-2 for `U` | keyed ingress, delegations, at most one dispatch, dispatch grounded in acceptance; a conversation opened only by its admitted `open`, each relayed `message`/`stop`/`close` one call to that conversation's Agent | enforced | `ingress` |
 | SEL7.3 | VerifiedAuth: the assertion verified before admission | trusted implementation assumption | the assertion is never committed (by design), so no checker can see it; `session.admitted`; negative end-to-end tests |
 | SEL7.3 | dispatch target checked by its initialization contract | enforced | the session refuses a target whose descriptor refuses the parameters (`bad_target`); `_declared_init` |
 | SEL8, SEL-7 | descriptions and listing | enforced (descriptions at creation); trusted (listing) | `table_granted`; `registry.py` `list` |
@@ -47,7 +47,7 @@ violation.
 | SEL11 W0–W3, SEL-6 | Workspace scopes: entries kept, narrowing only, committed results within scope | trusted implementation assumption (W0–W3); enforced per session (scope prefixes) | `workspace.py`; `confinement` checks every scope reachable from a session is under the principal's prefix |
 | SEL-6, SEL-8 (actual effects) | operations and credentials within scope | external hypotheses `H_scope`, `H_W`, `H_K`, `H_S` | backends |
 | SEL12 | attachment and Sandbox | external hypotheses `H_K`, `H_S`; H_NR (§2) | — |
-| SEL13 A1–A3, SEL-5, SEL-10 | Agent work state and resumption from committed state | enforced (declared graph); trusted (`F_A` correspondence) | `declared_contracts`; `test_agent_recovery.py`, `test_service_construction.py` |
+| SEL13 A1–A3, SEL-5, SEL-10 | Agent work state and resumption from committed state | enforced (keyed graphs, write scopes, the base-graph projection and seven invariants at every rule, [`agent.md`](../spec/agent.md) §6); trusted (`F_A` correspondence) | `declared_contracts`; `test_agent.py`, `test_agent_recovery.py`, `test_conversations.py` |
 | SEL14 Pu1 | the pure Agent takes no external input | enforced | `std.agent` declares no input rule (`takes_input` is false) |
 | SEL14, SEL-19 | purity on the journal; attribution to services | external hypotheses `H_pure`, `H_svc` | — |
 | SEL15, SEL-20 | description soundness for ok-results; MCP adapter | external hypotheses `H_ops`, `H_MCP` | — |

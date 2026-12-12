@@ -33,6 +33,16 @@ services:
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}"}
     description: {kind: mcp}
+  agents:  # subagents: one-shot Agents a session's Agent asks for (docs/spec/agent.md §5.7)
+    type: std.provider
+    init:
+      policies:
+        std.agent:
+          init: {}
+          overrides:
+            model_source: {type: object}
+            limits: {type: object}
+            once: {type: boolean}
   auth:  # its admin end moves to the Session Provider
     type: std.auth
     init: {admins: ["$self"]}
@@ -40,11 +50,12 @@ services:
     type: std.sessions
     init:
       grants: {model: "$grant:model", workspace: "$grant:workspace", sandbox: "$grant:sandbox",
-               mcp: "$grant:mcp", auth: "$grant:auth"}
+               mcp: "$grant:mcp", auth: "$grant:auth", agents: "$grant:agents"}
       # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
       services:
         - {name: model, kind: shared, grant: model}
         - {name: mcp, kind: shared, grant: mcp}
+        - {name: agents, kind: shared, grant: agents}
         - name: workspace  # the principal's own scope, held by the User executor
           kind: scoped
           grant: workspace
@@ -59,6 +70,9 @@ services:
           call: {op: prov, type: std.sandbox, def: {}}
           bind: {op: bind, field: ws, grant: workspace, call: {op: narrow, prefix: "/users/{principal}", mode: rw}}
         - {name: ui, kind: session, type: std.ui}
-      descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction}}
-      target: {type: std.agent}
+      # each over its type's own description (its package's operations), filled in by the loader
+      descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
+                     workspace: {kind: workspace}, agents: {kind: agents}}
+      # one Agent per conversation; its transcript archive and the principal's skills in the workspace
+      target: {type: std.agent, init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}}
     move: [workspace, auth]

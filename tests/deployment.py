@@ -41,10 +41,11 @@ DEFINITIONS = HERE.parent / "definitions"
 
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
-SESSION = ["session:task", "session:respond"]
+SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close",
+           "session:end"]
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
-              "use:acme", "credential:mcp", *SESSION, "session:delegate"],
+              "use:acme", "use:agents", "credential:mcp", *SESSION, "session:delegate"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
     "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
 }}
@@ -221,7 +222,8 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "ws" / "users" / "bob").mkdir(parents=True)
     (d / "ws" / "users" / "alice" / "notes" / "plan.md").write_text(PLAN)
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
-    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token"}))
+    real = {"openrouter": os.environ["OPENROUTER_KEY"]} if os.environ.get("OPENROUTER_KEY") else {}  # test_real_model
+    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token", **real}))
     inference = {name: fake_inference.serve(name) for name in ("inference-a", "inference-b")}
     (d / "users.json").write_text(json.dumps(USERS))
     spec: dict = {}  # the definition's defaults: model summarize, storage users, MCP server tools
@@ -237,7 +239,8 @@ def deployment(request, start_server, tmp_path: Path):
         "model_scripts": ["fixtures.model_scripts"],
         "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
-                           "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"}},
+                           "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
+                           "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "backends": {"sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"}}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
@@ -259,7 +262,17 @@ def deployment(request, start_server, tmp_path: Path):
         definition = d / "definition.yaml"
         definition.write_text(yaml.safe_dump(doc))
         spec.update(marker.args[1] if len(marker.args) > 1 else {})
-    configure(server, dep.admin_token, load(definition, spec))
+    # the operator compiles the definition where every package it names is known, the third party's
+    # by its metadata (its manifest's description and operations go into the registered descriptions)
+    known, os.environ["ENTELIA_CATALOG"] = os.environ.get("ENTELIA_CATALOG"), str(catalog)
+    try:
+        plan = load(definition, spec)
+    finally:
+        if known is None:
+            os.environ.pop("ENTELIA_CATALOG")
+        else:
+            os.environ["ENTELIA_CATALOG"] = known
+    configure(server, dep.admin_token, plan)
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

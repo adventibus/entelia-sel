@@ -4,7 +4,17 @@ metadata: {name: entelia/sandbox, version: 0.1.0}
 compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
 interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.sandbox, entrypoint: "entelia_sandbox:Sandbox", init: init/std.sandbox.json}
+  - type: std.sandbox
+    entrypoint: "entelia_sandbox:Sandbox"
+    init: init/std.sandbox.json
+    description:
+      kind: sandbox
+      operations:
+        run:
+          description: >-
+            Run a command (argv, no shell) in an isolated sandbox over your workspace; `dir` is the
+            working directory, an absolute workspace path. Nonrepeatable: an uncertain run is not retried.
+          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
 provides: [sandbox/v1]
 requires: [workspace/v1]
 permissions: [execution]  # requested, not granted

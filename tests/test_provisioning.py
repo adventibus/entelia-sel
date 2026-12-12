@@ -112,7 +112,7 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     g = result("p1")["ok"]["ep"]
     h = {"chan": g["chan"], "sign": "-"}
     assert x["env"] == {"pending": h} and s.owner(h) == agent  # InitLinked: the actual handover end
-    call("t1", "p1", {"op": "task", "text": "hello"})
+    call("t1", "p1", {"op": "message", "text": "hello"})  # a conversation's turn: the Agent stays
     # C6.1 E3 inheritance: the administrator delivers an end to Root; the Agent accepts it and
     # writes a member notice; Root records the member (SEL5.4 (i))
     submit({"op": "deliver", "key": "d1", "to": "p1", "registry": "root"})

@@ -96,7 +96,12 @@ def test_session_task_with_every_service(deployment):
     members = checks.sessions(final)
     kinds = {(p, final.states[c][0]) for c, p in members.items()}
     for p in ("alice", "bob"):
-        assert {(p, "std.session"), (p, "std.registry"), (p, "std.ui"), (p, "std.agent")} <= kinds, kinds
+        assert {(p, "std.session"), (p, "std.registry"), (p, "std.ui")} <= kinds, kinds
+    # a one-shot task's Agent ended after answering (production.md B: owning nothing, by term);
+    # its transcript is in Alice's workspace, one file per event
+    assert not any(t == "std.agent" for _, t, _, _ in d.states()), "an Agent outlived its task"
+    events = transcript(d, "alice", "t1")
+    assert [e["kind"] for e in events][0] == "user" and events[-1]["kind"] == "answer"
 
     # H_cred: no secret in the journal, the committed data, or the inbox
     snapshot = d.server.admin().snapshot() if hasattr(d.server.admin(), "snapshot") else None
@@ -181,9 +186,15 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     assert [u["tool"] for u in ok["uncertain"]] == ["sandbox"] and ok["uncertain"][0]["req"]["op"] == "run", ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
     assert len(runs) == 1, runs  # started once, never again
-    agent = next(x for _, t, x, _ in d.states() if t == "std.agent")
-    outs = [t["out"] for t in agent["transcript"] if t.get("tool") == "sandbox"]
+    outs = [e["content"] for e in transcript(d, "alice", "t1") if e["kind"] == "result"
+            and e["content"] in ({"uncertain": None}, {"refused": "uncertain_not_repeated"})]
     assert outs == [{"uncertain": None}, {"refused": "uncertain_not_repeated"}], outs
+
+
+def transcript(d, principal: str, conversation: str) -> list[dict]:
+    """A conversation's archived transcript (docs/spec/agent.md §5.4), from the storage backend."""
+    root = d.dir / "ws" / "users" / principal / ".entelia" / "conversations" / conversation / "transcript"
+    return [json.loads(f.read_text()) for f in sorted(root.glob("*.json"))]
 
 
 def test_restore_shows_the_retained_state(deployment):

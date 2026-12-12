@@ -4,7 +4,15 @@ metadata: {name: entelia/interaction, version: 0.1.0}
 compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
 interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.ui, entrypoint: "entelia_interaction:UserInteraction", init: init/std.ui.json}
+  - type: std.ui
+    entrypoint: "entelia_interaction:UserInteraction"
+    init: init/std.ui.json
+    description:
+      kind: interaction
+      operations:
+        ask:
+          description: Ask the user a question and wait for the answer.
+          input_schema: {type: object, required: [question], properties: {question: {type: string}}}
 provides: [interaction/v1]
 requires: []
 permissions: []  # requested, not granted

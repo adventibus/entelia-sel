@@ -27,7 +27,9 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
         return len(p.read_text().splitlines()) if p.exists() else 0
 
     def waiting(what: str) -> bool:
-        return any(x["waiting"] == what for _, t, x, _ in d.states() if t == "std.agent")
+        """The Agent has a call outstanding for ``what`` (an inference, a tool call)."""
+        purpose = {"infer": "reasoning.infer", "tool": "tool.invoke"}[what]
+        return any(c["purpose"] == purpose for _, t, x, _ in d.states() if t == "std.agent" for c in x.get("calls", []))
 
     def sandbox_done() -> int:
         return sum(e["st"] == "done" for _, t, x, _ in d.states() if t == "std.sandbox"
