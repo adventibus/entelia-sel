@@ -624,12 +624,17 @@ Next: report step A; B0 needs approval before B1.
   held call, Close, `term`) three ways: plainly, with a new program decoding the committed state
   after every commit, and with every commit built twice from the same view; the answers, calls,
   final state and phases are identical.
-- **Real model in the full suite** (`ENTELIA_REAL_MODEL=1`): 116 passed, none skipped, 23
+- **Real model in the full suite** (`ENTELIA_REAL_MODEL=1`): 117 passed, none skipped, 24
   histories conform. Alone, 10 of 10 runs passed with the Workspace paths described as absolute.
   Seen while tuning, all model behavior, never a system fault: `wc` run through `/bin/sh -c` (the
   check now accepts it); paths with a leading space or relative, refused `out_of_scope` as the
   Workspace's contract says; with a `pattern: "^/"` added to the schemas, gpt-oss-20b read `/`
   until the Agent's 32-call limit stopped the turn (pattern removed). Such a 32-call turn makes a
   history the oracle cannot check within `ORACLE_MEM_MB=4096` (a test-infrastructure limit).
-- **Open:** subagents get no Auth end; dedicated User API endpoints for
-  conversations are D's.
+- **Subagents in a deployment** (`test_conversations.py`): the child is made by the session's own
+  `agents` provider (kind `session`), so it is a session member and the registry end it gets never
+  leaves the session (SEL-21; with a shared provider the session checker refused that transfer:
+  delegation had only been tested on the program alone); it gets a narrowed workspace and an Auth
+  end the parent derives (`dlg.derive`), and its MCP call gets a credential by reference.
+- **Not B's:** the dedicated User API endpoints for conversations: the approved B0 (§8) gives
+  them to D, over the requests B added.

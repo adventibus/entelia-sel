@@ -78,3 +78,19 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     # every end an ended Agent returned went back to its peer, which closed the channel: no channel
     # is left with both ends at one executor (registry, services, the Agent's own Model, U)
     until(lambda: kept() <= before, 30, "every returned channel closed")
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "delegating"})
+def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deployment):
+    """B5 subagents (agent.md §5.7) in a deployment: the parent provisions a one-shot child from the
+    ``agents`` provider, narrows its workspace to the file's directory and derives a new Auth end
+    for it; the child sees only the tools it was allowed, reads inside the prefix, and its MCP call
+    gets a credential by reference through its own Auth end; it ends and both channels close."""
+    d = deployment
+    sid = d.session(ALICE)
+    out = post(d, sid, "t1", text=f"delegate {PLAN}")["ok"]["text"]
+    assert out.startswith("subagent: tools ['mcp__word_stats', 'workspace__read']; words "), out
+    assert "'ok'" in out and "refused" not in out, out  # the MCP call ran, with a credential
+    auth = next(x for _, t, x, _ in d.states() if t == "std.auth")
+    assert len({b[1] for b in auth["bound"]}) <= 1  # every end, the derived one too, bound to alice
+    until(lambda: agents(d) == 0, 60, "both Agents ended")

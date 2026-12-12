@@ -103,3 +103,34 @@ def chat(request: dict) -> dict:
 
 
 SCRIPTS["chat"] = chat
+
+
+def delegating(request: dict) -> dict:
+    """A parent that delegates and a child that works: ``delegate <path>`` makes the parent call
+    ``agent__delegate`` over the file's directory with two tools; the child (no delegate tool) reads
+    the file and asks the MCP tool for word statistics (a credential through its own Auth end), and
+    answers; the parent answers with the child's result."""
+    if (s := summary(request)) is not None:
+        return s
+    tools = {t["name"] for t in request.get("tools", [])}
+    text = task_of(request)
+    if "agent__delegate" in tools:
+        done = last(request, "agent__delegate")
+        if done is None:
+            path = text.split()[-1]
+            return use("agent__delegate", {"task": f"count words of {path}", "prefix": posixpath.dirname(path),
+                                           "tools": ["workspace__read", "mcp__word_stats"]}, request)
+        return result(f"subagent: {done['ok']['text'] if 'ok' in done else done}")
+    path = text.split()[-1]
+    read = last(request, "workspace__read")
+    if read is None:
+        return use("workspace__read", {"path": path}, request)
+    if "ok" not in read:
+        return result(f"cannot read: {read}")
+    stats = last(request, "mcp__word_stats")
+    if stats is None:
+        return use("mcp__word_stats", {"text": read["ok"]["text"]}, request)
+    return result(f"tools {sorted(tools)}; words {stats}")
+
+
+SCRIPTS["delegating"] = delegating

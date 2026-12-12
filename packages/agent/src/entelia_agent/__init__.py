@@ -39,7 +39,7 @@ AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed",
                   "compact_failed", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
-            "ctx.summarize", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow",
+            "ctx.summarize", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
             "dlg.task", "dlg.ack")
 
 
@@ -80,7 +80,7 @@ class AgentState(StdState):
     next_inv: int = 0
     creds: dict = {}  # service → credential reference (never a secret)
     uncertain: list = []  # [{service, req, reported}]
-    subagents: dict = {}  # id → {st: due|prov|narrow|narrowing|start|run|abort|wait, task, prefix, …}
+    subagents: dict = {}  # id → {st: due|prov|narrow|narrowing|derive|deriving|start|run|abort|wait, task, prefix, …}
 
 
 def phase(s: AgentState) -> str:

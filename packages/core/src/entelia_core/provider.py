@@ -58,6 +58,7 @@ PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of t
 class ProviderState(StdState):
     grants: dict[str, Endpoint] = {}
     policies: dict = {}  # type → {"init": template, "overrides": {field: schema}}: Ok and the policy
+    parent: Endpoint | None = None  # made for one session (kind ``session``): its end toward that User executor
     record: list[list] = []  # [end, key, request, answer] (§8.2 (4))
     made: int = 0
 

@@ -9,6 +9,16 @@
   "made": {
    "type": "integer"
   },
+  "parent": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "policies": {
    "type": "object"
   },
@@ -24,6 +34,7 @@
   "env": null,
   "grants": {},
   "made": 0,
+  "parent": null,
   "policies": {},
   "record": []
  },

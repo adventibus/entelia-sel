@@ -381,7 +381,8 @@ def test_without_a_model_every_message_is_refused():
 def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_ends():
     """B5: ``agent__delegate``: a one-shot Agent from the subagents' provider, one level shallower;
     a new end to the registry delivered as its environment; the workspace narrowed to ``prefix``
-    and transferred; its answer is the tool's result; when it returns its end, the channel closes."""
+    and a new Auth end derived (same principal) both transferred, never the parent's own ends; its
+    answer is the tool's result; when it returns its end, the channel closes."""
     child_answer = P.ok({"text": "child done"})
 
     def script(req: dict) -> dict:
@@ -390,14 +391,16 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
         return result("parent done")
 
     ref: list = []
-    narrowed = fresh()
-    sim = Sim(agent(skills=""), {
+    narrowed, derived = fresh(), fresh()
+    sim = Sim(agent(skills="", tools={"workspace": WS, "auth": AUTH}), {
         "registry": registry(ref, {"agents": {"kind": "agents"}}), "model": model(script),
         "workspace": service(lambda r: P.ok({"ep": P.ref(narrowed)}) if r["op"] == "narrow" else P.ok()),
         "agents": service(lambda r: P.ok({"ep": P.ref(sim.give("child"))})),
+        "auth": service(lambda r: P.ok({"ep": P.ref(derived)}) if r["op"] == "derive" else P.ok()),
         "mcp": service(lambda r: P.ok({"tools": []})), "child": service(lambda r: None)})
     ref.append(sim)
     sim.names[narrowed], sim.incoming[narrowed] = "narrowed", Counter()
+    sim.names[derived], sim.incoming[derived] = "derived", Counter()
     sim.settle()
     assert "agent__delegate" in harness.catalog(sim.s)
     sim.user(1, {"op": "message", "text": "delegate"})
@@ -405,14 +408,16 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     prov = next(r for n, r in sim.sent if n == "agents")
     assert prov["def"]["once"] is True and prov["def"]["limits"]["depth"] == 0
     assert ("workspace", {"op": "narrow", "prefix": "/u/sub", "mode": "r"}) in sim.sent
+    assert ("auth", {"op": "derive"}) in sim.sent
     start = sim.commits[-1] if any(type(st).__name__ == "Dup" for st in sim.commits[-1].steps) else \
         next(c for c in sim.commits if any(type(st).__name__ == "Dup" for st in c.steps))
     g = next(e for e, n in sim.names.items() if n == "child")
     kinds = [(type(st).__name__, getattr(st, "ep", None) == g or getattr(st, "via", None) == g) for st in start.steps]
-    assert ("Dup", False) in kinds and kinds.count(("Xfer", True)) == 2 and ("Write", True) in kinds
+    assert ("Dup", False) in kinds and kinds.count(("Xfer", True)) == 3 and ("Write", True) in kinds
     task = next(r for n, r in sim.sent if n == "child")
-    assert task["op"] == "task" and task["tools"] == {"workspace": P.ref(narrowed)}
-    assert narrowed not in sim.incoming  # given away
+    assert task["op"] == "task" and task["tools"] == {"workspace": P.ref(narrowed), "auth": P.ref(derived)}
+    assert narrowed not in sim.incoming and derived not in sim.incoming  # given away
+    assert sim.s.tools["auth"] == AUTH and AUTH in sim.incoming  # the parent's own end stays
     held = sim.held.pop()
     sim.deliver(g, P.Reply(held[1].key, held[1].req, child_answer))
     sim.settle()

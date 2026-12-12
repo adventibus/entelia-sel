@@ -623,15 +623,37 @@ class Delegation(Fragment):
                     "dlg.narrow", sub=k)
 
     @handle(P.Reply, when=Caller.replies("dlg.narrow"),
-            moves={"subagents": [("narrowing", "start"), ("narrowing", "abort")], "invocations": [("delegated", ABSENT)],
-                   "events": EV})
+            moves={"subagents": [("narrowing", "derive"), ("narrowing", "start"), ("narrowing", "abort")],
+                   "invocations": [("delegated", ABSENT)], "events": EV})
     def narrowed(self, c: Any, m: P.Reply) -> None:
         s, call = c.state, Caller.take(c, m)
         v, end = s.subagents[call["sub"]], P.ep(P.ok_end(m.out))
         if c.owns(end):
-            v.update(st="start", ws=P.ref(end))
+            v.update(st="derive" if held(c, "auth") is not None else "start", ws=P.ref(end))
             return
         v["st"] = "abort"  # the child exists: it is told to close, and its end comes back
+        result(s, s.invocations.pop(call["sub"])["cid"], m.out)
+
+    @transition(moves={"subagents": [("derive", "deriving")]},
+                when=lambda g: held(g, "auth") is not None
+                and sub_where(g, lambda v: v["st"] == "derive") is not None)
+    def derive(self, tx: Any) -> None:
+        """A new Auth end bound to the same principal, made by Auth (``derive``, SEL9): the child's
+        MCP calls get credentials by reference as the parent's do, never the parent's end."""
+        k = sub_where(tx, lambda v: v["st"] == "derive")
+        tx.state.subagents[k]["st"] = "deriving"
+        Caller.send(tx, held(tx, "auth"), {"op": "derive"}, "dlg.derive", sub=k)
+
+    @handle(P.Reply, when=Caller.replies("dlg.derive"),
+            moves={"subagents": [("deriving", "start"), ("deriving", "abort")], "invocations": [("delegated", ABSENT)],
+                   "events": EV})
+    def derived(self, c: Any, m: P.Reply) -> None:
+        s, call = c.state, Caller.take(c, m)
+        v, end = s.subagents[call["sub"]], P.ep(P.ok_end(m.out))
+        if c.owns(end):
+            v.update(st="start", auth=P.ref(end))
+            return
+        v["st"] = "abort"  # the child exists: it is told to close (the narrowed end stays ours: Returned)
         result(s, s.invocations.pop(call["sub"])["cid"], m.out)
 
     @transition(moves={"subagents": [("start", "run")]},
@@ -639,7 +661,7 @@ class Delegation(Fragment):
                                                           and g.owns(P.ep(v["ws"]))) is not None)
     def start(self, tx: Any) -> None:
         """One commit: a new end to the registry delivered as the child's environment (C6.1), the
-        narrowed workspace transferred, and the task."""
+        narrowed workspace and the derived Auth end transferred, and the task."""
         s = tx.state
         k = sub_where(tx, lambda v: v["st"] == "start" and tx.owns(P.ep(v["end"])) and tx.owns(P.ep(v["ws"])))
         v = s.subagents[k]
@@ -648,8 +670,12 @@ class Delegation(Fragment):
         tx.xfer(f, g)
         tx.send(g, P.Env(ep=P.ref(f)))
         tx.xfer(ws, g)
+        tools = {"workspace": v["ws"]}
+        if v.get("auth") is not None:
+            tx.xfer(P.ep(v["auth"]), g)
+            tools["auth"] = v["auth"]
         v["st"] = "run"
-        req = {"op": "task", "text": v["task"], "tools": {"workspace": v["ws"]}}
+        req = {"op": "task", "text": v["task"], "tools": tools}
         if "workspace" in s.descs:
             req["descs"] = {"workspace": s.descs["workspace"]}
         if v["allow"] is not None:

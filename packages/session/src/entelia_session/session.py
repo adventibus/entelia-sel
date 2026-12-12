@@ -12,8 +12,10 @@ here). Each service the principal is allowed (``Allow(principal, use:<name>)``) 
 - ``provisioned``: a keyed call to a provider grant answers a new executor's handover end, the table
   entry; with ``bind``, a second call obtains an end from another grant and the handover end
   carries it to the new executor (``{op, <field>: end}``), so it is bound to that end alone;
-- ``session``: a new executor of ``type`` made for this session, whose ``parent`` is ``U`` (``U``
-  keeps its spawn end; the table gets a new end to it).
+- ``session``: a new executor of ``type`` made for this session, with ``init`` if given, whose
+  ``parent`` is ``U`` (``U`` keeps its spawn end; the table gets a new end to it). Made in the
+  session's creation commit, it is a session member, and so is every executor it spawns (SEL19):
+  e.g. the session's own provider of subagents.
 
 When every end has come, one commit creates ``R`` — the table (TableGranted), the descriptions of
 those names (``Δ_SP`` restricted to them) and its first admin end, its own spawn end
@@ -84,6 +86,8 @@ def services_error(services: Any, grants: dict) -> str | None:
         if svc["kind"] == "session":
             if not isinstance(svc.get("type"), str):
                 return f"service {svc['name']!r}: a type"
+            if not isinstance(svc.get("init", {}), dict) or "parent" in svc.get("init", {}):
+                return f"service {svc['name']!r}: init is an object without parent"
             continue
         if svc.get("grant") not in grants:
             return f"service {svc['name']!r}: grant {svc.get('grant')!r} is not one of the Provider's"
@@ -285,8 +289,10 @@ class SessionProvider(Standard):
                 moved.append(P.ep(p["ends"][name]))
             else:
                 if kind == "session":  # its parent is U: U keeps the spawn end, the table a new end
-                    # another package's type, by name, from its descriptor (worker-package.md §5)
-                    children[name] = tx.spawn(svc["type"], lambda ends: {"parent": P.ref(ends.spawn)})
+                    # another package's type, by name, from its descriptor (worker-package.md §5);
+                    # its declared init, if any (a session's own provider: its policies)
+                    children[name] = tx.spawn(svc["type"], lambda ends, svc=svc: {**svc.get("init", {}),
+                                                                                  "parent": P.ref(ends.spawn)})
                     f = tx.dup(children[name])
                 else:
                     f = tx.dup(s.grants[svc["grant"]])

@@ -33,16 +33,6 @@ services:
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}"}
     description: {kind: mcp}
-  agents:  # subagents: one-shot Agents a session's Agent asks for (docs/spec/agent.md §5.7)
-    type: std.provider
-    init:
-      policies:
-        std.agent:
-          init: {}
-          overrides:
-            model_source: {type: object}
-            limits: {type: object}
-            once: {type: boolean}
   auth:  # its admin end moves to the Session Provider
     type: std.auth
     init: {admins: ["$self"]}
@@ -50,12 +40,11 @@ services:
     type: std.sessions
     init:
       grants: {model: "$grant:model", workspace: "$grant:workspace", sandbox: "$grant:sandbox",
-               mcp: "$grant:mcp", auth: "$grant:auth", agents: "$grant:agents"}
+               mcp: "$grant:mcp", auth: "$grant:auth"}
       # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
       services:
         - {name: model, kind: shared, grant: model}
         - {name: mcp, kind: shared, grant: mcp}
-        - {name: agents, kind: shared, grant: agents}
         - name: workspace  # the principal's own scope, held by the User executor
           kind: scoped
           grant: workspace
@@ -70,6 +59,14 @@ services:
           call: {op: prov, type: std.sandbox, def: {}}
           bind: {op: bind, field: ws, grant: workspace, call: {op: narrow, prefix: "/users/{principal}", mode: rw}}
         - {name: ui, kind: session, type: std.ui}
+        - name: agents  # subagents (docs/spec/agent.md §5.7): the session's own provider of one-shot
+          kind: session  # Agents, so that each child is a session member (SEL19: spawned within H)
+          type: std.provider
+          init:
+            policies:
+              std.agent:
+                init: {}
+                overrides: {model_source: {type: object}, limits: {type: object}, once: {type: boolean}}
       # each over its type's own description (its package's operations), filled in by the loader
       descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
                      workspace: {kind: workspace}, agents: {kind: agents}}

@@ -225,9 +225,16 @@ operations (C9).
   parent's workspace to `prefix` (`r`, or `rw` with `write`) for the child; then one commit: `dup`
   across `env` an end to `R` delivered as the child's environment (C6.1, `env` through the handover
   end), the narrowed workspace end transferred, and `task {text, tools: {workspace}, descs, allow}`.
-  The child's answer is the tool result. **(as built)** the child gets the registry and the
-  narrowed workspace only (no Auth end: its MCP calls carry no credential; no archive, `home` is
-  empty); `allow` limits its catalog to the tools the parent named.
+  The child's answer is the tool result. **(as built)** when the parent holds Auth, a step between
+  narrowing and start asks it to `derive` (purpose `dlg.derive`) a new end bound to the same
+  principal, transferred with the workspace as the child's `auth` (never the parent's own end): the
+  child's MCP calls get credentials by reference as the parent's do. The child has no archive
+  (`home` empty); `allow` limits its catalog to the tools the parent named.
+- **(as built) The `agents` provider is the session's own** (service kind `session`, a
+  `std.provider` made in the session's creation commit with the `std.agent` policy): the children
+  it spawns are session members (SEL19: spawned within H), so the registry end the parent gives a
+  child never leaves the session (SEL-21). A provider shared by every session would put the child
+  outside H; the session checker (`session_flows`) refuses that transfer.
 - **Authority:** the child holds only what was transferred to it and what its registry gives;
   never the parent's ends themselves. At most `limits.subagents` at once; `depth = 0` has no
   delegate tool.
@@ -320,8 +327,8 @@ refuses everything new (`ended`). The User API carries these as ordinary request
 
 | Test | Shows |
 |---|---|
-| `tests/test_agent.py` (program alone: real SDK commits, `check` on every one) | the member notice first; discovery from descriptions, MCP listing and skills' front matter; no inference before readiness; parallel calls answered in any order; MCP credentials by reference; follow-ups queued; Stop with a call outstanding (late reply recorded); uncertain effects declined and reported; the turn budget; compaction archive-before-discard, its own commits; a refused archive keeps events; Close draining, returning every end (`xfer e e`), `term` only at a fresh activation; one-shot tasks; a missing Model; a subagent's narrowed workspace and its channel closed; skills loaded on demand |
-| `tests/test_conversations.py` (a deployment, the User API) | one Agent across turns with its context; Stop during a held inference; Close: the Agent ends, U closes the channel; the transcript archive; `end` |
+| `tests/test_agent.py` (program alone: real SDK commits, `check` on every one) | the member notice first; discovery from descriptions, MCP listing and skills' front matter; no inference before readiness; parallel calls answered in any order; MCP credentials by reference; follow-ups queued; Stop with a call outstanding (late reply recorded); uncertain effects declined and reported; the turn budget; compaction archive-before-discard, its own commits; a refused archive keeps events; Close draining, returning every end (`xfer e e`), `term` only at a fresh activation; one-shot tasks; a missing Model; a subagent's narrowed workspace and derived Auth end, and its channel closed; skills loaded on demand; one whole conversation identical when the Worker is replaced after every commit and when every commit is built twice |
+| `tests/test_conversations.py` (a deployment, the User API) | one Agent across turns with its context; Stop during a held inference; Close: the Agent ends, U closes the channel, every returned channel closed by its holder; the transcript archive; `end`; a subagent from the session's own provider with a narrowed workspace and a derived Auth end, its MCP call credentialed |
 | `tests/test_e2e.py`, `test_agent_recovery.py`, `test_packages.py`, `test_third_party.py` | the earlier guarantees on the new Agent: every service, Worker loss at each boundary, nonrepeatable runs, restores, third-party tools discovered from their package's description |
 | `tests/test_real_model.py` (opt-in) | `openai/gpt-oss-20b` through OpenRouter (`openai-compatible` driver): it uses `sandbox__run` and `workspace__read` from the discovered catalog and keeps the conversation; the Agent is unchanged from the scripted runs |
 
