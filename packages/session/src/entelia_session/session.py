@@ -40,13 +40,14 @@ import json
 import re
 from typing import Any
 
-from entelia import Endpoint, Idle, handle, on_input, transition
+from entelia import ABSENT, OWN, Endpoint, Idle, Keyed, handle, invariant, on_input, transition
 from entelia import initial as initial_predicate
 from entelia import packages
 from entelia.initialization import InitError
 from entelia_std import authz
 from entelia_std import protocol as P
-from entelia_std.base import Std, StdState, free, json_input
+from entelia_std.base import Standard, StdState, json_input
+from entelia_std.fragments import Caller, Invalid, Server
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
@@ -130,14 +131,16 @@ def waiting_for(s: SessionsState, p: dict) -> list[str]:
     return [w for w in want if w not in p["ends"]]
 
 
-def session_to_create(g: Any) -> str | None:
-    """The first pending session with something to do: its calls to make, an executor to bind, or
-    everything come."""
+def in_status(g: Any, status: str, also: Any = None) -> str | None:
+    """The first session in ``status`` (and satisfying ``also(p)`` on its pending record)."""
     s = g.state
-    for sid, p in s.pending.items():
-        if not p["asked"] or to_bind(p) or (not waiting_for(s, p) and all(v == "done" for v in p["binds"].values())):
-            return sid
-    return None
+    return next((sid for sid, v in s.sessions.items() if v["status"] == status
+                 and (also is None or also(s, s.pending[sid]))), None)
+
+
+def complete(s: SessionsState, p: dict) -> bool:
+    """Every end has come and every bind is done."""
+    return not waiting_for(s, p) and all(v == "done" for v in p["binds"].values())
 
 
 def to_bind(p: dict) -> str | None:
@@ -146,11 +149,32 @@ def to_bind(p: dict) -> str | None:
                 None)
 
 
-class SessionProvider(Std):
+def end_replies(ok: bool) -> Any:
+    """The guard of a reply to one of a session's end calls, ``ok`` or not."""
+    def also(c: Any, call: dict, m: Any) -> bool:
+        good = P.outcome(m.out) == "ok" and (call["purpose"] == "session.bind" or c.owns(P.ep(P.ok_end(m.out))))
+        return call["session"] in c.state.pending and good == ok
+    return also
+
+
+SESSION_EDGES = {"sessions": [(ABSENT, "pending"), (ABSENT, "denied")]}
+
+
+class SessionProvider(Standard):
+    """**Construction** (construction-review.md R3): one keyed machine per session, over
+    ``sessions[sid].status``: ``ABSENT → pending | denied`` at intake (an input the assertion does
+    not authenticate is counted and changes nothing else); ``pending → asking`` when its calls are
+    sent; ``asking → created`` in the commit that makes ``R`` and ``U``; ``asking → failed`` when a
+    call is refused (the ends already obtained stay with the Provider, unused). Its decision
+    ``A(u,c,Λ)`` is recorded at intake (``decide``). Replies are read only as answers to the
+    session's own calls (``Caller``)."""
+
     type = "std.sessions"
     State = SessionsState
     idle = Idle.RELEASE  # exposed: never rests (K4)
     uses_env = False
+    keyed = (Keyed("sessions", status="status"),)
+    fragments = (Server(set()), OWN, Caller, Invalid)
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
@@ -161,7 +185,11 @@ class SessionProvider(Std):
         """Its configuration is one (a ``create`` with a bad one is refused ``bad_init``)."""
         return services_error(s.services, s.grants) is None
 
-    @on_input(bytes, when=lambda c, body: json_input(body) is not None)
+    @invariant
+    def pending_exactly_in_progress(self, s: SessionsState) -> bool:
+        return set(s.pending) == {sid for sid, v in s.sessions.items() if v["status"] in ("pending", "asking")}
+
+    @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=SESSION_EDGES)
     def take_input(self, c: Any, body: bytes) -> None:
         value, s = json_input(body), c.state
         sid = value.get("session")
@@ -176,60 +204,66 @@ class SessionProvider(Std):
             s.sessions[sid] = {"status": "denied", "principal": sub}
             return
         s.sessions[sid] = {"status": "pending", "principal": sub}
-        s.pending[sid] = {"principal": sub, "allowed": decide(s, sub), "asked": False, "ends": {}, "binds": {}}
+        s.pending[sid] = {"principal": sub, "allowed": decide(s, sub), "ends": {}, "binds": {}}
 
-    @transition(when=lambda g: free(g) and session_to_create(g) is not None)
-    def next_session(self, tx: Any) -> None:
-        sid = session_to_create(tx)
-        p = tx.state.pending[sid]
-        if not p["asked"]:
-            self.ask(tx, sid)
-        elif to_bind(p):
-            self.bind(tx, sid, to_bind(p))
-        else:
-            self.create(tx, sid)
-
-    def ask(self, tx: Any, sid: str) -> None:
-        """The keyed calls for the session's scoped and provisioned services."""
+    @transition(moves={"sessions": [("pending", "asking")]}, when=lambda g: in_status(g, "pending") is not None)
+    def ask(self, tx: Any) -> None:
+        """The keyed calls for a session's scoped and provisioned services."""
         s = tx.state
+        sid = in_status(tx, "pending")
         p = s.pending[sid]
-        p["asked"] = True
+        s.sessions[sid]["status"] = "asking"
         for svc in allowed(s, p):
             if svc["kind"] in ("scoped", "provisioned"):
-                self.send_call(tx, s.grants[svc["grant"]], fill(svc["call"], p["principal"]), session=sid,
-                               what=svc["name"])
+                Caller.send(tx, s.grants[svc["grant"]], fill(svc["call"], p["principal"]), "session.end",
+                            session=sid, what=svc["name"])
             if svc.get("bind"):
                 p["binds"][svc["name"]] = "wait"
                 b = svc["bind"]
-                self.send_call(tx, s.grants[b["grant"]], fill(b["call"], p["principal"]), session=sid,
-                               what=svc["name"] + ":bind")
+                Caller.send(tx, s.grants[b["grant"]], fill(b["call"], p["principal"]), "session.end",
+                            session=sid, what=svc["name"] + ":bind")
 
-    def bind(self, tx: Any, sid: str, name: str) -> None:
+    @transition(when=lambda g: in_status(g, "asking", lambda s, p: to_bind(p) is not None) is not None)
+    def bind(self, tx: Any) -> None:
         """Binds a new executor to its end: the end goes through the handover end ``g``, which only
         this executor holds, so the new executor is bound to it alone."""
+        sid = in_status(tx, "asking", lambda s, p: to_bind(p) is not None)
         p = tx.state.pending[sid]
+        name = to_bind(p)
         b = next(svc["bind"] for svc in tx.state.services if svc["name"] == name)
         p["binds"][name] = "sent"
         g, e = P.ep(p["ends"][name]), P.ep(p["ends"].pop(name + ":bind"))
-        self.send_call(tx, g, {"op": b.get("op", "bind"), b["field"]: P.ref(e)}, session=sid, what=name, bind=True)
+        Caller.send(tx, g, {"op": b.get("op", "bind"), b["field"]: P.ref(e)}, "session.bind", session=sid, what=name)
         tx.xfer(e, g)
 
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        s, sid = c.state, call.get("session")
-        if sid not in s.pending:
-            return
-        p, what = s.pending[sid], call["what"]
-        if call.get("bind"):
-            if P.outcome(m.out) == "ok":
-                p["binds"][what] = "done"
-                return
-        else:
-            end = P.ok_end(m.out)
-            if P.outcome(m.out) == "ok" and c.owns(P.ep(end)):
-                p["ends"][what] = end
-                return
-        del s.pending[sid]
-        s.sessions[sid]["status"] = "failed"  # the ends it has stay with the Provider, unused
+    @transition(moves={"sessions": [("asking", "created")]},
+                when=lambda g: in_status(g, "asking", complete) is not None)
+    def create_session(self, tx: Any) -> None:
+        self.create(tx, in_status(tx, "asking", complete))
+
+    @handle(P.Reply, when=Caller.replies("session.end", end_replies(True)))
+    def end_came(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.pending[call["session"]]["ends"][call["what"]] = P.ok_end(m.out)
+
+    @handle(P.Reply, when=Caller.replies("session.bind", end_replies(True)))
+    def bound(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.pending[call["session"]]["binds"][call["what"]] = "done"
+
+    @handle(P.Reply, moves={"sessions": [("asking", "failed")]},
+            when=lambda c, m: Caller.replies("session.end", end_replies(False))(c, m)
+            or Caller.replies("session.bind", end_replies(False))(c, m))
+    def call_failed(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        del c.state.pending[call["session"]]
+        c.state.sessions[call["session"]]["status"] = "failed"  # the ends it has stay with the Provider, unused
+
+    @handle(P.Reply, when=lambda c, m: (call := Caller.matched(c, m)) is not None
+            and call["purpose"].startswith("session.") and call["session"] not in c.state.pending)
+    def late_reply(self, c: Any, m: P.Reply) -> None:
+        """A reply for a session that already failed: its call is settled, nothing else changes."""
+        Caller.take(c, m)
 
     def create(self, tx: Any, sid: str) -> None:
         """One commit: the session's own executors, then ``R`` with exactly the allowed names, then
@@ -237,6 +271,7 @@ class SessionProvider(Std):
         s = tx.state
         p = s.pending.pop(sid)
         principal = p["principal"]
+        s.sessions[sid]["status"] = "created"
         table, moved, scoped, children = [], [], {}, {}
         for svc in allowed(s, p):
             name, kind = svc["name"], svc["kind"]
@@ -264,7 +299,6 @@ class SessionProvider(Std):
         for e in [*scoped.values(), *children.values()]:
             tx.xfer(e, q_u)
         tx.xfer(q_u, q_u)
-        s.sessions[sid] = {"status": "created", "principal": principal}
 
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
@@ -314,26 +348,34 @@ class SessionState(StdState):
     refused: int = 0
 
 
-def request_to_do(g: Any) -> tuple[str, dict] | None:
-    """The first accepted request, or task whose scoped ends have all come, unless it is a task and
-    ``R`` is not owned (it waits)."""
-    for key, r in g.state.requests.items():
-        if r["status"] in ("accepted", "ready"):
-            return (key, r) if r["op"] != "task" or g.owns(g.state.r) else None
-    return None
+def first(g: Any, status: str, op: str) -> str | None:
+    """The first request in ``status`` of operation ``op``."""
+    return next((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] == op), None)
 
 
-class UserSession(Std):
+REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done")], "prompts": [("pending", "resolved")]}
+
+
+class UserSession(Standard):
+    """**Construction** (construction-review.md R3): the ingress record is a keyed machine per
+    client key, over ``requests[key].status``: ``ABSENT → accepted | done`` at intake (I0–I2), a task
+    ``accepted → deriving | ready → dispatched → done``, a response ``accepted → done``, and
+    ``ready → done`` when the target refuses its initialization (``bad_target``). Prompts are a
+    keyed machine by their channel ι: ``ABSENT → pending → resolved``. A task waits for ``R`` (its
+    admin end) to be owned; nothing else waits for it."""
+
     type = "std.session"
     State = SessionState
     idle = Idle.RELEASE  # exposed: never rests (K4)
     uses_env = False
+    keyed = (Keyed("requests", status="status"), Keyed("prompts", status="status", key=lambda p: prompt_id(p["iota"])))
+    fragments = (Server(set()), OWN, Caller, Invalid)
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
         return x.get("alias") if isinstance(x, dict) else None
 
-    @on_input(bytes, when=lambda c, body: json_input(body) is not None)
+    @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=REQUEST_EDGES)
     def take_input(self, c: Any, body: bytes) -> None:
         value, s = json_input(body), c.state
         key = value.get("key")
@@ -368,44 +410,54 @@ class UserSession(Std):
         else:
             s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
 
-    @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts))
+    @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts),
+            moves={"prompts": [(ABSENT, "pending")]})
     def take_prompt(self, c: Any, m: P.Prompt) -> None:
         c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "status": "pending"})
 
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        r = c.state.requests.get(call.get("request"))
-        if r is None:
-            return
-        if "derive" in call:  # a scoped end for the task's executor; one refused is left out
-            end = P.ok_end(m.out)
-            r["ends"][call["derive"]] = end if P.outcome(m.out) == "ok" and c.owns(P.ep(end)) else None
-            if len(r["ends"]) == r["asked"]:
-                r["status"] = "ready"
-            return
-        r.update(status="done", out=m.out)
+    @handle(P.Reply, moves={"requests": [("deriving", "ready")]}, when=Caller.replies("derive"))
+    def derived(self, c: Any, m: P.Reply) -> None:
+        """A scoped end for the task's executor; one refused is left out."""
+        call = Caller.take(c, m)
+        r = c.state.requests[call["request"]]
+        end = P.ok_end(m.out)
+        r["ends"][call["derive"]] = end if P.outcome(m.out) == "ok" and c.owns(P.ep(end)) else None
+        if len(r["ends"]) == r["asked"]:
+            r["status"] = "ready"
 
-    @transition(when=lambda g: free(g) and request_to_do(g) is not None)
-    def next_request(self, tx: Any) -> None:
-        key, r = request_to_do(tx)
-        if r["op"] == "task" and r["status"] == "accepted":
-            self.derive(tx, key, r)
-        elif r["op"] == "task":
-            self.dispatch(tx, key, r)
-        else:  # respond: the answer through ι, carrying the responder; answered with the resolution
-            r.update(status="done", out=resolution(next(p for p in tx.state.prompts
-                                                         if prompt_id(p["iota"]) == r["prompt"])))
-            prompt = next(p for p in tx.state.prompts if prompt_id(p["iota"]) == r["prompt"])
-            iota = P.ep(prompt["iota"])
-            if tx.owns(iota):
-                tx.send(iota, P.Respond(answer=prompt["answer"], principal=r["by"]))
+    @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("task"))
+    def task_done(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.requests[call["request"]].update(status="done", out=m.out)
 
-    def derive(self, tx: Any, key: str, r: dict) -> None:
+    @transition(moves={"requests": [("accepted", "done")]}, when=lambda g: first(g, "accepted", "respond") is not None)
+    def respond(self, tx: Any) -> None:
+        """The answer through ι, carrying the responder; answered with the resolution."""
+        key = first(tx, "accepted", "respond")
+        r = tx.state.requests[key]
+        prompt = next(p for p in tx.state.prompts if prompt_id(p["iota"]) == r["prompt"])
+        r.update(status="done", out=resolution(prompt))
+        iota = P.ep(prompt["iota"])
+        if tx.owns(iota):
+            tx.send(iota, P.Respond(answer=prompt["answer"], principal=r["by"]))
+
+    @transition(moves={"requests": [("accepted", "deriving"), ("accepted", "ready")]},
+                when=lambda g: g.owns(g.state.r) and first(g, "accepted", "task") is not None)
+    def derive(self, tx: Any) -> None:
         """Asks each scoped service for a new end of the same scope for the task's executor (SEL11
         W1: made by the service; the session keeps its own)."""
+        key = first(tx, "accepted", "task")
+        r = tx.state.requests[key]
         held = {n: e for n, e in tx.state.scoped.items() if tx.owns(e)}
         r.update(status="ready" if not held else "deriving", ends={}, asked=len(held))
         for name, e in held.items():
-            self.send_call(tx, e, {"op": "derive"}, request=key, derive=name)
+            Caller.send(tx, e, {"op": "derive"}, "derive", request=key, derive=name)
+
+    @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")]},
+                when=lambda g: g.owns(g.state.r) and first(g, "ready", "task") is not None)
+    def dispatch_task(self, tx: Any) -> None:
+        key = first(tx, "ready", "task")
+        self.dispatch(tx, key, tx.state.requests[key])
 
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new executor of the target type — its environment a new end to ``R``, its tools the
@@ -427,4 +479,4 @@ class UserSession(Std):
             tx.xfer(e, q_a)
         r.pop("asked", None)
         r["status"] = "dispatched"
-        self.send_call(tx, q_a, {"op": "task", "text": r["text"]}, request=key)
+        Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
