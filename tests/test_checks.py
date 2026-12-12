@@ -105,7 +105,7 @@ def test_table_and_confinement():
     channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"), "alloc:3:0:1": chan("r1", "u2"),
                 "alloc:4:0:1": chan("r1", "w"), "alloc:5:0:1": chan("sp", "m"), "alloc:6:0:1": chan("sp", "p"),
                 "alloc:7:0:1": chan("sp", "w"), "alloc:9:0:1": chan("r1", "sb"), "alloc:10:0:1": chan("r1", "m"),
-                "alloc:11:0:1": chan("u1", "w")}
+                "alloc:11:0:1": chan("u1", "w"), "alloc:12:0:1": chan("p", "sb")}  # p made sb
     every = lambda p, a: True  # noqa: E731
 
     def at_r1(states, channels=channels, allow=every):
@@ -135,6 +135,14 @@ def test_table_and_confinement():
                for v in at_r1(states, {**channels, "alloc:10:0:1": chan("r1", "sb")}))  # provenance
     assert any("descriptions" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "desc": {}})}))
     assert any("AdminInitial" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "admins": []})}))
+    # provenance: a provisioned entry leads to a child of the granted provider
+    assert any("child of the granted provider" in v
+               for v in at_r1(states, {k: c for k, c in channels.items() if k != "alloc:12:0:1"}))
+    # a scoped end leads to the service its grant names
+    assert any("does not lead to the granted service" in v and "u1" in v
+               for v in at_r1(states, {**channels, "alloc:11:0:1": chan("u1", "m")}))
+    # the Session Provider keeps nothing toward the session
+    assert any("keeps an end toward session" in v for v in at_r1(states, {**channels, "alloc:13:0:1": chan("sp", "r1")}))
     found = checks.confinement([s])
     assert any("joins sessions of alice and bob" in v for v in found)
     assert any("/users/bob reachable from alice" in v for v in found)
@@ -233,3 +241,21 @@ def test_tool_records_follow_the_configured_class():
     d = snap({"m": ("std.mcp", {"record": [mcp], "effect": "deduplicated"})})
     assert not any("not as an intent" in v for v in checks.tool_records([snap({"m": ("std.mcp", {"record": [], "effect": "deduplicated"})}), d]))
     assert any("effect class changed" in v for v in checks.tool_records([a, d]))
+
+
+def test_each_session_is_its_own_capability_flow_segment():
+    """Two sessions of one principal: the later one is checked from its own creation, with its own
+    K and H, and a protected end it gives away is found."""
+    u = lambda r: ("std.session", {**user(), "r": ref(r, "+")})  # noqa: E731
+    reg = ("std.registry", {"D": []})
+    first = {"u1": u(1), "r1": reg}
+    both = {**first, "u2": u(2), "r2": reg}
+    c1 = {"alloc:1:0:1": chan("u1", "r1"), "alloc:9:0:1": chan("u1", "o")}
+    c2 = {**c1, "alloc:2:0:1": chan("u2", "r2"), "alloc:5:0:1": chan("u2", "r2")}
+    gave = {**c2, "alloc:5:0:1": chan("o", "r2")}
+    h = [snap(first, c1), snap(both, c2), snap(both, gave)]
+    give = {"op": "xfer", "ep": {"chan": {"alloc": [5, 0, 1]}, "sign": "+"}, "via": ref(9, "+"), "target": "o"}
+    records = [{"steps": []}, {"steps": [give]}]
+    found = checks.session_flows(h, records)
+    assert any(v.startswith("session u2 of alice") and "transferred to o, outside H" in v for v in found), found
+    assert not any(v.startswith("session u1") for v in found), found

@@ -33,7 +33,7 @@ violation.
 | SEL5.5, SEL-13 | member migration | trusted implementation assumption | `registry.py` `offer`/`give`/`send_consent`/`detach`; construction tests |
 | SEL5.6, SEL-A | acyclicity (optional) | enforced on this configuration | `acyclic` |
 | SEL6, SEL-9 | configured provisioning: `Ok`, linked initialization, handover, one child per request | enforced (`Ok`, linkage); trusted (once per request) | `entelia_core.policy` refuses at intake (fail-closed schema); keyed `work`; `test_provisioning.py` |
-| SEL7.2, SEL-1 | Session Provider: TableGranted (strict, from the recorded decision), AdminInitial, `Δ_T`, scoped ends, `SP` keeps nothing | enforced | `table_granted` |
+| SEL7.2, SEL-1 | Session Provider: TableGranted (strict, from the recorded decision), AdminInitial, `Δ_T`, scoped ends, `SP` keeps nothing | enforced, as listed in §1.2 | `table_granted` |
 | SEL7.2 | `U` a member of `R` | enforced | `U` is spawned with `R` as its environment and sends its member notice; `table_granted`, `registered_members` |
 | SEL7.2 | a failed construction records the ends it leaves | enforced | `sessions[sid].left`; `table_granted` |
 | SEL7.2 (C3.7) | the decision `A(u, c, Λ)` still holds at the spawn | external hypothesis | the decision is taken once, at intake, and recorded; that the policy did not withdraw it meanwhile is the policy's |
@@ -51,8 +51,44 @@ violation.
 | SEL14 Pu1 | the pure Agent takes no external input | enforced | `std.agent` declares no input rule (`takes_input` is false) |
 | SEL14, SEL-19 | purity on the journal; attribution to services | external hypotheses `H_pure`, `H_svc` | — |
 | SEL15, SEL-20 | description soundness for ok-results; MCP adapter | external hypotheses `H_ops`, `H_MCP` | — |
-| SEL19, SEL-21 | conditional capability flow | enforced on this configuration | `session_flows`: from each session's creation, `K` and `H` as SEL19 defines them, step by step over the journal; the premises (initial ends in `H`, no transfer of a `K`-end outside `H`) and the conclusion after every commit; `confinement` |
+| SEL19, SEL-21 | conditional capability flow | enforced on this configuration | `session_flows`: from each session's own creation (two sessions of one principal are two segments), `K` and `H` as SEL19 defines them, step by step over the journal; the premises (initial ends in `H`, no transfer of a `K`-end outside `H`) and the conclusion after every commit; `confinement` |
 | SEL1 `H_if` | Worker interfaces change no logical state outside a commit, give users no activation control, bypass no authorization | trusted implementation assumption | `entelia_std.runtime`; the SDK Worker |
+
+### 1.1 Two levels of graph checking
+
+Keyed edges and control edges are checked at two levels, which give different guarantees:
+
+- **Per rule, at every commit (the SDK, P-2):** the Worker computes each commit by rules, and
+  each rule's changes must be edges that rule declares; a violation refuses the commit before it
+  is sent. This is the guarantee the construction rests on, and it holds on every history the SDK
+  Worker produces.
+- **Per commit, on the history (`declared_contracts`):** the checker sees only the states before
+  and after a commit, not which rules ran. It accepts a status change when a path of declared
+  edges (of any rules, not through `ABSENT`) connects the two. So `accepted → done` passes when
+  `accepted → dispatched` and `dispatched → done` are both declared, even if no single commit could
+  take both. It detects changes that no combination of declared edges explains (for example a
+  status moving backwards, or code written outside the SDK); it does not re-prove the per-rule
+  check.
+
+### 1.2 What `table_granted` checks, and what it does not
+
+At the commit that creates each session: the registry's names are exactly the recorded decision's
+non-scoped services, the decision is the policy's, each entry is an end `R` owns, a `shared` entry
+leads to the service its grant leads to, a `session` entry to a new executor of its type, a
+`provisioned` entry to a child of the provider its grant leads to (a channel joins them: the
+provider keeps the spawn end), `U`'s scoped ends are exactly the allowed scoped services' and lead
+to the services their grants name, `R`'s descriptions are the Provider's, `R`'s only admin end leads
+to `U` (AdminInitial), `U` is a member of `R`, and the Session Provider owns no end of a channel
+whose other end a session member owns. Not checked: the provisioned child's initialization against
+the provider's policy (the provider's own contract, SEL6, checked by `entelia_core.policy` at
+intake), and anything after creation (the table then changes only by its admins' calls, SEL5.2).
+
+### 1.3 Initialization descriptors and omitted defaults
+
+Internal fields are omitted from the encoding while they hold their defaults (A4). The defaults
+are part of the type's meaning: changing one, or adding an internal field, changes how existing
+committed states decode. That is a package-upgrade question (production.md D, upgrade and restore),
+not settled by the smaller descriptor.
 
 Tool backends' `H_F_T` (the external function behaves as its declared class says) is an external
 hypothesis for every Tool: read and idempotent operations harmless to repeat, deduplicated ones
@@ -79,6 +115,13 @@ intent, the call waits unread for the next right (nothing started, nothing `unce
 it, the next right answers the intent `uncertain`. A right whose renewals have been failing starts
 nothing, so a lease the Engine has expired, and the executor offered to another Worker, does not
 start an invocation.
+
+**Not covered by the margin.** A Worker suspended (or its host paused) between the margin check
+and the start, for longer than the margin, starts the invocation under a lease the Engine may have
+expired. The margin narrows the window to the time between the check and the start; H_NR item 3
+stays a trusted assumption. production.md E's fault scenarios exercise process pause and resume,
+partitions between Engine and Worker, lease expiry, revoke and restore, and a Worker killed right
+after the intent commit.
 
 **Operating conditions.** An operator revokes the right of a non-repeatable Tool, or restores a
 journal prefix that drops a commit recording an intent, only after the Worker that held the right

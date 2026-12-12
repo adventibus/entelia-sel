@@ -195,27 +195,31 @@ def service_kinds(s: Snapshot) -> dict[str, dict]:
     return {svc["name"]: svc for x in s.of("std.sessions").values() for svc in x["services"]}
 
 
-def sessions(s: Snapshot) -> dict[str, str]:
-    """Executor → principal, for the members of every session: ``U``, its registry, the executors
-    made for the session (its ``session`` and ``provisioned`` entries lead to them) and the
-    executors whose environment is an end to that registry."""
-    member: dict[str, str] = {}
+def session_members(s: Snapshot, u: str) -> set[str]:
+    """The members of the session whose ``U`` is ``u``: ``U``, its registry, the executors made
+    for the session (its ``session`` and ``provisioned`` entries lead to them) and the executors
+    whose environment is an end to that registry."""
+    x = s.states[u][1]
+    members = {u}
+    r = s.peer(x["r"]) if x.get("r") else None
+    if r is None:
+        return members
+    members.add(r)
     kinds = service_kinds(s)
-    for u, x in s.of("std.session").items():
-        member[u] = x["principal"]
-        r = s.peer(x["r"]) if x["r"] else None
-        if r is None:
-            continue
-        member[r] = x["principal"]
-        for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
-            if kinds.get(name, {}).get("kind") in ("session", "provisioned") and s.peer(end) is not None:
-                member[s.peer(end)] = x["principal"]
-    for a, x in s.states.items():
-        env = x[1].get("env", {}).get("endpoint") if isinstance(x[1], dict) and isinstance(x[1].get("env"), dict) else None
-        peer = s.peer(env) if env else None
-        if peer in member and s.states.get(peer, ("",))[0] == "std.registry":
-            member[a] = member[peer]
-    return member
+    for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
+        if kinds.get(name, {}).get("kind") in ("session", "provisioned") and s.peer(end) is not None:
+            members.add(s.peer(end))
+    for a, (_, y) in s.states.items():
+        env = y.get("env") if isinstance(y, dict) else None
+        d = env.get("endpoint") if isinstance(env, dict) else None
+        if isinstance(d, dict) and "chan" in d and s.peer(d) == r:
+            members.add(a)
+    return members
+
+
+def sessions(s: Snapshot) -> dict[str, str]:
+    """Executor → principal, for the members of every session (``session_members``)."""
+    return {a: x["principal"] for u, x in s.of("std.session").items() for a in session_members(s, u)}
 
 
 def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
@@ -270,6 +274,9 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the granted service")
                 elif v["kind"] == "session" and s.states.get(holder, ("",))[0] != v["type"]:
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a {v['type']}")
+                elif v["kind"] == "provisioned" and not _joined(s, holder, s.peer(sp["grants"][v["grant"]])):
+                    # provenance: the provider the grant leads to made it (it keeps the spawn end)
+                    bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a child of the granted provider")
             if rx.get("desc", {}) != {n: sp["descriptions"][n] for n in table if n in sp["descriptions"]}:
                 bad.append(f"J≤{i} {r}: descriptions are not the Provider's for its names")
             if len(rx["admins"]) != 1 or s.owner(rx["admins"][0]) != r or s.peer(rx["admins"][0]) != u:
@@ -277,6 +284,15 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             if set(x["scoped"]) != {v["name"] for v in svcs if v["kind"] == "scoped"} \
                     or any(s.owner(e) != u for e in x["scoped"].values()):
                 bad.append(f"J≤{i} {u}: scoped ends are not the allowed scoped services'")
+            for v in svcs:  # provenance: a scoped end leads to the service its grant names
+                e = x["scoped"].get(v["name"]) if v["kind"] == "scoped" else None
+                if e is not None and s.peer(e) != s.peer(sp["grants"][v["grant"]]):
+                    bad.append(f"J≤{i} {u}: scoped end {v['name']!r} does not lead to the granted service")
+            spc = next(c for c, p in s.of("std.sessions").items() if p is sp)
+            members = session_members(s, u)
+            if any({c["+"]["owner"], c["-"]["owner"]} & {spc} and {c["+"]["owner"], c["-"]["owner"]} & members
+                   for c in s.channels.values()):
+                bad.append(f"J≤{i} {spc}: the Session Provider keeps an end toward session {x['session']!r} ({u})")
     for i, s in enumerate(h):  # a failed construction records the ends it leaves with the Provider
         for cre, p in s.of("std.sessions").items():
             for sid, v in p["sessions"].items():
@@ -305,6 +321,12 @@ def _unread(s: Snapshot, d: dict) -> int:
     """Messages written through ``d`` and not yet read."""
     c = s.channels.get(key(d["chan"]))
     return len(c[d["sign"]].get("h", [])) if c else 0
+
+
+def _joined(s: Snapshot, a: str | None, b: str | None) -> bool:
+    """Whether some channel has one end owned by ``a`` and the other by ``b``."""
+    return a is not None and b is not None and any(
+        {c["+"]["owner"], c["-"]["owner"]} == {a, b} for c in s.channels.values())
 
 
 def confinement(h: list[Snapshot]) -> list[str]:
@@ -493,18 +515,19 @@ def capability_flow(h: list[Snapshot], records: list[dict], start: Callable[[Sna
 
 
 def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
-    """``capability_flow`` for every session, from the commit that creates it: ``H`` its members
-    (``sessions``), ``K`` the channels both of whose ends they own."""
+    """``capability_flow`` for every session on its own, from the commit that creates its ``U``:
+    ``H`` its members (``session_members``), ``K`` the channels both of whose ends they own. Two
+    sessions of one principal are two segments, each with its own ``K`` and ``H``."""
     bad = []
-    principals = {x["principal"] for s in h for x in s.of("std.session").values()}
-    for p in sorted(principals):
-        def start(s: Snapshot, p: str = p) -> tuple[set, set] | None:
-            H = {c for c, q in sessions(s).items() if q == p}
-            if not any(s.states.get(c, ("",))[0] == "std.session" for c in H):
+    us = {u: x["principal"] for s in h for u, x in s.of("std.session").items()}
+    for u in sorted(us):
+        def start(s: Snapshot, u: str = u) -> tuple[set, set] | None:
+            if s.states.get(u, ("",))[0] != "std.session":
                 return None
+            H = session_members(s, u)
             K = {n for n, c in s.channels.items() if c["+"]["owner"] in H and c["-"]["owner"] in H}
             return K, H
-        bad += [f"session of {p}: {b}" for b in capability_flow(h, records, start)]
+        bad += [f"session {u} of {us[u]}: {b}" for b in capability_flow(h, records, start)]
     return bad
 
 
