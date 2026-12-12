@@ -65,3 +65,20 @@ def test_the_third_partys_descriptor_is_its_own():
         initialization.verify(Echo, d, [{}])
     finally:
         sys.path.remove(str(HERE / "thirdparty"))
+
+
+def test_a_packages_descriptor_holds_none_of_seLs_internal_fields():
+    """production.md A4: a descriptor holds the public initialization and the type's own fields.
+    SEL's internal fields (``omit_defaults``) are encoded only when they differ from their
+    defaults, so no initial state, and no descriptor, contains them: changing them changes no
+    package's descriptor."""
+    from entelia_std.tool import ToolState
+
+    sys.path.insert(0, str(HERE / "thirdparty"))
+    try:
+        from acme_echo import Echo
+        d = Echo.descriptor()
+        own = set(Echo.State.field_schemas()) - set(ToolState.omit_defaults)
+        assert set(d["state"]) <= own and not set(d["params"]) & set(ToolState.omit_defaults)
+    finally:
+        sys.path.remove(str(HERE / "thirdparty"))

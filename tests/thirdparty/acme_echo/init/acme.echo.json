@@ -1,22 +1,8 @@
 {
- "params": {
-  "record": {
-   "items": {
-    "type": "object"
-   },
-   "type": "array"
-  }
- },
+ "params": {},
  "public": {},
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
-  "env": null,
-  "member": null,
-  "record": [],
-  "strays": 0,
-  "work": []
+  "env": null
  },
  "type": "acme.echo"
 }

@@ -15,26 +15,13 @@
      "type": "null"
     }
    ]
-  },
-  "record": {
-   "items": {
-    "type": "object"
-   },
-   "type": "array"
   }
  },
  "public": {},
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "env": null,
   "ids": [],
-  "member": null,
-  "parent": null,
-  "record": [],
-  "strays": 0,
-  "work": []
+  "parent": null
  },
  "type": "std.ui"
 }

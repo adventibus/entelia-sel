@@ -53,14 +53,10 @@
  "public": {},
  "state": {
   "alias": "",
-  "answers": [],
-  "calls": [],
   "children": {},
   "conflicts": [],
-  "ctr": 0,
   "delegations": [],
   "env": null,
-  "member": null,
   "principal": "",
   "prompts": [],
   "r": null,
@@ -68,11 +64,9 @@
   "requests": {},
   "scoped": {},
   "session": "",
-  "strays": 0,
   "target": {
    "type": "std.agent"
-  },
-  "work": []
+  }
  },
  "type": "std.session"
 }

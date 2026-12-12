@@ -43,7 +43,12 @@ ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [P.SELF]},
 
 
 class StdState(State):
-    """The fixed fields of every standard program's state."""
+    """The fixed fields of every standard program's state. The internal ones are encoded only when
+    they differ from their defaults (``omit_defaults``): no initial state, and so no package's
+    initialization descriptor, contains them, and SEL can change them without changing a
+    package's descriptor (production.md A4)."""
+
+    omit_defaults = INTERNAL
 
     env: dict | None = None  # RegistryRef: None (Self), {"endpoint": d} or {"pending": h}
     ctr: int = 0  # the next call key
@@ -79,7 +84,7 @@ class Standard(Program[StdState]):
 
     @classmethod
     def init_fields(cls) -> set[str]:
-        fields = set(cls.State.field_schemas()) - set(INTERNAL)
+        fields = set(cls.State.field_schemas()) - set(INTERNAL) - set(cls.State.omit_defaults)
         return fields if cls.INIT is None else set(cls.INIT) & fields
 
     @classmethod
@@ -164,7 +169,8 @@ def init_info(type_: str) -> dict:
     if d is not None:
         return {"params": sorted(d["params"]), "public": d.get("public", {}), "env": "env" in d["params"]}
     cls = packages.program(type_)  # programmatic: its code must be installed here
-    params = set(cls.State.field_schemas()) - set(INTERNAL) if getattr(cls, "INIT", None) is None \
+    params = set(cls.State.field_schemas()) - set(INTERNAL) - set(cls.State.omit_defaults) \
+        if getattr(cls, "INIT", None) is None \
         else set(cls.INIT) | ({"env"} if getattr(cls, "uses_env", False) else set())
     return {"params": sorted(params), "public": dict(getattr(cls, "PARAMS", {})),
             "env": bool(getattr(cls, "uses_env", False))}

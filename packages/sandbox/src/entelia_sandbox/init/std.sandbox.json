@@ -1,11 +1,5 @@
 {
  "params": {
-  "record": {
-   "items": {
-    "type": "object"
-   },
-   "type": "array"
-  },
   "ws": {
    "anyOf": [
     {
@@ -19,14 +13,7 @@
  },
  "public": {},
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "env": null,
-  "member": null,
-  "record": [],
-  "strays": 0,
-  "work": [],
   "ws": null
  },
  "type": "std.sandbox"

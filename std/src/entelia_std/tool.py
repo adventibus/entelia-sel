@@ -60,6 +60,7 @@ from .fragments import Invalid, Server
 
 
 class ToolState(StdState):
+    omit_defaults = (*StdState.omit_defaults, "record")  # the record is the Tool's, never a parameter
     record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, …}
 
 

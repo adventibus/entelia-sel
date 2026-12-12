@@ -158,8 +158,23 @@ def env_ref(e: Any) -> Ref | None:
 
 
 def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
-    """``(type, state)`` of executor data as the External API returns it (``[{msg, count}]``)."""
-    from entelia import codec
+    """``(type, state)`` of executor data as the External API returns it (``[{msg, count}]``), the
+    state complete: fields encoded only when they differ from their defaults (``omit_defaults``,
+    production.md A4) are filled in with their defaults when the type's code is known here."""
+    from entelia import codec, packages
     from entelia.wire import Payload
 
-    return codec.decode_typed(Payload.from_json(data_json))
+    got = codec.decode_typed(Payload.from_json(data_json))
+    if got is None or not isinstance(got[1], dict):
+        return got
+    type_, value = got
+    try:
+        cls = packages.program(type_)
+    except Exception:  # noqa: BLE001 — a type whose code is not installed here: as it is
+        return got
+    state = getattr(cls, "State", None)
+    omitted = state._omitted() if state is not None and hasattr(state, "_omitted") else {}
+    if not omitted:
+        return got
+    codecs = state._field_codecs()
+    return type_, {**{n: codecs[n].encode(d) for n, d in omitted.items()}, **value}

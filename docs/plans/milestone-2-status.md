@@ -554,6 +554,19 @@ graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_j
 - A second call with the same end and key now stays unread while the first is in progress (the
   keyed machine has one entry per call), where `Std` queued it twice.
 
+### 2026-12-12 — A4: public initialization apart from internal state
+
+- `@invariant(reads=…)` (SDK `db9a71f`): Registry `forwards_outstanding` and Admin
+  `keys_answered_once` are declared invariants again; Admin's descriptor takes only `ends`.
+- `State.omit_defaults` (SDK `b55f6b9`): SEL's internal fields (`ctr`, `calls`, `work`, `member`,
+  `answers`, `strays`, and a Tool's `record`) are encoded only when they differ from their
+  defaults. No initial state, and so no descriptor, contains them: SEL can change them without
+  changing a package's descriptor (`acme.echo.json` is now `{env}` only, regenerated once; test
+  `test_a_packages_descriptor_holds_none_of_seLs_internal_fields`). A Tool's record is no longer
+  an initialization parameter. Metadata-only provisioning is unchanged: descriptor states stay
+  byte-identical to the code's (`initialization.verify`). `protocol.state_of` fills the omitted
+  fields for observers. SEL suite: 89 passed, 21 histories conform.
+
 Next: A2 — per program in `programs.md` the control states, handlers, transitions, observations,
 invariants, rest condition and external hypotheses, and `translate`-level construction tests for
 every program.

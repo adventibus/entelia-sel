@@ -6,12 +6,6 @@
   "options": {
    "type": "object"
   },
-  "record": {
-   "items": {
-    "type": "object"
-   },
-   "type": "array"
-  },
   "target": {
    "type": "object"
   }
@@ -88,19 +82,12 @@
   }
  },
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "env": null,
-  "member": null,
   "model": "echo",
   "options": {},
-  "record": [],
-  "strays": 0,
   "target": {
    "driver": "scripted"
-  },
-  "work": []
+  }
  },
  "type": "std.model"
 }

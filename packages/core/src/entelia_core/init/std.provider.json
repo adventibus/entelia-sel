@@ -21,17 +21,11 @@
  },
  "public": {},
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "env": null,
   "grants": {},
   "made": 0,
-  "member": null,
   "policies": {},
-  "record": [],
-  "strays": 0,
-  "work": []
+  "record": []
  },
  "type": "std.provider"
 }

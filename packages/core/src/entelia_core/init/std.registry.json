@@ -56,20 +56,14 @@
  "state": {
   "D": [],
   "admins": [],
-  "answers": [],
-  "calls": [],
   "consents": [],
-  "ctr": 0,
   "desc": {},
   "env": null,
-  "member": null,
   "members": [],
   "mig": [],
   "offers": [],
   "record": [],
-  "retired": [],
-  "strays": 0,
-  "work": []
+  "retired": []
  },
  "type": "std.registry"
 }

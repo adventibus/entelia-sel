@@ -2,19 +2,13 @@
  "params": {},
  "public": {},
  "state": {
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "ends": {},
   "env": null,
   "failed": null,
-  "member": null,
   "phase": "idle",
   "plan": [],
   "run": null,
-  "steps": {},
-  "strays": 0,
-  "work": []
+  "steps": {}
  },
  "type": "std.configurator"
 }

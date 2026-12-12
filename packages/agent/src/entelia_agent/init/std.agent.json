@@ -128,22 +128,16 @@
  },
  "state": {
   "action": null,
-  "answers": [],
-  "calls": [],
-  "ctr": 0,
   "env": null,
-  "member": null,
   "model_source": {
    "mode": "service",
    "name": "model"
   },
   "result": null,
-  "strays": 0,
   "task": null,
   "tools": {},
   "transcript": [],
-  "waiting": null,
-  "work": []
+  "waiting": null
  },
  "type": "std.agent"
 }
