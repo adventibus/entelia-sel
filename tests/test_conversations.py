@@ -28,6 +28,13 @@ def agents(d) -> int:
 def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     d = deployment
     sid = d.session(ALICE)
+
+    def kept() -> set:
+        """Channels whose both ends one executor holds."""
+        final = d.history()[-1]
+        return {(k, final.states.get(c["+"]["owner"], ("?",))[0]) for k, c in final.channels.items()
+                if c["+"]["owner"] == c["-"]["owner"]}
+    before = kept()  # e.g. U's own spawn channel, given to it whole by the Session Provider
     assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
     assert post(d, sid, "m1", op="message", conversation="c1", text="hello") == {"ok": {"text": "echo: hello (turn 1)"}}
     out = post(d, sid, "m2", op="message", conversation="c1", text=f"read {PLAN}")["ok"]["text"]
@@ -67,3 +74,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     assert post(d, sid, "e1", op="end") == {"ok": {}}
     until(lambda: agents(d) == 0, what="every Agent ended")
     assert post(d, sid, "c3", op="open") == {"refused": "ended"}
+
+    # every end an ended Agent returned went back to its peer, which closed the channel: no channel
+    # is left with both ends at one executor (registry, services, the Agent's own Model, U)
+    until(lambda: kept() <= before, 30, "every returned channel closed")

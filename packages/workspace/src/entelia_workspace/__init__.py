@@ -31,6 +31,7 @@ class Workspace(ToolService):
     OPS = {"read": "invoke", "list": "invoke", "stat": "invoke", "attach": "invoke", "write": "invoke",
            "delete": "invoke", "narrow": "local", "derive": "local"}
     PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
+    RETURNED = ("scopes",)  # a scope goes with its end when that end comes back
 
     @staticmethod
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:

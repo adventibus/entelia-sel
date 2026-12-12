@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from entelia import Fragment, handle, transition
+from entelia import ABSENT, Endpoint, Fragment, handle, transition
 from entelia.program import NOT_DECODED
 
 from . import protocol as P
@@ -152,3 +152,67 @@ class Invalid(Fragment):
     @handle(bytes, when=lambda c, b: not well_formed(b))
     def invalid(self, c: Any, b: bytes) -> None:
         c.state.strays += 1
+
+
+SETTLED = ("done", "uncertain")  # record statuses whose entries may go with their channel
+
+
+def _names(v: Any, ends: tuple) -> bool:
+    """``v`` names one of ``ends`` (an endpoint, or its reference), at any depth."""
+    if isinstance(v, Endpoint):
+        return v in ends
+    if isinstance(v, dict):
+        return P.ep(v) in ends if set(v) == {"chan", "sign"} else any(_names(x, ends) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(_names(x, ends) for x in v)
+    return False
+
+
+def _of(x: Any, ends: tuple) -> bool:
+    """An entry of a ``forget`` list is the channel's when its identity is one of ``ends``: a
+    record's ``via`` (or a row's first end), or the end itself; an entry that only mentions the
+    end (e.g. the answer that issued it) is another channel's."""
+    if isinstance(x, Endpoint):
+        return x in ends
+    if isinstance(x, dict):
+        return "via" in x and P.ep(x["via"]) in ends
+    if isinstance(x, (list, tuple)) and x:
+        return P.ep(x[0]) in ends
+    return P.ep(x) in ends
+
+
+def returned_channel(g: Any, forget: tuple[str, ...]) -> Endpoint | None:
+    """A channel both of whose ends are this executor's: the other end came back (a caller or
+    member that ended returned it, ``xfer e e``, C6.5). It may be closed when nothing is unread on
+    either end, and the state names neither end outside ``forget`` (no outstanding call, served
+    request, answer or table entry), nor in an entry of ``forget`` that is not settled."""
+    ends = g.view.endpoints
+    for e in ends:
+        if e.sign != "+" or e.dual not in ends or len(ends[e]) or len(ends[e.dual]):
+            continue
+        pair = (e, e.dual)
+        if any(_names(getattr(g.state, f), pair) for f in type(g.state).field_schemas() if f not in forget):
+            continue
+        if any(_of(x, pair) and isinstance(x, dict) and x.get("st", "done") not in SETTLED
+               for f in forget for x in getattr(g.state, f)):
+            continue
+        return e
+    return None
+
+
+def Returned(forget: tuple[str, ...] = (), moves: dict | None = None) -> type:  # noqa: N802 — made per program
+    """Closes returned channels (``returned_channel``), dropping the entries of ``forget`` that name
+    them: e.g. a Tool's record of calls through an end no caller holds any more."""
+    fields = tuple(forget)
+
+    class Returned(Fragment):
+        writes = fields
+
+        @transition(moves=moves or {}, when=lambda g: returned_channel(g, fields) is not None)
+        def close_returned(self, tx: Any) -> None:
+            e = returned_channel(tx, fields)
+            for f in fields:
+                setattr(tx.state, f, [x for x in getattr(tx.state, f) if not _of(x, (e, e.dual))])
+            tx.close(e)
+
+    return Returned

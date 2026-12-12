@@ -91,6 +91,10 @@ def tool_records(h: list[Snapshot]) -> list[str]:
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
+                    if e["st"] in ("done", "uncertain") and key(e["via"]["chan"]) not in h[i].channels \
+                            and h[i - 1].owner(e["via"]) == cre \
+                            and h[i - 1].owner({**e["via"], "sign": "-" if e["via"]["sign"] == "+" else "+"}) == cre:
+                        continue  # settled, and its channel closed by this Tool holding both ends: no repeat can come
                     bad.append(f"J≤{i} {cre}: entry {k} removed")
                 elif e["st"] in ("done", "uncertain") and n != e:
                     bad.append(f"J≤{i} {cre}: a {e['st']} entry {k} changed")

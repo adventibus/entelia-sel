@@ -24,7 +24,7 @@ violation.
 |---|---|---|---|
 | SEL3 | call protocol: keyed calls and replies, `KeyedGrounded` | enforced | `Caller`, `Server` fragments; keyed machines `calls`, `work` checked at every commit; `declared_contracts` |
 | SEL-2 | authorized answers | enforced | from `KeyedGrounded` with `Acc = Authorized`: `Server` intake refuses before any effect; `ingress` (for `U`) |
-| SEL4 T0–T3, SEL-3 | Tool record: one entry per `(c̄, κ)`, never removed, `done`/`uncertain` final, a non-repeatable operation enters as an intent | enforced | `Tool` fragment (keyed `record`, declared edges); `tool_records`, `declared_contracts` |
+| SEL4 T0–T3, SEL-3 | Tool record: one entry per `(c̄, κ)`, never removed while its channel is open (a settled entry goes with its channel when the Tool, holding both ends, closes it: no repeat can come), `done`/`uncertain` final, a non-repeatable operation enters as an intent | enforced | `Tool` fragment (keyed `record`, declared edges); `tool_records`, `declared_contracts` |
 | SEL4 effect class | one class per Tool, fixed | enforced | `EFFECT` (class-level), or `configured`: the executor's initialization parameter `effect` (MCP), refused by the descriptor's schema unless a class, written by no rule; `tool_records` refuses a change and checks intents by it |
 | SEL-4 | call correspondence | enforced | its hypotheses (C1)–(C3) are SEL3 and T0–T3 above |
 | SEL5.2, SEL-14 | registry admin authority; registry-side ends | enforced | admin ops refused unless through `admins` (`Server` intake); `forwards_outstanding` invariant; AdminInitial in `table_granted` |

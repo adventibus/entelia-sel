@@ -40,7 +40,7 @@ from entelia.initialization import InitError
 from entelia_std.base import init_info
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
-from entelia_std.fragments import Answers, Caller, Invalid, Server
+from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server
 
 from entelia_core import policy
 
@@ -72,7 +72,7 @@ class ConfiguredProvider(Standard):
     State = ProviderState
     uses_env = False
     keyed = (Keyed("work", status="status", key=job_id),)
-    fragments = (Server({"prov"}), OWN, Caller, Invalid)
+    fragments = (Server({"prov"}), OWN, Caller, Returned(("record",)), Invalid)
 
     @staticmethod
     def refusal(c: Any, req: dict) -> str | None:

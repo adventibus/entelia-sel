@@ -42,6 +42,8 @@ class Sim:
         self.replies: list[dict] = []  # every answer the Agent wrote to the user
         self.commits, self.phases = [], [phase(state)]
         self.n = 1
+        self.recover = False  # after every commit: a new Worker, the state decoded from committed data
+        self.twice = False  # every commit built twice from the same view: a commit not applied is redone
 
     def give(self, name: str) -> Endpoint:
         """A new end the Agent owns (a lookup's or a provider's answer), toward ``name``."""
@@ -69,12 +71,18 @@ class Sim:
     def step(self, n: int | None = None) -> Any:
         view = View(self.p.typed_state(self.s), {e: Payload(dict(c)) for e, c in self.incoming.items()})
         c = translate(self.p, view, x=7, n=self.n if n is None else n, trace=True)
+        if self.twice:  # the Worker died before the commit was applied: the next one builds it again
+            again = translate(Agent(), view, x=7, n=self.n if n is None else n, trace=True)
+            assert again.steps == c.steps and again.states == c.states
         if c.kind != "step":
             return c
         after = check(view, self.n if n is None else n, c.steps)
         self.n += 1
         self.commits.append(c)
         self.s = c.states[-1]
+        if self.recover:  # the Worker died after the commit: a new one knows only the committed data
+            self.p = Agent()
+            self.s = self.p.state_of(self.p.typed_state(self.s))
         self.phases.append(phase(self.s))
         self.incoming = {e: Counter(dict(pl.items())) for e, pl in (after.endpoints.items() if after else [])}
         for st in c.steps:
@@ -426,3 +434,61 @@ def test_the_request_shows_each_call_with_its_result_and_the_skill_index():
     tool_msgs = [m for m in req["messages"] if m["role"] == "tool"]
     assert tool_msgs and tool_msgs[0]["content"] == P.ok({"text": SKILL})  # loaded on demand
     assert json.dumps(req)  # a plain JSON request
+
+
+def full_conversation(recover: bool = False, twice: bool = False) -> Sim:
+    """Initialization, a turn with two parallel calls (one through a credential), a follow-up
+    during work, a skill loaded, a held call answered after Stop, compaction, Close and ``term``."""
+    global FRESH
+    FRESH = iter(range(100, 10_000))  # the same end names in every run
+    def script(req: dict) -> dict:
+        last = req["messages"][-1]
+        if last["role"] == "user" and last["text"].startswith("work"):
+            return result(calls=[{"id": "a", "name": "sandbox__run", "input": {"argv": ["wc"]}},
+                                 {"id": "b", "name": "mcp__word_stats", "input": {"text": "x y"}}])
+        if last["role"] == "user" and last["text"] == "skill":
+            return result(calls=[{"id": "s", "name": "skill__load", "input": {"name": "review"}}])
+        if last["role"] == "user" and last["text"] == "slow":
+            return result(calls=[{"id": "w", "name": "sandbox__run", "input": {"argv": ["sleep"]}}])
+        return result(f"answer after {len(req['messages'])} messages")
+
+    sim = make(script, held=("sandbox",), tools={"workspace": WS, "auth": AUTH},
+               limits={"context_chars": 1200, "keep_chars": 400})
+    sim.recover, sim.twice = recover, twice
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "work " + "w" * 100})
+    sim.settle()
+    sim.user(2, {"op": "message", "text": "skill"})  # a follow-up while the first turn waits
+    sim.settle()
+    sim.release()
+    sim.settle()
+    for k in range(3):
+        sim.user(10 + k, {"op": "message", "text": f"more {k} " + "m" * 150})
+        sim.settle()
+    sim.user(20, {"op": "message", "text": "slow"})
+    sim.settle()
+    sim.user(21, {"op": "stop"})
+    sim.settle()
+    sim.release()
+    sim.settle()
+    sim.user(30, {"op": "close"})
+    sim.settle()
+    assert sim.step().kind != "step"
+    assert [type(st).__name__ for st in sim.step(n=0).steps] == ["Term"]
+    return sim
+
+
+def test_recovery_at_every_commit_boundary_of_a_full_conversation():
+    """agent.md §9; A1, P-7: a Worker killed after any commit of a whole conversation, or before
+    a commit is applied, changes nothing: the next Worker continues from the committed state alone
+    (decoded from its data, a fresh program) and the conversation completes the same, with the same
+    calls, answers and transcript."""
+    base = full_conversation()
+    assert base.s.summary == "SUMMARY"  # the run covers compaction, Stop and Close
+    assert [r["key"] for r in base.replies] == [1, 2, 10, 11, 12, 21, 20, 30]
+    assert {"key": 20, "out": P.ok({"text": "stopped"})} in base.replies and base.replies[-1]["out"] == P.ok()
+    for run in (full_conversation(recover=True), full_conversation(twice=True)):
+        assert run.replies == base.replies
+        assert run.sent == base.sent
+        assert run.s == base.s and run.phases == base.phases
+        assert len(run.commits) == len(base.commits)

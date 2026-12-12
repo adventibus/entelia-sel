@@ -7,8 +7,8 @@ from typing import Any
 from entelia import ABSENT, OWN, Endpoint, handle, transition
 from entelia_std import protocol as P
 from entelia_std.base import Standard
-from entelia_std.fragments import Answers, Invalid, Server
-from entelia_std.tool import KEYED, Tool, ToolState, first
+from entelia_std.fragments import Answers, Invalid, Returned, Server
+from entelia_std.tool import KEYED, RECORD_GOES, Tool, ToolState, first
 
 
 class InteractionState(ToolState):
@@ -35,7 +35,7 @@ class UserInteraction(Standard):
     State = InteractionState
     uses_env = False
     keyed = KEYED
-    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), Invalid)
+    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), Returned(("record",), RECORD_GOES), Invalid)
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "intent")]},
                 when=lambda g: first(g, "accepted") is not None)

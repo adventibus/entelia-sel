@@ -15,16 +15,16 @@ programs:
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
         list:
           description: List the names in a directory of the workspace.
-          input_schema: {type: object, required: [path], properties: {path: {type: string}}}
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
         stat:
           description: Whether a path is a file (with its size) or a directory.
-          input_schema: {type: object, required: [path], properties: {path: {type: string}}}
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
         write:
           description: Write a text file (replacing it; parent directories are made).
-          input_schema: {type: object, required: [path, text], properties: {path: {type: string}, text: {type: string}}}
+          input_schema: {type: object, required: [path, text], properties: {path: {type: string, description: absolute path}, text: {type: string}}}
         delete:
           description: Delete a file.
-          input_schema: {type: object, required: [path], properties: {path: {type: string}}}
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
 provides: [workspace/v1]
 requires: []
 permissions: [storage]  # requested, not granted

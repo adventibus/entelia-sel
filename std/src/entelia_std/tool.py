@@ -59,7 +59,7 @@ from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
 from . import protocol as P
 from . import runtime
 from .base import Standard, StdState, job_id
-from .fragments import Invalid, Server
+from .fragments import SETTLED, Invalid, Returned, Server
 
 
 class ToolState(StdState):
@@ -74,6 +74,7 @@ def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
 CONFIGURED = "configured"  # the class is the executor's own ``effect`` field, fixed at initialization
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
 KEYED = (Keyed("work", status="status", key=job_id), Keyed("record", status="st", key=job_id))
+RECORD_GOES = {"record": [(st, ABSENT) for st in SETTLED]}  # a settled entry, with its returned channel
 
 
 def recorded(s: Any, job: dict) -> dict | None:
@@ -213,11 +214,13 @@ class ToolService(Standard):
     EFFECT: str = "read"
     OPS: dict[str, str] = {}
     PREPARE: tuple[str, ...] = ()
+    RETURNED: tuple[str, ...] = ()  # further lists whose entries name a caller's end (forgotten with it)
     uses_env = False
 
     def __init_subclass__(cls, **kw: Any) -> None:
         if "fragments" not in cls.__dict__:
-            cls.fragments = (Server(set(cls.OPS)), OWN, Tool(cls.EFFECT, cls.OPS, cls.PREPARE), Invalid)
+            cls.fragments = (Server(set(cls.OPS)), OWN, Tool(cls.EFFECT, cls.OPS, cls.PREPARE),
+                             Returned(("record", *cls.RETURNED), RECORD_GOES), Invalid)
         if "keyed" not in cls.__dict__:
             cls.keyed = KEYED
         super().__init_subclass__(**kw)

@@ -151,8 +151,11 @@ def test_delegation(deployment):
     assert answer(d, BOB, sid, "r1", "from bob")[0] == 202
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "style: from bob" in text, text
-    ui = next(x for _, t, x, _ in d.states() if t == "std.ui" and any(e["st"] == "done" for e in x["record"]))
-    assert [e["out"]["ok"]["by"] for e in ui["record"]] == ["bob"]
+    # the UI's record of the answer, from the history: once the Agent has ended and returned its
+    # end, the UI closes that channel and forgets its settled entries (Returned)
+    answered = {(e["via"]["chan"].__repr__(), e["key"]): e["out"]["ok"]["by"] for snap in d.history() for _, (t, x) in snap.states.items()
+                if t == "std.ui" for e in x["record"] if e["st"] == "done"}
+    assert list(answered.values()) == ["bob"]
 
     assert d.request(BOB, sid, "t1")["status"] == "unknown"  # Alice's task: not Bob's to see
     d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"key": "b1", "text": "hi"})

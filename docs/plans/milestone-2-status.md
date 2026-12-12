@@ -616,6 +616,20 @@ Next: report step A; B0 needs approval before B1.
   `tests/test_real_model.py` (opt-in, `ENTELIA_REAL_MODEL=1`, `OPENROUTER_KEY`) passed with
   `openai/gpt-oss-20b` through OpenRouter: `sandbox__run` then `workspace__read` from the discovered
   catalog, the second turn answered from the conversation's context.
-- **Open:** a registry or service that gets an ended Agent's end back keeps both ends of that
-  channel (not yet closed); subagents get no Auth end; dedicated User API endpoints for
+- **Returned channels closed:** a registry, provider or Tool service that gets an ended Agent's
+  end back closes that channel by its own rule (`Returned`), forgetting only settled entries of it;
+  `test_conversations.py` asserts no executor holds both ends of a channel after the conversations.
+- **Recovery at every commit boundary** (agent.md §9): `test_agent.py` runs a whole conversation
+  (initialization, parallel calls with a credential, a follow-up, a skill, compaction, Stop with a
+  held call, Close, `term`) three ways: plainly, with a new program decoding the committed state
+  after every commit, and with every commit built twice from the same view; the answers, calls,
+  final state and phases are identical.
+- **Real model in the full suite** (`ENTELIA_REAL_MODEL=1`): 116 passed, none skipped, 23
+  histories conform. Alone, 10 of 10 runs passed with the Workspace paths described as absolute.
+  Seen while tuning, all model behavior, never a system fault: `wc` run through `/bin/sh -c` (the
+  check now accepts it); paths with a leading space or relative, refused `out_of_scope` as the
+  Workspace's contract says; with a `pattern: "^/"` added to the schemas, gpt-oss-20b read `/`
+  until the Agent's 32-call limit stopped the turn (pattern removed). Such a 32-call turn makes a
+  history the oracle cannot check within `ORACLE_MEM_MB=4096` (a test-infrastructure limit).
+- **Open:** subagents get no Auth end; dedicated User API endpoints for
   conversations are D's.

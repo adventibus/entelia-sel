@@ -68,7 +68,7 @@ from entelia import packages
 from entelia.initialization import InitError
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
-from entelia_std.fragments import Answers, Caller, Invalid, Server
+from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server
 
 def known(type_: Any) -> bool:
     """A program type some package known here has (its code need not be installed here)."""
@@ -150,7 +150,7 @@ class Registry(Standard):
     State = RegistryState
     uses_env = False  # the environment is given at creation (E1/E2), never delivered later
     keyed = (Keyed("work", status="status", key=job_id),)
-    fragments = (Server(OPS), OWN, Caller, Invalid)
+    fragments = (Server(OPS), OWN, Caller, Returned(("record", "members")), Invalid)
 
     @staticmethod
     def entry(s: RegistryState, name: Any) -> list | None:

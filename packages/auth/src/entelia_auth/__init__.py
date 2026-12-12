@@ -17,6 +17,8 @@ class AuthState(ToolState):
 
 
 class Auth(ToolService):
+    RETURNED = ("bound",)  # a binding goes with its end when that end comes back
+
     """Credential mediation (SEL9): ends bound to a principal, made only by the service
     (``session`` through an admin end, ``derive`` through a bound end); ``acquireCredential``
     answers a credential reference ι, never the secret (H_cred), under ``Allow``."""

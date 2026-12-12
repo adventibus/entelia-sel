@@ -255,8 +255,13 @@ operations (C9).
   returning each end to its own peer is the Formal ending, and leaves nothing for `U` to hold.
 - **`U`'s side:** the close answer records the conversation `closed`; when the Agent's end of the
   spawn channel comes back, `U` owns both ends and closes the channel (`reclaim`).
-- **Known limit:** a registry or service that gets its peer end back now owns both ends of that
-  channel and does not close it yet (one channel per ended Agent and per service it held).
+- **The services' side** (`Returned`, `entelia_std.fragments`): a registry, provider or Tool
+  service that gets its peer end back owns both ends; its own rule closes that channel once both
+  queues are empty and no part of its state names either end except entries it may forget with
+  it: a Tool's *settled* record entries (`done`/`uncertain`, never an `intent`), a Workspace scope,
+  an Auth binding, a registry's member entry or recorded request. No repeat can come through a
+  closed channel, so its settled entries are no longer needed (SEL4's "never removed" holds for
+  every entry whose channel is open; `tool_records` checks exactly that).
 
 ### 5.9 Recovery
 
