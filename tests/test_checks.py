@@ -90,9 +90,12 @@ def test_table_and_confinement():
                        {"name": "sandbox", "kind": "provisioned", "grant": "sandbox", "call": {}},
                        {"name": "workspace", "kind": "scoped", "grant": "workspace", "call": {}}],
           "descriptions": {"model": {"kind": "model"}},
-          "sessions": {"a": {"status": "created", "principal": "alice"}, "b": {"status": "created", "principal": "bob"}}}
-    u1 = {**user(), "r": ref(1, "+"), "scoped": {"workspace": ref(11, "+")}}
-    u2 = {**user(), "principal": "bob", "alias": "session.b", "r": ref(2, "+")}
+          "sessions": {"a": {"status": "created", "principal": "alice", "allowed": ["model", "sandbox", "workspace"]},
+                       "b": {"status": "created", "principal": "bob", "allowed": []}}}
+    u1 = {**user(), "session": "a", "r": ref(1, "+"), "scoped": {"workspace": ref(11, "+")},
+          "env": {"endpoint": ref(1, "+")}}
+    u2 = {**user(), "principal": "bob", "session": "b", "alias": "session.b", "r": ref(2, "+"),
+          "env": {"endpoint": ref(2, "+")}}
     r1 = {"D": [["model", ref(10, "+"), "dup"], ["sandbox", ref(9, "+"), "dup"]], "desc": {"model": {"kind": "model"}},
           "admins": [ref(1, "-")]}
     states = {"sp": ("std.sessions", sp), "u1": ("std.session", u1), "r1": ("std.registry", r1),
@@ -111,8 +114,23 @@ def test_table_and_confinement():
     s = snap(states, channels)
     assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "sb": "alice", "u2": "bob", "r2": "bob"}
     assert at_r1(states) == []
-    assert any("are not the allowed" in v for v in at_r1(states, allow=lambda p, a: a != "use:sandbox"))
-    assert any("scoped ends" in v for v in at_r1(states, allow=lambda p, a: a != "use:workspace"))
+    # strict: the table is the decision the Provider recorded; the decision is the policy's
+    assert any("not the policy's" in v for v in at_r1(states, allow=lambda p, a: a != "use:sandbox"))
+
+    def decided(names, sessions=None):
+        a = {"status": "created", "principal": "alice", "allowed": names} if names is not None \
+            else {"status": "created", "principal": "alice"}
+        return {**states, "sp": ("std.sessions", {**sp, "sessions": {**sp["sessions"], "a": a, **(sessions or {})}})}
+    assert any("are not the allowed" in v for v in at_r1(decided(["model", "workspace"])))
+    assert any("scoped ends" in v for v in at_r1(decided(["model", "sandbox"])))
+    assert any("recorded no decision" in v for v in at_r1(decided(None)))
+    # U a member of R: its environment is its own end toward R
+    assert any("not a member of its registry" in v for v in at_r1({**states, "u1": ("std.session", {**u1, "env": None})}))
+    # a failed construction records the ends it leaves with the Provider
+    failed = decided(["model", "sandbox", "workspace"], {"c": {"status": "failed", "principal": "carol", "allowed": []}})
+    assert any("without the record of its ends" in v for v in checks.table_granted([snap(failed, channels)], every))
+    failed["sp"][1]["sessions"]["c"]["left"] = ["sandbox"]
+    assert not any("without the record" in v for v in checks.table_granted([snap(failed, channels)], every))
     assert any("does not lead to the granted service" in v
                for v in at_r1(states, {**channels, "alloc:10:0:1": chan("r1", "sb")}))  # provenance
     assert any("descriptions" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "desc": {}})}))
@@ -138,3 +156,80 @@ def test_acyclic():
     assert checks.acyclic([snap(states, channels)]) == []
     channels["alloc:2:0:1"] = chan("b", "a")
     assert any("cycle" in v for v in checks.acyclic([snap(states, channels)]))
+
+
+def test_registered_members():
+    """SEL5.4 for U: a read member notice is in R's member record."""
+    u = {**user(), "env": {"endpoint": ref(1, "+")}, "member": "sent"}
+    channels = {"alloc:1:0:1": chan("u", "r")}
+    recorded = {"u": ("std.session", u), "r": ("std.registry", {"members": [ref(1, "-")]})}
+    assert checks.registered_members([snap(recorded, channels)]) == []
+    missing = {**recorded, "r": ("std.registry", {"members": []})}
+    assert any("not recorded" in v for v in checks.registered_members([snap(missing, channels)]))
+    unread = {"alloc:1:0:1": {"+": {"owner": "u", "h": [{"msg": "", "count": 1}]}, "-": {"owner": "r", "h": []}}}
+    assert checks.registered_members([snap(missing, unread)]) == []  # not read yet: nothing to record
+
+
+def test_dispatch_target_by_its_descriptor():
+    """A dispatched executor is checked by its type's declared initialization parameters."""
+    a = {"env": {"endpoint": ref(1, "+")}, "tools": {"workspace": ref(2, "+")}, "model_source": "m"}
+    channels = {"alloc:1:0:1": chan("a", "r"), "alloc:2:0:1": chan("a", "w")}
+    s = snap({"a": ("std.agent", a)}, channels)
+    target = {"type": "std.agent", "init": {"model_source": "m"}}
+    assert checks._declared_init(s, 1, "a", target) == []
+    assert any("not the target's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"model_source": "x"}}))
+    assert any("is not std.agent's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"ctr": 3}}))
+    stolen = {**channels, "alloc:2:0:1": chan("w", "a")}
+    assert any("not its own end" in v for v in checks._declared_init(snap({"a": ("std.agent", a)}, stolen), 1, "a", target))
+
+
+def typed(type_: str, **fields) -> checks.Snapshot:
+    """A snapshot holding one executor ``x`` of ``type_`` with the given state, as committed."""
+    from entelia import packages
+    prog = packages.program(type_)()
+    data = prog.typed_state(prog.State(**fields)).to_json()
+    raw = {"executors": {"x": {"data": data}}, "channels": {}}
+    return checks.Snapshot(raw)
+
+
+def test_declared_contracts():
+    """Contract-driven: a program's declared invariants and keyed edges, read from its code."""
+    via = ref(3, "-")
+    job = {"via": via, "key": 0, "req": {"op": "lookup", "name": "n"}}
+    given = typed("std.registry", work=[{**job, "status": "given"}])
+    gone = typed("std.registry", work=[])
+    assert checks.declared_contracts([given, gone]) == []  # given -> ABSENT: declared
+    back = typed("std.registry", work=[{**job, "status": "forwarded"}],
+                 calls=[{"via": ref(4, "+"), "key": 0, "req": {}, "purpose": "forward", "job": checks._k(job)}])
+    found = checks.declared_contracts([given, back])
+    assert any("'given' -> 'forwarded', along no declared edges" in v for v in found), found
+    orphan = typed("std.registry", work=[{**job, "status": "forwarded"}])  # no outstanding forward
+    assert any("forwards_outstanding does not hold" in v for v in checks.declared_contracts([orphan]))
+
+
+def test_capability_flow():
+    """SEL-21's premises over steps: K-ends stay in H; spawns by H join H; dups across K join K."""
+    s = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o")})
+    start = lambda s: ({"init:0"}, {"u", "r"})  # noqa: E731
+    child = {"chan": {"alloc": [1, 1, 1]}, "sign": "+"}
+    spawn = {"op": "spawn", "actor": "u", "child": "a", "init": [], "chan": child["chan"], "sign": "+"}
+    after = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o"), "alloc:1:1:1": chan("u", "a")})
+    give = {"op": "xfer", "ep": {"chan": {"alloc": [1, 1, 1]}, "sign": "+"}, "via": {"chan": {"init": 1}, "sign": "+"},
+            "target": "o"}
+    assert checks.capability_flow([s, after], [{"steps": [spawn]}], start) == []
+    gave = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o"), "alloc:1:1:1": chan("o", "a")})
+    found = checks.capability_flow([s, after, gave], [{"steps": [spawn]}, {"steps": [give]}], start)
+    assert any("transferred to o, outside H" in v for v in found), found
+    assert any("conclusion" in v for v in found)  # and the conclusion fails with it
+    bad_start = lambda s: ({"init:1"}, {"u", "r"})  # noqa: E731 — o holds an end of a K-channel
+    assert any("premise" in v for v in checks.capability_flow([s], [], bad_start))
+
+
+def test_tool_records_follow_the_configured_class():
+    mcp = {"via": ref(1, "-"), "key": 0, "req": {"op": "invoke"}, "st": "done", "out": {"ok": {}}, "x": 1}
+    a = snap({"m": ("std.mcp", {"record": [], "effect": "nonrepeatable"})})
+    b = snap({"m": ("std.mcp", {"record": [mcp], "effect": "nonrepeatable"})})
+    assert any("not as an intent" in v for v in checks.tool_records([a, b]))
+    d = snap({"m": ("std.mcp", {"record": [mcp], "effect": "deduplicated"})})
+    assert not any("not as an intent" in v for v in checks.tool_records([snap({"m": ("std.mcp", {"record": [], "effect": "deduplicated"})}), d]))
+    assert any("effect class changed" in v for v in checks.tool_records([a, d]))

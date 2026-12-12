@@ -52,6 +52,23 @@ class AgentState(StdState):
     result: Any = None
 
 
+MAX_TOOL_CALLS = 32  # tool calls per task: past it the task ends (a Model that loops cannot run forever)
+
+
+def tool_steps(s: Any) -> list[dict]:
+    """The transcript's tool calls and declined calls (the harness's own steps excluded)."""
+    return [t for t in s.transcript[1:] if t.get("role") == "tool" and t.get("op") not in harness.OWN_STEPS]
+
+
+def uncertain_before(s: Any, act: dict) -> bool:
+    """Whether the same call (tool, operation, input) was answered ``uncertain`` in this task: it is
+    not made again (production.md decision 1: an uncertain effect is never repeated
+    automatically; whether to try again is the user's decision)."""
+    req = {**(act.get("input") or {}), "op": act["op"]}
+    return any(t["tool"] == act["tool"] and t.get("req") == req and t.get("out") == P.UNCERTAIN
+               for t in tool_steps(s))
+
+
 def next_move(a: Any) -> str | None:
     """The Agent's next move, from its state and the ends it owns (``a``: a guard or a
     transaction): the name of the transition that makes it, or ``None`` while it waits (a call
@@ -75,8 +92,10 @@ def next_move(a: Any) -> str | None:
         return "give_up"
     if act["tool"] not in s.tools:
         return lookup_or_wait(a)
-    if not isinstance(act.get("op"), str):
+    if not isinstance(act.get("op"), str) or len(tool_steps(s)) >= MAX_TOOL_CALLS:
         return "give_up"
+    if uncertain_before(s, act):
+        return "decline"
     return "call_tool" if a.owns(s.tools[act["tool"]]) else None
 
 
@@ -143,15 +162,27 @@ class Agent(Standard):
         """Answers the task with the final action's text."""
         s = tx.state
         job, text = s.task, s.action.get("text")
+        uncertain = [{"tool": t["tool"], "req": t["req"]} for t in tool_steps(s) if t.get("out") == P.UNCERTAIN]
         s.task, s.result = None, text
-        Answers.reply(tx, job, P.ok({"text": text}))
+        Answers.reply(tx, job, P.ok({"text": text, **({"uncertain": uncertain} if uncertain else {})}))
 
     @transition(when=move("give_up"))
     def give_up(self, tx: Any) -> None:
         """An action naming no tool or no operation ends the task with that reason."""
         act = tx.state.action
-        why = "the model gave no tool" if not isinstance(act.get("tool"), str) else "the model gave no operation"
+        why = "the model gave no tool" if not isinstance(act.get("tool"), str) else \
+            "the model gave no operation" if not isinstance(act.get("op"), str) else \
+            f"stopped after {MAX_TOOL_CALLS} tool calls"
         tx.state.action = {"action": "final", "text": why}
+
+    @transition(when=move("decline"))
+    def decline(self, tx: Any) -> None:
+        """A call answered ``uncertain`` before, asked again: not made; the Model is told so."""
+        s, act = tx.state, tx.state.action
+        s.transcript.append({"role": "tool", "tool": act["tool"], "op": act["op"],
+                             "req": {**(act.get("input") or {}), "op": act["op"]},
+                             "out": P.refused("uncertain_not_repeated"), "id": act.get("id")})
+        s.action = None
 
     @transition(when=move("call_tool"))
     def call_tool(self, tx: Any) -> None:

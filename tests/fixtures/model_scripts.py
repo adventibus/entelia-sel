@@ -29,8 +29,8 @@ def use(tool: str, op: str, inp: dict, request: dict) -> dict:
 def summarize(request: dict) -> dict:
     """Summarize a file named in the task: read it, count its lines in the session's sandbox over
     the file's directory, ask the MCP tool for word statistics with a credential reference, ask the
-    user a question, answer. A step whose result is ``uncertain`` is asked again (a new key); a
-    refused step is reported."""
+    user a question, answer. A step whose result is ``uncertain`` is asked again (the Agent declines
+    to repeat it); a refused step is reported."""
     task = request["messages"][0]["text"]
     m = re.search(r"(/\S+)", task)
     if m is None:

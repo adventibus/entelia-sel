@@ -2,7 +2,10 @@
 
 A ``ToolService`` keeps one record entry per call ``(c̄, κ)``: ``intent(q)``, then ``done(q, out)``.
 A Tool has **one** effect class, ``EFFECT`` (SEL4 ``Tool.effectClass``): a service whose
-operations differ takes the most demanding, and every invocation runs under it. ``OPS`` names each
+operations differ takes the most demanding, and every invocation runs under it. ``configured``:
+the class is the executor's ``effect`` field, an initialization parameter that no rule changes (a
+Tool fronting several external services, e.g. MCP servers, whose classes differ: each executor
+fronts one, with its class). ``OPS`` names each
 operation either ``invoke`` (an invocation of its external function ``F_T``) or ``local`` (a change
 of the service's own state that invokes nothing: narrowing, binding, asking a person; the subclass
 serves those).
@@ -68,6 +71,7 @@ def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
     return {"via": job["via"], "key": job["key"], "req": job["req"], "st": st, "out": out, "x": x}
 
 
+CONFIGURED = "configured"  # the class is the executor's own ``effect`` field, fixed at initialization
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
 KEYED = (Keyed("work", status="status", key=job_id), Keyed("record", status="st", key=job_id))
 
@@ -116,10 +120,16 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
     """The Tool fragment for a program of effect class ``effect`` whose operations are ``ops``
     (op → ``invoke`` | ``local``). The program implements ``invoke(state, call)`` → ``out`` for
     its ``invoke`` operations."""
-    if effect not in (*CLASSES, None) or not set(ops.values()) <= {"invoke", "local"}:
-        raise TypeError(f"Tool: EFFECT one of {CLASSES} (or None); OPS values invoke or local")
+    if effect not in (*CLASSES, CONFIGURED, None) or not set(ops.values()) <= {"invoke", "local"}:
+        raise TypeError(f"Tool: EFFECT one of {CLASSES}, {CONFIGURED!r} (or None); OPS values invoke or local")
     known = dict(ops)
-    nonrepeatable = effect == "nonrepeatable"
+
+    def class_of(g: Any) -> str | None:
+        """The executor's class: the program's, or, ``configured``, its ``effect`` field."""
+        return g.state.effect if effect == CONFIGURED else effect
+
+    invoking = effect is not None and effect != "nonrepeatable"  # invoke_now may apply
+    nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend / invoke_intent may apply
 
     class Tool(Fragment):
         writes = ("work", "record")
@@ -145,9 +155,9 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
             else:
                 answer(tx, job, e["out"] if e["st"] == "done" else P.UNCERTAIN)
 
-        if effect is not None and not nonrepeatable:
+        if invoking:
             @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "done")]},
-                        when=lambda g: first(g, "ready") is not None)
+                        when=lambda g: class_of(g) != "nonrepeatable" and first(g, "ready") is not None)
             def invoke_now(self, tx: Any) -> None:
                 """Invoked in the commit that reads it (a recomputation may invoke again: harmless
                 for this class), recorded done and answered."""
@@ -157,9 +167,13 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
 
         if nonrepeatable:
             @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "intent")]},
-                        when=lambda g: first(g, "ready") is not None)
+                        when=lambda g: class_of(g) == "nonrepeatable" and first(g, "ready") is not None)
             def intend(self, tx: Any) -> None:
-                """The intent, with the right it is committed under (never at intake)."""
+                """The intent, with the right it is committed under (never at intake). Recorded only
+                while the activation could still invoke it (``runtime.activation_live``): otherwise
+                the computation stops before the intent, and the call waits for the next right
+                instead of becoming ``uncertain`` with nothing started."""
+                runtime.activation_live()
                 job = first(tx, "ready")
                 tx.state.work.remove(job)
                 extra = {k: v for k, v in job.items() if k not in ("via", "key", "req", "status")}

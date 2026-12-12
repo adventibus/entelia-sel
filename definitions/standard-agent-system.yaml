@@ -11,6 +11,9 @@ parameters:
   model: {type: string, default: summarize}
   storage: {type: string, default: users}
   mcp_server: {type: string, default: tools}
+  # the MCP server's effect class (SEL4): weaker than nonrepeatable only for a server known to
+  # honour it (deduplicated: it honours _meta.idempotencyKey)
+  mcp_effect: {type: string, default: nonrepeatable}
 
 services:
   model:
@@ -28,7 +31,7 @@ services:
         std.sandbox: {init: {}, overrides: {}}
   mcp:
     type: std.mcp
-    init: {server: "${mcp_server}"}
+    init: {server: "${mcp_server}", effect: "${mcp_effect}"}
     description: {kind: mcp}
   auth:  # its admin end moves to the Session Provider
     type: std.auth

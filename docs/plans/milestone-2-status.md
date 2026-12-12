@@ -567,21 +567,28 @@ graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_j
   byte-identical to the code's (`initialization.verify`). `protocol.state_of` fills the omitted
   fields for observers. SEL suite: 89 passed, 21 histories conform.
 
-Next: A2 — per program in `programs.md` the control states, handlers, transitions, observations,
-invariants, rest condition and external hypotheses, and `translate`-level construction tests for
-every program.
+### 2026-12-12 — A2, A3, A5: constructions tested, conformance D–H, Worker credentials
 
-## Remaining limitations
+- **A2.** Construction tests for every program: Model, MCP, Auth and Agent
+  (`test_service_construction.py`) join Registry, Admin, Provider, Tool, Session and Sandbox.
+- **A3 D.** The Session Provider records its decision `A(u, c, Λ)` with the session;
+  `table_granted` checks the table strictly against it. `U` is spawned with `R` as its
+  environment and sends its member notice (`registered_members`). A failed construction records
+  the ends it leaves (`left`).
+- **A3 E.** A dispatched executor is checked by its type's descriptor (`_declared_init`).
+- **A3 F.** `declared_contracts`: every program's declared invariants and keyed edges, read from
+  its code, on every committed state (a path through `ABSENT` is not a move).
+- **A3 G.** `session_flows`: SEL-21's premises and conclusion over the journal's steps from each
+  session's creation, `K` and `H` as SEL19 defines them. The `deployment` fixture passes the
+  journal; every end-to-end test runs all checkers.
+- **A3 H.** `docs/verification/conformance.md` classifies every Formal SEL property and
+  hypothesis; none outstanding. H_NR: a lease margin before the intent and before the invocation
+  (`runtime.activation_live`, SDK `lease_left_ms`); the operating conditions and restricted paths
+  are stated there. MCP's effect class is configured per server (`effect`, default
+  `nonrepeatable`). The Agent never repeats an `uncertain` call and reports it; it stops after 32
+  tool calls.
+- **A5** (`entelia` `be3fca2`): scoped Worker credentials in the server.
+- **OOM guard** (`entelia` SDK testing): a history over 32 MB is not checked; the oracle runs
+  with at most 4 GB (notes/2026-12-12-oom-incident.md).
 
-- **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
-  This includes Stop (C3.5): `protocol.Stop` is defined, but no standard program handles it, so
-  ending an Agent's work on request is a product policy still to decide.
-- **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
-  (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
-  Engine-enforced. `security.md` §2 lists the obligations.
-- **No exactly-once, no external rollback.** A non-repeatable call whose activation is lost is
-  `uncertain`; restore undoes no external effect (K4). The tests show this; nothing claims more.
-- **Scheduling**: a failed exposed executor is offered again on a new input, or after
-  `idle_offer_interval_ms` (60 s by default). This is the Milestone 1 `fair` policy, unchanged.
-- **User screens and the Entelia App**: unchanged until the user-facing Gateway contracts are
-  complete. Sandbox resource limits are the deployment's (cgroups), outside bubblewrap.
+Next: report step A; B0 needs approval before B1.

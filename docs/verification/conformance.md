@@ -1,0 +1,115 @@
+# SEL conformance: every property and how it holds
+
+This document says, for every property of Formal's SEL (`entelia-formal` `spec/sel.md`, v0.1.1) and
+every hypothesis its theorems rest on, how this implementation stands to it. Each is in exactly one
+class:
+
+- **enforced**: checked by code at every commit (the SDK's construction checks: the control
+  graph, fragment write scopes, keyed edges, declared invariants; or a refusal in the program), or
+  by a contract checker (`conformance/src/entelia_conformance/checks.py`) that runs on the retained
+  history of every end-to-end test (the `deployment` fixture's teardown) and of the provisioning,
+  registry and configurator tests;
+- **trusted implementation assumption**: our code implements it and tests exercise it, but no
+  check refuses or detects a violation on an arbitrary history;
+- **external hypothesis**: about a Worker's or the outside world's behaviour, which committed data
+  cannot show (Formal SEL21.1: these get no definition and become no Engine state);
+- **outstanding**: known not to hold. None is open (see the end of this document).
+
+Documenting a gap is not conformance: a property is enforced only if a check would catch its
+violation.
+
+## 1. Contracts and theorems
+
+| Formal | Property | Class | How |
+|---|---|---|---|
+| SEL3 | call protocol: keyed calls and replies, `KeyedGrounded` | enforced | `Caller`, `Server` fragments; keyed machines `calls`, `work` checked at every commit; `declared_contracts` |
+| SEL-2 | authorized answers | enforced | from `KeyedGrounded` with `Acc = Authorized`: `Server` intake refuses before any effect; `ingress` (for `U`) |
+| SEL4 T0–T3, SEL-3 | Tool record: one entry per `(c̄, κ)`, never removed, `done`/`uncertain` final, a non-repeatable operation enters as an intent | enforced | `Tool` fragment (keyed `record`, declared edges); `tool_records`, `declared_contracts` |
+| SEL4 effect class | one class per Tool, fixed | enforced | `EFFECT` (class-level), or `configured`: the executor's initialization parameter `effect` (MCP), refused by the descriptor's schema unless a class, written by no rule; `tool_records` refuses a change and checks intents by it |
+| SEL-4 | call correspondence | enforced | its hypotheses (C1)–(C3) are SEL3 and T0–T3 above |
+| SEL5.2, SEL-14 | registry admin authority; registry-side ends | enforced | admin ops refused unless through `admins` (`Server` intake); `forwards_outstanding` invariant; AdminInitial in `table_granted` |
+| SEL5.3, SEL-11 | resolution (a)–(e): bounded forwarding, local refusal, attenuation with provenance, nearest binding | trusted implementation assumption | `registry.py` `query`/`forward`; `test_registry.py`, `test_core_construction.py` |
+| SEL5.4, SEL-12 | member record grounding and soundness | enforced | `member_records`, `registered_members` |
+| SEL5.5, SEL-13 | member migration | trusted implementation assumption | `registry.py` `offer`/`give`/`send_consent`/`detach`; construction tests |
+| SEL5.6, SEL-A | acyclicity (optional) | enforced on this configuration | `acyclic` |
+| SEL6, SEL-9 | configured provisioning: `Ok`, linked initialization, handover, one child per request | enforced (`Ok`, linkage); trusted (once per request) | `entelia_core.policy` refuses at intake (fail-closed schema); keyed `work`; `test_provisioning.py` |
+| SEL7.2, SEL-1 | Session Provider: TableGranted (strict, from the recorded decision), AdminInitial, `Δ_T`, scoped ends, `SP` keeps nothing | enforced | `table_granted` |
+| SEL7.2 | `U` a member of `R` | enforced | `U` is spawned with `R` as its environment and sends its member notice; `table_granted`, `registered_members` |
+| SEL7.2 | a failed construction records the ends it leaves | enforced | `sessions[sid].left`; `table_granted` |
+| SEL7.2 (C3.7) | the decision `A(u, c, Λ)` still holds at the spawn | external hypothesis | the decision is taken once, at intake, and recorded; that the policy did not withdraw it meanwhile is the policy's |
+| SEL7.3 I0–I4, SEL-15, SEL-16, SEL-2 for `U` | keyed ingress, delegations, at most one dispatch, dispatch grounded in acceptance | enforced | `ingress` |
+| SEL7.3 | VerifiedAuth: the assertion verified before admission | trusted implementation assumption | the assertion is never committed (by design), so no checker can see it; `session.admitted`; negative end-to-end tests |
+| SEL7.3 | dispatch target checked by its initialization contract | enforced | the session refuses a target whose descriptor refuses the parameters (`bad_target`); `_declared_init` |
+| SEL8, SEL-7 | descriptions and listing | enforced (descriptions at creation); trusted (listing) | `table_granted`; `registry.py` `list` |
+| SEL9, SEL-17 | Auth answers sound for the call's arguments | external hypothesis `H_auth` | — |
+| SEL9 | credential mediation: no secret in committed data | external hypothesis `H_cred`; tested | the vault; the end-to-end test searches the store and journal for every secret |
+| SEL10, SEL-18 | User Interaction: pending across activations, responder authorized, a duplicate gets the recorded resolution | enforced (record); trusted (responder) | Tool record and keyed `prompts`; `ingress` for `respond` requests; S5-F tests |
+| SEL11 W0–W3, SEL-6 | Workspace scopes: entries kept, narrowing only, committed results within scope | trusted implementation assumption (W0–W3); enforced per session (scope prefixes) | `workspace.py`; `confinement` checks every scope reachable from a session is under the principal's prefix |
+| SEL-6, SEL-8 (actual effects) | operations and credentials within scope | external hypotheses `H_scope`, `H_W`, `H_K`, `H_S` | backends |
+| SEL12 | attachment and Sandbox | external hypotheses `H_K`, `H_S`; H_NR (§2) | — |
+| SEL13 A1–A3, SEL-5, SEL-10 | Agent work state and resumption from committed state | enforced (declared graph); trusted (`F_A` correspondence) | `declared_contracts`; `test_agent_recovery.py`, `test_service_construction.py` |
+| SEL14 Pu1 | the pure Agent takes no external input | enforced | `std.agent` declares no input rule (`takes_input` is false) |
+| SEL14, SEL-19 | purity on the journal; attribution to services | external hypotheses `H_pure`, `H_svc` | — |
+| SEL15, SEL-20 | description soundness for ok-results; MCP adapter | external hypotheses `H_ops`, `H_MCP` | — |
+| SEL19, SEL-21 | conditional capability flow | enforced on this configuration | `session_flows`: from each session's creation, `K` and `H` as SEL19 defines them, step by step over the journal; the premises (initial ends in `H`, no transfer of a `K`-end outside `H`) and the conclusion after every commit; `confinement` |
+| SEL1 `H_if` | Worker interfaces change no logical state outside a commit, give users no activation control, bypass no authorization | trusted implementation assumption | `entelia_std.runtime`; the SDK Worker |
+
+Tool backends' `H_F_T` (the external function behaves as its declared class says) is an external
+hypothesis for every Tool: read and idempotent operations harmless to repeat, deduplicated ones
+honouring the idempotency key.
+
+## 2. H_NR: non-repeatable effects
+
+User approval is authorization; it does not enforce H_NR. The Engine is not changed to simplify
+external effects. What holds, and under which conditions:
+
+| H_NR item | Class | How |
+|---|---|---|
+| 1. invoked only under the right that recorded the intent | enforced | `Tool.invoke_intent` compares the intent's `x` with the current right |
+| 2. at most once per introducing activation | enforced (on one Worker process) | `runtime.once` marks the start before the invocation |
+| 3. never once the activation has ended | trusted implementation assumption, under the operating conditions below | `runtime.activation_live` |
+| 4. an intent found under another right is `uncertain`, never invoked; a failed invocation is `uncertain` | enforced | `Tool.invoke_intent`; T3 keeps `uncertain` final |
+
+**Supported path.** A non-repeatable Tool runs on the SDK Worker (`entelia_std.runtime.serve`),
+which always acquires leased rights and renews them every third of the lease. An intent is
+recorded, and an invocation started, only while at least `nr_lease_margin_ms` of the lease
+(default: a third of it) is surely left at the Engine, counted from the send time of the last
+successful acquire or renewal (`lease_left_ms`). Otherwise the computation stops: before the
+intent, the call waits unread for the next right (nothing started, nothing `uncertain`); after
+it, the next right answers the intent `uncertain`. A right whose renewals have been failing starts
+nothing, so a lease the Engine has expired, and the executor offered to another Worker, does not
+start an invocation.
+
+**Operating conditions.** An operator revokes the right of a non-repeatable Tool, or restores a
+journal prefix that drops a commit recording an intent, only after the Worker that held the right
+is known to have stopped. Neither the Engine nor the Worker can see a revoke before the next
+renewal, so this is the operator's obligation. The remaining race is between the two hosts' clock
+rates over one lease.
+
+**Restricted paths.** Not supported for non-repeatable Tools: a Worker that does not acquire with
+leases, or that does not check the margin before an invocation (Engine `lease.allow_unleased`
+stays off); a revoke or restore against the operating conditions.
+
+**Reporting.** An uncertain outcome is answered `uncertain` and stays so (T3). The standard Agent
+never repeats it automatically: an action identical to one answered `uncertain` in the task (same
+tool, operation and input) is not called again; the Model is told
+`refused: uncertain_not_repeated`, and the task's answer lists every uncertain call
+(`ok.uncertain`), so the user decides whether to try again. A committed result is not uncertain.
+The Agent also stops a task after `MAX_TOOL_CALLS` (32) tool calls, so no Model can make it loop.
+
+## 3. Outside SEL
+
+- **Worker credentials** (`entelia` api.md §2.1, production.md A5): a credential scoped to classes
+  and to Worker names limits which Worker may realize which executors. Access control on the API,
+  not a SEL property.
+
+## 4. Outstanding
+
+None open. Closed in this pass:
+
+- MCP's effect class was fixed at `deduplicated`, a claim of `H_F_T` that a server not honouring
+  idempotency keys breaks. It is now the MCP executor's initialization parameter `effect`,
+  `nonrepeatable` unless the definition (`mcp_effect`) names a weaker class for a server known to
+  support it.
+- The Agent re-asked an `uncertain` non-repeatable call under a new key, against decision 1. It
+  now declines and reports it.

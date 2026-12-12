@@ -67,8 +67,8 @@ def test_no_program_list_and_no_imports_between_packages():
 def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     """The tools pool's Worker is killed while the Sandbox command runs. No other pool takes the
     Sandbox: its call stays open (the right is offered only to Workers hosting ``std.sandbox``).
-    A replacement tools Worker answers ``uncertain`` (H_NR), the Agent asks again, and the task
-    completes. Every Worker's log is checked when the deployment stops: none was offered a type
+    A replacement tools Worker answers ``uncertain`` (H_NR); the Agent does not repeat it
+    (production.md decision 1) and the task completes, reporting the uncertain call. Every Worker's log is checked when the deployment stops: none was offered a type
     its pool does not host."""
     d = deployment
     hold = d.dir / "hold"
@@ -89,10 +89,10 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     d.start_worker("tools-2", "tools")
     prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]  # the agents pool asks the user
     d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", ALICE, {"key": "r1", "answer": "yes"})
-    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
-    assert "lines: 3" in text, text
+    ok = d.done(ALICE, sid, "t1")["result"]["ok"]
+    assert "lines: ?" in ok["text"] and [u["tool"] for u in ok["uncertain"]] == ["sandbox"], ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
-    assert len(runs) == 2 and runs[0]["tag"] != runs[1]["tag"], runs  # never the same call twice
-    assert [e["st"] for e in sandbox_runs()] == ["uncertain", "done"]
+    assert len(runs) == 1, runs  # started once, never again
+    assert [e["st"] for e in sandbox_runs()] == ["uncertain"]
     hosting = {p.name: p.read_text() for p in d.logs}
     assert all("hosting " in text for text in hosting.values()), hosting.keys()

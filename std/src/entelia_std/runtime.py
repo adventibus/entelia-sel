@@ -93,11 +93,24 @@ _STARTED = object()
 
 
 def activation_live() -> None:
-    """Returns if the calling activation still holds its right, else raises the SDK's
-    ``ActivationOver``: an ended activation starts no invocation (H_NR 3)."""
+    """Returns if the calling activation still holds its right with enough of its lease left,
+    else raises the SDK's ``ActivationOver``: an ended activation starts no invocation (H_NR 3).
+
+    The supported path (docs/verification/conformance.md, H_NR): a leased right, and an invocation
+    started only while at least ``nr_lease_margin_ms`` (default: a third of the lease, one renewal
+    period) of the lease is surely left at the Engine. A right whose renewals have failed for that
+    long starts nothing: the Engine may already have expired it and offered the executor to another
+    Worker. What remains is a start racing an operator's revoke or restore, excluded by the
+    operating condition, and the two hosts' clock rates."""
     ctx = current()
-    if ctx is not None and ctx.ended:
+    if ctx is None:
+        return
+    if ctx.ended:
         raise ActivationOver("the activation has ended: no invocation")
+    margin = config().get("nr_lease_margin_ms", ctx.lease_ms / 3)
+    left = ctx.lease_left_ms
+    if left < margin:
+        raise ActivationOver(f"{left:.0f} ms of the lease surely left, under {margin:.0f}: no invocation")
 
 
 def once(x: int, key: Any, invoke: Any) -> Any:

@@ -160,9 +160,10 @@ def test_delegation(deployment):
 
 
 def test_worker_lost_during_a_nonrepeatable_run(deployment):
-    """H_NR (milestone-2.md 2-b, 5-b): every Worker is killed while the Sandbox command is under
-    way. The replacement does not run it again under the same call: it answers ``uncertain``; the
-    Agent asks again under a new key, which runs once; the task completes."""
+    """H_NR (milestone-2.md 2-b, 5-b; production.md decision 1): every Worker is killed while the
+    Sandbox command is under way. The replacement does not run it again: it answers ``uncertain``.
+    The Model asks for the same command again; the Agent does not make it (an uncertain effect is
+    never repeated automatically) and the task's answer reports the uncertain call."""
     d = deployment
     hold = d.dir / "hold"
     hold.write_text("")
@@ -175,13 +176,14 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     hold.unlink()
     d.start_pools(generation=2)  # their replacements
     answer(d, ALICE, sid, "r1", "no")
-    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
-    assert "lines: 3" in text, text
+    ok = d.done(ALICE, sid, "t1")["result"]["ok"]
+    assert "lines: ?" in ok["text"], ok
+    assert [u["tool"] for u in ok["uncertain"]] == ["sandbox"] and ok["uncertain"][0]["req"]["op"] == "run", ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
-    assert len(runs) == 2 and runs[0]["tag"] != runs[1]["tag"], runs  # a new key, never the same call twice
+    assert len(runs) == 1, runs  # started once, never again
     agent = next(x for _, t, x, _ in d.states() if t == "std.agent")
     outs = [t["out"] for t in agent["transcript"] if t.get("tool") == "sandbox"]
-    assert outs[0] == {"uncertain": None} and "ok" in outs[1], outs
+    assert outs == [{"uncertain": None}, {"refused": "uncertain_not_repeated"}], outs
 
 
 def test_restore_shows_the_retained_state(deployment):

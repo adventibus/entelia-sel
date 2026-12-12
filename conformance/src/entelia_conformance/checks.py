@@ -37,6 +37,7 @@ ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "dispatched": 3, "done": 4}
 class Snapshot:
     def __init__(self, raw: dict) -> None:
         self.states: dict[str, tuple[str, Any]] = {}
+        self.data: dict[str, list] = {cre: e["data"] for cre, e in raw["executors"].items()}
         for cre, e in raw["executors"].items():
             s = state_of(e["data"])
             if s is not None:
@@ -85,6 +86,8 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                 now[_k(e)] = e
             before = h[i - 1].states.get(cre)
             old = {_k(e): e for e in before[1]["record"]} if before else {}
+            if before and before[1].get("effect") != after.get("effect"):
+                bad.append(f"J≤{i} {cre}: its effect class changed")  # SEL4: one class, fixed
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
@@ -94,7 +97,8 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                 elif e["req"] != n["req"]:
                     bad.append(f"J≤{i} {cre}: the request of {k} changed")
             for k, n in now.items():
-                if k not in old and (t, n["req"].get("op")) in NONREPEATABLE and n["st"] != "intent":
+                nr = (t, n["req"].get("op")) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
+                if k not in old and nr and n["st"] != "intent":
                     bad.append(f"J≤{i} {cre}: non-repeatable {k} entered as {n['st']}, not as an intent")
     return bad
 
@@ -160,7 +164,30 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
-    return []
+    return _declared_init(s, i, agent, x["target"])
+
+
+def _declared_init(s: Snapshot, i: int, agent: str, target: dict) -> list[str]:
+    """The target checked by its own initialization contract (its package's descriptor), not by its
+    internal state: the dispatched executor's declared parameters are those the session gave."""
+    from entelia import packages
+    try:
+        desc = packages.descriptor(target["type"])
+    except Exception:  # noqa: BLE001 — the type is not installed here: nothing to check against
+        return []
+    if desc is None:
+        return [f"J≤{i} {agent}: dispatched to {target['type']}, which declares no initialization"]
+    x = s.states[agent][1]
+    params = set(desc.get("params", {}))
+    bad = [f"J≤{i} {agent}: initialization parameter {n!r} is not {target['type']}'s"
+           for n in [*(target.get("init") or {}), "env", "tools"] if n not in params]
+    for n, v in (target.get("init") or {}).items():
+        if n in params and x.get(n) != v:
+            bad.append(f"J≤{i} {agent}: initialization parameter {n!r} is {x.get(n)!r}, not the target's {v!r}")
+    for n, e in (x.get("tools") or {}).items():
+        if s.owner(e) != agent:
+            bad.append(f"J≤{i} {agent}: tool {n!r} is not its own end")
+    return bad
 
 
 def service_kinds(s: Snapshot) -> dict[str, dict]:
@@ -209,10 +236,25 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             if r is None or r not in s.states:
                 continue
             seen.add(u)
-            sp = next(p for p in providers if any(v.get("status") == "created" and v["principal"] == x["principal"]
-                                                  for v in p["sessions"].values()))
-            svcs = [v for v in sp["services"] if allow(x["principal"], "use:" + v["name"])]
+            sp = next((p for p in providers if p["sessions"].get(x["session"], {}).get("principal") == x["principal"]), None)
+            if sp is None:
+                bad.append(f"J≤{i} {u}: no Session Provider records session {x['session']!r}")
+                continue
+            # A(u, c, Λ): the decision the Provider recorded at intake (strict: the table is that
+            # decision, whatever the policy says now); each recorded name allowed by the policy
+            decision = sp["sessions"][x["session"]].get("allowed")
+            if decision is None:
+                bad.append(f"J≤{i} {u}: the Provider recorded no decision for session {x['session']!r}")
+                continue
+            if any(not allow(x["principal"], "use:" + n) for n in decision):
+                bad.append(f"J≤{i} {u}: the recorded decision {decision} is not the policy's")
+            svcs = [v for v in sp["services"] if v["name"] in decision]
             rx = s.states[r][1]
+            # U is a member of R (SEL5.4): its environment is its own end whose dual R owns
+            env = x.get("env") or {}
+            d = env.get("endpoint") if isinstance(env, dict) else None
+            if d is None or s.owner(d) != u or s.peer(d) != r:
+                bad.append(f"J≤{i} {u}: not a member of its registry {r} (environment {env})")
             table = {name: end for name, end, _ in rx["D"]}
             want = {v["name"]: v for v in svcs if v["kind"] != "scoped"}
             if set(table) != set(want):
@@ -235,7 +277,34 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             if set(x["scoped"]) != {v["name"] for v in svcs if v["kind"] == "scoped"} \
                     or any(s.owner(e) != u for e in x["scoped"].values()):
                 bad.append(f"J≤{i} {u}: scoped ends are not the allowed scoped services'")
+    for i, s in enumerate(h):  # a failed construction records the ends it leaves with the Provider
+        for cre, p in s.of("std.sessions").items():
+            for sid, v in p["sessions"].items():
+                if v.get("status") == "failed" and "left" not in v:
+                    bad.append(f"J≤{i} {cre}: failed session {sid!r} without the record of its ends")
     return bad
+
+
+def registered_members(h: list[Snapshot]) -> list[str]:
+    """SEL5.4 for ``U``: once ``U``'s member notice is sent and ``R`` has read it (nothing left
+    unread through ``U``'s end), ``R``'s member record ``M`` holds ``R``'s end of that channel."""
+    bad = []
+    for i, s in enumerate(h):
+        for u, x in s.of("std.session").items():
+            d = (x.get("env") or {}).get("endpoint")
+            r = s.peer(d) if d else None
+            if r not in s.states or x.get("member") != "sent" or _unread(s, d):
+                continue
+            dual = {"chan": d["chan"], "sign": "-" if d["sign"] == "+" else "+"}
+            if dual not in s.states[r][1].get("members", []):
+                bad.append(f"J≤{i} {r}: U {u}'s member notice read, not recorded")
+    return bad
+
+
+def _unread(s: Snapshot, d: dict) -> int:
+    """Messages written through ``d`` and not yet read."""
+    c = s.channels.get(key(d["chan"]))
+    return len(c[d["sign"]].get("h", [])) if c else 0
 
 
 def confinement(h: list[Snapshot]) -> list[str]:
@@ -300,5 +369,148 @@ def acyclic(h: list[Snapshot]) -> list[str]:
     return bad
 
 
-def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    return tool_records(h) + ingress(h, allow) + table_granted(h, allow) + confinement(h) + member_records(h) + acyclic(h)
+_programs: dict[str, Any] = {}
+
+
+def _program(type_: str) -> Any:
+    """An instance of the installed program of ``type_``, or ``None`` (code not installed here)."""
+    if type_ not in _programs:
+        from entelia import packages
+        try:
+            _programs[type_] = packages.program(type_)()
+        except Exception:  # noqa: BLE001
+            _programs[type_] = None
+    return _programs[type_]
+
+
+def declared_contracts(h: list[Snapshot]) -> list[str]:
+    """Contract-driven: each program's own declarations, read from its code, on every committed
+    state — every declared invariant holds, and every keyed entry's status changes only along a
+    path of edges the program's rules declare (a commit may apply several rules). Nothing here is
+    specific to a program: a third-party package is checked by what it declares."""
+    from entelia.program import NOT_DECODED
+    from entelia.rules import ABSENT
+    from entelia.wire import Payload
+    bad, typed = [], {}
+    for i, s in enumerate(h):
+        now = {}
+        for cre, (t, _) in s.states.items():
+            prog = _program(t)
+            if prog is None or not hasattr(prog, "_invariants"):
+                continue
+            raw = json.dumps(s.data[cre], sort_keys=True)
+            old = typed.get(cre)
+            x = old[2] if old and old[1] == raw else prog.state_of(Payload.from_json(s.data[cre]))
+            now[cre] = (t, raw, x)
+            if old and old[1] == raw:
+                continue
+            if x is NOT_DECODED:
+                bad.append(f"J≤{i} {cre}: committed data its program {t} does not decode")
+                continue
+            for name in prog._invariants:
+                try:
+                    holds = prog.invariant_holds(name, x)
+                except Exception as e:  # noqa: BLE001 — a committed state the invariant cannot read
+                    holds, name = False, f"{name} ({type(e).__name__}: {e})"
+                if not holds:
+                    bad.append(f"J≤{i} {cre}: invariant {t}.{name} does not hold")
+            if old is None or old[0] != t:
+                continue
+            for k in prog.keyed:
+                before, after = k.statuses(old[2]), k.statuses(x)
+                edges = {(a, b) for r in prog._rules for a, b in r.edges(k.field)}
+                for key_ in set(before) | set(after):
+                    a, b = before.get(key_, ABSENT), after.get(key_, ABSENT)
+                    if a != b and not _reachable(edges, a, b, ABSENT):
+                        bad.append(f"J≤{i} {cre}: {t}.{k.field}[{key_!r}] {a!r} -> {b!r}, along no declared edges")
+        typed = now
+    return bad
+
+
+def _reachable(edges: set, a: Any, b: Any, absent: Any) -> bool:
+    """A path of declared edges from ``a`` to ``b`` that passes through ``absent`` only at its ends:
+    an entry removed and added again under the same key in one commit is not one entry's move
+    (keys are never reused)."""
+    seen, todo = {a}, [a]
+    while todo:
+        c = todo.pop()
+        for x, y in edges:
+            if x == c and y not in seen:
+                if y == b:
+                    return True
+                if y != absent:
+                    seen.add(y)
+                    todo.append(y)
+    return False
+
+
+def journal(get: Callable[[int, int], dict], length: int) -> list[dict]:
+    """The retained journal's records ``1..length``; ``get(from, limit)`` is
+    ``GET /v1/admin/journal``."""
+    out: list[dict] = []
+    while len(out) < length:
+        out += get(len(out) + 1, min(1000, length - len(out)))["records"]
+    return out
+
+
+def capability_flow(h: list[Snapshot], records: list[dict], start: Callable[[Snapshot], tuple[set, set] | None]) -> list[str]:
+    """SEL-21's premises over the steps of the retained journal, from the first state ``t0`` where
+    ``start`` gives ``(K, H)`` (channel keys, executors): every end of every ``K``-channel owned in
+    ``H`` at ``t0``; then, step by step, ``K`` and ``H`` evolve as SEL19 defines them (dup across a
+    ``K``-end joins ``K``; a spawn by an ``H``-executor joins ``H``, its channel ``K`` — this
+    configuration declares every such spawn protected; a closed channel leaves ``K``), and no step
+    transfers an end of a ``K``-channel to an executor outside ``H``. The theorem's conclusion is
+    checked after every commit as well, as a check of this checker. The journal is the retained
+    one, so every restore went to a state at or after ``t0`` if ``t0`` is in it."""
+    bad, K, H = [], None, None
+    for i, s in enumerate(h):
+        if K is None:
+            got = start(s)
+            if got is None:
+                continue
+            K, H = set(got[0]), set(got[1])
+            for c in K:
+                ch = s.channels.get(c)
+                if ch and (ch["+"]["owner"] not in H or ch["-"]["owner"] not in H):
+                    bad.append(f"J≤{i} premise: K-channel {c} has an end outside H")
+            continue
+        for st in records[i - 1]["steps"]:
+            op = st["op"]
+            if op == "spawn" and st["actor"] in H:
+                H.add(st["child"])
+                K.add(key(st["chan"]))
+            elif op == "dup" and key(st["via"]["chan"]) in K:
+                K.add(key(st["chan"]))
+            elif op == "xfer" and key(st["ep"]["chan"]) in K and st["target"] not in H:
+                bad.append(f"J≤{i}: an end of K-channel {key(st['ep']['chan'])} transferred to {st['target']}, outside H")
+            elif op == "close":
+                K.discard(key(st["chan"]))
+        for c in K:
+            ch = s.channels.get(c)
+            if ch and (ch["+"]["owner"] not in H or ch["-"]["owner"] not in H):
+                bad.append(f"J≤{i} conclusion: K-channel {c} has an end outside H")
+    return bad
+
+
+def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
+    """``capability_flow`` for every session, from the commit that creates it: ``H`` its members
+    (``sessions``), ``K`` the channels both of whose ends they own."""
+    bad = []
+    principals = {x["principal"] for s in h for x in s.of("std.session").values()}
+    for p in sorted(principals):
+        def start(s: Snapshot, p: str = p) -> tuple[set, set] | None:
+            H = {c for c, q in sessions(s).items() if q == p}
+            if not any(s.states.get(c, ("",))[0] == "std.session" for c in H):
+                return None
+            K = {n for n, c in s.channels.items() if c["+"]["owner"] in H and c["-"]["owner"] in H}
+            return K, H
+        bad += [f"session of {p}: {b}" for b in capability_flow(h, records, start)]
+    return bad
+
+
+def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None) -> list[str]:
+    out = tool_records(h) + ingress(h, allow) + table_granted(h, allow) + confinement(h) + member_records(h) \
+        + acyclic(h) + declared_contracts(h) + registered_members(h)
+    if records is not None:
+        out += session_flows(h, records)
+    return out

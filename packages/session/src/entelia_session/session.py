@@ -47,7 +47,7 @@ from entelia.initialization import InitError
 from entelia_std import authz
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
-from entelia_std.fragments import Caller, Invalid, Server
+from entelia_std.fragments import Caller, Environment, Invalid, Server
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
@@ -187,7 +187,8 @@ class SessionProvider(Standard):
 
     @invariant
     def pending_exactly_in_progress(self, s: SessionsState) -> bool:
-        return set(s.pending) == {sid for sid, v in s.sessions.items() if v["status"] in ("pending", "asking")}
+        return set(s.pending) == {sid for sid, v in s.sessions.items() if v["status"] in ("pending", "asking")} \
+            and all(s.sessions[sid]["allowed"] == p["allowed"] for sid, p in s.pending.items())
 
     @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=SESSION_EDGES)
     def take_input(self, c: Any, body: bytes) -> None:
@@ -203,8 +204,9 @@ class SessionProvider(Standard):
         if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not authz.allow(sub, "createSession"):
             s.sessions[sid] = {"status": "denied", "principal": sub}
             return
-        s.sessions[sid] = {"status": "pending", "principal": sub}
-        s.pending[sid] = {"principal": sub, "allowed": decide(s, sub), "ends": {}, "binds": {}}
+        decision = decide(s, sub)  # A(u, c, Λ), recorded with the session and never re-read from the policy
+        s.sessions[sid] = {"status": "pending", "principal": sub, "allowed": decision}
+        s.pending[sid] = {"principal": sub, "allowed": decision, "ends": {}, "binds": {}}
 
     @transition(moves={"sessions": [("pending", "asking")]}, when=lambda g: in_status(g, "pending") is not None)
     def ask(self, tx: Any) -> None:
@@ -256,8 +258,9 @@ class SessionProvider(Standard):
             or Caller.replies("session.bind", end_replies(False))(c, m))
     def call_failed(self, c: Any, m: P.Reply) -> None:
         call = Caller.take(c, m)
-        del c.state.pending[call["session"]]
-        c.state.sessions[call["session"]]["status"] = "failed"  # the ends it has stay with the Provider, unused
+        p = c.state.pending.pop(call["session"])
+        # the ends it obtained stay with the Provider, unused, and are recorded with the session
+        c.state.sessions[call["session"]].update(status="failed", left=sorted(p["ends"]))
 
     @handle(P.Reply, when=lambda c, m: (call := Caller.matched(c, m)) is not None
             and call["purpose"].startswith("session.") and call["session"] not in c.state.pending)
@@ -293,8 +296,11 @@ class SessionProvider(Standard):
         q_r = tx.spawn("std.registry", lambda ends: {"D": table, "desc": desc, "admins": [P.ref(ends.spawn)]})
         for e in moved:
             tx.xfer(e, q_r)
+        # U is a member of R (SEL5.4): its environment is its end toward R, and its first commit
+        # writes the member notice through it, which R records
         q_u = tx.spawn(UserSession, SessionState(principal=principal, session=sid, alias=f"session.{sid}",
-                                                 r=q_r, scoped=scoped, children=children, target=dict(s.target)))
+                                                 r=q_r, scoped=scoped, children=children, target=dict(s.target),
+                                                 env=P.endpoint_env(P.ref(q_r)), member="due"))
         tx.xfer(q_r, q_u)
         for e in [*scoped.values(), *children.values()]:
             tx.xfer(e, q_u)
@@ -369,7 +375,7 @@ class UserSession(Standard):
     idle = Idle.RELEASE  # exposed: never rests (K4)
     uses_env = False
     keyed = (Keyed("requests", status="status"), Keyed("prompts", status="status", key=lambda p: prompt_id(p["iota"])))
-    fragments = (Server(set()), OWN, Caller, Invalid)
+    fragments = (Server(set()), OWN, Caller, Environment, Invalid)
 
     @staticmethod
     def alias_of(x: Any) -> str | None:

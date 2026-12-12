@@ -6,7 +6,7 @@ from __future__ import annotations
 from entelia_std import credentials
 from entelia_std import protocol as P
 from entelia_std import runtime
-from entelia_std.tool import ToolService, ToolState
+from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
 
 from .backend import McpClient
 
@@ -14,17 +14,24 @@ from .backend import McpClient
 class McpState(ToolState):
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"
+    # The server's effect class (SEL4), fixed at initialization: nonrepeatable unless the definition
+    # names a weaker one for a server known to honour it (deduplicated: it honours
+    # ``_meta.idempotencyKey``; idempotent or read: its tools are safe to repeat). H_F_T is the
+    # server's: the class is the configuration's claim about it, not checked here.
+    effect: str = "nonrepeatable"
 
 
 class Mcp(ToolService):
     """An MCP server's tools as Tool operations (SEL15): ``list`` from ``tools/list``; ``invoke``
-    maps one-to-one to ``tools/call`` with the secret a credential reference resolves to, as a
-    deduplicated operation: the call's idempotency key travels in ``_meta``."""
+    maps one-to-one to ``tools/call`` with the secret a credential reference resolves to, under the
+    server's configured effect class (``effect``); the call's idempotency key travels in ``_meta``
+    whatever the class."""
 
     type = "std.mcp"
     State = McpState
-    EFFECT = "deduplicated"  # tool calls carry the idempotency key; listing takes the same class
+    EFFECT = CONFIGURED  # the server's class, from the state; listing takes the same class
     OPS = {"list": "invoke", "invoke": "invoke"}
+    PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}}  # fixed: no rule writes it
 
     def invoke(self, s: McpState, job: dict) -> dict:
         req = job["req"]

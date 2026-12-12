@@ -77,6 +77,9 @@ class Standard(Program[StdState]):
     # The public initialization parameters: the fields a provider's policy may let a caller set,
     # each with its schema (entelia_core.policy). Internal and authority fields are never here.
     PARAMS: dict[str, dict] = {}
+    # Narrower schemas for initialization parameters than their codecs give (e.g. an ``enum``): the
+    # descriptor's, so a creator with only the metadata is refused a bad value before any spawn.
+    PARAM_SCHEMAS: dict[str, dict] = {}
     # The fields a creator may set; None: every field but the internal ones. A type with invariants or
     # initial predicates of its own ships a descriptor only with INIT = (): one initial state, the
     # default, checked against them when the descriptor is made.
@@ -106,7 +109,8 @@ class Standard(Program[StdState]):
             x = prog.initial()
             if cls.INIT != () or not prog.is_initial(x) or not prog.invariant(x):
                 return None
-        params = {k: v for k, v in cls.State.field_schemas().items() if k in cls.init_fields()}
+        params = {k: cls.PARAM_SCHEMAS.get(k, v) for k, v in cls.State.field_schemas().items()
+                  if k in cls.init_fields()}
         if cls.uses_env:
             params["env"] = ENV_SCHEMA
         else:

@@ -80,8 +80,8 @@ def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
     view = lambda s: View(sb.typed_state(s), {A: Payload([]), B: Payload([])})  # noqa: E731
 
     class Activation:
-        def __init__(self, right: int) -> None:
-            self.right, self.ended = right, False
+        def __init__(self, right: int, left: float = 3000) -> None:
+            self.right, self.ended, self.lease_ms, self.lease_left_ms = right, False, 3000, left
 
     from entelia_std import runtime
     monkeypatch.setattr(runtime, "current", lambda: Activation(7))
@@ -93,3 +93,57 @@ def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
     s = c.states[-1]
     assert [e["st"] for e in s.record] == ["uncertain"] and invoked == []
     assert [m.out for m in written([c], A)] == [P.UNCERTAIN]
+
+
+def test_no_invocation_without_enough_lease_left(monkeypatch):
+    """H_NR's supported path: an intent is invoked under its own right only while at least the
+    margin of the lease is surely left at the Engine; otherwise the computation stops, nothing is
+    invoked, and nothing is committed (a later right answers the intent ``uncertain``)."""
+    import pytest
+    from entelia.worker import ActivationOver
+    from entelia_sandbox import Sandbox, SandboxState
+    from entelia_std import runtime
+
+    monkeypatch.setattr(runtime, "_invoked", {})  # this Worker process's per-right starts: none yet
+    invoked = []
+    monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: invoked.append(job) or P.ok())
+    sb = Sandbox()
+    job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
+    s = SandboxState(ws=B, work=[], record=[{**job, "st": "intent", "x": 7}])
+    view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
+
+    class Activation:
+        right, ended, lease_ms = 7, False, 3000
+
+        def __init__(self, left: float) -> None:
+            self.lease_left_ms = left
+
+    monkeypatch.setattr(runtime, "current", lambda: Activation(900))  # under a third of 3000
+    with pytest.raises(ActivationOver):
+        translate(sb, view, x=7, n=1, trace=True)
+    assert invoked == []
+    monkeypatch.setattr(runtime, "current", lambda: Activation(2500))
+    c = translate(sb, view, x=7, n=1, trace=True)
+    assert [e["st"] for e in c.states[-1].record] == ["done"] and len(invoked) == 1
+
+
+def test_no_intent_without_enough_lease_left(monkeypatch):
+    """The intent is recorded only while the activation could still invoke it: without enough of
+    the lease left, nothing is committed and the call waits for the next right (no ``uncertain``
+    for an effect never started)."""
+    import pytest
+    from entelia.worker import ActivationOver
+    from entelia_sandbox import Sandbox, SandboxState
+    from entelia_std import runtime
+
+    sb = Sandbox()
+    job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
+    s = SandboxState(ws=B, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
+    view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
+
+    class Activation:
+        right, ended, lease_ms, lease_left_ms = 7, False, 3000, 500
+
+    monkeypatch.setattr(runtime, "current", lambda: Activation())
+    with pytest.raises(ActivationOver):
+        translate(sb, view, x=7, n=1, trace=True)

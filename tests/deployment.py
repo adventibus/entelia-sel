@@ -154,10 +154,25 @@ class Deployment:
 
         return checks.history(get, get(0)["journal_length"])
 
+    def records(self) -> list:
+        """The retained journal's records (operator's view): the steps SEL-21's premises are about."""
+        from entelia_conformance import checks
+        headers = {"Authorization": f"Bearer {self.server.token('admin.token')}"}
+
+        def get(start: int, limit: int) -> dict:
+            r = httpx.get(f"{self.server.direct_url}/v1/admin/journal", params={"from": start, "limit": limit},
+                          headers=headers, timeout=60)
+            r.raise_for_status()
+            return r.json()
+
+        return checks.journal(get, get(1, 1)["journal_length"])
+
     def contract_violations(self) -> list[str]:
         from entelia_conformance import checks
         allowed = POLICY["allow"]
-        return checks.all_checks(self.history(), lambda p, a: a in allowed.get(p, []))
+        h = self.history()
+        records = self.records()
+        return checks.all_checks(h, lambda p, a: a in allowed.get(p, []), records[:len(h) - 1])
 
     # ---- the user's side: the gateway -----------------------------------------------------------
 

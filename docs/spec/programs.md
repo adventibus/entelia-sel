@@ -181,7 +181,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Workspace | `read`, `list`, `stat`, `write`, `delete`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{"kind", "size"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
-| MCP | `list`; `invoke` (deduplicated) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
+| MCP | `list`; `invoke` (the server's configured class) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
 | Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / — / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
 | User Interaction | `ask` | `question` | `{"answer": a, "by": u}` | SEL10 |
 | Agent | `task` | `text` | `{"text": answer}` | SEL13 A2 |
@@ -258,7 +258,7 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
 | Model, acme echo | read | — |
 | Workspace | idempotent (writes, deletes; reads take the same class) | `narrow`, `derive` |
 | Auth | idempotent | `session`, `derive` |
-| MCP | deduplicated (`list` takes the same class) | — |
+| MCP | `configured`: the executor's `effect` (initialization parameter, default `nonrepeatable`; the definition's `mcp_effect`); `list` takes the same class | — |
 | Sandbox | nonrepeatable | `bind` |
 | User Interaction | nonrepeatable (vacuous: it invokes nothing) | `ask` |
 
@@ -395,7 +395,7 @@ committed by `U` under BoundAuthorized (§7.2).
   tests), `anthropic` (Claude through the Anthropic SDK; the Agent's harness offers one client tool
   `use`: service, operation, input), `openai-compatible` (Chat Completions). One Worker serves
   executors on different targets; secrets are the Worker's.
-- **MCP:** `list` (`tools/list`) and `invoke` (`tools/call`, deduplicated) over stdio. A call needing
+- **MCP:** `list` (`tools/list`) and `invoke` (`tools/call`, under the server's configured class; the idempotency key always in `_meta`) over stdio. A call needing
   credentials carries a reference ι, resolved by the adapter's Worker.
 
 ## 12. Agent [F: SEL13, SEL14]
@@ -503,10 +503,10 @@ type's descriptor (sdk.md §7.5).
 | Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |
 | Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `bind`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
 | Model `std.model` | Tool `read` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | the target resolved by the Worker, no fallback |
-| MCP `std.mcp` | Tool `deduplicated` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_{\mathrm{MCP}}$: the server honours the idempotency key |
+| MCP `std.mcp` | Tool `configured` (`effect`, fixed) | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` (classes below `nonrepeatable`), `Tool.intend`, `Tool.invoke_intent` (`nonrepeatable`) | — | rests | $H_{\mathrm{MCP}}$, and for `deduplicated` that the server honours the idempotency key |
 | Auth `std.auth` | Tool `idempotent`; a binding's principal fixed | `Tool.take_call` | `bind_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | the vault (H_cred) |
 | Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
-| Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `give_up`, `finish`, `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
+| Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `decline` (an action answered `uncertain` before: not repeated), `give_up` (also past `MAX_TOOL_CALLS`), `finish` (lists the uncertain calls), `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
 
 Construction tests at `translate` level, one file per group: `test_configurator_construction.py`;
 `test_core_construction.py` (Registry, Admin, Provider: intake refusals, one entry per call,
