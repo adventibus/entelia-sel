@@ -18,6 +18,7 @@
  },
  "public": {},
  "state": {
+  "answers": [],
   "calls": [],
   "ctr": 0,
   "env": null,
@@ -25,6 +26,7 @@
   "record": [],
   "resource": "",
   "scopes": [],
+  "strays": 0,
   "work": []
  },
  "type": "std.workspace"

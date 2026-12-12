@@ -1,0 +1,129 @@
+"""Construction parts of the standard programs (docs/plans/construction-review.md §4.1).
+
+Each is an SDK ``Fragment`` (sdk.md §7.5): rules and helpers a program lists in ``fragments``, with
+the state fields it writes. None decides a program's control: a program declares its own
+handlers and transitions and uses these for what every program does alike.
+
+- ``Caller`` (SEL3): keyed calls, numbered from ``ctr`` (never reused, restores included). A
+  reply is the answer to an outstanding call only if it arrives through that call's end, with its
+  key, **echoing its request** (C3.4). Each call carries a ``purpose``. A program reads a reply with
+  its own handler, guarded by ``Caller.replies(purpose)``, and consumes the call with
+  ``Caller.take``. A handler that does not admit the reply in the present state leaves it unread
+  (deferred, C9 P-3). A reply that answers no outstanding call is a duplicate or invalid (keys are
+  never reused): ``stray_reply`` reads it and counts it.
+- ``Server(ops)`` (SEL3, the serving side; ``Answers`` with the operations): handlers cannot
+  write, so a handler that decides an answer queues it (``Answers.queue``), and ``send_answers``
+  writes every queued answer in the next transition; a transition answers directly
+  (``Answers.reply``). A call whose operation is not in ``ops`` is refused ``unknown_op``. Calls of the
+  program's own operations are the program's to admit, refuse or defer.
+- ``Invalid``: a message no standard message decodes, or a call or reply of the wrong shape, is
+  read and counted. Every well-formed message that no rule admits stays in its channel: there is
+  no blanket drop.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from entelia import Fragment, handle, transition
+from entelia.program import NOT_DECODED
+
+from . import protocol as P
+
+
+class Caller(Fragment):
+    writes = ("ctr", "calls", "strays")
+
+    @staticmethod
+    def send(tx: Any, via: Any, req: dict, purpose: str, **tag: Any) -> int:
+        """A keyed call through ``via`` for ``purpose``, recorded as outstanding in the commit that
+        writes it; returns its key."""
+        via = P.ep(via)
+        key = tx.state.ctr
+        tx.state.ctr += 1
+        tx.state.calls.append({"via": P.ref(via), "key": key, "req": req, "purpose": purpose, **tag})
+        tx.send(via, P.Call(key, req))
+        return key
+
+    @staticmethod
+    def matched(c: Any, m: Any) -> dict | None:
+        """The outstanding call ``m`` answers: through its end, with its key, echoing its request."""
+        if not isinstance(m, P.Reply) or not P.is_reply(m):
+            return None
+        via = P.ref(c.via)
+        return next((k for k in c.state.calls if k["via"] == via and k["key"] == m.key and k["req"] == m.req), None)
+
+    @staticmethod
+    def replies(purpose: str, also: Callable[[Any, dict, Any], bool] | None = None) -> Callable[[Any, Any], bool]:
+        """A handler guard: ``m`` answers an outstanding call for ``purpose`` (and ``also(c, call,
+        m)`` holds, if given)."""
+        def guard(c: Any, m: Any) -> bool:
+            call = Caller.matched(c, m)
+            return call is not None and call["purpose"] == purpose and (also is None or also(c, call, m))
+        return guard
+
+    @staticmethod
+    def take(c: Any, m: Any) -> dict:
+        """Consumes the outstanding call ``m`` answers (the handler's guard found it)."""
+        call = Caller.matched(c, m)
+        c.state.calls.remove(call)
+        return call
+
+    @handle(P.Reply, when=lambda c, m: P.is_reply(m) and Caller.matched(c, m) is None)
+    def stray_reply(self, c: Any, m: Any) -> None:
+        c.state.strays += 1
+
+
+class Answers(Fragment):
+    """Answers decided by handlers (which cannot write), written by the next transition."""
+
+    writes = ("answers",)
+
+    @transition(when=lambda g: bool(g.state.answers))
+    def send_answers(self, tx: Any) -> None:
+        for a in tx.state.answers:
+            Answers.reply(tx, a, a["out"])
+        tx.state.answers = []
+
+    @staticmethod
+    def queue(c: Any, via: P.Ref, key: Any, req: dict, out: dict) -> None:
+        """An answer decided by a handler, written by ``send_answers``."""
+        c.state.answers.append({"via": via, "key": key, "req": req, "out": out})
+
+    @staticmethod
+    def reply(tx: Any, job: dict, out: dict) -> None:
+        """Writes the answer to ``job`` now (in a transition), if its end is still owned."""
+        via = P.ep(job["via"])
+        if tx.owns(via):
+            tx.send(via, P.Reply(job["key"], job["req"], out))
+
+
+def Server(ops: set[str] | frozenset[str]) -> type:  # noqa: N802 — a fragment class, made per program
+    """``Answers`` for a program whose operations are ``ops``: a call of any other operation is
+    refused ``unknown_op``."""
+    known = frozenset(ops)
+
+    class Server(Answers):
+        @handle(P.Call, when=lambda c, m: P.is_call(m) and m.req["op"] not in known)
+        def unknown_op(self, c: Any, m: Any) -> None:
+            Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused("unknown_op"))
+
+    Server.ops = known
+    return Server
+
+
+def well_formed(b: bytes) -> bool:
+    """``b`` decodes as a standard message, and a call or reply has its shape."""
+    for cls in P.StdMessage.__subclasses__():
+        v = cls.from_bytes(b)
+        if v is not NOT_DECODED:
+            return (cls is not P.Call or P.is_call(v)) and (cls is not P.Reply or P.is_reply(v))
+    return False
+
+
+class Invalid(Fragment):
+    writes = ("strays",)
+
+    @handle(bytes, when=lambda c, b: not well_formed(b))
+    def invalid(self, c: Any, b: bytes) -> None:
+        c.state.strays += 1

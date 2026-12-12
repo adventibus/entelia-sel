@@ -33,16 +33,25 @@ retry. A plan whose waiting steps can no longer become ready (an end it names is
 as ``blocked``. A sent step that is never answered keeps the run open: ``status`` shows it.
 
 ``status`` (read) answers the run's phase and every step's status.
+
+**Construction** (construction-review.md R3; sdk.md §7.5): the control is ``phase``, with the
+graph ``idle → running → done`` and ``running → failing → failed``. Each step is a keyed machine
+over ``st``, with the edges ``waiting → sent → done | failed``, ``waiting → done`` (an environment
+delivery) and ``waiting → failed`` (blocked). The handlers observe: a ``run`` admitted in ``idle``
+starts the run in that same step (the reservation: a second ``run`` sees ``running`` and is
+refused); a step's reply is read only as the answer to its own call. The transitions act: send a
+step, block, finish. Answers decided by handlers go out through ``Server`` (``Answers``); replies through
+``Caller``; malformed messages are counted by ``Invalid``.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia import Endpoint, transition
+from entelia import ABSENT, OWN, Endpoint, Keyed, handle, invariant, transition
 from entelia_std import protocol as P
-from entelia_std.base import Std, StdState, free
-
+from entelia_std.base import Standard, StdState
+from entelia_std.fragments import Answers, Caller, Invalid, Server
 
 class ConfiguratorState(StdState):
     phase: str = "idle"  # idle, running, failing (draining sent steps), done, failed
@@ -83,47 +92,102 @@ def ready(g: Any) -> dict | None:
     return None
 
 
-def ended(g: Any) -> bool:
-    """Every step done, or a failure with no sent step left unanswered."""
-    s = g.state
-    sts = [v["st"] for v in s.steps.values()]
-    return (s.phase == "running" and all(st == "done" for st in sts)) or (s.phase == "failing" and "sent" not in sts)
+def all_done(g: Any) -> bool:
+    return bool(g.state.steps) and all(v["st"] == "done" for v in g.state.steps.values())
+
+
+def drained(g: Any) -> bool:
+    """No sent step left unanswered."""
+    return all(v["st"] != "sent" for v in g.state.steps.values())
 
 
 def blocked(g: Any) -> bool:
-    """Running, nothing sent and unanswered, nothing ready, and some step still waiting."""
-    s = g.state
-    sts = [v["st"] for v in s.steps.values()]
-    return s.phase == "running" and "sent" not in sts and "waiting" in sts and ready(g) is None
+    """Nothing sent and unanswered, nothing ready, and some step still waiting."""
+    sts = [v["st"] for v in g.state.steps.values()]
+    return "sent" not in sts and "waiting" in sts and ready(g) is None
 
 
-class Configurator(Std):
+def run_refusal(c: Any, req: dict) -> str | None:
+    """Why ``run`` cannot start now, or ``None``."""
+    if c.state.phase != "idle" or c.state.run is not None:
+        return "already_run"
+    if plan_error(req.get("plan")):
+        return "bad_plan"
+    root = P.ep(req.get("ep"))
+    return None if root is not None and c.owns(root) else "no_admin_end"
+
+
+def is_op(op: str) -> Any:
+    return lambda c, m: P.is_call(m) and m.req["op"] == op
+
+
+OPS = {"run", "status"}
+STEP_EDGES = {"steps": [("waiting", "sent"), ("waiting", "done")]}
+
+
+class Configurator(Standard):
     type = "std.configurator"
     State = ConfiguratorState
     uses_env = False
+    INIT = ()  # one initial state: idle, no plan
 
-    def accept(self, c: Any, req: dict) -> str | None:
-        if req["op"] == "status":
-            return None
-        if req["op"] != "run":
-            return "unknown_op"
-        if c.state.phase != "idle" or c.state.run is not None:
-            return "already_run"
-        return "bad_plan" if plan_error(req.get("plan")) else None
+    control = "phase"
+    keyed = (Keyed("steps", status="st"),)
+    fragments = (Server(OPS), OWN, Caller, Invalid)
 
-    def serve(self, tx: Any, job: dict) -> None:
-        s, req = tx.state, job["req"]
-        if req["op"] == "status":
-            return self.answer(tx, job, P.ok({"phase": s.phase, "steps": s.steps, "failed": s.failed}))
-        root = P.ep(req.get("ep"))
-        if s.phase != "idle" or root is None or not tx.owns(root):
-            return self.answer(tx, job, P.refused("no_admin_end"))
-        s.ends = {"root": root}
-        s.plan = req["plan"]
+    @invariant
+    def sent_steps_are_outstanding(self, s: ConfiguratorState) -> bool:
+        """A step is ``sent`` exactly while its call is outstanding."""
+        return {k["step"] for k in s.calls if k.get("purpose") == "step"} == \
+            {i for i, v in s.steps.items() if v["st"] == "sent"}
+
+    # ---- observations -----------------------------------------------------------------------
+
+    @handle(P.Call, source="idle", target="running", moves={"steps": [(ABSENT, "waiting")]},
+            when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is None)
+    def start(self, c: Any, m: P.Call) -> None:
+        """Admits ``run`` and reserves the run in the same step."""
+        s = c.state
+        s.ends = {"root": P.ep(m.req["ep"])}
+        s.plan = m.req["plan"]
         s.steps = {st["id"]: {"st": "waiting", "out": None} for st in s.plan}
-        s.phase, s.run = "running", job
+        s.run = {"via": P.ref(c.via), "key": m.key, "req": m.req}
 
-    @transition(when=lambda g: free(g) and g.state.phase == "running" and ready(g) is not None)
+    @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
+    def refuse_run(self, c: Any, m: P.Call) -> None:
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused(run_refusal(c, m.req)))
+
+    @handle(P.Call, when=is_op("status"))
+    def status(self, c: Any, m: P.Call) -> None:
+        s = c.state
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"phase": s.phase, "steps": s.steps, "failed": s.failed}))
+
+    @handle(P.Reply, moves={"steps": [("sent", "done")]},
+            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) == "ok"))
+    def step_done(self, c: Any, m: P.Reply) -> None:
+        s, sid = c.state, Caller.take(c, m)["step"]
+        s.steps[sid] = {"st": "done", "out": m.out}
+        end = P.ep(P.ok_end(m.out))
+        if end is not None and c.owns(end):
+            s.ends[sid] = end
+
+    @handle(P.Reply, source="running", target="failing", moves={"steps": [("sent", "failed")]},
+            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) != "ok"))
+    def step_failed(self, c: Any, m: P.Reply) -> None:
+        """The first failure: no further step is sent."""
+        s, sid = c.state, Caller.take(c, m)["step"]
+        s.steps[sid] = {"st": "failed", "out": m.out}
+        s.failed = sid
+
+    @handle(P.Reply, source="failing", moves={"steps": [("sent", "failed")]},
+            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) != "ok"))
+    def another_failed(self, c: Any, m: P.Reply) -> None:
+        sid = Caller.take(c, m)["step"]
+        c.state.steps[sid] = {"st": "failed", "out": m.out}
+
+    # ---- operations -------------------------------------------------------------------------
+
+    @transition(source="running", moves=STEP_EDGES, when=lambda g: ready(g) is not None)
     def send_step(self, tx: Any) -> None:
         s = tx.state
         st = ready(tx)
@@ -140,37 +204,31 @@ class Configurator(Std):
             req = {**req, "ep": P.ref(give)}
             tx.xfer(give, to)
         s.steps[st["id"]] = {"st": "sent", "out": None}
-        self.send_call(tx, to, req, step=st["id"])
+        Caller.send(tx, to, req, "step", step=st["id"])
 
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        s, sid = c.state, call.get("step")
-        if sid not in s.steps or s.steps[sid]["st"] != "sent":
-            return
-        if P.outcome(m.out) != "ok":
-            s.steps[sid] = {"st": "failed", "out": m.out}
-            if s.phase == "running":
-                s.phase, s.failed = "failing", sid
-            return
-        s.steps[sid] = {"st": "done", "out": m.out}
-        end = P.ep(P.ok_end(m.out))
-        if end is not None and c.owns(end):
-            s.ends[sid] = end
-
-    @transition(when=lambda g: free(g) and blocked(g))
+    @transition(source="running", target="failing", moves={"steps": [("waiting", "failed")]}, when=blocked)
     def block(self, tx: Any) -> None:
         s = tx.state
-        s.phase, s.failed = "failing", next(i for i, v in s.steps.items() if v["st"] == "waiting")
+        s.failed = next(i for i, v in s.steps.items() if v["st"] == "waiting")
         s.steps[s.failed] = {"st": "failed", "out": P.refused("blocked")}
 
-    @transition(when=lambda g: free(g) and g.state.run is not None and ended(g))
+    @transition(source="running", target="done", when=all_done)
     def finish(self, tx: Any) -> None:
-        """Answers ``run`` once it has ended, returning every end held (§8.2 (6))."""
+        self.answer_run(tx)
+
+    @transition(source="failing", target="failed", when=drained)
+    def finish_failed(self, tx: Any) -> None:
+        self.answer_run(tx)
+
+    def answer_run(self, tx: Any) -> None:
+        """Answers ``run`` once it has ended, returning every end held (§8.2 (6)). The phase is
+        the rule's target, set by the SDK after this body."""
         s = tx.state
-        s.phase = "done" if s.phase == "running" else "failed"
+        phase = "done" if s.phase == "running" else "failed"
         via = P.ep(s.run["via"])
         held = {n: e for n, e in s.ends.items() if tx.owns(e)}
         root = held.pop("root", None)
-        result = {"phase": s.phase, "failed": s.failed, "steps": {i: v["st"] for i, v in s.steps.items()},
+        result = {"phase": phase, "failed": s.failed, "steps": {i: v["st"] for i, v in s.steps.items()},
                   "left": {n: P.ref(e) for n, e in held.items()}}
         if root is not None:
             result["ep"] = P.ref(root)
@@ -178,5 +236,4 @@ class Configurator(Std):
             for e in ([root] if root is not None else []) + list(held.values()):
                 tx.xfer(e, via)
             s.ends = {}
-        self.answer(tx, s.run, P.ok(result))
-        s.run = None
+        Answers.reply(tx, s.run, P.ok(result))

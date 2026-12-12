@@ -40,9 +40,10 @@ from entelia.errors import ProgramError
 from entelia.program import NOT_DECODED
 
 from . import protocol as P
+from .fragments import well_formed
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
-INTERNAL = ("ctr", "calls", "work", "member")  # never an initialization parameter
+INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays")  # never an initialization parameter
 ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [P.SELF]},
                         {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
                          "required": ["endpoint"], "additionalProperties": False},
@@ -58,6 +59,8 @@ class StdState(State):
     calls: list[dict] = []  # outstanding calls {via, key, req, …tags}
     work: list[dict] = []  # accepted (or refused) requests {via, key, req, …}, oldest first
     member: str | None = None  # None, "due", "sent" (SEL5.4)
+    answers: list[dict] = []  # answers decided by handlers, written by the next transition (fragments.Server)
+    strays: int = 0  # messages read as invalid or as replies to no outstanding call (fragments)
 
 
 def free(g: Any) -> bool:
@@ -74,15 +77,27 @@ def json_input(body: bytes) -> dict | None:
     return v if isinstance(v, dict) and isinstance(v.get("op"), str) else None
 
 
-class Std(Program[StdState]):
-    """Base of every standard program. Subclasses set ``type`` and ``State`` (a ``StdState``) and
-    override the hooks ``accept``, ``serve``, ``on_reply``."""
+class Standard(Program[StdState]):
+    """What every standard type has, with no rule: registration by type, the initialization
+    descriptor, the constructor and the common predicates. A program constructed from fragments
+    (``entelia_std.fragments``) derives from this and declares its own graph; ``Std`` adds the
+    older request-dispatch rules for the programs not yet constructed so (construction-review.md
+    R3–R4)."""
 
     idle = Idle.REST  # a waiting program rests (E12); exposed programs set Idle.RELEASE (K4)
     uses_env = True  # the C6.1 child's side applies
     # The public initialization parameters: the fields a provider's policy may let a caller set,
     # each with its schema (entelia_core.policy). Internal and authority fields are never here.
     PARAMS: dict[str, dict] = {}
+    # The fields a creator may set; None: every field but the internal ones. A type with invariants or
+    # initial predicates of its own ships a descriptor only with INIT = (): one initial state, the
+    # default, checked against them when the descriptor is made.
+    INIT: tuple[str, ...] | None = None
+
+    @classmethod
+    def init_fields(cls) -> set[str]:
+        fields = set(cls.State.field_schemas()) - set(INTERNAL)
+        return fields if cls.INIT is None else set(cls.INIT) & fields
 
     @classmethod
     def descriptor(cls) -> dict | None:
@@ -90,12 +105,14 @@ class Std(Program[StdState]):
         those its parameters build (an initial predicate of its own)."""
         prog = cls()
         if [n for n in prog._initials if n != "no_work_yet"] or [n for n in prog._invariants if n != "valid"]:
-            return None
-        params = {k: v for k, v in cls.State.field_schemas().items() if k not in INTERNAL}
+            x = prog.initial()
+            if cls.INIT != () or not prog.is_initial(x) or not prog.invariant(x):
+                return None
+        params = {k: v for k, v in cls.State.field_schemas().items() if k in cls.init_fields()}
         if cls.uses_env:
             params["env"] = ENV_SCHEMA
         else:
-            params.pop("env")
+            params.pop("env", None)
         d = initialization.describe(cls, params)
         d["public"] = dict(cls.PARAMS)  # what a provisioning policy may let a requester choose
         return d
@@ -108,6 +125,10 @@ class Std(Program[StdState]):
     def initial(self, **init: Any) -> Any:
         """The state of an init map (encoded field values, as a create or prov request gives
         them); absent fields take their defaults."""
+        if self.INIT is not None:
+            extra = sorted(set(init) - set(self.INIT) - ({"env"} if self.uses_env else set()))
+            if extra:
+                raise ProgramError(f"{self.type}: not initialization parameters: {extra}")
         x = self.State.from_value({**self.State().to_value(), **init})
         if x is NOT_DECODED:
             raise ProgramError(f"{self.type}: not a state: {init!r}")
@@ -120,11 +141,16 @@ class Std(Program[StdState]):
 
     @initial_predicate
     def no_work_yet(self, s: StdState) -> bool:
-        return s.work == [] and s.calls == []
+        return s.work == [] and s.calls == [] and s.answers == []
 
     @invariant
     def valid(self, s: StdState) -> bool:
         return P.env_kind(s.env) != "invalid" and s.ctr >= 0
+
+
+class Std(Standard):
+    """The request-dispatch base (being replaced, construction-review.md R3–R4). Subclasses set
+    ``type`` and ``State`` and override the hooks ``accept``, ``serve``, ``on_reply``."""
 
     # ---- intake -----------------------------------------------------------------------------
 
@@ -134,6 +160,8 @@ class Std(Program[StdState]):
         why = self.accept(c, m.req)
         if why is not None:
             job["refuse"] = why
+        else:
+            self.admitted(c, job)
         c.state.work.append(job)
 
     @handle(P.Reply, when=lambda c, m: P.is_reply(m) and _call_of(c, m) is not None)
@@ -142,21 +170,29 @@ class Std(Program[StdState]):
         c.state.calls.remove(call)
         self.on_reply(c, call, m)
 
-    @handle(P.Env)
+    @handle(P.Env, when=lambda c, m: P.env_kind(c.state.env) == "pending" and c.state.env["pending"] == P.ref(c.via)
+            and c.owns(P.ep(m.ep)))
     def take_env(self, c: Any, m: P.Env) -> None:
-        s = c.state
-        if self.uses_env and P.env_kind(s.env) == "pending" and s.env["pending"] == P.ref(c.via) \
-                and c.owns(P.ep(m.ep)):
-            s.env = P.endpoint_env(m.ep)
-            s.member = "due"  # a member notice through d, in a later transition (SEL5.4)
+        """Accepts the environment from ``Pending(h)`` through ``h`` (C6.1); any other ``env`` is
+        not admitted and stays unread."""
+        if self.uses_env:
+            c.state.env = P.endpoint_env(m.ep)
+            c.state.member = "due"  # a member notice through d, in a later transition (SEL5.4)
 
-    @handle(bytes)
+    @handle(bytes, when=lambda c, b: not well_formed(b) or _stray(c, b))
     def drop(self, c: Any, m: bytes) -> None:
-        """Any other message: read and dropped."""
+        """A malformed message, or a reply to no outstanding call (keys are never reused: a
+        duplicate or invalid), is read and counted. Every other message no rule admits stays in
+        its channel (C9 P-3): there is no blanket drop (construction-review.md F2)."""
+        c.state.strays += 1
 
     def accept(self, c: Any, req: dict) -> str | None:
         """``Acc`` at intake: ``None`` accepts; a text is the refusal's reason."""
         return "unknown_op"
+
+    def admitted(self, c: Any, job: dict) -> None:
+        """At intake, in the step that admits ``job``: what the admission reserves, so that the next
+        call read in the same commit sees it (construction-review.md F1)."""
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         """The answer to one of the program's own calls (already removed from ``calls``)."""
@@ -222,9 +258,15 @@ def keep(record: list, job: dict, out: dict) -> None:
 
 
 def _call_of(c: Any, m: P.Reply) -> dict | None:
-    """The outstanding call a reply read through ``c.via`` answers."""
+    """The outstanding call a reply read through ``c.via`` answers: its end, its key, and its
+    request echoed (C3.4; construction-review.md F3)."""
     via = P.ref(c.via)
-    return next((k for k in c.state.calls if k["via"] == via and k["key"] == m.key), None)
+    return next((k for k in c.state.calls if k["via"] == via and k["key"] == m.key and k["req"] == m.req), None)
+
+
+def _stray(c: Any, b: bytes) -> bool:
+    m = P.Reply.from_bytes(b)
+    return type(m) is P.Reply and P.is_reply(m) and _call_of(c, m) is None
 
 
 def init_info(type_: str) -> dict:
@@ -235,5 +277,7 @@ def init_info(type_: str) -> dict:
     if d is not None:
         return {"params": sorted(d["params"]), "public": d.get("public", {}), "env": "env" in d["params"]}
     cls = packages.program(type_)  # programmatic: its code must be installed here
-    return {"params": sorted(set(cls.State.field_schemas()) - set(INTERNAL)), "public": dict(getattr(cls, "PARAMS", {})),
+    params = set(cls.State.field_schemas()) - set(INTERNAL) if getattr(cls, "INIT", None) is None \
+        else set(cls.INIT) | ({"env"} if getattr(cls, "uses_env", False) else set())
+    return {"params": sorted(params), "public": dict(getattr(cls, "PARAMS", {})),
             "env": bool(getattr(cls, "uses_env", False))}

@@ -88,6 +88,7 @@
   }
  },
  "state": {
+  "answers": [],
   "calls": [],
   "ctr": 0,
   "env": null,
@@ -95,6 +96,7 @@
   "model": "echo",
   "options": {},
   "record": [],
+  "strays": 0,
   "target": {
    "driver": "scripted"
   },

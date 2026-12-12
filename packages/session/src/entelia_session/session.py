@@ -105,14 +105,24 @@ class SessionsState(StdState):
     refused: int = 0
 
 
-def allowed(s: SessionsState, principal: str) -> list[dict]:
-    return [svc for svc in s.services if authz.allow(principal, "use:" + svc["name"])]
+def decide(s: SessionsState, principal: str) -> list[str]:
+    """``A(u, c, Λ)`` (SEL7.2): the names the principal may use, decided once, at intake, by the
+    Worker's policy, and recorded in the pending session. Every later step reads the record, never
+    the policy (construction-review.md F4): a policy change during the construction cannot change
+    which ends it waits for or which names the table gets. That the decision still holds at the
+    spawn is an external hypothesis on the policy (C3.7), stated in docs/verification."""
+    return [svc["name"] for svc in s.services if authz.allow(principal, "use:" + svc["name"])]
+
+
+def allowed(s: SessionsState, p: dict) -> list[dict]:
+    """The services of a pending session's recorded decision."""
+    return [svc for svc in s.services if svc["name"] in p["allowed"]]
 
 
 def waiting_for(s: SessionsState, p: dict) -> list[str]:
     """The ends a pending session still waits for."""
     want = []
-    for svc in allowed(s, p["principal"]):
+    for svc in allowed(s, p):
         if svc["kind"] in ("scoped", "provisioned"):
             want.append(svc["name"])
         if svc.get("bind") and p["binds"].get(svc["name"]) == "wait":  # its end goes with the bind
@@ -166,7 +176,7 @@ class SessionProvider(Std):
             s.sessions[sid] = {"status": "denied", "principal": sub}
             return
         s.sessions[sid] = {"status": "pending", "principal": sub}
-        s.pending[sid] = {"principal": sub, "asked": False, "ends": {}, "binds": {}}
+        s.pending[sid] = {"principal": sub, "allowed": decide(s, sub), "asked": False, "ends": {}, "binds": {}}
 
     @transition(when=lambda g: free(g) and session_to_create(g) is not None)
     def next_session(self, tx: Any) -> None:
@@ -184,7 +194,7 @@ class SessionProvider(Std):
         s = tx.state
         p = s.pending[sid]
         p["asked"] = True
-        for svc in allowed(s, p["principal"]):
+        for svc in allowed(s, p):
             if svc["kind"] in ("scoped", "provisioned"):
                 self.send_call(tx, s.grants[svc["grant"]], fill(svc["call"], p["principal"]), session=sid,
                                what=svc["name"])
@@ -228,7 +238,7 @@ class SessionProvider(Std):
         p = s.pending.pop(sid)
         principal = p["principal"]
         table, moved, scoped, children = [], [], {}, {}
-        for svc in allowed(s, principal):
+        for svc in allowed(s, p):
             name, kind = svc["name"], svc["kind"]
             if kind == "scoped":
                 scoped[name] = P.ep(p["ends"][name])

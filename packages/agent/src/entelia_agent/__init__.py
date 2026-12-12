@@ -100,9 +100,14 @@ class Agent(Std):
             return "unknown_op"
         return None if c.state.task is None and c.state.result is None else "busy"
 
+    def admitted(self, c: Any, job: dict) -> None:
+        """The task is taken in the step that admits it: a second task call, read in the same commit
+        or later, finds it and is refused ``busy`` (construction-review.md F1)."""
+        c.state.task = job
+        c.state.transcript = [{"role": "user", "text": job["req"]["text"]}]
+
     def serve(self, tx: Any, job: dict) -> None:
-        tx.state.task = job
-        tx.state.transcript = [{"role": "user", "text": job["req"]["text"]}]
+        """Nothing more: the task was taken at admission."""
 
     @transition(when=move("lookup"))
     def lookup(self, tx: Any) -> None:

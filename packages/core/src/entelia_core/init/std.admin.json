@@ -15,6 +15,7 @@
  },
  "public": {},
  "state": {
+  "answers": [],
   "calls": [],
   "ctr": 0,
   "ends": {},
@@ -22,6 +23,7 @@
   "member": null,
   "pending": {},
   "results": {},
+  "strays": 0,
   "work": []
  },
  "type": "std.admin"

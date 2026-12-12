@@ -487,8 +487,38 @@ Next: 4. Model reference (MR), then 5. conformance D–H.
   `idle → running` happens in `serve`, under a generic transition with no target. SDK suite 321
   passed (80 histories conform).
 
-Next: R3 — SEL `Std` split into fragments (Caller, Intake, Environment, keyed record, Tool by
-class), no blanket drop, F1 and F4 fixed; the Configurator and Session Provider first.
+- **SDK review fixes** (`entelia` `e572884`): checks on the final successor (a field target is applied
+  before the write-scope check), unique keyed identities with a hashable status, a trace that
+  records the one selection the commit makes; `OWN` places a program's own rules among its
+  fragments.
+- **Goal set (2026-12-12): the production desktop app** on Linux, macOS and Windows, with inference
+  configured by the user. Plan: `entelia-app` `docs/plans/desktop-production.md` (P1 = R3–R5 here).
+
+## 2026-12-12 — R3, first part
+
+- `entelia_std.fragments`: `Caller` (replies matched by end, key **and echoed request**; stray
+  replies counted), `Answers`/`Server(ops)` (answers decided by handlers, written by one transition;
+  unknown operations refused), `Invalid` (malformed messages counted). `Standard` is the rule-free
+  type base; `Std` keeps the old dispatch for programs not yet converted.
+- **Configurator constructed**: `control = "phase"` (idle → running → done, running → failing →
+  failed), keyed steps (`waiting → sent → done | failed`, `waiting → done`, `waiting → failed`),
+  `fragments = (Server, OWN, Caller, Invalid)`, the invariant "sent ⇔ outstanding call". `run` is
+  reserved at admission. `INIT = ()`: one initial state, so its descriptor stays sound with an
+  invariant of its own. `tests/test_configurator_construction.py`: a second run in the same commit
+  refused, replies in any order, failure drains without new steps, a reply with a different echoed
+  request is not an answer, unknown and malformed messages.
+- **F1 fixed**: the Agent takes the task in the step that admits it (`Std.admitted`); a second
+  task is refused `busy` (test). **F4 fixed**: the Session Provider decides `A(u,c,Λ)` once at
+  intake and records it; later steps read the record. **F2/F3 for `Std`**: replies must echo their
+  request; `env` is read only when acceptable; the blanket drop now reads only malformed messages
+  and stray replies, and leaves every other message unread.
+- Found: a third-party package's descriptor embeds SEL's internal state fields (`answers`,
+  `strays` changed `acme.echo.json`). Independently versioned packages need internal fields kept
+  out of descriptors, or a compatibility range. Tracked for WorkerPackage distribution (P5).
+- Tests: SEL 73 passed (21 histories conform), SDK 325 passed.
+
+Next: R3 continues — Session Provider and User Session constructed (keyed sessions and requests),
+then the Registry, Provider and the Tools (R4).
 
 ## Remaining limitations
 

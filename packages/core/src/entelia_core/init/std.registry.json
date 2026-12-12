@@ -56,6 +56,7 @@
  "state": {
   "D": [],
   "admins": [],
+  "answers": [],
   "calls": [],
   "consents": [],
   "ctr": 0,
@@ -67,6 +68,7 @@
   "offers": [],
   "record": [],
   "retired": [],
+  "strays": 0,
   "work": []
  },
  "type": "std.registry"
