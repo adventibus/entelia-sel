@@ -508,8 +508,10 @@ ship a descriptor with invariants of its own).
 | Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
 | Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `give_up`, `finish`, `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
 
-Construction tests at `translate` level: `tests/test_configurator_construction.py`,
-`tests/test_core_construction.py` (Registry, Admin, Provider), `tests/test_sandbox_calls.py`,
-`tests/test_agent_moves.py`. The remaining programs' (A2) follow the same pattern: admission
-reserves, replies in any order, refused, uncertain and late replies, stray and malformed
-messages, a Worker replacement resuming from the committed state.
+Construction tests at `translate` level, one file per group: `test_configurator_construction.py`;
+`test_core_construction.py` (Registry, Admin, Provider: intake refusals, one entry per call,
+forwards answered in any order, repeat and conflict); `test_session_construction.py`
+(authentication at intake, the decision recorded once, replies in any order, a refusal failing
+only its session, a late reply settled, the ingress record); `test_tool_construction.py`
+(Interaction's prompt graph, Workspace scopes narrow only, conflict, a replaced Worker never
+invoking an earlier intent); `test_sandbox_calls.py`; `test_agent_moves.py`.

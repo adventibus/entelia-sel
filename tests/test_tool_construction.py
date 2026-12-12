@@ -65,3 +65,31 @@ def test_a_used_key_with_another_request_is_a_conflict():
     s, _ = settle(ws, s0, a=calls((1, {"op": "narrow", "prefix": "/u/a"})))
     s, commits = settle(ws, s, a=calls((1, {"op": "narrow", "prefix": "/u/b"})))
     assert [m.out for m in written(commits, A)] == [P.refused("conflict")] and len(s.scopes) == 2
+
+
+def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
+    """H_NR 4: an intent recorded under one right and found under another (a Worker replaced) is
+    answered ``uncertain``, never invoked."""
+    from entelia_sandbox import Sandbox, SandboxState
+
+    invoked = []
+    monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: invoked.append(job) or P.ok())
+    sb = Sandbox()
+    job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
+    s = SandboxState(ws=B, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
+    view = lambda s: View(sb.typed_state(s), {A: Payload([]), B: Payload([])})  # noqa: E731
+
+    class Activation:
+        def __init__(self, right: int) -> None:
+            self.right, self.ended = right, False
+
+    from entelia_std import runtime
+    monkeypatch.setattr(runtime, "current", lambda: Activation(7))
+    c = translate(sb, view(s), x=7, n=1, trace=True)
+    s = c.states[-1]
+    assert [e["st"] for e in s.record] == ["intent"] and s.record[0]["x"] == 7
+    monkeypatch.setattr(runtime, "current", lambda: Activation(8))  # the Worker replaced: another right
+    c = translate(sb, view(s), x=8, n=1, trace=True)
+    s = c.states[-1]
+    assert [e["st"] for e in s.record] == ["uncertain"] and invoked == []
+    assert [m.out for m in written([c], A)] == [P.UNCERTAIN]

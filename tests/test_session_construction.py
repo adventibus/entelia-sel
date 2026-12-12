@@ -1,0 +1,89 @@
+"""The Session Provider and User Session as constructions (production.md A1–A2; programs.md §7,
+§17), on the program alone: authentication at intake, the decision recorded once (F4), replies in
+any order, a refused call failing the session, late replies settled, and the ingress record."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from entelia.program import translate
+from entelia.wire import Endpoint, Init, Payload, View
+from entelia_session.session import SessionProvider, SessionsState, SessionState, UserSession
+from entelia_std import authz, runtime
+from entelia_std import protocol as P
+
+from test_core_construction import written
+
+G1, G2, E1, E2 = (Endpoint(Init(i), "+") for i in range(4))
+NAMES = {"g1": G1, "g2": G2, "e1": E1, "e2": E2}
+SERVICES = [{"name": "files", "kind": "scoped", "grant": "g1", "call": {"op": "derive", "scope": "/users/{principal}"}},
+            {"name": "auth", "kind": "scoped", "grant": "g2", "call": {"op": "session", "principal": "{principal}"}}]
+
+
+@pytest.fixture
+def worker(tmp_path):
+    (tmp_path / "key").write_text("k")
+    runtime.configure({"assertion_key_file": str(tmp_path / "key"),
+                       "policy": {"allow": {"alice": ["createSession", "use:files", "use:auth", "session:task", "session:respond"]}}})
+    yield
+    runtime.configure({})
+
+
+def create(sid: str, sub: str = "alice") -> bytes:
+    a = authz.identity().mint(sub, "sessions", session=sid)
+    return json.dumps({"op": "createSession", "session": sid, "assertion": a}).encode()
+
+
+def settle(program, s, inputs=(), **chans: Payload):
+    commits, inputs = [], list(enumerate(inputs))
+    while True:
+        view = View(program.typed_state(s), {e: chans.get(n, Payload([])) for n, e in NAMES.items()})
+        c = translate(program, view, x=7, n=1, inputs=inputs, trace=True)
+        chans, inputs = {}, []
+        if c.kind != "step":
+            return s, commits
+        commits.append(c)
+        s = c.states[-1]
+
+
+def provider() -> SessionsState:
+    return SessionsState(grants={"g1": G1, "g2": G2}, services=SERVICES)
+
+
+def test_intake_authenticates_and_records_the_decision(worker):
+    sp = SessionProvider()
+    forged = json.dumps({"op": "createSession", "session": "abcdefgh", "assertion": "x.y"}).encode()
+    s, _ = settle(sp, provider(), [forged, create("bbbbbbbb", "mallory"), create("cccccccc")])
+    assert s.refused == 1 and s.sessions["bbbbbbbb"]["status"] == "denied"
+    assert s.sessions["cccccccc"]["status"] == "asking" and s.pending["cccccccc"]["allowed"] == ["files", "auth"]
+    runtime.configure({**runtime.config(), "policy": {"allow": {}}})  # a policy change after intake
+    assert s.pending["cccccccc"]["allowed"] == ["files", "auth"]  # the recorded decision is read, never the policy
+
+
+def test_replies_in_any_order_then_a_refusal_fails_only_its_session(worker):
+    sp = SessionProvider()
+    s, commits = settle(sp, provider(), [create("cccccccc"), create("dddddddd")])
+    to1, to2 = written(commits, G1, P.Call), written(commits, G2, P.Call)
+    assert len(to1) == len(to2) == 2 and {v["status"] for v in s.sessions.values()} == {"asking"}
+    by = lambda calls, sid: next(m for m in calls if any(  # noqa: E731
+        k["key"] == m.key and k["session"] == sid for k in s.calls))
+    # d's auth end refused first; c's files end comes; then d's files reply arrives late
+    s, _ = settle(sp, s, g2=P.Reply(by(to2, "dddddddd").key, by(to2, "dddddddd").req, P.refused("no")).payload())
+    assert s.sessions["dddddddd"]["status"] == "failed" and "dddddddd" not in s.pending
+    late = by(to1, "dddddddd")
+    s, _ = settle(sp, s, g1=P.Reply(late.key, late.req, P.ok({"ep": P.ref(E2)})).payload())
+    assert s.strays == 0 and all(k["session"] != "dddddddd" for k in s.calls)  # settled, not stray
+    assert s.sessions["cccccccc"]["status"] == "asking"
+
+
+def test_ingress_record_conflict_and_bad_requests(worker):
+    us = UserSession()
+    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
+    mint = lambda: authz.identity().mint("alice", "session.cccccccc")  # noqa: E731
+    task = lambda key, text: json.dumps({"op": "task", "key": key, "text": text, "assertion": mint()}).encode()  # noqa: E731
+    s, _ = settle(us, s0, [task("k1", "hello"), task("k1", "hello"), task("k1", "other"),
+                           json.dumps({"op": "respond", "key": "k2", "prompt": "nope", "assertion": mint()}).encode()])
+    assert s.requests["k1"]["status"] == "accepted"  # waits for R: nothing else does
+    assert s.conflicts == ["k1"]
+    assert s.requests["k2"] == {**s.requests["k2"], "status": "done", "out": P.refused("unknown_prompt")}
