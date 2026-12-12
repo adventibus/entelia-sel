@@ -46,17 +46,29 @@ in the offer's commit); the target, reading through a migration end, records and
 every forward it asked for, removes ``ē`` from every alias, description, member record and admin
 end, transfers ``ē`` over ``q`` and writes ``moved(μ, ē)``; the target, reading ``moved`` for a
 recorded consent and owning ``ē``, attaches it. Offers through other ends are ignored.
+
+**Construction** (construction-review.md R3). The requests are a keyed machine over
+``work[(end, key)].status``: a call of a known operation is admitted ``ABSENT → accepted`` (a
+refusal at intake — ``not_admin``, ``bad_request``, ``unknown_op`` — is answered without a
+record; a second call with the same end and key stays unread while the first is in progress).
+The oldest accepted request is served next, by the transition of its operation: ``repeat`` (a
+recorded request), ``query`` (``lookup``, ``resolve`` found or refused, ``list``, ``members``),
+``forward`` (``accepted → forwarded``), ``change`` (``register``, ``unregister``, ``grantAdmin``,
+``create``), ``offer`` (``accepted → offered``). A forward's answer moves it ``forwarded →
+given | failed`` and ``give`` answers it; a consent moves an offer ``offered → consented`` and
+``detach`` completes it. Consents this registry gives are ``due → sent``.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia import Endpoint, handle, transition
+from entelia import ABSENT, OWN, Endpoint, Keyed, handle, transition
 from entelia import packages
 from entelia.initialization import InitError
 from entelia_std import protocol as P
-from entelia_std.base import Std, StdState, keep, repeated
+from entelia_std.base import Standard, StdState, job_id, keep, recorded
+from entelia_std.fragments import Answers, Caller, Invalid, Server
 
 def known(type_: Any) -> bool:
     """A program type some package known here has (its code need not be installed here)."""
@@ -68,6 +80,34 @@ def known(type_: Any) -> bool:
 
 SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
 RECORDED = ("register", "unregister", "grantAdmin", "create")  # effectful: kept in the keyed record
+ADMIN_OPS = ("register", "unregister", "grantAdmin", "create", "migrateOut", "members")
+OPS = {"lookup", "list", "resolve", *ADMIN_OPS}
+
+
+def forwarded_are_outstanding(s: Any) -> bool:
+    """Every forwarded request has exactly one outstanding forward. Checked by the construction
+    tests; it reads only internal fields, so it is not declared an ``invariant`` until A4 lets a
+    type with parameters ship a descriptor with invariants (production.md A4)."""
+    return {job_id(j) for j in s.work if j["status"] == "forwarded"} == \
+        {k["job"] for k in s.calls if k["purpose"] == "forward"}
+
+
+def head(g: Any) -> dict | None:
+    """The oldest accepted request."""
+    return next((j for j in g.state.work if j["status"] == "accepted"), None)
+
+
+def head_is(*ops: str, also: Any = None) -> Any:
+    def guard(g: Any) -> bool:
+        j = head(g)
+        return j is not None and j["req"]["op"] in ops and (also is None or also(g, j))
+    return guard
+
+
+def forwards(g: Any, j: dict) -> bool:
+    """A ``resolve`` of a name not in the table, with budget left and an environment owned."""
+    return j["req"]["op"] == "resolve" and Registry.entry(g.state, j["req"].get("name")) is None \
+        and j["req"]["budget"] > 0 and g.owns(P.ep(P.env_ref(g.state.env)))
 
 
 def _placeholders(v: Any) -> set[str]:
@@ -98,71 +138,141 @@ class RegistryState(StdState):
     desc: dict = {}  # Δ: name → description
     members: list[Endpoint] = []  # M (SEL5.4)
     mig: list[Endpoint] = []  # migration ends (MigAllow)
-    offers: list[list] = []  # [μ, member end, migration end, job]: offers made, awaiting consent
-    consents: list[list] = []  # [μ, member end, migration end]: consents given, awaiting moved
+    offers: list[list] = []  # [μ, member end, migration end, request id]: offers made, awaiting consent
+    consents: list[list] = []  # [μ, member end, migration end, "due" | "sent"]: consents given, awaiting moved
     retired: list[Endpoint] = []  # ends of unregistered names: still owned (not Stop, not revocation)
     record: list[list] = []  # [end, key, request, answer] of the RECORDED requests
 
 
-class Registry(Std):
+FORWARD_MOVES = {"work": [("forwarded", "given"), ("forwarded", "failed")]}
+
+
+class Registry(Standard):
     type = "std.registry"
     State = RegistryState
     uses_env = False  # the environment is given at creation (E1/E2), never delivered later
+    keyed = (Keyed("work", status="status", key=job_id),)
+    fragments = (Server(OPS), OWN, Caller, Invalid)
 
     @staticmethod
     def entry(s: RegistryState, name: Any) -> list | None:
         return next((e for e in s.D if e[0] == name), None) if isinstance(name, str) else None
 
-    def accept(self, c: Any, req: dict) -> str | None:
-        op = req["op"]
-        if op in ("lookup", "list"):
-            return None
-        if op == "resolve":
+    @staticmethod
+    def refusal(c: Any, req: dict) -> str | None:
+        """``Acc`` at intake: ``None`` admits."""
+        if req["op"] == "resolve":
             b = req.get("budget")
             return None if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else "bad_request"
-        if op in ("register", "unregister", "grantAdmin", "create", "migrateOut", "members"):
+        if req["op"] in ADMIN_OPS:
             return None if c.via in c.state.admins else "not_admin"
-        return "unknown_op"
+        return None
 
-    def serve(self, tx: Any, job: dict) -> None:
+
+    # ---- intake -----------------------------------------------------------------------------------
+
+    @handle(P.Call, moves={"work": [(ABSENT, "accepted")]},
+            when=lambda c, m: P.is_call(m) and m.req["op"] in OPS
+            and all(job_id(j) != job_id({"via": P.ref(c.via), "key": m.key}) for j in c.state.work))
+    def take_call(self, c: Any, m: P.Call) -> None:
+        why = self.refusal(c, m.req)
+        if why is not None:
+            Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused(why))
+        else:
+            c.state.work.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "status": "accepted"})
+
+    # ---- serving the oldest accepted request ------------------------------------------------------
+
+    @transition(moves={"work": [("accepted", ABSENT)]},
+                when=head_is(*RECORDED, also=lambda g, j: recorded(g.state.record, j) is not None))
+    def repeat(self, tx: Any) -> None:
+        """A recorded request again: the recorded answer for the same request, ``conflict`` for
+        another; no second effect, and an end the answer names is not transferred again."""
+        job = self.done(tx)
+        r = recorded(tx.state.record, job)
+        Answers.reply(tx, job, r[3] if r[2] == job["req"] else P.refused("conflict"))
+
+    @transition(moves={"work": [("accepted", ABSENT)]},
+                when=head_is("lookup", "resolve", "list", "members", also=lambda g, j: not forwards(g, j)))
+    def query(self, tx: Any) -> None:
+        job = self.done(tx)
         op = job["req"]["op"]
-        if op in RECORDED and repeated(tx, job, tx.state.record):
-            return
         if op == "list":
             self.listing(tx, job)
         elif op == "members":
-            self.answer(tx, job, P.ok({"members": [P.ref(m) for m in tx.state.members]}))
-        elif op == "unregister":
-            self.unregister(tx, job)
-        elif op == "register":
-            self.register(tx, job)
-        elif op == "grantAdmin":
-            self.grant_admin(tx, job)
-        elif op == "create":
-            self.create(tx, job)
-        elif op == "migrateOut":
-            self.migrate_out(tx, job)
+            Answers.reply(tx, job, P.ok({"members": [P.ref(m) for m in tx.state.members]}))
         else:
             self.lookup(tx, job)
+
+    @transition(moves={"work": [("accepted", "forwarded")]}, when=head_is("resolve", also=forwards))
+    def forward(self, tx: Any) -> None:
+        """Upstream to the environment registry with ``budget − 1``: a keyed call of its own."""
+        job = head(tx)
+        job["status"] = "forwarded"
+        req = job["req"]
+        Caller.send(tx, P.env_ref(tx.state.env), {"op": "resolve", "name": req.get("name"), "budget": req["budget"] - 1},
+                    "forward", job=job_id(job))
+
+    @transition(moves={"work": [("accepted", ABSENT)]},
+                when=head_is(*RECORDED, also=lambda g, j: recorded(g.state.record, j) is None))
+    def change(self, tx: Any) -> None:
+        job = self.done(tx)
+        {"register": self.register, "unregister": self.unregister, "grantAdmin": self.grant_admin,
+         "create": self.create}[job["req"]["op"]](tx, job)
+
+    @transition(moves={"work": [("accepted", "offered"), ("accepted", ABSENT)]}, when=head_is("migrateOut"))
+    def offer(self, tx: Any) -> None:
+        self.migrate_out(tx, head(tx))
+
+    @staticmethod
+    def done(tx: Any) -> dict:
+        job = head(tx)
+        tx.state.work.remove(job)
+        return job
+
+    # ---- forwards ---------------------------------------------------------------------------------
+
+    @handle(P.Reply, moves=FORWARD_MOVES, when=Caller.replies("forward"))
+    def forward_answered(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        job = next(j for j in c.state.work if job_id(j) == call["job"])
+        end = P.ok_end(m.out)
+        if P.outcome(m.out) == "ok" and c.owns(P.ep(end)):
+            job.update(status="given", give=end)
+        else:
+            job.update(status="failed", out=P.refused(m.out.get("refused", "uncertain")))
+
+    @transition(moves={"work": [("given", ABSENT), ("failed", ABSENT)]},
+                when=lambda g: any(j["status"] in ("given", "failed") for j in g.state.work))
+    def give(self, tx: Any) -> None:
+        """A forwarded end given to the requester with the reply, or the forward's refusal."""
+        job = next(j for j in tx.state.work if j["status"] in ("given", "failed"))
+        tx.state.work.remove(job)
+        if job["status"] == "failed":
+            return Answers.reply(tx, job, job["out"])
+        d, via = P.ep(job["give"]), P.ep(job["via"])
+        if tx.owns(via) and tx.owns(d):
+            tx.xfer(d, via)
+            Answers.reply(tx, job, P.ok({"ep": job["give"]}))
 
     # ---- the table (SEL5, SEL8) -----------------------------------------------------------------
 
     def listing(self, tx: Any, job: dict) -> None:
         f, s = job["req"].get("filter", {}), tx.state
         if not isinstance(f, dict):
-            return self.answer(tx, job, P.refused("bad_request"))
+            return Answers.reply(tx, job, P.refused("bad_request"))
 
         def matches(d: Any) -> bool:
             return all(isinstance(d, dict) and d.get(k) == v for k, v in f.items())
 
         listing = [[e[0], s.desc.get(e[0])] for e in sorted(s.D) if matches(s.desc.get(e[0]))]
-        self.answer(tx, job, P.ok({"entries": listing}))
+        Answers.reply(tx, job, P.ok({"entries": listing}))
 
     def settle(self, tx: Any, job: dict, out: dict) -> None:
         """Answers ``job``; a RECORDED request's answer is kept in the keyed record."""
         if job["req"]["op"] in RECORDED:
-            keep(tx.state.record, job, out)
-        self.answer(tx, job, out)
+            keep(tx.state.record, job, {**out})
+        Answers.reply(tx, job, out)
 
     def register(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
@@ -197,31 +307,14 @@ class Registry(Std):
         """``lookup`` and ``resolve``: a new end to the named service, or a forward upstream."""
         req, s = job["req"], tx.state
         e = self.entry(s, req.get("name"))
-        if e is None and req["op"] == "resolve":
-            up = P.ep(P.env_ref(s.env))
-            if req["budget"] == 0 or not tx.owns(up):
-                return self.answer(tx, job, P.refused("not_found"))
-            return self.send_call(tx, up, {"op": "resolve", "name": req.get("name"), "budget": req["budget"] - 1},
-                                  job=job)
         if e is None or not tx.owns(P.ep(e[1])):
-            return self.answer(tx, job, P.refused("not_found"))
+            return Answers.reply(tx, job, P.refused("not_found"))
         via = P.ep(job["via"])
         if not tx.owns(via):
             return
         f = tx.dup(P.ep(e[1]))
         tx.xfer(f, via)
-        self.answer(tx, job, P.ok({"ep": P.ref(f)}))
-
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        """The answer to a forward: queued, to be given or refused by a transition."""
-        job = call.get("job")
-        if job is None:
-            return
-        end = P.ok_end(m.out)
-        if P.outcome(m.out) != "ok" or not c.owns(P.ep(end)):
-            c.state.work.append({**job, "out": P.refused(m.out.get("refused", "uncertain"))})
-        else:
-            c.state.work.append({**job, "give": end})
+        Answers.reply(tx, job, P.ok({"ep": P.ref(f)}))
 
     def create(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
@@ -268,14 +361,15 @@ class Registry(Std):
     def take_offer(self, c: Any, m: P.Offer) -> None:
         s = c.state
         if not any(k[0] == m.mu for k in s.consents):
-            s.consents.append([m.mu, m.ep, P.ref(c.via)])
-            s.work.append({"consent": [m.mu, m.ep, P.ref(c.via)]})
+            s.consents.append([m.mu, m.ep, P.ref(c.via), "due"])
 
-    @handle(P.Consent)
+    @handle(P.Consent, moves={"work": [("offered", "consented")]})
     def take_consent(self, c: Any, m: P.Consent) -> None:
         for o in c.state.offers:
             if o[0] == m.mu and o[1] == m.ep and o[2] == P.ref(c.via):
-                c.state.work.append({"detach": o})
+                for j in c.state.work:
+                    if job_id(j) == o[3] and j["status"] == "offered":
+                        j["status"] = "consented"
 
     @handle(P.Moved)
     def take_moved(self, c: Any, m: P.Moved) -> None:
@@ -292,54 +386,51 @@ class Registry(Std):
         member = P.ep(e)
         if member not in s.members or not tx.owns(member) or to is None or P.ep(to[1]) not in s.mig \
                 or not tx.owns(P.ep(to[1])):
-            return self.answer(tx, job, P.refused("bad_migration"))
+            s.work.remove(job)
+            return Answers.reply(tx, job, P.refused("bad_migration"))
         q = P.ep(to[1])
         mu = tx.dup(q).chan.to_json()  # a fresh migration id: the channel allocated here
         tx.send(q, P.Offer(mu=mu, ep=e))
-        s.offers.append([mu, e, to[1], job])
+        job["status"] = "offered"
+        s.offers.append([mu, e, to[1], job_id(job)])
 
-    @transition(when=lambda g: bool(g.state.work) and "consent" in g.state.work[0])
+    @transition(when=lambda g: any(k[3] == "due" for k in g.state.consents))
     def send_consent(self, tx: Any) -> None:
-        mu, e, via = tx.state.work.pop(0)["consent"]
-        if tx.owns(P.ep(via)):
-            tx.send(P.ep(via), P.Consent(mu=mu, ep=e))
+        k = next(k for k in tx.state.consents if k[3] == "due")
+        k[3] = "sent"
+        if tx.owns(P.ep(k[2])):
+            tx.send(P.ep(k[2]), P.Consent(mu=k[0], ep=k[1]))
 
-    @transition(when=lambda g: bool(g.state.work) and "detach" in g.state.work[0])
+    @transition(moves={"work": [(st, ABSENT) for st in ("consented", "accepted", "forwarded", "given", "failed", "offered")]},
+                when=lambda g: any(j["status"] == "consented" for j in g.state.work))
     def detach(self, tx: Any) -> None:
         """On the consent: every accepted request of the member and every forward it asked for
         answered, ``ē`` removed from every alias, description, member record and admin end,
         transferred over ``q``, and ``moved`` written."""
         s = tx.state
-        mu, e, q, job = s.work.pop(0)["detach"]
+        job = next(j for j in s.work if j["status"] == "consented")
+        s.work.remove(job)
+        mu, e, q, _ = next(o for o in s.offers if o[3] == job_id(job))
         s.offers = [o for o in s.offers if o[0] != mu]
         member, q = P.ep(e), P.ep(q)
         if not tx.owns(member) or not tx.owns(q):
             return
-        forwards = [k for k in s.calls if k.get("job", {}).get("via") == e]
-        unanswered = [w for w in s.work if w.get("via") == e and "key" in w]
-        s.calls = [k for k in s.calls if k not in forwards]
+        theirs = [w for w in s.work if w["via"] == e]
+        s.calls = [k for k in s.calls if not (k["purpose"] == "forward" and any(job_id(w) == k["job"] for w in theirs))]
         s.desc = {n: v for n, v in s.desc.items() if all(d[0] != n or d[1] != e for d in s.D)}
         s.D = [d for d in s.D if d[1] != e]
         s.members = [m for m in s.members if m != member]
         s.admins = [a for a in s.admins if a != member]
-        s.work = [w for w in s.work if w.get("via") != e]
-        for w in unanswered:  # accepted requests of the member: refused now, before it goes
-            self.answer(tx, w, P.refused("migrated"))
-        for k in forwards:
-            self.answer(tx, k["job"], P.refused("not_found"))
+        s.work = [w for w in s.work if w["via"] != e]
+        for w in theirs:  # its requests are answered now, before it goes: a forward not_found, others migrated
+            Answers.reply(tx, w, P.refused("not_found" if w["status"] == "forwarded" else "migrated"))
+        for a in [a for a in s.answers if a["via"] == e]:  # refusals decided at intake, written before it goes
+            Answers.reply(tx, a, a["out"])
+        s.answers = [a for a in s.answers if a["via"] != e]
         tx.xfer(member, q)
         tx.send(q, P.Moved(mu=mu, ep=e))
-        self.answer(tx, job, P.ok())
+        Answers.reply(tx, job, P.ok())
 
     @transition(when=lambda g: any(not g.owns(m) for m in g.state.members))
     def forget_lost_members(self, tx: Any) -> None:
         tx.state.members = [m for m in tx.state.members if tx.owns(m)]
-
-    @transition(when=lambda g: bool(g.state.work) and "give" in g.state.work[0])
-    def give(self, tx: Any) -> None:
-        """A forwarded end, given to the requester with the reply."""
-        job = tx.state.work.pop(0)
-        d, via = P.ep(job["give"]), P.ep(job["via"])
-        if tx.owns(via) and tx.owns(d):
-            tx.xfer(d, via)
-            self.answer(tx, job, P.ok({"ep": job["give"]}))

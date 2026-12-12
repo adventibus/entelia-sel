@@ -16,6 +16,9 @@ handlers and transitions and uses these for what every program does alike.
   writes every queued answer in the next transition; a transition answers directly
   (``Answers.reply``). A call whose operation is not in ``ops`` is refused ``unknown_op``. Calls of the
   program's own operations are the program's to admit, refuse or defer.
+- ``Environment`` (C6.1, SEL5.4): ``env(d)`` accepted from ``Pending(h)`` when read through ``h``
+  with ``d`` owned; then the member notice through ``d`` (``member``: ``due → sent``). Any other
+  ``env`` is not admitted and stays unread. A program that waits for it says so with ``settled``.
 - ``Invalid``: a message no standard message decodes, or a call or reply of the wrong shape, is
   read and counted. Every well-formed message that no rule admits stays in its channel: there is
   no blanket drop.
@@ -110,6 +113,28 @@ def Server(ops: set[str] | frozenset[str]) -> type:  # noqa: N802 — a fragment
 
     Server.ops = known
     return Server
+
+
+class Environment(Fragment):
+    writes = ("env", "member")
+
+    @staticmethod
+    def settled(g: Any) -> bool:
+        """No member notice due: the program's own transitions may go."""
+        return g.state.member != "due"
+
+    @handle(P.Env, when=lambda c, m: P.env_kind(c.state.env) == "pending" and c.state.env["pending"] == P.ref(c.via)
+            and c.owns(P.ep(m.ep)))
+    def take_env(self, c: Any, m: Any) -> None:
+        c.state.env = P.endpoint_env(m.ep)
+        c.state.member = "due"
+
+    @transition(when=lambda g: g.state.member == "due")
+    def notify_member(self, tx: Any) -> None:
+        tx.state.member = "sent"
+        d = P.ep(P.env_ref(tx.state.env))
+        if tx.owns(d):
+            tx.send(d, P.Member())
 
 
 def well_formed(b: bytes) -> bool:

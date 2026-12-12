@@ -5,9 +5,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from entelia import ABSENT, transition
 from entelia_std import protocol as P
 from entelia_std import scope as S
-from entelia_std.tool import ToolService, ToolState
+from entelia_std.tool import ToolService, ToolState, first
 
 from entelia_std import runtime
 
@@ -35,10 +36,15 @@ class Workspace(ToolService):
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:
         return next((k for k in s.scopes if k[0] == via), None)
 
-    def serve(self, tx: Any, job: dict) -> None:
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
+                when=lambda g: first(g, "accepted") is not None)
+    def scope_end(self, tx: Any) -> None:
+        """``narrow`` or ``derive``: a new end of a scope within the reading end's, made by the
+        service and recorded with it; refused (and not recorded) beyond it."""
+        job = first(tx, "accepted")
+        tx.state.work.remove(job)
+        job = {k: job[k] for k in ("via", "key", "req")}
         req = job["req"]
-        if self.OPS[req["op"]] != "local" or self.recorded(tx.state, job) is not None:
-            return super().serve(tx, job)
         s = self.scope(tx.state, job["via"])
         if s is None:
             return self.answer(tx, job, P.refused("no_scope"))

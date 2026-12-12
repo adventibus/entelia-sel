@@ -12,15 +12,24 @@ service by its name in the environment registry (``{"mode": "service", "name": "
 default), or a new Model executor from a provider it finds there (``{"mode": "provision",
 "provider": name, "def": {...}}``: one ``prov(std.model, def)``, the Model end handed over and kept
 for the Agent's life). The Agent's Worker never connects to inference.
+
+**Construction** (construction-review.md R3; replaced by the General Agent, production.md B):
+the task is taken by ``take_task`` in the step that admits it (a second one is refused ``busy``);
+``next_move`` names the one transition that may go (``lookup``, ``provision``, ``infer``,
+``call_tool``, ``give_up``, ``finish``), each writing at most one call, whose purpose names the
+handler that reads its answer (``looked_up``, ``provisioned``, ``inferred``, ``tool_answered``).
+``waiting`` holds the purpose while a call is outstanding. The environment comes through
+``Environment``.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia import Endpoint, transition
+from entelia import OWN, Endpoint, handle, transition
 from entelia_std import protocol as P
-from entelia_std.base import Std, StdState, free
+from entelia_std.base import Standard, StdState
+from entelia_std.fragments import Answers, Caller, Environment, Invalid, Server
 
 from . import harness
 
@@ -87,49 +96,47 @@ def needed(s: AgentState) -> tuple[str, str]:
 
 def move(name: str) -> Any:
     """The guard of the transition that makes the move ``name``."""
-    return lambda g: free(g) and next_move(g) == name
+    return lambda g: Environment.settled(g) and next_move(g) == name
 
 
-class Agent(Std):
+class Agent(Standard):
     type = "std.agent"
     State = AgentState
     PARAMS = {"model_source": MODEL_SOURCE}  # what a provider's policy may let a requester choose
+    fragments = (Server({"task"}), OWN, Caller, Environment, Invalid)
 
-    def accept(self, c: Any, req: dict) -> str | None:
-        if req["op"] != "task" or not isinstance(req.get("text"), str):
-            return "unknown_op"
-        return None if c.state.task is None and c.state.result is None else "busy"
-
-    def admitted(self, c: Any, job: dict) -> None:
-        """The task is taken in the step that admits it: a second task call, read in the same commit
-        or later, finds it and is refused ``busy`` (construction-review.md F1)."""
-        c.state.task = job
-        c.state.transcript = [{"role": "user", "text": job["req"]["text"]}]
-
-    def serve(self, tx: Any, job: dict) -> None:
-        """Nothing more: the task was taken at admission."""
+    @handle(P.Call, when=lambda c, m: P.is_call(m) and m.req["op"] == "task")
+    def take_task(self, c: Any, m: P.Call) -> None:
+        """The task is taken in the step that admits it: a second task call, read in the same
+        commit or later, finds it and is refused ``busy`` (construction-review.md F1)."""
+        s = c.state
+        if not isinstance(m.req.get("text"), str):
+            return Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused("unknown_op"))
+        if s.task is not None or s.result is not None:
+            return Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused("busy"))
+        s.task = {"via": P.ref(c.via), "key": m.key, "req": m.req}
+        s.transcript = [{"role": "user", "text": m.req["text"]}]
 
     @transition(when=move("lookup"))
     def lookup(self, tx: Any) -> None:
         """Asks the registry for the end of a service the Agent needs (A1)."""
         s, (name, key) = tx.state, needed(tx.state)
         s.waiting = "lookup"
-        self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": name}, tag="lookup", name=name, keep=key)
+        Caller.send(tx, P.env_ref(s.env), {"op": "lookup", "name": name}, "lookup", name=name, keep=key)
 
     @transition(when=move("provision"))
     def provision(self, tx: Any) -> None:
         """Asks its Model provider for a Model executor of its definition (SEL16, provisioning)."""
         s, src = tx.state, tx.state.model_source
         s.waiting = "provision"
-        self.send_call(tx, s.tools[src["provider"]], {"op": "prov", "type": "std.model", "def": src["def"]},
-                       tag="provision")
+        Caller.send(tx, s.tools[src["provider"]], {"op": "prov", "type": "std.model", "def": src["def"]}, "provision")
 
     @transition(when=move("infer"))
     def infer(self, tx: Any) -> None:
         """Asks the Model for the next action on the transcript."""
         s = tx.state
         s.waiting = "infer"
-        self.send_call(tx, s.tools["model"], harness.request(s.transcript), tag="infer")
+        Caller.send(tx, s.tools["model"], harness.request(s.transcript), "infer")
 
     @transition(when=move("finish"))
     def finish(self, tx: Any) -> None:
@@ -137,7 +144,7 @@ class Agent(Std):
         s = tx.state
         job, text = s.task, s.action.get("text")
         s.task, s.result = None, text
-        self.answer(tx, job, P.ok({"text": text}))
+        Answers.reply(tx, job, P.ok({"text": text}))
 
     @transition(when=move("give_up"))
     def give_up(self, tx: Any) -> None:
@@ -152,30 +159,44 @@ class Agent(Std):
         s, act = tx.state, tx.state.action
         tool = act["tool"]
         s.waiting = "tool"
-        self.send_call(tx, s.tools[tool], {**(act.get("input") or {}), "op": act["op"]}, tag="tool", tool=tool,
-                       id=act.get("id"))
+        Caller.send(tx, s.tools[tool], {**(act.get("input") or {}), "op": act["op"]}, "tool", tool=tool,
+                    id=act.get("id"))
 
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        s, tag, out = c.state, call.get("tag"), m.out
+    @handle(P.Reply, when=Caller.replies("lookup"))
+    def looked_up(self, c: Any, m: P.Reply) -> None:
+        s, call = c.state, Caller.take(c, m)
         s.waiting = None
-        end = P.ep(P.ok_end(out))
-        if tag == "lookup":
-            key = call.get("keep", call["name"])
-            model_needed = "model" not in s.tools and key in ("model", s.model_source.get("provider"))
-            if c.owns(end):
-                s.tools[key] = end
-            else:
-                s.transcript.append({"role": "tool", "tool": call["name"], "op": "lookup", "out": out})
-                s.action = {"action": "final", "text": "no model"} if model_needed else None
-        elif tag == "provision":
-            if c.owns(end):
-                s.tools["model"] = end
-            else:
-                s.action = {"action": "final", "text": f"no model: {P.outcome(out)}"}
-        elif tag == "infer":
-            s.action = harness.action(out)
-        elif tag == "tool":
-            req = call["req"]
-            s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": out,
-                                 "id": call.get("id")})
-            s.action = None
+        end = P.ep(P.ok_end(m.out))
+        key = call.get("keep", call["name"])
+        model_needed = "model" not in s.tools and key in ("model", s.model_source.get("provider"))
+        if c.owns(end):
+            s.tools[key] = end
+        else:
+            s.transcript.append({"role": "tool", "tool": call["name"], "op": "lookup", "out": m.out})
+            s.action = {"action": "final", "text": "no model"} if model_needed else None
+
+    @handle(P.Reply, when=Caller.replies("provision"))
+    def provisioned(self, c: Any, m: P.Reply) -> None:
+        s = c.state
+        Caller.take(c, m)
+        s.waiting = None
+        end = P.ep(P.ok_end(m.out))
+        if c.owns(end):
+            s.tools["model"] = end
+        else:
+            s.action = {"action": "final", "text": f"no model: {P.outcome(m.out)}"}
+
+    @handle(P.Reply, when=Caller.replies("infer"))
+    def inferred(self, c: Any, m: P.Reply) -> None:
+        Caller.take(c, m)
+        c.state.waiting = None
+        c.state.action = harness.action(m.out)
+
+    @handle(P.Reply, when=Caller.replies("tool"))
+    def tool_answered(self, c: Any, m: P.Reply) -> None:
+        s, call = c.state, Caller.take(c, m)
+        s.waiting = None
+        req = call["req"]
+        s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": m.out,
+                             "id": call.get("id")})
+        s.action = None

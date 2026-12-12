@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia import Endpoint
+from entelia import ABSENT, OWN, Endpoint, handle, transition
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std import scope as S
-from entelia_std.tool import ToolService, ToolState
+from entelia_std.base import job_id
+from entelia_std.fragments import Caller, Invalid, Server
+from entelia_std.tool import Tool, ToolService, ToolState, first
 
 from .backend import SandboxBackend
 
@@ -37,47 +39,53 @@ class Sandbox(ToolService):
     State = SandboxState
     EFFECT = "nonrepeatable"
     OPS = {"run": "invoke", "bind": "local"}
+    PREPARE = ("run",)
+    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Invalid)
 
-    def serve(self, tx: Any, job: dict) -> None:
-        req, s = job["req"], tx.state
-        if "attached" in job:  # the attach reply came: the intent, introduced by this transition
-            if self.recorded(s, job) is not None:  # the same call read twice (SEL4 T0)
-                return super().serve(tx, {k: job[k] for k in ("via", "key", "req")})
-            return self.intend(tx, {k: job[k] for k in ("via", "key", "req")}, attached=job["attached"])
-        if self.recorded(s, job) is not None:
-            return super().serve(tx, job)
-        if req["op"] == "bind":
-            ws = req.get("ws")
-            if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
-                return self.answer(tx, job, P.refused("not_bindable"))
-            s.ws = P.ep(ws)
-            return self.done(tx, job, P.ok())
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
+                when=lambda g: first(g, "accepted", {"bind"}) is not None)
+    def bind(self, tx: Any) -> None:
+        job = first(tx, "accepted", {"bind"})
+        tx.state.work.remove(job)
+        job, s = {k: job[k] for k in ("via", "key", "req")}, tx.state
+        ws = job["req"].get("ws")
+        if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
+            return self.answer(tx, job, P.refused("not_bindable"))
+        s.ws = P.ep(ws)
+        self.done(tx, job, P.ok())
+
+    @transition(moves={"work": [("accepted", "attaching"), ("accepted", ABSENT)]},
+                when=lambda g: first(g, "accepted", {"run"}) is not None)
+    def attach(self, tx: Any) -> None:
+        job, s = first(tx, "accepted", {"run"}), tx.state
+        req = job["req"]
         argv, where = req.get("argv"), req.get("dir")
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
                 or not (where is None or isinstance(where, str)):
+            s.work.remove(job)
             return self.answer(tx, job, P.refused("bad_request"))
         if s.ws is None or not tx.owns(s.ws):
+            s.work.remove(job)
             return self.answer(tx, job, P.refused("unbound"))
-        if self.attaching(s, job):
-            return None  # the same call again while its attach is outstanding: answered once
-        self.send_call(tx, s.ws, {"op": "attach"}, job=job)
+        job["status"] = "attaching"
+        Caller.send(tx, s.ws, {"op": "attach"}, "attach", job=job_id(job))
 
-    @staticmethod
-    def attaching(s: SandboxState, job: dict) -> bool:
-        same = lambda j: j is not None and (j["via"], j["key"]) == (job["via"], job["key"])  # noqa: E731
-        return any(same(c.get("job")) for c in s.calls) or any(same(w) for w in s.work if "attached" in w)
-
-    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
-        """The attach reply is queued as work; the intent is recorded by a transition, never at
-        intake: intake and a transition share a commit, and the invocation must come in a commit
-        after the one that introduced the intent (H_NR)."""
-        job = call.get("job")
-        if job is None:
-            return
-        if P.outcome(m.out) != "ok":
-            c.state.work.append({**job, "out": P.refused("attach_failed")})
+    @handle(P.Reply, moves={"work": [("attaching", "ready"), ("attaching", "failed")]}, when=Caller.replies("attach"))
+    def attached(self, c: Any, m: P.Reply) -> None:
+        """The attach reply; the intent is recorded by a later transition (``intend``), never at
+        intake: the invocation must come in a commit after the one that introduced it (H_NR)."""
+        call = Caller.take(c, m)
+        job = next(j for j in c.state.work if job_id(j) == call["job"])
+        if P.outcome(m.out) == "ok":
+            job.update(status="ready", attached=m.out["ok"])
         else:
-            c.state.work.append({**job, "attached": m.out["ok"]})
+            job["status"] = "failed"
+
+    @transition(moves={"work": [("failed", ABSENT)]}, when=lambda g: first(g, "failed") is not None)
+    def attach_failed(self, tx: Any) -> None:
+        job = first(tx, "failed")
+        tx.state.work.remove(job)
+        self.answer(tx, job, P.refused("attach_failed"))
 
     def invoke(self, s: ToolState, job: dict) -> dict:
         attached, where = job.get("attached"), job["req"].get("dir")

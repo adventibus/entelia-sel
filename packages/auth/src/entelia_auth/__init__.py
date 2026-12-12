@@ -7,7 +7,8 @@ from typing import Any
 from entelia import Endpoint
 from entelia_std import authz, credentials
 from entelia_std import protocol as P
-from entelia_std.tool import ToolService, ToolState
+from entelia import ABSENT, transition
+from entelia_std.tool import ToolService, ToolState, first
 
 
 class AuthState(ToolState):
@@ -29,10 +30,15 @@ class Auth(ToolService):
     def principal(s: AuthState, via: P.Ref) -> str | None:
         return next((b[1] for b in s.bound if b[0] == via), None)
 
-    def serve(self, tx: Any, job: dict) -> None:
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
+                when=lambda g: first(g, "accepted") is not None)
+    def bind_end(self, tx: Any) -> None:
+        """``session`` (through an admin end) or ``derive`` (through a bound end): a new end bound
+        to the principal, made by the service and recorded with it."""
+        job = first(tx, "accepted")
+        tx.state.work.remove(job)
+        job = {k: job[k] for k in ("via", "key", "req")}
         req = job["req"]
-        if self.OPS[req["op"]] != "local" or self.recorded(tx.state, job) is not None:
-            return super().serve(tx, job)
         via = P.ep(job["via"])
         if req["op"] == "session":
             principal = req.get("principal") if via in tx.state.admins else None
