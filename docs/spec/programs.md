@@ -474,3 +474,42 @@ refuse an operation it does not offer):
 - described-Tool schemas (SEL15 description soundness): descriptions are free-form maps;
 - User Interaction `responders`/`observers` arguments: the responder set is the session's
   principal and its delegates, the observers the same.
+
+## 17. Constructions [I; production.md A1–A2]
+
+Every standard program derives from the rule-free `Standard` and declares its own graph
+(sdk.md §7.5): handlers (what it observes), transitions (what it writes), keyed machines with
+declared edges, a control field where one exists, and the fragments it lists. `Program.describe()`
+prints the declaration; the SDK refuses, at commit time, a change outside it. Shared fragments:
+`Caller` (keyed calls, replies matched by end, key and echoed request; a stray reply counted),
+`Server(ops)` (an unknown operation refused; answers decided by a handler written by
+`send_answers`), `Environment` (C6.1 `env`, then the member notice), `Invalid` (malformed
+messages counted), `Tool(effect, ops)` (§5: intake, `repeat`, and the class's invocation edges).
+No program has a blanket drop: a well-formed message no rule admits stays unread (C9 P-3).
+
+Common to all: initial predicate `no_work_yet` (no work, calls or answers), invariant `valid`
+(a well-formed environment, `ctr ≥ 0`). "Checked" invariants below are checked by the
+construction tests; they become declared invariants with A4 (a type with parameters cannot yet
+ship a descriptor with invariants of its own).
+
+| Program | Keyed machines (edges) and control | Observations (handlers) | Transitions | Invariants | Rest | External hypotheses |
+|---|---|---|---|---|---|---|
+| Configurator `std.configurator` | control `phase`: `idle → running → done`, `running → failing → failed`; `steps`: `ABSENT → waiting → sent → done \| failed`, `waiting → done \| failed` | `start`, `refuse_run`, `status`, `step_done`, `step_failed`, `another_failed` | `send_step`, `block`, `finish`, `finish_failed` | `sent_steps_are_outstanding` (declared; `INIT = ()`) | rests | — |
+| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `accepted → forwarded → given \| failed → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `repeat`, `query`, `forward`, `change`, `offer`, `give`, `send_consent`, `detach`, `forget_lost_members` | `forwarded_are_outstanding` (checked) | rests | — |
+| Provider `std.provider` | `work[(end, key)]`: `ABSENT → accepted → ABSENT` | `take_prov` (Ok at intake) | `repeat`, `provision` | — | rests | the policy (`policies`) is configuration |
+| Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `answered_once` (checked) | released (K4) | the operator's alias credential |
+| Session Provider `std.sessions` | `sessions[sid]`: `ABSENT → pending \| denied`, `pending → asking → created \| failed` | `take_input` (external; `A(u,c,Λ)` recorded), `end_came`, `bound`, `call_failed`, `late_reply` | `ask`, `bind`, `create_session` | `pending_exactly_in_progress` (declared; no descriptor: `configured`) | released | assertion verification (VerifiedAuth), the policy |
+| User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
+| Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |
+| Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `bind`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
+| Model `std.model` | Tool `read` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | the target resolved by the Worker, no fallback |
+| MCP `std.mcp` | Tool `deduplicated` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_{\mathrm{MCP}}$: the server honours the idempotency key |
+| Auth `std.auth` | Tool `idempotent`; a binding's principal fixed | `Tool.take_call` | `bind_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | the vault (H_cred) |
+| Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
+| Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `give_up`, `finish`, `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
+
+Construction tests at `translate` level: `tests/test_configurator_construction.py`,
+`tests/test_core_construction.py` (Registry, Admin, Provider), `tests/test_sandbox_calls.py`,
+`tests/test_agent_moves.py`. The remaining programs' (A2) follow the same pattern: admission
+reserves, replies in any order, refused, uncertain and late replies, stray and malformed
+messages, a Worker replacement resuming from the committed state.

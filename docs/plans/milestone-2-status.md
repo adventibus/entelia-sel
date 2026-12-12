@@ -517,8 +517,43 @@ Next: 4. Model reference (MR), then 5. conformance D–H.
   out of descriptors, or a compatibility range. Tracked for WorkerPackage distribution (P5).
 - Tests: SEL 73 passed (21 histories conform), SDK 325 passed.
 
-Next: R3 continues — Session Provider and User Session constructed (keyed sessions and requests),
-then the Registry, Provider and the Tools (R4).
+### 2026-12-12 — A1 (R3): every standard program constructed; `Std` deleted
+
+The production plan (`entelia-app` `docs/plans/production.md`, approved 2026-12-12) names this
+step A1. Every standard program now derives from the rule-free `Standard` and declares its own
+graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_job`) is gone.
+
+- **Session Provider**: keyed sessions `ABSENT → pending | denied`, `pending → asking →
+  created | failed`; transitions `ask`, `bind`, `create_session`; replies read per purpose;
+  invariant: pending records exactly for sessions in progress (`bcdc0a4`).
+- **User Session**: keyed requests (`accepted → deriving | ready → dispatched → done`) and
+  prompts (`pending → resolved`); transitions `respond`, `derive`, `dispatch_task` (`bcdc0a4`).
+- **Admin**: keyed operations `ABSENT → queued → sent → ABSENT`; `deliver` and `call` apart; a
+  key already pending is not admitted again (before, a `deliver` could overwrite it).
+- **Registry**: keyed requests by (end, key), the oldest accepted served next by the transition
+  of its operation (`repeat`, `query`, `forward`, `change`, `offer`); forwards `forwarded → given |
+  failed → ABSENT`; migrations `offered → consented → ABSENT` (`detach`); consents it gives
+  `due → sent`. Migration no longer threads through the request queue (F6).
+- **Provider**: keyed requests; `repeat` and `provision`.
+- **Tools**: one `Tool(effect, ops)` fragment (intake, `repeat`, the class's edges: `invoke_now`
+  for read / idempotent / deduplicated; `intend` and `invoke_intent` for non-repeatable), keyed
+  `work` and `record`. Workspace `scope_end`, Auth `bind_end`, Sandbox `bind`, `attach`,
+  `attached`, `attach_failed` (a run is attached before its intent). `ToolService` stays only
+  as a declarative shorthand listing the fragment, for third-party Tools (`acme.echo`).
+- **Interaction**: the Tool record with no invocation edges, and its own prompt graph (`ask`,
+  `take_response`); no longer overrides a superclass rule to disable it (F6).
+- **Agent** (the present one, replaced in B): `take_task`, the six moves, one reply handler per
+  purpose; the environment through the `Environment` fragment.
+- Found: an invariant of its own makes a type with parameters lose its descriptor (the rule
+  allows one only with `INIT = ()`). The Registry's `forwarded_are_outstanding` and Admin's
+  `answered_once` are therefore construction-test checks until A4 separates public initialization
+  from internal state construction.
+- A second call with the same end and key now stays unread while the first is in progress (the
+  keyed machine has one entry per call), where `Std` queued it twice.
+
+Next: A2 — per program in `programs.md` the control states, handlers, transitions, observations,
+invariants, rest condition and external hypotheses, and `translate`-level construction tests for
+every program.
 
 ## Remaining limitations
 
