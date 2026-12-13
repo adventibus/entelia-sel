@@ -671,3 +671,21 @@ Measured:
 
 Checks: SEL suite with `ENTELIA_REAL_MODEL=1`: 125 passed, 1 skipped (the long deployment test),
 24 histories conform. Evidence matrix: entelia-app `docs/plans/completion-matrix.md`.
+
+### 2026-12-14 — the store's chunked journal, measured; the remaining bound is logical
+
+entelia `feature/journal-delta` 9196e1b (store-sqlite schema version 3, chunked steps;
+`cargo test --workspace` passes). The 100-turn deployment run against it (inline requests,
+this branch):
+
+| at 100 turns | value |
+|---|---|
+| logical journal (`/v1/admin/journal`) | 647 MB, 1,921 records (unchanged, as designed) |
+| journal as stored (chunks + manifests) | 55.6 MB (11.6× smaller) |
+| store file | 159 MB (chunks of about 4 KiB on 4 KiB pages spill into overflow pages, close to 2×; executor rows) |
+
+The run was killed again after turn 100 (exit 137 inside 10 GB). The test process reads the whole
+logical journal, and so does the oracle. Disk is no longer the bound; the logical size is, and it
+comes from Tool records that only grow (the Model's: 1.73 MB at 100 turns). The fix is the record
+release in `docs/spec/proposals/tool-record-release.md`, which changes a Formal law and the
+`tool_records` checker and so awaits the user's approval. Nothing in it is implemented.
