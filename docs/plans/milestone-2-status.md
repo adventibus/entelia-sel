@@ -689,3 +689,16 @@ logical journal, and so does the oracle. Disk is no longer the bound; the logica
 comes from Tool records that only grow (the Model's: 1.73 MB at 100 turns). The fix is the record
 release in `docs/spec/proposals/tool-record-release.md`, which changes a Formal law and the
 `tool_records` checker and so awaits the user's approval. Nothing in it is implemented.
+
+### 2026-12-14 — B5 follow-ups
+
+- **Auth narrowed for subagents** (a986821): `derive` with `resources`. The child's end acquires
+  credentials only for the services of its allowed tools; checked in the program and in a
+  deployment (the binding is `["mcp", "workspace"]`).
+- **Registry not narrowed:** SEL8 D1 rules out a partial view of `R`. The child needs a registry
+  of its own, an architecture decision that is pending.
+- **Refresh through U:** a deployment test (`refresh` between turns, then the next turn).
+- **Subagent cleanup tested:**
+  - a refused narrowing or derivation closes the child already made, and its channel closes when
+    it returns its end;
+  - a Stop reaches a running child, and its late answer is recorded but not acted on.

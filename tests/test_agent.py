@@ -9,6 +9,8 @@ scheduling: a commit sees what arrived before it, as an activation would."""
 from __future__ import annotations
 
 import json
+
+import pytest
 from collections import Counter
 from typing import Any, Callable
 
@@ -710,3 +712,81 @@ def test_a_long_conversation_of_200_turns_stays_bounded():
     assert [e["seq"] for e in chain] == list(range(sim.s.next_seq))
     print(f"200 turns: state max {max(sizes)} B (turns 20-100 {early}, 100-200 {late}); "
           f"{len(requests)} Model requests, max {max(requests)} chars; {len(chain)} archived events")
+
+
+def delegating(narrow: Callable[[dict], Any], derive: Callable[[dict], Any]) -> tuple[Sim, Any]:
+    """A parent that delegates once; the Workspace's ``narrow`` and Auth's ``derive`` answered by
+    the given functions; the child holds every call to it (``sim.held``)."""
+    def script(req: dict) -> dict:
+        if req["messages"][-1]["role"] == "user":
+            return result(calls=[{"id": "x", "name": "agent__delegate", "input": {"task": "look", "prefix": "/u/sub"}}])
+        return result("parent done")
+
+    ref: list = []
+    sim = Sim(agent(skills="", home="", tools={"workspace": WS, "auth": AUTH}), {
+        "registry": registry(ref, {"agents": {"kind": "agents"}}), "model": model(script),
+        "workspace": service(lambda r: narrow(r) if r["op"] == "narrow" else P.ok()),
+        "agents": service(lambda r: P.ok({"ep": P.ref(sim.give("child"))})),
+        "auth": service(lambda r: derive(r) if r["op"] == "derive" else P.ok()),
+        "mcp": service(lambda r: P.ok({"tools": []})), "child": service(lambda r: None)})
+    ref.append(sim)
+    sim.settle()
+    return sim, None
+
+
+def child_end(sim: Sim) -> Any:
+    return next(e for e, n in sim.names.items() if n == "child")
+
+
+@pytest.mark.parametrize("refused", ["narrow", "derive"])
+def test_a_refused_narrowing_or_derivation_closes_the_child_already_made(refused):
+    """agent.md §5.7 Failure: the child exists once provisioned; a refused narrowing (or Auth
+    derivation) is the tool's result, the child is told to ``close``, and when it returns its end
+    the channel closes and nothing of it is left. The parent's own ends are never given."""
+    narrowed = fresh()
+    sim, _ = delegating(lambda r: P.refused("out_of_scope") if refused == "narrow" else P.ok({"ep": P.ref(narrowed)}),
+                        lambda r: P.refused("not_allowed"))
+    sim.names[narrowed], sim.incoming[narrowed] = "narrowed", Counter()
+    sim.user(1, {"op": "message", "text": "delegate"})
+    sim.settle()
+    want = P.refused("out_of_scope") if refused == "narrow" else P.refused("not_allowed")
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [want]
+    assert sim.replies == [{"key": 1, "out": P.ok({"text": "parent done"})}]
+    g = child_end(sim)
+    told = [c.req for _, c in sim.held if c.req.get("op") != "task"]
+    assert told == [{"op": "close"}] and not any(c.req.get("op") == "task" for _, c in sim.held)
+    assert sim.s.tools["workspace"] == WS and sim.s.tools["auth"] == AUTH  # never given away
+    close = next(c for _, c in sim.held if c.req.get("op") == "close")
+    sim.deliver(g, P.Reply(close.key, close.req, P.ok()))  # the child answers its close (§5.8) and ends
+    sim.settle()
+    assert sim.s.subagents  # its end is not back yet
+    sim.incoming[g.dual] = Counter()  # the child ended and returned its end
+    sim.settle()
+    assert sim.s.subagents == {} and g not in sim.incoming and g.dual not in sim.incoming
+
+
+def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_is_reclaimed():
+    """agent.md §5.7: Stop while a child runs: the turn ends at once (``stopped``), the child is
+    told ``stop``; its later answer is recorded as the call's result, not acted on; when it
+    returns its end the channel closes."""
+    narrowed, derived = fresh(), fresh()
+    sim, _ = delegating(lambda r: P.ok({"ep": P.ref(narrowed)}), lambda r: P.ok({"ep": P.ref(derived)}))
+    sim.names[narrowed], sim.incoming[narrowed] = "narrowed", Counter()
+    sim.names[derived], sim.incoming[derived] = "derived", Counter()
+    sim.user(1, {"op": "message", "text": "delegate"})
+    sim.settle()
+    g = child_end(sim)
+    assert [c.req["op"] for _, c in sim.held] == ["task"]
+    sim.user(2, {"op": "stop"})
+    sim.settle()
+    assert {"key": 1, "out": P.ok({"text": "stopped"})} in sim.replies
+    assert [c.req["op"] for _, c in sim.held] == ["task", "stop"]
+    task, stop = sim.held[0][1], sim.held[1][1]
+    sim.deliver(g, P.Reply(stop.key, stop.req, P.ok({"stopped": True})))
+    sim.deliver(g, P.Reply(task.key, task.req, P.ok({"text": "child stopped"})))
+    sim.settle()
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.ok({"text": "child stopped"})]
+    assert sim.s.turn is None or sim.s.turn["end"] is not None  # no new inference for a stopped turn
+    sim.incoming[g.dual] = Counter()
+    sim.settle()
+    assert sim.s.subagents == {} and g not in sim.incoming
