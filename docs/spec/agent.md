@@ -51,7 +51,7 @@ the answer. Subagents use it.
 | `home` | the Workspace directory of this conversation (transcript archive), inside the workspace scope |
 | `skills` | the Workspace directory of the principal's skills (`<skill>/SKILL.md`) |
 | `descs` | the descriptions of the ends in `tools` (the session's scoped services, from the Session Provider through `U`) |
-| `limits` | `turn_tool_calls` (32), `parallel_calls` (4), `context_chars` (24 000), `keep_chars` (8 000), `result_chars` (4 000), `subagents` (2), `depth` (1) |
+| `limits` | `turn_tool_calls` (32), `turn_inferences` (40), `parallel_calls` (4), `context_chars` (24 000: the window), `keep_chars` (8 000), `request_chars` (64 000: the complete request), `output_chars` (8 000: reserved for the answer), `result_chars` (4 000), `summary_chars` (4 000), `skills_chars` (4 000), `skills_indexed` (64), `message_chars` (16 000), `inbox` (8), `uncertain` (64), `subagents` (2), `depth` (1) — `entelia_agent.harness.LIMITS` |
 | `once` | `true` for a one-shot task: the Agent closes after its first answer |
 
 **Internal data** (encoded only when not at their defaults, so no descriptor holds them, A4):
@@ -78,9 +78,9 @@ The control is derived (`control = derived(phase)`), a projection, never an enum
 the subgraphs' components:
 
 ```
-phase(x) = Initializing  if not InitReady(x)
-           Closing       if x.closing is set
-           Working       if x.turn is set
+phase(x) = Closing       if x.closing is set
+           Working       if x.turn is set (a turn, or a refresh)
+           Initializing  if not InitReady(x)
            Idle          otherwise
 ```
 
@@ -91,10 +91,16 @@ Initializing → Idle | Closing        Idle → Working | Closing
 Working → Idle | Closing             Closing → (terminate)
 ```
 
-`InitReady = member = sent ∧ model ∈ tools ∧ fin(list) ∧ ∀ MCP service: fin(mcp:svc) ∧ (skills = "" ∨
-fin(skills) ∧ ∀ skill: fin(skill:k))`, from state alone (so the projection is a function of the
-state). **(as built)** the workspace is not required: without it the Agent has no archive and no
-skills (a subagent receives its workspace with its task, after initialization). A message may arrive in
+`InitReady = EnvReady ∧ WorkspaceReady ∧ ModelReady ∧ DiscoveryReady`: `member = sent` (EnvReady),
+`workspace ∈ tools` (WorkspaceReady), `model ∈ tools` (ModelReady), `fin(list) ∧ ∀ MCP service:
+fin(mcp:svc) ∧ (skills = "" ∨ fin(skills) ∧ ∀ skill: fin(skill:k))` (DiscoveryReady), from state
+alone (so the projection is a function of the state); the rules that start a turn or an inference
+also require the workspace end owned in the LocalView (`ready`). **Every Agent needs its
+Workspace, a subagent included** (corrected 2026-12-13; an earlier version made it optional): a
+subagent's arrives with its task (transferred in the same commit), which is taken while
+`Initializing`, so the child becomes ready only then. If every other part is ready and a message
+waits with no workspace given, initialization fails (`no workspace`) and every message is refused,
+as for a missing Model. A message may arrive in
 `Initializing`; it is queued and served after. A turn starts only in `Idle` (so never before
 `InitReady`), ends in `Idle`, and `Closing` is entered from any phase and never left.
 
@@ -156,19 +162,33 @@ operations (C9).
   for Root's entries and for a Session Provider's `descriptions` (each name resolved to its
   service's type). The scoped services' descriptions go from the Session Provider to `U` and with
   each Agent's initialization (`descs`): scoped ends are not in `R`. A description grants nothing (SEL8): the service checks scope and input on every call.
-- **Failure:** a refused `list` or `read` leaves that part out (recorded in `disc_errors`); Discovery
-  still ends. Rediscovery: `refresh` at the start of a turn when the turn's message asks for it is
-  not provided (out of scope; a new conversation sees new services).
+- **Failure:** a refused `list` or `read` leaves that part out; Discovery still ends.
+- **Rediscovery** (added 2026-12-13): a `refresh` request (relayed by `U` like `stop`) is queued in
+  `inbox` and served between turns: rule `refresh` makes it the turn (`Working`) and clears
+  `boot`, `services`, `mcp`, `skill_index` (edges `done|failed → ABSENT`), so this subgraph's own
+  rules read the registry's listing, every MCP server's tools and the skills again; ends already
+  held stay. Rule `refreshed` answers `{services, tools, skills}` once `InitReady` holds again. No
+  inference runs during it.
+- **Skills, never silently ignored:** front matter is read for `skills_indexed` of them; the
+  system instructions list as many as fit in `skills_chars` and say how many more there are;
+  `skill__search {query}` lists installed names containing the query (a Workspace `list`, filtered)
+  and `skill__load {name}` loads any installed skill by name.
 
 ### 5.4 Context (B3)
 
 - **Events:** every user message, assistant answer, tool call and tool result is an event `{seq,
   kind, …}` with a stable identity `seq` (never reused). An event enters `events` with `arch:
   new`.
-- **Archive:** `archive` sends `write {path: <home>/transcript/<seq>.json, text}` (purpose
+- **Archive** (identities corrected 2026-12-13): `archive` sends `write {path, text}` (purpose
   `ctx.archive`, keyed by seq; `arch: new → sent`); the ok reply → `acked`, `archived_through`
-  advances over the acknowledged prefix. The write is idempotent per path, so a repeat (after a
-  refusal of the service's Worker, or a restore) is safe (`H_F_T` of the Workspace).
+  advances over the acknowledged prefix. The file is immutable by its name
+  (`harness.archived`): `text = {event, prev}` (canonical JSON, `prev` the digest archived before
+  it), `path = <home>/transcript/<seq:08d>-<digest(text)>.json`, and `archive_head` in the
+  committed state is this execution's latest digest (a hash chain). A retry writes the same bytes
+  to the same path. After an Engine restore (which does not restore the Workspace), a different
+  event of a reused `seq` has another digest, so another name: **no earlier execution's transcript
+  is overwritten**. The current transcript is the chain back from the committed `archive_head`
+  (`harness.transcript`); other chains are abandoned executions'.
 - **Compaction:** when the recent window exceeds `context_chars` and no compaction is running,
   `compact` sends the Model a `summarize` inference (purpose `ctx.summarize`) of `summary` and the
   oldest events, whole rounds only (a tool call with all its results), down to `keep_chars`, all of
@@ -178,15 +198,27 @@ operations (C9).
 - **Structured, never summarized:** outstanding calls, invocations, `uncertain`, subagents,
   `creds`, the active turn: these stay in state; a summary's faithfulness is the Model's contract,
   not Formal's.
-- **Failure:** a refused archive write → `arch: failed`; such an event is never discarded; if the
-  window exceeds twice `context_chars`, the turn ends `refused(context_full)`. A refused summary →
-  compaction is retried at the next turn, the current inference goes ahead with the full window.
+- **Archive failure and backpressure:** a refused write → `arch: failed`; such an event is never
+  discarded. Each new message first sets failed events back to `new` (they are tried again); while
+  the window exceeds twice `context_chars` the message is refused `context_full`, so nothing more
+  is held until archiving recovers and compaction frees the window. A refused summary →
+  compaction is retried at the next turn.
+- **Bounds:** the complete Model request (system instructions, skills index, tool schemas,
+  summary, window) is measured before every inference (`harness.fits`): within `request_chars −
+  output_chars`, each lowered by the Model's declared `context_tokens` / `output_tokens` (its
+  description, `CHARS_PER_TOKEN = 3`). Over it the Agent compacts; if it cannot, the turn ends
+  `the context is full` and nothing is sent. The summary is cut to `summary_chars`; a message over
+  `message_chars` is refused `too_long`; more than `inbox` waiting messages are refused `busy`;
+  `uncertain` keeps at most `uncertain` entries, each by digest of `(service, request)` (a repeat
+  is declined whatever the tool name or call key) with the request clipped for the report; at the
+  limit no tool is invoked (`uncertainty_limit`).
 - **Rest:** while a write or summary is outstanding, waiting is rest (arrivals wake the Agent).
 
 ### 5.5 Reasoning (B1)
 
 - **Transition `infer`** (`Working`, not stopped, no invocation outstanding, no compaction
-  outstanding, window within `context_chars` or compaction impossible): one inference request (the
+  outstanding, the complete request within budget, fewer than `turn_inferences` steps this turn):
+  one inference request (the
   Model's neutral protocol, `entelia_model.protocol`): `system` (instructions, the skill index's
   names and descriptions), `messages` (the summary, then the window's events as user, assistant
   calls and tool results), `tools` (the catalog). Purpose `reasoning.infer`.
@@ -237,7 +269,20 @@ operations (C9).
   outside H; the session checker (`session_flows`) refuses that transfer.
 - **Authority:** the child holds only what was transferred to it and what its registry gives;
   never the parent's ends themselves. At most `limits.subagents` at once; `depth = 0` has no
-  delegate tool.
+  delegate tool. **What is narrowed, at which level (stated 2026-12-13):**
+
+  | Level | What limits the child | Narrowed? |
+  |---|---|---|
+  | Model's catalog | `allow`: only the named tools are shown | yes (presentation only) |
+  | Agent program (trusted) | it invokes only catalog tools | yes, as the program is trusted |
+  | Capability: Workspace | the narrowed end; the Workspace refuses outside `prefix` (SEL11) | **yes, enforced by the service** |
+  | Capability: Auth | a derived end bound to the same principal | no: same principal and resources |
+  | Capability: Registry | an end to the session's registry `R` | no: the child may look up any name in `R` (it does look up every MCP service to list its tools) |
+
+  So a subagent's authority is narrowed only in the Workspace. **Open (B, not met):** genuinely
+  narrowed authority needs the child's registry and Auth reduced to what `allow` names (e.g. a
+  registry made for the child with only those entries, and an Auth derivation restricted to
+  resources); its construction is to be specified before it is built.
 - **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing →
   the tool result, and the child (already made) is told to `close`. Stop: running subagents get
   `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are
@@ -264,11 +309,11 @@ operations (C9).
   spawn channel comes back, `U` owns both ends and closes the channel (`reclaim`).
 - **The services' side** (`Returned`, `entelia_std.fragments`): a registry, provider or Tool
   service that gets its peer end back owns both ends; its own rule closes that channel once both
-  queues are empty and no part of its state names either end except entries it may forget with
-  it: a Tool's *settled* record entries (`done`/`uncertain`, never an `intent`), a Workspace scope,
-  an Auth binding, a registry's member entry or recorded request. No repeat can come through a
-  closed channel, so its settled entries are no longer needed (SEL4's "never removed" holds for
-  every entry whose channel is open; `tool_records` checks exactly that).
+  queues are empty and nothing live names either end (no accepted request, outstanding call,
+  queued answer or table entry, no `intent`). **It removes nothing** (corrected 2026-12-13): a
+  Tool's record entries stay (SEL4 T0: no entry is removed), as do Workspace scopes and Auth
+  bindings, naming a channel whose identity is never reused. Pruning records would need its own
+  retention contract (not in Formal).
 
 ### 5.9 Recovery
 
@@ -297,7 +342,8 @@ Each reads internal fields only, so the type still ships an initialization descr
 7. `closing_is_final`: past `stopping`, no message is queued.
 
 By construction (not a declared invariant, since it reads the `limits` parameter): the window is
-compacted past `context_chars`, and a turn ends `the context is full` past twice that.
+compacted past `context_chars`, no inference request exceeds the request budget, and the bounds of
+§5.4 hold; `test_agent.py` measures the complete committed state over 200 turns.
 Keyed machines (`inbox`, `invocations`, `subagents`, `boot`, `events`) have every rule's edges
 declared and checked; the base graph is checked as a projection at every rule (P-2).
 
@@ -337,5 +383,5 @@ include the conversation requests (`ingress`).
 
 ## 10. Out of scope here
 
-Formal changes; a memory executor (Workspace files first); rediscovery inside a conversation;
+Formal changes; a memory executor (Workspace files first);
 streaming partial output (D: marked as not committed); model routing among several Models.

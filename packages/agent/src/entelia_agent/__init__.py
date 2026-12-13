@@ -36,7 +36,7 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
+                  "compact_failed", "archive_head", "skills_more", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
             "ctx.summarize", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
@@ -74,6 +74,8 @@ class AgentState(StdState):
     summary: str = ""
     summary_through: int = -1
     archived_through: int = -1
+    archive_head: str = ""  # the digest of the latest archived event: this execution's transcript chain
+    skills_more: int = 0  # installed skills beyond the index (named in the prompt, found by skill__search)
     compact_failed: int = -2  # the turn in which a summary was refused (retried at the next)
     # Invocation and Delegation
     invocations: dict = {}  # id → {st: pending|cred|sent|delegated, cid, turn, service, req, mcp}
@@ -87,9 +89,9 @@ def phase(s: AgentState) -> str:
     """The base graph's state: a projection of the Agent's state (π, P-2)."""
     if s.closing is not None:
         return "Closing"
-    if not initialized(s):
-        return "Initializing"
-    return "Working" if s.turn is not None else "Idle"
+    if s.turn is not None:  # a turn, or a refresh (rediscovery between turns)
+        return "Working"
+    return "Idle" if initialized(s) else "Initializing"
 
 
 BASE = frozenset({("Initializing", "Idle"), ("Initializing", "Closing"), ("Idle", "Working"), ("Idle", "Closing"),
@@ -103,7 +105,7 @@ class Agent(Standard):
     keyed = (Keyed("inbox", status="st", key=lambda e: e["id"]), Keyed("invocations", status="st"),
              Keyed("subagents", status="st"), Keyed("boot", status="st"),
              Keyed("events", status="arch", key=lambda e: e["seq"]))
-    fragments = (Server({"message", "task", "stop", "close"}), Environment, Discovery, Delegation, Ending,
+    fragments = (Server({"message", "task", "stop", "close", "refresh"}), Environment, Discovery, Delegation, Ending,
                  Conversation, Context, Invocation, Reasoning, Caller, Invalid)
     projection = Projection(image=phase, base=BASE)
 

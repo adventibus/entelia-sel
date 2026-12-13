@@ -13,6 +13,7 @@ import json
 import os
 
 import pytest
+from entelia_agent import harness
 
 ALICE = "tok-alice"
 PLAN = "/users/alice/notes/plan.md"
@@ -43,7 +44,7 @@ def post(d, sid: str, key: str, **body) -> dict:
 
 def transcript(d) -> list[dict]:
     root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / "c1" / "transcript"
-    return [json.loads(f.read_text()) for f in sorted(root.glob("*.json"))]
+    return harness.transcript({f.name: f.read_text() for f in root.glob("*.json")}) if root.exists() else []
 
 
 @pytest.mark.definition(real_model, {})

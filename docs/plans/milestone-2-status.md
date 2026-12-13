@@ -617,7 +617,7 @@ Next: report step A; B0 needs approval before B1.
   `openai/gpt-oss-20b` through OpenRouter: `sandbox__run` then `workspace__read` from the discovered
   catalog, the second turn answered from the conversation's context.
 - **Returned channels closed:** a registry, provider or Tool service that gets an ended Agent's
-  end back closes that channel by its own rule (`Returned`), forgetting only settled entries of it;
+  end back closes that channel by its own rule (`Returned`) [corrected 2026-12-13: it removes nothing; see below];
   `test_conversations.py` asserts no executor holds both ends of a channel after the conversations.
 - **Recovery at every commit boundary** (agent.md §9): `test_agent.py` runs a whole conversation
   (initialization, parallel calls with a credential, a follow-up, a skill, compaction, Stop with a
@@ -638,3 +638,36 @@ Next: report step A; B0 needs approval before B1.
   end the parent derives (`dlg.derive`), and its MCP call gets a credential by reference.
 - **Not B's:** the dedicated User API endpoints for conversations: the approved B0 (§8) gives
   them to D, over the requests B added.
+
+### 2026-12-13 — A–B review closure (review of 308fbb1; the Implementation Directive)
+
+Corrected (the review's P0s):
+- **Workspace required** for every Agent, subagents included: `InitReady = EnvReady ∧
+  WorkspaceReady ∧ ModelReady ∧ DiscoveryReady`, ownership in the LocalView (`ready`); `no
+  workspace` refuses every message. (B had made it optional to simplify delegation: withdrawn.)
+- **Tool records never removed:** `Returned` closes a returned channel and removes nothing;
+  `tool_records` is strict again (the deletion exception of 2026-12-12 withdrawn).
+- **Restore-safe transcript:** immutable files named by sequence and content digest, a hash chain
+  whose head is in the committed state; a reused sequence after a restore gets another name.
+
+Added (P1s): rediscovery (`refresh`, the Discovery subgraph re-run between turns, relayed by `U`);
+the complete Model request bounded (system, skills, tool schemas, summary, window, reserved
+output; a Model's declared token limits); backpressure and bounds (`inbox`, `message_chars`,
+`summary_chars`, `uncertain` by digest, `turn_inferences`); archive failure retried, messages
+refused `context_full` until it recovers; skills beyond the index named, searchable
+(`skill__search`) and loadable by name. Stated, not fixed: a subagent's authority is narrowed only
+in the Workspace (agent.md §5.7 table): **open**.
+
+Measured:
+- Program level, 200 turns: the Agent's committed state ≤ ≈ 24 KB, flat after turn 20; Model
+  requests ≤ ≈ 25 KB; 800 archived events, the chain whole.
+- **Deployment, release-blocking finding:** at 100 turns the journal is 648 MB in 1,934 records
+  (quadratic), the Model service's state 1.7 MB (its Tool record keeps each whole inference
+  request, ≈ 17 KB, T0), `U` 65 KB (≈ 630 B per turn, I0); 200 turns exceed the 10 GB cap.
+  Causes: T0 keeps `done(q, r)` with the whole `q`; every commit's `Write` records the
+  executor's data before and after (`d0`, `v`). The test is kept, opt-in (`ENTELIA_LONG=1`),
+  until the decisions are made (Tool record representation, record retention in Formal,
+  physical journal encoding).
+
+Checks: SEL suite with `ENTELIA_REAL_MODEL=1`: 125 passed, 1 skipped (the long deployment test),
+24 histories conform. Evidence matrix: entelia-app `docs/plans/completion-matrix.md`.

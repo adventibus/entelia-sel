@@ -41,13 +41,26 @@ def fin(s: Any, step: str) -> bool:
     return s.boot.get(step, {}).get("st") in ("done", "failed")
 
 
-def initialized(s: Any) -> bool:
-    """``InitReady``, or initialization failed (then every message is refused): from state alone."""
-    if s.failed is not None:
-        return True
+def prepared(s: Any) -> bool:
+    """EnvReady ∧ ModelReady ∧ DiscoveryReady: the member notice written, a Model end, the
+    registry's listing, every MCP server's tools and the skills' front matter."""
     return ("model" in s.tools and s.member == "sent" and fin(s, "list")
             and all(fin(s, f"mcp:{n}") for n in harness.mcp_services(s))
             and (not s.skills or (fin(s, "skills") and all(fin(s, k) for k in s.boot if k.startswith("skill:")))))
+
+
+def initialized(s: Any) -> bool:
+    """``InitReady`` = EnvReady ∧ WorkspaceReady ∧ ModelReady ∧ DiscoveryReady, or initialization
+    failed (then every message is refused): from state alone. WorkspaceReady's ownership is the
+    LocalView's: ``ready``."""
+    if s.failed is not None:
+        return True
+    return prepared(s) and "workspace" in s.tools
+
+
+def ready(g: Any) -> bool:
+    """``InitReady`` with the workspace end owned in the LocalView (a parent's transfer arrived)."""
+    return initialized(g.state) and (g.state.failed is not None or held(g, "workspace") is not None)
 
 
 def outstanding(s: Any, purpose: str, **tag: Any) -> list[dict]:
@@ -114,6 +127,11 @@ class Conversation(Fragment):
             return Answers.queue(c, j["via"], m.key, m.req, P.refused("bad_request"))
         if s.closing is not None:
             return Answers.queue(c, j["via"], m.key, m.req, P.refused("closed"))
+        lim = limits(s)
+        if len(m.req["text"]) > lim["message_chars"]:
+            return Answers.queue(c, j["via"], m.key, m.req, P.refused("too_long"))
+        if sum(e["st"] == "queued" for e in s.inbox) >= lim["inbox"]:  # backpressure
+            return Answers.queue(c, j["via"], m.key, m.req, P.refused("busy"))
         if m.req["op"] == "task":
             s.once = True
             given = m.req.get("tools") if isinstance(m.req.get("tools"), dict) else {}
@@ -140,15 +158,34 @@ class Conversation(Fragment):
         s.closing, s.closer = "stopping", job(c, m)
         stop_turn(s, "closed")
 
-    @transition(moves={"inbox": [("queued", "active"), ("queued", ABSENT)], "events": EV},
-                when=lambda g: g.state.closing is None and g.state.turn is None and initialized(g.state)
-                and any(e["st"] == "queued" for e in g.state.inbox))
+    @handle(P.Call, when=call_of("refresh"), moves={"inbox": [(ABSENT, "queued")]})
+    def take_refresh(self, c: Any, m: P.Call) -> None:
+        """Rediscovery (agent.md §5.3), queued like a message and served between turns."""
+        s, j = c.state, job(c, m)
+        ident = job_id(j)
+        if any(e["id"] == ident for e in s.inbox) or s.closing is not None:
+            return Answers.queue(c, j["via"], m.key, m.req, P.refused("closed" if s.closing else "bad_request"))
+        if sum(e["st"] == "queued" for e in s.inbox) >= limits(s)["inbox"]:
+            return Answers.queue(c, j["via"], m.key, m.req, P.refused("busy"))
+        s.inbox.append({**j, "id": ident, "st": "queued"})
+
+    @transition(moves={"inbox": [("queued", "active"), ("queued", ABSENT)], "events": [*EV, ("failed", "new")]},
+                when=lambda g: g.state.closing is None and g.state.turn is None and ready(g)
+                and (n := next((e for e in g.state.inbox if e["st"] == "queued"), None)) is not None
+                and (n["req"]["op"] != "refresh" or g.state.failed is not None))
     def start_turn(self, tx: Any) -> None:
         s = tx.state
         e = next(e for e in s.inbox if e["st"] == "queued")
         if s.failed is not None:
             s.inbox.remove(e)
             return Answers.reply(tx, e, P.refused(f"init_failed: {s.failed}"))
+        for x in s.events:  # an archive the Workspace refused is tried again
+            if x["arch"] == "failed":
+                x["arch"] = "new"
+        if harness.window(s) > 2 * limits(s)["context_chars"]:
+            # nothing more can be held until archiving recovers and compaction frees the window
+            s.inbox.remove(e)
+            return Answers.reply(tx, e, P.refused("context_full"))
         e["st"] = "active"
         s.turn = {"msg": e["id"], "seq": s.next_seq, "calls": 0, "stopped": False, "end": None}
         append(s, "user", text=e["req"]["text"])
@@ -196,7 +233,40 @@ def wanted(s: Any) -> list[tuple[str, str]]:
 
 
 class Discovery(Fragment):
-    writes = ("member", "tools", "missing", "failed", "boot", "services", "mcp", "skill_index", *CALLS)
+    writes = ("member", "tools", "missing", "failed", "boot", "services", "mcp", "skill_index", "skills_more",
+              "inbox", "turn", *CALLS)
+
+    @transition(moves={"inbox": [("queued", "active")], "boot": [("done", ABSENT), ("failed", ABSENT)]},
+                when=lambda g: g.state.closing is None and g.state.turn is None and ready(g) and g.state.failed is None
+                and (n := next((e for e in g.state.inbox if e["st"] == "queued"), None)) is not None
+                and n["req"]["op"] == "refresh")
+    def refresh(self, tx: Any) -> None:
+        """Rediscovery between turns (agent.md §5.3): the registry's listing, every MCP server's
+        tools and the skills are read again by this subgraph's own rules, as at initialization;
+        the ends already held stay. The refresh is the turn; no inference runs until InitReady."""
+        s = tx.state
+        e = next(e for e in s.inbox if e["st"] == "queued")
+        e["st"] = "active"
+        s.turn = {"msg": e["id"], "seq": s.next_seq, "calls": 0, "stopped": False, "end": None, "refresh": True}
+        s.boot, s.services, s.mcp, s.skill_index, s.missing, s.skills_more = {}, {}, {}, [], {}, 0
+
+    @transition(moves={"inbox": [("active", ABSENT)]},
+                when=lambda g: g.state.turn is not None and g.state.turn.get("refresh") and g.state.turn["end"] is None
+                and ready(g))
+    def refreshed(self, tx: Any) -> None:
+        s = tx.state
+        t, s.turn = s.turn, None
+        e = next(e for e in s.inbox if e["id"] == t["msg"])
+        s.inbox.remove(e)
+        Answers.reply(tx, e, P.ok({"services": sorted(s.services), "tools": sorted(harness.catalog(s)),
+                                   "skills": sorted(k["name"] for k in s.skill_index)}))
+
+    @transition(when=lambda g: g.state.failed is None and "workspace" not in g.state.tools and prepared(g.state)
+                and any(e["st"] == "queued" for e in g.state.inbox))
+    def no_workspace(self, tx: Any) -> None:
+        """WorkspaceReady cannot hold: a message waits, and neither the creation nor a task gave a
+        workspace (a parent's task brings its own): every message is refused."""
+        tx.state.failed = "no workspace"
 
     @transition(when=lambda g: g.state.member is None and g.owns(env_end(g.state)))
     def join(self, tx: Any) -> None:
@@ -300,9 +370,11 @@ class Discovery(Fragment):
         if not isinstance(names, list):
             s.boot["skills"]["st"] = "failed"
             return
-        for n in names[:64]:
-            if isinstance(n, str) and harness.NAME.match(n):
-                s.boot[f"skill:{n}"] = {"st": "due"}
+        valid = [n for n in names if isinstance(n, str) and harness.NAME.match(n)]
+        cap = limits(s)["skills_indexed"]
+        for n in valid[:cap]:
+            s.boot[f"skill:{n}"] = {"st": "due"}
+        s.skills_more = max(len(valid) - cap, 0)  # not ignored: listed as a count, found by skill__search
         s.boot["skills"]["st"] = "done"
 
     @transition(moves={"boot": [("due", "asked")]},
@@ -331,9 +403,13 @@ class Discovery(Fragment):
 
 # ---- Context (§5.4) -------------------------------------------------------------------------------------
 
+def crowded(s: Any) -> bool:
+    """The window above its limit, or the complete request beyond the Model's budget."""
+    return harness.window(s) > limits(s)["context_chars"] or not harness.fits(s)
+
+
 def compactable(s: Any) -> bool:
-    lim = limits(s)
-    return harness.window(s) > lim["context_chars"] and harness.cut(s) > 0 and s.compact_failed != turn_seq(s)
+    return crowded(s) and harness.cut(s) > 0 and s.compact_failed != turn_seq(s)
 
 
 def turn_seq(s: Any) -> int:
@@ -341,18 +417,20 @@ def turn_seq(s: Any) -> int:
 
 
 class Context(Fragment):
-    writes = ("events", "summary", "summary_through", "archived_through", "compact_failed", *CALLS)
+    writes = ("events", "summary", "summary_through", "archived_through", "compact_failed", "archive_head", *CALLS)
 
     @transition(moves={"events": [("new", "sent")]},
                 when=lambda g: held(g, "workspace") is not None and any(e["arch"] == "new" for e in g.state.events))
     def archive(self, tx: Any) -> None:
-        """The event, whole, to ``<home>/transcript/<seq>.json`` (idempotent per path); the window
-        keeps it clipped."""
+        """The event, whole, as an immutable file (``harness.archived``): its name is its sequence
+        and the digest of its content, which includes the digest before it; the committed state
+        keeps the head of this execution's chain. Writing it again (a retry) writes the same bytes
+        to the same path; after a restore, a different event of the same sequence has another name,
+        so nothing archived is ever overwritten. The window keeps the event clipped."""
         s = tx.state
         e = next(e for e in s.events if e["arch"] == "new")
-        body = {k: v for k, v in e.items() if k != "arch"}
-        Caller.send(tx, held(tx, "workspace"), {"op": "write", "path": f"{s.home.rstrip('/')}/transcript/{e['seq']:08d}.json",
-                                                "text": json.dumps(body, sort_keys=True)}, "ctx.archive", seq=e["seq"])
+        path, text, s.archive_head = harness.archived(s.home, e, s.archive_head)
+        Caller.send(tx, held(tx, "workspace"), {"op": "write", "path": path, "text": text}, "ctx.archive", seq=e["seq"])
         e["arch"] = "sent"
         if e["kind"] == "result":
             e["content"] = harness.clip(e["content"], limits(s)["result_chars"])
@@ -382,7 +460,8 @@ class Context(Fragment):
         if "end" not in a or not a["end"] or P.outcome(m.out) != "ok":
             s.compact_failed = turn_seq(s)  # tried again at the next turn
             return
-        s.summary = a["end"]
+        lim = limits(s)["summary_chars"]
+        s.summary = a["end"] if len(a["end"]) <= lim else a["end"][:lim] + " …(summary truncated)"
         s.events = [e for e in s.events if e["seq"] > call["through"]]
         s.summary_through = call["through"]
 
@@ -397,7 +476,7 @@ def busy(s: Any) -> bool:
 
 def thinking(g: Any) -> bool:
     s = g.state
-    return s.turn is not None and s.turn["end"] is None and not busy(s) and initialized(s) and s.failed is None
+    return s.turn is not None and s.turn["end"] is None and not busy(s) and ready(g) and s.failed is None
 
 
 def archiving(s: Any) -> bool:
@@ -408,16 +487,22 @@ class Reasoning(Fragment):
     writes = ("turn", "events", "next_seq", "invocations", "subagents", "next_inv", *CALLS)
 
     @transition(when=lambda g: thinking(g) and not compactable(g.state)
-                and not (harness.window(g.state) > limits(g.state)["context_chars"] and archiving(g.state))
-                and harness.window(g.state) > 2 * limits(g.state)["context_chars"])
+                and not (crowded(g.state) and archiving(g.state)) and not harness.fits(g.state))
     def overflow(self, tx: Any) -> None:
+        """The complete request cannot be brought within the Model's budget: the turn ends."""
         tx.state.turn["end"] = "the context is full"
 
+    @transition(when=lambda g: thinking(g) and g.state.turn.get("infers", 0) >= limits(g.state)["turn_inferences"])
+    def inference_limit(self, tx: Any) -> None:
+        tx.state.turn["end"] = f"stopped after {limits(tx.state)['turn_inferences']} inference steps"
+
     @transition(when=lambda g: thinking(g) and held(g, "model") is not None and not compactable(g.state)
-                and not (harness.window(g.state) > limits(g.state)["context_chars"] and archiving(g.state))
-                and harness.window(g.state) <= 2 * limits(g.state)["context_chars"])
+                and not (crowded(g.state) and archiving(g.state)) and harness.fits(g.state)
+                and g.state.turn.get("infers", 0) < limits(g.state)["turn_inferences"])
     def infer(self, tx: Any) -> None:
+        """The complete request (system, skills, tool schemas, summary, window), within budget."""
         s = tx.state
+        s.turn["infers"] = s.turn.get("infers", 0) + 1
         Caller.send(tx, held(tx, "model"), harness.request(s), "reasoning.infer", turn=s.turn["seq"])
 
     @handle(P.Reply, when=Caller.replies("reasoning.infer"),
@@ -465,18 +550,27 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
                             if isinstance(allow, list) else None}
         s.invocations[iid] = {"st": "delegated", "cid": cid, "turn": turn, "service": harness.DELEGATE, "req": inp}
         return None
-    if tool.get("own") == "skill":
-        k = next((k for k in s.skill_index if k["name"] == inp.get("name")), None)
-        if k is None:
+    filt = None
+    if tool.get("own") == "skill":  # any installed skill, by name (indexed or found by search)
+        name = inp.get("name")
+        if not isinstance(name, str) or not harness.NAME.match(name):
             return result(s, cid, P.refused("unknown_skill"))
-        svc, req, mcp = "workspace", {"op": "read", "path": k["path"]}, False
+        svc, req, mcp = "workspace", {"op": "read", "path": f"{s.skills.rstrip('/')}/{name}/SKILL.md"}, False
+    elif tool.get("own") == "skill_search":
+        if not isinstance(inp.get("query"), str):
+            return result(s, cid, P.refused("bad_request"))
+        svc, req, mcp, filt = "workspace", {"op": "list", "path": s.skills}, False, inp["query"].lower()
     elif tool.get("mcp"):
         svc, req, mcp = tool["service"], {"op": "invoke", "operation": tool["tool"], "input": inp}, True
     else:
         svc, req, mcp = tool["service"], {**inp, "op": tool["op"]}, False
-    if any(u["service"] == svc and u["req"] == req for u in s.uncertain):
+    d = harness.digest(json.dumps([svc, req], sort_keys=True))
+    if any(u["digest"] == d for u in s.uncertain):  # whatever the tool's name or the call's key
         return result(s, cid, P.refused("uncertain_not_repeated"))
-    s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp}
+    if len(s.uncertain) >= limits(s)["uncertain"]:
+        return result(s, cid, P.refused("uncertainty_limit"))
+    s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp,
+                          **({"filter": filt} if filt is not None else {})}
     return None
 
 
@@ -549,9 +643,16 @@ class Invocation(Fragment):
         repeated, and reported with the next answer."""
         s, call = c.state, Caller.take(c, m)
         inv = s.invocations.pop(call["inv"])
-        result(s, inv["cid"], m.out)
-        if P.outcome(m.out) == "uncertain":
-            s.uncertain.append({"service": inv["service"], "req": inv["req"], "reported": False})
+        out = m.out
+        if "filter" in inv and P.outcome(out) == "ok":  # skill__search: the matching names
+            names = out["ok"].get("names") if isinstance(out["ok"], dict) else None
+            out = P.ok({"names": [n for n in names if isinstance(n, str) and inv["filter"] in n.lower()][:50]
+                        if isinstance(names, list) else []})
+        result(s, inv["cid"], out)
+        if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped
+            s.uncertain.append({"service": inv["service"], "reported": False,
+                                "digest": harness.digest(json.dumps([inv["service"], inv["req"]], sort_keys=True)),
+                                "req": harness.clip(inv["req"], 500)})
 
 
 # ---- Delegation (§5.7) ------------------------------------------------------------------------------------

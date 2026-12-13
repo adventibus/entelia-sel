@@ -316,7 +316,7 @@ class SessionProvider(Standard):
 
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
-DELEGABLE = ("task", "respond", "open", "message", "stop", "close")  # the requests a delegation may cover (its scope σ)
+DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh")  # the requests a delegation may cover (its scope σ)
 
 
 def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
@@ -373,7 +373,7 @@ def first(g: Any, status: str, *ops: str) -> str | None:
 
 REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done")], "prompts": [("pending", "resolved")]}
 STARTS = ("task", "open")  # the requests that make an Agent
-RELAYED = ("message", "stop", "close")  # calls to an open conversation's Agent
+RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
 
 
 def reclaimable(g: Any, e: Any) -> bool:

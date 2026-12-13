@@ -116,7 +116,10 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     # C6.1 E3 inheritance: the administrator delivers an end to Root; the Agent accepts it and
     # writes a member notice; Root records the member (SEL5.4 (i))
     submit({"op": "deliver", "key": "d1", "to": "p1", "registry": "root"})
-    assert result("t1") == {"ok": {"text": "hello"}}  # the Agent looked up the model through Root
+    # the Agent became a member and looked up its Model through Root (EnvReady, ModelReady,
+    # discovery), then refused the message: this provisioning gave it no Workspace (agent.md §4,
+    # WorkspaceReady: an Agent without one never infers)
+    assert result("t1") == {"refused": "init_failed: no workspace"}
     s = now()
     root = next(c for c, y in s.of("std.registry").items() if y["admins"] == [init_ref(1, "-")])
     r2 = next(c for c in s.of("std.registry") if c != root)

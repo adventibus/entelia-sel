@@ -41,7 +41,7 @@ DEFINITIONS = HERE.parent / "definitions"
 
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
-SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close",
+SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close", "session:refresh",
            "session:end"]
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",

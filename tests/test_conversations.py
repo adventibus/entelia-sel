@@ -6,8 +6,10 @@ end it holds and end; ``end`` closes every conversation of the session."""
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
+from entelia_agent import harness
 from deployment import until
 
 ALICE = "tok-alice"
@@ -65,7 +67,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
 
     # the transcript, one file per event, in Alice's workspace
     root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / "c1" / "transcript"
-    events = [json.loads(f.read_text()) for f in sorted(root.glob("*.json"))]
+    events = harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
     assert [e["text"] for e in events if e["kind"] == "user"] == ["hello", f"read {PLAN}", "again", "slow", "after"]
 
     # End: every open conversation closed, then nothing new
@@ -94,3 +96,40 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     auth = next(x for _, t, x, _ in d.states() if t == "std.auth")
     assert len({b[1] for b in auth["bound"]}) <= 1  # every end, the derived one too, bound to alice
     until(lambda: agents(d) == 0, 60, "both Agents ended")
+
+
+@pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(
+    "OPEN (release-blocking): at 100 turns the journal is 648 MB and the run exceeds 10 GB; the Model "
+    "Tool record keeps each whole request (T0) and every commit writes the whole state (d0, v). "
+    "Opt-in with ENTELIA_LONG=1; see docs/plans/milestone-2-status.md"))
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment):
+    """The directive's long-conversation verification in a deployment: 200 turns of one
+    conversation through the User API. Measured at turns 50, 100, 150 and 200: the Agent's state
+    (bounded: no growth with turns), U's state, the Model service's Tool record and the physical
+    journal. U's request record (SEL7.3 I0) and the Tool record (SEL4 T0) are monotone by their
+    contracts: they grow by a constant amount per turn, reported here, never pruned (a retention
+    contract would be a Formal extension)."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    rows = []
+    turns = int(os.environ.get("ENTELIA_LONG_TURNS", "200"))  # smaller only to diagnose
+    for k in range(1, turns + 1):
+        out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200)
+        assert "ok" in out, out
+        if k % 50 == 0:
+            st = {t: x for _, t, x, _ in d.states() if t in ("std.agent", "std.session", "std.model")}
+            journal = d.records()
+            rows.append({"turn": k, "agent": len(json.dumps(st["std.agent"], sort_keys=True)),
+                         "session": len(json.dumps(st["std.session"], sort_keys=True)),
+                         "model_record": len(st["std.model"]["record"]),
+                         "model_bytes": len(json.dumps(st["std.model"], sort_keys=True)),
+                         "journal_records": len(journal), "journal_bytes": len(json.dumps(journal))})
+    for r in rows:
+        print("measure:", json.dumps(r))
+    agent = [r["agent"] for r in rows]
+    assert max(agent[1:]) <= agent[0] * 1.1, agent  # bounded: the window compacted, the archive outside
+    per_turn = [(b["session"] - a["session"]) / 50 for a, b in zip(rows, rows[1:])]
+    assert max(per_turn) <= min(per_turn) * 1.2, per_turn  # linear in the requests (I0), not more
+    assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}

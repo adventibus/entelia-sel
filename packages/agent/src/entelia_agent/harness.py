@@ -6,14 +6,33 @@ the Agent's."""
 
 from __future__ import annotations
 
+import hashlib
+
 import json
 import re
 from typing import Any
 
 from entelia_std import protocol as P
 
-LIMITS = {"turn_tool_calls": 32, "parallel_calls": 4, "context_chars": 24000, "keep_chars": 8000,
-          "result_chars": 4000, "subagents": 2, "depth": 1}
+LIMITS = {
+    "turn_tool_calls": 32,  # tool calls in one turn
+    "turn_inferences": 40,  # inference steps in one turn
+    "parallel_calls": 4,  # tool calls outstanding at once
+    "context_chars": 24000,  # the window (summary and recent events): compacted above it
+    "keep_chars": 8000,  # what compaction keeps of the window
+    "request_chars": 64000,  # the complete Model request: system, skills, tool schemas, window, output
+    "output_chars": 8000,  # of request_chars, reserved for the Model's answer
+    "result_chars": 4000,  # a tool result in the window
+    "summary_chars": 4000,  # the summary
+    "skills_chars": 4000,  # the skills index in the system instructions
+    "skills_indexed": 64,  # skills whose front matter is read (others: skill__search)
+    "message_chars": 16000,  # a user message
+    "inbox": 8,  # messages waiting (backpressure: refused busy)
+    "uncertain": 64,  # unresolved uncertain effects kept (at the limit no tool is invoked)
+    "subagents": 2,  # subagents at once
+    "depth": 1,  # delegation depth
+}
+CHARS_PER_TOKEN = 3  # a Model's token limits in characters, conservatively
 
 SYSTEM = ("You carry out the user's requests with the tools you are given. Each tool result is the "
           "service's answer: ok, refused (with the reason) or uncertain (the effect may or may not have "
@@ -25,13 +44,37 @@ SUMMARIZE = ("Summarize the conversation below for your own later use: what the 
              "exactly. Answer with the summary only.")
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-SKILL_LOAD, DELEGATE = "skill__load", "agent__delegate"
+SKILL_LOAD, SKILL_SEARCH, DELEGATE = "skill__load", "skill__search", "agent__delegate"
 
 
 def limits(s: Any) -> dict:
     """The Agent's limits: the defaults, with its own (an initialization parameter) over them."""
     own = s.limits if isinstance(s.limits, dict) else {}
     return {k: own[k] if isinstance(own.get(k), int) and own[k] >= 0 else v for k, v in LIMITS.items()}
+
+
+def budget(s: Any) -> tuple[int, int]:
+    """``(request, output)`` characters: the limits, lowered by the Model's own declared
+    ``context_tokens`` and ``output_tokens`` (its description) when it has them."""
+    lim = limits(s)
+    desc = s.services.get(s.model_source.get("name", "model")) if isinstance(s.model_source, dict) else None
+    desc = desc if isinstance(desc, dict) else {}
+    req, out = lim["request_chars"], lim["output_chars"]
+    if isinstance(desc.get("context_tokens"), int):
+        req = min(req, desc["context_tokens"] * CHARS_PER_TOKEN)
+    if isinstance(desc.get("output_tokens"), int):
+        out = max(out, desc["output_tokens"] * CHARS_PER_TOKEN)
+    return req, out
+
+
+def request_size(s: Any) -> int:
+    return len(json.dumps(request(s), sort_keys=True))
+
+
+def fits(s: Any) -> bool:
+    """The complete request, with the output reserved, within the Model's budget."""
+    req, out = budget(s)
+    return request_size(s) <= req - out
 
 
 # ---- Discovery: the catalog ------------------------------------------------------------------------
@@ -66,10 +109,14 @@ def catalog(s: Any) -> dict[str, dict]:
                 out[name] = {"service": svc, "op": "invoke", "tool": t["name"], "mcp": True,
                              "description": str(t.get("description", "")),
                              "input_schema": schema(t.get("input_schema"))}
-    if s.skill_index:
+    if s.skills and "workspace" in s.tools:
         out[SKILL_LOAD] = {"own": "skill", "description": "Load a skill's full instructions by its name.",
                            "input_schema": {"type": "object", "required": ["name"],
                                             "properties": {"name": {"type": "string"}}}}
+        out[SKILL_SEARCH] = {"own": "skill_search", "description": (
+            "Find installed skills whose name contains `query` (the list in your instructions may not "
+            "show them all)."), "input_schema": {"type": "object", "required": ["query"],
+                                                  "properties": {"query": {"type": "string"}}}}
     if limits(s)["depth"] > 0 and agents_provider(s) is not None and "workspace" in s.tools:
         out[DELEGATE] = {"own": "delegate", "description": (
             "Give a self-contained task to a subagent. It works only inside `prefix` of your workspace "
@@ -180,9 +227,18 @@ def request(s: Any) -> dict:
                          for c in e["calls"]]
     tools = catalog(s)
     system = SYSTEM
-    if s.skill_index:
-        system += "\n\nSkills (load one with skill__load before following it):\n" + "\n".join(
-            f"- {k['name']}: {k['description']}" for k in s.skill_index)
+    if s.skill_index or s.skills_more:
+        room, lines = limits(s)["skills_chars"], []
+        for k in s.skill_index:
+            line = f"- {k['name']}: {k['description']}"
+            if len(line) + 1 > room:
+                break
+            room -= len(line) + 1
+            lines.append(line)
+        more = len(s.skill_index) - len(lines) + s.skills_more
+        if more:
+            lines.append(f"- … and {more} more: find them with {SKILL_SEARCH}")
+        system += "\n\nSkills (load one with skill__load before following it):\n" + "\n".join(lines)
     return {"op": "infer", "system": system, "messages": messages,
             "tools": [{"name": k, "description": t["description"], "input_schema": t["input_schema"]}
                       for k, t in sorted(tools.items())]}
@@ -205,3 +261,42 @@ def answer(out: Any) -> dict:
     if r.get("stop") == "max_tokens":
         return {"end": "the model ran out of output"}
     return {"end": r.get("text", "") if isinstance(r.get("text"), str) else ""}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def archived(home: str, event: dict, prev: str) -> tuple[str, str, str]:
+    """An event's archive file ``(path, text, digest)``: ``{event, prev}`` as canonical JSON, at
+    ``<home>/transcript/<seq:08d>-<digest>.json``. The digest names the content and, through
+    ``prev``, everything archived before it in this execution (a hash chain)."""
+    body = {k: v for k, v in event.items() if k != "arch"}
+    text = json.dumps({**body, "prev": prev}, sort_keys=True)
+    d = digest(text)
+    return f"{home.rstrip('/')}/transcript/{event['seq']:08d}-{d}.json", text, d
+
+
+def transcript(files: dict[str, str], head: str | None = None) -> list[dict]:
+    """The transcript an execution archived, from its files (name → text): the chain back from
+    ``head`` (the committed ``archive_head``), oldest first. Without ``head``, the single chain
+    tip of the highest sequence (after a restore, other tips are abandoned executions' and may
+    exist; then pass the head). A gap (an archive the Workspace refused) ends the chain."""
+    by = {}
+    for name, text in files.items():
+        m = re.fullmatch(r"(\d{8})-([0-9a-f]{16})\.json", name.rsplit("/", 1)[-1])
+        if m and digest(text) == m.group(2):
+            by[m.group(2)] = json.loads(text)
+    if head is None:
+        tips = [d for d in by if not any(e["prev"] == d for e in by.values())]
+        top = max((by[d]["seq"] for d in tips), default=None)
+        best = [d for d in tips if by[d]["seq"] == top]
+        if len(best) != 1:
+            raise ValueError(f"{len(best)} transcript tips of sequence {top}: give the head")
+        head = best[0]
+    out = []
+    while head in by:
+        e = by[head]
+        out.append({k: v for k, v in e.items() if k != "prev"})
+        head = e["prev"]
+    return out[::-1]

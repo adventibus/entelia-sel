@@ -10,6 +10,7 @@ import base64
 import json
 
 from deployment import PLAN, SECRET, until
+from entelia_agent import harness
 
 ALICE, BOB, CAROL, DAVE = "tok-alice", "tok-bob", "tok-carol", "tok-dave"
 
@@ -197,7 +198,7 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
 def transcript(d, principal: str, conversation: str) -> list[dict]:
     """A conversation's archived transcript (docs/spec/agent.md §5.4), from the storage backend."""
     root = d.dir / "ws" / "users" / principal / ".entelia" / "conversations" / conversation / "transcript"
-    return [json.loads(f.read_text()) for f in sorted(root.glob("*.json"))]
+    return harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
 
 
 def test_restore_shows_the_retained_state(deployment):

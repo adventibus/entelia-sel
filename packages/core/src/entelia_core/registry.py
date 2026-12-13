@@ -150,7 +150,7 @@ class Registry(Standard):
     State = RegistryState
     uses_env = False  # the environment is given at creation (E1/E2), never delivered later
     keyed = (Keyed("work", status="status", key=job_id),)
-    fragments = (Server(OPS), OWN, Caller, Returned(("record", "members")), Invalid)
+    fragments = (Server(OPS), OWN, Caller, Returned(("record",)), Invalid)
 
     @staticmethod
     def entry(s: RegistryState, name: Any) -> list | None:

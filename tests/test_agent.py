@@ -199,7 +199,7 @@ def test_initialization_is_a_graph_and_discovery_builds_the_catalog():
     assert ("workspace", {"op": "read", "path": "/u/skills/review/SKILL.md"}) in sim.sent
     assert sim.s.skill_index == [{"name": "review", "description": "How to review a change.",
                                   "path": "/u/skills/review/SKILL.md"}]
-    assert sorted(harness.catalog(sim.s)) == ["mcp__word_stats", "sandbox__run", "skill__load"]
+    assert sorted(harness.catalog(sim.s)) == ["mcp__word_stats", "sandbox__run", "skill__load", "skill__search"]
     assert sim.phases[0] == "Initializing" and sim.phases[-1] == "Idle"
 
 
@@ -311,23 +311,116 @@ def test_context_is_bounded_archive_before_discard_and_compaction_its_own_commit
     assert len(sim.replies) == 6
     assert sim.s.summary == "SUMMARY" and sim.s.summary_through >= 0
     assert all(e["seq"] > sim.s.summary_through for e in sim.s.events)
-    archived = sorted(int(k.rsplit("/", 1)[1][:8]) for k in store if "/transcript/" in k)
-    assert archived == list(range(sim.s.next_seq))
+    archived = harness.transcript({k: v for k, v in store.items() if "/transcript/" in k}, sim.s.archive_head)
+    assert [e["seq"] for e in archived] == list(range(sim.s.next_seq))
     assert harness.window(sim.s) <= 900 + 300
     summaries = [c for c in sim.commits if any(r == "Context.compact" for r in c.rules)]
     assert summaries and all([r for r in c.rules if r == "Context.compact"] == [c.rules[-1]] for c in summaries)
 
 
-def test_an_event_whose_archive_is_refused_is_never_discarded():
-    sim = make(calling(("sandbox__run", {"argv": ["x" * 40]})), limits={"context_chars": 600, "keep_chars": 200},
-               skills="")
-    sim.answer["workspace"] = workspace({}, refuse_writes=True)
+def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_refused_until_it_recovers():
+    """agent.md §5.4 archive failure: an event the Workspace refused stays in the window (never
+    discarded); each new message tries the archive again; while the window is over twice its limit
+    the message is refused ``context_full`` (backpressure: state stays bounded); once the Workspace
+    takes the writes, compaction frees the window and messages are served again."""
+    store: dict = {}
+    sim = make(calling(("sandbox__run", {"argv": ["x" * 40]})), store=store,
+               limits={"context_chars": 600, "keep_chars": 200}, skills="")
+    sim.answer["workspace"] = workspace(store, refuse_writes=True)
     sim.settle()
-    for k in range(4):
+    for k in range(8):
         sim.user(k, {"op": "message", "text": "z" * 80})
         sim.settle()
     assert sim.s.summary == "" and sim.s.events[0]["seq"] == 0  # nothing removed
-    assert {"key": 3, "out": P.ok({"text": "the context is full"})} in sim.replies or len(sim.replies) == 4
+    outs = [r["out"] for r in sim.replies]
+    assert P.refused("context_full") in outs and len(outs) == 8
+    held_events = len(sim.s.events)
+    sim.user(8, {"op": "message", "text": "z" * 80})
+    sim.settle()
+    assert len(sim.s.events) == held_events  # refused: nothing more is held
+    assert harness.window(sim.s) <= 2 * 600 + 400  # bounded: the limit and one turn
+    sim.answer["workspace"] = workspace(store)  # the Workspace recovers
+    sim.user(9, {"op": "message", "text": "again"})
+    sim.settle()
+    sim.user(10, {"op": "message", "text": "and again"})
+    sim.settle()
+    assert sim.s.summary == "SUMMARY" and sim.replies[-1]["out"] == P.ok({"text": "done"})
+    assert harness.transcript({k: v for k, v in store.items() if "/transcript/" in k}, sim.s.archive_head)[0]["seq"] == 0
+
+
+def test_backpressure_a_full_inbox_and_a_too_long_message_are_refused():
+    sim = make(calling(("sandbox__run", {"argv": ["a"]})), held=("sandbox",), limits={"inbox": 2, "message_chars": 50})
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "work"})
+    sim.settle()
+    for k in (2, 3, 4):
+        sim.user(k, {"op": "message", "text": f"follow {k}"})
+    sim.user(5, {"op": "message", "text": "x" * 51})
+    sim.settle()
+    assert {"key": 4, "out": P.refused("busy")} in sim.replies
+    assert {"key": 5, "out": P.refused("too_long")} in sim.replies
+    assert [e["req"]["text"] for e in sim.s.inbox if e["st"] == "queued"] == ["follow 2", "follow 3"]
+
+
+def test_skills_beyond_the_index_are_named_found_and_loaded():
+    """Progressive disclosure without silently ignoring installed skills: front matter is read for
+    ``skills_indexed`` of them; the prompt says how many more there are; ``skill__search`` finds
+    them and ``skill__load`` loads any installed one by name."""
+    store = {f"/u/skills/{n}/SKILL.md": SKILL.replace("name: review", f"name: {n}") for n in ("alpha", "beta", "gamma")}
+    steps = iter([("skill__search", {"query": "GAM"}), ("skill__load", {"name": "gamma"})])
+
+    def script(req: dict) -> dict:
+        nxt = next(steps, None)
+        return result(calls=[{"id": "x", "name": nxt[0], "input": nxt[1]}]) if nxt else result("done")
+
+    sim = make(script, store=store, limits={"skills_indexed": 1})
+    sim.settle()
+    assert [k["name"] for k in sim.s.skill_index] == ["alpha"] and sim.s.skills_more == 2
+    assert "… and 2 more: find them with skill__search" in harness.request(sim.s)["system"]
+    sim.user(1, {"op": "message", "text": "use gamma"})
+    sim.settle()
+    results = [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    assert results[0] == P.ok({"names": ["gamma"]}) and "name: gamma" in results[1]["ok"]["text"]
+
+
+def test_the_complete_request_is_bounded_including_tool_schemas_and_the_models_own_limit():
+    """The request bound covers system, skills, tool schemas, summary and window, with the output
+    reserved; a Model's declared ``context_tokens`` lowers it. A request that cannot fit ends the
+    turn ("the context is full") rather than being sent."""
+    sim = make(calling(), skills="")
+    sim.settle()
+    size = harness.request_size(sim.s)
+    assert harness.fits(sim.s)
+    sim.s.services["model"] = {"kind": "model", "context_tokens": size // 3, "output_tokens": 100}
+    assert not harness.fits(sim.s)  # the Model's own budget, with its output reserved
+    sim.user(1, {"op": "message", "text": "hi"})
+    sim.settle()
+    assert sim.replies == [{"key": 1, "out": P.ok({"text": "the context is full"})}]
+    # compaction was tried first; no reasoning request beyond the budget was sent
+    assert not any(n == "model" and r.get("op") == "infer" and r["system"] != harness.SUMMARIZE for n, r in sim.sent)
+
+
+def test_uncertainty_is_kept_by_digest_and_bounded():
+    """A call matching an unresolved uncertain effect is declined whatever its tool name or key;
+    at the ``uncertain`` limit no tool is invoked (the user is told; Close ends the conversation)."""
+    calls = iter([("sandbox__run", {"argv": ["rm", "a"]}), ("sandbox__run", {"argv": ["rm", "b"]}),
+                  ("sandbox__run", {"argv": ["ls"]})])
+
+    def script(req: dict) -> dict:
+        if req["messages"][-1]["role"] != "user":
+            return result("next")
+        nxt = next(calls, None)
+        return result(calls=[{"id": "x", "name": nxt[0], "input": nxt[1]}]) if nxt else result("done")
+
+    sim = make(script, limits={"uncertain": 2})
+    sim.answer["sandbox"] = service(lambda r: P.UNCERTAIN)
+    sim.settle()
+    for k in range(3):
+        sim.user(k, {"op": "message", "text": f"m{k}"})
+        sim.settle()
+    assert len([r for n, r in sim.sent if n == "sandbox"]) == 2
+    assert len(sim.s.uncertain) == 2 and all(len(u["digest"]) == 16 for u in sim.s.uncertain)
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"][-1] == P.refused("uncertainty_limit")
 
 
 def test_close_drains_returns_every_end_and_terminates():
@@ -376,6 +469,26 @@ def test_without_a_model_every_message_is_refused():
     sim.user(1, {"op": "message", "text": "hi"})
     sim.settle()
     assert sim.replies == [{"key": 1, "out": P.refused("init_failed: no model: not_found")}]
+
+
+def test_the_workspace_is_required_for_readiness():
+    """InitReady = EnvReady ∧ WorkspaceReady ∧ ModelReady ∧ DiscoveryReady (agent.md §4): without a
+    workspace the Agent stays Initializing, and a waiting message is refused (``no workspace``);
+    a task that brings one (a parent's) makes it ready."""
+    sim = make(calling(), tools={}, skills="")
+    sim.settle()
+    assert phase(sim.s) == "Initializing" and sim.s.member == "sent" and "model" in sim.s.tools
+    sim.user(1, {"op": "message", "text": "hi"})
+    sim.settle()
+    assert sim.replies == [{"key": 1, "out": P.refused("init_failed: no workspace")}]
+    assert not any(n == "model" and r.get("op") == "infer" for n, r in sim.sent)
+
+    sim = make(calling(), tools={}, skills="")
+    sim.settle()
+    assert phase(sim.s) == "Initializing"
+    sim.user(2, {"op": "task", "text": "once", "tools": {"workspace": P.ref(WS)}})
+    sim.settle()
+    assert sim.replies == [{"key": 2, "out": P.ok({"text": "done"})}]
 
 
 def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_ends():
@@ -497,3 +610,101 @@ def test_recovery_at_every_commit_boundary_of_a_full_conversation():
         assert run.sent == base.sent
         assert run.s == base.s and run.phases == base.phases
         assert len(run.commits) == len(base.commits)
+
+
+def test_a_restore_never_overwrites_the_archived_transcript():
+    """agent.md §5.4 (artifact identity under restore): the Engine restores the Agent's state, not
+    the Workspace's files. Two executions from the same committed state share the store: the first
+    turn's events are the same files (a retry writes the same bytes to the same path); the second
+    turns differ, so their events have other names and nothing archived before is overwritten. Each
+    execution's transcript is the chain back from its committed ``archive_head``."""
+    global FRESH
+    store: dict = {}
+    runs = []
+    for second in ("first branch", "second branch"):
+        FRESH = iter(range(100, 10_000))
+        sim = make(lambda req: result("ok: " + req["messages"][-1]["text"]), store=store, skills="")
+        sim.settle()
+        sim.user(1, {"op": "message", "text": "same start"})
+        sim.settle()
+        before = {k: v for k, v in store.items() if "/transcript/" in k}
+        sim.user(2, {"op": "message", "text": second})
+        sim.settle()
+        after = {k: v for k, v in store.items() if "/transcript/" in k}
+        assert all(after[k] == v for k, v in before.items())  # nothing overwritten
+        runs.append((sim.s.archive_head, before, after))
+    assert runs[1][1] == runs[0][2]  # the repeated start wrote the same files again: nothing new
+    files = {k: v for k, v in store.items() if "/transcript/" in k}
+    seqs = [int(k.rsplit("/", 1)[1][:8]) for k in files]
+    assert len(files) == len(set(files)) and len(seqs) > len(set(seqs))  # one sequence, two versions
+    for (head, _, _), second in zip(runs, ("first branch", "second branch")):
+        chain = harness.transcript(files, head)
+        assert [e["text"] for e in chain if e["kind"] == "user"] == ["same start", second]
+        assert [e["seq"] for e in chain] == list(range(len(chain)))
+
+
+def test_a_refresh_rediscovers_services_tools_and_skills_between_turns():
+    """agent.md §5.3 rediscovery: in a long-lived conversation, ``refresh`` (queued like a message,
+    served between turns) runs the Discovery subgraph again; a service added to the registry, an
+    MCP server's changed tool list and a new skill appear in the catalog; no inference runs during
+    the refresh (it is the turn; InitReady before the next one)."""
+    store = {"/u/skills/review/SKILL.md": SKILL}
+    sim = make(calling(), store=store)
+    sim.settle()
+    before = set(harness.catalog(sim.s))
+    assert "acme__echo" not in before and "mcp__grep" not in before
+    sim.answer["registry"] = registry([sim], {"acme": {"kind": "acme", "operations": {
+        "echo": {"description": "echo", "input_schema": {"type": "object"}}}}})
+    sim.answer["mcp"] = service(lambda r: P.ok({"tools": [{"name": "word_stats", "description": "words"},
+                                                           {"name": "grep", "description": "grep"}]})
+                                if r["op"] == "list" else P.ok({"content": ["x"]}))
+    store["/u/skills/deploy/SKILL.md"] = SKILL.replace("name: review", "name: deploy")
+    infers = sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent)
+    sim.user(1, {"op": "refresh"})
+    sim.settle()
+    [r] = sim.replies
+    assert "acme__echo" in r["out"]["ok"]["tools"] and "mcp__grep" in r["out"]["ok"]["tools"]
+    assert "acme" in r["out"]["ok"]["services"] and r["out"]["ok"]["skills"] == ["deploy", "review"]
+    assert sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent) == infers
+    assert set(sim.phases) <= {"Initializing", "Idle", "Working"} and phase(sim.s) == "Idle"
+    sim.user(2, {"op": "message", "text": "go"})
+    sim.settle()
+    req = next(r for n, r in reversed(sim.sent) if n == "model" and r.get("op") == "infer")
+    assert {"acme__echo", "mcp__grep"} <= {t["name"] for t in req["tools"]}
+
+
+def durable(sim: Sim) -> int:
+    """The Agent's committed state, encoded as the Engine keeps it (bytes)."""
+    return sum(len(m) * c for m, c in sim.p.typed_state(sim.s).items())
+
+
+def test_a_long_conversation_of_200_turns_stays_bounded():
+    """production.md B3 and the directive's verification: 200 turns, each with a tool call, a large
+    result and a skill index. The Agent's complete committed state
+    and every Model request stay within fixed bounds once compaction runs (no growth with the
+    number of turns); every event is archived and the transcript chain is whole."""
+    store = {"/u/skills/review/SKILL.md": SKILL}
+
+    def script(req: dict) -> dict:
+        if req["messages"][-1]["role"] == "user" and not req["system"].startswith("Summarize"):
+            return result(calls=[{"id": "x", "name": "sandbox__run", "input": {"argv": ["wc", "-l", "f" * 50]}}])
+        return result("turn done " + "a" * 200)
+
+    sim = make(script, store=store)
+    sim.answer["sandbox"] = service(lambda r: P.ok({"stdout": "o" * 1500}))
+    sim.settle()
+    sizes, requests = [], []
+    for k in range(200):
+        sim.user(k, {"op": "message", "text": f"turn {k} " + "t" * 300})
+        sim.settle()
+        sizes.append(durable(sim))
+        requests += [len(json.dumps(r, sort_keys=True)) for n, r in sim.sent[len(requests):] if n == "model"]
+    assert len(sim.replies) == 200 and all("ok" in r["out"] for r in sim.replies)
+    lim = harness.limits(sim.s)
+    assert max(requests) <= lim["request_chars"] - lim["output_chars"]
+    late, early = max(sizes[100:]), max(sizes[20:100])
+    assert late <= early * 1.05, (early, late)  # no growth with the number of turns
+    chain = harness.transcript({k: v for k, v in store.items() if "/transcript/" in k}, sim.s.archive_head)
+    assert [e["seq"] for e in chain] == list(range(sim.s.next_seq))
+    print(f"200 turns: state max {max(sizes)} B (turns 20-100 {early}, 100-200 {late}); "
+          f"{len(requests)} Model requests, max {max(requests)} chars; {len(chain)} archived events")
