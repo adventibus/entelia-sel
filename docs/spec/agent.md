@@ -227,6 +227,40 @@ operations (C9).
   `max_tokens`, `refusal` → the turn ends with that reason. The Model is a `read` Tool: an
   inference is never `uncertain`.
 
+### 5.5a Requests by reference (decided 2026-12-14; T0 unchanged)
+
+**Why.** The Model service is a Tool: its record keeps `done(q, r)` for every inference, never
+removed (SEL4 T0). With the whole request as `q` (≈ 17 KB with full context) the record, and the
+journal that records the Model's data at every commit, grow without bound (measured: 648 MB of
+journal at 100 turns).
+
+**Construction.**
+- **StageReady** (part of `InitReady` when `home` is set): rule `stage_narrow` asks the workspace
+  to `narrow` to `<home>/requests`, mode `r` (purpose `ctx.narrow`); with that end, rule
+  `stage_attach` asks `attach` (purpose `ctx.attach`), whose answer is a W3 attachment credential
+  `{resource, prefix, mode}` kept in `stage_cred`. A refusal of either fails initialization
+  (`no staging`), as a missing Model does. The narrowed end is held until Ending.
+- **Staging:** `infer` (and `compact`) no longer send the request. They write it, canonical JSON,
+  to `<home>/requests/<digest>.json` through the Agent's own workspace end (purpose `ctx.stage`)
+  and set `stage = {for, digest, path, …}`. On the ok answer, rule `send_staged` sends the Model
+  `q = {op: infer, ref: {cred, path, digest}}` (purpose `reasoning.infer` or `ctx.summarize`). A
+  refused write ends the turn (`the request could not be staged`); compaction is retried at the
+  next turn. Nothing is sent inline: there is no silent fallback.
+- **The Model service** (`std.model`): for `q` with `ref`, its Worker reads `path` through its
+  storage backend with the credential (H_K: the Worker's configuration names the resource), and
+  refuses `out_of_scope` when `path` is outside the credential's prefix, `not_found` when there is
+  no file, and `digest_mismatch` when the content's digest is not `digest`; otherwise it infers on
+  the content as on an inline request. `q` names the content by its digest, so `done(q, r)`
+  identifies the complete request (T0 and T1 unchanged; repeats answer the recorded `r`).
+- **Without a home** (a subagent, one-shot and bounded by its turn budget): the request is sent
+  inline, as stated in its initialization (`home = ""`), not as a fallback.
+
+**Acceptance.** (1) a Model record entry's `q` is below 1 KB whatever the context; (2) the Model
+service refuses a path outside the credential, a missing file and a digest mismatch; (3) recovery
+at every commit boundary of a full conversation is unchanged (`test_agent.py`); (4) the deployment
+tests pass with the Model reading by reference; (5) measured again at 100 turns: the Model's state
+grows by at most ≈ 1 KB per inference (its answers).
+
 ### 5.6 Invocation (B4)
 
 - **Keyed machine** `invocations[id].status`: `ABSENT → pending → (lookup →) sent → done`;

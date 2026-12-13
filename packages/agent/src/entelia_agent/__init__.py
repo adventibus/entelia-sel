@@ -22,7 +22,7 @@ from entelia_std.fragments import Caller, Environment, Invalid, Server
 
 from . import harness
 from .harness import LIMITS
-from .subgraphs import (Context, Conversation, Delegation, Discovery, Ending, Invocation, Reasoning,
+from .subgraphs import (Context, Conversation, Delegation, Discovery, Ending, Invocation, Reasoning, Staging,
                         initialized)
 
 MODEL_SOURCE = {"oneOf": [
@@ -36,10 +36,10 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "archive_head", "skills_more", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
+                  "compact_failed", "archive_head", "skills_more", "stage", "stage_cred", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
-            "ctx.summarize", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
+            "ctx.summarize", "ctx.narrow", "ctx.attach", "ctx.stage", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
             "dlg.task", "dlg.ack")
 
 
@@ -76,6 +76,8 @@ class AgentState(StdState):
     archived_through: int = -1
     archive_head: str = ""  # the digest of the latest archived event: this execution's transcript chain
     skills_more: int = 0  # installed skills beyond the index (named in the prompt, found by skill__search)
+    stage: dict | None = None  # a Model request being written or sent by reference (§5.5a)
+    stage_cred: dict = {}  # the attachment credential for <home>/requests (StageReady)
     compact_failed: int = -2  # the turn in which a summary was refused (retried at the next)
     # Invocation and Delegation
     invocations: dict = {}  # id → {st: pending|cred|sent|delegated, cid, turn, service, req, mcp}
@@ -106,7 +108,7 @@ class Agent(Standard):
              Keyed("subagents", status="st"), Keyed("boot", status="st"),
              Keyed("events", status="arch", key=lambda e: e["seq"]))
     fragments = (Server({"message", "task", "stop", "close", "refresh"}), Environment, Discovery, Delegation, Ending,
-                 Conversation, Context, Invocation, Reasoning, Caller, Invalid)
+                 Conversation, Context, Staging, Invocation, Reasoning, Caller, Invalid)
     projection = Projection(image=phase, base=BASE)
 
     @invariant(reads=("turn", "inbox"))

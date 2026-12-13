@@ -206,3 +206,31 @@ def test_an_agent_provisions_its_own_model(deployment):
     assert len(used) == 1 and used[0]["model"] == "echo"  # the provisioned Model, not Root's
     [agent] = [x for _, t, x, _ in d.states() if t == "std.agent"]
     assert agent["model_source"]["mode"] == "provision" and "model" in agent["tools"]
+
+
+def test_a_request_by_reference_is_read_within_its_credential_and_digest_checked(tmp_path):
+    """agent.md §5.5a, the Model's side: ``q = {op: infer, ref: {cred, path, digest}}`` is read
+    through the Worker's storage backend within the attachment credential; outside it, missing, or
+    with another digest, it is refused; otherwise it is the request."""
+    import hashlib
+    from entelia_model import staged
+    from entelia_std import runtime
+
+    root = tmp_path / "users"
+    (root / "a" / "requests").mkdir(parents=True)
+    text = json.dumps({"system": "", "messages": [{"role": "user", "text": "hi"}], "tools": []}, sort_keys=True)
+    (root / "a" / "requests" / "r.json").write_text(text)
+    (root / "a" / "secret.json").write_text(text)
+    d = hashlib.sha256(text.encode()).hexdigest()[:16]
+    cred = {"resource": "users", "prefix": "/a/requests", "mode": "r"}
+    runtime.configure({"storage": {"users": str(root)}})
+    try:
+        assert staged({"cred": cred, "path": "/a/requests/r.json", "digest": d})["messages"][0]["text"] == "hi"
+        assert staged({"cred": cred, "path": "/a/secret.json", "digest": d}) == {"refused": "out_of_scope"}
+        assert staged({"cred": cred, "path": "/a/requests/../secret.json", "digest": d}) == {"refused": "out_of_scope"}
+        assert staged({"cred": cred, "path": "/a/requests/none.json", "digest": d}) == {"refused": "not_found"}
+        assert staged({"cred": cred, "path": "/a/requests/r.json", "digest": "0" * 16}) == {"refused": "digest_mismatch"}
+        assert staged({"cred": {**cred, "resource": "other"}, "path": "/a/requests/r.json", "digest": d}) \
+            == {"refused": "out_of_scope"}
+    finally:
+        runtime.configure({})

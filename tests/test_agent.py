@@ -130,15 +130,25 @@ def registry(sim_ref: list, extra: dict | None = None) -> Callable[..., Any]:
     return answer
 
 
-def workspace(store: dict, refuse_writes: bool = False) -> Callable[..., Any]:
+CRED = {"resource": "users", "prefix": "/u/.entelia/c1/requests", "mode": "r"}
+
+
+def staging() -> Callable[..., Any]:
+    return service(lambda r: P.ok(CRED) if r["op"] == "attach" else P.refused("bad_request"))
+
+
+def workspace(store: dict, refuse_writes: Any = False, sim_ref: list | None = None) -> Callable[..., Any]:
+    """``refuse_writes``: True, or a predicate of the path."""
     def answer(req: dict, force: bool = False) -> Any:
+        if req["op"] == "narrow" and sim_ref and req["prefix"].endswith("/requests"):
+            return P.ok({"ep": P.ref(sim_ref[0].give("staging"))})
         if req["op"] == "list":
             return P.ok({"names": sorted({k[len(req["path"]) + 1:].split("/")[0] for k in store
                                           if k.startswith(req["path"] + "/")})})
         if req["op"] == "read":
             return P.ok({"text": store[req["path"]]}) if req["path"] in store else P.refused("not_found")
         if req["op"] == "write":
-            if refuse_writes:
+            if refuse_writes is True or (callable(refuse_writes) and refuse_writes(req["path"])):
                 return P.refused("read_only")
             store[req["path"]] = req["text"]
             return P.ok()
@@ -146,8 +156,18 @@ def workspace(store: dict, refuse_writes: bool = False) -> Callable[..., Any]:
     return answer
 
 
-def model(script: Callable[[dict], dict]) -> Callable[..., Any]:
+def model(script: Callable[[dict], dict], store: dict | None = None) -> Callable[..., Any]:
+    """The Model service: a request by reference is read from the store, within the credential,
+    its digest checked (as ``entelia_model.staged``)."""
     def answer(req: dict, force: bool = False) -> Any:
+        if "ref" in req:
+            ref = req["ref"]
+            if ref["cred"] != CRED or not ref["path"].startswith(CRED["prefix"] + "/") or store is None:
+                return P.refused("out_of_scope")
+            text = store.get(ref["path"])
+            if text is None or harness.digest(text) != ref["digest"]:
+                return P.refused("digest_mismatch")
+            req = json.loads(text)
         if req["system"].startswith("Summarize the conversation"):
             return P.ok(result("SUMMARY"))
         return P.ok(script(req))
@@ -171,10 +191,21 @@ def make(script: Callable[[dict], dict], store: dict | None = None, held: tuple 
     tools = {"sandbox": hold("sandbox", service(lambda r: P.ok({"stdout": "3 f"}))),
              "mcp": hold("mcp", service(lambda r: P.ok({"tools": [{"name": "word_stats", "description": "words"}]})
                                         if r["op"] == "list" else P.ok({"content": ["7 words"]})))}
-    sim = Sim(agent(**kw), {"registry": registry(ref), "workspace": workspace(store), "model": model(script),
+    sim = Sim(agent(**kw), {"registry": registry(ref), "workspace": workspace(store, sim_ref=ref),
+                            "model": model(script, store), "staging": staging(),
                             "auth": service(lambda r: P.ok({"cred": {"ref": "c1"}})), **tools})
     ref.append(sim)
+    sim.store = store
     return sim
+
+
+def infers(sim: Sim) -> list[dict]:
+    """Every request the Agent sent the Model, read from its staged file when sent by reference."""
+    out = []
+    for n, r in sim.sent:
+        if n == "model":
+            out.append(json.loads(sim.store[r["ref"]["path"]]) if "ref" in r else r)
+    return out
 
 
 def calling(*calls: tuple[str, dict], then: str = "done") -> Callable[[dict], dict]:
@@ -326,7 +357,7 @@ def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_r
     store: dict = {}
     sim = make(calling(("sandbox__run", {"argv": ["x" * 40]})), store=store,
                limits={"context_chars": 600, "keep_chars": 200}, skills="")
-    sim.answer["workspace"] = workspace(store, refuse_writes=True)
+    sim.answer["workspace"] = workspace(store, refuse_writes=lambda path: "/transcript/" in path, sim_ref=[sim])
     sim.settle()
     for k in range(8):
         sim.user(k, {"op": "message", "text": "z" * 80})
@@ -339,7 +370,7 @@ def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_r
     sim.settle()
     assert len(sim.s.events) == held_events  # refused: nothing more is held
     assert harness.window(sim.s) <= 2 * 600 + 400  # bounded: the limit and one turn
-    sim.answer["workspace"] = workspace(store)  # the Workspace recovers
+    sim.answer["workspace"] = workspace(store, sim_ref=[sim])  # the Workspace recovers
     sim.user(9, {"op": "message", "text": "again"})
     sim.settle()
     sim.user(10, {"op": "message", "text": "and again"})
@@ -397,7 +428,7 @@ def test_the_complete_request_is_bounded_including_tool_schemas_and_the_models_o
     sim.settle()
     assert sim.replies == [{"key": 1, "out": P.ok({"text": "the context is full"})}]
     # compaction was tried first; no reasoning request beyond the budget was sent
-    assert not any(n == "model" and r.get("op") == "infer" and r["system"] != harness.SUMMARIZE for n, r in sim.sent)
+    assert not any(r["system"] != harness.SUMMARIZE for r in infers(sim))
 
 
 def test_uncertainty_is_kept_by_digest_and_bounded():
@@ -463,7 +494,7 @@ def test_a_one_shot_task_answers_then_ends():
 def test_without_a_model_every_message_is_refused():
     ref: list = []
     sim = Sim(agent(model_source={"mode": "service", "name": "absent"}, skills=""),
-              {"registry": registry(ref), "workspace": workspace({})})
+              {"registry": registry(ref), "workspace": workspace({}, sim_ref=ref), "staging": staging()})
     ref.append(sim)
     sim.settle()
     sim.user(1, {"op": "message", "text": "hi"})
@@ -505,9 +536,12 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
 
     ref: list = []
     narrowed, derived = fresh(), fresh()
+    store: dict = {}
+    ws = workspace(store, sim_ref=ref)
     sim = Sim(agent(skills="", tools={"workspace": WS, "auth": AUTH}), {
-        "registry": registry(ref, {"agents": {"kind": "agents"}}), "model": model(script),
-        "workspace": service(lambda r: P.ok({"ep": P.ref(narrowed)}) if r["op"] == "narrow" else P.ok()),
+        "registry": registry(ref, {"agents": {"kind": "agents"}}), "model": model(script, store), "staging": staging(),
+        "workspace": lambda r, force=False: P.ok({"ep": P.ref(narrowed)}) if r["op"] == "narrow" and r["prefix"] == "/u/sub"
+        else ws(r, force),
         "agents": service(lambda r: P.ok({"ep": P.ref(sim.give("child"))})),
         "auth": service(lambda r: P.ok({"ep": P.ref(derived)}) if r["op"] == "derive" else P.ok()),
         "mcp": service(lambda r: P.ok({"tools": []})), "child": service(lambda r: None)})
@@ -547,7 +581,7 @@ def test_the_request_shows_each_call_with_its_result_and_the_skill_index():
     sim.settle()
     sim.user(1, {"op": "message", "text": "review it"})
     sim.settle()
-    req = next(r for n, r in reversed(sim.sent) if n == "model")
+    req = infers(sim)[-1]
     assert "- review: How to review a change." in req["system"]
     tool_msgs = [m for m in req["messages"] if m["role"] == "tool"]
     assert tool_msgs and tool_msgs[0]["content"] == P.ok({"text": SKILL})  # loaded on demand
@@ -659,17 +693,17 @@ def test_a_refresh_rediscovers_services_tools_and_skills_between_turns():
                                                            {"name": "grep", "description": "grep"}]})
                                 if r["op"] == "list" else P.ok({"content": ["x"]}))
     store["/u/skills/deploy/SKILL.md"] = SKILL.replace("name: review", "name: deploy")
-    infers = sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent)
+    asked = sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent)
     sim.user(1, {"op": "refresh"})
     sim.settle()
     [r] = sim.replies
     assert "acme__echo" in r["out"]["ok"]["tools"] and "mcp__grep" in r["out"]["ok"]["tools"]
     assert "acme" in r["out"]["ok"]["services"] and r["out"]["ok"]["skills"] == ["deploy", "review"]
-    assert sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent) == infers
+    assert sum(n == "model" and r.get("op") == "infer" for n, r in sim.sent) == asked
     assert set(sim.phases) <= {"Initializing", "Idle", "Working"} and phase(sim.s) == "Idle"
     sim.user(2, {"op": "message", "text": "go"})
     sim.settle()
-    req = next(r for n, r in reversed(sim.sent) if n == "model" and r.get("op") == "infer")
+    req = infers(sim)[-1]
     assert {"acme__echo", "mcp__grep"} <= {t["name"] for t in req["tools"]}
 
 
@@ -708,3 +742,27 @@ def test_a_long_conversation_of_200_turns_stays_bounded():
     assert [e["seq"] for e in chain] == list(range(sim.s.next_seq))
     print(f"200 turns: state max {max(sizes)} B (turns 20-100 {early}, 100-200 {late}); "
           f"{len(requests)} Model requests, max {max(requests)} chars; {len(chain)} archived events")
+
+
+
+def test_requests_go_to_the_model_by_reference_and_a_refused_staging_ends_the_turn():
+    """agent.md §5.5a: StageReady obtains a read-only end on ``<home>/requests`` and its attachment
+    credential; every inference is written there whole and sent as ``{op: infer, ref}`` (small,
+    whatever the context); the Model reads it within the credential, digest checked. A refused
+    write ends the turn; nothing is sent inline (no silent fallback)."""
+    sim = make(calling(("sandbox__run", {"argv": ["a"]})))
+    sim.settle()
+    assert sim.s.stage_cred == CRED and ("workspace", {"op": "narrow", "prefix": "/u/.entelia/c1/requests",
+                                                       "mode": "r"}) in sim.sent
+    sim.user(1, {"op": "message", "text": "x" * 5000})
+    sim.settle()
+    assert sim.replies == [{"key": 1, "out": P.ok({"text": "done"})}]
+    sent = [r for n, r in sim.sent if n == "model"]
+    assert sent and all(set(r) == {"op", "ref"} and len(json.dumps(r)) < 1000 for r in sent)
+    assert infers(sim)[0]["messages"][0]["text"] == "x" * 5000  # the whole request, by reference
+    sim.answer["workspace"] = workspace(sim.store, refuse_writes=lambda path: "/requests/" in path, sim_ref=[sim])
+    before = len(sent)
+    sim.user(2, {"op": "message", "text": "again"})
+    sim.settle()
+    assert sim.replies[-1] == {"key": 2, "out": P.ok({"text": "the request could not be staged"})}
+    assert len([r for n, r in sim.sent if n == "model"]) == before

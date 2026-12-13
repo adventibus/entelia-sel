@@ -55,7 +55,7 @@ def initialized(s: Any) -> bool:
     LocalView's: ``ready``."""
     if s.failed is not None:
         return True
-    return prepared(s) and "workspace" in s.tools
+    return prepared(s) and "workspace" in s.tools and (not s.home or bool(s.stage_cred))  # StageReady with it
 
 
 def ready(g: Any) -> bool:
@@ -234,9 +234,9 @@ def wanted(s: Any) -> list[tuple[str, str]]:
 
 class Discovery(Fragment):
     writes = ("member", "tools", "missing", "failed", "boot", "services", "mcp", "skill_index", "skills_more",
-              "inbox", "turn", *CALLS)
+              "inbox", "turn", "stage_cred", *CALLS)
 
-    @transition(moves={"inbox": [("queued", "active")], "boot": [("done", ABSENT), ("failed", ABSENT)]},
+    @transition(moves={"inbox": [("queued", "active")], "boot": [("done", ABSENT), ("failed", ABSENT)]},  # not stage:*
                 when=lambda g: g.state.closing is None and g.state.turn is None and ready(g) and g.state.failed is None
                 and (n := next((e for e in g.state.inbox if e["st"] == "queued"), None)) is not None
                 and n["req"]["op"] == "refresh")
@@ -248,7 +248,8 @@ class Discovery(Fragment):
         e = next(e for e in s.inbox if e["st"] == "queued")
         e["st"] = "active"
         s.turn = {"msg": e["id"], "seq": s.next_seq, "calls": 0, "stopped": False, "end": None, "refresh": True}
-        s.boot, s.services, s.mcp, s.skill_index, s.missing, s.skills_more = {}, {}, {}, [], {}, 0
+        s.boot = {k: v for k, v in s.boot.items() if k.startswith("stage:")}  # the staging capability stays
+        s.services, s.mcp, s.skill_index, s.missing, s.skills_more = {}, {}, [], {}, 0
 
     @transition(moves={"inbox": [("active", ABSENT)]},
                 when=lambda g: g.state.turn is not None and g.state.turn.get("refresh") and g.state.turn["end"] is None
@@ -267,6 +268,47 @@ class Discovery(Fragment):
         """WorkspaceReady cannot hold: a message waits, and neither the creation nor a task gave a
         workspace (a parent's task brings its own): every message is refused."""
         tx.state.failed = "no workspace"
+
+    @transition(moves={"boot": [(ABSENT, "asked")]},
+                when=lambda g: bool(g.state.home) and "stage:narrow" not in g.state.boot and g.state.failed is None
+                and g.state.member == "sent" and held(g, "workspace") is not None)
+    def stage_narrow(self, tx: Any) -> None:
+        """StageReady (agent.md §5.5a), first step: a read-only end on ``<home>/requests``."""
+        s = tx.state
+        s.boot["stage:narrow"] = {"st": "asked"}
+        Caller.send(tx, held(tx, "workspace"), {"op": "narrow", "prefix": f"{s.home.rstrip('/')}/requests",
+                                                "mode": "r"}, "ctx.narrow")
+
+    @handle(P.Reply, when=Caller.replies("ctx.narrow"), moves={"boot": [("asked", "done"), ("asked", "failed")]})
+    def stage_narrowed(self, c: Any, m: P.Reply) -> None:
+        s = c.state
+        Caller.take(c, m)
+        end = P.ep(P.ok_end(m.out))
+        if c.owns(end):
+            s.tools["staging"] = end
+            s.boot["stage:narrow"]["st"] = "done"
+            return
+        s.boot["stage:narrow"]["st"] = "failed"
+        s.failed = f"no staging: {P.outcome(m.out)}"
+
+    @transition(moves={"boot": [(ABSENT, "asked")]},
+                when=lambda g: "stage:attach" not in g.state.boot and held(g, "staging") is not None)
+    def stage_attach(self, tx: Any) -> None:
+        """StageReady, second step: the attachment credential (W3) the Model service reads with."""
+        tx.state.boot["stage:attach"] = {"st": "asked"}
+        Caller.send(tx, held(tx, "staging"), {"op": "attach"}, "ctx.attach")
+
+    @handle(P.Reply, when=Caller.replies("ctx.attach"), moves={"boot": [("asked", "done"), ("asked", "failed")]})
+    def stage_attached(self, c: Any, m: P.Reply) -> None:
+        s = c.state
+        Caller.take(c, m)
+        cred = m.out.get("ok") if P.outcome(m.out) == "ok" else None
+        if isinstance(cred, dict) and {"resource", "prefix", "mode"} <= set(cred):
+            s.stage_cred = {k: cred[k] for k in ("resource", "prefix", "mode")}
+            s.boot["stage:attach"]["st"] = "done"
+            return
+        s.boot["stage:attach"]["st"] = "failed"
+        s.failed = f"no staging: {P.outcome(m.out)}"
 
     @transition(when=lambda g: g.state.member is None and g.owns(env_end(g.state)))
     def join(self, tx: Any) -> None:
@@ -417,7 +459,8 @@ def turn_seq(s: Any) -> int:
 
 
 class Context(Fragment):
-    writes = ("events", "summary", "summary_through", "archived_through", "compact_failed", "archive_head", *CALLS)
+    writes = ("events", "summary", "summary_through", "archived_through", "compact_failed", "archive_head", "stage",
+              *CALLS)
 
     @transition(moves={"events": [("new", "sent")]},
                 when=lambda g: held(g, "workspace") is not None and any(e["arch"] == "new" for e in g.state.events))
@@ -444,18 +487,18 @@ class Context(Fragment):
             if e["seq"] == s.archived_through + 1 and e["arch"] == "acked":
                 s.archived_through = e["seq"]
 
-    @transition(when=lambda g: not outstanding(g.state, "ctx.summarize") and held(g, "model") is not None
-                and compactable(g.state))
+    @transition(when=lambda g: not outstanding(g.state, "ctx.summarize") and g.state.stage is None
+                and held(g, "model") is not None and compactable(g.state))
     def compact(self, tx: Any) -> None:
         """The oldest whole rounds, archived, summarized by the Model; removed when it answers."""
         s = tx.state
         gone = s.events[:harness.cut(s)]
-        Caller.send(tx, held(tx, "model"), harness.summarize_request(s.summary, gone), "ctx.summarize",
-                    through=gone[-1]["seq"])
+        ask(tx, harness.summarize_request(s.summary, gone), "ctx.summarize", through=gone[-1]["seq"])
 
     @handle(P.Reply, when=Caller.replies("ctx.summarize"), moves={"events": [("acked", ABSENT)]})
     def summarized(self, c: Any, m: P.Reply) -> None:
         s, call = c.state, Caller.take(c, m)
+        s.stage = None
         a = harness.answer(m.out)
         if "end" not in a or not a["end"] or P.outcome(m.out) != "ok":
             s.compact_failed = turn_seq(s)  # tried again at the next turn
@@ -471,7 +514,7 @@ class Context(Fragment):
 def busy(s: Any) -> bool:
     """Something of the current turn is outstanding: a tool call, an inference or a summary."""
     return any(i["st"] in LIVE and i["turn"] == turn_seq(s) for i in s.invocations.values()) \
-        or bool(outstanding(s, "reasoning.infer")) or bool(outstanding(s, "ctx.summarize"))
+        or bool(outstanding(s, "reasoning.infer")) or bool(outstanding(s, "ctx.summarize")) or s.stage is not None
 
 
 def thinking(g: Any) -> bool:
@@ -483,8 +526,59 @@ def archiving(s: Any) -> bool:
     return any(e["arch"] == "sent" for e in s.events)
 
 
+def ask(tx: Any, request: dict, purpose: str, **tag: Any) -> None:
+    """A Model request (agent.md §5.5a): with a home, written whole to ``<home>/requests/<digest>.json``
+    first (``stage``), then sent by reference (``send_staged``); without one, inline."""
+    s = tx.state
+    if not s.home:
+        return Caller.send(tx, held(tx, "model"), request, purpose, **tag)
+    path, text, d = harness.staged(s.home, request)
+    s.stage = {"st": "writing", "for": purpose, "path": path, "digest": d, "tag": tag}
+    Caller.send(tx, held(tx, "workspace"), {"op": "write", "path": path, "text": text}, "ctx.stage")
+    return None
+
+
+def staged_for_ended_turn(s: Any) -> bool:
+    st = s.stage
+    return st is not None and st["for"] == "reasoning.infer" and (
+        s.turn is None or s.turn["seq"] != st["tag"]["turn"] or s.turn["end"] is not None)
+
+
+class Staging(Fragment):
+    """Requests by reference (agent.md §5.5a): the staged request's write answered, then sent."""
+    writes = ("stage", "turn", "compact_failed", *CALLS)
+
+    @handle(P.Reply, when=Caller.replies("ctx.stage"))
+    def stage_written(self, c: Any, m: P.Reply) -> None:
+        s = c.state
+        Caller.take(c, m)
+        if P.outcome(m.out) == "ok":
+            s.stage["st"] = "written"
+            return
+        st, s.stage = s.stage, None  # no silent fallback to an inline request
+        if st["for"] == "ctx.summarize":
+            s.compact_failed = turn_seq(s)
+        elif s.turn is not None and s.turn["seq"] == st["tag"]["turn"] and s.turn["end"] is None:
+            s.turn["end"] = "the request could not be staged"
+
+    @transition(when=lambda g: g.state.stage is not None and g.state.stage["st"] == "written"
+                and not staged_for_ended_turn(g.state) and held(g, "model") is not None)
+    def send_staged(self, tx: Any) -> None:
+        s = tx.state
+        st = s.stage
+        st["st"] = "sent"
+        Caller.send(tx, held(tx, "model"), {"op": "infer", "ref": {"cred": s.stage_cred, "path": st["path"],
+                                                                   "digest": st["digest"]}}, st["for"], **st["tag"])
+
+    @transition(when=lambda g: g.state.stage is not None and g.state.stage["st"] == "written"
+                and staged_for_ended_turn(g.state))
+    def drop_staged(self, tx: Any) -> None:
+        """The turn ended (Stop, Close) while its request was being written: nothing is sent."""
+        tx.state.stage = None
+
+
 class Reasoning(Fragment):
-    writes = ("turn", "events", "next_seq", "invocations", "subagents", "next_inv", *CALLS)
+    writes = ("turn", "events", "next_seq", "invocations", "subagents", "next_inv", "stage", *CALLS)
 
     @transition(when=lambda g: thinking(g) and not compactable(g.state)
                 and not (crowded(g.state) and archiving(g.state)) and not harness.fits(g.state))
@@ -503,7 +597,7 @@ class Reasoning(Fragment):
         """The complete request (system, skills, tool schemas, summary, window), within budget."""
         s = tx.state
         s.turn["infers"] = s.turn.get("infers", 0) + 1
-        Caller.send(tx, held(tx, "model"), harness.request(s), "reasoning.infer", turn=s.turn["seq"])
+        ask(tx, harness.request(s), "reasoning.infer", turn=s.turn["seq"])
 
     @handle(P.Reply, when=Caller.replies("reasoning.infer"),
             moves={"invocations": [(ABSENT, "pending"), (ABSENT, "delegated")], "subagents": [(ABSENT, "due")],
@@ -512,6 +606,7 @@ class Reasoning(Fragment):
         """The Model's answer: calls to make (each an invocation), or the turn's end. An answer to
         a turn that has ended (stopped) is dropped."""
         s, call = c.state, Caller.take(c, m)
+        s.stage = None
         t = s.turn
         if t is None or t["seq"] != call["turn"] or t["end"] is not None:
             return

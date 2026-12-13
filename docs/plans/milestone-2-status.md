@@ -671,3 +671,23 @@ Measured:
 
 Checks: SEL suite with `ENTELIA_REAL_MODEL=1`: 125 passed, 1 skipped (the long deployment test),
 24 histories conform. Evidence matrix: entelia-app `docs/plans/completion-matrix.md`.
+
+### 2026-12-14 — Model requests by reference (branch `feature/model-requests-by-reference`, not merged)
+
+Built as specified (agent.md §5.5a): StageReady (narrow `<home>/requests` read-only, attach), each
+inference and summary written there and sent as `{op: infer, ref}`; the Model service reads within
+the credential, digest checked (refuses outside scope, missing, mismatch). Acceptance (1)–(4) met:
+`q` ≤ 192 characters over 200 turns; the Model's refusals tested; recovery tests at every commit
+boundary pass; deployment tests pass. (5) met for the Model: 63 KB of state at 100 inferences
+(was 1.73 MB).
+
+**Finding: it moves the growth rather than removing it.** The staging write is a Workspace
+request carrying the whole text, kept whole in the Workspace's Tool record (SEL4 T0), like every
+transcript write. Measured at 100 turns: journal 1.67 GB in 2,244 records (648 MB before), because
+the Workspace now holds the bulk and commits more often, and every step records its executor's
+whole data. The full suite then fails one existing check: the oracle cannot check
+`test_agent_recovery`'s history within its 4 GB (`ORACLE_MEM_MB`); the cap is not raised.
+Therefore not merged. It is useful only with (a) the Engine's lossless delta encoding of steps
+(the journal linear in what changes) and (b) a record retention rule that lets a caller release
+keys it will never send again (a conversation's Workspace channel stays open, so retention by
+closed channel is not enough).

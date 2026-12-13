@@ -300,3 +300,11 @@ def transcript(files: dict[str, str], head: str | None = None) -> list[dict]:
         out.append({k: v for k, v in e.items() if k != "prev"})
         head = e["prev"]
     return out[::-1]
+
+
+def staged(home: str, request: dict) -> tuple[str, str, str]:
+    """A Model request's file ``(path, text, digest)``: canonical JSON at
+    ``<home>/requests/<digest>.json`` (agent.md §5.5a); the Model service checks the digest."""
+    text = json.dumps(request, sort_keys=True)
+    d = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return f"{home.rstrip('/')}/requests/{d}.json", text, d
