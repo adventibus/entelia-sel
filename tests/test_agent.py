@@ -500,7 +500,8 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
 
     def script(req: dict) -> dict:
         if req["messages"][-1]["role"] == "user":
-            return result(calls=[{"id": "x", "name": "agent__delegate", "input": {"task": "look", "prefix": "/u/sub"}}])
+            return result(calls=[{"id": "x", "name": "agent__delegate", "input": {"task": "look", "prefix": "/u/sub",
+                                                                                "tools": ["mcp__grep", "mcp__find"]}}])
         return result("parent done")
 
     ref: list = []
@@ -521,7 +522,7 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     prov = next(r for n, r in sim.sent if n == "agents")
     assert prov["def"]["once"] is True and prov["def"]["limits"]["depth"] == 0
     assert ("workspace", {"op": "narrow", "prefix": "/u/sub", "mode": "r"}) in sim.sent
-    assert ("auth", {"op": "derive"}) in sim.sent
+    assert ("auth", {"op": "derive", "resources": ["mcp"]}) in sim.sent  # only the named tools' services
     start = sim.commits[-1] if any(type(st).__name__ == "Dup" for st in sim.commits[-1].steps) else \
         next(c for c in sim.commits if any(type(st).__name__ == "Dup" for st in c.steps))
     g = next(e for e, n in sim.names.items() if n == "child")
@@ -529,6 +530,7 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     assert ("Dup", False) in kinds and kinds.count(("Xfer", True)) == 3 and ("Write", True) in kinds
     task = next(r for n, r in sim.sent if n == "child")
     assert task["op"] == "task" and task["tools"] == {"workspace": P.ref(narrowed), "auth": P.ref(derived)}
+    assert task["allow"] == ["mcp__grep", "mcp__find"]
     assert narrowed not in sim.incoming and derived not in sim.incoming  # given away
     assert sim.s.tools["auth"] == AUTH and AUTH in sim.incoming  # the parent's own end stays
     held = sim.held.pop()

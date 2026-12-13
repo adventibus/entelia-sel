@@ -106,3 +106,34 @@ def test_auth_binds_ends_only_through_admins_and_bound_ends(monkeypatch):
     assert [m.out for m in written([c], bound)] == [P.ok({"cred": "cred-alice-mcp"})]
     s2, commits = settle(Auth(), s, a=calls((2, {"op": "acquireCredential", "resource": "mcp"})))
     assert [m.out for m in written(commits, A)] == [P.refused("unbound")]  # the admin end is not bound
+
+
+def test_a_derived_auth_end_is_restricted_to_at_most_its_parents_resources(monkeypatch):
+    """B5 (agent.md §5.7): ``derive`` with ``resources`` makes an end of the same principal that
+    acquires credentials only for those resources, and never more than the deriving end's."""
+    from entelia_auth import authz, credentials
+    monkeypatch.setattr(authz, "allow", lambda p, a: p == "alice")
+    monkeypatch.setattr(credentials, "issue", lambda resource, principal: f"cred-{principal}-{resource}")
+    s, commits = settle(Auth(), AuthState(admins=[A]), a=calls((1, {"op": "session", "principal": "alice"})))
+    top = P.ep(s.bound[0][0])
+
+    n = iter(range(10, 100))
+
+    def ask(s, end, key, req):  # each commit at its own position: the new ends' names differ
+        view = View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), end: calls((key, req))})
+        c = translate(Auth(), view, x=next(n), n=1, trace=True)
+        return c.states[-1], [m.out for m in written([c], end)]
+
+    s, [out] = ask(s, top, 2, {"op": "derive", "resources": ["mcp", "web"]})
+    child = next(P.ep(b[0]) for b in s.bound if P.ep(b[0]).dual == P.ep(P.ok_end(out)))
+    assert s.bound[-1][1:] == ["alice", ["mcp", "web"]]
+    s, outs = ask(s, child, 1, {"op": "acquireCredential", "resource": "mcp"})
+    assert outs == [P.ok({"cred": "cred-alice-mcp"})]
+    s, outs = ask(s, child, 2, {"op": "acquireCredential", "resource": "mail"})
+    assert outs == [P.refused("denied")]
+    s, [out] = ask(s, child, 3, {"op": "derive", "resources": ["web", "mail"]})  # never widened
+    assert s.bound[-1][1:] == ["alice", ["web"]]
+    s, outs = ask(s, child, 4, {"op": "derive", "resources": "mcp"})
+    assert outs == [P.refused("bad_request")]
+    s, outs = ask(s, top, 3, {"op": "acquireCredential", "resource": "mail"})
+    assert outs == [P.ok({"cred": "cred-alice-mail"})]  # the parent's own end is unchanged

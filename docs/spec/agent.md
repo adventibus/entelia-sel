@@ -276,13 +276,16 @@ operations (C9).
   | Model's catalog | `allow`: only the named tools are shown | yes (presentation only) |
   | Agent program (trusted) | it invokes only catalog tools | yes, as the program is trusted |
   | Capability: Workspace | the narrowed end; the Workspace refuses outside `prefix` (SEL11) | **yes, enforced by the service** |
-  | Capability: Auth | a derived end bound to the same principal | no: same principal and resources |
+  | Capability: Auth | a derived end bound to the same principal, with `resources` = the services of the tools `allow` names (2026-12-14); Auth refuses `denied` outside them, and a derivation never widens its deriving end's resources | **yes, enforced by the service** (when `allow` is given) |
   | Capability: Registry | an end to the session's registry `R` | no: the child may look up any name in `R` (it does look up every MCP service to list its tools) |
 
-  So a subagent's authority is narrowed only in the Workspace. **Open (B, not met):** genuinely
-  narrowed authority needs the child's registry and Auth reduced to what `allow` names (e.g. a
-  registry made for the child with only those entries, and an Auth derivation restricted to
-  resources); its construction is to be specified before it is built.
+  So a subagent's authority is narrowed in the Workspace and in Auth. **Open (B, not met): the
+  registry.** An end of `R` that lists or looks up only some names is not possible as a plain
+  restriction: SEL8 D1 requires a listing to be complete over the registry's table. The
+  Formal-faithful construction is a registry of the child's own, a session member holding only
+  the allowed entries. That is an architecture decision (who may create it, its name in `R`,
+  its cleanup), to be approved before it is built. Until then the child can look up any name in
+  `R`, but cannot get credentials for services outside `allow`.
 - **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing →
   the tool result, and the child (already made) is told to `close`. Stop: running subagents get
   `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are

@@ -95,6 +95,8 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     assert "'ok'" in out and "refused" not in out, out  # the MCP call ran, with a credential
     auth = next(x for _, t, x, _ in d.states() if t == "std.auth")
     assert len({b[1] for b in auth["bound"]}) <= 1  # every end, the derived one too, bound to alice
+    # the child's end acquires credentials only for the services of its allowed tools
+    assert [b[2] for b in auth["bound"] if len(b) > 2] == [["mcp", "workspace"]], auth["bound"]
     until(lambda: agents(d) == 0, 60, "both Agents ended")
 
 

@@ -13,7 +13,7 @@ from entelia_std.tool import ToolService, ToolState, first
 
 class AuthState(ToolState):
     admins: list[Endpoint] = []
-    bound: list[list] = []  # [end, principal]
+    bound: list[list] = []  # [end, principal] or [end, principal, resources]: a derived end may be restricted
 
 
 class Auth(ToolService):
@@ -32,6 +32,11 @@ class Auth(ToolService):
     def principal(s: AuthState, via: P.Ref) -> str | None:
         return next((b[1] for b in s.bound if b[0] == via), None)
 
+    @staticmethod
+    def resources(s: AuthState, via: P.Ref) -> list[str] | None:
+        """The resources an end may acquire credentials for: ``None`` is every one ``Allow`` gives."""
+        return next((b[2] if len(b) > 2 else None for b in s.bound if b[0] == via), None)
+
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
                 when=lambda g: first(g, "accepted") is not None)
     def bind_end(self, tx: Any) -> None:
@@ -44,17 +49,27 @@ class Auth(ToolService):
         via = P.ep(job["via"])
         if req["op"] == "session":
             principal = req.get("principal") if via in tx.state.admins else None
-        else:
+            within = None
+        else:  # derive: the same principal, and at most the resources of the deriving end
             principal = self.principal(tx.state, job["via"])
+            within = self.resources(tx.state, job["via"])
+            asked = req.get("resources")
+            if asked is not None:
+                if not isinstance(asked, list) or not all(isinstance(r, str) for r in asked):
+                    return self.answer(tx, job, P.refused("bad_request"))
+                within = sorted(set(asked) if within is None else set(asked) & set(within))
         if not isinstance(principal, str) or not tx.owns(via):
             return self.answer(tx, job, P.refused("not_allowed"))
-        self.issue_end(tx, job, tx.state.bound, [principal])
+        self.issue_end(tx, job, tx.state.bound, [principal] if within is None else [principal, within])
 
     def invoke(self, s: AuthState, job: dict) -> dict:
         principal = self.principal(s, job["via"])
         resource = job["req"].get("resource")
         if principal is None or not isinstance(resource, str):
             return P.refused("unbound")
+        within = self.resources(s, job["via"])
+        if within is not None and resource not in within:
+            return P.refused("denied")  # outside what the end was derived for
         if not authz.allow(principal, "credential:" + resource):
             return P.refused("denied")
         try:

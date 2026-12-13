@@ -366,7 +366,7 @@ def confinement(h: list[Snapshot]) -> list[str]:
                 if p is not None and not (prefix == f"/users/{p}" or prefix.startswith(f"/users/{p}/")):
                     bad.append(f"J≤{i} scope {prefix} reachable from {p}'s session")
         for _, x in s.of("std.auth").items():
-            for ref, principal in x["bound"]:
+            for ref, principal, *_ in x["bound"]:  # [end, principal(, resources)]
                 p = member.get(s.peer(ref))
                 if p is not None and p != principal:
                     bad.append(f"J≤{i} an Auth end bound to {principal} held in {p}'s session")

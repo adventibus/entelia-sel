@@ -739,11 +739,16 @@ class Delegation(Fragment):
                 when=lambda g: held(g, "auth") is not None
                 and sub_where(g, lambda v: v["st"] == "derive") is not None)
     def derive(self, tx: Any) -> None:
-        """A new Auth end bound to the same principal, made by Auth (``derive``, SEL9): the child's
-        MCP calls get credentials by reference as the parent's do, never the parent's end."""
+        """A new Auth end bound to the same principal, made by Auth (``derive``, SEL9), restricted to
+        the services ``allow`` names: the child's MCP calls get credentials by reference as the
+        parent's do, never through the parent's end, and only for those services."""
         k = sub_where(tx, lambda v: v["st"] == "derive")
-        tx.state.subagents[k]["st"] = "deriving"
-        Caller.send(tx, held(tx, "auth"), {"op": "derive"}, "dlg.derive", sub=k)
+        v = tx.state.subagents[k]
+        v["st"] = "deriving"
+        req: dict = {"op": "derive"}
+        if v["allow"] is not None:  # restricted to the services of the tools the parent named
+            req["resources"] = sorted({n.split("__")[0] for n in v["allow"]})
+        Caller.send(tx, held(tx, "auth"), req, "dlg.derive", sub=k)
 
     @handle(P.Reply, when=Caller.replies("dlg.derive"),
             moves={"subagents": [("deriving", "start"), ("deriving", "abort")], "invocations": [("delegated", ABSENT)],
