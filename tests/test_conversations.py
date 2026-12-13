@@ -44,6 +44,11 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     assert post(d, sid, "m3", op="message", conversation="c1", text="again") == {"ok": {"text": "echo: again (turn 3)"}}
     assert agents(d) == 1  # one Agent, kept between turns
 
+    # Refresh between turns (agent.md §5.3), relayed by U: rediscovery answers what it found
+    out = post(d, sid, "r1", op="refresh", conversation="c1")
+    assert set(out["ok"]) == {"services", "tools", "skills"} and "workspace__read" in out["ok"]["tools"], out
+    assert post(d, sid, "m3b", op="message", conversation="c1", text="still") == {"ok": {"text": "echo: still (turn 4)"}}
+
     # Stop during a held inference: the turn ends at once; the late answer is dropped
     hold = d.dir / "model-hold"
     hold.write_text("")
@@ -68,7 +73,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     # the transcript, one file per event, in Alice's workspace
     root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / "c1" / "transcript"
     events = harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
-    assert [e["text"] for e in events if e["kind"] == "user"] == ["hello", f"read {PLAN}", "again", "slow", "after"]
+    assert [e["text"] for e in events if e["kind"] == "user"] == ["hello", f"read {PLAN}", "again", "still", "slow", "after"]
 
     # End: every open conversation closed, then nothing new
     assert post(d, sid, "c2", op="open") == {"ok": {"conversation": "c2"}}
