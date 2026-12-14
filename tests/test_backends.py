@@ -59,3 +59,64 @@ def test_the_policy_denies_by_default(tmp_path):
     gw = Gateway({"engine": "http://127.0.0.1:9", "alias_dir": str(tmp_path), "assertion_key_file": str(tmp_path / "key"),
                   "users_file": str(tmp_path / "users.json")})
     assert not gw.allowed("alice", "task")  # no policy configured: denied, as for the executors
+
+
+def test_storage_confinement_holds_while_a_directory_is_swapped_for_a_link(tmp_path):
+    """TOCTOU (review 2026-12-14, P1): while another process keeps replacing a directory of the
+    scope with a link to another user's files, no operation ever reaches them: components are
+    opened by descriptor with O_NOFOLLOW, so there is no check separate from the use."""
+    import threading
+    (tmp_path / "users" / "alice" / "d").mkdir(parents=True)
+    (tmp_path / "users" / "alice" / "d" / "f.txt").write_text("alice's")
+    (tmp_path / "users" / "bob").mkdir(parents=True)
+    (tmp_path / "users" / "bob" / "f.txt").write_text("bob's")
+    s, alice, stop = LocalStorage({"storage": {"u": str(tmp_path)}}), "/users/alice", threading.Event()
+    real, side, bob = tmp_path / "users" / "alice" / "d", tmp_path / "users" / "alice" / "d.real", tmp_path / "users" / "bob"
+
+    swaps = [0]
+
+    def swap():
+        while not stop.is_set():
+            try:  # the storage may make d itself while it is away: then this round fails
+                os.rename(real, side)
+                os.symlink(bob, real)
+                swaps[0] += 1
+                os.unlink(real)
+                os.rename(side, real)
+            except OSError:
+                if not real.exists() and side.exists():
+                    os.rename(side, real)
+                elif side.exists():
+                    import shutil
+                    shutil.rmtree(side)
+    t = threading.Thread(target=swap)
+    t.start()
+    seen, writes = set(), 0
+    try:
+        for i in range(3000):
+            try:
+                seen.add(s.read("u", alice, "/users/alice/d/f.txt"))
+                s.write("u", alice, f"/users/alice/d/w{i % 5}.txt", "alice wrote")
+                writes += 1
+            except (OutOfScope, FileNotFoundError, FileExistsError):
+                pass
+    finally:
+        stop.set()
+        t.join()
+    assert "bob's" not in seen  # never another user's file, through any swap
+    assert sorted(p.name for p in bob.iterdir()) == ["f.txt"] and (bob / "f.txt").read_text() == "bob's"
+    assert writes > 0 and swaps[0] > 200, (writes, swaps)
+
+
+def test_storage_follows_no_link_even_inside_the_scope(tmp_path):
+    (tmp_path / "users" / "alice").mkdir(parents=True)
+    (tmp_path / "users" / "alice" / "a.txt").write_text("a")
+    os.symlink(tmp_path / "users" / "alice" / "a.txt", tmp_path / "users" / "alice" / "alias.txt")
+    s = LocalStorage({"storage": {"u": str(tmp_path)}})
+    for op in (lambda: s.read("u", "/users/alice", "/users/alice/alias.txt"),
+               lambda: s.stat("u", "/users/alice", "/users/alice/alias.txt"),
+               lambda: s.write("u", "/users/alice", "/users/alice/alias.txt", "x"),
+               lambda: s.delete("u", "/users/alice", "/users/alice/alias.txt")):
+        with pytest.raises(OutOfScope):
+            op()
+    assert (tmp_path / "users" / "alice" / "a.txt").read_text() == "a"
