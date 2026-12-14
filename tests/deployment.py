@@ -379,4 +379,7 @@ def deployment(request, start_server, tmp_path: Path):
         if shutil.which("docker"):
             subprocess.run(["docker", "rm", "-f", f"entelia-sbx-{home.name}"], capture_output=True, check=False)
     problems += [f"contract: {v}" for v in dep.contract_violations()]
+    # production.md C5: no configured secret anywhere in the history, the states or the logs
+    configured = [v for v in json.loads((d / "secrets.json").read_text()).values() if isinstance(v, str)]
+    problems += [f"secret leaked into {w}" for w in secret_leaks(dep, configured + [(d / "assertion.key").read_text()])]
     assert not problems, "\n".join(problems)
