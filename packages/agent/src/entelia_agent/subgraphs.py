@@ -433,7 +433,8 @@ class Context(Fragment):
         s = tx.state
         e = next(e for e in s.events if e["arch"] == "new")
         path, text, s.archive_head = harness.archived(s.home, e, s.archive_head)
-        Caller.send(tx, held(tx, "workspace"), {"op": "write", "path": path, "text": text}, "ctx.archive", seq=e["seq"])
+        Caller.send(tx, held(tx, "workspace"), {"op": "write", "path": path, "text": text, "exclusive": True}, "ctx.archive",
+                    seq=e["seq"])
         e["arch"] = "sent"
         if e["kind"] == "result":
             e["content"] = harness.clip(e["content"], limits(s)["result_chars"])

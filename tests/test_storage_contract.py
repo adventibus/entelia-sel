@@ -99,3 +99,35 @@ def test_one_bucket_shared_by_two_workers_backends(minio):
     one, two = s3_storage(minio["url"], root="shared"), s3_storage(minio["url"], root="shared")
     one.write("users", A, "/u/alice/x", "from one")
     assert two.read("users", A, "/u/alice/x") == "from one"
+
+
+def test_an_exclusive_write_creates_once_and_never_replaces(store):
+    """Immutable files (transcripts, artifacts): created where nothing is; the same text again is
+    a retry (ok); other text is refused and the file is unchanged."""
+    assert store.create("users", A, "/u/alice/art/v1.txt", "first") is True
+    assert store.create("users", A, "/u/alice/art/v1.txt", "first") is True
+    assert store.create("users", A, "/u/alice/art/v1.txt", "other") is False
+    assert store.read("users", A, "/u/alice/art/v1.txt") == "first"
+    with pytest.raises(OutOfScope):
+        store.create("users", A, "/u/bob/x", "t")
+    op = lambda req: Workspace.operate(store, "users", A, "rw", req["path"], req)  # noqa: E731
+    assert op({"op": "write", "path": "/u/alice/art/v2.txt", "text": "a", "exclusive": True}) == P.ok()
+    assert op({"op": "write", "path": "/u/alice/art/v2.txt", "text": "b", "exclusive": True}) == P.refused("exists")
+    assert store.list("users", A, "/u/alice/art") == ["v1.txt", "v2.txt"]  # no temporary file left
+
+
+def test_concurrent_exclusive_writes_have_one_winner(store):
+    """Two writers race for one name: exactly one text is kept, and only its writer is told it
+    created it."""
+    import threading
+    results: dict = {}
+
+    def write(i):
+        results[i] = store.create("users", A, "/u/alice/race.txt", f"writer {i}")
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    kept = store.read("users", A, "/u/alice/race.txt")
+    assert [i for i, ok in results.items() if ok] == [int(kept.split()[1])]

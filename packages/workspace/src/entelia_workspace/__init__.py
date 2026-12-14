@@ -96,5 +96,7 @@ class Workspace(ToolService):
         text = req.get("text")
         if not isinstance(text, str):
             return P.refused("bad_request")
+        if req.get("exclusive") is True:  # immutable: created once, never replaced (a retry is ok)
+            return P.ok() if store.create(resource, prefix, path, text) else P.refused("exists")
         store.write(resource, prefix, path, text)
         return P.ok()

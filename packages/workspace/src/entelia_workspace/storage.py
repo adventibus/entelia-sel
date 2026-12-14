@@ -47,6 +47,22 @@ class LocalStorage:
         tmp.write_text(text)
         os.replace(tmp, p)
 
+    def create(self, resource: str, prefix: str, path: str, text: str) -> bool:
+        """Atomic create-if-absent: the text written to a temporary file, then hard-linked into
+        place (``link`` fails if the name exists; no reader ever sees a partial file)."""
+        p = self.locate(resource, prefix, path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        self.locate(resource, prefix, str(Path(path).parent))
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{id(text)}.part")
+        tmp.write_text(text)
+        try:
+            os.link(tmp, p)
+            return True
+        except FileExistsError:
+            return self.read(resource, prefix, path) == text
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def list(self, resource: str, prefix: str, path: str) -> list[str]:
         p = self.locate(resource, prefix, path)
         return sorted(c.name for c in p.iterdir()) if p.is_dir() else []

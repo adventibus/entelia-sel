@@ -178,7 +178,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"phase": "done"\|"failed", "failed", "steps": {id: status}, "ep", "left"}` once ended; `ep` and `left` are transferred back | SEL18 |
 | | `status` | — | `{"phase", "steps", "failed"}` | — |
 | Model | `infer` | `transcript` | the next action | SEL16 |
-| Workspace | `read`, `list`, `stat`, `write`, `delete`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{"kind", "size"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
+| Workspace | `read`, `list`, `stat`, `write` (with `exclusive: true`: created once, the same text again ok, other text `refused(exists)`), `delete`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{"kind", "size"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (the server's configured class) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |

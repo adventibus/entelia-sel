@@ -107,6 +107,23 @@ class S3Storage:
             raise OutOfScope(path)
         client.put_object(Bucket=bucket, Key=self._key(root, p), Body=text.encode())
 
+    @_guarded
+    def create(self, resource: str, prefix: str, path: str, text: str) -> bool:
+        """Atomic create-if-absent: a conditional PUT (``If-None-Match: *``); a name that exists
+        is a retry if it holds exactly ``text``."""
+        client, bucket, root = self._target(resource)
+        p = _scoped(prefix, path)
+        if p == "/":
+            raise OutOfScope(path)
+        try:
+            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=text.encode(), IfNoneMatch="*")
+            return True
+        except Exception as e:  # noqa: BLE001
+            code = getattr(e, "response", {}).get("Error", {}).get("Code")
+            if code not in ("PreconditionFailed", "412", "ConditionalRequestConflict"):
+                raise
+        return self.read(resource, prefix, path) == text
+
     def _children(self, client: Any, bucket: str, key: str) -> list[str]:
         base = f"{key}/" if key else ""
         names: set[str] = set()

@@ -187,7 +187,9 @@ operations (C9).
   committed state is this execution's latest digest (a hash chain). A retry writes the same bytes
   to the same path. After an Engine restore (which does not restore the Workspace), a different
   event of a reused `seq` has another digest, so another name: **no earlier execution's transcript
-  is overwritten**. The current transcript is the chain back from the committed `archive_head`
+  is overwritten**. The write is also `exclusive` (2026-12-14): the Workspace creates the file only
+  where nothing is, so even a colliding name could not replace it. The same bytes again count as a
+  retry; other bytes are refused `exists`. The current transcript is the chain back from the committed `archive_head`
   (`harness.transcript`); other chains are abandoned executions'.
 - **Compaction:** when the recent window exceeds `context_chars` and no compaction is running,
   `compact` sends the Model a `summarize` inference (purpose `ctx.summarize`) of `summary` and the
