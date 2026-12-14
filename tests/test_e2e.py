@@ -15,7 +15,7 @@ import pytest
 from deployment import PLAN, SECRET, secret_leaks, until
 from entelia_agent import harness
 
-ALICE, BOB, CAROL, DAVE = "tok-alice", "tok-bob", "tok-carol", "tok-dave"
+ALICE, BOB, CAROL, DAVE, ERIN = "tok-alice", "tok-bob", "tok-carol", "tok-dave", "tok-erin"
 
 
 def answer(d, token, sid, key, text):
@@ -406,3 +406,24 @@ def test_refusing_the_authorization_refuses_the_call(deployment):
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "| ? |" in text or "words: ?" in text or "not_authorized" in text, text  # no word statistics
     assert not (d.dir / "mcp.log").exists()  # the tool never ran
+
+
+
+def test_a_delegation_never_crosses_a_tenant(deployment):
+    """C5 tenant policy: Alice (tenant example) may not delegate her session to Erin (tenant other),
+    neither through the gateway (403) nor directly to her User executor (refused denied); Erin,
+    whose grants come from her tenant only, has her own session and sees nothing of Alice's, and
+    cannot delegate hers to Alice either."""
+    d = deployment
+    sid, theirs = d.session(ALICE), d.session(ERIN)
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                  {"key": "g1", "op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
+    direct(d, "alice", sid, {"op": "delegate", "key": "g2", "to": "erin", "scope": ["respond"]})
+    assert d.done(ALICE, sid, "g2")["result"] == {"refused": "denied"}  # U's own Allow
+    assert user_state(d, sid)["delegations"] == []
+    assert d.call("GET", f"/v1/sessions/{sid}", ERIN)[0] == 404
+    assert d.call("POST", f"/v1/sessions/{theirs}/requests", ERIN,
+                  {"key": "e1", "op": "delegate", "to": "alice", "scope": ["respond"]})[0] == 403
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                  {"key": "g3", "op": "delegate", "to": "bob", "scope": ["respond"]})[0] == 202  # inside her tenant
+    assert d.done(ALICE, sid, "g3")["result"] == {"ok": {}}

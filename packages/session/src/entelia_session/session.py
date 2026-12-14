@@ -447,6 +447,9 @@ class UserSession(Standard):
         elif op == "respond":  # not in the record (e.g. dropped by a restore)
             s.requests[key] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
+                and not authz.allow(u, "delegate-to:" + value["to"]):  # e.g. outside u's tenants
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("denied")}
+        elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and isinstance(value.get("scope"), list) and value["scope"] \
                 and all(q in DELEGABLE for q in value["scope"]):
             # I4: a delegation is added only by the admitted input whose decision it is

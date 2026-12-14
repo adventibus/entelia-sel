@@ -65,14 +65,30 @@ class LocalIdentity:
 
 
 class LocalPolicy:
-    """``{"policy": {"allow": {principal: [action, …]}}}``; ``"*"`` grants every action. Deny by default."""
+    """``{"policy": {"allow": {principal: [action, …]}, "tenants": {tenant: {"members": [principal, …],
+    "allow": [action, …]}}}}``. A principal holds its own actions and those of every tenant it is a
+    member of; ``"*"`` grants every action. Deny by default.
+
+    ``delegate-to:<p>`` (asked before a session is delegated to ``p``) holds when it is granted, or
+    when the two principals share a tenant: a delegation never crosses a tenant boundary unless the
+    policy says so. A principal in no tenant delegates only where granted."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
-        self.rules = ((cfg.get("policy") or {}).get("allow") or {})
+        policy = cfg.get("policy") or {}
+        self.rules = policy.get("allow") or {}
+        self.tenants = policy.get("tenants") or {}
+
+    def _tenants(self, principal: str) -> list[dict]:
+        return [t for t in self.tenants.values() if principal in (t.get("members") or [])]
 
     def allow(self, principal: str, action: str) -> bool:
-        granted = self.rules.get(principal, [])
-        return "*" in granted or action in granted
+        granted = [*self.rules.get(principal, []), *(a for t in self._tenants(principal) for a in t.get("allow") or [])]
+        if "*" in granted or action in granted:
+            return True
+        if action.startswith("delegate-to:"):
+            to = action[len("delegate-to:"):]
+            return to != principal and any(to in (t.get("members") or []) for t in self._tenants(principal))
+        return False
 
 
 def identity() -> IdentityBackend:

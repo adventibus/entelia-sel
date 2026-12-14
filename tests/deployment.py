@@ -41,7 +41,7 @@ from entelia_std.protocol import state_of  # noqa: E402
 DEFINITIONS = HERE.parent / "definitions"
 
 SECRET = "mcp-secret-0f9e8d7c"
-USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
+USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave", "tok-erin": "erin"}
 SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close", "session:refresh",
            "session:end"]
 POLICY = {"allow": {
@@ -49,6 +49,9 @@ POLICY = {"allow": {
               "use:acme", "use:agents", "credential:mcp", *SESSION, "session:delegate"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
     "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
+}, "tenants": {  # a delegation stays inside a tenant (C5); erin's grants come only from hers
+    "example": {"members": ["alice", "bob", "carol", "dave"]},
+    "other": {"members": ["erin"], "allow": ["createSession", "use:model", "use:ui", *SESSION, "session:delegate"]},
 }}
 PLAN = "Plan: ship the standard library\n- protocol\n- sessions\n"
 
@@ -171,10 +174,11 @@ class Deployment:
 
     def contract_violations(self) -> list[str]:
         from entelia_conformance import checks
-        allowed = POLICY["allow"]
+        from entelia_std.authz import LocalPolicy
+        policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
-        return checks.all_checks(h, lambda p, a: a in allowed.get(p, []), records[:len(h) - 1])
+        return checks.all_checks(h, policy.allow, records[:len(h) - 1])
 
     # ---- the user's side: the gateway -----------------------------------------------------------
 

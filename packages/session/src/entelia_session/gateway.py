@@ -135,6 +135,9 @@ class Gateway:
             return 400, {"error": "bad_key"}
         if not self.allowed(principal, str(body.get("op"))):
             return 403, {"error": "forbidden"}
+        if body.get("op") == "delegate" and isinstance(body.get("to"), str) \
+                and not self.policy.allow(principal, "delegate-to:" + body["to"]):
+            return 403, {"error": "forbidden"}  # U refuses it regardless
         alias = f"session.{sid}"
         assertion = self.identity.mint(principal, alias)
         status = self.submit(alias, {**{k: v for k, v in body.items() if k != "assertion"}, "assertion": assertion})
