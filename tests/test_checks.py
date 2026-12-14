@@ -111,6 +111,26 @@ def test_dispatch_grounding():
                checks.ingress([snap(states, elsewhere), snap({**states, "u": ("std.session", disp)}, elsewhere)], allow))
 
 
+def test_a_file_request_is_one_call_through_the_sessions_workspace():
+    """``file``: exactly the admitted Workspace call, through the session's scoped workspace end."""
+    req = {"op": "read", "path": "/users/alice/a.txt"}
+    acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "file", "file": req}
+    ws, other = ref(5, "+"), ref(6, "+")
+    u0 = {**user(k=acc), "scoped": {"auth": other, "workspace": ws},
+          "descs": {"workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}}}
+    ALLOW["alice"].append("session:file")
+    try:
+        def check(call):
+            disp = {**u0, "requests": {"k": {**acc, "status": "dispatched"}}, "calls": [call]}
+            return checks.ingress([snap({"u": ("std.session", u0)}), snap({"u": ("std.session", disp)})], allow)
+        good = {"key": 0, "req": req, "via": ws, "request": "k"}
+        assert check(good) == []
+        assert any("accepted file request" in v for v in check({**good, "req": {**req, "path": "/users/bob/a.txt"}}))
+        assert any("accepted file request" in v for v in check({**good, "via": other}))
+    finally:
+        ALLOW["alice"].remove("session:file")
+
+
 def test_table_and_confinement():
     sp = {"grants": {"model": ref(5, "+"), "sandbox": ref(6, "+"), "workspace": ref(7, "+")},
           "services": [{"name": "model", "kind": "shared", "grant": "model"},

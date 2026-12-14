@@ -374,6 +374,26 @@ def first(g: Any, status: str, *ops: str) -> str | None:
 REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done")], "prompts": [("pending", "resolved")]}
 STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
+FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
+FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive")
+FILE_MAX = 1 << 20  # characters of text or base64 data a ``file`` request may carry (it is committed)
+
+
+def file_request(value: dict) -> dict | None:
+    """A ``file`` request's call to the Workspace (``action`` and its fields), or None if malformed.
+    The Workspace checks the path against the session's scope; this only bounds the size."""
+    action = value.get("action")
+    if action not in FILE_ACTIONS or not isinstance(value.get("path"), str):
+        return None
+    req = {"op": action, **{k: value[k] for k in FILE_FIELDS if k in value}}
+    if any(isinstance(req.get(k), str) and len(req[k]) > FILE_MAX for k in ("text", "data")):
+        return None
+    return req
+
+
+def file_store(s: Any) -> str | None:
+    """The session's scoped service that is a workspace (by its description's kind)."""
+    return next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
 
 
 def reclaimable(g: Any, e: Any) -> bool:
@@ -420,7 +440,7 @@ class UserSession(Standard):
         entry = {"op": op, "by": u, "digest": d, "out": None}
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
         conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
-        if s.ending and op in (*STARTS, *RELAYED, "end"):
+        if s.ending and op in (*STARTS, *RELAYED, "end", "file"):
             s.requests[key] = {**entry, "status": "done", "out": P.refused("ended")}
         elif op == "task" and isinstance(value.get("text"), str):
             s.requests[key] = {**entry, "text": value["text"], "status": "accepted"}
@@ -435,6 +455,8 @@ class UserSession(Standard):
         elif op in RELAYED:
             s.requests[key] = {**entry, "conversation": value["conversation"], "status": "accepted",
                                **({"text": value["text"]} if op == "message" else {})}
+        elif op == "file" and file_request(value) is not None:  # the principal's own (not delegable)
+            s.requests[key] = {**entry, "file": file_request(value), "status": "accepted"}
         elif op == "end" and u == s.principal:
             s.ending = True
             s.requests[key] = {**entry, "status": "accepted"}
@@ -488,6 +510,26 @@ class UserSession(Standard):
         iota = P.ep(prompt["iota"])
         if tx.owns(iota):
             tx.send(iota, P.Respond(answer=prompt["answer"], principal=r["by"]))
+
+    @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")]},
+                when=lambda g: first(g, "accepted", "file") is not None)
+    def file(self, tx: Any) -> None:
+        """A file of the session's workspace scope: the call goes through the session's own scoped
+        end, so the Workspace answers within the principal's scope only."""
+        s = tx.state
+        key = first(tx, "accepted", "file")
+        r = s.requests[key]
+        name = file_store(s)
+        if name is None or not tx.owns(s.scoped[name]):
+            r.update(status="done", out=P.refused("no_files"))
+            return
+        r["status"] = "dispatched"
+        Caller.send(tx, s.scoped[name], r["file"], "file", request=key)  # kept: what was asked
+
+    @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("file"))
+    def file_answered(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.requests[call["request"]].update(status="done", out=m.out)
 
     @transition(moves={"requests": [("accepted", "deriving"), ("accepted", "ready")]},
                 when=lambda g: g.owns(g.state.r) and first(g, "accepted", *STARTS) is not None)

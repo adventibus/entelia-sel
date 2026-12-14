@@ -204,6 +204,12 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     """I1 and effect correspondence: the dispatch is the call for ``k`` carrying the accepted
     request, to an Agent whose environment is an end to this session's registry ``R``."""
     calls = [c for c in x["calls"] if c.get("request") == k]
+    if r["op"] == "file":  # the User API's files: one call, exactly the admitted one, through the
+        # session's own scoped Workspace end (so the Workspace's scope bounds it)
+        ends = [e for n, e in sorted(x["scoped"].items()) if (x["descs"].get(n) or {}).get("kind") == "workspace"]
+        if len(calls) != 1 or calls[0]["req"] != r.get("file") or calls[0]["via"] not in ends[:1]:
+            return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted file request to the session's workspace"]
+        return []
     wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
     if len(calls) != 1 or calls[0]["req"] != wanted:
         return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
