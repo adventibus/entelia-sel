@@ -415,3 +415,43 @@ def test_a_command_that_outlives_its_activation_writes_nothing_back(storage, req
         rt.exec(rid, ["sh", "-c", "echo stale >> notes/a.txt; echo new > notes/b.txt"], "", attached)
     assert rd("notes/a.txt") == "a\n" and rd("notes/b.txt") is None  # nothing written back
     assert (rt.work(rid) / "notes" / "b.txt").read_text() == "new\n"  # kept in the runtime
+
+
+@pytest.mark.parametrize("runtime", DRIVERS)
+def test_a_command_that_prints_without_end_keeps_only_its_tail(runtime, store, tmp_path):
+    """Directive finding #10: a command's output is read as it comes and only its last 8 KB are
+    kept, in the answer and in the Worker's memory, however much it prints (here about 200 MB)."""
+    import resource
+    rt = runtime({"storage": {"r": str(store)}, "sandbox_root": str(tmp_path / "sbx"), "sandbox_timeout_s": 60})
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    out = rt.run(["sh", "-c", "yes 0123456789abcdef0123456789abcdef | head -c 200000000; echo; echo the-end"],
+                 {"resource": "r", "prefix": "/scope", "mode": "r"})
+    assert out["exit"] == 0, out["stderr"]
+    assert len(out["stdout"]) <= 8192 and out["stdout"].endswith("the-end\n")
+    grown_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+    assert grown_kb < 50_000, grown_kb  # nowhere near the 200 MB printed
+
+
+def test_finished_runs_beyond_the_kept_number_lose_their_directory(store, tmp_path):
+    """Directive finding #10: a runtime keeps the directories of its last ``RUNS_KEPT`` finished
+    runs only; older answered runs are removed when another starts, so a long-lived runtime's
+    files stay bounded. A run still going is never removed."""
+    import time
+    rt = LocalRuntime({"storage": {"r": str(store)}, "sandbox_root": str(tmp_path / "sbx")})
+    rt.RUNS_KEPT = 2
+    attached = {"resource": "r", "prefix": "/scope", "mode": "r"}
+    rid = "rt-" + os.urandom(4).hex()
+    rt.ensure(rid, attached)
+    runs = [f"run-{i:016x}" for i in range(4)]
+    assert rt.launch(rid, "run-00000000000000ff", ["sleep", "30"], "", attached)  # still going
+    for r in runs:
+        assert rt.launch(rid, r, ["true"], "", attached)
+        until = time.monotonic() + 10
+        while rt.poll(rid, r, attached).get("status") == "running" and time.monotonic() < until:
+            time.sleep(0.05)
+        assert rt.poll(rid, r, attached)["status"] == "exited"
+    assert rt.launch(rid, "run-0000000000000010", ["true"], "", attached)
+    kept = sorted(p.name for p in (rt._home(rid) / "runs").iterdir())
+    assert kept == ["run-0000000000000002", "run-0000000000000003", "run-0000000000000010", "run-00000000000000ff"], kept
+    assert rt.poll(rid, "run-0000000000000000", attached) == {"status": "unknown"}
+    rt.cancel(rid, "run-00000000000000ff")

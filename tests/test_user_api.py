@@ -6,6 +6,7 @@ is committed in the session's request record and read from it."""
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 from fixtures.pdf import document
@@ -178,7 +179,9 @@ def test_stream_ids_are_a_sequence_and_a_reader_behind_the_buffer_is_told_the_ga
     from entelia_session import gateway as gw
     from entelia_std import credentials, stream
     g = object.__new__(gw.Gateway)
+    import time
     g.cfg, g.streams, g.stream_seq, g.stream_known, g.stream_cv = {}, {}, {}, {}, threading.Condition()
+    g.stream_last, g.stream_swept = {}, time.monotonic()
     g.STREAM_KEEP = 5
     reads = []
     sid = "abcdef12"
@@ -197,3 +200,62 @@ def test_stream_ids_are_a_sequence_and_a_reader_behind_the_buffer_is_told_the_ga
     assert [e["id"] for e in behind[1:]] == [7, 8, 9, 10, 11]
     assert g.stream_events("alice", sid, 12, 0) == []  # nothing new yet: an empty wait, not a gap
     assert g.stream_events("bob", sid, 0, 0) is None
+
+
+def test_the_gateway_bounds_request_bodies_and_requests_at_once():
+    import httpx
+    """Directive finding #10: a body over ``max_body_bytes`` is refused 413 without being read; a
+    request over ``max_concurrent_requests`` at once is answered 503 ``busy`` at once."""
+    import threading
+    from entelia_session import gateway as gw
+    g = object.__new__(gw.Gateway)
+    g.max_body, g.slots = 1024, threading.BoundedSemaphore(2)
+    g.route = lambda method, path, bearer, body: (200, {"echo": len(json.dumps(body))})
+    http = g.server(port=0)
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{http.server_address[1]}/v1/anything"
+    try:
+        assert httpx.post(url, json={"x": "a" * 100}).status_code == 200
+        r = httpx.post(url, content=b"{" + b" " * 4096 + b"}", headers={"Content-Type": "application/json"})
+        assert r.status_code == 413 and r.json() == {"error": "too_large", "max_body_bytes": 1024}
+        assert g.slots.acquire() and g.slots.acquire()  # every slot taken by requests under way
+        r = httpx.post(url, json={})
+        assert r.status_code == 503 and r.json() == {"error": "busy"} and r.headers["Retry-After"] == "1"
+        g.slots.release()
+        g.slots.release()
+        assert httpx.post(url, json={}).status_code == 200
+    finally:
+        http.shutdown()
+
+
+def test_idle_streams_are_dropped_and_an_ended_sessions_numbers_are_never_reused(monkeypatch):
+    """Directive finding #10: the gateway's stream state is bounded by the recently active
+    sessions. An idle live session keeps its sequence (its next delta goes on from it, a reader
+    behind is told the gap); an ended one loses everything, as it can post nothing again."""
+    import threading
+    import time
+    from entelia_session import gateway as gw
+    from entelia_std import credentials, stream
+    g = object.__new__(gw.Gateway)
+    g.cfg, g.streams, g.stream_seq, g.stream_known, g.stream_cv = {}, {}, {}, {}, threading.Condition()
+    g.stream_last, g.stream_swept = {}, 0.0
+    g.STREAM_IDLE_S, g.STREAM_SWEEP_S, g.STREAM_RECHECK_S = 0.0, 0.0, 0.0
+    live = {"aaaaaaaa", "bbbbbbbb"}
+    monkeypatch.setattr(gw.Gateway, "session_exists", lambda self, sid: sid in live)
+    monkeypatch.setattr(gw.Gateway, "session_state", lambda self, s, p: {})
+    monkeypatch.setattr(credentials, "secret", lambda name, cfg=None: "k" * 32)
+
+    def post(sid, n):
+        ref = f"stream:{sid}"
+        return g.stream_post(stream.credential("k" * 32, ref), {"ref": ref, "turn": 0, "n": n, "delta": "d"})
+    for n in range(3):
+        assert post("aaaaaaaa", n) == (202, {}) and post("bbbbbbbb", n) == (202, {})
+    live.discard("bbbbbbbb")  # b ended
+    time.sleep(0.01)
+    g.stream_sweep()
+    assert g.streams == {} and g.stream_last == {}
+    assert g.stream_seq == {"aaaaaaaa": 3}  # the live one keeps its sequence, the ended one is gone
+    assert post("aaaaaaaa", 3) == (202, {})
+    assert [e["id"] for e in g.stream_events("alice", "aaaaaaaa", 3, 0)] == [3]
+    assert g.stream_events("alice", "aaaaaaaa", 0, 0)[0]["gap"] == {"from": 0, "to": 3}
+    assert post("bbbbbbbb", 3) == (404, {"error": "unknown_session"})

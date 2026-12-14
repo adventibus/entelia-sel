@@ -36,6 +36,7 @@ from typing import Any
 
 from entelia_std import runtime as activation
 
+from . import bounded
 from .attachment import NotAttachable, filesystem_source, materialize, refresh, write_back
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -69,18 +70,14 @@ class LocalRuntime:
 
     def _spawn(self, work: str, argv: list[str], rel: str) -> dict:
         command, cwd = self.command(work, argv, rel)
-        try:
-            p = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 env=ENV, start_new_session=True)
+        try:  # the output read as it comes, its tail kept (finding #10)
+            code, out, err = bounded.run(command, self.timeout_s, cwd=cwd, env=ENV, start_new_session=True,
+                                         on_timeout=lambda p: os.killpg(p.pid, signal.SIGKILL))  # the whole group
         except OSError as e:
             return _out(-1, "", str(e))
-        try:
-            out, err = p.communicate(timeout=self.timeout_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)  # the whole process group, not only its leader
-            out, err = p.communicate()
+        if code is None:
             return _out(-1, out, err + f"\nkilled after {self.timeout_s}s")
-        return _out(p.returncode, out, err)
+        return _out(code, out, err)
 
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         """One-shot: a throwaway copy, nothing written back. ``NotAttachable`` before running."""
@@ -162,6 +159,16 @@ class LocalRuntime:
     def launch_command(self, rid: str, run: str, argv: list[str], rel: str) -> tuple[list[str], str | None]:
         return self.command(str(self.work(rid)), argv, rel)
 
+    RUNS_KEPT = 256  # finished runs whose directory is kept (finding #10: runtime files bounded)
+
+    def _prune_runs(self, runs: Path) -> None:
+        """The oldest finished runs (``result.json`` written: answered) beyond ``RUNS_KEPT`` lose
+        their directory; a poll of one then answers ``unknown``. A removed run is never started
+        again: its id would come only from repeating an old intent, which H_NR 2 and 4 exclude."""
+        done = sorted((d for d in runs.iterdir() if (d / "result.json").exists()), key=lambda d: d.stat().st_mtime)
+        for d in done[:-self.RUNS_KEPT] if len(done) > self.RUNS_KEPT else []:
+            shutil.rmtree(d, ignore_errors=True)
+
     def launch(self, rid: str, run: str, argv: list[str], rel: str, attached: dict) -> bool:
         """Start ``run`` in the runtime, detached, after pulling the storage's changes in; True if
         started here, False if it was already (idempotent by run id). ``NotAttachable`` before
@@ -173,6 +180,7 @@ class LocalRuntime:
             raise NotAttachable(f"not a directory of the scope: {rel!r}")
         d = self._run_dir(rid, run)
         d.parent.mkdir(exist_ok=True)
+        self._prune_runs(d.parent)
         try:
             d.mkdir()
         except FileExistsError:
@@ -224,7 +232,8 @@ class LocalRuntime:
         if not (d / "exit").exists() and not cancelled:
             return {"status": "lost"}
         code = int((d / "exit").read_text()) if (d / "exit").exists() else -9
-        out = _out(code, (d / "stdout").read_text(errors="replace"), (d / "stderr").read_text(errors="replace"))
+        text = lambda n: (d / n).read_text(errors="replace") if (d / n).exists() else ""  # noqa: E731
+        out = _out(code, text("stdout"), text("stderr"))
         home = self._home(rid)
         activation.activation_live()  # as in exec: no write-back once the activation has ended
         try:
@@ -354,12 +363,12 @@ class ContainerRuntime(LocalRuntime):
 
     def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
         limit = str(max(1, int(self.timeout_s)))
-        try:
-            r = subprocess.run([self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "timeout", "-s", "KILL", limit,
-                                *argv], capture_output=True, text=True, timeout=self.timeout_s + 30, check=False)
-        except (OSError, subprocess.TimeoutExpired) as e:
+        try:  # the output read as it comes, its tail kept (finding #10)
+            code, out, err = bounded.run([self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "timeout", "-s",
+                                          "KILL", limit, *argv], self.timeout_s + 30)
+        except OSError as e:
             return _out(-1, "", str(e))
-        return _out(r.returncode, r.stdout, r.stderr)
+        return _out(-1, out, err + "\nthe container runtime did not answer") if code is None else _out(code, out, err)
 
     def stop(self, rid: str) -> None:
         self._cli("rm", "-f", self.name(rid))

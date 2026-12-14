@@ -12,24 +12,27 @@ import os
 import subprocess
 import sys
 
+from entelia_sandbox import bounded
+
 
 def main() -> None:
     run_dir, timeout, sep, *command = sys.argv[1:]
     assert sep == "--" and command
-    with open(os.path.join(run_dir, "stdout"), "wb") as out, open(os.path.join(run_dir, "stderr"), "wb") as err:
-        try:
-            p = subprocess.Popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
-        except OSError as e:
-            err.write(str(e).encode())
-            code = -1
-        else:
-            try:
-                code = p.wait(timeout=float(timeout))
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-                err.write(f"\nkilled after {timeout}s".encode())
-                code = -1
+    # the output is read as it comes and only its tail is written (finding #10): a command that
+    # prints without end fills neither the host's disk nor the waiter's memory. The files exist
+    # from the start, empty, for a run cancelled before it ends.
+    for name in ("stdout", "stderr"):
+        open(os.path.join(run_dir, name), "w").close()
+    try:
+        exit_code, out, err = bounded.run(command, float(timeout), stdin=subprocess.DEVNULL)
+    except OSError as e:
+        exit_code, out, err = -1, "", str(e)
+    if exit_code is None:
+        exit_code, err = -1, err + f"\nkilled after {timeout}s"
+    code = exit_code
+    for name, text in (("stdout", out), ("stderr", err)):
+        with open(os.path.join(run_dir, name), "w") as f:
+            f.write(text)
     tmp = os.path.join(run_dir, "exit.part")
     with open(tmp, "w") as f:
         f.write(str(code))

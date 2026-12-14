@@ -53,7 +53,12 @@ class Gateway:
         self.streams: dict[str, list[dict]] = {}  # session → its last deltas, in memory only (never stored)
         self.stream_seq: dict[str, int] = {}  # session → the next delta's sequence number (never reused)
         self.stream_known: dict[str, float] = {}  # session → when its existence was last read from the Engine
+        self.stream_last: dict[str, float] = {}  # session → when its last delta came
+        self.stream_swept = time.monotonic()
         self.stream_cv = threading.Condition()
+        # finding #10: bounded requests (body size, how many at once)
+        self.max_body = int(cfg.get("max_body_bytes", 1 << 20))
+        self.slots = threading.BoundedSemaphore(int(cfg.get("max_concurrent_requests", 64)))
 
     # ---- identity ------------------------------------------------------------------------------
 
@@ -219,6 +224,31 @@ class Gateway:
 
     STREAM_KEEP = 2000  # deltas kept per session (older ones dropped: a reader behind them is told)
     STREAM_RECHECK_S = 5.0  # how long a session's existence, read for a delta, is taken as known
+    STREAM_IDLE_S = 600.0  # a session without a delta this long loses its buffered deltas
+    STREAM_SWEEP_S = 60.0  # how often idle sessions are looked for
+
+    def session_exists(self, sid: str) -> bool:
+        got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
+        return got is not None and got[1] is not None and got[1][0] == "std.session" and got[1][1].get("session") == sid
+
+    def stream_sweep(self) -> None:
+        """Finding #10: the stream state stays bounded by the live, recently active sessions. An idle
+        session's buffered deltas go: a reader behind them is told the gap, as for any dropped
+        delta. An ended session's sequence goes too. It can post no delta any more, so its numbers
+        are never reused."""
+        now = time.monotonic()
+        if now - self.stream_swept < self.STREAM_SWEEP_S:
+            return
+        self.stream_swept = now
+        with self.stream_cv:
+            idle = [sid for sid, t in self.stream_last.items() if now - t > self.STREAM_IDLE_S]
+        for sid in idle:
+            ended = not self.session_exists(sid)
+            with self.stream_cv:
+                if now - self.stream_last.get(sid, now) <= self.STREAM_IDLE_S:
+                    continue  # a delta came meanwhile
+                for m in (self.streams, self.stream_known, self.stream_last, *((self.stream_seq,) if ended else ())):
+                    m.pop(sid, None)
 
     def stream_post(self, bearer: str | None, body: dict) -> tuple[int, dict]:
         """A Model Worker's delta: its credential is the HMAC of the reference under ``stream_key``,
@@ -228,10 +258,10 @@ class Gateway:
         sid = stream.session_of(ref)
         if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
             return 401, {"error": "unauthorized"}
+        self.stream_sweep()
         if time.monotonic() - self.stream_known.get(sid, -1e9) > self.STREAM_RECHECK_S:
             # the session read from the Engine at most every few seconds, not at every delta
-            got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
-            if got is None or got[1] is None or got[1][0] != "std.session" or got[1][1].get("session") != sid:
+            if not self.session_exists(sid):
                 return 404, {"error": "unknown_session"}
             self.stream_known[sid] = time.monotonic()
         event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
@@ -240,6 +270,7 @@ class Gateway:
             self.stream_seq[sid] = seq + 1
             events = self.streams.setdefault(sid, [])
             events.append({"id": seq, **event, "committed": False})
+            self.stream_last[sid] = time.monotonic()
             del events[:-self.STREAM_KEEP]
             self.stream_cv.notify_all()
         return 202, {}
@@ -293,8 +324,33 @@ class Gateway:
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _reply(self, status: int, out: dict, **headers: str) -> None:
+                raw = json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
             def _do(self, method: str) -> None:
-                n = int(self.headers.get("Content-Length") or 0)
+                if not gateway.slots.acquire(blocking=False):  # finding #10: at most so many at once
+                    self.close_connection = True
+                    return self._reply(503, {"error": "busy"}, **{"Retry-After": "1"})
+                try:
+                    self._serve(method)
+                finally:
+                    gateway.slots.release()
+
+            def _serve(self, method: str) -> None:
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                if n < 0 or n > gateway.max_body:  # never read: the connection is closed
+                    self.close_connection = True
+                    return self._reply(413, {"error": "too_large", "max_body_bytes": gateway.max_body})
                 try:
                     body = json.loads(self.rfile.read(n) or b"{}")
                 except ValueError:
