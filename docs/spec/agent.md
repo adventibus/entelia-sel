@@ -286,6 +286,35 @@ operations (C9).
   the allowed entries. That is an architecture decision (who may create it, its name in `R`,
   its cleanup), to be approved before it is built. Until then the child can look up any name in
   `R`, but cannot get credentials for services outside `allow`.
+- **The child's own registry (construction, approved 2026-12-14; being built).**
+  - **Made by the parent.** The parent spawns `R_c`, a `std.registry`, in the start commit, the
+    same way U spawns `R` (session.py):
+    - its table `D` holds, for each service the child may use, a new end the parent makes from its
+      own end to that service (`dup`, then transferred to `R_c`): `model`, and each MCP service
+      named by `allow` (every one held, when `allow` is absent);
+    - its descriptions are the parent's for those names;
+    - its admin end is the spawn end the parent keeps;
+    - its environment is `Self`: it forwards nothing upstream.
+    - `R_c` is spawned by a member of the session, so it is a member (SEL19), and so is every end
+      it holds (SEL-21).
+  - **The child's environment** is a new end to `R_c`, `dup` across the parent's spawn end
+    (C6.1). The child's member notices go to `R_c`; SEL-12 holds with `parent(child) = R_c`. Its
+    `list` is complete over `R_c`'s table (SEL8 D1), and that table is only what it may use, so
+    `lookup` of any other name is `not_found`.
+  - **Ending.** When the child's channel is reclaimed (or the start failed after the spawn), the
+    parent writes `stop` through its admin end. `R_c` then:
+    - waits until it has no member and no work;
+    - returns every end it holds to the peer of that end (`xfer e e`, as an Agent's Ending does),
+      so each service closes its returned channel;
+    - returns its spawn end, and terminates.
+    The parent closes the returned spawn channel.
+  - **Acceptance:**
+    - the child's listing names exactly the allowed services;
+    - its lookup of `workspace` (it already holds the narrowed end), of `agents` or of any other
+      name is `not_found`;
+    - its Auth end is restricted as above;
+    - after the child ends, `R_c` is gone and no channel is left with both ends at one executor;
+    - the session checkers (SEL19, SEL-21, member records) pass in a deployment.
 - **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing →
   the tool result, and the child (already made) is told to `close`. Stop: running subagents get
   `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are
