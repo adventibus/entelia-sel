@@ -124,3 +124,24 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     assert forged.status_code == 401
     [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
     assert a["stream"] == f"stream:{sid}"
+
+
+def test_administration_is_apart_from_the_user_api(deployment):
+    """production.md D: administration is apart from users. The Admin User is reached only through
+    its own alias on the External API with its own credential; the gateway has no administration
+    route, and no user credential reaches the Admin, through the gateway or directly."""
+    import base64
+    import json
+
+    import httpx
+    d = deployment
+    call = {"op": "call", "key": "u-admin", "to": "root", "req": {"op": "grantAdmin"}}
+    raw = base64.b64encode(json.dumps(call).encode()).decode()
+    for token in (ALICE, BOB, "tok-carol"):
+        assert httpx.post(f"{d.server.url}/v1/external/admin/inputs", json={"input": raw},
+                          headers={"Authorization": f"Bearer {token}"}).status_code in (401, 403)
+        assert httpx.get(f"{d.server.url}/v1/external/admin/data", headers={"Authorization": f"Bearer {token}"}).status_code in (401, 403)
+        for path in ("/v1/admin", "/v1/external/admin/inputs", "/v1/sessions/admin/requests"):
+            assert d.call("POST", path, token, {"key": "k", "op": "grantAdmin"})[0] in (401, 403, 404)
+    results = httpx.get(f"{d.server.url}/v1/external/admin/data", headers={"Authorization": f"Bearer {d.admin_token}"})
+    assert results.status_code == 200 and "u-admin" not in results.text  # nothing of the users' attempts
