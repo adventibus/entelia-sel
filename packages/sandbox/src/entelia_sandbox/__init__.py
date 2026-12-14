@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
 from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, handle, transition
@@ -44,6 +45,23 @@ class SandboxState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "runtime")
 
 
+RUNS = {"run", "start", "poll", "cancel"}
+RUN_ID = re.compile(r"^run-[0-9a-f]{16}$")
+
+
+def run_id(job: dict) -> str:
+    """An asynchronous run's name, from its call: the same on every Worker and every retry."""
+    return "run-" + hashlib.sha256(json.dumps([job["via"], job["key"]], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _unobserved(s: SandboxState) -> dict | None:
+    """A done run whose answer says what it found of the runtime, not yet in its history."""
+    seen = set(s.runtime.get("seen", [])) if s.runtime else set()
+    return next((e for e in s.record if e["st"] == "done" and e["req"].get("op") in ("run", "start") and e["key"] not in seen
+                 and isinstance(e.get("out"), dict) and e["out"].get("ok", {}).get("runtime") in ("created", "recreated")),
+                None)
+
+
 class Sandbox(ToolService):
     """Command execution for one authority scope (SEL12), non-repeatable: intent with the right,
     invocation in a later commit under it (H_NR).
@@ -63,8 +81,9 @@ class Sandbox(ToolService):
     type = "std.sandbox"
     State = SandboxState
     EFFECT = "nonrepeatable"
-    OPS = {"run": "invoke", "dispose": "invoke", "bind": "local", "status": "local"}
-    PREPARE = ("run", "dispose")
+    OPS = {"run": "invoke", "start": "invoke", "poll": "invoke", "cancel": "invoke", "dispose": "invoke",
+           "bind": "local", "status": "local"}
+    PREPARE = ("run", "start", "poll", "cancel", "dispose")
     fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Invalid)
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
@@ -106,13 +125,17 @@ class Sandbox(ToolService):
         job["status"] = "ready"
 
     @transition(moves={"work": [("accepted", "attaching"), ("accepted", ABSENT)]},
-                when=lambda g: first(g, "accepted", {"run"}) is not None)
+                when=lambda g: first(g, "accepted", RUNS) is not None)
     def attach(self, tx: Any) -> None:
-        job, s = first(tx, "accepted", {"run"}), tx.state
+        job, s = first(tx, "accepted", RUNS), tx.state
         req = job["req"]
         argv, where = req.get("argv"), req.get("dir")
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
-                or not (where is None or isinstance(where, str)):
+        if req["op"] in ("poll", "cancel"):
+            bad = not isinstance(req.get("run"), str) or not RUN_ID.match(req["run"])
+        else:
+            bad = not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
+                or not (where is None or isinstance(where, str))
+        if bad:
             s.work.remove(job)
             return self.answer(tx, job, P.refused("bad_request"))
         if s.ws is None or not tx.owns(s.ws) or s.runtime is None:
@@ -153,11 +176,43 @@ class Sandbox(ToolService):
                 return P.refused("out_of_scope")
             rel = where[len(attached["prefix"]):].strip("/")
         rt, rid = resolve(s.driver), s.runtime["id"]
+        op = job["req"]["op"]
         try:
-            rt.ensure(rid, attached)
+            if op == "poll":  # an asynchronous run's state; once ended, its answer (written back)
+                got = rt.poll(rid, job["req"]["run"], attached)
+                if got.get("synced", True) is None and attached.get("mode") == "rw":
+                    return P.UNCERTAIN
+                return P.ok(got)
+            if op == "cancel":  # it may have had effects: a cancelled run is never "not run"
+                return P.ok({"cancelled": rt.cancel(rid, job["req"]["run"])})
+        except NotAttachable:
+            return P.refused("not_attachable")
+        try:
+            created = rt.ensure(rid, attached)
+            if op == "start":
+                run = run_id(job)
+                rt.launch(rid, run, job["req"]["argv"], rel, attached)
+                found = "reused" if not created else "recreated" if s.runtime.get("provisioned") else "created"
+                return P.ok({"run": run, "runtime": found})
             out = rt.exec(rid, job["req"]["argv"], rel, attached, tag=[job["via"], job["key"]])
         except NotAttachable:  # refused before anything ran
             return P.refused("not_attachable")
         if out.get("synced") is None and attached.get("mode") == "rw":
             return P.UNCERTAIN  # it ran; its effect on the Workspace is unknown
-        return P.ok(out)
+        # what the run found (§2.2 Recovery): a runtime made before it and gone since is recreated
+        # from the Workspace; the observation is committed by ``observed`` from this answer
+        found = "reused" if not created else "recreated" if s.runtime.get("provisioned") else "created"
+        return P.ok({**out, "runtime": found})
+
+    @transition(when=lambda g: g.state.runtime is not None and _unobserved(g.state) is not None)
+    def observed(self, tx: Any) -> None:
+        """The runtime's history, from the runs' answers: ``provisioned`` once a run created it;
+        each run that found it gone and recreated it is recorded in ``lost`` (lost, then ready
+        again: the files outside the Workspace are gone, the Workspace's are back)."""
+        s = tx.state
+        e = _unobserved(s)
+        found = e["out"]["ok"]["runtime"]
+        rt = {**s.runtime, "provisioned": True, "seen": [*s.runtime.get("seen", []), e["key"]]}
+        if found == "recreated":
+            rt["lost"] = [*rt.get("lost", []), e["key"]]
+        s.runtime = rt

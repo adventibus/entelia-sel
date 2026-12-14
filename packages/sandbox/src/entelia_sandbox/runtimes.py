@@ -22,11 +22,13 @@ The Worker's ``sandbox_root`` holds the runtimes' directories (security.md §5).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -138,6 +140,101 @@ class LocalRuntime:
     def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
         return self._spawn(str(self.work(rid)), argv, rel)
 
+    # -- asynchronous runs (start, poll, cancel) --------------------------------------------------
+
+    def _run_dir(self, rid: str, run: str) -> Path:
+        if not isinstance(run, str) or not ID.match(run):
+            raise NotAttachable(f"not a run id: {run!r}")
+        return self._home(rid) / "runs" / run
+
+    def launch_command(self, rid: str, run: str, argv: list[str], rel: str) -> tuple[list[str], str | None]:
+        return self.command(str(self.work(rid)), argv, rel)
+
+    def launch(self, rid: str, run: str, argv: list[str], rel: str, attached: dict) -> bool:
+        """Start ``run`` in the runtime, detached, after pulling the storage's changes in; True if
+        started here, False if it was already (idempotent by run id). ``NotAttachable`` before
+        anything runs."""
+        home = self._home(rid)
+        if not (home / "ready").exists():
+            raise NotAttachable(f"no runtime {rid!r} here")
+        if rel and (rel.startswith("/") or ".." in rel.split("/")):
+            raise NotAttachable(f"not a directory of the scope: {rel!r}")
+        d = self._run_dir(rid, run)
+        d.parent.mkdir(exist_ok=True)
+        try:
+            d.mkdir()
+        except FileExistsError:
+            return False
+        refresh(self.cfg, attached, str(home / "work"), str(home / "manifest.json"), self.max_bytes)
+        (home / "work" / rel).mkdir(parents=True, exist_ok=True)
+        self.prepare(home / "work")
+        command, cwd = self.launch_command(rid, run, argv, rel)
+        limit = str(float(self.cfg.get("sandbox_async_timeout_s", 3600)))
+        p = subprocess.Popen([sys.executable, "-m", "entelia_sandbox.waiter", str(d), limit, "--", *command], cwd=cwd,
+                             env={**ENV, "PYTHONPATH": os.pathsep.join(sys.path)}, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (d / "pid").write_text(str(p.pid))
+        return True
+
+    def _alive(self, d: Path) -> bool:
+        try:
+            pid = int((d / "pid").read_text())
+        except (OSError, ValueError):
+            return False
+        try:  # the launching Worker's own child: reaped here, else it stays a zombie that looks alive
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return False
+        except ChildProcessError:  # another Worker's (or one before a replacement): not ours to reap
+            pass
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return not (d / "exit").exists()
+
+    def poll(self, rid: str, run: str, attached: dict) -> dict:
+        """``{status: running}``; or the run's end, written back once (``rw``):
+        ``{status: exited | cancelled, exit, stdout, stderr, synced, conflicts}``; ``{status: lost}``
+        when its waiter is gone without an exit (the host restarted): its effects are unknown."""
+        d = self._run_dir(rid, run)
+        if not d.exists():
+            return {"status": "unknown"}
+        if (d / "result.json").exists():
+            return json.loads((d / "result.json").read_text())
+        if self._alive(d):
+            return {"status": "running"}
+        cancelled = (d / "cancelled").exists()
+        if not (d / "exit").exists() and not cancelled:
+            return {"status": "lost"}
+        code = int((d / "exit").read_text()) if (d / "exit").exists() else -9
+        out = _out(code, (d / "stdout").read_text(errors="replace"), (d / "stderr").read_text(errors="replace"))
+        home = self._home(rid)
+        try:
+            synced = write_back(self.cfg, attached, str(home / "work"), str(home / "manifest.json"))
+        except NotAttachable as e:
+            return {"status": "cancelled" if cancelled else "exited", **out, "synced": None, "sync_error": str(e)}
+        result = {"status": "cancelled" if cancelled else "exited", **out, "conflicts": synced["conflicts"],
+                  "synced": {"written": synced["written"], "deleted": synced["deleted"]}}
+        tmp = d / "result.part"
+        tmp.write_text(json.dumps(result))
+        os.replace(tmp, d / "result.json")
+        return result
+
+    def cancel(self, rid: str, run: str) -> bool:
+        """Stop ``run``: True if it was running (it may have had effects), False if it had ended."""
+        d = self._run_dir(rid, run)
+        if not d.exists() or not self._alive(d):
+            return False
+        (d / "cancelled").write_text("")
+        self.kill_run(rid, run, d)
+        return True
+
+    def kill_run(self, rid: str, run: str, d: Path) -> None:
+        try:
+            os.killpg(int((d / "pid").read_text()), signal.SIGKILL)  # the waiter's whole session
+        except (OSError, ValueError):
+            pass
+
     def dispose(self, rid: str) -> bool:
         home = self._home(rid)
         if not home.exists():
@@ -236,6 +333,17 @@ class ContainerRuntime(LocalRuntime):
 
     def stop(self, rid: str) -> None:
         self._cli("rm", "-f", self.name(rid))
+
+    def launch_command(self, rid: str, run: str, argv: list[str], rel: str) -> tuple[list[str], str | None]:
+        # its own process group inside the container, its leader's pid in the container's /tmp (not
+        # in /work: that is written back), so a cancel can reach it there
+        limit = str(max(1, int(float(self.cfg.get("sandbox_async_timeout_s", 3600)))))
+        return [self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "setsid", "sh", "-c",
+                f'echo $$ > /tmp/entelia-run-{run}; exec timeout -s KILL {limit} "$@"', "sh", *argv], None
+
+    def kill_run(self, rid: str, run: str, d: Path) -> None:
+        self._cli("exec", self.name(rid), "sh", "-c", f"kill -KILL -$(cat /tmp/entelia-run-{run})")
+        super().kill_run(rid, run, d)
 
 
 DRIVERS = {

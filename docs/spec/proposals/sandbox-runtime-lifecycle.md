@@ -97,15 +97,31 @@ Physical access stays apart from logical authority:
   runs are refused `disposed`.
 - **A failed write-back** of an `rw` run is answered `uncertain`.
 
+- **Asynchronous runs** (`start`, `poll`, `cancel`, all non-repeatable through the same attach
+  and H_NR path as `run`):
+  - `start` launches the command under a detached waiter and answers its run id at once (from
+    the call's key, so the same on every Worker; idempotent).
+  - `poll` answers `running`, or the end: `exited` or `cancelled`, written back once and kept.
+    It answers `lost` when the waiter is gone without an exit.
+  - `cancel` kills the run's process group (inside the container for `container`); the run is
+    then answered `cancelled` with what it did, never as not run.
+  - Tested on every driver (`test_an_asynchronous_run_is_observed_written_back_and_cancelled`).
+  - In a deployment, a run is cancelled while it runs, and another outlives its tools Worker
+    and is polled to its end by the replacement.
+- **Recovery recorded.** A run's answer says what it found of the runtime (`created`,
+  `reused`, `recreated`). The transition `observed` commits `provisioned` and each loss in
+  `runtime.lost`. In a deployment, the tools Worker is killed with its runtime destroyed; the
+  replacement recreates it from the Workspace, and the loss is committed.
+
 ### 5.2 Open
 
-- **Cancellation of a running command.** A run blocks its activation, so a `cancel` cannot be
-  read while it runs. Runs must become asynchronous first: start, then observe. Until then the
-  only bound is the time limit.
+- **The Agent does not cancel a started run when its turn is stopped.** Cancellation is the
+  model's tool (`sandbox__cancel`), not yet part of the Agent's Stop.
+- **Waiter liveness** is by pid; a pid reused after a host restart could be read as running.
+  The run's start time should be recorded with the pid.
 - **Disposal at session end.** No session end exists yet. Deployment tests remove their own
   runtimes.
-- **Recovery** after a Worker replacement in a deployment, with the runtime destroyed in between.
-  `ensure` re-creates it from the Workspace, but `lost` is not yet recorded.
 - **The `pod` driver.**
 - **A runtime on another host than its Worker.** The runtime root is the Worker's local disk, so a
-  replacement Worker on another host does not see it and re-creates it from the Workspace.
+  replacement Worker on another host does not see it: it recreates the runtime (now recorded
+  `lost`), and a started run there is `unknown` to it.

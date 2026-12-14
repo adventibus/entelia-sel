@@ -15,6 +15,20 @@ programs:
             Run a command (argv, no shell) in an isolated sandbox over your workspace; `dir` is the
             working directory, an absolute workspace path. Nonrepeatable: an uncertain run is not retried.
           input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
+        start:
+          description: >-
+            Start a long command (argv, no shell) in the background over your workspace; answers its `run`
+            id at once. Follow it with poll; stop it with cancel. Nonrepeatable.
+          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
+        poll:
+          description: >-
+            The state of a started run: `running`, or its end (`exited` or `cancelled`, with exit, stdout,
+            stderr; its changes written back to your workspace), or `lost` (its effects are unknown).
+          input_schema: {type: object, required: [run], properties: {run: {type: string}}}
+        cancel:
+          description: >-
+            Stop a started run. A cancelled run may have had effects: poll it for what it left.
+          input_schema: {type: object, required: [run], properties: {run: {type: string}}}
 provides: [sandbox/v1]
 requires: [workspace/v1]
 permissions: [execution]  # requested, not granted

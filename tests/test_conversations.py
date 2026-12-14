@@ -252,3 +252,55 @@ def test_a_replaced_tools_worker_reaches_the_same_bucket_resource(deployment):
     commits = [json.loads(line)["send"]["body"] for line in (d.server.dir / "recorded.jsonl").read_text().splitlines()
                if json.loads(line).get("send", {}).get("path") == "/v1/engine/commit"]
     assert any(c["worker"] == "tools-2" and c["steps"] for c in commits)  # the second Worker served
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_runtime_lost_with_its_worker_is_recreated_and_recorded(deployment):
+    """C3 recovery (sandbox-runtime-lifecycle.md §2.2): the tools Worker is killed and the session's
+    runtime destroyed with it (as on another host); the replacement Worker reaches the runtime by
+    its committed id, finds it gone, recreates it from the Workspace, and the Sandbox commits the
+    loss (``lost``: the run that found it). Files written back are there again; nothing else is."""
+    import shutil
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
+    assert say("m1", "sh echo kept > kept.txt; echo done") == "done"
+    sandbox = lambda: next(x for _, t, x, *_ in d.states() if t == "std.sandbox" and x.get("runtime"))  # noqa: E731
+    until(lambda: sandbox()["runtime"].get("provisioned"), 30, "the runtime provisioned")
+    rid = sandbox()["runtime"]["id"]
+    assert not sandbox()["runtime"].get("lost")
+    d.kill_worker("tools-1")
+    shutil.rmtree(d.dir / "sandboxes" / rid)
+    d.start_worker("tools-2", "tools")
+    assert say("m2", "sh cat kept.txt") == "kept"  # the Workspace's copy, materialized again
+    until(lambda: len(sandbox()["runtime"].get("lost", [])) == 1, 30, "the loss committed")
+    assert sandbox()["runtime"]["id"] == rid
+    assert say("m3", "sh cat kept.txt") == "kept"
+    assert len(sandbox()["runtime"]["lost"]) == 1  # reused since
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_an_asynchronous_run_is_started_cancelled_and_observed_across_a_worker_replacement(deployment):
+    """C3 (sandbox-runtime-lifecycle.md §2.2): a long command is started and answered at once; it is
+    cancelled while it runs and then observed ``cancelled`` with what it did written back. Another
+    started run outlives its tools Worker: the replacement polls it to its end."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    say = lambda key, text: json.loads(post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"])  # noqa: E731
+    started = say("m1", "bg echo begun > begun.txt; sleep 60; echo never > never.txt")
+    run = started["ok"]["run"]
+    until(lambda: any((d.dir / "sandboxes").glob("*/work/begun.txt")), 30, "the run started")  # in its runtime
+    assert say("m2", f"cancel {run}") == {"ok": {"cancelled": True}}
+    ended = until(lambda: (g := say(f"q{time.monotonic_ns()}", f"poll {run}"))["ok"]["status"] != "running" and g, 30, "its end")
+    assert ended["ok"]["status"] == "cancelled", ended
+    assert (d.dir / "ws" / "users" / "alice" / "begun.txt").read_text() == "begun\n"  # written back
+    assert not (d.dir / "ws" / "users" / "alice" / "never.txt").exists()
+
+    second = say("m3", "bg sleep 3; echo after > after.txt")["ok"]["run"]
+    d.kill_worker("tools-1")
+    d.start_worker("tools-2", "tools")
+    done = until(lambda: (g := say(f"r{time.monotonic_ns()}", f"poll {second}"))["ok"]["status"] != "running" and g, 60, "the run's end")
+    assert done["ok"]["status"] == "exited" and done["ok"]["exit"] == 0, done
+    assert (d.dir / "ws" / "users" / "alice" / "after.txt").read_text() == "after\n"

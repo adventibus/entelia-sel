@@ -3,6 +3,8 @@ it plays the Model through the inference contract, calling the Agent's ``use`` t
 
 from __future__ import annotations
 
+import json
+
 import posixpath
 import re
 
@@ -99,6 +101,14 @@ def chat(request: dict) -> dict:
         if got is None:
             return use("mcp__word_stats", {"text": text[len("mcp "):]}, request)
         return result(" ".join(got["ok"]["content"]) if "ok" in got else f"refused: {got}")
+    for word, op, field in (("bg ", "sandbox__start", "argv"), ("poll ", "sandbox__poll", "run"),
+                            ("cancel ", "sandbox__cancel", "run")):  # asynchronous runs: the answer as JSON
+        if text.startswith(word):
+            got = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
+            if got is None:
+                arg = text[len(word):]
+                return use(op, {field: ["sh", "-c", arg] if field == "argv" else arg}, request)
+            return result(json.dumps(got, sort_keys=True))
     if text.startswith("sh "):  # one command in the session's sandbox; answers its stdout
         ran = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if ran is None:

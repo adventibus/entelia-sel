@@ -22,6 +22,18 @@ class SandboxBackend(Protocol):
     def dispose(self, rid: str) -> bool:
         ...
 
+    def launch(self, rid: str, run: str, argv: list[str], rel: str, attached: dict) -> bool:
+        """Start ``run`` detached (idempotent by run id); ``NotAttachable`` before anything runs."""
+        ...
+
+    def poll(self, rid: str, run: str, attached: dict) -> dict:
+        """``{status: running | exited | cancelled | lost | unknown, …}``; an ended run written back once."""
+        ...
+
+    def cancel(self, rid: str, run: str) -> bool:
+        """True if ``run`` was running and is stopped now."""
+        ...
+
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         """One-shot, nothing kept: ``{exit, stdout, stderr}``."""
         ...

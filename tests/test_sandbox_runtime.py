@@ -186,3 +186,43 @@ def test_a_runaway_command_is_killed_with_its_children(tmp_path):
     out = rt.exec("rt-runaway1", ["sh", "-c", "sleep 30 & sleep 30"], "", attached)
     assert out["exit"] == -1 and "killed" in out["stderr"]
     rt.dispose("rt-runaway1")
+
+
+@pytest.mark.parametrize("runtime", DRIVERS)
+def test_an_asynchronous_run_is_observed_written_back_and_cancelled(runtime, request, tmp_path):
+    """C3 (sandbox-runtime-lifecycle.md §2.2): ``launch`` starts a run detached and is idempotent by
+    run id; ``poll`` answers running, then its end, written back once; ``cancel`` stops a running
+    command (its process group, the container's too), which is then answered ``cancelled`` with
+    what it had done, never as not run."""
+    import time
+    cfg, attached, rd, wr = _scope("filesystem", request, tmp_path)
+    rt = runtime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    poll = lambda run: rt.poll(rid, run, attached)  # noqa: E731
+    try:
+        rt.ensure(rid, attached)
+        assert rt.launch(rid, "run-0000000000000001", ["sh", "-c", "sleep 1; echo made > out.txt; echo hi"], "", attached)
+        assert not rt.launch(rid, "run-0000000000000001", ["sh", "-c", "echo twice > twice.txt"], "", attached)
+        assert poll("run-0000000000000001")["status"] == "running"
+        deadline = time.monotonic() + 30
+        while (got := poll("run-0000000000000001"))["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert got["status"] == "exited" and got["exit"] == 0 and got["stdout"].strip() == "hi", got
+        assert got["synced"]["written"] == ["out.txt"] and rd("out.txt") == "made\n"
+        assert poll("run-0000000000000001") == got and rd("twice.txt") is None  # once
+        rt.launch(rid, "run-0000000000000002", ["sh", "-c", "echo started > s.txt; sleep 30; echo never > n.txt"], "", attached)
+        deadline = time.monotonic() + 30
+        while not (rt.work(rid) / "s.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert rt.cancel(rid, "run-0000000000000002") is True
+        deadline = time.monotonic() + 30
+        while (got := poll("run-0000000000000002"))["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert got["status"] == "cancelled", got
+        assert rd("s.txt") == "started\n"  # what it did before is written back
+        time.sleep(1)
+        assert not (rt.work(rid) / "n.txt").exists()
+        assert rt.cancel(rid, "run-0000000000000002") is False  # it has ended
+        assert poll("run-0000000000000099") == {"status": "unknown"}
+    finally:
+        rt.dispose(rid)
