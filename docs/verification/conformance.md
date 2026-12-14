@@ -116,6 +116,19 @@ it, the next right answers the intent `uncertain`. A right whose renewals have b
 nothing, so a lease the Engine has expired, and the executor offered to another Worker, does not
 start an invocation.
 
+**Effects after the start (directive finding #3).** A Sandbox command can outlive its activation
+by its whole run time. Its write-back to the shared storage is the last external effect, so the
+activation is checked again right before it (`runtimes.exec` and `poll`). If the activation has
+ended:
+- the changes stay in the runtime's own copy, and this Worker, which may already be replaced,
+  writes nothing to the storage;
+- the call is `uncertain` and never repeated
+  (`test_a_command_that_outlives_its_activation_writes_nothing_back`, filesystem and S3).
+
+A later command in the same runtime writes the kept changes back under its own live activation,
+and lists them in its `synced` answer. The window left is the time between that check and the
+conditional writes (finding #1), not the command's run time.
+
 **Not covered by the margin.** A Worker suspended (or its host paused) between the margin check
 and the start, for longer than the margin, starts the invocation under a lease the Engine may have
 expired. The margin narrows the window to the time between the check and the start; H_NR item 3

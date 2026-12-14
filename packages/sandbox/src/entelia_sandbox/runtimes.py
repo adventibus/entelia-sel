@@ -34,6 +34,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from entelia_std import runtime as activation
+
 from .attachment import NotAttachable, filesystem_source, materialize, refresh, write_back
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -133,6 +135,11 @@ class LocalRuntime:
         (home / "work" / rel).mkdir(parents=True, exist_ok=True)
         self.prepare(home / "work")
         out = self.run_in(rid, argv, rel, tag)
+        # finding #3 (H_NR 3): a command can outlive its activation (a lease expired or a right
+        # revoked while it ran). Its changes then stay in the runtime and are not written to the
+        # shared storage by this Worker, which may already have been replaced: ActivationOver
+        # makes the call uncertain, never repeated.
+        activation.activation_live()
         try:
             synced = write_back(self.cfg, attached, str(home / "work"), manifest)
         except NotAttachable as e:  # the command ran; its effect on the storage is unknown
@@ -219,6 +226,7 @@ class LocalRuntime:
         code = int((d / "exit").read_text()) if (d / "exit").exists() else -9
         out = _out(code, (d / "stdout").read_text(errors="replace"), (d / "stderr").read_text(errors="replace"))
         home = self._home(rid)
+        activation.activation_live()  # as in exec: no write-back once the activation has ended
         try:
             synced = write_back(self.cfg, attached, str(home / "work"), str(home / "manifest.json"))
         except NotAttachable as e:

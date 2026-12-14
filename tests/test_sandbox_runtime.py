@@ -385,3 +385,33 @@ def test_a_container_of_another_deployment_with_the_same_runtime_id_is_never_tak
         rt.stop(rid)
     finally:
         subprocess.run(["docker", "rm", "-f", stale], capture_output=True)
+
+
+@pytest.mark.parametrize("storage", ["filesystem", "s3"])
+def test_a_command_that_outlives_its_activation_writes_nothing_back(storage, request, tmp_path, monkeypatch):
+    """Directive finding #3 (stale Workers, H_NR 3): the activation ends while a command runs (a
+    lease expired, a right revoked). The command's changes stay in the runtime; nothing reaches
+    the shared storage from this Worker, and the call ends ActivationOver (made uncertain by the
+    Tool, never repeated)."""
+    from entelia_std import runtime as activation
+    cfg, attached, rd, wr = _scope(storage, request, tmp_path)
+    wr("notes/a.txt", "a\n")
+    rt = LocalRuntime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    assert rt.ensure(rid, attached) is True
+
+    class Activation:
+        ended = False
+    act = Activation()
+    monkeypatch.setattr(activation, "current", lambda: act)
+    real = rt.run_in
+
+    def run_then_end(*a, **k):
+        out = real(*a, **k)
+        act.ended = True  # the lease ran out while the command ran
+        return out
+    monkeypatch.setattr(rt, "run_in", run_then_end)
+    with pytest.raises(activation.ActivationOver):
+        rt.exec(rid, ["sh", "-c", "echo stale >> notes/a.txt; echo new > notes/b.txt"], "", attached)
+    assert rd("notes/a.txt") == "a\n" and rd("notes/b.txt") is None  # nothing written back
+    assert (rt.work(rid) / "notes" / "b.txt").read_text() == "new\n"  # kept in the runtime
