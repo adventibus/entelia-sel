@@ -46,7 +46,7 @@ SESSION = ["session:task", "session:respond", "session:open", "session:message",
            "session:end"]
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
-              "use:acme", "use:agents", "credential:mcp", *SESSION, "session:delegate"],
+              "use:acme", "use:docs", "use:agents", "credential:mcp", *SESSION, "session:delegate"],  # docs: test_extensibility
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
     "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
 }, "tenants": {  # a delegation stays inside a tenant (C5); erin's grants come only from hers
@@ -86,10 +86,14 @@ class Deployment:
             return {**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"}
         if self.envs is not None:  # the package's own environment; the tests' fixtures only from here
             env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
-            known = [str(c) for c in sorted((self.envs.parent / "catalog").iterdir())]  # metadata only (A4)
-            return {**env, "PYTHONPATH": str(HERE),
-                    "ENTELIA_CATALOG": os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])}
+            return {**env, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": self.catalogs()}
         return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
+
+    def catalogs(self) -> str:
+        """Every package known by its metadata only: acme's, and with artifacts every package's
+        (its manifest and descriptors from its wheel, A4)."""
+        known = [str(c) for c in sorted((self.envs.parent / "catalog").iterdir())] if self.envs is not None else []
+        return os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])
 
     def python(self, pool: str) -> str:
         if self.envs is not None and pool in self.pools and pool not in POOLS:
@@ -403,7 +407,7 @@ def deployment(request, start_server, tmp_path: Path):
         spec.update(marker.args[1] if len(marker.args) > 1 else {})
     # the operator compiles the definition where every package it names is known, the third party's
     # by its metadata (its manifest's description and operations go into the registered descriptions)
-    known, os.environ["ENTELIA_CATALOG"] = os.environ.get("ENTELIA_CATALOG"), str(catalog)
+    known, os.environ["ENTELIA_CATALOG"] = os.environ.get("ENTELIA_CATALOG"), dep.catalogs()
     try:
         plan = load(definition, spec)
     finally:

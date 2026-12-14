@@ -108,7 +108,8 @@ def test_every_package_runs_from_its_own_environment_installed_from_wheels(deplo
     task uses all of them. Each Worker's packages are imported from its environment, never from
     this repository, and an environment holds no other standard package."""
     d = deployment
-    assert sorted(d.pools) == ["agent", "auth", "control", "interaction", "mcp", "model", "sandbox", "workspace"]
+    standard = ["agent", "auth", "control", "interaction", "mcp", "model", "sandbox", "workspace"]
+    assert set(standard) <= set(d.pools), d.pools  # and any independent package added (``artifacts.py add``)
     assert d.pools["control"] == ["entelia/core", "entelia/session"]  # std.sessions has no descriptor
     sid = d.session(ALICE)
     d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
@@ -120,14 +121,14 @@ def test_every_package_runs_from_its_own_environment_installed_from_wheels(deplo
         pool = name.rsplit("-", 1)[0]
         exe = os.readlink(f"/proc/{proc.pid}/exe")
         assert exe.startswith(str(d.envs / pool)) or os.path.realpath(d.envs / pool / "bin" / "python") == exe, (name, exe)
-        mine = [p.split("/")[1] for p in d.pools[pool]]
+        mine = [p.replace("/", "_") for p in d.pools[pool]]  # entelia/core: entelia_core
         code = subprocess.run([str(d.envs / pool / "bin" / "python"), "-I", "-c",
                                "import importlib; print(*[importlib.import_module(m).__file__ for m in %r])"
-                               % ([f"entelia_{m}" for m in mine] + ["entelia_std", "entelia"])],
+                               % (mine + ["entelia_std", "entelia"])],
                               capture_output=True, text=True, check=True).stdout.split()
         assert len(code) == len(mine) + 2 and all(path.startswith(str(d.envs / pool)) for path in code), code
-        others = [p.split("/")[1] for q, ps in d.pools.items() if q != pool for p in ps]
+        others = [p.replace("/", "_") for q, ps in d.pools.items() if q != pool for p in ps]
         leaked = subprocess.run([str(d.envs / pool / "bin" / "python"), "-I", "-c",
-                                 "import importlib.util as u; print([p for p in %r if u.find_spec('entelia_' + p)])" % others],
+                                 "import importlib.util as u; print([p for p in %r if u.find_spec(p)])" % others],
                                 capture_output=True, text=True, check=True).stdout.strip()
         assert leaked == "[]", (pool, leaked)

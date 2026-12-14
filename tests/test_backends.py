@@ -120,3 +120,30 @@ def test_storage_follows_no_link_even_inside_the_scope(tmp_path):
         with pytest.raises(OutOfScope):
             op()
     assert (tmp_path / "users" / "alice" / "a.txt").read_text() == "a"
+
+
+@pytest.mark.parametrize("backend", ["filesystem", "s3"])
+def test_a_workspace_keeps_any_bytes_and_answers_them_as_base64(backend, tmp_path, request):
+    """Binary files (a PDF, an image) through the Workspace: ``write``/``read`` with ``encoding:
+    base64``; a text read of a file that is not UTF-8 is not_found, never mangled text; an exclusive
+    create of the same bytes is a retry."""
+    import base64
+
+    from entelia_workspace import Workspace
+    if backend == "s3":
+        from fixtures.minio import s3_storage
+        store = s3_storage(request.getfixturevalue("minio")["url"], root="bytes")
+    else:
+        (tmp_path / "u" / "users" / "alice").mkdir(parents=True)
+        store = LocalStorage({"storage": {"users": str(tmp_path / "u")}})
+    data = bytes(range(256)) * 4
+    b64 = base64.b64encode(data).decode()
+    op = lambda req: Workspace.operate(store, "users", "/users/alice", "rw", req["path"], req)  # noqa: E731
+    assert "ok" in op({"op": "write", "path": "/users/alice/x.bin", "encoding": "base64", "data": b64})
+    assert op({"op": "read", "path": "/users/alice/x.bin", "encoding": "base64"}) == {"ok": {"data": b64}}
+    assert op({"op": "read", "path": "/users/alice/x.bin"}) == {"refused": "not_found"}
+    assert op({"op": "write", "path": "/users/alice/y.bin", "encoding": "base64", "data": "%%%"}) == {"refused": "bad_request"}
+    created = {"op": "write", "path": "/users/alice/z.bin", "encoding": "base64", "data": b64, "exclusive": True}
+    assert "ok" in op(created) and "ok" in op(created)  # a retry of the same bytes
+    assert op({**created, "data": base64.b64encode(b"other").decode()}) == {"refused": "exists"}
+    assert store.read_bytes("users", "/users/alice", "/users/alice/z.bin") == data

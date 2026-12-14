@@ -4,6 +4,7 @@ connects to it."""
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 from entelia import ABSENT, transition
@@ -84,6 +85,9 @@ class Workspace(ToolService):
     @staticmethod
     def operate(store: StorageBackend, resource: str, prefix: str, mode: str, path: str, req: dict) -> dict:
         op = req["op"]
+        if op == "read" and req.get("encoding") == "base64":  # any file, its bytes
+            data = store.read_bytes(resource, prefix, path)
+            return P.ok({"data": base64.b64encode(data).decode()}) if data is not None else P.refused("not_found")
         if op == "read":
             text = store.read(resource, prefix, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
@@ -96,10 +100,20 @@ class Workspace(ToolService):
             return P.refused("read_only")
         if op == "delete":
             return P.ok({"deleted": store.delete(resource, prefix, path)})
-        text = req.get("text")
-        if not isinstance(text, str):
+        text = req.get("text") if req.get("encoding") != "base64" else _decoded(req.get("data"))
+        if not isinstance(text, (str, bytes)):
             return P.refused("bad_request")
         if req.get("exclusive") is True:  # immutable: created once, never replaced (a retry is ok)
             return P.ok() if store.create(resource, prefix, path, text) else P.refused("exists")
         store.write(resource, prefix, path, text)
         return P.ok()
+
+
+def _decoded(data: object) -> bytes | None:
+    """A base64 ``data`` field's bytes; None if it is not valid base64."""
+    if not isinstance(data, str):
+        return None
+    try:
+        return base64.b64decode(data, validate=True)
+    except ValueError:
+        return None

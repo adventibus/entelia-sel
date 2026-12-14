@@ -5,6 +5,7 @@
     python scripts/artifacts.py install <out>
     python scripts/artifacts.py catalog <out>
     python scripts/artifacts.py all     <out> [--sdk …]
+    python scripts/artifacts.py add     <out> <project>
 
 - ``build``: a wheel for the Entelia SDK, for ``entelia-std`` and for every package in
   ``packages/``, into ``<out>/wheels``.
@@ -21,6 +22,9 @@
   descriptors, taken from its wheel), ``<out>/catalog/<package>``: a Worker that creates a type it
   does not host knows it from there (``ENTELIA_CATALOG``, A4).
 
+- ``add``: an independent package (a project of its own, e.g. ``examples/acme-pdf``) after
+  ``all``: its wheel, its lockfile, its environment and its catalog entry, the same way.
+
 A Worker runs from its environment and hosts exactly its packages (``<env>/bin/entelia-worker
 --packages entelia/<package>,…``; ``<out>/envs/<env>/packages.txt``).
 """
@@ -30,7 +34,11 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import tomllib
+import zipfile
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 EXTRAS = {"workspace": "s3", "sandbox": "s3"}  # the extras each package's environment has
@@ -82,29 +90,54 @@ def lock(out: Path) -> None:
 def install(out: Path) -> None:
     for name, ps in environments().items():
         env = out / "envs" / name
-        run("uv", "venv", "--quiet", "--python", PYTHON, str(env))
+        run("uv", "venv", "--quiet", "--clear", "--python", PYTHON, str(env))  # a new one, from the lockfile alone
         run("uv", "pip", "install", "--quiet", "--python", str(env / "bin" / "python"), "--require-hashes",
             "-r", str(out / "locks" / f"{name}.txt"))
         (env / "packages.txt").write_text("\n".join(f"entelia/{p}" for p in ps) + "\n")
 
 
+def extract(whl: Path, module: str, target: Path) -> str:
+    """A package's metadata from its wheel (its manifest and descriptors, none of its code) into
+    ``target``; the package's name."""
+    with zipfile.ZipFile(whl) as z:
+        prefix = f"{module}/"
+        for name in z.namelist():
+            rel = name[len(prefix):]
+            if name.startswith(prefix) and (rel == "entelia.yaml" or (rel.startswith("init/") and rel.endswith(".json"))):
+                (target / rel).parent.mkdir(parents=True, exist_ok=True)
+                (target / rel).write_bytes(z.read(name))
+    return yaml.safe_load((target / "entelia.yaml").read_text())["metadata"]["name"]
+
+
 def catalog(out: Path) -> None:
-    import zipfile
     for p in packages():
-        target = out / "catalog" / p
-        with zipfile.ZipFile(wheel(out, f"entelia-{p}")) as z:
-            prefix = f"entelia_{p}/"
-            for name in z.namelist():
-                rel = name[len(prefix):]
-                if name.startswith(prefix) and (rel == "entelia.yaml" or (rel.startswith("init/") and rel.endswith(".json"))):
-                    (target / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (target / rel).write_bytes(z.read(name))
+        extract(wheel(out, f"entelia-{p}"), f"entelia_{p}", out / "catalog" / p)
+
+
+def add(out: Path, project: Path) -> None:
+    """An independent package: built, locked, installed and catalogued as the standard ones are."""
+    dist = tomllib.loads((project / "pyproject.toml").read_text())["project"]["name"]
+    run("uv", "build", "--wheel", "--quiet", "--out-dir", str(out / "wheels"), str(project))
+    whl = wheel(out, dist)
+    (out / "locks").mkdir(parents=True, exist_ok=True)
+    req = out / "locks" / f"{dist}.in"
+    req.write_text("\n".join([f"entelia @ {wheel(out, 'entelia').as_uri()}",
+                              f"entelia-std @ {wheel(out, 'entelia-std').as_uri()}", f"{dist} @ {whl.as_uri()}"]) + "\n")
+    run("uv", "pip", "compile", "--quiet", "--generate-hashes", "--python-version", PYTHON,
+        "-o", str(out / "locks" / f"{dist}.txt"), str(req))
+    env = out / "envs" / dist
+    run("uv", "venv", "--quiet", "--clear", "--python", PYTHON, str(env))  # a new one, from the lockfile alone
+    run("uv", "pip", "install", "--quiet", "--python", str(env / "bin" / "python"), "--require-hashes",
+        "-r", str(out / "locks" / f"{dist}.txt"))
+    name = extract(whl, dist.replace("-", "_"), out / "catalog" / dist)
+    (env / "packages.txt").write_text(name + "\n")
 
 
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all"])
+    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add"])
     a.add_argument("out", type=Path)
+    a.add_argument("project", type=Path, nargs="?", help="add: the independent package's project")
     a.add_argument("--sdk", type=Path, default=ROOT.parent / "entelia" / "sdk" / "python")
     args = a.parse_args()
     out = args.out.resolve()
@@ -116,6 +149,8 @@ def main() -> None:
         install(out)
     if args.step in ("catalog", "all"):
         catalog(out)
+    if args.step == "add":
+        add(out, args.project.resolve())
 
 
 if __name__ == "__main__":

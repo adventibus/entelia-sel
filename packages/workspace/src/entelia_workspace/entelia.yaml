@@ -11,8 +11,8 @@ programs:
       kind: workspace
       operations:
         read:
-          description: Read a text file of the workspace.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
+          description: Read a text file of the workspace; with encoding base64, any file, as its bytes in data.
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, encoding: {type: string, enum: [base64]}}}
         list:
           description: List the names in a directory of the workspace.
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
@@ -20,8 +20,8 @@ programs:
           description: Whether a path is a file (with its size) or a directory.
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
         write:
-          description: Write a text file (replacing it; parent directories are made).
-          input_schema: {type: object, required: [path, text], properties: {path: {type: string, description: absolute path}, text: {type: string}}}
+          description: Write a text file (replacing it; parent directories are made); with encoding base64, the bytes in data.
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, text: {type: string}, encoding: {type: string, enum: [base64]}, data: {type: string}}}
         delete:
           description: Delete a file.
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}

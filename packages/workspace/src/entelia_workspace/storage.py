@@ -120,6 +120,13 @@ class LocalStorage:
             return None
 
     def read(self, resource: str, prefix: str, path: str) -> str | None:
+        data = self.read_bytes(resource, prefix, path)
+        try:
+            return data.decode() if data is not None else None
+        except UnicodeDecodeError:
+            return None
+
+    def read_bytes(self, resource: str, prefix: str, path: str) -> bytes | None:
         comps, name = self._split(prefix, path)
         with _Walk() as w:
             d = self._dir(w, resource, comps)
@@ -137,12 +144,10 @@ class LocalStorage:
                 os.close(fd)
                 return None
             with os.fdopen(fd, "rb") as f:
-                try:
-                    return f.read().decode()
-                except UnicodeDecodeError:
-                    return None
+                return f.read()
 
-    def _put(self, resource: str, prefix: str, path: str, text: str, exclusive: bool) -> bool:
+    def _put(self, resource: str, prefix: str, path: str, data: str | bytes, exclusive: bool) -> bool:
+        data = data.encode() if isinstance(data, str) else data
         comps, name = self._split(prefix, path)
         if name is None:
             raise OutOfScope(path)  # the scope itself is not a file
@@ -157,7 +162,7 @@ class LocalStorage:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
             try:
                 with os.fdopen(fd, "wb") as f:
-                    f.write(text.encode())
+                    f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
                 if exclusive:
@@ -176,15 +181,15 @@ class LocalStorage:
                 except FileNotFoundError:
                     pass
         if exclusive and not created:
-            return self.read(resource, prefix, path) == text
+            return self.read_bytes(resource, prefix, path) == data
         return created
 
-    def write(self, resource: str, prefix: str, path: str, text: str) -> None:
-        self._put(resource, prefix, path, text, exclusive=False)
+    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> None:
+        self._put(resource, prefix, path, data, exclusive=False)
 
-    def create(self, resource: str, prefix: str, path: str, text: str) -> bool:
-        """Atomic create-if-absent (backend.py): True if created, or if it already holds ``text``."""
-        return self._put(resource, prefix, path, text, exclusive=True)
+    def create(self, resource: str, prefix: str, path: str, data: str | bytes) -> bool:
+        """Atomic create-if-absent (backend.py): True if created, or if it already holds ``data``."""
+        return self._put(resource, prefix, path, data, exclusive=True)
 
     def list(self, resource: str, prefix: str, path: str) -> list[str]:
         pre, rest = _parts(prefix, path)

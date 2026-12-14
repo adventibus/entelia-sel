@@ -87,8 +87,15 @@ class S3Storage:
         code = getattr(e, "response", {}).get("Error", {}).get("Code")
         return code in ("NoSuchKey", "404", "NotFound")
 
-    @_guarded
     def read(self, resource: str, prefix: str, path: str) -> str | None:
+        body = self.read_bytes(resource, prefix, path)
+        try:
+            return body.decode() if body is not None else None
+        except UnicodeDecodeError:
+            return None
+
+    @_guarded
+    def read_bytes(self, resource: str, prefix: str, path: str) -> bytes | None:
         client, bucket, root = self._target(resource)
         key = self._key(root, _scoped(prefix, path))
         try:
@@ -97,35 +104,33 @@ class S3Storage:
             if self._missing(e):
                 return None
             raise
-        try:
-            return body.decode()
-        except UnicodeDecodeError:
-            return None
+        return body
 
     @_guarded
-    def write(self, resource: str, prefix: str, path: str, text: str) -> None:
+    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> None:
         client, bucket, root = self._target(resource)
         p = _scoped(prefix, path)
         if p == "/":
             raise OutOfScope(path)
-        client.put_object(Bucket=bucket, Key=self._key(root, p), Body=text.encode())
+        client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data.encode() if isinstance(data, str) else data)
 
     @_guarded
-    def create(self, resource: str, prefix: str, path: str, text: str) -> bool:
+    def create(self, resource: str, prefix: str, path: str, data: str | bytes) -> bool:
         """Atomic create-if-absent: a conditional PUT (``If-None-Match: *``); a name that exists
-        is a retry if it holds exactly ``text``."""
+        is a retry if it holds exactly ``data``."""
+        data = data.encode() if isinstance(data, str) else data
         client, bucket, root = self._target(resource)
         p = _scoped(prefix, path)
         if p == "/":
             raise OutOfScope(path)
         try:
-            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=text.encode(), IfNoneMatch="*")
+            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data, IfNoneMatch="*")
             return True
         except Exception as e:  # noqa: BLE001
             code = getattr(e, "response", {}).get("Error", {}).get("Code")
             if code not in ("PreconditionFailed", "412", "ConditionalRequestConflict"):
                 raise
-        return self.read(resource, prefix, path) == text
+        return self.read_bytes(resource, prefix, path) == data
 
     def _children(self, client: Any, bucket: str, key: str) -> list[str]:
         base = f"{key}/" if key else ""

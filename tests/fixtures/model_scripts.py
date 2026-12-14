@@ -89,6 +89,25 @@ def acme(request: dict) -> dict:
 SCRIPTS["acme"] = acme
 
 
+def pdf(request: dict) -> dict:
+    """``read <path>`` of a PDF: finds a tool for PDF documents by its description in the catalog
+    (a name it was never told), reads the file's bytes from the workspace, gives them to the tool
+    and answers the document's text."""
+    path = task_of(request).removeprefix("read ").strip()
+    found = [t["name"] for t in request.get("tools", []) if "PDF" in t.get("description", "")]
+    if not found:
+        return result("no tool reads PDF documents")
+    raw, text = last(request, "workspace__read"), last(request, found[0])
+    if raw is None:
+        return use("workspace__read", {"path": path, "encoding": "base64"}, request)
+    if text is None:
+        return use(found[0], {"data": raw["ok"]["data"]}, request) if "ok" in raw else result(f"refused: {raw}")
+    return result(f"{found[0]}: {text['ok']['pages']} pages: " + " / ".join(text["ok"]["text"]) if "ok" in text else f"refused: {text}")
+
+
+SCRIPTS["pdf"] = pdf
+
+
 def chat(request: dict) -> dict:
     """A conversation partner: ``read <path>`` reads the file and answers its first line; ``sh
     <command>`` runs it in the session's sandbox and answers its output; anything
