@@ -268,7 +268,9 @@ def answer(out: Any) -> dict:
     """The Model's answer read: ``{"calls": [...], "text"}`` to make, or ``{"end": text}`` that ends
     the turn. A refusal or an unusable answer ends the turn saying so, never a guessed action."""
     if not isinstance(out, dict) or not isinstance(out.get("ok"), dict):
-        return {"end": f"the model failed: {P.outcome(out) if isinstance(out, dict) and out else out}"}
+        why = out.get("refused") if isinstance(out, dict) and isinstance(out.get("refused"), str) else None
+        kind = P.outcome(out) if isinstance(out, dict) and out else out
+        return {"end": f"the model failed: {kind}" + (f" ({why})" if why else "")}
     r = out["ok"]
     if r.get("stop") == "refusal":
         return {"end": "the model declined"}

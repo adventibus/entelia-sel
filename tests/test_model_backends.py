@@ -206,3 +206,31 @@ def test_an_agent_provisions_its_own_model(deployment):
     assert len(used) == 1 and used[0]["model"] == "echo"  # the provisioned Model, not Root's
     [agent] = [x for _, t, x, _ in d.states() if t == "std.agent"]
     assert agent["model_source"]["mode"] == "provision" and "model" in agent["tools"]
+
+
+def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refused():
+    """Provider deviations seen with gpt-oss over OpenRouter: the complete arguments sent again in a
+    later chunk (the same object twice: one call); a second call at the same index with its own id
+    (a new call). Two different objects under one id are not guessed at."""
+    import json as J
+    from entelia_model.chat_completions import ChatCompletions
+
+    def sse(*deltas, finish="tool_calls"):
+        lines = [f"data: {J.dumps({'choices': [{'delta': {'tool_calls': d}}]})}" for d in deltas]
+        return lines + [f"data: {J.dumps({'choices': [{'delta': {}, 'finish_reason': finish}]})}", "data: [DONE]"]
+
+    args = '{"path": "/a"}'
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args[:5]}}],
+                                         [{"index": 0, "function": {"arguments": args[5:]}}],
+                                         [{"index": 0, "function": {"arguments": args}}]), lambda _: None)
+    [call] = got["choices"][0]["message"]["tool_calls"]
+    assert J.loads(call["function"]["arguments"]) == {"path": "/a"}
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args}}],
+                                         [{"index": 0, "id": "c2", "function": {"name": "read", "arguments": '{"path": "/b"}'}}]),
+                                     lambda _: None)
+    assert [(c["id"], J.loads(c["function"]["arguments"])) for c in got["choices"][0]["message"]["tool_calls"]] == \
+        [("c1", {"path": "/a"}), ("c2", {"path": "/b"})]
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args + '{"path": "/b"}'}}]),
+                                     lambda _: None)
+    with pytest.raises(ValueError):
+        J.loads(got["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])

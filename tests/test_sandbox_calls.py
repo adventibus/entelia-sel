@@ -54,6 +54,28 @@ def test_a_run_stays_within_the_bound_scope():
     assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
 
 
+def test_an_empty_dir_is_no_directory_given(monkeypatch):
+    """Models fill optional fields with ``""``: an empty ``dir`` runs at the root of the bound scope,
+    as an omitted one does (found by the reference deployment's scenario 8)."""
+    import entelia_sandbox
+    seen = []
+
+    class Runtime:
+        def ensure(self, rid, attached):
+            return False
+
+        def exec(self, rid, argv, rel, attached, tag=None):
+            seen.append(rel)
+            return {"exit": 0, "stdout": "", "stderr": "", "synced": True}
+    monkeypatch.setattr(entelia_sandbox, "resolve", lambda driver: Runtime())
+    s = SandboxState(ws=WS, runtime={"id": "sbx-1", "status": "bound"})
+    attached = {"resource": "x", "prefix": "/users/alice", "mode": "rw"}
+    for where in ("", None, "/users/alice"):
+        req = {"op": "run", "argv": ["true"], **({"dir": where} if where is not None else {})}
+        assert "ok" in Sandbox().invoke(s, {"via": VIA.to_json(), "key": 1, "req": req, "attached": attached})
+    assert seen == ["", "", ""]
+
+
 def test_the_runtime_identity_is_committed_at_bind_and_disposal_stops_runs():
     """sandbox-runtime-lifecycle.md: the runtime id is in the committed state from bind on (no
     external effect yet); status answers from it; after dispose, runs are refused ``disposed``."""

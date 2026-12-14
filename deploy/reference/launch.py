@@ -54,25 +54,58 @@ def until(test, timeout: float, what: str):
 
 class Reference:
     def __init__(self, path: Path) -> None:
+        self.config = path.resolve()
         self.base = path.parent.resolve()
         self.c = yaml.safe_load(path.read_text())
         self.dir = self.path(self.c["dir"])
         self.artifacts = self.path(self.c["artifacts"])
         self.ports = self.c["ports"]
         self.procs: dict[str, int] = {}
+        self.how: dict[str, dict] = {}  # how each process was started, to start it again (no secret values)
         self.containers: list[str] = []
+        if (self.dir / "pids.json").exists():
+            rec = json.loads((self.dir / "pids.json").read_text())
+            self.procs, self.how, self.containers = rec["procs"], rec.get("how", {}), rec["containers"]
 
     def path(self, p: str) -> Path:
         return (self.base / p).resolve()
 
     def record(self) -> None:
-        (self.dir / "pids.json").write_text(json.dumps({"procs": self.procs, "containers": self.containers}))
+        (self.dir / "pids.json").write_text(json.dumps({"procs": self.procs, "how": self.how, "containers": self.containers}))
 
-    def spawn(self, name: str, argv: list[str], env: dict | None = None, cwd: Path | None = None) -> None:
+    def spawn(self, name: str, argv: list[str], env: dict | None = None, cwd: Path | None = None,
+              secret_env: dict | None = None) -> None:
+        """Start ``name``: ``env`` adds plain values, ``secret_env`` maps variables to names in the
+        secrets file (read when started, never recorded). The configuration's own secret variables
+        are not passed on: a process gets only what it is given."""
+        self.how[name] = {"argv": argv, "env": env or {}, "cwd": str(cwd) if cwd else None, "secret_env": secret_env or {}}
+        held = set((self.c.get("secrets") or {}).values()) | {"VIRTUAL_ENV", "PYTHONPATH"}
+        full = {k: v for k, v in os.environ.items() if k not in held} | (env or {})
+        if secret_env:
+            values = json.loads((self.dir / "secrets.json").read_text())
+            full |= {var: values[name] for var, name in secret_env.items()}
         log = open(self.dir / "logs" / f"{name}.log", "ab")
-        p = subprocess.Popen(argv, stdout=log, stderr=log, env=env, cwd=cwd, start_new_session=True)
+        p = subprocess.Popen(argv, stdout=log, stderr=log, env=full, cwd=cwd, start_new_session=True)
         self.procs[name] = p.pid
         self.record()
+
+    def kill(self, name: str) -> None:
+        """Kill ``name`` at once (SIGKILL; a container: docker kill), as a crash would."""
+        if name in self.containers:
+            subprocess.run(["docker", "kill", name], capture_output=True)
+            return
+        try:
+            os.killpg(self.procs[name], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def start(self, name: str) -> None:
+        """Start ``name`` again as it was started (a container: docker start)."""
+        if name in self.containers:
+            subprocess.run(["docker", "start", name], check=True, capture_output=True)
+            return
+        h = self.how[name]
+        self.spawn(name, h["argv"], h["env"], Path(h["cwd"]) if h["cwd"] else None, h["secret_env"])
 
     def docker(self, name: str, args: list[str]) -> None:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
@@ -97,9 +130,9 @@ class Reference:
     def minio(self, s: dict) -> dict:
         data = self.dir / "minio"
         data.mkdir(exist_ok=True)
-        env = {**os.environ, "MINIO_ROOT_USER": s["minio-user"], "MINIO_ROOT_PASSWORD": s["minio-password"]}
         self.spawn("minio", [str(self.path(self.c["minio"])), "server", str(data), "--address",
-                             f"127.0.0.1:{self.ports['minio']}", "--console-address", "127.0.0.1:0"], env)
+                             f"127.0.0.1:{self.ports['minio']}", "--console-address", "127.0.0.1:0"],
+                   secret_env={"MINIO_ROOT_USER": "minio-user", "MINIO_ROOT_PASSWORD": "minio-password"})
         url = f"http://127.0.0.1:{self.ports['minio']}"
         until(lambda: httpx.get(f"{url}/minio/health/ready").status_code == 200, 60, "MinIO")
         import boto3
@@ -143,9 +176,7 @@ class Reference:
 
     def mcp(self, secrets_file: Path) -> dict:
         port = rnd.randbelow(10000) + 40000
-        py = self.artifacts / "envs" / "mcp" / "bin" / "python"
         self.spawn("mcp-http", [sys.executable, str(SEL / "tests" / "mcp_http_server.py"), str(secrets_file), str(port)])
-        del py
         until(lambda: httpx.post(f"http://127.0.0.1:{port}/mcp", json={}).status_code in (400, 401, 404, 405, 406), 60,
               "the MCP server")
         return {"tools": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
@@ -179,8 +210,8 @@ class Reference:
     def workers(self, cfg: Path, s: dict) -> None:
         token = self.dir / "engine" / "worker.token"
         catalog = os.pathsep.join(str(p) for p in sorted((self.artifacts / "catalog").iterdir()))
-        env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
-        env |= {"ENTELIA_CATALOG": catalog, "ENTELIA_S3_KEY": s["minio-user"], "ENTELIA_S3_SECRET": s["minio-password"]}
+        env = {"ENTELIA_CATALOG": catalog}
+        s3 = {"ENTELIA_S3_KEY": "minio-user", "ENTELIA_S3_SECRET": "minio-password"}
         for pool in self.c["pools"]:
             name = pool["env"]
             packages = (self.artifacts / "envs" / name / "packages.txt").read_text().split()
@@ -190,7 +221,7 @@ class Reference:
             py = self.artifacts / "envs" / name / "bin" / "python"
             self.spawn(f"worker-{name}", [str(py), "-m", "entelia.worker_cli", "--packages", ",".join(packages),
                                           f"http://127.0.0.1:{self.ports['engine']}", str(token), str(cfg), f"{name}-1"],
-                       env)
+                       env, secret_env=s3)
 
     def container_worker(self, name: str, packages: list[str], cfg: Path, token: Path, env: dict) -> None:
         """A Worker on another network host: a container that installs its environment from the
@@ -270,7 +301,7 @@ class Reference:
         (self.dir / "deployment.json").write_text(json.dumps({
             "engine": engine, "gateway": gateway, "admin_token_file": str(self.dir / "admin.token"),
             "issuer": issuer, "client_id": "entelia-gateway", "minio": s3["users"]["endpoint"],
-            "pools": [p["env"] for p in self.c["pools"]]}, indent=1))
+            "pools": [p["env"] for p in self.c["pools"]], "config": str(self.config)}, indent=1))
         print(json.dumps({"gateway": gateway, "engine": engine, "issuer": issuer}))
 
     def down(self) -> None:
@@ -299,10 +330,15 @@ POLICY = {"allow": {
 
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("cmd", choices=["up", "down"])
+    a.add_argument("cmd", choices=["up", "down", "kill", "start"])
     a.add_argument("config", type=Path)
+    a.add_argument("names", nargs="*", help="kill/start: process names (pids.json) or container names")
     args = a.parse_args()
     r = Reference(args.config)
+    if args.cmd in ("kill", "start"):
+        for n in args.names:
+            getattr(r, args.cmd)(n)
+        return
     if args.cmd == "down":
         r.down()
         return

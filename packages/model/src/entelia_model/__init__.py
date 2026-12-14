@@ -6,6 +6,8 @@ Worker serves executors on different backends."""
 
 from __future__ import annotations
 
+import logging
+
 from typing import Any, Protocol
 
 from entelia_std import protocol as P
@@ -65,11 +67,14 @@ class Model(ToolService):
         live = poster(req.get("stream")) if hasattr(backend, "infer_stream") else None
         try:
             out = backend.infer_stream(s.model, body, live.delta) if live else backend.infer(s.model, body)
-        except targets.BackendError:
+        except targets.BackendError as e:
+            logging.getLogger("entelia_model").warning("backend error (%s): %s", s.model, str(e)[:500])
             return P.refused("backend_error")
         finally:
             if live:
                 live.end()
         if not isinstance(out, dict) or out.get("stop") not in STOPS:
+            logging.getLogger("entelia_model").warning("unusable answer (%s): stop %r", s.model,
+                                                       out.get("stop") if isinstance(out, dict) else None)
             return P.refused("backend_error")
         return P.ok(out)

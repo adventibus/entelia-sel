@@ -168,7 +168,7 @@ class Sandbox(ToolService):
     def invoke(self, s: SandboxState, job: dict) -> dict:
         if job["req"]["op"] == "dispose":
             return P.ok({"disposed": resolve(s.driver).dispose(s.runtime["id"])})
-        attached, where = job.get("attached"), job["req"].get("dir")
+        attached, where = job.get("attached"), job["req"].get("dir") or None  # "" is no directory given
         rel = ""
         if where is not None:  # a directory of the bound scope
             where = S.norm(where)

@@ -14,6 +14,23 @@ from .targets import BackendError
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
 
+def _once(arguments: str) -> str:
+    """A call's streamed arguments as one JSON text. Some providers send the complete arguments
+    again in a later chunk; the same object twice is that object. Different objects at one index
+    are not one call: left as they are, they are refused as not an inference result."""
+    dec, objs, i = json.JSONDecoder(), [], 0
+    text = arguments.strip()
+    try:
+        while i < len(text):
+            obj, i = dec.raw_decode(text, i)
+            objs.append(obj)
+            while i < len(text) and text[i].isspace():
+                i += 1
+    except ValueError:
+        return arguments
+    return json.dumps(objs[0]) if len(objs) > 1 and all(o == objs[0] for o in objs) else arguments
+
+
 class ChatCompletions:
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any]) -> None:
         if not conn.get("endpoint"):
@@ -53,19 +70,29 @@ class ChatCompletions:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
-            choice = (json.loads(line[5:]).get("choices") or [{}])[0]
+            chunk = json.loads(line[5:])
+            if isinstance(chunk.get("error"), dict):  # an error sent in the stream (after a 200)
+                raise BackendError(f"the backend failed in the stream: {str(chunk['error'].get('message'))[:300]}")
+            choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str) and delta["content"]:
                 text.append(delta["content"])
                 on_delta(delta["content"])
             for c in delta.get("tool_calls") or []:
-                acc = calls.setdefault(c.get("index", 0), {"id": None, "function": {"name": "", "arguments": ""}})
+                at = calls.setdefault(c.get("index", 0), [])
+                if not at or (c.get("id") and at[-1]["id"] and c["id"] != at[-1]["id"]):
+                    at.append({"id": None, "function": {"name": "", "arguments": ""}})  # a new call: a new id at this index
+                acc = at[-1]
                 acc["id"] = c.get("id") or acc["id"]
                 f = c.get("function") or {}
                 acc["function"]["name"] += f.get("name") or ""
                 acc["function"]["arguments"] += f.get("arguments") or ""
             finish = choice.get("finish_reason") or finish
-        message = {"content": "".join(text), **({"tool_calls": [calls[k] for k in sorted(calls)]} if calls else {})}
+        for at in calls.values():
+            for acc in at:
+                acc["function"]["arguments"] = _once(acc["function"]["arguments"])
+        message = {"content": "".join(text),
+                   **({"tool_calls": [c for k in sorted(calls) for c in calls[k]]} if calls else {})}
         return {"choices": [{"message": message, "finish_reason": finish}]}
 
     def _infer(self, model: str, request: dict, on_delta: Callable[[str], None] | None) -> dict:

@@ -13,7 +13,7 @@ programs:
         run:
           description: >-
             Run a command (argv, no shell) in an isolated sandbox over your workspace; `dir` is the
-            working directory, an absolute workspace path. Nonrepeatable: an uncertain run is not retried.
+            working directory, an absolute workspace path (omitted or empty: the root of your workspace). Nonrepeatable: an uncertain run is not retried.
           input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
         start:
           description: >-
