@@ -1,14 +1,22 @@
 """The MCP client over stdio (H_MCP, SEL15). The server process gets a minimal environment — the
 server's own configured ``env`` and, for a call with a credential, ``MCP_TOKEN`` — never the
 Worker's (which may hold other services' secrets). The session follows the protocol's lifecycle:
-the ``initialize`` answer is read before anything else is sent. One process per session. A
-request sent whose response never comes raises ``Uncertain`` (backend.py)."""
+the ``initialize`` answer is read before anything else is sent.
+
+**Persistent sessions.** A Worker keeps one server process per server and credential (the
+credential is in its environment, so a process never serves another principal's call) and reuses
+it across calls; it is ended after ``mcp_session_idle_s`` unused (default 300), when it closes or
+fails, after a request whose response never came (``Uncertain``, backend.py: never reused), and
+when the Worker exits."""
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import json
 import selectors
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -18,36 +26,111 @@ PROTOCOL = "2025-06-18"
 BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
+class _Process:
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc, self.next_id, self.used, self.lock = proc, 1, time.monotonic(), threading.Lock()
+
+    def end(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
+
+
+_POOL: dict[tuple[str, str], _Process] = {}
+_POOL_LOCK = threading.Lock()
+
+
+def _end_all() -> None:
+    with _POOL_LOCK:
+        procs = list(_POOL.values())
+        _POOL.clear()
+    for p in procs:
+        p.end()
+
+
+atexit.register(_end_all)
+
+
 class StdioClient:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.servers = dict(cfg.get("mcp_servers") or {})
         self.timeout_s = float(cfg.get("mcp_timeout_s", 30))
+        self.idle_s = float(cfg.get("mcp_session_idle_s", 300))
+
+    def _open(self, conf: dict, secret: str | None, deadline: float) -> _Process | dict:
+        env = {**BASE_ENV, **(conf.get("env") or {}), **({"MCP_TOKEN": secret} if secret else {})}
+        proc = subprocess.Popen(conf["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, env=env)
+        init = self._call(proc, 0, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                                  "clientInfo": {"name": "entelia-mcp", "version": "0"}}, deadline)
+        if "result" not in init:
+            proc.kill()
+            proc.wait()
+            return init
+        self._send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return _Process(proc)
+
+    def _expire(self) -> None:
+        now = time.monotonic()
+        with _POOL_LOCK:
+            idle = [(k, p) for k, p in _POOL.items()
+                    if (now - p.used > self.idle_s or p.proc.poll() is not None) and not p.lock.locked()]
+            for k, _ in idle:
+                del _POOL[k]
+        for _, p in idle:
+            p.end()
 
     def session(self, server: str, requests: list[dict], secret: str | None) -> list[dict]:
         conf = self.servers.get(server)
         if not conf:
             return [{"error": {"message": f"no MCP server {server!r}"}} for _ in requests]
-        env = {**BASE_ENV, **(conf.get("env") or {}), **({"MCP_TOKEN": secret} if secret else {})}
-        proc = subprocess.Popen(conf["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, env=env)
+        self._expire()
+        key = (server, hashlib.sha256((secret or "").encode()).hexdigest())
         deadline = time.monotonic() + self.timeout_s
+        with _POOL_LOCK:
+            p = _POOL.get(key)
+            if p is not None and not p.lock.acquire(blocking=False):
+                p = None  # in use by another call: this one opens its own, not pooled
+                pooled = False
+            else:
+                pooled = True
+        if p is None:
+            opened = self._open(conf, secret, deadline)
+            if isinstance(opened, dict):
+                return [opened for _ in requests]
+            p = opened
+            p.lock.acquire()
+            if pooled:
+                with _POOL_LOCK:
+                    _POOL.setdefault(key, p)
+                    pooled = _POOL[key] is p
         try:
-            init = self._call(proc, 0, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                                      "clientInfo": {"name": "entelia-mcp", "version": "0"}},
-                              deadline)
-            if "result" not in init:
-                return [init for _ in requests]
-            self._send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
             out = []
-            for i, r in enumerate(requests):
-                m = self._call(proc, i + 1, r["method"], r.get("params", {}), deadline)
+            for r in requests:
+                m = self._call(p.proc, p.next_id, r["method"], r.get("params", {}), deadline)
+                p.next_id += 1
+                if m.get("error", {}).get("message") == "the server closed" and not m["error"].get("lost") \
+                        and not out:  # it ended between calls, before this was sent: open it again
+                    opened = self._open(conf, secret, deadline)
+                    if isinstance(opened, dict):
+                        return [opened for _ in requests]
+                    p.proc, p.next_id = opened.proc, 1
+                    m = self._call(p.proc, p.next_id, r["method"], r.get("params", {}), deadline)
+                    p.next_id += 1
                 if m.get("error", {}).get("lost"):  # sent, never answered: it may have run
                     raise Uncertain(f"{r['method']}: {m['error']['message']}")
                 out.append(m)
             return out
+        except Uncertain:
+            pooled = False
+            with _POOL_LOCK:
+                if _POOL.get(key) is p:
+                    del _POOL[key]
+            raise
         finally:
-            proc.kill()
-            proc.wait()
+            p.used = time.monotonic()
+            p.lock.release()
+            if not pooled:
+                p.end()
 
     @staticmethod
     def _send(proc: subprocess.Popen, message: dict) -> None:

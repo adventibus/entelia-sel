@@ -73,7 +73,7 @@ def test_tools_listed_and_called_over_http_with_the_calls_credential(server):
     [denied] = client.session("tools", [call], "wrong")
     assert denied["error"]["message"] == "unauthorized" and "resource_metadata" in denied["error"]["www_authenticate"]
     log = [json.loads(x) for x in (secrets.parent / "mcp.log").read_text().splitlines()]
-    assert log == [{"tool": "word_stats", "transport": "http", "key": "k-1"}]  # the denied call never ran
+    assert [(e["tool"], e["key"]) for e in log] == [("word_stats", "k-1")]  # the denied call never ran
 
 
 def test_the_program_answers_over_http(server, monkeypatch):
@@ -125,3 +125,75 @@ def test_unknown_servers_and_transports_are_unresolvable(tmp_path):
     with pytest.raises(Unresolvable):  # a connection secret this Worker cannot resolve
         connect("tools", {"mcp_servers": {"tools": {"transport": "http", "url": "http://x/mcp", "secret": "nope"}},
                           "resource_secrets_file": str(tmp_path / "none.json")} if (tmp_path / "none.json").write_text("{}") else {})
+
+
+
+def _call(key, text="a b"):
+    return {"method": "tools/call", "params": {"name": "word_stats", "arguments": {"text": text},
+                                               "_meta": {"idempotencyKey": key}}}
+
+
+def test_a_session_is_kept_per_credential_and_reopened_when_the_server_forgets_it(tmp_path):
+    """C4 persistent sessions: calls with one credential share one MCP session; another credential
+    never rides on it; a server restarted (its sessions gone: 404) is met by a new session, the
+    call sent once; an idle session is closed and a new one opened."""
+    import entelia_mcp.http as H
+    proc, url, secrets = start(tmp_path)
+    port = url.split(":")[2].split("/")[0]
+    token = json.loads(secrets.read_text())["mcp"]
+    client, _ = connect("tools", {**cfg(url, secrets), "mcp_session_idle_s": 2})
+    log = lambda: [json.loads(x) for x in (secrets.parent / "mcp.log").read_text().splitlines()]  # noqa: E731
+    try:
+        for k in ("k1", "k2", "k3"):
+            [r] = client.session("tools", [_call(k)], token)
+            assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert len({e["session"] for e in log()}) == 1 and log()[0]["session"]
+        [denied] = client.session("tools", [_call("k4")], "another-principals-token")
+        assert denied["error"]["message"] == "unauthorized"  # its own session, refused at the server
+        assert sum(k[0] == url for k in H._POOL) == 2
+        proc.kill()
+        proc.wait()
+        proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(secrets), port],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                httpx.get(url, timeout=0.5)
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        [r] = client.session("tools", [_call("k5")], token)  # 404 for the old session: a new one
+        assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert [e["key"] for e in log()] == ["k1", "k2", "k3", "k5"]  # k5 ran once
+        assert log()[-1]["session"] != log()[0]["session"]
+        time.sleep(2.5)
+        client.session("tools", [_call("k6")], token)
+        assert log()[-1]["session"] != log()[-2]["session"]  # the idle one was closed
+    finally:
+        H._close_all()
+        proc.kill()
+        proc.wait()
+
+
+def test_a_stdio_server_process_is_kept_per_credential(tmp_path):
+    import entelia_mcp.client as C
+    from entelia_mcp.client import StdioClient
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text(json.dumps({"mcp": "stdio-secret"}))
+    c = StdioClient({"mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(secrets)]}}})
+    log = lambda: [json.loads(x) for x in (tmp_path / "mcp.log").read_text().splitlines()]  # noqa: E731
+    try:
+        for k in ("k1", "k2"):
+            [r] = c.session("tools", [_call(k)], "stdio-secret")
+            assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert len({e["pid"] for e in log()}) == 1
+        [other] = c.session("tools", [_call("k3")], "wrong")
+        assert other["result"].get("isError")  # its own process, with its own (wrong) token
+        [p] = [p for k, p in C._POOL.items() if k[0] == "tools" and p.proc.poll() is None and
+               k[1] == __import__("hashlib").sha256(b"stdio-secret").hexdigest()]
+        p.proc.kill()
+        p.proc.wait()
+        [r] = c.session("tools", [_call("k4")], "stdio-secret")  # it ended between calls: a new one
+        assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert [e["key"] for e in log()] == ["k1", "k2", "k4"] and log()[-1]["pid"] != log()[0]["pid"]
+    finally:
+        C._end_all()

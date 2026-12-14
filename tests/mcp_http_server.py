@@ -148,11 +148,19 @@ async def app(scope, receive, send):
                         "headers": [(b"www-authenticate", f'Bearer resource_metadata="{ORIGIN}/.well-known/oauth-protected-resource/mcp"'.encode()),
                                     (b"content-type", b"application/json")]})
             return await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
-        with open(LOG, "a") as f:
-            f.write(json.dumps({"tool": msg["params"]["name"], "transport": "http",
-                                "key": msg["params"].get("_meta", {}).get("idempotencyKey")}) + "\n")
+        line = json.dumps({"tool": msg["params"]["name"], "transport": "http", "session": headers.get("mcp-session-id"),
+                           "key": msg["params"].get("_meta", {}).get("idempotencyKey")}) + "\n"
         if DROP:
+            with open(LOG, "a") as f:
+                f.write(line)
             raise ConnectionResetError("dropped after the call ran")
+        inner_send = send
+
+        async def send(event):  # logged when the MCP server took the call (a 404 session: not run)
+            if event["type"] == "http.response.start" and event["status"] == 200:
+                with open(LOG, "a") as f:
+                    f.write(line)
+            await inner_send(event)
 
     sent = False
 

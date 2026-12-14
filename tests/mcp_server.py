@@ -26,7 +26,7 @@ for line in sys.stdin:
             result = {"isError": True, "content": [{"type": "text", "text": "unauthorized"}]}
         else:
             with open(LOG, "a") as f:
-                f.write(json.dumps({"tool": m["params"]["name"],
+                f.write(json.dumps({"tool": m["params"]["name"], "pid": os.getpid(),
                                     "key": m["params"].get("_meta", {}).get("idempotencyKey")}) + "\n")
             text = m["params"]["arguments"].get("text", "")
             result = {"content": [{"type": "text", "text": f"words: {len(text.split())}"}]}

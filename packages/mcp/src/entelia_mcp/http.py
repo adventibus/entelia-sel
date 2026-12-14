@@ -1,15 +1,23 @@
 """The MCP client over Streamable HTTP (MCP 2025-06-18; production.md C4).
 
-One session per ``session()`` call:
+**Persistent sessions.** A Worker keeps one MCP session per server URL and credential (a
+session opened with one principal's token never carries another's call), and reuses it across
+calls:
 
-1. **``initialize``.** Its ``Mcp-Session-Id``, if the server gives one, goes on every later
-   request, with ``MCP-Protocol-Version``.
-2. **``notifications/initialized``.**
-3. **The requests**, each a POST. The response is a JSON body or an SSE stream, and the response
-   with the request's id is taken from either.
-4. **``DELETE``**, to end the session.
+1. **Opening.** ``initialize``; its ``Mcp-Session-Id``, if the server gives one, goes on every later
+   request, with ``MCP-Protocol-Version``; then ``notifications/initialized``.
+2. **The requests**, each a POST with an id unique in the session. The response is a JSON body
+   or an SSE stream, and the response with the request's id is taken from either.
+3. **A 404 for the session id** means the server has ended the session and did not process the
+   request (MCP lifecycle): the session is opened again and the request sent once more.
+4. **Closing**, with a ``DELETE``: after ``mcp_session_idle_s`` unused (default 300), after a
+   request whose outcome is unknown, and when the Worker exits.
 
-**Credentials.** A credential goes as ``Authorization: Bearer``. It is never logged.
+The session is the Worker's, never committed: a replacement Worker opens its own. Each call
+still carries its idempotency key.
+
+**Credentials.** A credential goes as ``Authorization: Bearer``. It is never logged; the pool is
+keyed by its digest.
 
 **Failures:**
 
@@ -21,7 +29,11 @@ One session per ``session()`` call:
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import json
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -44,14 +56,31 @@ def _sse_messages(text: str) -> list[dict]:
     return out
 
 
-class HttpClient:
-    def __init__(self, cfg: dict[str, Any], conf: dict[str, Any]) -> None:
-        self.url = conf["url"]
-        self.timeout_s = float(cfg.get("mcp_timeout_s", 30))
+def _answer(r: httpx.Response, id_: int) -> dict | None:
+    kind = r.headers.get("content-type", "")
+    try:
+        messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [r.json()]
+    except ValueError:
+        return None
+    return next((m for m in messages if isinstance(m, dict) and m.get("id") == id_), None)
 
-    def _post(self, http: httpx.Client, headers: dict, message: dict, sent_matters: bool) -> tuple[httpx.Response | None, dict | None]:
+
+class _Session:
+    """One open MCP session: its HTTP connection, headers and next request id."""
+
+    def __init__(self, url: str, timeout_s: float, secret: str | None) -> None:
+        self.url = url
+        self.http = httpx.Client(timeout=timeout_s, follow_redirects=False)
+        self.headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                        **({"Authorization": f"Bearer {secret}"} if secret else {})}
+        self.next_id = 1
+        self.used = time.monotonic()
+        self.lock = threading.Lock()
+        self.open = False
+
+    def post(self, message: dict, sent_matters: bool) -> tuple[httpx.Response | None, dict | None]:
         try:
-            r = http.post(self.url, json=message, headers=headers)
+            r = self.http.post(self.url, json=message, headers=self.headers)
         except httpx.ConnectError as e:  # nothing reached the server
             return None, {"error": {"message": f"cannot connect: {type(e).__name__}"}}
         except httpx.HTTPError as e:
@@ -63,48 +92,105 @@ class HttpClient:
                                  "www_authenticate": r.headers.get("www-authenticate", "")}}
         return r, None
 
-    def _answer(self, r: httpx.Response, id_: int) -> dict | None:
-        kind = r.headers.get("content-type", "")
-        try:
-            messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [r.json()]
-        except ValueError:
-            return None
-        return next((m for m in messages if isinstance(m, dict) and m.get("id") == id_), None)
+    def initialize(self) -> dict | None:
+        """None once open; else the error every request is answered with."""
+        self.headers.pop("Mcp-Session-Id", None)
+        self.headers.pop("MCP-Protocol-Version", None)
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                           "clientInfo": {"name": "entelia-mcp", "version": "0"}}}
+        r, err = self.post(init, sent_matters=False)
+        if err is not None:
+            return err
+        answer = _answer(r, 0) if r.status_code < 400 else None
+        if answer is None or "result" not in answer:
+            return answer or {"error": {"message": f"initialize: HTTP {r.status_code}"}}
+        if sid := r.headers.get("mcp-session-id"):
+            self.headers["Mcp-Session-Id"] = sid
+        self.headers["MCP-Protocol-Version"] = answer["result"].get("protocolVersion", PROTOCOL)
+        self.post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sent_matters=False)
+        self.open, self.next_id = True, 1
+        return None
+
+    def request(self, req: dict) -> dict:
+        for attempt in (0, 1):
+            id_ = self.next_id
+            self.next_id += 1
+            msg = {"jsonrpc": "2.0", "id": id_, "method": req["method"], "params": req.get("params", {})}
+            r, err = self.post(msg, sent_matters=True)
+            if err is not None:
+                return err
+            if r.status_code == 404 and "Mcp-Session-Id" in self.headers and not attempt:
+                # the server ended the session; it did not process the request: open it again
+                self.open = False
+                if (failed := self.initialize()) is not None:
+                    return failed
+                continue
+            m = _answer(r, id_) if r.status_code < 500 else None
+            if m is None:  # sent, and no response we can read: it may have run
+                raise Uncertain(f"{req['method']}: HTTP {r.status_code}, no response")
+            return m
+        raise AssertionError("unreachable")
+
+    def close(self) -> None:
+        if self.open and "Mcp-Session-Id" in self.headers:
+            try:
+                self.http.delete(self.url, headers=self.headers)
+            except httpx.HTTPError:
+                pass
+        self.open = False
+        self.http.close()
+
+
+_POOL: dict[tuple[str, str], _Session] = {}
+_POOL_LOCK = threading.Lock()
+
+
+def _close_all() -> None:
+    with _POOL_LOCK:
+        sessions = list(_POOL.values())
+        _POOL.clear()
+    for s in sessions:
+        s.close()
+
+
+atexit.register(_close_all)
+
+
+class HttpClient:
+    def __init__(self, cfg: dict[str, Any], conf: dict[str, Any]) -> None:
+        self.url = conf["url"]
+        self.timeout_s = float(cfg.get("mcp_timeout_s", 30))
+        self.idle_s = float(cfg.get("mcp_session_idle_s", 300))
+
+    def _expire(self) -> None:
+        """Close the sessions unused for longer than the idle limit (none in use is waited for)."""
+        now = time.monotonic()
+        with _POOL_LOCK:
+            idle = [(k, s) for k, s in _POOL.items() if now - s.used > self.idle_s and not s.lock.locked()]
+            for k, _ in idle:
+                del _POOL[k]
+        for _, s in idle:
+            s.close()
 
     def session(self, server: str, requests: list[dict], secret: str | None) -> list[dict]:
-        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
-                   **({"Authorization": f"Bearer {secret}"} if secret else {})}
-        with httpx.Client(timeout=self.timeout_s, follow_redirects=False) as http:
-            init = {"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                    "params": {"protocolVersion": PROTOCOL, "capabilities": {},
-                               "clientInfo": {"name": "entelia-mcp", "version": "0"}}}
-            r, err = self._post(http, headers, init, sent_matters=False)
-            if err is not None:
-                return [err for _ in requests]
-            answer = self._answer(r, 0) if r.status_code < 400 else None
-            if answer is None or "result" not in answer:
-                e = answer or {"error": {"message": f"initialize: HTTP {r.status_code}"}}
-                return [e for _ in requests]
-            if sid := r.headers.get("mcp-session-id"):
-                headers["Mcp-Session-Id"] = sid
-            headers["MCP-Protocol-Version"] = answer["result"].get("protocolVersion", PROTOCOL)
-            self._post(http, headers, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sent_matters=False)
-            out = []
+        self._expire()
+        key = (self.url, hashlib.sha256((secret or "").encode()).hexdigest())
+        with _POOL_LOCK:
+            s = _POOL.get(key)
+            if s is None:
+                s = _POOL[key] = _Session(self.url, self.timeout_s, secret)
+        with s.lock:
+            s.used = time.monotonic()
+            if not s.open and (failed := s.initialize()) is not None:
+                return [failed for _ in requests]
             try:
-                for i, req in enumerate(requests, start=1):
-                    msg = {"jsonrpc": "2.0", "id": i, "method": req["method"], "params": req.get("params", {})}
-                    r, err = self._post(http, headers, msg, sent_matters=True)
-                    if err is not None:
-                        out.append(err)
-                        continue
-                    m = self._answer(r, i) if r.status_code < 500 else None
-                    if m is None:  # sent, and no response we can read: it may have run
-                        raise Uncertain(f"{req['method']}: HTTP {r.status_code}, no response")
-                    out.append(m)
+                return [s.request(req) for req in requests]
+            except Uncertain:  # the session's state is unknown too: never reused
+                with _POOL_LOCK:
+                    if _POOL.get(key) is s:
+                        del _POOL[key]
+                s.close()
+                raise
             finally:
-                if "Mcp-Session-Id" in headers:
-                    try:
-                        http.delete(self.url, headers=headers)
-                    except httpx.HTTPError:
-                        pass
-            return out
+                s.used = time.monotonic()
