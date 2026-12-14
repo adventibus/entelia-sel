@@ -3,14 +3,21 @@
 What this is: every item of sel-target.md §13 with its current status and evidence. Nothing here
 counts as passed until the user accepts it at the gate. Statuses:
 
-- **passed**: verified by a named test or reference scenario, at entelia-sel e94930b.
+- **passed**: verified by a named test or reference scenario, at entelia-sel 16d58d7.
 - **partial**: verified in part; the open part is named.
 - **open**: not built, or built but with no evidence yet.
 - **Phase II**: belongs to packaging (desktop and server); not part of this gate.
 
-Evidence at e94930b:
-- the full suite with artifacts: 247 passed, 2 skipped, 50 oracle histories conform;
-- `deploy/reference` s1–s14 in one fresh run on each of two combinations:
+Evidence at 16d58d7 (2026-12-14), with entelia `feature/bounded-history` 5712f98 as the Engine
+(`cargo test --workspace` passing):
+- the full suite with artifacts: 260 passed, 2 skipped, 50 oracle histories conform;
+- `deploy/reference` s1–s14 in one fresh run on each of two combinations, all passing except
+  s6. s6 failed on a field name in its own stronger check, which now requires a run that
+  exits 0 with the right output. After that fix, s1–s3 and s6 were rerun on `reference.yaml`
+  and passed; `reference-2.yaml` has not had that rerun yet. In the run before, s6 "passed" on
+  `reference-2.yaml` while every command failed: an earlier deployment's runtime container had
+  been adopted (fixed, see 16d58d7).
+- The two combinations:
   - `reference.yaml`: S3 (MinIO), bwrap, gpt-oss-20b;
   - `reference-2.yaml`: filesystem, container, Qwen3-235B.
 - Both use Keycloak 26.4, the gateway, an MCP HTTP server and the model in a container.
@@ -58,7 +65,7 @@ Evidence at e94930b:
 | 39 | Uncertain non-repeatable operation not run again by another Worker | passed | test_worker_lost_during_a_nonrepeatable_run; s8 |
 | 40 | New backend and package need no Engine or Core change | passed | acme/pdf (examples/acme-pdf) built, locked and hosted as the standard packages; the Engine untouched since T0′ |
 | 41 | New adapter changes no other executor, Engine or provisioning contract | passed | the S3 and container adapters (storage_contract tests run each backend against the same contract) |
-| 42 | Two Workers by different addresses serve the same resource; a different resource refused | passed (pending the full run) | a storage carries its identity at its root, written by the deployment tool; Workspace and Sandbox Workers serve a resource only from a storage that says it is that resource. test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it (127.0.0.1 and localhost; a directory and a link to it; another storage, unstamped or stamped as another, refused), test_a_storage_that_is_not_the_attached_resource_is_not_attached, test_the_identity_entry_is_never_a_users_file |
+| 42 | Two Workers by different addresses serve the same resource; a different resource refused | passed | a storage carries its identity at its root, written by the deployment tool; Workspace and Sandbox Workers serve a resource only from a storage that says it is that resource. test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it (127.0.0.1 and localhost; a directory and a link to it; another storage, unstamped or stamped as another, refused), test_a_storage_that_is_not_the_attached_resource_is_not_attached, test_the_identity_entry_is_never_a_users_file |
 | 43 | Workspace: filesystem and S3, stable identity, scoped access across replacement | passed | 31, 37; s8 with MinIO killed |
 | 44 | Sandbox: local and container runtimes | passed | test_a_persistent_container_runtime_over_s3, test_a_runtime_lost_with_its_worker_is_recreated_and_recorded, test_disposing_a_runtime_ends_its_started_runs; both combinations |
 | 45 | Shared storage without shared authority; unsupported pair refused | passed | test_a_scope_on_s3_is_copied_in_and_nothing_else, test_an_attachment_that_cannot_be_materialized_is_refused_before_running |
