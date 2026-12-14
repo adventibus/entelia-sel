@@ -246,3 +246,63 @@ def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_el
     for bad in ('{"a": 1}{"b": 2}', '{"a": 1} x', '{"a": '):
         with pytest.raises(ValueError):
             _arguments(bad)
+
+
+def test_an_inference_service_that_is_gone_or_failing_is_answered_not_retried_forever():
+    """Gate item 28 finding (a local inference process killed): a service that cannot be reached
+    or does not answer in time raises ``Unavailable`` (the Model answers ``unavailable``), an error
+    status ``BackendError`` (``backend_error``). Before, the transport error escaped the step and
+    the activation was retried for as long as the process was gone, the turn waiting with it."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from entelia_model.claude import ClaudeBackend
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    closed = s.getsockname()[1]
+    s.close()
+    req = {"system": "", "messages": [{"role": "user", "text": "hi"}], "tools": []}
+    with pytest.raises(targets.Unavailable):
+        ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{closed}/v1"}).infer("m", req)
+
+    class Failing(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"overloaded")
+
+        def log_message(self, *a):
+            pass
+
+    class Silent(Failing):
+        def do_POST(self):  # noqa: N802
+            import time
+            time.sleep(3)
+    for handler, expected in ((Failing, "HTTP 503"), (Silent, None)):
+        srv = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            backend = ChatCompletions({"model_timeout_s": 1}, {"endpoint": f"http://127.0.0.1:{srv.server_port}/v1"})
+            with pytest.raises(targets.BackendError) as e:
+                backend.infer("m", req)
+            if expected:
+                assert str(e.value) == expected and not isinstance(e.value, targets.Unavailable)
+            else:
+                assert isinstance(e.value, targets.Unavailable)  # timed out
+        finally:
+            srv.shutdown()
+
+    import anthropic
+    import httpx
+
+    class Client:
+        def __init__(self, exc):
+            self.beta = type("B", (), {"messages": type("M", (), {"create": staticmethod(lambda **kw: (_ for _ in ()).throw(exc))})()})()
+    request = httpx.Request("POST", "https://api.example/v1/messages")
+    gone = anthropic.APIConnectionError(request=request)
+    status = anthropic.InternalServerError("boom", response=httpx.Response(500, request=request), body=None)
+    with pytest.raises(targets.Unavailable):
+        ClaudeBackend({}, {"secret": "x"}, client=Client(gone)).infer("m", req)
+    with pytest.raises(targets.BackendError, match="HTTP 500"):
+        ClaudeBackend({}, {"secret": "x"}, client=Client(status)).infer("m", req)

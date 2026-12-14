@@ -138,7 +138,8 @@ class Gateway:
         got = self.session_state(sid, principal)
         if got is None:
             return 404, {"error": "unknown_session"}
-        return 200, {"ready": True, **got[0]}
+        ended = bool(got[1].get("ending"))  # its end admitted: it takes no new work (kept to answer it)
+        return 200, {"ready": not ended, "ended": ended, **got[0]}
 
     def post_request(self, principal: str, sid: str, body: dict) -> tuple[int, dict]:
         got = self.session_state(sid, principal)

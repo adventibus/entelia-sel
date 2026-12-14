@@ -55,7 +55,24 @@ class ClaudeBackend:
     def infer(self, model: str, request: dict) -> dict:
         tools = [{"name": t["name"], "description": t.get("description", ""),
                   "input_schema": t.get("input_schema", {"type": "object"})} for t in request.get("tools", [])]
-        response = self.client().beta.messages.create(
+        client = self.client()
+        import anthropic
+
+        from .targets import BackendError, Unavailable
+        try:
+            response = self._create(client, model, request, tools)
+        except anthropic.APIConnectionError as e:  # timeouts included
+            raise Unavailable(type(e).__name__) from None
+        except anthropic.APIStatusError as e:
+            raise BackendError(f"HTTP {e.status_code}") from None
+        text = "".join(b.text for b in response.content if b.type == "text")
+        calls = [{"id": b.id, "name": b.name, "input": b.input if isinstance(b.input, dict) else {}}
+                 for b in response.content if b.type == "tool_use"]
+        stop = {"refusal": "refusal", "max_tokens": "max_tokens"}.get(response.stop_reason)
+        return result(text, calls, stop)
+
+    def _create(self, client: Any, model: str, request: dict, tools: list) -> Any:
+        return client.beta.messages.create(
             model=model,
             max_tokens=(request.get("options") or {}).get("maxTokens", 16000),
             thinking={"type": "adaptive"},
@@ -66,8 +83,3 @@ class ClaudeBackend:
             **({"tools": tools} if tools else {}),
             messages=self.messages(request),
         )
-        text = "".join(b.text for b in response.content if b.type == "text")
-        calls = [{"id": b.id, "name": b.name, "input": b.input if isinstance(b.input, dict) else {}}
-                 for b in response.content if b.type == "tool_use"]
-        stop = {"refusal": "refusal", "max_tokens": "max_tokens"}.get(response.stop_reason)
-        return result(text, calls, stop)

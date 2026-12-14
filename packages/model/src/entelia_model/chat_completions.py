@@ -4,12 +4,14 @@ Worker's (``targets.connection``); the model and options are the executor's."""
 
 from __future__ import annotations
 
+import http.client
 import json
+import urllib.error
 import urllib.request
 from typing import Any, Callable
 
 from .protocol import result
-from .targets import BackendError
+from .targets import BackendError, Unavailable
 
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
@@ -127,11 +129,16 @@ class ChatCompletions:
         if on_delta is not None:
             body["stream"] = True
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
-            try:
-                answer = json.loads(r.read()) if on_delta is None else self._assembled(r, on_delta)
-            except ValueError as e:
-                raise BackendError(f"the response is not an inference result: {e}") from None
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
+                try:
+                    answer = json.loads(r.read()) if on_delta is None else self._assembled(r, on_delta)
+                except ValueError as e:
+                    raise BackendError(f"the response is not an inference result: {e}") from None
+        except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
+            raise BackendError(f"HTTP {e.code}") from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:  # timeouts included
+            raise Unavailable(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
         try:
             choice = answer["choices"][0]
             msg = choice.get("message") or {}

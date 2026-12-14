@@ -259,3 +259,39 @@ def test_idle_streams_are_dropped_and_an_ended_sessions_numbers_are_never_reused
     assert [e["id"] for e in g.stream_events("alice", "aaaaaaaa", 3, 0)] == [3]
     assert g.stream_events("alice", "aaaaaaaa", 0, 0)[0]["gap"] == {"from": 0, "to": 3}
     assert post("bbbbbbbb", 3) == (404, {"error": "unknown_session"})
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(deployment):
+    """Gate item 14: what a session wrote to the user's workspace (a command's output through the
+    Sandbox, a file through the API, the conversation's archived transcript) is kept after the
+    session ends; the ended session is gone; a new session of the same user reads all of it, both
+    through the API and through its Agent's tools."""
+    from entelia_agent.harness import transcript
+    d = deployment
+    sid = d.session(ALICE)
+
+    def poster(s):
+        return lambda key, **b: (d.call("POST", f"/v1/sessions/{s}/requests", ALICE, {"key": key, **b}),
+                                 d.done(ALICE, s, key)["result"])[1]
+    post = poster(sid)
+    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] == ""
+    assert file(d, ALICE, sid, "w1", action="write", path="/users/alice/notes/kept.md", text="from the api")["ok"] is not None
+    assert post("e1", op="end") == {"ok": {}}
+    status, got = d.call("GET", f"/v1/sessions/{sid}", ALICE)
+    assert status == 200 and got["ended"] is True and got["ready"] is False, got  # over: no new work
+    assert post("m2", op="message", conversation="c1", text="sh true") == {"refused": "ended"}
+
+    sid2 = d.session(ALICE)
+    assert file(d, ALICE, sid2, "r1", action="read", path="/users/alice/kept.txt")["ok"]["text"] == "from-the-sandbox\n"
+    assert file(d, ALICE, sid2, "r2", action="read", path="/users/alice/notes/kept.md")["ok"]["text"] == "from the api"
+    root = f"/users/alice/.entelia/conversations/{sid}/c1/transcript"
+    names = file(d, ALICE, sid2, "l1", action="list", path=root)["ok"]["names"]
+    events = transcript({n: file(d, ALICE, sid2, f"t{i}", action="read", path=f"{root}/{n}")["ok"]["text"]
+                         for i, n in enumerate(names)})
+    assert [e["text"] for e in events if e["kind"] == "user"] == ["sh echo from-the-sandbox > kept.txt"], events
+    post2 = poster(sid2)
+    assert post2("c1", op="open") == {"ok": {"conversation": "c1"}}
+    assert post2("m1", op="message", conversation="c1", text="sh cat kept.txt notes/kept.md")["ok"]["text"] == \
+        "from-the-sandbox\nfrom the api"
