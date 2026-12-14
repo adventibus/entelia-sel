@@ -277,12 +277,11 @@ operations (C9).
   | Agent program (trusted) | it invokes only catalog tools | yes, as the program is trusted |
   | Capability: Workspace | the narrowed end; the Workspace refuses outside `prefix` (SEL11) | **yes, enforced by the service** |
   | Capability: Auth | a derived end bound to the same principal, with `resources` = the services of the tools `allow` names (2026-12-14); Auth refuses `denied` outside them, and a derivation never widens its deriving end's resources | **yes, enforced by the service** (when `allow` is given) |
-  | Capability: Registry | an end to the session's registry `R` | no: the child may look up any name in `R` (it does look up every MCP service to list its tools) |
+  | Capability: Registry | the child's own registry `R_c` (2026-12-14; before: an end to the session's `R`) | **yes**: its table is only the model and the services `allow` names |
 
   The registry level is narrowed by the child's own registry (below): it lists and resolves only
   the model and the allowed services. SEL8 D1 rules out a partial view of `R`, so the narrowing
   is a separate registry, not a filter on `R`.
-  | Capability: Registry (since 2026-12-14) | the child's own `R_c` | **yes**: its table is only what `allow` names |
 - **The child's own registry (approved 2026-12-14; built and verified, program and deployment).**
   - **Made by the parent.** The parent spawns `R_c`, a `std.registry`, in the start commit, the
     same way U spawns `R` (session.py):
