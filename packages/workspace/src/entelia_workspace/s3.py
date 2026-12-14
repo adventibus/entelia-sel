@@ -124,6 +124,30 @@ class S3Storage:
                 raise
         return self.read(resource, prefix, path) == text
 
+    @_guarded
+    def export(self, resource: str, prefix: str, dest: str, max_bytes: int) -> int:
+        """Copies every object under ``prefix`` into the directory ``dest`` (a Sandbox run's
+        scratch copy, production.md C2): never a key outside the prefix, never a name that leaves
+        ``dest``; at most ``max_bytes`` in all, else ``OutOfScope`` (nothing partial is used).
+        Returns the bytes copied."""
+        client, bucket, root = self._target(resource)
+        key = self._key(root, _scoped(prefix, prefix))
+        base = f"{key}/" if key else ""
+        top = os.path.realpath(dest)
+        total = 0
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base):
+            for o in page.get("Contents", []):
+                rel = o["Key"][len(base):]
+                target = os.path.realpath(os.path.join(top, rel))
+                if not rel or not target.startswith(top + "/"):
+                    raise OutOfScope(o["Key"])
+                total += o["Size"]
+                if total > max_bytes:
+                    raise OutOfScope(f"the scope is over {max_bytes} bytes")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                client.download_file(bucket, o["Key"], target)
+        return total
+
     def _children(self, client: Any, bucket: str, key: str) -> list[str]:
         base = f"{key}/" if key else ""
         names: set[str] = set()

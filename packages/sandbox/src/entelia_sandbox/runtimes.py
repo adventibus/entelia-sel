@@ -21,7 +21,10 @@ class LocalRuntime:
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.dirs = dict(cfg.get("storage") or {})
+        self.s3 = dict(cfg.get("s3") or {})  # resources on S3-compatible storage (entelia-workspace[s3])
+        self.cfg = cfg
         self.timeout_s = float(cfg.get("sandbox_timeout_s", 30))
+        self.max_bytes = int(cfg.get("sandbox_copy_max_bytes", 64 * 2**20))
 
     def source(self, attached: dict | None) -> Path | None:
         """The attached scope's physical directory, if it is inside its resource."""
@@ -36,6 +39,14 @@ class LocalRuntime:
 
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         with tempfile.TemporaryDirectory(prefix="entelia-sandbox-") as scratch:
+            if attached and attached.get("resource") in self.s3:  # copied from the bucket, under the prefix
+                from entelia_workspace.backend import OutOfScope, Unavailable
+                from entelia_workspace.s3 import S3Storage
+                try:
+                    S3Storage(self.cfg).export(attached["resource"], str(attached.get("prefix", "/")), scratch,
+                                               self.max_bytes)
+                except (OutOfScope, Unavailable) as e:
+                    return {"exit": -1, "stdout": "", "stderr": f"the scope was not attached: {e}"}
             src = self.source(attached)
             if src is not None and src.is_dir():
                 shutil.copytree(src, scratch, symlinks=True, dirs_exist_ok=True)

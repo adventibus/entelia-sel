@@ -48,3 +48,24 @@ def test_links_are_copied_as_links_and_lead_nowhere(store):
     os.symlink(store / "outside.txt", store / "scope" / "link.txt")
     rt, attached = BwrapRuntime({"storage": {"r": str(store)}}), {"resource": "r", "prefix": "/scope", "mode": "r"}
     assert rt.run(["cat", "link.txt"], attached)["exit"] != 0
+
+
+
+@pytest.mark.parametrize("runtime", [LocalRuntime, pytest.param(BwrapRuntime, marks=needs_bwrap)])
+def test_a_scope_on_s3_is_copied_in_and_nothing_else(minio, runtime):
+    """C2: a Workspace scope on S3 attached to a run: the objects under the prefix only, in the
+    scratch copy (isolated too: the runtime has no network); over the size limit, not attached."""
+    from fixtures.minio import s3_storage
+    s3 = s3_storage(minio["url"], root="sandbox-" + runtime.__name__)
+    s3.write("users", "/", "/u/alice/notes/f.txt", "a\nb\n")
+    s3.write("users", "/", "/u/alice/top.txt", "t")
+    s3.write("users", "/", "/u/bob/secret.txt", "bob's")
+    cfg = {"s3": s3.targets}
+    rt = runtime(cfg)
+    attached = {"resource": "users", "prefix": "/u/alice", "mode": "r"}
+    out = rt.run(["sh", "-c", "find . -type f | sort; cat notes/f.txt"], attached)
+    assert out["exit"] == 0, out
+    assert out["stdout"].split() == ["./notes/f.txt", "./top.txt", "a", "b"]
+    small = runtime({**cfg, "sandbox_copy_max_bytes": 3})
+    refused = small.run(["true"], attached)
+    assert refused["exit"] == -1 and "not attached" in refused["stderr"]
