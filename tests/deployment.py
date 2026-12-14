@@ -302,7 +302,7 @@ def deployment(request, start_server, tmp_path: Path):
     if (m := request.node.get_closest_marker("sandbox")) is not None:
         spec["sandbox_driver"] = m.args[0]
     mcp_tools: dict = {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
-    mcp_proc, oauth = None, {}
+    mcp_proc, oauth, procs, dep_dex = None, {}, [], None
     gateway_port = _free_port()  # known before the Workers' configuration: the OAuth redirect names it
     if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] in ("http", "oauth"):
         import socket
@@ -334,8 +334,16 @@ def deployment(request, start_server, tmp_path: Path):
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes"),
         **(m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {})}))
+    identity: dict = {"users_file": str(d / "users.json")}
+    if (m := request.node.get_closest_marker("identity")) is not None and m.args[0] == "oidc":
+        from fixtures import dex as dex_fixture
+        dex_proc, dex_issuer = dex_fixture.start(d)
+        dep_dex = dex_issuer
+        procs.append(dex_proc)
+        identity = {"oidc": {"issuer": dex_issuer.issuer, "audience": dex_fixture.CLIENT,
+                             "principal_claim": "preferred_username"}}
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
-                  "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json"),
+                  "assertion_key_file": str(d / "assertion.key"), **identity,
                   "vault_dir": str(d / "vault"), "oauth": oauth, "resource_secrets_file": str(d / "secrets.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server(port=gateway_port)
@@ -343,6 +351,7 @@ def deployment(request, start_server, tmp_path: Path):
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
     dep.storage = dep_storage
+    dep.dex = dep_dex  # the OIDC issuer, under @pytest.mark.identity("oidc")
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
     shutil.copytree(HERE / "thirdparty" / "acme_echo", catalog, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
@@ -372,9 +381,9 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
-    if mcp_proc is not None:
-        mcp_proc.kill()
-        mcp_proc.wait()
+    for proc in [*([mcp_proc] if mcp_proc is not None else []), *procs]:
+        proc.kill()
+        proc.wait()
     # no session ends yet, so nothing disposes a session's runtime: the test removes its own
     for home in (d / "sandboxes").glob("sbx-*") if (d / "sandboxes").exists() else ():
         if shutil.which("docker"):

@@ -5,8 +5,8 @@ User executor, and answers from ``U``'s committed data (K4 egress) only what is 
 authenticated user (SEL21.4).
 
 Configuration (JSON): ``engine`` (server URL), ``alias_dir`` (the server's external token
-directory), ``assertion_key_file``, ``users_file``
-(``{bearer token: principal}``: the local identity provider), and optionally ``policy`` (the same
+directory), ``assertion_key_file``, and the identity provider: ``oidc`` (``oidc.py``: ID tokens of an
+OpenID Connect issuer) or ``users_file`` (``{bearer token: principal}``: the local one); optionally ``policy`` (the same
 ``Allow`` as the Workers': a request the User executor would not admit is answered 403 at once
 instead of staying unknown; ``U`` enforces it regardless).
 
@@ -32,6 +32,7 @@ import httpx
 from entelia_std import authz
 from entelia_std.protocol import state_of
 
+from .oidc import Oidc
 from .session import prompt_id
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -46,12 +47,18 @@ class Gateway:
         self.policy = authz.LocalPolicy(cfg)
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
+        self.oidc = Oidc(cfg["oidc"]) if cfg.get("oidc") else None
 
     # ---- identity ------------------------------------------------------------------------------
 
     def principal(self, bearer: str | None) -> str | None:
+        """The configured identity provider's answer: OIDC (``oidc``) or the local users file."""
+        if not bearer:
+            return None
+        if self.oidc is not None:
+            return self.oidc.principal(bearer)
         users = json.loads(Path(self.cfg["users_file"]).read_text())
-        return users.get(bearer) if bearer else None
+        return users.get(bearer)
 
     # ---- External API --------------------------------------------------------------------------
 
