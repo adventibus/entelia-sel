@@ -346,6 +346,13 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
                 elif v["kind"] == "provisioned" and not _joined(s, holder, s.peer(sp["grants"][v["grant"]])):
                     # provenance: the provider the grant leads to made it (it keeps the spawn end)
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a child of the granted provider")
+            for name, cl in (x.get("closers") or {}).items():  # U's own end for a configured end call
+                v = want.get(name)
+                if v is None or v["kind"] != "provisioned" or cl["call"] != v.get("end") \
+                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or s.peer(cl["end"]) != s.peer(table.get(name)))):
+                    bad.append(f"J≤{i} {u}: closer {name!r} is not its own end to the provisioned service with its configured call")
+            if {n for n, v in want.items() if v.get("end") is not None} != set(x.get("closers") or {}):
+                bad.append(f"J≤{i} {u}: closers are not exactly the provisioned services with an end call")
             if rx.get("desc", {}) != {n: sp["descriptions"][n] for n in table if n in sp["descriptions"]}:
                 bad.append(f"J≤{i} {r}: descriptions are not the Provider's for its names")
             if len(rx["admins"]) != 1 or s.owner(rx["admins"][0]) != r or s.peer(rx["admins"][0]) != u:

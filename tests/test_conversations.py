@@ -6,8 +6,9 @@ end it holds and end; ``end`` closes every conversation of the session."""
 from __future__ import annotations
 
 import json
-import time
 import os
+import pathlib
+import time
 
 import pytest
 from entelia_agent import harness
@@ -304,3 +305,37 @@ def test_an_asynchronous_run_is_started_cancelled_and_observed_across_a_worker_r
     done = until(lambda: (g := say(f"r{time.monotonic_ns()}", f"poll {second}"))["ok"]["status"] != "running" and g, 60, "the run's end")
     assert done["ok"]["status"] == "exited" and done["ok"]["exit"] == 0, done
     assert (d.dir / "ws" / "users" / "alice" / "after.txt").read_text() == "after\n"
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deployment):
+    """C3 lifecycle: the session's Sandbox is provisioned for it, and its configured end call
+    (``end: {op: dispose}``) is made by U when the session ends, after its conversations closed.
+    A run started in the background and never polled is ended with it; the runtime's files are
+    removed; ``end`` is answered only after the disposal."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
+    run = json.loads(started["ok"]["text"])["ok"]["run"]
+    pids = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
+    assert len(pids) == 1, pids
+    pid = int(pids[0].read_text())
+    runtime = pids[0].parents[2]  # <root>/<runtime id>/runs/<run>/pid
+    until(lambda: _gone(pid) is False, what="the run is running")
+    assert post(d, sid, "e1", op="end") == {"ok": {}}
+    assert _gone(pid) and not runtime.exists()
+    [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
+    assert u["closers"]["sandbox"]["st"] == "done" and u["closers"]["sandbox"]["out"] == {"ok": {"disposed": True}}
+
+
+def _gone(pgid: int) -> bool:
+    """No live process is left in the process group (a zombie waiting for its parent is gone)."""
+    for stat in pathlib.Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[2]) == pgid and fields[0] != "Z":  # state, ppid, pgrp
+            return False
+    return True

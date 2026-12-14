@@ -60,6 +60,7 @@ services:
           grant: sandbox
           call: {op: prov, type: std.sandbox, def: {}}
           bind: {op: bind, field: ws, grant: workspace, call: {op: narrow, prefix: "/users/{principal}", mode: rw}}
+          end: {op: dispose}  # at the session's end: its runtime and any run it started are removed
         - {name: ui, kind: session, type: std.ui}
         - name: agents  # subagents (docs/spec/agent.md §5.7): the session's own provider of one-shot
           kind: session  # Agents, so that each child is a session member (SEL19: spawned within H)

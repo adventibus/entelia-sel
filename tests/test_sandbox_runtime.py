@@ -226,3 +226,33 @@ def test_an_asynchronous_run_is_observed_written_back_and_cancelled(runtime, req
         assert poll("run-0000000000000099") == {"status": "unknown"}
     finally:
         rt.dispose(rid)
+
+
+@pytest.mark.parametrize("runtime", DRIVERS)
+def test_disposing_a_runtime_ends_its_started_runs(runtime, request, tmp_path):
+    """C3: a run started and never polled does not outlive its runtime's disposal (its waiter's
+    whole session is killed before the runtime's files are removed)."""
+    import time
+    cfg, attached, _, _ = _scope("filesystem", request, tmp_path)
+    rt = runtime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    rt.ensure(rid, attached)
+    rt.launch(rid, "run-00000000000000d1", ["sh", "-c", "echo up > up.txt; sleep 30"], "", attached)
+    deadline = time.monotonic() + 30
+    while not (rt.work(rid) / "up.txt").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    pid = int((rt._run_dir(rid, "run-00000000000000d1") / "pid").read_text())
+    assert rt.dispose(rid) is True
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.waitpid(pid, os.WNOHANG)  # the waiter is this process's child here: reap it
+        except ChildProcessError:
+            pass
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"the run's process group {pid} outlived the disposal")

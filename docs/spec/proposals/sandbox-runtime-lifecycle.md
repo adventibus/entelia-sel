@@ -43,7 +43,7 @@ SandboxState.runtime = {id, driver, status}      # status: provisioning | ready 
 | Observation | `status`, a local op: the committed `runtime.status` and the ids of runs in progress | a `probe` activation records `lost` when `ensure` finds the runtime gone | committed observations only |
 | Cancellation | `cancel(key)`, recorded as a request against a run in progress | `kill(id, run)` | the run is answered `uncertain` (it may have had effects) and is never reported as not run |
 | Recovery | none: the state is already committed | the replacement Worker calls `ensure(id, …)`: the runtime is reused if it still exists, otherwise re-materialized from the Workspace (the durable store) and recorded `lost` → `ready` | runs in flight are answered `uncertain` |
-| Disposal | when the Sandbox's last end closes, or on an admin `dispose`: `disposing` | `dispose(id)` | `disposed`; later runs refused `disposed` |
+| Disposal | at the session's end (implemented 2026-12-14: the Session Provider's `end: {op: dispose}` on the provisioned Sandbox, called by `U` through its own end once its conversations are closed, before `end` is answered), or on an admin `dispose`: `disposing`. Not yet: when the Sandbox's last end closes without an `end` | `dispose(id)`: every started run's process group killed, then the runtime removed | `disposed`; later runs refused `disposed` |
 
 ### 2.3 Authority
 

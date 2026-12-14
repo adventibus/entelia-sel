@@ -97,6 +97,8 @@ def services_error(services: Any, grants: dict) -> str | None:
         if b is not None and (svc["kind"] != "provisioned" or not isinstance(b, dict) or b.get("grant") not in grants
                               or not isinstance(b.get("call"), dict) or not isinstance(b.get("field"), str)):
             return f"service {svc['name']!r}: bind is {{grant, call, field, op?}} on a provisioned service"
+        if svc.get("end") is not None and (svc["kind"] != "provisioned" or not isinstance(svc["end"], dict)):
+            return f"service {svc['name']!r}: end is a call to a provisioned service at the session's end"
     return None
 
 
@@ -279,7 +281,7 @@ class SessionProvider(Standard):
         p = s.pending.pop(sid)
         principal = p["principal"]
         s.sessions[sid]["status"] = "created"
-        table, moved, scoped, children = [], [], {}, {}
+        table, moved, scoped, children, closers = [], [], {}, {}, {}
         for svc in allowed(s, p):
             name, kind = svc["name"], svc["kind"]
             if kind == "scoped":
@@ -287,6 +289,8 @@ class SessionProvider(Standard):
             elif kind == "provisioned":
                 table.append([name, p["ends"][name], "dup"])
                 moved.append(P.ep(p["ends"][name]))
+                if svc.get("end") is not None:  # U keeps an end of its own, for the end call
+                    closers[name] = {"end": P.ref(tx.dup(P.ep(p["ends"][name]))), "call": svc["end"], "st": "held"}
             else:
                 if kind == "session":  # its parent is U: U keeps the spawn end, the table a new end
                     # another package's type, by name, from its descriptor (worker-package.md §5);
@@ -308,9 +312,10 @@ class SessionProvider(Standard):
                                                  r=q_r, scoped=scoped, children=children,
                                                  target=fill(dict(s.target), principal),
                                                  descs={n: s.descriptions[n] for n in scoped if n in s.descriptions},
+                                                 closers=closers,
                                                  env=P.endpoint_env(P.ref(q_r)), member="due"))
         tx.xfer(q_r, q_u)
-        for e in [*scoped.values(), *children.values()]:
+        for e in [*scoped.values(), *children.values(), *(P.ep(c["end"]) for c in closers.values())]:
             tx.xfer(e, q_u)
         tx.xfer(q_u, q_u)
 
@@ -364,6 +369,9 @@ class SessionState(StdState):
     conversations: dict = {}  # id (the opening request's key) → {status: open|closing|closed, end}
     spawned: list = []  # U's ends of the channels to the Agents it made, until each ends (closed then)
     ending: bool = False  # an ``end`` request was admitted: nothing new is opened or sent
+    # the provisioned services whose configuration names an end call (``end``, e.g. a Sandbox's
+    # dispose): U's own end to each, the call, and whether it was sent/answered at the session's end
+    closers: dict = {}  # name → {end, call, st: held|sent|done, out?}
 
 
 def first(g: Any, status: str, *ops: str) -> str | None:
@@ -632,10 +640,31 @@ class UserSession(Standard):
         call = Caller.take(c, m)
         c.state.conversations[call["conversation"]]["status"] = "closed"
 
+    @transition(when=lambda g: first(g, "accepted", "end") is not None
+                and all(v["status"] == "closed" for v in g.state.conversations.values())
+                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values())
+                and any(c["st"] == "held" for c in g.state.closers.values()))
+    def close_provisioned(self, tx: Any) -> None:
+        """At the session's end, once nothing of it runs: each provisioned service's configured end
+        call (a Sandbox's ``dispose``: its runtime and its started runs removed)."""
+        name = next(n for n, c in sorted(tx.state.closers.items()) if c["st"] == "held")
+        c = tx.state.closers[name]
+        if not tx.owns(P.ep(c["end"])):
+            c.update(st="done", out=P.refused("not_held"))
+            return
+        c["st"] = "sent"
+        Caller.send(tx, P.ep(c["end"]), dict(c["call"]), "session.close", closer=name)
+
+    @handle(P.Reply, when=Caller.replies("session.close"))
+    def provisioned_closed(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.closers[call["closer"]].update(st="done", out=m.out)
+
     @transition(moves={"requests": [("accepted", "done")]},
                 when=lambda g: first(g, "accepted", "end") is not None
                 and all(v["status"] == "closed" for v in g.state.conversations.values())
-                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values()))
+                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values())
+                and all(c["st"] == "done" for c in g.state.closers.values()))
     def ended(self, tx: Any) -> None:
         tx.state.requests[first(tx, "accepted", "end")].update(status="done", out=P.ok())
 

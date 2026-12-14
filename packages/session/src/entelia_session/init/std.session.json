@@ -9,6 +9,9 @@
    },
    "type": "object"
   },
+  "closers": {
+   "type": "object"
+  },
   "conflicts": {
    "type": "array"
   },
@@ -66,6 +69,7 @@
  "state": {
   "alias": "",
   "children": {},
+  "closers": {},
   "conflicts": [],
   "conversations": {},
   "delegations": [],

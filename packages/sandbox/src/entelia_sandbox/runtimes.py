@@ -239,6 +239,9 @@ class LocalRuntime:
         home = self._home(rid)
         if not home.exists():
             return False
+        runs = home / "runs"
+        for d in sorted(runs.iterdir()) if runs.is_dir() else []:  # started runs end with it
+            self.cancel(rid, d.name)
         self.stop(rid)
         shutil.rmtree(home)
         return True
