@@ -6,8 +6,8 @@ requires-python = ">=3.11"
 dependencies = ["entelia-std", "httpx", "pyjwt[crypto]>=2.8"]
 
 [project.entry-points."entelia.programs"]
-"std.sessions" = "entelia_session.session:SessionProvider"
-"std.session" = "entelia_session.session:UserSession"
+"std.sessions" = "entelia_session.provider:SessionProvider"
+"std.session" = "entelia_session.user:UserSession"
 
 [build-system]
 requires = ["hatchling"]
