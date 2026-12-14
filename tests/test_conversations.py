@@ -106,9 +106,9 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
 
 
 @pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(
-    "OPEN (release-blocking): at 100 turns the journal is 648 MB and the run exceeds 10 GB; the Model "
-    "Tool record keeps each whole request (T0) and every commit writes the whole state (d0, v). "
-    "Opt-in with ENTELIA_LONG=1; see docs/plans/milestone-2-status.md"))
+    "OPEN (release-blocking): with SEL4 T0′ the 200 turns run within 10 GB, but U's request record "
+    "(SEL7.3 I0) grows ~640 B per turn and the recorded history (888 MB) is over the oracle's 128 MB "
+    "cap, so it is not oracle-checked. Opt-in with ENTELIA_LONG=1; see docs/plans/milestone-2-status.md"))
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment):
     """The directive's long-conversation verification in a deployment: 200 turns of one
@@ -120,11 +120,13 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
     d = deployment
     sid = d.session(ALICE)
     assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
-    rows = []
+    rows, sizes = [], []
     turns = int(os.environ.get("ENTELIA_LONG_TURNS", "200"))  # smaller only to diagnose
     for k in range(1, turns + 1):
         out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200)
         assert "ok" in out, out
+        if k % 10 == 0:  # the Agent's state, finely: it rises and falls with compaction
+            sizes.append(len(json.dumps(next(x for _, t, x, _ in d.states() if t == "std.agent"), sort_keys=True)))
         if k % 50 == 0:
             st = {t: x for _, t, x, _ in d.states() if t in ("std.agent", "std.session", "std.model")}
             journal = d.records()
@@ -135,8 +137,12 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
                          "journal_records": len(journal), "journal_bytes": len(json.dumps(journal))})
     for r in rows:
         print("measure:", json.dumps(r))
-    agent = [r["agent"] for r in rows]
-    assert max(agent[1:]) <= agent[0] * 1.1, agent  # bounded: the window compacted, the archive outside
+    print("agent every 10 turns:", sizes)
+    # Bounded by construction (agent.md §5.4): events beyond 2 × context_chars refuse a turn, the
+    # summary is clipped to summary_chars, the rest (catalog, services, bookkeeping) is fixed.
+    lim = harness.LIMITS
+    bound = 2 * lim["context_chars"] + lim["summary_chars"] + 16000
+    assert max(sizes) <= bound, (sizes, bound)
     per_turn = [(b["session"] - a["session"]) / 50 for a, b in zip(rows, rows[1:])]
     assert max(per_turn) <= min(per_turn) * 1.2, per_turn  # linear in the requests (I0), not more
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}

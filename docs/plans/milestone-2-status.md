@@ -702,3 +702,24 @@ release in `docs/spec/proposals/tool-record-release.md`, which changes a Formal 
   - a refused narrowing or derivation closes the child already made, and its channel closes when
     it returns its end;
   - a Stop reaches a running child, and its late answer is recorded but not acted on.
+
+### 2026-12-14 — SEL4 T0′ implemented (f961d88); 200 turns measured
+
+Callers release settled keys and Tools drop the entries below (approved proposal); the checker
+enforces T0′ exactly. The full suite passes (132 passed, 23 histories conform). The opt-in
+200-turn run now finishes within 10 GB:
+
+| turn | Agent | U | Model record | journal |
+|---|---|---|---|---|
+| 50 | 13 KB | 34 KB | 1 entry, 13 KB | 56 MB |
+| 100 | 24 KB | 66 KB | 2, 44 KB | 135 MB |
+| 150 | 17 KB | 97 KB | 3, 46 KB | 230 MB |
+| 200 | 27 KB | 129 KB | 3, 75 KB | 336 MB |
+
+- **The Agent, sampled every 10 turns,** rises and falls with compaction: its peaks stay near
+  28 KB, and its maximum is 44.6 KB, within its construction bound. The test now asserts that
+  bound instead of a ratio to the turn-50 sample.
+- **Still open:** U's request record (SEL7.3 I0) grows by about 640 B per turn. The recorded
+  history (888 MB) is therefore over the oracle's cap, so the 200-turn run is not
+  oracle-checked. The fix is proposed in `docs/spec/proposals/ingress-record-release.md` and
+  awaits approval.
