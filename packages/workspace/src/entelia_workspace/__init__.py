@@ -72,13 +72,15 @@ class Workspace(ToolService):
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
             return P.ok({"driver": s.driver, "resource": s.resource, "prefix": prefix, "mode": mode})
         path = S.norm(req.get("path"))
+        # the scope named (the caller's own): a model that sent "users/a", "" or "/" can correct it
+        outside = P.refused(f"out_of_scope: path must be absolute, within {prefix}")
         if path is None or not S.within(path, prefix):
-            return P.refused("out_of_scope")
+            return outside
         store: StorageBackend = targets.resolve(s.driver, s.resource, runtime.config())  # Unresolvable: no answer
         try:
             return self.operate(store, s.resource, prefix, mode, path, req)
         except OutOfScope:
-            return P.refused("out_of_scope")
+            return outside
         except Unavailable:
             return P.refused("unavailable")
 

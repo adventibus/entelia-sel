@@ -124,9 +124,17 @@ def test_unauthenticated_and_unauthorized(deployment):
     principal are refused; none of their requests is committed."""
     d = deployment
     assert d.call("POST", "/v1/sessions", "nobody")[0] == 401
-    status, body = d.call("POST", "/v1/sessions", CAROL)  # authenticated, not allowed createSession
-    assert status == 202
-    sid = body["session"]
+    # authenticated, not allowed createSession: the gateway answers 403 at once ...
+    assert d.call("POST", "/v1/sessions", CAROL) == (403, {"error": "forbidden"})
+    # ... and past it, the Provider refuses her input itself (BoundAuthorized): nothing made for it
+    from entelia_std import authz
+    sid = "c0ffee0000000001"
+    issuer = authz.LocalIdentity({"assertion_key_file": str(d.dir / "assertion.key")})
+    raw = json.dumps({"op": "createSession", "session": sid, "assertion": issuer.mint("carol", "sessions", session=sid)})
+    import httpx
+    r = httpx.post(f"{d.server.url}/v1/external/sessions/inputs", json={"input": base64.b64encode(raw.encode()).decode()},
+                   headers={"Authorization": f"Bearer {(d.server.dir / 'aliases' / 'sessions').read_text()}"})
+    assert r.status_code in (200, 201, 202), r.text
     alice = d.session(ALICE)  # a later session is created: Carol's input was taken, nothing made for it
     assert alice != sid
     assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404

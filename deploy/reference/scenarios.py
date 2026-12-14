@@ -504,9 +504,188 @@ def s11_update_restart_restore(c: Client, ctx: dict) -> str:
             f"contracts hold over {window} records")
 
 
+def _msgs(node, out: list[bytes]) -> None:
+    """Every ``msg`` (base64 CBOR) under ``node``, decoded."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "msg" and isinstance(v, str):
+                try:
+                    out.append(base64.b64decode(v))
+                except ValueError:
+                    pass
+            else:
+                _msgs(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _msgs(v, out)
+
+
+def s12_isolation_and_no_secret_anywhere(c: Client, ctx: dict) -> str:
+    """Security on the deployment: another user of the tenant (bob) reaches nothing of alice's
+    session and his own session cannot read her files; a user of another tenant (erin) sees nothing
+    and alice cannot delegate to her. Then no secret value (the store's: the model key, MCP's, the
+    stream key, MinIO's) and no user bearer token is in any committed state, the journal, any
+    process log or any container log of the deployment."""
+    import subprocess
+    sid = ctx["sid"]
+    assert c.call("bob", "GET", f"/v1/sessions/{sid}")[0] == 404
+    assert c.call("bob", "POST", f"/v1/sessions/{sid}/requests",
+                  {"key": "x1", "op": "file", "action": "read", "path": "/users/alice/notes/plan.md"})[0] == 404
+    bobs = c.session("bob")
+    got = c.file("bob", bobs, f"x2-{time.monotonic_ns()}", action="read", path="/users/alice/notes/plan.md")
+    assert "refused" in got and str(got["refused"]).startswith("out_of_scope"), got
+    assert c.call("erin", "GET", f"/v1/sessions/{sid}")[0] == 404
+    assert c.call("erin", "POST", "/v1/sessions")[0] == 403  # no grant from her tenant here: refused at once
+    assert c.call("alice", "POST", f"/v1/sessions/{sid}/requests",
+                  {"key": f"g-{time.monotonic_ns()}", "op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
+
+    d = Path(c.d["admin_token_file"]).parent
+    secrets = {f"secret {k}": v for k, v in json.loads((d / "secrets.json").read_text()).items() if len(v) >= 12}
+    secrets |= {f"token of {u}": t for u, t in c.tokens.items()}
+    blobs: list[tuple[str, bytes]] = []
+    states = _engine(c, "/v1/admin/executors")
+    found: list[bytes] = []
+    _msgs(states, found)
+    blobs += [("states", b"\n".join(found) + json.dumps(states).encode())]
+    n = _engine(c, "/v1/admin/journal?limit=1")["journal_length"]
+    start, records = 1, 0
+    while start <= n:
+        page = _engine(c, f"/v1/admin/journal?from={start}&limit=500")
+        if not page["records"]:
+            break
+        found = []
+        _msgs(page, found)
+        blobs.append((f"journal {start}", b"\n".join(found) + json.dumps(page).encode()))
+        records += len(page["records"])
+        start = page["records"][-1]["index"] + 1
+    logs = sorted((d / "logs").glob("*.log"))
+    blobs += [(f"log {f.name}", f.read_bytes()) for f in logs]
+    containers = json.loads((d / "pids.json").read_text())["containers"]
+    for name in containers:
+        out = subprocess.run(["docker", "logs", name], capture_output=True)
+        blobs.append((f"container {name}", out.stdout + out.stderr))
+    # the scan's own control: what is legitimately committed is found in the decoded states and journal
+    assert any(sid.encode() in b for w, b in blobs if w == "states"), "the scan cannot see the states"
+    assert any(b"/users/alice/notes/plan.md" in b for w, b in blobs if w.startswith("journal")), "nor the journal"
+    leaks = [(what, where) for what, v in secrets.items() for where, b in blobs if v.encode() in b]
+    assert not leaks, leaks  # names only: never the values
+    return (f"bob and erin reach nothing of alice's; {len(secrets)} secrets and tokens absent from the states, "
+            f"{records} journal records, {len(logs)} process logs and {len(containers)} container logs")
+
+
+def s13_backup_under_load_and_recovery(c: Client, ctx: dict) -> str:
+    """Backup (store-sqlite.md): ``entelia-server backup`` taken while a message runs gives a copy
+    that verifies (SQ-5). Disaster recovery as the Engine allows it: everything that uses the store
+    stopped, a backup taken, the store lost, the Engine started from the copy, the rest started
+    again. Then the same session's conversation goes on, and the journal is the copy's."""
+    import shutil
+    import subprocess
+    sys.path.insert(0, str(Path(__file__).parent))
+    from launch import Reference
+    ref = Reference(Path(c.d["config"]))
+    sid = ctx["sid"]
+    engine = ref.dir / "engine"
+    binary = ref.how["engine"]["argv"][0]
+    assert c.request("alice", sid, "c13", op="open") == {"ok": {"conversation": "c13"}}
+    key = f"m13-{time.monotonic_ns()}"
+    assert c.call("alice", "POST", f"/v1/sessions/{sid}/requests", {"key": key, "op": "message", "conversation": "c13",
+                  "text": "Read /users/alice/notes/plan.md and tell me how many lines it has."})[0] == 202
+    out = subprocess.run([binary, "backup", str(ref.dir / "backup-load.db"), "--config", "server.toml"], cwd=engine,
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0 and "(verified)" in out.stdout, out.stderr
+    c.until(lambda: c.call("alice", "GET", f"/v1/sessions/{sid}/requests/{key}")[1].get("status") == "done", 300,
+            "the message under the backup")
+
+    users = [n for n in ref.procs if n.startswith("worker-") or n == "gateway"] + \
+        [n for n in ref.containers if "-worker-" in n]
+    for n in users:  # nothing uses the store after the copy (the condition for putting it back)
+        ref.kill(n)
+    time.sleep(2)
+    length = _engine(c, "/v1/admin/journal?limit=1")["journal_length"]
+    out = subprocess.run([binary, "backup", str(ref.dir / "backup-dr.db"), "--config", "server.toml"], cwd=engine,
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    ref.kill("engine")
+    time.sleep(1)
+    lost = ref.dir / "lost"
+    lost.mkdir()
+    for f in engine.glob("state.db*"):  # the store lost
+        f.rename(lost / f.name)
+    shutil.copy(ref.dir / "backup-dr.db", engine / "state.db")
+    ref.start("engine")
+    c.until(lambda: _engine(c, "/v1/admin/journal?limit=1").get("journal_length") is not None, 60, "the engine back")
+    assert _engine(c, "/v1/admin/journal?limit=1")["journal_length"] == length
+    for n in users:
+        ref.start(n)
+    c.until(lambda: c.call("alice", "GET", f"/v1/sessions/{sid}")[0] == 200, 120, "the gateway back")
+    out = c.say("alice", sid, "c13", f"m13b-{time.monotonic_ns()}", "And what is its first line?", timeout=600)
+    assert "ok" in out and "Plan" in out["ok"]["text"], out
+    return (f"a backup under load verified; recovery from a quiesced backup ({length} records): the conversation "
+            f"goes on ({out['ok']['text'][:50]!r})")
+
+
+def _rss_mb(pid: int) -> float:
+    """Resident memory of ``pid`` and its descendants, in MB (from /proc)."""
+    kids = {pid}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                if int((d / "stat").read_text().split(") ")[1].split()[1]) in kids:
+                    kids.add(int(d.name))
+            except (OSError, ValueError, IndexError):
+                pass
+    total = 0
+    for k in kids:
+        try:
+            total += int(next(x for x in (Path(f"/proc/{k}/status").read_text().splitlines()) if x.startswith("VmRSS")).split()[1])
+        except (OSError, StopIteration):
+            pass
+    return total / 1024
+
+
+def s14_concurrent_sessions_measured(c: Client, ctx: dict) -> str:
+    """Operational measurement (no pass line before data): eight sessions at once (alice and bob),
+    each a conversation and a message using the Workspace; every one completes. Reported:
+    latency per message (p50, max), the journal's growth, and resident memory per process."""
+    import concurrent.futures as cf
+    import os
+    sys.path.insert(0, str(Path(__file__).parent))
+    from launch import Reference
+    ref = Reference(Path(c.d["config"]))
+    n = int(os.environ.get("S14_SESSIONS", "8"))
+    users = ["alice" if i % 2 == 0 else "bob" for i in range(n)]
+    for u in set(users):  # bob's own plan, in his scope
+        sid = c.session(u)
+        assert "ok" in c.file(u, sid, f"p-{u}-{time.monotonic_ns()}", action="write",
+                              path=f"/users/{u}/notes/plan.md", text=PLAN)
+    before = _engine(c, "/v1/admin/journal?limit=1")["journal_length"]
+
+    def one(i: int) -> float:
+        u = users[i]
+        cl = Client(c.d)
+        cl.tokens = dict(c.tokens)
+        t = time.monotonic()
+        sid = cl.session(u)
+        assert cl.request(u, sid, "c14", op="open") == {"ok": {"conversation": "c14"}}
+        out = cl.say(u, sid, "c14", "m14", f"Call workspace__read with path /users/{u}/notes/plan.md and tell me "
+                     "its first line.", timeout=600)
+        assert "ok" in out and "Plan" in out["ok"]["text"], (u, out)
+        return time.monotonic() - t
+    t0 = time.monotonic()
+    with cf.ThreadPoolExecutor(n) as pool:
+        lat = sorted(pool.map(one, range(n)))
+    wall = time.monotonic() - t0
+    after = _engine(c, "/v1/admin/journal?limit=1")["journal_length"]
+    mem = {k: round(_rss_mb(v)) for k, v in sorted(ref.procs.items()) if k.startswith(("engine", "gateway", "worker-"))}
+    return (f"{n} sessions at once in {wall:.0f} s; per session (create, open, message) p50 {lat[n // 2]:.1f} s, "
+            f"max {lat[-1]:.1f} s; journal +{after - before} records ({(after - before) / wall:.0f}/s); RSS MB {mem}")
+
+
 SCENARIOS = [s1_built_from_m0, s2_session_by_real_authentication, s3_workspace_and_model, s4_skills,
              s5_package_and_mcp_tools, s6_sandbox, s7_subagent, s8_s9_killed_during_execution,
-             s10_long_conversation_bounded, s11_update_restart_restore]
+             s10_long_conversation_bounded, s11_update_restart_restore,
+             s12_isolation_and_no_secret_anywhere, s13_backup_under_load_and_recovery,
+             s14_concurrent_sessions_measured]
 
 
 def main() -> None:

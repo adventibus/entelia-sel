@@ -119,6 +119,8 @@ class Gateway:
     # ---- operations (user-api.md §3) ---------------------------------------------------------------
 
     def create_session(self, principal: str) -> tuple[int, dict]:
+        if not self.policy.allow(principal, "createSession"):  # the Provider refuses it regardless
+            return 403, {"error": "forbidden"}
         sid = secrets.token_hex(8)
         assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
