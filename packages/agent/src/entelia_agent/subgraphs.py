@@ -573,13 +573,14 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
         svc, req, mcp = tool["service"], {"op": "invoke", "operation": tool["tool"], "input": inp}, True
     else:
         svc, req, mcp = tool["service"], {**inp, "op": tool["op"]}, False
-    d = harness.digest(json.dumps([svc, req], sort_keys=True))
-    if any(u["digest"] == d for u in s.uncertain):  # whatever the tool's name or the call's key
+    group = tool.get("group")
+    d = harness.effect_digest(svc, req, group)
+    if any(u["digest"] == d for u in s.uncertain):  # whatever the tool's name, the call's key or its group's op
         return result(s, cid, P.refused("uncertain_not_repeated"))
     if len(s.uncertain) >= limits(s)["uncertain"]:
         return result(s, cid, P.refused("uncertainty_limit"))
     s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp,
-                          **({"filter": filt} if filt is not None else {})}
+                          **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {})}
     return None
 
 
@@ -706,12 +707,12 @@ class Invocation(Fragment):
             names = out["ok"].get("names") if isinstance(out["ok"], dict) else None
             out = P.ok({"names": [n for n in names if isinstance(n, str) and inv["filter"] in n.lower()][:50]
                         if isinstance(names, list) else []})
-        result(s, inv["cid"], out)
+        result(s, inv["cid"], {"uncertain": harness.UNCERTAIN_NOTE} if P.outcome(out) == "uncertain" else out)
         if inv["mcp"] and m.out == P.refused("unauthorized"):  # revoked or expired: asked again next time
             s.creds.pop(inv["service"], None)
         if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped
             s.uncertain.append({"service": inv["service"], "reported": False,
-                                "digest": harness.digest(json.dumps([inv["service"], inv["req"]], sort_keys=True)),
+                                "digest": harness.effect_digest(inv["service"], inv["req"], inv.get("group")),
                                 "req": harness.clip(inv["req"], 500)})
 
 

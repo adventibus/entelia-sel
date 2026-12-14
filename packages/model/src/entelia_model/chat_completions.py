@@ -14,6 +14,25 @@ from .targets import BackendError
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
 
+def _arguments(text: str) -> Any:
+    """A call's arguments. gpt-oss sometimes closes the object once too often (``{…}}``): a
+    complete object followed only by closing brackets is that object. Anything else that is not
+    one JSON text raises ValueError (not an inference result)."""
+    try:
+        return json.loads(text or "{}")
+    except ValueError:
+        obj, i = json.JSONDecoder().raw_decode(text.strip())
+        if text.strip()[i:].strip(" \n\t}]"):
+            raise
+        return obj
+
+
+def _name(name: Any) -> Any:
+    """A tool name. gpt-oss sometimes leaks a format token into it (``docs__text<|channel|>commentary``);
+    no tool name contains ``<|``, so the name is what precedes it."""
+    return name.split("<|", 1)[0] if isinstance(name, str) else name
+
+
 def _once(arguments: str) -> str:
     """A call's streamed arguments as one JSON text. Some providers send the complete arguments
     again in a later chunk; the same object twice is that object. Different objects at one index
@@ -118,11 +137,11 @@ class ChatCompletions:
             msg = choice.get("message") or {}
             calls = []
             for c in msg.get("tool_calls") or []:
-                args = json.loads(c["function"].get("arguments") or "{}")
-                if not isinstance(args, dict) or not isinstance(c.get("id"), str) \
-                        or not isinstance(c["function"].get("name"), str):
+                args = _arguments(c["function"].get("arguments") or "{}")
+                name = _name(c["function"].get("name"))
+                if not isinstance(args, dict) or not isinstance(c.get("id"), str) or not isinstance(name, str):
                     raise ValueError("not a call")
-                calls.append({"id": c["id"], "name": c["function"]["name"], "input": args})
+                calls.append({"id": c["id"], "name": name, "input": args})
             text = msg.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError("not a text")

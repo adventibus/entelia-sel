@@ -1,6 +1,10 @@
 """``acme/pdf``: an independent developer's Worker Package, built with the Entelia SDK and the SEL
 library alone (nothing in Entelia or SEL knows it). One Tool, ``acme.pdf``: ``text`` answers the
-text of a PDF document, page by page, read with PDFium (``pypdfium2``, a native library)."""
+text of a PDF document, page by page, read with PDFium (``pypdfium2``, a native library).
+
+``invoke`` answers every request it can decide, bad input included (``refused``). An exception is
+"no answer now": the Worker retries the same request, and the executor's other callers wait
+behind it. Raise only for what passes (a backend not reachable), never for the input."""
 
 from __future__ import annotations
 
@@ -29,8 +33,10 @@ class Pdf(ToolService):
             doc = pdfium.PdfDocument(raw)
         except (binascii.Error, ValueError, pdfium.PdfiumError):
             return P.refused("not_a_pdf")
-        try:
+        try:  # a document that opens can still have pages that do not load: answered, never raised
             pages = [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
+        except pdfium.PdfiumError:
+            return P.refused("not_a_pdf")
         finally:
             doc.close()
         return P.ok({"pages": len(pages), "text": [p.replace("\r\n", "\n").strip() for p in pages]})

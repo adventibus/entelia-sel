@@ -211,9 +211,13 @@ operations (C9).
   description, `CHARS_PER_TOKEN = 3`). Over it the Agent compacts; if it cannot, the turn ends
   `the context is full` and nothing is sent. The summary is cut to `summary_chars`; a message over
   `message_chars` is refused `too_long`; more than `inbox` waiting messages are refused `busy`;
-  `uncertain` keeps at most `uncertain` entries, each by digest of `(service, request)` (a repeat
-  is declined whatever the tool name or call key) with the request clipped for the report; at the
-  limit no tool is invoked (`uncertainty_limit`).
+  `uncertain` keeps at most `uncertain` entries, each by its effect digest (a repeat is declined
+  whatever the tool name or call key) with the request clipped for the report; at the limit no
+  tool is invoked (`uncertainty_limit`). The effect digest is of `(service, request)`, or, for an
+  operation whose description declares an `effect_group`, of `(service, group, input)`: the
+  operations of one group are one effect for the same input (the Sandbox's `run` and `start`, group
+  `command`: one command, whether run or started). Found by the reference deployment: a model told
+  a `run` was uncertain started the same command instead.
 - **Rest:** while a write or summary is outstanding, waiting is rest (arrivals wake the Agent).
 
 ### 5.5 Reasoning (B1)
@@ -238,8 +242,12 @@ operations (C9).
     once (purpose `tool.invoke`); one whose service is not held is looked up in `R` (purpose
     `tool.lookup`); an MCP invocation without a credential for its resource first asks Auth
     (`acquireCredential`, purpose `tool.credential`), keeps ι in `creds` (never the secret, H_cred).
-  - `decline`: a call identical to one answered `uncertain` in this conversation is not made: its
-    result is `refused(uncertain_not_repeated)` (decision 1); past `turn_tool_calls`, the turn ends.
+  - `decline`: a call of the same effect as one answered `uncertain` in this conversation is not
+    made: its result is `refused(uncertain_not_repeated)` (decision 1); past `turn_tool_calls`, the
+    turn ends. The `uncertain` result itself is given to the Model with a note (`UNCERTAIN_NOTE`):
+    it may have run; it is not repeated automatically; ask the user before doing it again in any
+    form. A reworded command (another input) is another effect and is not declined: the note and
+    the user's answer are what stand between it and a second run.
   - `skill__load` and `agent__delegate` are the Agent's own: a Workspace `read` of
     `<skills>/<name>/SKILL.md` (purpose `skill.load`), or Delegation.
 - **Handler `tool_answered`:** the result recorded (`sent → done`), the tool-result event appended,

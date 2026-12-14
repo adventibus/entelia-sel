@@ -119,8 +119,10 @@ def catalog(s: Any) -> dict[str, dict]:
         for op, spec in sorted((ops or {}).items()) if isinstance(ops, dict) else []:
             name = f"{svc}__{op}"
             if NAME.match(name) and isinstance(spec, dict):
+                group = spec.get("effect_group")
                 out[name] = {"service": svc, "op": op, "description": str(spec.get("description", "")),
-                             "input_schema": schema(spec.get("input_schema"))}
+                             "input_schema": schema(spec.get("input_schema")),
+                             **({"group": group} if isinstance(group, str) and NAME.match(group) else {})}
     for svc, tools in sorted(s.mcp.items()):
         for t in tools if isinstance(tools, list) else []:
             name = f"{svc}__{t.get('name')}" if isinstance(t, dict) and isinstance(t.get("name"), str) else ""
@@ -283,6 +285,18 @@ def answer(out: Any) -> dict:
     if r.get("stop") == "max_tokens":
         return {"end": "the model ran out of output"}
     return {"end": r.get("text", "") if isinstance(r.get("text"), str) else ""}
+
+
+UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is not repeated automatically. "
+                  "Ask the user before doing it again in any form.")
+
+
+def effect_digest(service: str, req: dict, group: str | None = None) -> str:
+    """What makes two calls one effect (decision 1): the service and the request, or, for
+    operations whose description declares one ``effect_group``, the service, the group and the
+    input whichever of them is called (the Sandbox's ``run`` and ``start``: one command)."""
+    key = {"effect_group": group, **{k: v for k, v in req.items() if k != "op"}} if group else req
+    return digest(json.dumps([service, key], sort_keys=True))
 
 
 def digest(text: str) -> str:

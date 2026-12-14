@@ -234,3 +234,15 @@ def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refus
                                      lambda _: None)
     with pytest.raises(ValueError):
         J.loads(got["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+
+
+def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_else():
+    """A replayed request on the reference deployment: gpt-oss (several providers) closes an
+    object once too often (``{"data": "…"}}``) and leaks a format token into a name
+    (``docs__text<|channel|>commentary``). Both are unambiguous and read; other damage is refused."""
+    from entelia_model.chat_completions import _arguments, _name
+    assert _arguments('{"data": "x"}}') == {"data": "x"} and _arguments('{"a": [1]}]} \n') == {"a": [1]}
+    assert _name("docs__text<|channel|>commentary") == "docs__text" and _name("docs__text") == "docs__text"
+    for bad in ('{"a": 1}{"b": 2}', '{"a": 1} x', '{"a": '):
+        with pytest.raises(ValueError):
+            _arguments(bad)

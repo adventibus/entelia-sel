@@ -193,9 +193,11 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     assert [u["tool"] for u in ok["uncertain"]] == ["sandbox"] and ok["uncertain"][0]["req"]["op"] == "run", ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
     assert len(runs) == 1, runs  # started once, never again
+    from entelia_agent.harness import UNCERTAIN_NOTE
+    told = {"uncertain": UNCERTAIN_NOTE}  # the model is told to ask the user
     outs = [e["content"] for e in transcript(d, "alice", "t1") if e["kind"] == "result"
-            and e["content"] in ({"uncertain": None}, {"refused": "uncertain_not_repeated"})]
-    assert outs == [{"uncertain": None}, {"refused": "uncertain_not_repeated"}], outs
+            and e["content"] in (told, {"refused": "uncertain_not_repeated"})]
+    assert outs == [told, {"refused": "uncertain_not_repeated"}], outs
 
 
 def transcript(d, principal: str, conversation: str) -> list[dict]:

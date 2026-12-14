@@ -23,7 +23,9 @@ from entelia_std import protocol as P
 
 U, ENV, WS, AUTH = (Endpoint(Init(i), "+") for i in range(4))
 FRESH = iter(range(100, 10_000))
-OPS = {"run": {"description": "run", "input_schema": {"type": "object"}}}
+OPS = {"run": {"description": "run", "input_schema": {"type": "object"}, "effect_group": "command"},
+       "start": {"description": "start", "input_schema": {"type": "object"}, "effect_group": "command"},
+       "poll": {"description": "poll", "input_schema": {"type": "object"}}}
 SKILL = "---\nname: review\ndescription: How to review a change.\n---\nRead the diff first.\n"
 
 
@@ -204,7 +206,8 @@ def test_initialization_is_a_graph_and_discovery_builds_the_catalog():
     assert ("workspace", {"op": "read", "path": "/u/skills/review/SKILL.md"}) in sim.sent
     assert sim.s.skill_index == [{"name": "review", "description": "How to review a change.",
                                   "path": "/u/skills/review/SKILL.md"}]
-    assert sorted(harness.catalog(sim.s)) == ["mcp__word_stats", "sandbox__run", "skill__load", "skill__search"]
+    assert sorted(harness.catalog(sim.s)) == ["mcp__word_stats", "sandbox__poll", "sandbox__run", "sandbox__start",
+                                              "skill__load", "skill__search"]
     assert sim.phases[0] == "Initializing" and sim.phases[-1] == "Idle"
 
 
@@ -272,8 +275,11 @@ def test_a_follow_up_waits_and_stop_ends_the_turn_while_late_replies_are_recorde
 
 
 def test_an_uncertain_effect_is_reported_and_never_repeated():
-    """Decision 1: an identical call answered uncertain is declined; the answer reports it."""
-    calls = iter([("sandbox__run", {"argv": ["rm"]})] * 2)
+    """Decision 1: a call answered uncertain is not made again, by the same operation or by another
+    of its effect group (the Sandbox's run and start: one command); the result tells the model to
+    ask the user; the answer reports it. Another command of the group is still made."""
+    calls = iter([("sandbox__run", {"argv": ["rm"]}), ("sandbox__start", {"argv": ["rm"]}),
+                  ("sandbox__run", {"argv": ["rm"]}), ("sandbox__start", {"argv": ["ls"]})])
 
     def script(req: dict) -> dict:
         nxt = next(calls, None)
@@ -284,11 +290,15 @@ def test_an_uncertain_effect_is_reported_and_never_repeated():
     sim.settle()
     sim.user(1, {"op": "message", "text": "go"})
     sim.settle()
-    assert len([r for n, r in sim.sent if n == "sandbox"]) == 1
+    sent = [r for n, r in sim.sent if n == "sandbox"]
+    assert [r["op"] for r in sent] == ["run", "start"] and sent[1]["argv"] == ["ls"], sent
     results = [e["content"] for e in sim.s.events if e["kind"] == "result"]
-    assert results == [P.UNCERTAIN, P.refused("uncertain_not_repeated")]
+    assert results[:3] == [{"uncertain": harness.UNCERTAIN_NOTE}, P.refused("uncertain_not_repeated"),
+                           P.refused("uncertain_not_repeated")]
+    assert "Ask the user" in harness.UNCERTAIN_NOTE
     [reply] = sim.replies
-    assert reply["out"]["ok"]["uncertain"] == [{"tool": "sandbox", "req": {"argv": ["rm"], "op": "run"}}]
+    assert reply["out"]["ok"]["uncertain"] == [{"tool": "sandbox", "req": {"argv": ["rm"], "op": "run"}},
+                                               {"tool": "sandbox", "req": {"argv": ["ls"], "op": "start"}}]  # both made
 
 
 def test_a_turn_stops_after_its_tool_call_budget():

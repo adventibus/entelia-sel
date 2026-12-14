@@ -61,3 +61,25 @@ def test_a_file_that_is_not_a_pdf_is_refused_by_the_package(deployment):
     sid = d.session(ALICE)
     d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "read /users/alice/report.pdf"})
     assert d.done(ALICE, sid, "t1")["result"]["ok"]["text"] == "refused: {'refused': 'not_a_pdf'}"
+
+
+def test_a_pdf_whose_pages_do_not_load_is_refused_not_raised():
+    """Found by the reference deployment: a model's garbled base64 decoded to a PDF that opens but
+    whose page does not load; the program raised, the Worker retried it without end, and every
+    caller of the executor waited. It is answered not_a_pdf (in the package's own environment)."""
+    import os
+    import subprocess
+    import sys
+    env = os.environ.get("ENTELIA_ARTIFACTS")
+    if not env:
+        pytest.skip("needs ENTELIA_ARTIFACTS (the package's environment: pypdfium2)")
+    code = (
+        "import sys, base64; sys.path.insert(0, sys.argv[1])\n"
+        "from fixtures.pdf import document\n"
+        "from acme_pdf import Pdf\n"
+        "raw = document(['one', 'two']).replace(b'/Kids [3 0 R', b'/Kids [9 0 R', 1)\n"
+        "job = {'req': {'op': 'text', 'data': base64.b64encode(raw).decode()}}\n"
+        "print(Pdf().invoke(None, job))\n")
+    py = os.path.join(env, "envs", "acme-pdf", "bin", "python")
+    out = subprocess.run([py, "-c", code, os.path.dirname(__file__)], capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip() == "{'refused': 'not_a_pdf'}", out.stderr
