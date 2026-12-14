@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -96,3 +98,36 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     assert [e["st"] for e in sandbox_runs()] == ["uncertain"]
     hosting = {p.name: p.read_text() for p in d.logs}
     assert all("hosting " in text for text in hosting.values()), hosting.keys()
+
+
+@pytest.mark.artifacts
+def test_every_package_runs_from_its_own_environment_installed_from_wheels(deployment):
+    """production.md D (artifacts, installation and hosting): every standard package is built as a
+    wheel, locked with hashes (native wheels among its dependencies), installed into an environment
+    of its own (scripts/artifacts.py), and hosted by a Worker of its own started from it. A session
+    task uses all of them. Each Worker's packages are imported from its environment, never from
+    this repository, and an environment holds no other standard package."""
+    d = deployment
+    assert sorted(d.pools) == ["agent", "auth", "control", "interaction", "mcp", "model", "sandbox", "workspace"]
+    assert d.pools["control"] == ["entelia/core", "entelia/session"]  # std.sessions has no descriptor
+    sid = d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", ALICE, {"key": "r1", "answer": "yes"})
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert "lines: 3" in text and "words:" in text, text
+    for name, proc in d.workers.items():
+        pool = name.rsplit("-", 1)[0]
+        exe = os.readlink(f"/proc/{proc.pid}/exe")
+        assert exe.startswith(str(d.envs / pool)) or os.path.realpath(d.envs / pool / "bin" / "python") == exe, (name, exe)
+        mine = [p.split("/")[1] for p in d.pools[pool]]
+        code = subprocess.run([str(d.envs / pool / "bin" / "python"), "-I", "-c",
+                               "import importlib; print(*[importlib.import_module(m).__file__ for m in %r])"
+                               % ([f"entelia_{m}" for m in mine] + ["entelia_std", "entelia"])],
+                              capture_output=True, text=True, check=True).stdout.split()
+        assert len(code) == len(mine) + 2 and all(path.startswith(str(d.envs / pool)) for path in code), code
+        others = [p.split("/")[1] for q, ps in d.pools.items() if q != pool for p in ps]
+        leaked = subprocess.run([str(d.envs / pool / "bin" / "python"), "-I", "-c",
+                                 "import importlib.util as u; print([p for p in %r if u.find_spec('entelia_' + p)])" % others],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        assert leaked == "[]", (pool, leaked)

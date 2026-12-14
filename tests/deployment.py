@@ -76,13 +76,25 @@ class Deployment:
     logs: list[Path] = field(default_factory=list)
     admin_token: str = ""
     inference: dict = field(default_factory=dict)  # the fake inference servers' requests, by service
+    pools: dict = field(default_factory=lambda: dict(POOLS))  # pool → the packages its Workers host
+    envs: Path | None = None  # @pytest.mark.artifacts: one environment per package (scripts/artifacts.py)
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
         package by its metadata only (a copy of its manifest and descriptor, ENTELIA_CATALOG)."""
         if pool in THIRD_PARTY:
             return {**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"}
+        if self.envs is not None:  # the package's own environment; the tests' fixtures only from here
+            env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
+            known = [str(c) for c in sorted((self.envs.parent / "catalog").iterdir())]  # metadata only (A4)
+            return {**env, "PYTHONPATH": str(HERE),
+                    "ENTELIA_CATALOG": os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])}
         return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
+
+    def python(self, pool: str) -> str:
+        if self.envs is not None and pool in self.pools and pool not in POOLS:
+            return str(self.envs / pool / "bin" / "python")
+        return sys.executable
 
     def admin(self, key: str, to: str, req: dict, give: str | None = None, timeout: float = 60.0) -> dict:
         """One keyed call by the Admin User through its end ``to``; its answer."""
@@ -102,12 +114,12 @@ class Deployment:
         self.logs.append(path)
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
-            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join({**POOLS, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
+            [self.python(pool), "-m", "entelia.worker_cli", "--packages", ",".join({**self.pools, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
              str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log,
             env=self.worker_env(pool))
 
     def start_pools(self, generation: int = 1) -> None:
-        for pool in POOLS:
+        for pool in self.pools:
             self.start_worker(f"{pool}-{generation}", pool)
 
     def prompted(self, token: str, sid: str) -> dict:
@@ -300,8 +312,8 @@ def deployment(request, start_server, tmp_path: Path):
         storage = {"s3": s3.targets}  # the executor selects s3 (the definition's storage_driver)
         spec["storage_driver"] = "s3"
     # the executor selects the runtime (the definition's sandbox_driver); the held adapters log and hold
-    sandbox_drivers = {"bwrap": "fixtures.backends:HeldBwrap", "process": "fixtures.backends:HeldLocal",
-                       "container": "fixtures.backends:HeldContainer"}
+    sandbox_drivers = {"bwrap": "fixtures.sandbox_backends:HeldBwrap", "process": "fixtures.sandbox_backends:HeldLocal",
+                       "container": "fixtures.sandbox_backends:HeldContainer"}
     spec["sandbox_driver"] = "bwrap" if shutil.which("bwrap") else "process"
     if (m := request.node.get_closest_marker("sandbox")) is not None:
         spec["sandbox_driver"] = m.args[0]
@@ -345,7 +357,7 @@ def deployment(request, start_server, tmp_path: Path):
         **storage,
         "mcp_servers": {"tools": mcp_tools}, "oauth": oauth,
         "model_scripts": ["fixtures.model_scripts"],
-        "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
+        "model_drivers": {"scripted": "fixtures.model_backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
@@ -368,6 +380,12 @@ def deployment(request, start_server, tmp_path: Path):
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
     dep.storage = dep_storage
+    if request.node.get_closest_marker("artifacts") is not None:
+        built = os.environ.get("ENTELIA_ARTIFACTS")
+        if not built:
+            pytest.skip("artifacts: set ENTELIA_ARTIFACTS to scripts/artifacts.py's output")
+        dep.envs = Path(built) / "envs"
+        dep.pools = {e.name: (e / "packages.txt").read_text().split() for e in sorted(dep.envs.iterdir())}
     dep.dex = dep_dex  # the OIDC issuer, under @pytest.mark.identity("oidc")
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code

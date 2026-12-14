@@ -5,7 +5,6 @@ its binary (``go build -o bao .`` in an OpenBao checkout). A dev server (in memo
 
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import subprocess

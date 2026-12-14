@@ -55,6 +55,13 @@ The real-backend tests run when their backend is present, and are skipped otherw
 | OpenID Connect sign-in (Dex) | `ENTELIA_DEX_BIN`: a Dex binary (`go build -o dex ./cmd/dex` in a Dex checkout, v2.46.1 used) |
 | OpenBao credential store | `ENTELIA_BAO_BIN`: an OpenBao binary (`go build -o bao .` in an OpenBao checkout, v2.7.3 used) |
 | a real model | `ENTELIA_REAL_MODEL=1` and `OPENROUTER_KEY` |
+| packages installed from wheels | `scripts/artifacts.py all <out>` then `ENTELIA_ARTIFACTS=<out>` |
+
+Packages as artifacts: `scripts/artifacts.py all <out>` builds a wheel for the SDK, the library and
+every package; locks each Worker environment with hashes (native wheels among the dependencies);
+installs each environment from its lockfile alone; and extracts each package's metadata (its
+manifest and descriptors) into `<out>/catalog`. A Worker of an environment runs
+`<out>/envs/<env>/bin/entelia-worker --packages $(cat <out>/envs/<env>/packages.txt)`.
 
 A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-url> <token-file> [config.json] [worker-id]`.
 
