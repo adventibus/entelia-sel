@@ -36,7 +36,7 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow", "plan_ok")
+                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow", "plan_ok", "started")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
             "ctx.summarize", "reasoning.infer", "tool.credential", "tool.authorize", "tool.approve", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
@@ -84,6 +84,7 @@ class AgentState(StdState):
     # Invocation and Delegation
     invocations: dict = {}  # id → {st: approve|pending|cred|sent|delegated, cid, turn, service, req, mcp}
     plan_ok: dict | None = None  # the plan the user approved: {turn, tools} (that turn only)
+    started: list = []  # [{turn, service, req}]: what to call to stop what a call started (``on_stop``)
     next_inv: int = 0
     creds: dict = {}  # service → credential reference (never a secret)
     uncertain: list = []  # [{service, req, reported}]
@@ -137,7 +138,8 @@ class Agent(Standard):
     def nothing_new_after_stop(self, s: AgentState) -> bool:
         t = s.turn
         return t is None or not t["stopped"] or not any(
-            v["turn"] == t["seq"] and v["st"] in ("approve", "pending", "cred") for v in s.invocations.values())
+            v["turn"] == t["seq"] and v["st"] in ("approve", "pending", "cred") and not v.get("stopping")
+            for v in s.invocations.values())
 
     @invariant(reads=("summary_through", "archived_through", "events"))
     def archived_before_discarded(self, s: AgentState) -> bool:

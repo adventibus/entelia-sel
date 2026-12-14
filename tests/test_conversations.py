@@ -367,6 +367,25 @@ def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deploym
     assert u["closers"]["sandbox"]["st"] == "settled" and u["closers"]["sandbox"]["out"] == {"ok": {"disposed": True}}
 
 
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
+    """Gate item 11 (C3): the Agent stops what its calls started (Sandbox ``start`` declares
+    ``on_stop: cancel``). Closing the conversation cancels its background run while the session,
+    and its Sandbox, go on."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
+    run = json.loads(started["ok"]["text"])["ok"]["run"]
+    [pid_file] = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
+    pid, runtime = int(pid_file.read_text()), pid_file.parents[2]
+    until(lambda: _gone(pid) is False, what="the run is running")
+    assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
+    until(lambda: _gone(pid), 30, "the run cancelled")
+    assert (pid_file.parent / "cancelled").exists() and runtime.exists()  # cancelled; the Sandbox stays
+    assert post(d, sid, "c2", op="open") == {"ok": {"conversation": "c2"}}  # the session goes on
+
+
 def _gone(pgid: int) -> bool:
     """No live process is left in the process group (a zombie waiting for its parent is gone)."""
     for stat in pathlib.Path("/proc").glob("[0-9]*/stat"):

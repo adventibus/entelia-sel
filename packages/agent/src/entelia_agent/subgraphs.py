@@ -82,9 +82,25 @@ def result(s: Any, cid: str, out: Any) -> None:
     append(s, "result", cid=cid, content=out)
 
 
+STARTED_KEPT = 32  # what calls started, kept to be stopped (the oldest forgotten beyond it)
+
+
+def stop_started(s: Any, turn: int | None) -> None:
+    """What calls of ``turn`` (``None``: any turn) started is stopped: for each, the call its
+    operation's description names (``on_stop``), made as a call of its own (``stopping``: no
+    Model call, its answer recorded only). An end already reached makes it a no-op."""
+    for x in [x for x in s.started if turn is None or x["turn"] == turn]:
+        s.started.remove(x)
+        iid = f"i{s.next_inv}"
+        s.next_inv += 1
+        s.invocations[iid] = {"st": "pending", "cid": None, "turn": x["turn"], "service": x["service"], "req": x["req"],
+                              "mcp": False, "digest": harness.effect_digest(x["service"], x["req"], None), "stopping": True}
+
+
 def stop_turn(s: Any, why: str) -> bool:
     """The current turn ends: nothing new is invoked or inferred; calls already made are still
-    observed (late replies recorded); subagents are told to stop. Whether a turn was running."""
+    observed (late replies recorded); what its calls started is stopped; subagents are told to
+    stop. Whether a turn was running."""
     t = s.turn
     if t is None or t["end"] is not None:
         return False
@@ -93,6 +109,7 @@ def stop_turn(s: Any, why: str) -> bool:
         if inv["turn"] == t["seq"] and inv["st"] in ("approve", "pending", "cred"):
             del s.invocations[i]
             result(s, inv["cid"], P.refused("stopped"))
+    stop_started(s, t["seq"])
     for sub in s.subagents.values():
         sub["stop"] = True
     return True
@@ -115,7 +132,7 @@ def job(c: Any, m: Any) -> dict:
 
 class Conversation(Fragment):
     writes = ("inbox", "turn", "events", "next_seq", "invocations", "subagents", "closing", "closer", "once",
-              "tools", "descs", "allow", "uncertain", "answers")
+              "tools", "descs", "allow", "uncertain", "answers", "started", "next_inv")
 
     @handle(P.Call, when=call_of("message", "task"), moves={"inbox": [(ABSENT, "queued")]})
     def take_message(self, c: Any, m: P.Call) -> None:
@@ -144,12 +161,14 @@ class Conversation(Fragment):
                 s.allow = [n for n in m.req["allow"] if isinstance(n, str)]
         s.inbox.append({**j, "id": ident, "st": "queued"})
 
-    @handle(P.Call, when=call_of("stop"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT)], "events": EV})
+    @handle(P.Call, when=call_of("stop"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT),
+                                                                  (ABSENT, "pending")], "events": EV})
     def take_stop(self, c: Any, m: P.Call) -> None:
         stopped = stop_turn(c.state, "stopped")
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"stopped": stopped}))
 
-    @handle(P.Call, when=call_of("close"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT)], "events": EV})
+    @handle(P.Call, when=call_of("close"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT),
+                                                                   (ABSENT, "pending")], "events": EV})
     def take_close(self, c: Any, m: P.Call) -> None:
         """Answered when the Agent has returned everything it holds (Ending)."""
         s = c.state
@@ -157,6 +176,7 @@ class Conversation(Fragment):
             return Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused("closing"))
         s.closing, s.closer = "stopping", job(c, m)
         stop_turn(s, "closed")
+        stop_started(s, None)  # the conversation ends: whatever is still started, of any turn
 
     @handle(P.Call, when=call_of("refresh"), moves={"inbox": [(ABSENT, "queued")]})
     def take_refresh(self, c: Any, m: P.Call) -> None:
@@ -593,7 +613,8 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
     ask = harness.needs_approval(s, call["name"], turn)
     s.invocations[iid] = {"st": "approve" if ask else "pending", "cid": cid, "turn": turn, "service": svc, "req": req,
                           "mcp": mcp, "digest": d, **({"tool": call["name"], "input": harness.clip(inp, 600)} if ask else {}),
-                          **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {})}
+                          **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {}),
+                          **({"on_stop": tool["on_stop"]} if "on_stop" in tool else {})}
     return None
 
 
@@ -619,7 +640,7 @@ def needs_credential(g: Any) -> str | None:
 
 
 class Invocation(Fragment):
-    writes = ("invocations", "events", "next_seq", "creds", "uncertain", "plan_ok", *CALLS)
+    writes = ("invocations", "events", "next_seq", "creds", "uncertain", "plan_ok", "started", "next_inv", *CALLS)
 
     @transition(moves={"invocations": [("approve", "approve"), ("approve", ABSENT)], "events": EV},
                 when=lambda g: (held(g, "ui") is not None or "ui" in g.state.missing)
@@ -742,7 +763,7 @@ class Invocation(Fragment):
         Caller.send(tx, held(tx, inv["service"]), req, "tool.invoke", inv=i)
 
     @handle(P.Reply, when=Caller.replies("tool.invoke"),
-            moves={"invocations": [("sent", ABSENT), ("sent", "pending")], "events": EV})
+            moves={"invocations": [("sent", ABSENT), ("sent", "pending"), (ABSENT, "pending")], "events": EV})
     def tool_answered(self, c: Any, m: P.Reply) -> None:
         """The result, also after a Stop (recorded, not acted on). ``uncertain`` is kept: never
         repeated, and reported with the next answer. A credential refused before anything ran
@@ -760,7 +781,16 @@ class Invocation(Fragment):
             names = out["ok"].get("names") if isinstance(out["ok"], dict) else None
             out = P.ok({"names": [n for n in names if isinstance(n, str) and inv["filter"] in n.lower()][:50]
                         if isinstance(names, list) else []})
-        result(s, inv["cid"], {"uncertain": harness.UNCERTAIN_NOTE} if P.outcome(out) == "uncertain" else out)
+        if inv["cid"] is not None:  # a stopping call has none: its answer is recorded only
+            result(s, inv["cid"], {"uncertain": harness.UNCERTAIN_NOTE} if P.outcome(out) == "uncertain" else out)
+        started = (out.get("ok") or {}) if P.outcome(out) == "ok" and isinstance(out.get("ok"), dict) else {}
+        if "on_stop" in inv and isinstance(started.get(inv["on_stop"]["field"]), str):
+            stop = {"turn": inv["turn"], "service": inv["service"],
+                    "req": {"op": inv["on_stop"]["op"], inv["on_stop"]["field"]: started[inv["on_stop"]["field"]]}}
+            s.started = [*s.started, stop][-STARTED_KEPT:]
+            t = s.turn
+            if t is None or t["seq"] != inv["turn"] or t["stopped"]:  # its turn was stopped (a turn ends
+                stop_started(s, inv["turn"])  # with calls outstanding only so): stopped at once
         if inv["mcp"] and m.out == P.refused("unauthorized"):  # revoked or expired: asked again next time
             s.creds.pop(inv["service"], None)
         if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped

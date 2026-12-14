@@ -145,10 +145,13 @@ def catalog(s: Any) -> dict[str, dict]:
         for op, spec in sorted((ops or {}).items()) if isinstance(ops, dict) else []:
             name = f"{svc}__{op}"
             if NAME.match(name) and isinstance(spec, dict):
-                group = spec.get("effect_group")
+                group, stop = spec.get("effect_group"), spec.get("on_stop")
                 out[name] = {"service": svc, "op": op, "description": str(spec.get("description", "")),
                              "input_schema": schema(spec.get("input_schema")),
-                             **({"group": group} if isinstance(group, str) and NAME.match(group) else {})}
+                             **({"group": group} if isinstance(group, str) and NAME.match(group) else {}),
+                             **({"on_stop": {"op": stop["op"], "field": stop["field"]}}
+                                if isinstance(stop, dict) and stop.get("op") in ops and isinstance(stop.get("field"), str)
+                                else {})}
     for svc, tools in sorted(s.mcp.items()):
         for t in tools if isinstance(tools, list) else []:
             name = f"{svc}__{t.get('name')}" if isinstance(t, dict) and isinstance(t.get("name"), str) else ""

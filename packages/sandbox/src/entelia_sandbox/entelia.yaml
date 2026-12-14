@@ -21,6 +21,7 @@ programs:
             Start a long command (argv, no shell) in the background over your workspace; answers its `run`
             id at once. Follow it with poll; stop it with cancel. Nonrepeatable.
           effect_group: command
+          on_stop: {op: cancel, field: run}  # what the caller does with what it started when its work is stopped
           input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string, default: ""}}}
         poll:
           description: >-

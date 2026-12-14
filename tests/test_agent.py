@@ -984,3 +984,83 @@ def test_a_subagent_is_provisioned_with_the_approval_setting_and_the_approved_pl
     finally:
         subgraphs.Caller.send = orig
     assert sent[0]["def"]["approve"] == ["sandbox__*"] and sent[0]["def"]["preapproved"] == ["sandbox__run"]
+
+
+# ---- gate item 11: the Agent's Stop stops what it started (on_stop) ---------------------------------
+
+STOPPABLE = {**OPS, "start": {**OPS["start"], "on_stop": {"op": "cancel", "field": "run"}},
+             "cancel": {"description": "cancel", "input_schema": {"type": "object"}}}
+
+
+def starting(script: Callable[[dict], dict], hold: tuple = ()) -> Sim:
+    """An Agent whose sandbox's ``start`` declares ``on_stop`` (as the Sandbox package does):
+    ``start`` answers a new run id, ``cancel`` answers whether it was running. Calls whose op is
+    in ``hold`` are held until released."""
+    ref: list = []
+    n = iter(range(1, 100))
+
+    def sandbox(req: dict, force: bool = False) -> Any:
+        if req["op"] in hold and not force:
+            return None
+        if req["op"] == "start":
+            return P.ok({"run": f"run-{next(n)}"})
+        return P.ok({"cancelled": True}) if req["op"] == "cancel" else P.ok({"stdout": "3 f"})
+    reg = registry(ref)
+
+    def registry_(req: dict, force: bool = False) -> Any:
+        if req["op"] == "list":
+            return P.ok({"entries": [["model", {"kind": "model"}], ["sandbox", {"kind": "sandbox", "operations": STOPPABLE}]]})
+        return reg(req, force)
+    sim = Sim(agent(skills=""), {"registry": registry_, "workspace": workspace({}), "model": model(script), "sandbox": sandbox})
+    ref.append(sim)
+    return sim
+
+
+def cancels(sim: Sim) -> list[str]:
+    return [r["run"] for n, r in sim.sent if n == "sandbox" and r["op"] == "cancel"]
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_a_stop_cancels_the_runs_its_turn_started(recover):
+    """Gate item 11 (C3): what a turn's calls started is stopped when the turn is: the call the
+    operation's description names (``on_stop``: Sandbox ``start`` → ``cancel``), never shown to
+    the Model. A start answered after the Stop is cancelled at once. Runs of earlier turns are
+    left to run; the conversation's close cancels them too."""
+    sim = starting(calling(("sandbox__start", {"argv": ["sleep", "60"]}), ("sandbox__run", {"argv": ["wc"]})), hold=("run",))
+    sim.recover = recover
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    assert cancels(sim) == [] and len(sim.s.started) == 1
+    sim.user(2, {"op": "stop"})
+    sim.settle()
+    assert cancels(sim) == ["run-1"] and sim.s.started == []
+    assert not any(e["kind"] == "result" and e["content"] == P.ok({"cancelled": True}) for e in sim.s.events)
+    sim.release()
+    sim.settle()
+    assert sim.s.invocations == {}
+    # a start whose answer comes after the Stop: cancelled when it comes
+    sim = starting(calling(("sandbox__start", {"argv": ["sleep", "60"]})), hold=("start",))
+    sim.recover = recover
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    sim.user(2, {"op": "stop"})
+    sim.settle()
+    assert cancels(sim) == []
+    sim.release()
+    sim.settle()
+    assert cancels(sim) == ["run-1"] and sim.s.started == [] and sim.s.invocations == {}
+    # an earlier turn's run is left running by a later Stop, and cancelled by the close
+    sim = starting(calling(("sandbox__start", {"argv": ["sleep", "60"]})))
+    sim.recover = recover
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    assert sim.replies[-1]["out"] == P.ok({"text": "done"}) and cancels(sim) == []
+    sim.user(2, {"op": "stop"})
+    sim.settle()
+    assert cancels(sim) == []
+    sim.user(3, {"op": "close"})
+    sim.settle()
+    assert cancels(sim) == ["run-1"]

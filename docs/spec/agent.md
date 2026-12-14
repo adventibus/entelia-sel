@@ -258,6 +258,16 @@ operations (C9).
   an `uncertain` among them is reported in the stop's turn answer if still unanswered, else kept in
   `uncertain`.
 
+**What calls started is stopped (gate item 11, C3).** An operation's description may declare
+`on_stop: {op, field}` (the Sandbox's `start`: `{op: cancel, field: run}`). When such a call is
+answered `ok` with `field`, the Agent keeps `{turn, service, req: {op, field: value}}` in `started`
+(the last 32). A Stop makes that call for every entry of its turn; a close makes it for every
+entry. The call is made as an invocation of its own (`stopping`, no Model call id). Its answer is
+recorded only and never given to the Model. A start answered after its turn was stopped is
+stopped when the answer comes: a turn ends with calls outstanding only by a Stop. Runs of earlier
+turns are left to run by a later Stop (they were the Model's deliberate background work), and are
+stopped by the close. A cancel of a run already ended is a no-op.
+
 **User approval (gate item 10, defined by the user 2026-12-14: both forms).**
 
 - *Per-tool approval.* `approve` (an initialization parameter, set by the operator in the
