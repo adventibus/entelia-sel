@@ -23,7 +23,10 @@ Flow:
    within ``PENDING_S``. The code is exchanged and the tokens stored under ``(principal,
    resource)``. The pending entry is deleted whatever the outcome.
 3. **``token``**: the principal's access token, refreshed with its refresh token when it has
-   expired. None if there is none, or if the refresh fails.
+   expired. None if there is none, or if the refresh is refused (then deleted, unless another
+   Worker's refresh already replaced it). A refresh the token endpoint does not answer, or answers
+   with a transient status, raises ``credentials.StoreUnavailable`` and keeps the tokens: refused
+   before anything is sent, asked again later.
 """
 
 from __future__ import annotations
@@ -37,6 +40,8 @@ import urllib.parse
 from typing import Any
 
 import httpx
+
+from . import runtime
 
 PENDING_S = 600
 NAME = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
@@ -185,15 +190,24 @@ def token(cfg: dict[str, Any], resource: str, principal: str) -> str | None:
     if not tok.get("refresh_token") or not tok.get("token_endpoint"):
         kept.kept_delete("oauth-tokens", name)
         return None
+    from .credentials import StoreUnavailable
     client_id, client_secret = _client(cfg, resource, conf, {})
     try:
         r = httpx.post(tok["token_endpoint"], timeout=10, data={
             "grant_type": "refresh_token", "refresh_token": tok["refresh_token"], "client_id": client_id,
             "resource": conf["resource_url"], **({"client_secret": client_secret} if client_secret else {})})
-    except httpx.HTTPError:
-        return None
+    except httpx.HTTPError as e:  # the token endpoint did not answer: the tokens are kept
+        raise StoreUnavailable(f"the token refresh failed: {type(e).__name__}") from None
+    if r.status_code in runtime.TRANSIENT_STATUS:  # overloaded, rate-limited: kept, asked again later
+        raise StoreUnavailable(f"the token refresh failed: HTTP {r.status_code}")
     if r.status_code != 200:
-        kept.kept_delete("oauth-tokens", name)  # refused: a new authorization is needed
+        # refused. Another Worker may have refreshed first, and a rotating server then refuses the
+        # refresh token it replaced: the store holds the new one. Else a new authorization is needed.
+        now = kept.kept_get("oauth-tokens", name)
+        if now is not None and now.get("refresh_token") != tok["refresh_token"] and time.time() < now["expires_at"]:
+            return now["access_token"]
+        if now is not None and now.get("refresh_token") == tok["refresh_token"]:
+            kept.kept_delete("oauth-tokens", name)
         return None
     return _keep_token(cfg, principal, resource, r.json(), old=tok)["access_token"]
 

@@ -180,6 +180,7 @@ class HttpClient:
             s = _POOL.get(key)
             if s is None:
                 s = _POOL[key] = _Session(self.url, self.timeout_s, secret)
+            s.used = time.monotonic()  # taken: never idle to _expire before its lock is held (F.3 audit)
         with s.lock:
             s.used = time.monotonic()
             if not s.open and (failed := s.initialize()) is not None:

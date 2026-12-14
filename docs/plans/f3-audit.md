@@ -1,0 +1,51 @@
+# F.3 code audit (2026-12-15)
+
+The directive's F.3 audit over `packages/*/src` and `std/src`: shared mutable state, exception
+handling, unbounded collections, repeated full scans, blocking I/O, secret handling and
+platform-specific assumptions. Every finding was read in the code before it was acted on.
+
+## Fixed
+
+| # | Where | Defect | Fix | Test |
+|---|---|---|---|---|
+| 1 | `session/gateway.py` `alias_token`, `data` | asking about a made-up session id minted and kept an alias token (file and cache): unbounded growth by any user; token files took the umask (often 0644) | a 404 drops the token again; token files are created 0600 | `test_asking_about_made_up_sessions_leaves_no_alias_token_behind` |
+| 2 | `session/gateway.py` handler | no socket timeout: a client that announces a body and never sends it held a request slot forever (64 of them: every request 503) | `request_timeout_s` (default 30) on the connection | `test_the_gateway_bounds_request_bodies_and_requests_at_once` (stalled clients) |
+| 4 | `mcp/client.py` `_call` | `select` on the pipe under a buffered `readline`: an answer written together with a notification sat in the buffer, reported lost (`Uncertain`); a partial line blocked past the deadline; Windows has no `select` on pipes | one reader thread per server process feeding a bounded queue, waited on with the deadline | `test_a_stdio_answer_written_together_with_a_notification_is_read` (fails on the old code) |
+| 5 | `sandbox/bounded.py`, `runtimes.py`, `waiter.py` | a command that left a background child holding its output blocked the caller forever (the pipe never ended); the waiter's time limit killed only the direct child | pipes are drained at most `DRAIN_S` after the command ends; a synchronous command's process group and the waiter's group (but the waiter) are killed when the command ends or times out | checked by hand: `sh -c 'sleep 30 & echo done'` returns at once, a timed-out waiter leaves no process |
+| 6 | `std/oauth.py` `token` | any refresh failure deleted the tokens: an endpoint outage or 429 forced a new authorization, and a lost refresh race (rotating refresh tokens) deleted the winner's token | no answer or a transient status raises `StoreUnavailable` (refused before anything is sent) and keeps the tokens; a refusal takes the store's newer token if another Worker rotated it, and deletes only the token it refused | `test_a_refresh_that_fails_for_a_while_keeps_the_tokens_and_a_lost_race_takes_the_winners` |
+| 10 | `session/gateway.py` `stream_post` | `stream_key` read from the store at every token delta (a file parse, or an OpenBao round trip) | cached 30 s; a credential the cached key does not verify reads it again (at most once a second), so rotation needs no wait | existing stream tests |
+| 12 | `mcp/http.py` `session` | a pooled session taken but not yet locked could be closed by a concurrent `_expire` | marked used under the pool lock when taken | — |
+| 13 | `session/oidc.py` `_key` | while the issuer was down, every request with an unknown `kid` refetched the JWKS under the gateway lock | one attempt per `REFETCH_S`, answered or not | — |
+| 15 | `std/runtime.py` `withdrawn` | the cache's key and types were updated in two steps, read unlocked by concurrent activations | one tuple, replaced whole | `test_package_lock` |
+
+## Open, with the retention spec (state-lifecycle.md; questions 2–4 with the user)
+
+These grow with use and are bounded only by a retention rule. Removing entries
+would change what the programs guarantee (an id never reused, a principal's binding kept), so
+the retention spec decides them; none is changed here.
+
+- **3** Session Provider `sessions`: one entry per `createSession` ever (denied ones included),
+  scanned by `in_status` and the invariant at every step. The entry is what refuses a reused id.
+- **8** Auth `bound`: one entry per session and derivation, scanned per `acquireCredential`.
+- **9** U `prompts` (resolved prompts kept), User Interaction `ids` (never reused), Tool `low` and
+  the record entries of callers that ended without a Release.
+
+## Open, Phase II (platform)
+
+- **7** Windows: `fcntl` imported at module top (`sandbox/attachment.py`, `workspace/storage.py`),
+  `O_DIRECTORY`/`dir_fd`, `os.killpg`, `WNOHANG`; `BASE_ENV`/`ENV` set a POSIX `PATH` and drop
+  `SystemRoot`. macOS: the minimal `PATH` misses Homebrew; the default Sandbox driver is `bwrap`.
+  The desktop packaging (Phase II) chooses the drivers per platform; the stdio MCP read no longer
+  needs `select` (#4).
+
+## Not changed
+
+- **11** `std/stream.py`: a delta is a synchronous POST with a 5 s timeout. Deltas are best
+  effort; an unreachable gateway costs at most 5 s per delta. To revisit with the stream's
+  measurements (F.4).
+- **14** the OAuth authorization URL (with its one-use `state`) is in Auth's record and messages:
+  it is what the user is sent to. The `state` binds the flow to a principal and is one-use with a
+  10-minute expiry; the PKCE verifier and the code never reach state. A reader of the journal who
+  completes the flow first binds their own account's token to the victim's principal (the victim
+  then uses the attacker's account, not the reverse). Recorded as a security trade-off for the
+  user, not changed.

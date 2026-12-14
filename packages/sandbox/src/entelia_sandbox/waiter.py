@@ -9,10 +9,29 @@ Worker that launched it, so a replacement Worker on the same host observes the r
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 
 from entelia_sandbox import bounded
+
+
+def end_the_rest() -> None:
+    """Every other process of the waiter's own group (the command and what it started) killed.
+    The command stays in the waiter's group so that a cancel, which kills that group, reaches it;
+    so the waiter ends it member by member, never itself (F.3 audit: on its time limit and after
+    it returns, nothing it left keeps running or keeps the output open)."""
+    me, group = os.getpid(), os.getpgrp()
+    for stat in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not stat.isdigit() or int(stat) == me:
+            continue
+        try:
+            with open(f"/proc/{stat}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[2]) == group:  # pgrp
+                os.kill(int(stat), signal.SIGKILL)
+        except (OSError, ValueError, IndexError):
+            continue
 
 
 def main() -> None:
@@ -24,7 +43,8 @@ def main() -> None:
     for name in ("stdout", "stderr"):
         open(os.path.join(run_dir, name), "w").close()
     try:
-        exit_code, out, err = bounded.run(command, float(timeout), stdin=subprocess.DEVNULL)
+        exit_code, out, err = bounded.run(command, float(timeout), stdin=subprocess.DEVNULL,
+                                          on_timeout=lambda p: end_the_rest(), after=lambda p: end_the_rest())
     except OSError as e:
         exit_code, out, err = -1, "", str(e)
     if exit_code is None:

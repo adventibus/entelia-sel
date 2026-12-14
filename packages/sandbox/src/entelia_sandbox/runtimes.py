@@ -73,7 +73,7 @@ class LocalRuntime:
         command, cwd = self.command(work, argv, rel)
         try:  # the output read as it comes, its tail kept (finding #10)
             code, out, err = bounded.run(command, self.timeout_s, cwd=cwd, env=ENV, start_new_session=True,
-                                         on_timeout=lambda p: os.killpg(p.pid, signal.SIGKILL))  # the whole group
+                                         on_timeout=_end_group, after=_end_group)  # nothing outlives it
         except OSError as e:
             return _out(-1, "", str(e))
         if code is None:
@@ -391,6 +391,15 @@ class ContainerRuntime(LocalRuntime):
                   f'set -- $(cat /tmp/entelia-run-{run}); '
                   f'[ -n "$1" ] && [ "$(cut -d" " -f22 /proc/$1/stat 2>/dev/null)" = "$2" ] && kill -KILL -"$1"')
         super().kill_run(rid, run, d)
+
+
+def _end_group(p: Any) -> None:
+    """A synchronous command's whole process group ended: on its time limit, and after it returns
+    (what it started in the background does not outlive it; F.3 audit)."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:  # nothing left of it
+        pass
 
 
 def process_identity(pid: int) -> str | None:

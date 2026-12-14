@@ -14,7 +14,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
-import selectors
+import queue
 import subprocess
 import threading
 import time
@@ -33,6 +33,25 @@ class _Process:
     def end(self) -> None:
         self.proc.kill()
         self.proc.wait()
+
+
+def _lines(proc: subprocess.Popen) -> queue.Queue:
+    """The server's output, line by line, read by a thread of its own (F.3 audit). The caller
+    waits on the queue with its deadline: a line already in a read buffer is never missed (as with
+    ``select`` on the pipe under a buffered reader), a partial line never blocks past the deadline,
+    and pipes need no ``select`` (Windows has it only for sockets). The queue is bounded: a
+    server that floods its output waits for its reader. ``""`` marks the end."""
+    got = getattr(proc, "entelia_lines", None)
+    if got is None:
+        got = queue.Queue(maxsize=1024)
+
+        def read() -> None:
+            for line in iter(proc.stdout.readline, ""):
+                got.put(line)
+            got.put("")
+        proc.entelia_lines = got
+        threading.Thread(target=read, daemon=True).start()
+    return got
 
 
 _POOL: dict[tuple[str, str], _Process] = {}
@@ -142,12 +161,12 @@ class StdioClient:
             self._send(proc, {"jsonrpc": "2.0", "id": id_, "method": method, "params": params})
         except OSError:
             return {"error": {"message": "the server closed"}}
-        sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ)
+        lines = _lines(proc)
         while (left := deadline - time.monotonic()) > 0:
-            if not sel.select(left):
+            try:
+                line = lines.get(timeout=left)
+            except queue.Empty:
                 break
-            line = proc.stdout.readline()
             if not line:
                 return {"error": {"message": "the server closed", "lost": True}}
             try:

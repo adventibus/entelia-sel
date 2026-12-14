@@ -208,3 +208,36 @@ def test_a_stdio_server_process_is_kept_per_credential(tmp_path):
         assert [e["key"] for e in log()] == ["k1", "k2", "k4"] and log()[-1]["pid"] != log()[0]["pid"]
     finally:
         C._end_all()
+
+
+def test_a_stdio_answer_written_together_with_a_notification_is_read(tmp_path):
+    """F.3 audit: a server that writes a notification and its answer in one write. Both lines are
+    in the reader's buffer at once; the answer is read at once, not lost at the deadline. A line
+    that never ends (no newline) does not hold the call past its deadline."""
+    import time
+
+    import entelia_mcp.client as C
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'stall':\n"
+        "        sys.stdout.write('{\"partial\": '); sys.stdout.flush(); continue\n"
+        "    note = json.dumps({'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {}})\n"
+        "    sys.stdout.write(note + '\\n' + json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': m['method']}}) + '\\n')\n"
+        "    sys.stdout.flush()\n")
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    c = C.StdioClient({})
+    try:
+        t = time.monotonic()
+        for i in range(1, 4):
+            assert c._call(proc, i, f"m{i}", {}, time.monotonic() + 5)["result"] == {"ok": f"m{i}"}
+        assert time.monotonic() - t < 2
+        t = time.monotonic()
+        assert c._call(proc, 9, "stall", {}, time.monotonic() + 0.5)["error"]["message"] == "no response"
+        assert time.monotonic() - t < 1.5
+    finally:
+        proc.kill()
+        proc.wait()

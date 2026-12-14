@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -78,10 +79,19 @@ class Gateway:
             if alias not in self.tokens:
                 token = secrets.token_hex(16)
                 part = self.alias_dir / f".{alias}.part"
-                part.write_text(token)
+                fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # a bearer: owner-only
+                with os.fdopen(fd, "w") as f:
+                    f.write(token)
                 part.replace(self.alias_dir / alias)
                 self.tokens[alias] = token
             return self.tokens[alias]
+
+    def forget_alias(self, alias: str) -> None:
+        """The token of an alias the Engine does not know (no such session, or one gone) is
+        dropped again: asking about made-up ids leaves nothing behind (F.3 audit)."""
+        with self.lock:
+            self.tokens.pop(alias, None)
+            (self.alias_dir / alias).unlink(missing_ok=True)
 
     def submit(self, alias: str, body: dict) -> int:
         raw = base64.b64encode(json.dumps(body).encode()).decode()
@@ -92,6 +102,8 @@ class Gateway:
     def data(self, alias: str) -> tuple[dict, Any] | None:
         r = self.http.get(f"/v1/external/{alias}/data",
                           headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
+        if r.status_code == 404 and alias != "sessions":  # no executor bound to it: nothing kept
+            self.forget_alias(alias)
         if r.status_code != 200:
             return None
         body = r.json()
@@ -251,12 +263,29 @@ class Gateway:
                 for m in (self.streams, self.stream_known, self.stream_last, *((self.stream_seq,) if ended else ())):
                     m.pop(sid, None)
 
+    STREAM_KEY_S = 30.0
+
+    def stream_key(self, credentials: Any) -> str | None:
+        """``stream_key`` from the credential store, read again at most every ``STREAM_KEY_S``
+        (F.3 audit: not at every delta, one store read or OpenBao round trip each). A delta whose
+        credential the cached key does not verify has the key read again (at most once a second),
+        so a rotated key is in use at its first delta."""
+        now = time.monotonic()
+        cached = getattr(self, "_stream_key", None)
+        if cached is None or now - cached[1] > self.STREAM_KEY_S:
+            cached = self._stream_key = (credentials.secret("stream_key", self.cfg), now)
+        return cached[0]
+
     def stream_post(self, bearer: str | None, body: dict) -> tuple[int, dict]:
         """A Model Worker's delta: its credential is the HMAC of the reference under ``stream_key``,
         and the reference is the one this session's U gives its Agents."""
         from entelia_std import credentials, stream
-        ref, key = body.get("ref"), credentials.secret("stream_key", self.cfg)
+        ref, key = body.get("ref"), self.stream_key(credentials)
         sid = stream.session_of(ref)
+        if key and sid is not None and bearer and not hmac.compare_digest(bearer, stream.credential(key, ref)) \
+                and time.monotonic() - self._stream_key[1] > 1.0:  # perhaps rotated: read again, once a second at most
+            self._stream_key = None
+            key = self.stream_key(credentials)
         if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
             return 401, {"error": "unauthorized"}
         self.stream_sweep()
@@ -325,6 +354,10 @@ class Gateway:
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
+            # a client that stalls (a body never sent, a connection left open) gives its request
+            # slot back after this many seconds (F.3 audit): never held forever
+            timeout = float(gateway.cfg.get("request_timeout_s", 30))
+
             def _reply(self, status: int, out: dict, **headers: str) -> None:
                 raw = json.dumps(out).encode()
                 self.send_response(status)

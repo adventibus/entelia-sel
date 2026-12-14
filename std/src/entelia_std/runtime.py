@@ -54,7 +54,7 @@ def executor() -> str | None:
     return ctx.executor if ctx is not None else None
 
 
-_withdrawn_cache: dict[str, Any] = {}
+_withdrawn_cache: tuple[Any, frozenset[str]] = (None, frozenset())  # ((path, mtime), types): replaced whole
 
 
 def withdrawn(type_: str) -> bool:
@@ -63,14 +63,16 @@ def withdrawn(type_: str) -> bool:
     path = config().get("package_lock")
     if not path:
         return False
+    global _withdrawn_cache
     from . import lock as L
     try:
-        mtime = Path(path).stat().st_mtime_ns
-        if _withdrawn_cache.get("key") != (path, mtime):
-            _withdrawn_cache.update(key=(path, mtime), types=L.withdrawn_types(json.loads(Path(path).read_text())))
+        key = (path, Path(path).stat().st_mtime_ns)
+        cached = _withdrawn_cache  # one read: the key and its types always belong together
+        if cached[0] != key:
+            cached = _withdrawn_cache = (key, frozenset(L.withdrawn_types(json.loads(Path(path).read_text()))))
     except (OSError, ValueError):
         return True  # an unreadable lock provisions nothing new (as a Worker refuses to start on one)
-    return type_ in _withdrawn_cache["types"]
+    return type_ in cached[1]
 
 
 def config() -> dict[str, Any]:

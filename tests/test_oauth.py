@@ -96,3 +96,44 @@ def test_a_stale_or_forged_callback_is_refused(setup):
         oauth.complete(cfg, "never-issued-state", "code")
     with pytest.raises(oauth.OAuthError):
         oauth.complete(cfg, "../../etc/passwd", "code")
+
+
+def test_a_refresh_that_fails_for_a_while_keeps_the_tokens_and_a_lost_race_takes_the_winners(monkeypatch):
+    """F.3 audit: a token endpoint that does not answer, or answers 429/5xx, is
+    ``StoreUnavailable`` (refused before anything is sent, asked again) and the tokens are kept; a
+    refusal after another Worker's refresh rotated the refresh token returns that Worker's token;
+    a refusal of the token the store still holds deletes it (a new authorization)."""
+    from types import SimpleNamespace
+    store: dict = {}
+    fake = SimpleNamespace(kept_get=lambda kind, n: store.get(n), kept_delete=lambda kind, n: store.pop(n, None))
+    monkeypatch.setattr(oauth, "_store", lambda cfg: fake)
+    monkeypatch.setattr(oauth, "_client", lambda *a: ("cid", None))
+    cfg = {"oauth": {"mcp": {"resource_url": "https://r", "redirect_uri": "https://g/cb", "client_id": "cid"}}}
+    name = oauth._name("alice", "mcp")
+    old = {"access_token": "a1", "refresh_token": "r1", "expires_at": 0, "token_endpoint": "https://t"}
+    answers = []
+
+    def post(url, **kw):
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        if callable(a):
+            return a()
+        return SimpleNamespace(status_code=a)
+    monkeypatch.setattr(oauth.httpx, "post", post)
+    store[name] = dict(old)
+    answers[:] = [httpx.ConnectError("down"), 503, 429]
+    for _ in range(3):
+        with pytest.raises(credentials.StoreUnavailable):
+            oauth.token(cfg, "mcp", "alice")
+        assert store[name] == old  # kept
+    winner = {**old, "access_token": "a2", "refresh_token": "r2", "expires_at": time.time() + 60}
+
+    def lost_race():
+        store[name] = winner  # the other Worker's refresh landed first
+        return SimpleNamespace(status_code=400)
+    answers[:] = [lost_race]
+    assert oauth.token(cfg, "mcp", "alice") == "a2" and store[name] == winner
+    store[name] = dict(old)
+    answers[:] = [400]
+    assert oauth.token(cfg, "mcp", "alice") is None and name not in store

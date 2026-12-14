@@ -209,7 +209,7 @@ def test_the_gateway_bounds_request_bodies_and_requests_at_once():
     import threading
     from entelia_session import gateway as gw
     g = object.__new__(gw.Gateway)
-    g.max_body, g.slots = 1024, threading.BoundedSemaphore(2)
+    g.max_body, g.slots, g.cfg = 1024, threading.BoundedSemaphore(2), {"request_timeout_s": 1}
     g.route = lambda method, path, bearer, body: (200, {"echo": len(json.dumps(body))})
     http = g.server(port=0)
     threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -224,8 +224,43 @@ def test_the_gateway_bounds_request_bodies_and_requests_at_once():
         g.slots.release()
         g.slots.release()
         assert httpx.post(url, json={}).status_code == 200
+        # F.3 audit: clients that announce a body and never send it give their slots back
+        import socket
+        import time
+        stalled = []
+        for _ in range(2):
+            c = socket.create_connection(http.server_address)
+            c.sendall(b"POST /v1/anything HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n")
+            stalled.append(c)
+        time.sleep(0.3)
+        assert httpx.post(url, json={}).status_code == 503  # both slots held, for now
+        time.sleep(1.5)  # past request_timeout_s
+        assert httpx.post(url, json={}).status_code == 200
+        for c in stalled:
+            c.close()
     finally:
         http.shutdown()
+
+
+def test_asking_about_made_up_sessions_leaves_no_alias_token_behind(tmp_path):
+    """F.3 audit: the gateway mints an alias token to ask the Engine about a session. For an alias
+    the Engine does not know (404) the token is dropped again, file and cache, so made-up ids grow
+    nothing; a token file is owner-only."""
+    import threading
+    from types import SimpleNamespace
+
+    from entelia_session import gateway as gw
+    g = object.__new__(gw.Gateway)
+    g.lock, g.tokens, g.alias_dir = threading.Lock(), {}, tmp_path
+    known = "session.aaaaaaaa"
+    g.http = SimpleNamespace(get=lambda url, headers: SimpleNamespace(
+        status_code=200 if f"/{known}/" in url else 404,
+        json=lambda: {"generation": 0, "journal_length": 1, "data": ""}))
+    for i in range(50):
+        assert g.data(f"session.{i:08d}") is None
+    assert g.tokens == {} and list(tmp_path.iterdir()) == []
+    g.data(known)
+    assert list(g.tokens) == [known] and (tmp_path / known).stat().st_mode & 0o077 == 0
 
 
 def test_idle_streams_are_dropped_and_an_ended_sessions_numbers_are_never_reused(monkeypatch):

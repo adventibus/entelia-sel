@@ -30,6 +30,7 @@ class Oidc:
         self.leeway = float(cfg.get("leeway_s", 30))
         self.keys: dict[str, Any] = {}
         self.fetched = 0.0
+        self.tried = 0.0
         self.lock = threading.Lock()
 
     def _refresh(self) -> None:
@@ -42,7 +43,10 @@ class Oidc:
 
     def _key(self, kid: str) -> Any:
         with self.lock:
-            if kid not in self.keys and time.monotonic() - self.fetched >= (REFETCH_S if self.fetched else 0):
+            if kid not in self.keys and time.monotonic() - self.tried >= (REFETCH_S if self.tried else 0):
+                # an attempt, answered or not, is the last for REFETCH_S: an issuer that is slow or
+                # down is asked once a minute, not once for every request (F.3 audit)
+                self.tried = time.monotonic()
                 self._refresh()
             return self.keys.get(kid)
 
