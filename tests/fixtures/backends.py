@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from entelia_model.scripted import ScriptedBackend
-from entelia_sandbox.runtimes import BwrapRuntime, LocalRuntime
+from entelia_sandbox.runtimes import BwrapRuntime, ContainerRuntime, LocalRuntime
 from entelia_std import runtime
 
 
@@ -44,4 +44,8 @@ class HeldLocal(LocalRuntime):
 
 
 class HeldBwrap(BwrapRuntime, HeldLocal):
+    pass
+
+
+class HeldContainer(ContainerRuntime, HeldLocal):
     pass

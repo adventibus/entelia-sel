@@ -5,6 +5,9 @@ description = "Entelia worker package entelia/sandbox (manifest: src/entelia_san
 requires-python = ">=3.11"
 dependencies = ["entelia-std"]
 
+[project.optional-dependencies]
+s3 = ["boto3>=1.34"]  # attaching a Workspace scope on S3-compatible storage
+
 [project.entry-points."entelia.programs"]
 "std.sandbox" = "entelia_sandbox:Sandbox"
 

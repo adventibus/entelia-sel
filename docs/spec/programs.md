@@ -110,15 +110,28 @@ scheme, host and port exact, path by whole segments). A target has exactly one f
 adapter cannot map to the contract is answered `backend_error`, never repaired. An unresolvable target raises `Unresolvable`: no answer, no record, the
 activation released and logged. The Agent selects its Model by `model_source` (§12).
 
-**Not yet** (Workspace and Sandbox in M2-D, MCP and Auth in M2-E; sel-target.md §12): each Worker
-binds one implementation per kind (`runtime.backend(kind, default)`, `backends: {kind:
-"module:Class"}`), with a default in the code when its configuration names none — the silent
-fallback the contract forbids.
+**The Workspace (2026-12-14)** selects its storage the same way: the executor's state names
+`driver` (`filesystem`, `s3`, or one of the Worker's `storage_drivers`) and `resource`, the
+storage's identity, the same for every Worker that serves it. The Worker's configuration binds the
+pair (`storage: {resource: directory}`, `s3: {resource: {endpoint, bucket, root, …}}`). One Worker
+serves executors of several drivers and resources at once, and a replacement Worker with the same
+bindings continues. An unbound pair raises `Unresolvable` (`entelia_workspace.targets`): no
+answer, no fallback. A backend failure is answered `refused(unavailable)`; every Workspace
+operation is idempotent. The attach credential carries `{driver, resource, prefix, mode}`, and the
+Sandbox materializes it from its own Worker's bindings (`entelia_sandbox.attachment`; packages do not
+import each other). An attachment it cannot materialize is refused `not_attachable` **before
+anything runs**.
+
+**Not yet** (the Sandbox runtime, MCP and Auth; production.md C3–C5): each Worker binds one
+implementation per kind (`runtime.backend(kind, default)`, `backends: {kind: "module:Class"}`),
+with a default in the code when its configuration names none. That is the silent fallback the
+contract forbids. The Sandbox still gets a per-run scratch copy, with no persistent runtime and no
+write-back (C3 lifecycle, open).
 
 | Package | Interface (`kind`) | Local implementation | Resources in the Worker's configuration |
 |---|---|---|---|
-| `entelia/workspace` | `StorageBackend` (`storage`): read, write, list, stat, delete, each within a scope prefix, refusing a physical target outside it | `LocalStorage` | `storage: {resource: directory}` |
-| `entelia/sandbox` | `SandboxBackend` (`sandbox`): run over an attachment `{resource, prefix, mode}` | `LocalRuntime` (no isolation), `BwrapRuntime` (H_S) | `storage` (the same binding) |
+| `entelia/workspace` | `StorageBackend`, selected by the executor's `driver` and `resource` (above): read, write (`exclusive`: create once), list, stat, delete, each within a scope prefix, refusing a physical target outside it | `LocalStorage` (`filesystem`), `S3Storage` (`s3`, extra `[s3]`) | `storage`, `s3`, `storage_drivers` |
+| `entelia/sandbox` | `SandboxBackend` (`sandbox`): run over an attachment `{driver, resource, prefix, mode}` | `LocalRuntime` (no isolation), `BwrapRuntime` (H_S), `ContainerRuntime` (docker: no network, read-only root, no capabilities, unprivileged user) | `storage`, `s3` (the same bindings), `sandbox_image`, `sandbox_container_cli`, `sandbox_copy_max_bytes` |
 | `entelia/mcp` | `McpClient` (`mcp`): one session, initialize first | `StdioClient` (minimal environment) | `mcp_servers: {name: {command, env}}` |
 | `entelia/model` | `ModelBackend`: the inference contract (`entelia_model.protocol`), selected by the executor's `target` (above) | `ScriptedBackend` (scripts from `model_scripts`), `ClaudeBackend`, `ChatCompletions` (OpenAI-compatible) | `model_drivers`, `model_services`, `model_endpoints` |
 | `entelia-std` | `IdentityBackend` (`identity`), `PolicyBackend` (`policy`), `CredentialBackend` (`credentials`) | `LocalIdentity`, `LocalPolicy`, `LocalVault` | `assertion_key_file`, `policy`, `vault_dir`, `resource_secrets_file` |

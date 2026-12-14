@@ -15,6 +15,9 @@ class LocalStorage:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.dirs = dict(cfg.get("storage") or {})
 
+    def serves(self, resource: str) -> bool:
+        return resource in self.dirs
+
     def _base(self, resource: str) -> Path:
         if resource not in self.dirs:
             raise OutOfScope(f"no storage for {resource!r}")

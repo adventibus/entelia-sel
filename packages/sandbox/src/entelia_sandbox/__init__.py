@@ -12,6 +12,7 @@ from entelia_std.base import job_id
 from entelia_std.fragments import Caller, Invalid, Server
 from entelia_std.tool import Tool, ToolService, ToolState, first
 
+from .attachment import NotAttachable
 from .backend import SandboxBackend
 
 
@@ -95,4 +96,7 @@ class Sandbox(ToolService):
                 return P.refused("out_of_scope")
             attached = {**attached, "prefix": where}
         rt: SandboxBackend = runtime.backend("sandbox", "entelia_sandbox.runtimes:LocalRuntime")
-        return P.ok(rt.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+        try:
+            return P.ok(rt.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+        except NotAttachable:  # refused before anything ran
+            return P.refused("not_attachable")

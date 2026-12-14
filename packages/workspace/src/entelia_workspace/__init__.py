@@ -1,5 +1,6 @@
 """Workspace (SEL11): scoped file storage; new scoped ends only by the service. The state names the
-storage ``resource``; the Worker binds the storage backend (``backend.StorageBackend``)."""
+storage ``driver`` and ``resource`` (``targets``): the executor selects its backend, the Worker
+connects to it."""
 
 from __future__ import annotations
 
@@ -12,11 +13,13 @@ from entelia_std.tool import ToolService, ToolState, first
 
 from entelia_std import runtime
 
+from . import targets
 from .backend import OutOfScope, StorageBackend, Unavailable
 
 
 class WorkspaceState(ToolState):
-    resource: str = ""  # the storage resource, bound to a backend by the Worker
+    resource: str = ""  # the storage's identity, the same for every Worker serving it (targets)
+    driver: str = "filesystem"  # which backend: "filesystem", "s3", or a Worker's own (targets)
     scopes: list[list] = []  # [end, prefix, mode]
 
 
@@ -66,11 +69,11 @@ class Workspace(ToolService):
             return P.refused("no_scope")
         _, prefix, mode = scope
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
-            return P.ok({"resource": s.resource, "prefix": prefix, "mode": mode})
+            return P.ok({"driver": s.driver, "resource": s.resource, "prefix": prefix, "mode": mode})
         path = S.norm(req.get("path"))
         if path is None or not S.within(path, prefix):
             return P.refused("out_of_scope")
-        store: StorageBackend = runtime.backend("storage", "entelia_workspace.storage:LocalStorage")
+        store: StorageBackend = targets.resolve(s.driver, s.resource, runtime.config())  # Unresolvable: no answer
         try:
             return self.operate(store, s.resource, prefix, mode, path, req)
         except OutOfScope:

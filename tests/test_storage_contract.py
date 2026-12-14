@@ -131,3 +131,33 @@ def test_concurrent_exclusive_writes_have_one_winner(store):
         th.join()
     kept = store.read("users", A, "/u/alice/race.txt")
     assert [i for i, ok in results.items() if ok] == [int(kept.split()[1])]
+
+
+
+def test_one_worker_serves_executors_of_different_backends(minio, tmp_path):
+    """C2: the executor selects its storage (driver + resource); one Worker's configuration binds
+    both; a resource it does not bind for that driver is unresolvable: no answer, no fallback."""
+    from entelia_std import runtime
+    from entelia_workspace import WorkspaceState, targets
+    (tmp_path / "local").mkdir()
+    s3 = s3_storage(minio["url"], root="two-drivers")
+    cfg = {"storage": {"local-users": str(tmp_path / "local")}, "s3": s3.targets}
+    runtime.configure(cfg)
+    try:
+        def run(state, req):
+            store = targets.resolve(state.driver, state.resource, runtime.config())
+            return Workspace.operate(store, state.resource, A, "rw", req["path"], req)
+        fs = WorkspaceState(resource="local-users", driver="filesystem")
+        ob = WorkspaceState(resource="users", driver="s3")
+        assert run(fs, {"op": "write", "path": "/u/alice/x", "text": "on disk"}) == P.ok()
+        assert run(ob, {"op": "write", "path": "/u/alice/x", "text": "in the bucket"}) == P.ok()
+        assert (tmp_path / "local" / "u" / "alice" / "x").read_text() == "on disk"
+        assert s3.read("users", A, "/u/alice/x") == "in the bucket"
+        for driver, resource in (("s3", "local-users"), ("filesystem", "users"), ("nfs", "users")):
+            with pytest.raises(targets.Unresolvable):
+                targets.resolve(driver, resource, runtime.config())
+        # a replacement Worker binding the same resource names reaches the same storage
+        runtime.configure({"storage": {"local-users": str(tmp_path / "local")}, "s3": dict(s3.targets)})
+        assert run(ob, {"op": "read", "path": "/u/alice/x"}) == P.ok({"text": "in the bucket"})
+    finally:
+        runtime.configure({})

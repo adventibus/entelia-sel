@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
 from deployment import PLAN, SECRET, until
 from entelia_agent import harness
 
@@ -309,3 +310,25 @@ def test_principals_are_one_path_segment():
     from entelia_session.session import PRINCIPAL
     assert all(PRINCIPAL.match(p) for p in ("alice", "a.b", "alice@example.com", "x-1"))
     assert not any(PRINCIPAL.match(p) for p in ("..", ".", "", "alice/x", "a b", "x" * 129))
+
+
+
+@pytest.mark.sandbox("container")
+@pytest.mark.storage("s3")
+def test_a_task_runs_in_a_container_over_a_workspace_on_s3(deployment):
+    """C2 + C3 in one deployment, by Worker configuration only: the Workspace on S3 (MinIO), the
+    Sandbox's non-repeatable run in a container that sees the session's scope copied from the
+    bucket. No program changed."""
+    d = deployment
+    sid = d.session(ALICE)
+    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    assert status == 202
+    until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
+    pid = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["prompt"]
+    assert answer(d, ALICE, sid, "r1", "yes")[0] == 202
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert "lines: 3" in text, text  # wc -l plan.md, in the container, on the bucket's copy
+    runs = (d.dir / "sandbox.log").read_text().splitlines()
+    assert [json.loads(r)["argv"] for r in runs] == [["wc", "-l", "plan.md"]]
+    assert pid

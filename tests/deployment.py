@@ -234,7 +234,11 @@ def deployment(request, start_server, tmp_path: Path):
         root = "dep-" + os.urandom(4).hex()  # this test's own key prefix in the shared bucket
         s3 = s3_storage(url, root=root)
         s3.write("users", "/", "/users/alice/notes/plan.md", PLAN)
-        storage = {"s3": s3.targets, "backends": {"storage": "entelia_workspace.s3:S3Storage"}}
+        storage = {"s3": s3.targets}  # the executor selects s3 (the definition's storage_driver)
+        spec["storage_driver"] = "s3"
+    sandbox_runtime = "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"
+    if (m := request.node.get_closest_marker("sandbox")) is not None and m.args[0] == "container":
+        sandbox_runtime = "fixtures.backends:HeldContainer"
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -242,15 +246,14 @@ def deployment(request, start_server, tmp_path: Path):
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
-        **{k: v for k, v in storage.items() if k != "backends"},
+        **storage,
         "mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}},
         "model_scripts": ["fixtures.model_scripts"],
         "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
-        "backends": {"sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal",
-                     **storage.get("backends", {})}}))
+        "backends": {"sandbox": sandbox_runtime}}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias

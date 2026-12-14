@@ -1,5 +1,8 @@
 {
  "params": {
+  "driver": {
+   "type": "string"
+  },
   "resource": {
    "type": "string"
   },
@@ -12,6 +15,7 @@
  },
  "public": {},
  "state": {
+  "driver": "filesystem",
   "env": null,
   "resource": "",
   "scopes": []
