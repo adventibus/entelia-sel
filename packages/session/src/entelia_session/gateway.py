@@ -149,7 +149,7 @@ class Gateway:
             status = self.submit(f"session.{sid}", {"op": "release", "below": below, "assertion": assertion})
             return (202, {"below": below}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
         seq = body.get("seq")
-        if isinstance(seq, int) and not isinstance(seq, bool) and seq < got[1].get("low", 0):
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq < got[1].get("watermark", 0):
             return 409, {"error": "released"}  # never sent again (U ignores it too)
         key = body.get("key")
         if not isinstance(key, str) or not KEY.match(key):
@@ -180,7 +180,7 @@ class Gateway:
             status = {"status": r["status"], **({"result": r["out"]} if r["status"] == "done" else {})}
         else:  # nothing committed for the key, or released (``low``: a key of a lower seq was)
             status = {"status": "unknown"}
-        return 200, {**status, "low": x.get("low", 0), **meta}
+        return 200, {**status, "low": x.get("watermark", 0), **meta}
 
     def get_prompts(self, principal: str, sid: str) -> tuple[int, dict]:
         got = self.session_state(sid, principal)

@@ -163,7 +163,7 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
             new_del = [d for d in after["delegations"] if d not in b["delegations"]]
             if b["delegations"] != after["delegations"][:len(b["delegations"])]:
                 bad.append(f"J≤{i} {cre}: a delegation removed or changed")
-            low0, low = b.get("low", 0), after.get("low", 0)
+            low0, low = b.get("watermark", 0), after.get("watermark", 0)
             if low < low0:
                 bad.append(f"J≤{i} {cre}: the watermark fell from {low0} to {low}")  # I0′
             for k, r in b["requests"].items():

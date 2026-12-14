@@ -135,12 +135,24 @@ def test_a_release_drops_settled_entries_below_the_watermark_and_a_released_requ
                            req("respond", "old", prompt="p"), req("respond", "bad", seq=-1, prompt="p")])
     assert s.requests["bad"]["out"] == P.refused("bad_request")  # a seq that is no count
     s, _ = settle(us, s, [req("release", who="bob", below=4)])
-    assert set(s.requests) == {"k0", "k1", "k2", "k3", "old", "bad"} and s.low == 0  # not the principal's
+    assert set(s.requests) == {"k0", "k1", "k2", "k3", "old", "bad"} and s.watermark == 0  # not the principal's
     s, _ = settle(us, s, [req("release", below=4)])
-    assert s.low == 2  # k2 is not settled: it and everything above it stay
+    assert s.watermark == 2  # k2 is not settled: it and everything above it stay
     assert set(s.requests) == {"k2", "k3", "old", "bad"}
     refused = s.refused
     s, _ = settle(us, s, [req("respond", "k0", seq=0, prompt="p"), req("respond", "new", seq=1, prompt="p")])
     assert set(s.requests) == {"k2", "k3", "old", "bad"} and s.refused == refused + 2  # never taken again
     s, _ = settle(us, s, [req("release", below=1)])
-    assert s.low == 2  # never falls
+    assert s.watermark == 2  # never falls
+
+
+def test_u_reads_a_callers_release_on_an_end_it_serves(worker):
+    """Found by a timing-dependent failure: U serves its Agents' calls on their spawn channels, and
+    an Agent releases its settled keys there (SEL4 T0′) before it returns its end. U keeps no
+    record of those calls, so it reads the release and drops it; an unread one would keep the
+    channel from ever being reclaimed. (I0′'s watermark once shadowed this: a field named ``low``
+    made U look like a Tool.)"""
+    us = UserSession()
+    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
+    s, commits = settle(us, s0, e1=P.Release(15).payload())
+    assert commits, "the release was not read"

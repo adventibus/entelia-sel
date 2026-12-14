@@ -323,18 +323,18 @@ def test_ingress_release():
     """I0′: an entry goes only when settled and below a watermark raised in the same commit; the
     watermark never falls; nothing is recorded below it."""
     r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
-    base = {**user(a={**r, "seq": 0}, b={**r, "seq": 1}, c={**r, "seq": 2, "status": "accepted", "out": None}), "low": 0}
+    base = {**user(a={**r, "seq": 0}, b={**r, "seq": 1}, c={**r, "seq": 2, "status": "accepted", "out": None}), "watermark": 0}
     a = snap({"u": ("std.session", base)})
 
     def check(x):
         return checks.ingress([a, snap({"u": ("std.session", x)})], allow)
 
-    released = {**base, "low": 2, "requests": {"c": base["requests"]["c"]}}
+    released = {**base, "watermark": 2, "requests": {"c": base["requests"]["c"]}}
     assert check(released) == []
     assert any("removed" in v for v in check({**base, "requests": {"c": base["requests"]["c"]}}))  # no release
-    assert any("removed" in v for v in check({**base, "low": 3, "requests": {}}))  # c was not settled
+    assert any("removed" in v for v in check({**base, "watermark": 3, "requests": {}}))  # c was not settled
     assert any("fell" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
-                                                     snap({"u": ("std.session", {**released, "low": 1})})], allow))
+                                                     snap({"u": ("std.session", {**released, "watermark": 1})})], allow))
     again = {**released, "requests": {**released["requests"], "a": {**r, "seq": 0}}}
     assert any("below the watermark" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
                                                                    snap({"u": ("std.session", again)})], allow))

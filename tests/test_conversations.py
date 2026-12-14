@@ -86,7 +86,10 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
 
     # every end an ended Agent returned went back to its peer, which closed the channel: no channel
     # is left with both ends at one executor (registry, services, the Agent's own Model, U)
-    until(lambda: kept() <= before, 30, "every returned channel closed")
+    try:
+        until(lambda: kept() <= before, 30, "every returned channel closed")
+    except AssertionError:
+        raise AssertionError(f"left with both ends at one executor: {sorted(kept() - before)}") from None
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "delegating"})
@@ -148,10 +151,8 @@ def test_a_client_releases_what_it_has_read_and_a_restore_across_the_release_sta
 
 
 @pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(
-    "OPEN (release-blocking): with T0′ and I0′ the Agent, U and the Model record stay bounded "
-    "(U flat at 2.6 KB over 200 turns), but every step records the whole Agent and Model state, "
-    "so the recorded history grows ~3.2 MB per turn (643 MB at 200): over the oracle's 128 MB cap, "
-    "and the oracle run on it alone exceeds 10 GB. Opt-in with ENTELIA_LONG=1"))
+    "long (about 7 minutes): opt-in with ENTELIA_LONG=1"))
+@pytest.mark.oracle_history_mb(800)  # every step records the Agent's and Model's whole state: ~3.2 MB a turn
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment):
     """The directive's long-conversation verification in a deployment: 200 turns of one

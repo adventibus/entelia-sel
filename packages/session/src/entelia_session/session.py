@@ -350,10 +350,10 @@ def release(s: Any, below: int) -> None:
     drops what it still needs. Entries without ``seq`` are never released."""
     busy = {c.get("request") for c in s.calls}
     held = [r["seq"] for k, r in s.requests.items() if "seq" in r and (r["status"] != "done" or k in busy)]
-    low = max(s.low, min([below, *held]))
-    if low == s.low:
+    low = max(s.watermark, min([below, *held]))
+    if low == s.watermark:
         return
-    s.low = low
+    s.watermark = low
     gone = [k for k, r in s.requests.items() if "seq" in r and r["seq"] < low]
     for k in gone:
         del s.requests[k]
@@ -384,7 +384,10 @@ class SessionState(StdState):
     delegations: list = []  # [principal, scope]
     requests: dict = {}  # the ingress record, by the client's key
     conflicts: list = []
-    low: int = 0  # I0′: the watermark; requests of a lower ``seq`` were released and are refused
+    # I0′: the watermark (``low`` in the proposal and the User API); requests of a lower ``seq`` were
+    # released and are refused. Not named ``low``: that name marks a Tool's per-end T0′ bound, and a
+    # program with it is taken for a Tool that reads ``release`` itself (fragments.Server)
+    watermark: int = 0
     prompts: list = []  # {iota, question, status: pending|resolved, answer?, by?} (SEL10)
     refused: int = 0
     descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
@@ -497,7 +500,7 @@ class UserSession(Standard):
                 release(s, value["below"])
             return
         seq = value.get("seq")
-        if is_count(seq) and seq < s.low:  # released: refused, never recorded nor run again
+        if is_count(seq) and seq < s.watermark:  # released: refused, never recorded nor run again
             s.refused += 1
             return
         u = admitted(s, claims, value.get("op"))
