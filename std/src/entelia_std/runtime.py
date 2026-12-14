@@ -47,6 +47,12 @@ def current_right() -> int | None:
     return ctx.right if ctx is not None else None
 
 
+def executor() -> str | None:
+    """The executor the calling activation runs, else ``None`` (outside any Worker)."""
+    ctx = current()
+    return ctx.executor if ctx is not None else None
+
+
 def config() -> dict[str, Any]:
     """The configuration of the Worker the calling activation runs on, else the default."""
     cfg = _worker_config.get()

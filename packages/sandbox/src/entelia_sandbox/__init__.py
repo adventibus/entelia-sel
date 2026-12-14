@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib
+import json
 from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, handle, transition
@@ -16,8 +19,29 @@ from .attachment import NotAttachable
 from .backend import SandboxBackend
 
 
+DRIVERS = {"process": "entelia_sandbox.runtimes:LocalRuntime", "bwrap": "entelia_sandbox.runtimes:BwrapRuntime",
+           "container": "entelia_sandbox.runtimes:ContainerRuntime"}
+
+
+class Unresolvable(RuntimeError):
+    """This Worker cannot run the driver the executor selected: no answer, no fallback."""
+
+
+def resolve(driver: str) -> SandboxBackend:
+    """The Worker's runtime for ``driver`` (its ``sandbox_drivers`` may add or replace adapters)."""
+    cfg = runtime.config()
+    spec = {**DRIVERS, **(cfg.get("sandbox_drivers") or {})}.get(driver)
+    if spec is None:
+        raise Unresolvable(f"this Worker has no sandbox driver {driver!r}")
+    module, _, name = spec.partition(":")
+    return getattr(importlib.import_module(module), name)(cfg)
+
+
 class SandboxState(ToolState):
     ws: Endpoint | None = None  # the Workspace end it runs over, bound once by its provisioner
+    driver: str = "bwrap"  # the runtime the executor selects (process, bwrap, container, a Worker's own)
+    runtime: dict | None = None  # {id, status}: committed at bind, before any external effect
+    omit_defaults = (*ToolState.omit_defaults, "runtime")
 
 
 class Sandbox(ToolService):
@@ -39,8 +63,8 @@ class Sandbox(ToolService):
     type = "std.sandbox"
     State = SandboxState
     EFFECT = "nonrepeatable"
-    OPS = {"run": "invoke", "bind": "local"}
-    PREPARE = ("run",)
+    OPS = {"run": "invoke", "dispose": "invoke", "bind": "local", "status": "local"}
+    PREPARE = ("run", "dispose")
     fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Invalid)
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
@@ -53,7 +77,33 @@ class Sandbox(ToolService):
         if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
             return self.answer(tx, job, P.refused("not_bindable"))
         s.ws = P.ep(ws)
+        # the runtime's identity, committed before any external effect: every Worker serving this
+        # executor reaches the same runtime by it (sandbox-runtime-lifecycle.md §2)
+        seed = json.dumps([runtime.executor() or "local", job["via"], job["key"]], sort_keys=True, default=str)
+        s.runtime = {"id": "sbx-" + hashlib.sha256(seed.encode()).hexdigest()[:20], "status": "bound"}
         self.done(tx, job, P.ok())
+
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
+                when=lambda g: first(g, "accepted", {"status"}) is not None)
+    def status(self, tx: Any) -> None:
+        """The committed observation: the driver, the runtime and the runs in progress."""
+        job = first(tx, "accepted", {"status"})
+        tx.state.work.remove(job)
+        job, s = {k: job[k] for k in ("via", "key", "req")}, tx.state
+        running = [e["key"] for e in s.record if e["st"] == "intent" and e["req"].get("op") == "run"]
+        self.done(tx, job, P.ok({"driver": s.driver, "runtime": s.runtime, "running": running}))
+
+    @transition(moves={"work": [("accepted", "ready"), ("accepted", ABSENT)]},
+                when=lambda g: first(g, "accepted", {"dispose"}) is not None)
+    def disposing(self, tx: Any) -> None:
+        """No run is accepted from here on; the runtime is removed by the invocation."""
+        job, s = first(tx, "accepted", {"dispose"}), tx.state
+        if s.runtime is None:
+            s.work.remove(job)
+            return self.answer(tx, job, P.refused("unbound"))
+        resolve(s.driver)  # Unresolvable: no answer (never an intent this Worker cannot invoke)
+        s.runtime = {**s.runtime, "status": "disposing"}
+        job["status"] = "ready"
 
     @transition(moves={"work": [("accepted", "attaching"), ("accepted", ABSENT)]},
                 when=lambda g: first(g, "accepted", {"run"}) is not None)
@@ -65,9 +115,13 @@ class Sandbox(ToolService):
                 or not (where is None or isinstance(where, str)):
             s.work.remove(job)
             return self.answer(tx, job, P.refused("bad_request"))
-        if s.ws is None or not tx.owns(s.ws):
+        if s.ws is None or not tx.owns(s.ws) or s.runtime is None:
             s.work.remove(job)
             return self.answer(tx, job, P.refused("unbound"))
+        if s.runtime["status"] != "bound":
+            s.work.remove(job)
+            return self.answer(tx, job, P.refused("disposed"))
+        resolve(s.driver)  # Unresolvable: no answer (never an intent this Worker cannot invoke)
         job["status"] = "attaching"
         Caller.send(tx, s.ws, {"op": "attach"}, "attach", job=job_id(job))
 
@@ -88,15 +142,22 @@ class Sandbox(ToolService):
         tx.state.work.remove(job)
         self.answer(tx, job, P.refused("attach_failed"))
 
-    def invoke(self, s: ToolState, job: dict) -> dict:
+    def invoke(self, s: SandboxState, job: dict) -> dict:
+        if job["req"]["op"] == "dispose":
+            return P.ok({"disposed": resolve(s.driver).dispose(s.runtime["id"])})
         attached, where = job.get("attached"), job["req"].get("dir")
-        if where is not None:  # a part of the bound scope
+        rel = ""
+        if where is not None:  # a directory of the bound scope
             where = S.norm(where)
             if attached is None or where is None or not S.within(where, attached["prefix"]):
                 return P.refused("out_of_scope")
-            attached = {**attached, "prefix": where}
-        rt: SandboxBackend = runtime.backend("sandbox", "entelia_sandbox.runtimes:LocalRuntime")
+            rel = where[len(attached["prefix"]):].strip("/")
+        rt, rid = resolve(s.driver), s.runtime["id"]
         try:
-            return P.ok(rt.run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+            rt.ensure(rid, attached)
+            out = rt.exec(rid, job["req"]["argv"], rel, attached, tag=[job["via"], job["key"]])
         except NotAttachable:  # refused before anything ran
             return P.refused("not_attachable")
+        if out.get("synced") is None and attached.get("mode") == "rw":
+            return P.UNCERTAIN  # it ran; its effect on the Workspace is unknown
+        return P.ok(out)

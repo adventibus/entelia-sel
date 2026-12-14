@@ -88,11 +88,17 @@ SCRIPTS["acme"] = acme
 
 
 def chat(request: dict) -> dict:
-    """A conversation partner: ``read <path>`` reads the file and answers its first line; anything
+    """A conversation partner: ``read <path>`` reads the file and answers its first line; ``sh
+    <command>`` runs it in the session's sandbox and answers its output; anything
     else is echoed with the number of user messages the Model sees (the context kept across turns)."""
     if (s := summary(request)) is not None:
         return s
     text = task_of(request)
+    if text.startswith("sh "):  # one command in the session's sandbox; answers its stdout
+        ran = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
+        if ran is None:
+            return use("sandbox__run", {"argv": ["sh", "-c", text[len("sh "):]]}, request)
+        return result(ran["ok"]["stdout"].strip() if "ok" in ran else f"not run: {ran}")
     if text.startswith("read "):
         read = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if read is None:

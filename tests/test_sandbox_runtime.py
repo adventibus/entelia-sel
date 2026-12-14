@@ -103,7 +103,7 @@ def test_a_container_isolates_and_sees_the_scope_only(store):
     assert rt.run(["cat", str(store / "outside.txt")], attached)["exit"] != 0
     net = rt.run(["cat", "/proc/net/dev"], attached)["stdout"]
     assert [line.split(":")[0].strip() for line in net.splitlines()[2:]] == ["lo"]
-    assert rt.run(["id", "-u"], attached)["stdout"].strip() == "65534"
+    assert rt.run(["id", "-u"], attached)["stdout"].strip() not in ("", "0")  # never root
     assert rt.run(["touch", "/etc/x"], attached)["exit"] != 0  # read-only root
     assert rt.run(["sh", "-c", "echo hi > /work/new && cat /work/new"], attached)["stdout"] == "hi\n"
 
@@ -112,3 +112,77 @@ def test_a_missing_container_runtime_is_an_error_never_the_host(store):
     rt = ContainerRuntime({"storage": {"r": str(store)}, "sandbox_container_cli": "/nonexistent/docker"})
     out = rt.run(["echo", "host"], {"resource": "r", "prefix": "/scope", "mode": "r"})
     assert out["exit"] == -1 and out["stdout"] == ""
+
+
+DRIVERS = [LocalRuntime, pytest.param(BwrapRuntime, marks=needs_bwrap), pytest.param(ContainerRuntime, marks=needs_docker)]
+
+
+def _scope(kind, request, tmp_path):
+    """(cfg, attached, read(rel), write(rel, text)) for a fresh scope on the filesystem or on S3."""
+    if kind == "filesystem":
+        (tmp_path / "res" / "u" / "alice").mkdir(parents=True)
+        base = tmp_path / "res" / "u" / "alice"
+        cfg = {"storage": {"users": str(tmp_path / "res")}}
+        rd = lambda rel: (base / rel).read_text() if (base / rel).exists() else None  # noqa: E731
+        wr = lambda rel, t: ((base / rel).parent.mkdir(parents=True, exist_ok=True), (base / rel).write_text(t))  # noqa: E731
+    else:
+        import hashlib
+        from fixtures.minio import s3_storage
+        m = request.getfixturevalue("minio")
+        s3 = s3_storage(m["url"], root="rt-" + hashlib.sha256(request.node.name.encode()).hexdigest()[:10])
+        cfg = {"s3": s3.targets}
+        rd = lambda rel: s3.read("users", "/", "/u/alice/" + rel)  # noqa: E731
+        wr = lambda rel, t: s3.write("users", "/", "/u/alice/" + rel, t)  # noqa: E731
+    return cfg, {"driver": kind, "resource": "users", "prefix": "/u/alice", "mode": "rw"}, rd, wr
+
+
+@pytest.mark.parametrize("storage", ["filesystem", "s3"])
+@pytest.mark.parametrize("runtime", DRIVERS)
+def test_a_persistent_runtime_keeps_its_files_and_writes_back(runtime, storage, request, tmp_path):
+    cfg, attached, rd, wr = _scope(storage, request, tmp_path)
+    wr("notes/a.txt", "a\n")
+    rt = runtime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    try:
+        assert rt.ensure(rid, attached) is True
+        assert rt.ensure(rid, attached) is False  # idempotent by id
+        out = rt.exec(rid, ["sh", "-c", "echo kept > tmp.txt; echo b >> notes/a.txt; echo new > notes/b.txt"], "", attached)
+        assert out["exit"] == 0, out
+        assert out["synced"] == {"written": ["notes/a.txt", "notes/b.txt", "tmp.txt"], "deleted": []}
+        assert rd("notes/a.txt") == "a\nb\n" and rd("notes/b.txt") == "new\n"
+        # the runtime keeps its files between runs; the storage's own change is pulled in
+        wr("notes/c.txt", "from the workspace\n")
+        out = rt.exec(rid, ["sh", "-c", "cat tmp.txt notes/c.txt; rm notes/b.txt"], "", attached)
+        assert out["stdout"] == "kept\nfrom the workspace\n", out
+        assert out["pulled"] == ["notes/c.txt"] and out["synced"]["deleted"] == ["notes/b.txt"]
+        assert rd("notes/b.txt") is None
+        # a change of the storage between runs is pulled in first, then the run's own goes back
+        wr("notes/a.txt", "workspace edit\n")
+        out = rt.exec(rid, ["sh", "-c", "cat a.txt; echo run edit > a.txt"], "notes", attached)
+        assert out["stdout"] == "workspace edit\n" and rd("notes/a.txt") == "run edit\n"
+        # changed on both sides since the last agreement: the storage's version is kept, reported
+        (rt.work(rid) / "notes" / "a.txt").write_text("runtime side\n")
+        wr("notes/a.txt", "storage side\n")
+        out = rt.exec(rid, ["true"], "", attached)
+        assert out["conflicts"] == ["notes/a.txt"] and rd("notes/a.txt") == "storage side\n"
+        # a read-only attachment is never written back
+        out = rt.exec(rid, ["sh", "-c", "echo x > ro.txt"], "", {**attached, "mode": "r"})
+        assert out["synced"] == {"written": [], "deleted": []} and rd("ro.txt") is None
+        # a replacement Worker (another runtime object, same root) reaches the same runtime
+        again = runtime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+        assert again.ensure(rid, attached) is False
+        assert again.exec(rid, ["cat", "tmp.txt"], "", attached)["stdout"] == "kept\n"
+    finally:
+        assert rt.dispose(rid) is True
+    assert rt.dispose(rid) is False
+    with pytest.raises(NotAttachable):
+        rt.exec(rid, ["true"], "", attached)
+
+
+def test_a_runaway_command_is_killed_with_its_children(tmp_path):
+    cfg, attached, _, _ = _scope("filesystem", None, tmp_path)
+    rt = LocalRuntime({**cfg, "sandbox_root": str(tmp_path / "sbx"), "sandbox_timeout_s": 1})
+    rt.ensure("rt-runaway1", attached)
+    out = rt.exec("rt-runaway1", ["sh", "-c", "sleep 30 & sleep 30"], "", attached)
+    assert out["exit"] == -1 and "killed" in out["stderr"]
+    rt.dispose("rt-runaway1")

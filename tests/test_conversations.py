@@ -175,3 +175,30 @@ def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
     events = harness.transcript({n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)})
     assert [e["text"] for e in events if e["kind"] == "user"] == [f"read {PLAN}", "hello"]
     assert not (d.dir / "ws" / "users" / "alice" / ".entelia").exists()  # nothing on the local disk
+
+
+
+def _runtime_keeps_files_and_writes_back(d):
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
+    assert say("m1", "sh echo one > made.txt; mkdir -p out; echo written > out/w.txt; echo done") == "done"
+    assert say("m2", "sh cat made.txt") == "one"  # the runtime kept the file between runs
+    assert say("m3", "read /users/alice/out/w.txt") == "written"  # written back to the Workspace
+    runs = [json.loads(r) for r in (d.dir / "sandbox.log").read_text().splitlines()]
+    assert len({r["runtime"] for r in runs}) == 1, runs  # one persistent runtime for the session
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_the_sessions_sandbox_runtime_persists_and_writes_back(deployment):
+    """C3: the session's Sandbox has one persistent runtime (its id committed at bind): a file made
+    by one run is there for the next, and an rw scope's changes reach the Workspace."""
+    _runtime_keeps_files_and_writes_back(deployment)
+
+
+@pytest.mark.sandbox("container")
+@pytest.mark.storage("s3")
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_persistent_container_runtime_over_s3(deployment):
+    """The same on a container runtime over a Workspace on S3, by configuration only."""
+    _runtime_keeps_files_and_writes_back(deployment)

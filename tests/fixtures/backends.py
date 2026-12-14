@@ -33,19 +33,25 @@ class HeldModel(ScriptedBackend):
         return super().infer(model, request)
 
 
-class HeldLocal(LocalRuntime):
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        super().__init__(cfg)
-        self.cfg = cfg
+class Held:
+    """Logs and holds every start of a command, before the runtime's own (placed first)."""
 
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         started(self.cfg, "sandbox", {"argv": argv, "tag": tag})
         return super().run(argv, attached, tag)
 
+    def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
+        started(self.cfg, "sandbox", {"argv": argv, "tag": tag, "runtime": rid})
+        return super().run_in(rid, argv, rel, tag)
 
-class HeldBwrap(BwrapRuntime, HeldLocal):
+
+class HeldLocal(Held, LocalRuntime):
     pass
 
 
-class HeldContainer(ContainerRuntime, HeldLocal):
+class HeldBwrap(Held, BwrapRuntime):
+    pass
+
+
+class HeldContainer(Held, ContainerRuntime):
     pass

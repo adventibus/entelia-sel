@@ -1,20 +1,44 @@
-"""The Sandbox's local runtimes. Each run gets a scratch copy of the attached scope: links are
-copied as links, never followed, and a scope whose physical directory lies outside its resource is
-not attached. Changes are not written back (a persistent runtime with the Workspace attached is
-M2-D, sel-target.md §12). ``LocalRuntime`` is not an isolation boundary; ``BwrapRuntime`` is
-(H_S on Linux, security.md §5)."""
+"""The Sandbox's runtimes (docs/spec/proposals/sandbox-runtime-lifecycle.md).
+
+A runtime is **persistent**: it has an ``id`` chosen and committed by the Sandbox before any
+external effect. Every operation is idempotent by that id, so a retry or a replacement Worker
+reaches the same runtime:
+
+- ``ensure(id, attached)`` creates the runtime (the scope copied in, with a manifest) or finds it;
+  it returns whether it created it;
+- ``exec(id, argv, rel, attached)`` refreshes the copy from the storage, runs in the runtime's
+  ``/work/<rel>``, then writes the run's changes back (``rw`` only; attachment);
+- ``dispose(id)`` removes the runtime if it is there.
+
+``run(argv, attached)`` is the one-shot form: a throwaway copy, nothing written back.
+
+Drivers:
+
+- ``LocalRuntime`` (``process``): **not** an isolation boundary;
+- ``BwrapRuntime`` (``bwrap``): H_S on Linux;
+- ``ContainerRuntime`` (``container``): Docker-compatible, also an isolation boundary.
+
+The Worker's ``sandbox_root`` holds the runtimes' directories (security.md §5)."""
 
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from .attachment import NotAttachable, filesystem_source, materialize
+from .attachment import NotAttachable, filesystem_source, materialize, refresh, write_back
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+ID = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
+
+
+def _out(code: int, stdout: str, stderr: str) -> dict:
+    return {"exit": code, "stdout": stdout[-8192:], "stderr": stderr[-8192:]}
 
 
 class LocalRuntime:
@@ -24,6 +48,7 @@ class LocalRuntime:
         self.cfg = cfg
         self.timeout_s = float(cfg.get("sandbox_timeout_s", 30))
         self.max_bytes = int(cfg.get("sandbox_copy_max_bytes", 64 * 2**20))
+        self.root = Path(cfg.get("sandbox_root") or Path(tempfile.gettempdir()) / "entelia-sandboxes")
 
     def source(self, attached: dict | None) -> Path | None:
         """The attached filesystem scope's physical directory, if it is inside its resource."""
@@ -32,34 +57,110 @@ class LocalRuntime:
         except NotAttachable:
             return None
 
-    def command(self, scratch: str, argv: list[str]) -> tuple[list[str], str | None]:
-        return argv, scratch
+    # -- one process ------------------------------------------------------------------------------
+
+    def command(self, work: str, argv: list[str], rel: str = "") -> tuple[list[str], str | None]:
+        return argv, os.path.join(work, rel)
+
+    def _spawn(self, work: str, argv: list[str], rel: str) -> dict:
+        command, cwd = self.command(work, argv, rel)
+        try:
+            p = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=ENV, start_new_session=True)
+        except OSError as e:
+            return _out(-1, "", str(e))
+        try:
+            out, err = p.communicate(timeout=self.timeout_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)  # the whole process group, not only its leader
+            out, err = p.communicate()
+            return _out(-1, out, err + f"\nkilled after {self.timeout_s}s")
+        return _out(p.returncode, out, err)
 
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
-        """Raises ``NotAttachable`` before running when the attachment cannot be materialized."""
+        """One-shot: a throwaway copy, nothing written back. ``NotAttachable`` before running."""
         with tempfile.TemporaryDirectory(prefix="entelia-sandbox-") as scratch:
             if attached is not None:
                 materialize(self.cfg, attached, scratch, self.max_bytes)
-            command, cwd = self.command(scratch, argv)
-            try:
-                r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=self.timeout_s,
-                                   check=False, env=ENV)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return {"exit": -1, "stdout": "", "stderr": str(e)}
-            return {"exit": r.returncode, "stdout": r.stdout[-8192:], "stderr": r.stderr[-8192:]}
+            return self._spawn(scratch, argv, "")
+
+    # -- a persistent runtime -------------------------------------------------------------------
+
+    def _home(self, rid: str) -> Path:
+        if not isinstance(rid, str) or not ID.match(rid):
+            raise NotAttachable(f"not a runtime id: {rid!r}")
+        return self.root / rid
+
+    def work(self, rid: str) -> Path:
+        return self._home(rid) / "work"
+
+    def ensure(self, rid: str, attached: dict) -> bool:
+        """The runtime ``rid``, created with the scope copied in if absent; True if created here."""
+        home = self._home(rid)
+        if (home / "ready").exists():
+            self.start(rid)
+            return False
+        shutil.rmtree(home, ignore_errors=True)  # a creation that did not finish
+        (home / "work").mkdir(parents=True)
+        materialize(self.cfg, attached, str(home / "work"), self.max_bytes, manifest=str(home / "manifest.json"))
+        self.prepare(home / "work")
+        self.start(rid)
+        (home / "ready").write_text("")
+        return True
+
+    def prepare(self, work: Path) -> None:
+        """The driver's preparation of a runtime's files."""
+
+    def start(self, rid: str) -> None:
+        """The driver's start of an existing runtime (a container's process, for one)."""
+
+    def exec(self, rid: str, argv: list[str], rel: str, attached: dict, tag: Any = None) -> dict:
+        """One command in the runtime, with the storage's changes pulled in before it and its own
+        written back after it (``rw``). ``NotAttachable`` before running if the storage is out."""
+        home = self._home(rid)
+        if not (home / "ready").exists():
+            raise NotAttachable(f"no runtime {rid!r} here")
+        if rel and (rel.startswith("/") or ".." in rel.split("/")):
+            raise NotAttachable(f"not a directory of the scope: {rel!r}")
+        manifest = str(home / "manifest.json")
+        pulled = refresh(self.cfg, attached, str(home / "work"), manifest, self.max_bytes)
+        (home / "work" / rel).mkdir(parents=True, exist_ok=True)
+        self.prepare(home / "work")
+        out = self.run_in(rid, argv, rel, tag)
+        try:
+            synced = write_back(self.cfg, attached, str(home / "work"), manifest)
+        except NotAttachable as e:  # the command ran; its effect on the storage is unknown
+            return {**out, "synced": None, "sync_error": str(e)}
+        conflicts = sorted(set(pulled["conflicts"]) | set(synced["conflicts"]))
+        return {**out, "pulled": pulled["pulled"], "conflicts": conflicts,
+                "synced": {"written": synced["written"], "deleted": synced["deleted"]}}
+
+    def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
+        return self._spawn(str(self.work(rid)), argv, rel)
+
+    def dispose(self, rid: str) -> bool:
+        home = self._home(rid)
+        if not home.exists():
+            return False
+        self.stop(rid)
+        shutil.rmtree(home)
+        return True
+
+    def stop(self, rid: str) -> None:
+        """The driver's removal of a runtime's processes."""
 
 
 class BwrapRuntime(LocalRuntime):
     """Every namespace unshared (no network, no host processes), system directories read-only,
-    nothing of the host's files but those, the scratch copy at ``/work`` and a private ``/tmp``; the
-    process dies with the Worker."""
+    nothing of the host's files but those, the runtime's copy at ``/work`` and a private ``/tmp``;
+    the process dies with the Worker."""
 
     isolated = True
 
-    def command(self, scratch: str, argv: list[str]) -> tuple[list[str], str | None]:
+    def command(self, work: str, argv: list[str], rel: str = "") -> tuple[list[str], str | None]:
         args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
                 "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                "--bind", scratch, "/work", "--chdir", "/work"]
+                "--bind", work, "/work", "--chdir", "/work/" + rel]
         for link in ("bin", "lib", "lib64", "sbin"):
             if Path(f"/{link}").is_symlink():
                 args += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
@@ -67,22 +168,78 @@ class BwrapRuntime(LocalRuntime):
 
 
 class ContainerRuntime(LocalRuntime):
-    """A container per run (production.md C3), through a Docker-compatible CLI: no network, a
-    read-only root, every capability dropped, no new privileges, a process and memory limit, the
-    scratch copy at ``/work`` and a private ``/tmp``; removed when the run ends. Configuration:
-    ``sandbox_image`` (default ``alpine:3``), ``sandbox_container_cli`` (default ``docker``).
-    Without the CLI or the image the run fails with an error answer: never a host fallback."""
+    """A container through a Docker-compatible CLI, with no network, a read-only root, every
+    capability dropped, no new privileges, process and memory limits, an unprivileged user, the copy
+    at ``/work`` and a private ``/tmp``. A one-shot run is a container removed when it ends; a
+    persistent runtime is a named container ``entelia-sbx-<id>`` kept running, and commands run in
+    it with ``exec`` under a time limit enforced inside it.
+
+    Configuration: ``sandbox_image`` (default ``alpine:3``), ``sandbox_container_cli`` (default
+    ``docker``). Without the CLI or the image the run fails with an error answer, never on the
+    host."""
 
     isolated = True
+    def limits(self) -> list[str]:
+        # the Worker's own unprivileged user owns the copy; never root (then nobody: 65534)
+        user = f"{os.getuid()}:{os.getgid()}" if os.getuid() != 0 else "65534:65534"
+        return ["--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", "128", "--memory", "512m", "--user", user, "--tmpfs", "/tmp"]
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         super().__init__(cfg)
         self.image = str(cfg.get("sandbox_image", "alpine:3"))
         self.cli = str(cfg.get("sandbox_container_cli", "docker"))
 
-    def command(self, scratch: str, argv: list[str]) -> tuple[list[str], str | None]:
-        os.chmod(scratch, 0o777)  # the container's user writes its scratch copy
-        return [self.cli, "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "512m",
-                "--user", "65534:65534", "--tmpfs", "/tmp", "-v", f"{scratch}:/work", "-w", "/work",
+    def prepare(self, work: Path) -> None:
+        if os.getuid() == 0:  # the container runs as nobody: it must be able to write the copy
+            for root, dirs, files in os.walk(work):
+                for n in dirs + files:
+                    p = Path(root) / n
+                    if not p.is_symlink():
+                        p.chmod(0o777 if p.is_dir() else 0o666)
+            work.chmod(0o777)
+
+    def command(self, work: str, argv: list[str], rel: str = "") -> tuple[list[str], str | None]:
+        self.prepare(Path(work))
+        return [self.cli, "run", "--rm", *self.limits(), "-v", f"{work}:/work", "-w", "/work/" + rel,
                 "--env", "PATH=/usr/bin:/bin", self.image, *argv], None
+
+    def name(self, rid: str) -> str:
+        return f"entelia-sbx-{rid}"
+
+    def _cli(self, *args: str) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise NotAttachable(f"container runtime: {e}") from None
+
+    def start(self, rid: str) -> None:
+        state = self._cli("inspect", "-f", "{{.State.Running}}", self.name(rid))
+        if state.returncode == 0 and state.stdout.strip() == "true":
+            return
+        if state.returncode == 0:
+            r = self._cli("start", self.name(rid))
+        else:
+            r = self._cli("run", "-d", "--name", self.name(rid), *self.limits(), "-v", f"{self.work(rid)}:/work",
+                          "-w", "/work", "--env", "PATH=/usr/bin:/bin", self.image, "sleep", "2147483647")
+        if r.returncode != 0:
+            raise NotAttachable(f"container runtime: {r.stderr.strip()[:300]}")
+
+    def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
+        limit = str(max(1, int(self.timeout_s)))
+        try:
+            r = subprocess.run([self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "timeout", "-s", "KILL", limit,
+                                *argv], capture_output=True, text=True, timeout=self.timeout_s + 30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return _out(-1, "", str(e))
+        return _out(r.returncode, r.stdout, r.stderr)
+
+    def stop(self, rid: str) -> None:
+        self._cli("rm", "-f", self.name(rid))
+
+
+DRIVERS = {
+    "process": "entelia_sandbox.runtimes:LocalRuntime",
+    "bwrap": "entelia_sandbox.runtimes:BwrapRuntime",
+    "container": "entelia_sandbox.runtimes:ContainerRuntime",
+}

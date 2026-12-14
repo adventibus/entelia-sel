@@ -1,27 +1,139 @@
-"""Materializing an attachment (the Workspace's credential ``{driver, resource, prefix, mode}``) in
-a run's scratch directory, by the same Worker configuration as the Workspace's Workers (its
-``storage`` and ``s3`` bindings; entelia-workspace's ``targets``). The Sandbox does not import the
-Workspace package: packages meet only through their protocol and the configuration.
+"""A Workspace scope seen by a Sandbox runtime (docs/spec/proposals/sandbox-runtime-lifecycle.md).
 
-An attachment this Worker cannot materialize (an unknown driver or resource, a scope whose
-physical directory leaves its resource, a key outside the prefix, a scope over the size limit, an
-unreachable service) raises ``NotAttachable`` **before anything runs**: never an empty scratch in
-its place."""
+The attachment is the Workspace's credential ``{driver, resource, prefix, mode}``. The Sandbox
+reaches the storage through its own Worker's bindings (``storage``, ``s3``), the same as the
+Workspace's Workers (entelia-workspace ``targets``). The Sandbox does not import the Workspace
+package: packages meet only through their protocol and the configuration.
+
+A runtime keeps a copy of the scope in its own directory, plus a manifest: each file's digest as
+last agreed with the storage.
+
+- **Before a run** (``refresh``): files the storage changed since the manifest are pulled in, where
+  the runtime's copy is unchanged.
+- **After a run** (``write_back``, ``rw`` only): files the run changed are written to the storage,
+  where the storage is unchanged; files the run deleted are deleted. A file changed on both sides is
+  a **conflict**: the storage's version is kept, the runtime's is left in place, and the conflict is
+  reported. Nothing is overwritten blindly.
+
+Anything that cannot be attached raises ``NotAttachable`` **before a run**: an unknown driver or
+resource, a scope whose directory leaves its resource, a key leaving the scope, a scope over the
+size limit, an unreachable service. Nothing runs on an empty copy in its place. Links in a
+filesystem scope are copied as links and never followed."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 class NotAttachable(Exception):
     pass
 
 
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _rel_ok(rel: str) -> bool:
+    parts = rel.split("/")
+    return bool(rel) and not rel.startswith("/") and all(p not in ("", ".", "..") for p in parts) and "\x00" not in rel
+
+
+class FsScope:
+    """A scope on a filesystem resource (``storage: {resource: directory}``)."""
+
+    def __init__(self, cfg: dict[str, Any], attached: dict) -> None:
+        self.dir = filesystem_source(cfg, attached)
+
+    def files(self) -> Iterator[tuple[str, int]]:
+        if not self.dir.is_dir():
+            return
+        for root, dirs, names in os.walk(self.dir):
+            for n in names:
+                p = Path(root) / n
+                if p.is_symlink() or not p.is_file():
+                    continue  # only regular files are synchronized; links stay where they are
+                yield str(p.relative_to(self.dir)), p.lstat().st_size
+
+    def _path(self, rel: str) -> Path:
+        if not _rel_ok(rel):
+            raise NotAttachable(f"a name leaves the scope: {rel!r}")
+        p = self.dir / rel
+        real = os.path.realpath(p.parent)
+        if real != str(self.dir) and not real.startswith(str(self.dir) + "/"):
+            raise NotAttachable(f"a name leaves the scope: {rel!r}")
+        return p
+
+    def read(self, rel: str) -> bytes | None:
+        p = self._path(rel)
+        return p.read_bytes() if p.is_file() and not p.is_symlink() else None
+
+    def write(self, rel: str, data: bytes) -> None:
+        p = self._path(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        self._path(rel)  # again, now that the parents exist
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.part")
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
+
+    def delete(self, rel: str) -> None:
+        p = self._path(rel)
+        if p.is_file() and not p.is_symlink():
+            p.unlink()
+
+
+class S3Scope:
+    """A scope on an S3-compatible resource (``s3: {resource: {endpoint, bucket, root?, …}}``)."""
+
+    def __init__(self, cfg: dict[str, Any], attached: dict) -> None:
+        t = (cfg.get("s3") or {}).get(attached.get("resource"))
+        if t is None:
+            raise NotAttachable(f"no s3 storage {attached.get('resource')!r} here")
+        try:
+            import boto3
+            from botocore.config import Config
+        except ImportError as e:
+            raise NotAttachable("the s3 driver needs entelia-sandbox[s3]") from e
+        prefix = os.path.normpath("/" + str(attached.get("prefix", "/"))).lstrip("/")
+        key = "/".join(p for p in (str(t.get("root", "")).strip("/"), prefix) if p)
+        self.base = f"{key}/" if key else ""
+        self.bucket = t["bucket"]
+        self.client = boto3.client("s3", endpoint_url=t["endpoint"], region_name=t.get("region", "us-east-1"),
+                                   aws_access_key_id=os.environ.get(t["access_key_env"]),
+                                   aws_secret_access_key=os.environ.get(t["secret_key_env"]),
+                                   config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 2},
+                                                 connect_timeout=5, read_timeout=30))
+
+    def files(self) -> Iterator[tuple[str, int]]:
+        for page in self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self.base):
+            for o in page.get("Contents", []):
+                rel = o["Key"][len(self.base):]
+                if not _rel_ok(rel):
+                    raise NotAttachable(f"a key leaves the scope: {o['Key']!r}")
+                yield rel, o["Size"]
+
+    def read(self, rel: str) -> bytes | None:
+        try:
+            return self.client.get_object(Bucket=self.bucket, Key=self.base + rel)["Body"].read()
+        except self.client.exceptions.NoSuchKey:
+            return None
+
+    def write(self, rel: str, data: bytes) -> None:
+        if not _rel_ok(rel):
+            raise NotAttachable(f"a name leaves the scope: {rel!r}")
+        self.client.put_object(Bucket=self.bucket, Key=self.base + rel, Body=data)
+
+    def delete(self, rel: str) -> None:
+        if _rel_ok(rel):
+            self.client.delete_object(Bucket=self.bucket, Key=self.base + rel)
+
+
 def filesystem_source(cfg: dict[str, Any], attached: dict) -> Path:
-    """The scope's physical directory, if it is inside its resource."""
+    """The filesystem scope's physical directory, if it is inside its resource."""
     dirs = cfg.get("storage") or {}
     if attached.get("resource") not in dirs:
         raise NotAttachable(f"no filesystem storage {attached.get('resource')!r} here")
@@ -32,58 +144,136 @@ def filesystem_source(cfg: dict[str, Any], attached: dict) -> Path:
     return Path(src)
 
 
-def _filesystem(cfg: dict[str, Any], attached: dict, dest: str, max_bytes: int) -> None:
-    src = filesystem_source(cfg, attached)
-    if not src.is_dir():
-        return  # an empty scope: nothing written there yet
-    total = sum(f.lstat().st_size for f in src.rglob("*") if not f.is_dir())
-    if total > max_bytes:
-        raise NotAttachable(f"the scope is over {max_bytes} bytes")
-    shutil.copytree(src, dest, symlinks=True, dirs_exist_ok=True)
+SCOPES = {"filesystem": FsScope, "s3": S3Scope}
 
 
-def _s3(cfg: dict[str, Any], attached: dict, dest: str, max_bytes: int) -> None:
-    t = (cfg.get("s3") or {}).get(attached.get("resource"))
-    if t is None:
-        raise NotAttachable(f"no s3 storage {attached.get('resource')!r} here")
-    try:
-        import boto3
-        from botocore.config import Config
-    except ImportError as e:
-        raise NotAttachable("the s3 driver needs entelia-sandbox[s3]") from e
-    prefix = os.path.normpath("/" + str(attached.get("prefix", "/"))).lstrip("/")
-    key = "/".join(p for p in (str(t.get("root", "")).strip("/"), prefix) if p)
-    base = f"{key}/" if key else ""
-    top = os.path.realpath(dest)
-    try:
-        client = boto3.client("s3", endpoint_url=t["endpoint"], region_name=t.get("region", "us-east-1"),
-                              aws_access_key_id=os.environ.get(t["access_key_env"]),
-                              aws_secret_access_key=os.environ.get(t["secret_key_env"]),
-                              config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 2},
-                                            connect_timeout=5, read_timeout=30))
-        total = 0
-        for page in client.get_paginator("list_objects_v2").paginate(Bucket=t["bucket"], Prefix=base):
-            for o in page.get("Contents", []):
-                rel = o["Key"][len(base):]
-                target = os.path.realpath(os.path.join(top, rel))
-                if not rel or not target.startswith(top + "/"):
-                    raise NotAttachable(f"a key leaves the scope: {o['Key']!r}")
-                total += o["Size"]
-                if total > max_bytes:
-                    raise NotAttachable(f"the scope is over {max_bytes} bytes")
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                client.download_file(t["bucket"], o["Key"], target)
-    except NotAttachable:
-        raise
-    except Exception as e:  # noqa: BLE001 — the service failed: not attached, nothing runs
-        raise NotAttachable(f"s3: {type(e).__name__}") from None
-
-
-DRIVERS = {"filesystem": _filesystem, "s3": _s3}
-
-
-def materialize(cfg: dict[str, Any], attached: dict, dest: str, max_bytes: int) -> None:
-    driver = DRIVERS.get(attached.get("driver", "filesystem"))
-    if driver is None:
+def scope(cfg: dict[str, Any], attached: dict) -> Any:
+    kind = SCOPES.get(attached.get("driver", "filesystem"))
+    if kind is None:
         raise NotAttachable(f"no storage driver {attached.get('driver')!r} here")
-    driver(cfg, attached, dest, max_bytes)
+    return kind(cfg, attached)
+
+
+def _guard(f: Any) -> Any:
+    def call(*a: Any, **k: Any) -> Any:
+        try:
+            return f(*a, **k)
+        except NotAttachable:
+            raise
+        except Exception as e:  # noqa: BLE001 — the storage failed: not attached, nothing runs
+            raise NotAttachable(f"storage: {type(e).__name__}: {e}") from None
+    return call
+
+
+def _local_files(work: Path) -> dict[str, Path]:
+    out = {}
+    for root, _, names in os.walk(work):
+        for n in names:
+            p = Path(root) / n
+            if p.is_file() and not p.is_symlink():
+                out[str(p.relative_to(work))] = p
+    return out
+
+
+def _load(manifest: Path) -> dict[str, str]:
+    return json.loads(manifest.read_text()) if manifest.exists() else {}
+
+
+def _save(manifest: Path, m: dict[str, str]) -> None:
+    tmp = manifest.with_suffix(".part")
+    tmp.write_text(json.dumps(m, sort_keys=True))
+    os.replace(tmp, manifest)
+
+
+@_guard
+def materialize(cfg: dict[str, Any], attached: dict, work: str, max_bytes: int, manifest: str | None = None) -> None:
+    """Copies the scope into ``work`` (a new runtime); records the manifest if one is given."""
+    sc = scope(cfg, attached)
+    if isinstance(sc, FsScope) and manifest is None:  # a per-run copy: links kept as links
+        total = sum(size for _, size in sc.files())
+        if total > max_bytes:
+            raise NotAttachable(f"the scope is over {max_bytes} bytes")
+        if sc.dir.is_dir():
+            shutil.copytree(sc.dir, work, symlinks=True, dirs_exist_ok=True)
+        return
+    m: dict[str, str] = {}
+    total = 0
+    top = Path(work)
+    for rel, size in list(sc.files()):
+        total += size
+        if total > max_bytes:
+            raise NotAttachable(f"the scope is over {max_bytes} bytes")
+        data = sc.read(rel)
+        if data is None:
+            continue
+        p = top / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        m[rel] = digest(data)
+    if manifest is not None:
+        _save(Path(manifest), m)
+
+
+@_guard
+def refresh(cfg: dict[str, Any], attached: dict, work: str, manifest: str, max_bytes: int) -> dict:
+    """Pulls the storage's changes since the manifest into ``work`` where the runtime's copy is
+    unchanged; reports the files changed on both sides as conflicts."""
+    sc, top, man = scope(cfg, attached), Path(work), Path(manifest)
+    m = _load(man)
+    local = _local_files(top)
+    remote = dict(sc.files())
+    if sum(remote.values()) > max_bytes:
+        raise NotAttachable(f"the scope is over {max_bytes} bytes")
+    pulled, conflicts = [], []
+    for rel in sorted(set(remote) | set(m)):
+        data = sc.read(rel) if rel in remote else None
+        theirs = digest(data) if data is not None else None
+        if theirs == m.get(rel):
+            continue  # the storage did not change it
+        mine = digest(local[rel].read_bytes()) if rel in local else None
+        if mine != m.get(rel) and mine != theirs:
+            conflicts.append(rel)
+            continue
+        if data is None:
+            if rel in local:
+                local[rel].unlink()
+            m.pop(rel, None)
+        else:
+            p = top / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            m[rel] = theirs
+        pulled.append(rel)
+    _save(man, m)
+    return {"pulled": pulled, "conflicts": conflicts}
+
+
+@_guard
+def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) -> dict:
+    """Writes the run's changes (since the manifest) to the storage where it is unchanged."""
+    if attached.get("mode") != "rw":
+        return {"written": [], "deleted": [], "conflicts": []}
+    sc, top, man = scope(cfg, attached), Path(work), Path(manifest)
+    m = _load(man)
+    local = _local_files(top)
+    written, deleted, conflicts = [], [], []
+    for rel in sorted(set(local) | set(m)):
+        data = local[rel].read_bytes() if rel in local else None
+        mine = digest(data) if data is not None else None
+        if mine == m.get(rel):
+            continue  # the run did not change it
+        current = sc.read(rel)
+        theirs = digest(current) if current is not None else None
+        if theirs != m.get(rel) and theirs != mine:
+            conflicts.append(rel)
+            continue
+        if data is None:
+            sc.delete(rel)
+            m.pop(rel, None)
+            deleted.append(rel)
+        else:
+            sc.write(rel, data)
+            m[rel] = mine
+            written.append(rel)
+    _save(man, m)
+    return {"written": written, "deleted": deleted, "conflicts": conflicts}

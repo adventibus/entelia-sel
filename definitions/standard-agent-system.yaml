@@ -10,7 +10,8 @@ metadata: {name: standard-agent-system, version: 0.1.0}
 parameters:
   model: {type: string, default: summarize}
   storage: {type: string, default: users}
-  storage_driver: {type: string, default: filesystem}  # filesystem or s3 (entelia-workspace targets)
+  storage_driver: {type: string, default: filesystem}
+  sandbox_driver: {type: string, default: bwrap}  # process (not isolated), bwrap or container  # filesystem or s3 (entelia-workspace targets)
   mcp_server: {type: string, default: tools}
   # the MCP server's effect class (SEL4): weaker than nonrepeatable only for a server known to
   # honour it (deduplicated: it honours _meta.idempotencyKey)
@@ -29,7 +30,7 @@ services:
     type: std.provider
     init:
       policies:
-        std.sandbox: {init: {}, overrides: {}}
+        std.sandbox: {init: {driver: "${sandbox_driver}"}, overrides: {}}
   mcp:
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}"}

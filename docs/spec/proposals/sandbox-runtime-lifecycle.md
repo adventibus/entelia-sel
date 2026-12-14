@@ -1,6 +1,6 @@
 # Sandbox runtime lifecycle (production.md C3; review 2026-12-14)
 
-Status: **construction, before implementation**. This text changes no Formal semantics and adds no
+Status: **partly implemented** (§5). This text changes no Formal semantics and adds no
 Engine primitive. The Sandbox stays a Tool (SEL4) with the non-repeatable effect class (H_NR). It
 is still bound once to a Workspace end (SEL12).
 
@@ -74,3 +74,38 @@ Physical access stays apart from logical authority:
 - **Disposal** removes the runtime, and later runs are refused.
 - **An unresolvable driver** gets no answer.
 - **Every deployment history** conforms on the oracle.
+
+## 5. Implementation status (2026-12-14)
+
+### 5.1 Implemented and tested
+
+- **The runtime's identity** is committed at `bind`: `sbx-<sha256(executor, bind call)>`, recomputed
+  identically.
+- **The driver is selected by the executor** (`SandboxState.driver`, the definition's
+  `sandbox_driver`). An unresolvable driver is detected before any intent: no answer.
+- **Persistent runtimes on `process`, `bwrap` and `container`**, with `ensure`, `exec` and
+  `dispose` idempotent by id:
+  - a refresh before each run and a write-back after it, three-way against a manifest;
+  - conflicts reported, never overwritten;
+  - a read-only scope never written back;
+  - a runaway command killed with its process group.
+- **Every combination** of driver and storage (`filesystem`, `s3`/MinIO) is covered by
+  `test_a_persistent_runtime_keeps_its_files_and_writes_back`.
+- **Deployments**: a session's runtime keeps its files between runs and writes back to the
+  Workspace, on bwrap over the filesystem and on a container over S3. Histories are oracle-checked.
+- **`status`** answers from committed state. **`dispose`** works through the H_NR path, and later
+  runs are refused `disposed`.
+- **A failed write-back** of an `rw` run is answered `uncertain`.
+
+### 5.2 Open
+
+- **Cancellation of a running command.** A run blocks its activation, so a `cancel` cannot be
+  read while it runs. Runs must become asynchronous first: start, then observe. Until then the
+  only bound is the time limit.
+- **Disposal at session end.** No session end exists yet. Deployment tests remove their own
+  runtimes.
+- **Recovery** after a Worker replacement in a deployment, with the runtime destroyed in between.
+  `ensure` re-creates it from the Workspace, but `lost` is not yet recorded.
+- **The `pod` driver.**
+- **A runtime on another host than its Worker.** The runtime root is the Worker's local disk, so a
+  replacement Worker on another host does not see it and re-creates it from the Workspace.

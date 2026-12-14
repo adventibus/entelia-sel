@@ -52,3 +52,37 @@ def test_a_run_stays_within_the_bound_scope():
     assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
     job["req"]["dir"] = "/users/alice/../bob"
     assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
+
+
+def test_the_runtime_identity_is_committed_at_bind_and_disposal_stops_runs():
+    """sandbox-runtime-lifecycle.md: the runtime id is in the committed state from bind on (no
+    external effect yet); status answers from it; after dispose, runs are refused ``disposed``."""
+    call = lambda key, req: {"via": VIA.to_json(), "key": key, "req": req, "status": "accepted"}  # noqa: E731
+    s = run(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
+    rid = s.runtime["id"]
+    assert s.runtime == {"id": rid, "status": "bound"} and rid.startswith("sbx-")
+    again = run(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
+    assert again.runtime["id"] == rid  # recomputed: the same identity
+    s.work = [call(2, {"op": "status"})]
+    c = run(s)
+    assert any(rid.encode() in m and b"running" in m for m in replies(c)), c.steps
+    s = c.states[-1]
+    s.work = [call(3, {"op": "dispose"})]
+    s = run(s).states[-1]
+    assert s.runtime["status"] == "disposing" and [e["st"] for e in s.record if e["key"] == 3] == []
+    s = run(s).states[-1]  # the intent in a later commit (H_NR)
+    assert [e["st"] for e in s.record if e["key"] == 3] == ["intent"]
+    s.work = [call(4, {"op": "run", "argv": ["true"]})]
+    c = run(s)
+    assert any(b"disposed" in m for m in replies(c)), c.steps
+
+
+def test_an_unresolvable_driver_is_never_answered_nor_intended():
+    """No fallback: a driver this Worker cannot run stops the computation before any intent."""
+    import pytest
+    from entelia_sandbox import Unresolvable
+    call = {"via": VIA.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}, "status": "accepted"}
+    s = SandboxState(driver="nfs-vm", ws=WS, runtime={"id": "sbx-0123456789", "status": "bound"}, work=[call])
+    with pytest.raises(Exception) as e:
+        run(s)
+    assert isinstance(e.value, Unresolvable) or "Unresolvable" in repr(e.value) or "nfs-vm" in str(e.value)

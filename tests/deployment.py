@@ -236,9 +236,12 @@ def deployment(request, start_server, tmp_path: Path):
         s3.write("users", "/", "/users/alice/notes/plan.md", PLAN)
         storage = {"s3": s3.targets}  # the executor selects s3 (the definition's storage_driver)
         spec["storage_driver"] = "s3"
-    sandbox_runtime = "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"
-    if (m := request.node.get_closest_marker("sandbox")) is not None and m.args[0] == "container":
-        sandbox_runtime = "fixtures.backends:HeldContainer"
+    # the executor selects the runtime (the definition's sandbox_driver); the held adapters log and hold
+    sandbox_drivers = {"bwrap": "fixtures.backends:HeldBwrap", "process": "fixtures.backends:HeldLocal",
+                       "container": "fixtures.backends:HeldContainer"}
+    spec["sandbox_driver"] = "bwrap" if shutil.which("bwrap") else "process"
+    if (m := request.node.get_closest_marker("sandbox")) is not None:
+        spec["sandbox_driver"] = m.args[0]
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -253,7 +256,7 @@ def deployment(request, start_server, tmp_path: Path):
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
-        "backends": {"sandbox": sandbox_runtime}}))
+        "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes")}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
@@ -291,5 +294,9 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
+    # no session ends yet, so nothing disposes a session's runtime: the test removes its own
+    for home in (d / "sandboxes").glob("sbx-*") if (d / "sandboxes").exists() else ():
+        if shutil.which("docker"):
+            subprocess.run(["docker", "rm", "-f", f"entelia-sbx-{home.name}"], capture_output=True, check=False)
     problems += [f"contract: {v}" for v in dep.contract_violations()]
     assert not problems, "\n".join(problems)
