@@ -27,6 +27,10 @@
   to bootstrap and, exported, to every Worker.
 - ``check-lock <out> <lock.json>``: the restore check: every package of a (restored) lock is
   available among ``<out>/wheels`` with its locked digest; exits non-zero otherwise.
+- ``wheelhouse``, after ``lock`` (and ``add``): every third-party wheel the lockfiles pin, by
+  version and hash, downloaded into ``<out>/wheelhouse`` for this platform and Python. With it,
+  ``install --offline`` needs no network: it installs from ``<out>/wheels`` and
+  ``<out>/wheelhouse`` only, the hashes still required (gate item 27).
 - ``prune <out> <lock.json>…``: deletes the package wheels in ``<out>/wheels`` that no given lock
   names (by package and digest). Give the current lock and the lock of every retained backup and
   restorable generation, which is kept beside the backup: a restore needs its lock's wheels
@@ -97,12 +101,40 @@ def lock(out: Path) -> None:
             "-o", str(locks / f"{env}.txt"), str(req))
 
 
-def install(out: Path) -> None:
+def third_party(lockfile: Path) -> str:
+    """The lockfile's entries that come from the package index (not the artifacts' own wheels),
+    each with its hashes."""
+    out, keep = [], True
+    for line in lockfile.read_text().split("\n"):
+        if line and not line.startswith((" ", "#")):
+            keep = "file://" not in line
+        if keep:
+            out.append(line)
+    return "\n".join(out)
+
+
+def wheelhouse(out: Path) -> None:
+    house = out / "wheelhouse"
+    house.mkdir(parents=True, exist_ok=True)
+    for lockfile in sorted((out / "locks").glob("*.txt")):
+        req = house / f".{lockfile.stem}.txt"
+        req.write_text(third_party(lockfile))
+        run("uvx", "--quiet", "--from", "pip", "pip", "download", "--quiet", "--require-hashes", "--no-deps",
+            "--only-binary=:all:", "--python-version", PYTHON, "--implementation", "cp", "--dest", str(house),
+            "-r", str(req))
+        req.unlink()
+
+
+def offline_args(out: Path) -> list[str]:
+    return ["--offline", "--no-index", "--find-links", str(out / "wheels"), "--find-links", str(out / "wheelhouse")]
+
+
+def install(out: Path, offline: bool = False) -> None:
     for name, ps in environments().items():
         env = out / "envs" / name
         run("uv", "venv", "--quiet", "--clear", "--python", PYTHON, str(env))  # a new one, from the lockfile alone
         run("uv", "pip", "install", "--quiet", "--python", str(env / "bin" / "python"), "--require-hashes",
-            "-r", str(out / "locks" / f"{name}.txt"))
+            *(offline_args(out) if offline else []), "-r", str(out / "locks" / f"{name}.txt"))
         (env / "packages.txt").write_text("\n".join(f"entelia/{p}" for p in ps) + "\n")
 
 
@@ -184,11 +216,13 @@ def prune(out: Path, locks: list[Path]) -> list[str]:
 
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add", "lock-file", "check-lock", "prune"])
+    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add", "lock-file", "check-lock", "prune",
+                                    "wheelhouse"])
     a.add_argument("out", type=Path)
     a.add_argument("project", type=Path, nargs="*", help="add: the independent package's project; check-lock: the lock "
                    "file; prune: the locks to keep")
     a.add_argument("--sdk", type=Path, default=ROOT.parent / "entelia" / "sdk" / "python")
+    a.add_argument("--offline", action="store_true", help="install: from <out>/wheels and <out>/wheelhouse only")
     args = a.parse_args()
     out = args.out.resolve()
     if args.step in ("build", "all"):
@@ -196,7 +230,9 @@ def main() -> None:
     if args.step in ("lock", "all"):
         lock(out)
     if args.step in ("install", "all"):
-        install(out)
+        install(out, args.offline)
+    if args.step == "wheelhouse":
+        wheelhouse(out)
     if args.step in ("catalog", "all"):
         catalog(out)
     if args.step == "add":
