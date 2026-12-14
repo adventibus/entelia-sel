@@ -39,9 +39,12 @@ as ``blocked``. A sent step that is never answered keeps the run open: ``status`
 run, and Workers given its export host only those packages. ``lock`` (read) answers it.
 ``upgrade {package, manifest, digest}`` replaces a package's entry only if the new manifest is
 compatible (``lock.incompatible``: every type kept and its locked state version accepted, every
-operation kept and its input schema not narrowed). ``uninstall {package, executors}`` removes an
-entry only if no step of the plan names one of its types and the caller found no executor of them
-(``executors``: the count it read from the store, recorded as given). Every change is recorded in
+operation kept and its input schema not narrowed). ``withdraw {package}`` marks the entry withdrawn:
+providers refuse new executors of its types (``withdrawn``), existing ones keep serving; ``allow``
+undoes it (directive F.2 #8). ``uninstall {package, executors}`` removes an entry only once it is
+withdrawn, no step of the plan names one of its types, and the caller found no executor of them
+(``executors``: the count the operator read from the Engine after the withdrawal, when no new one
+can appear; recorded as given). Every change is recorded in
 ``changes``, refusals included.
 
 **Construction** (construction-review.md R3; sdk.md §7.5): the control is ``phase``, with the
@@ -134,7 +137,7 @@ def is_op(op: str) -> Any:
     return lambda c, m: P.is_call(m) and m.req["op"] == op
 
 
-OPS = {"run", "status", "lock", "upgrade", "uninstall"}
+OPS = {"run", "status", "lock", "upgrade", "uninstall", "withdraw", "allow"}
 
 
 def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
@@ -145,7 +148,12 @@ def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
     locked = s.lock.get(name) if isinstance(name, str) else None
     if locked is None:
         return P.refused("not_locked"), locked
+    if req["op"] in ("withdraw", "allow"):  # F.2 #8: provisioning only; nothing is ended or removed
+        return P.ok({"withdrawn" if req["op"] == "withdraw" else "allowed": name}), \
+            {**locked, "withdrawn": req["op"] == "withdraw"}
     if req["op"] == "uninstall":
+        if not locked.get("withdrawn"):  # withdrawn first: no new executor while the count is read
+            return P.refused("not_withdrawn"), locked
         if req.get("executors") != 0:
             return P.refused("in_use"), locked
         types = set(locked["types"])
@@ -162,6 +170,8 @@ def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
         return P.refused("bad_manifest"), locked
     if why is not None:
         return P.refused(f"incompatible: {why}"), locked
+    if locked.get("withdrawn"):  # an upgrade does not allow provisioning again
+        new = {**new, "withdrawn": True}
     return P.ok({"upgraded": name, "version": new["version"]}), new
 STEP_EDGES = {"steps": [("waiting", "sent"), ("waiting", "done")]}
 
@@ -203,7 +213,7 @@ class Configurator(Standard):
     def read_lock(self, c: Any, m: P.Call) -> None:
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": c.state.lock}))
 
-    @handle(P.Call, when=lambda c, m: is_op("upgrade")(c, m) or is_op("uninstall")(c, m))
+    @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in ("upgrade", "uninstall", "withdraw", "allow")))
     def change_lock(self, c: Any, m: P.Call) -> None:
         """An upgrade or uninstall, decided and committed in this step (never undone)."""
         s = c.state

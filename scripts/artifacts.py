@@ -27,6 +27,11 @@
   to bootstrap and, exported, to every Worker.
 - ``check-lock <out> <lock.json>``: the restore check: every package of a (restored) lock is
   available among ``<out>/wheels`` with its locked digest; exits non-zero otherwise.
+- ``prune <out> <lock.json>…``: deletes the package wheels in ``<out>/wheels`` that no given lock
+  names (by package and digest). Give the current lock and the lock of every retained backup and
+  restorable generation, which is kept beside the backup: a restore needs its lock's wheels
+  (``check-lock``). The SDK's and ``entelia-std``'s wheels are never pruned. With no lock, nothing
+  is deleted (directive F.2 #8: deleting an artifact is apart from withdrawal and uninstall).
 - ``add``: an independent package (a project of its own, e.g. ``examples/acme-pdf``) after
   ``all``: its wheel, its lockfile, its environment and its catalog entry, the same way.
 
@@ -152,11 +157,37 @@ def add(out: Path, project: Path) -> None:
     (env / "packages.txt").write_text(name + "\n")
 
 
+def prune(out: Path, locks: list[Path]) -> list[str]:
+    """The package wheels named by none of ``locks``, deleted; their names."""
+    import json
+
+    from entelia_std import lock as L
+    if not locks:
+        raise SystemExit("prune: give the current lock and every retained backup's lock")
+    kept = {(name, e.get("digest")) for f in locks for name, e in json.loads(f.read_text()).items()}
+    gone = []
+    for whl in sorted((out / "wheels").glob("*.whl")):
+        dist = whl.name.split("-")[0].replace("_", "-")
+        if dist in ("entelia", "entelia-std"):
+            continue
+        module = dist.replace("-", "_")
+        with zipfile.ZipFile(whl) as z:
+            manifest = z.read(f"{module}/entelia.yaml") if f"{module}/entelia.yaml" in z.namelist() else None
+        if manifest is None:
+            continue  # not a Worker Package
+        name = yaml.safe_load(manifest)["metadata"]["name"]
+        if (name, L.wheel_digest(whl, module)) not in kept:
+            whl.unlink()
+            gone.append(whl.name)
+    return gone
+
+
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add", "lock-file", "check-lock"])
+    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add", "lock-file", "check-lock", "prune"])
     a.add_argument("out", type=Path)
-    a.add_argument("project", type=Path, nargs="?", help="add: the independent package's project; check-lock: the lock file")
+    a.add_argument("project", type=Path, nargs="*", help="add: the independent package's project; check-lock: the lock "
+                   "file; prune: the locks to keep")
     a.add_argument("--sdk", type=Path, default=ROOT.parent / "entelia" / "sdk" / "python")
     args = a.parse_args()
     out = args.out.resolve()
@@ -169,16 +200,19 @@ def main() -> None:
     if args.step in ("catalog", "all"):
         catalog(out)
     if args.step == "add":
-        add(out, args.project.resolve())
+        add(out, args.project[0].resolve())
     if args.step in ("all", "add", "lock-file"):
         package_lock(out)
     if args.step == "check-lock":
         import json
 
         from entelia_std import lock as L
-        bad = L.restore_problems(json.loads(args.project.read_text()), out / "wheels")
+        bad = L.restore_problems(json.loads(args.project[0].read_text()), out / "wheels")
         if bad:
             raise SystemExit("not restorable: " + "; ".join(bad))
+    if args.step == "prune":
+        for name in prune(out, args.project):
+            print("pruned", name)
 
 
 if __name__ == "__main__":

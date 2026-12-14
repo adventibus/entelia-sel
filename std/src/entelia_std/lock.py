@@ -168,6 +168,12 @@ def incompatible(locked: dict, new_manifest: dict) -> str | None:
     return None
 
 
+def withdrawn_types(lock: dict) -> set[str]:
+    """The types of the packages whose provisioning is withdrawn (directive F.2 #8): no new
+    executor of them is made; existing ones keep serving until they end."""
+    return {t for e in lock.values() if isinstance(e, dict) and e.get("withdrawn") for t in e.get("types") or {}}
+
+
 def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
     """For a Worker about to host ``packages`` (``entelia.packages.Package``): those not locked as
     installed."""

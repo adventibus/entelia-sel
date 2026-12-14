@@ -42,7 +42,18 @@ Notes:
 
 ## Retiring a package: three separate operations (directive F.2 #8)
 
-Planned 2026-12-14. Each operation is apart from the others, has its own guard, and is recorded.
+Planned 2026-12-14, built 2026-12-15. Each operation is apart from the others, has its own guard,
+and is recorded.
+
+**As built.** `withdraw {package}` and `allow {package}` are Configurator operations: they mark
+the lock entry `withdrawn` (recorded in `changes`). A provider reads the lock its Worker follows
+(`package_lock`, the exported lock) and refuses `prov` of a withdrawn package's types `withdrawn`.
+An unreadable lock refuses every type. An upgrade keeps the mark. `uninstall` is refused
+`not_withdrawn` before a withdrawal. That way the executor count the operator gives is read when
+no new executor can appear. The count is still the caller's (recorded as given). Having the Admin
+count from the Engine remains open. `scripts/artifacts.py prune <out> <lock>…` deletes the
+package wheels that no given lock names by package and digest. The SDK's and `entelia-std`'s are
+never deleted, and with no lock it refuses.
 
 | Operation | Who | What changes | Guard | What it never does |
 |---|---|---|---|---|

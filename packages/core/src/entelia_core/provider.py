@@ -39,6 +39,7 @@ from entelia import packages
 from entelia.initialization import InitError
 from entelia_std.base import init_info
 from entelia_std import protocol as P
+from entelia_std import runtime
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
 from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server
 
@@ -82,6 +83,8 @@ class ConfiguredProvider(Standard):
         info = info_of(req["type"]) if pol is not None else None
         if info is None:
             return "not_allowed"  # Ok: a policy for a type known here
+        if runtime.withdrawn(req["type"]):  # F.2 #8: provisioning withdrawn in the system's lock
+            return "withdrawn"
         return policy.refusal(req.get("def"), pol, info["public"])
 
     @handle(P.Call, moves={"work": [(ABSENT, "accepted")]},

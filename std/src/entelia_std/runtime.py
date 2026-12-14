@@ -54,6 +54,25 @@ def executor() -> str | None:
     return ctx.executor if ctx is not None else None
 
 
+_withdrawn_cache: dict[str, Any] = {}
+
+
+def withdrawn(type_: str) -> bool:
+    """``type_``'s package is withdrawn in the lock this Worker follows (``package_lock``; F.2 #8).
+    The file is read again when it changes. Without a lock, nothing is withdrawn."""
+    path = config().get("package_lock")
+    if not path:
+        return False
+    from . import lock as L
+    try:
+        mtime = Path(path).stat().st_mtime_ns
+        if _withdrawn_cache.get("key") != (path, mtime):
+            _withdrawn_cache.update(key=(path, mtime), types=L.withdrawn_types(json.loads(Path(path).read_text())))
+    except (OSError, ValueError):
+        return True  # an unreadable lock provisions nothing new (as a Worker refuses to start on one)
+    return type_ in _withdrawn_cache["types"]
+
+
 def config() -> dict[str, Any]:
     """The configuration of the Worker the calling activation runs on, else the default."""
     cfg = _worker_config.get()
