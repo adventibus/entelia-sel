@@ -51,7 +51,9 @@ The real-backend tests run when their backend is present, and are skipped otherw
 | S3 (MinIO) | `uv pip install boto3` and `ENTELIA_MINIO_BIN`: a MinIO server binary (MinIO ships source only: `go install github.com/minio/minio@latest`) |
 | containers | `docker` with the `alpine:3` image |
 | bubblewrap | `bwrap` (Linux) |
-| MCP over Streamable HTTP | `uv pip install mcp` (the official SDK's server plays the external server) |
+| MCP over Streamable HTTP, OAuth | `uv pip install mcp` (the official SDK's server plays the external server; the tests' own authorization server) |
+| OpenID Connect sign-in (Dex) | `ENTELIA_DEX_BIN`: a Dex binary (`go build -o dex ./cmd/dex` in a Dex checkout, v2.46.1 used) |
+| OpenBao credential store | `ENTELIA_BAO_BIN`: an OpenBao binary (`go build -o bao .` in an OpenBao checkout, v2.7.3 used) |
 | a real model | `ENTELIA_REAL_MODEL=1` and `OPENROUTER_KEY` |
 
 A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-url> <token-file> [config.json] [worker-id]`.

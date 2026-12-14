@@ -8,8 +8,6 @@ from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
 
-import json
-from pathlib import Path
 from typing import Any
 
 from .backend import McpClient, Unresolvable
@@ -23,11 +21,9 @@ def connect(server: str, cfg: dict[str, Any]) -> tuple[McpClient, str | None]:
     transport = conf.get("transport", "stdio")
     secret = None
     if conf.get("secret"):
-        path = cfg.get("resource_secrets_file")
-        secrets = json.loads(Path(path).read_text()) if path else {}
-        if conf["secret"] not in secrets:
+        secret = credentials.secret(conf["secret"], cfg)
+        if secret is None:
             raise Unresolvable(f"this Worker cannot resolve the secret {conf['secret']!r}")
-        secret = secrets[conf["secret"]]
     if transport == "stdio":
         from .client import StdioClient
         return StdioClient(cfg), secret
@@ -73,7 +69,10 @@ class Mcp(ToolService):
                                     "input_schema": t.get("inputSchema", {"type": "object"}),
                                     **({"output_schema": t["outputSchema"]} if "outputSchema" in t else {})}
                                    for t in r.get("result", {}).get("tools", [])]})
-        secret = credentials.resolve(req.get("cred"), s.resource)
+        try:
+            secret = credentials.resolve(req.get("cred"), s.resource)
+        except credentials.StoreUnavailable:  # before anything was sent: a refusal, not an uncertainty
+            return P.refused("store_unavailable")
         if secret is None:
             return P.refused("bad_credential")
         [r] = client.session(s.server, [{"method": "tools/call", "params": {

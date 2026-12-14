@@ -1,15 +1,14 @@
 """Credential mediation (SEL9, H_cred): a credential is a reference ι, never the secret. The Auth
 service issues ι for a resource and principal under ``Allow``; the service that uses the resource
-resolves ι to its secret at its own boundary, as late as possible. Secrets stay in files the
-Workers' configuration names, never in committed data. The Worker binds the store
-(``backends: {credentials: …}``).
+resolves ι to its secret at its own boundary, as late as possible. Secrets stay in the store the
+Worker binds (``backends: {credentials: …}``): files (``LocalVault``, the default) or OpenBao
+(``BaoVault``); never in committed data.
 
 **Threat model of the local vault.** ι is a bearer reference: unguessable (96 random bits), valid
-for one resource only, and recorded with the principal it was issued to for audit. Whoever holds ι
-can have that resource's service use the secret, but never learn it; ι travels only inside the
-system (committed data), so holding it means having been given it by an executor that held it.
-Binding resolution to the calling principal, expiry and revocation are the production store's
-(M2-E)."""
+for one resource only, recorded with its issuer, principal, scope and expiry, and revocable. Whoever
+holds ι can have that resource's service use the secret, but never learn it; ι travels only inside
+the system (committed data), so holding it means having been given it by an executor that held
+it. For an OAuth resource ι resolves to its own principal's token only."""
 
 from __future__ import annotations
 
@@ -23,6 +22,10 @@ from typing import Any, Protocol
 from . import runtime
 
 
+class StoreUnavailable(RuntimeError):
+    """The credential store did not answer: not a missing secret, and nothing was used."""
+
+
 class CredentialBackend(Protocol):
     def issue(self, resource: str, principal: str) -> str:
         """A reference ι for ``resource``; ``KeyError`` if the resource is unknown."""
@@ -32,26 +35,32 @@ class CredentialBackend(Protocol):
         """The secret ι grants for ``resource``, or ``None``."""
         ...
 
+    def revoke(self, reference: Any) -> None:
+        """ι resolves no more."""
+        ...
 
-class LocalVault:
-    """References in a directory (``vault_dir``), secrets in a file (``resource_secrets_file``)."""
+    def secret(self, name: str) -> str | None:
+        """A secret of the Worker's own by name (a model service's key, an MCP connection's or an
+        OAuth client's secret), or ``None``."""
+        ...
+
+
+def _reference(reference: Any) -> bool:
+    return isinstance(reference, str) and reference.startswith("cred-") and len(reference) == 29 \
+        and all(c in "0123456789abcdef" for c in reference[5:])
+
+
+class Vault:
+    """Grants and their rules; where grants and secrets are kept is the subclass's."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
-        self.dir = cfg.get("vault_dir")
-        self.secrets_file = cfg.get("resource_secrets_file")
 
-    def _secrets(self) -> dict:
-        if not self.secrets_file:
-            raise RuntimeError("entelia_std: the configuration has no 'resource_secrets_file'")
-        return json.loads(Path(self.secrets_file).read_text())
-
-    def _vault(self) -> Path:
-        if not self.dir:
-            raise RuntimeError("entelia_std: the configuration has no 'vault_dir'")
-        d = Path(self.dir)
-        d.mkdir(parents=True, exist_ok=True)
-        return d
+    # the store
+    def secret(self, name: str) -> str | None: raise NotImplementedError
+    def _create(self, iota: str, grant: dict) -> None: raise NotImplementedError
+    def _read(self, iota: str) -> dict | None: raise NotImplementedError
+    def _delete(self, iota: str) -> None: raise NotImplementedError
 
     def issue(self, resource: str, principal: str) -> str:
         """For an OAuth resource (``oauth``), ι only once the principal has a token; else
@@ -60,37 +69,88 @@ class LocalVault:
         if oauth.configured(self.cfg, resource) is not None:
             if oauth.token(self.cfg, resource, principal) is None:
                 raise oauth.AuthorizationRequired(oauth.begin(self.cfg, resource, principal))
-        elif resource not in self._secrets():
+        elif self.secret(resource) is None:
             raise KeyError(resource)
         iota = "cred-" + secrets.token_hex(12)
         now = time.time()
-        grant = {"issuer": self.cfg.get("credential_issuer", "entelia-auth"), "resource": resource,
-                 "principal": principal, "scope": "use", "issued_at": now,
-                 "expires_at": now + float(self.cfg.get("credential_ttl_s", 3600))}
-        fd = os.open(self._vault() / iota, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(grant, f)
+        self._create(iota, {"issuer": self.cfg.get("credential_issuer", "entelia-auth"), "resource": resource,
+                            "principal": principal, "scope": "use", "issued_at": now,
+                            "expires_at": now + float(self.cfg.get("credential_ttl_s", 3600))})
         return iota
 
     def resolve(self, reference: Any, resource: str) -> str | None:
-        if not isinstance(reference, str) or not reference.startswith("cred-") or "/" in reference:
+        if not _reference(reference):
             return None
-        try:
-            grant = json.loads((self._vault() / reference).read_text())
-        except (OSError, ValueError):
-            return None
-        if grant.get("resource") != resource:
+        grant = self._read(reference)
+        if grant is None or grant.get("resource") != resource:
             return None
         if time.time() >= float(grant.get("expires_at", 0)):  # scoped in time: a new one is asked for
             return None
         from . import oauth
         if oauth.configured(self.cfg, resource) is not None:  # the principal's own token, never another's
             return oauth.token(self.cfg, resource, grant["principal"])
-        return self._secrets().get(resource)
+        return self.secret(resource)
+
+    def revoke(self, reference: Any) -> None:
+        if _reference(reference):
+            self._delete(reference)
 
 
-def store() -> CredentialBackend:
-    return runtime.backend("credentials", "entelia_std.credentials:LocalVault")
+class LocalVault(Vault):
+    """References in a directory (``vault_dir``, owner-only files), secrets in a file
+    (``resource_secrets_file``)."""
+
+    def _vault(self) -> Path:
+        if not self.cfg.get("vault_dir"):
+            raise RuntimeError("entelia_std: the configuration has no 'vault_dir'")
+        d = Path(self.cfg["vault_dir"])
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def secret(self, name: str) -> str | None:
+        path = self.cfg.get("resource_secrets_file")
+        value = json.loads(Path(path).read_text()).get(name) if path else None
+        return value if isinstance(value, str) else None
+
+    def _create(self, iota: str, grant: dict) -> None:
+        fd = os.open(self._vault() / iota, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(grant, f)
+
+    def _read(self, iota: str) -> dict | None:
+        try:
+            return json.loads((self._vault() / iota).read_text())
+        except (OSError, ValueError):
+            return None
+
+    def _delete(self, iota: str) -> None:
+        (self._vault() / iota).unlink(missing_ok=True)
+
+
+class BaoVault(Vault):
+    """Grants and secrets in OpenBao or Vault (``bao``: see ``bao.py``)."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        super().__init__(cfg)
+        from .bao import Bao
+        self.bao = Bao(cfg["bao"])
+
+    def secret(self, name: str) -> str | None:
+        value = (self.bao.read("secrets", name) or {}).get("value")
+        return value if isinstance(value, str) else None
+
+    def _create(self, iota: str, grant: dict) -> None:
+        self.bao.create("grants", iota, grant)
+
+    def _read(self, iota: str) -> dict | None:
+        return self.bao.read("grants", iota)
+
+    def _delete(self, iota: str) -> None:
+        self.bao.delete("grants", iota)
+
+
+def store(cfg: dict[str, Any] | None = None) -> CredentialBackend:
+    return runtime.backend("credentials", "entelia_std.credentials:LocalVault", cfg)
 
 
 def issue(resource: str, principal: str) -> str:
@@ -99,3 +159,12 @@ def issue(resource: str, principal: str) -> str:
 
 def resolve(reference: Any, resource: str) -> str | None:
     return store().resolve(reference, resource)
+
+
+def revoke(reference: Any) -> None:
+    store().revoke(reference)
+
+
+def secret(name: str, cfg: dict[str, Any] | None = None) -> str | None:
+    """A secret of the Worker's own, from the store it binds; never in a state."""
+    return store(cfg).secret(name)

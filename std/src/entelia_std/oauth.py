@@ -84,11 +84,11 @@ def _write(path: Path, value: dict) -> None:
 def _secret(cfg: dict[str, Any], name: str | None) -> str | None:
     if not name:
         return None
-    path = cfg.get("resource_secrets_file")
-    secrets_ = json.loads(Path(path).read_text()) if path else {}
-    if name not in secrets_:
+    from . import credentials
+    value = credentials.secret(name, cfg)
+    if value is None:
         raise OAuthError(f"no secret {name!r}")
-    return secrets_[name]
+    return value
 
 
 def _metadata(conf: dict) -> dict:

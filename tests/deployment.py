@@ -318,11 +318,24 @@ def deployment(request, start_server, tmp_path: Path):
             oauth = {"mcp": {"resource_url": mcp_tools["url"], "client_id": "entelia-test",
                              "redirect_uri": f"http://127.0.0.1:{gateway_port}/v1/oauth/callback"}}
         until(lambda: _listening(port), 30, "the MCP HTTP server")
+    # the Workers' secrets: in the secrets file, or (@pytest.mark.credentials("bao")) only in OpenBao
+    secret_store: dict = {"resource_secrets_file": str(d / "secrets.json")}
+    scanned = [(d / "assertion.key").read_text()]
+    if (m := request.node.get_closest_marker("credentials")) is not None and m.args[0] == "bao":
+        from fixtures import openbao as bao_fixture
+        bao_dir = d / "bao"
+        bao_dir.mkdir()
+        bao_proc, bao = bao_fixture.start(bao_dir)
+        procs.append(bao_proc)
+        for name, value in json.loads((d / "secrets.json").read_text()).items():
+            bao.put_secret(name, value)
+        secret_store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
+        scanned += [bao.secret_id(), bao.root]
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
-        "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
+        **secret_store, "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
         **storage,
@@ -344,7 +357,7 @@ def deployment(request, start_server, tmp_path: Path):
                              "principal_claim": "preferred_username"}}
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), **identity,
-                  "vault_dir": str(d / "vault"), "oauth": oauth, "resource_secrets_file": str(d / "secrets.json")})
+                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server(port=gateway_port)
     threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -391,5 +404,5 @@ def deployment(request, start_server, tmp_path: Path):
     problems += [f"contract: {v}" for v in dep.contract_violations()]
     # production.md C5: no configured secret anywhere in the history, the states or the logs
     configured = [v for v in json.loads((d / "secrets.json").read_text()).values() if isinstance(v, str)]
-    problems += [f"secret leaked into {w}" for w in secret_leaks(dep, configured + [(d / "assertion.key").read_text()])]
+    problems += [f"secret leaked into {w}" for w in secret_leaks(dep, configured + scanned)]
     assert not problems, "\n".join(problems)

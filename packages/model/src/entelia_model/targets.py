@@ -33,8 +33,9 @@ import importlib
 import json
 import threading
 import urllib.parse
-from pathlib import Path
 from typing import Any
+
+from entelia_std import credentials
 
 DRIVERS = {
     "scripted": "entelia_model.scripted:ScriptedBackend",
@@ -117,11 +118,10 @@ def resolve(target: dict, cfg: dict[str, Any]) -> Any:
 
 
 def _secret(name: str | None, cfg: dict[str, Any]) -> str | None:
-    """A secret by its name in the Worker's ``resource_secrets_file``; never in a state."""
+    """A secret by its name in the Worker's credential store; never in a state."""
     if name is None:
         return None
-    path = cfg.get("resource_secrets_file")
-    secrets = json.loads(Path(path).read_text()) if path else {}
-    if name not in secrets:
+    value = credentials.secret(name, cfg)
+    if value is None:
         raise Unresolvable(f"this Worker cannot resolve the secret {name!r}")
-    return secrets[name]
+    return value

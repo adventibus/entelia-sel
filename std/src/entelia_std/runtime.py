@@ -76,12 +76,12 @@ def configure(values: dict[str, Any]) -> None:
             del _backends[k]
 
 
-def backend(kind: str, default: str) -> Any:
-    """The backend the calling Worker binds for ``kind``: its configuration's
-    ``backends: {kind: "module:Class"}``, else ``default``; made once per configuration, from it.
-    A program names only the interface it needs; which implementation runs, and over which
-    external resources, is the Worker's (docs/spec/programs.md §1.3)."""
-    cfg = config()
+def backend(kind: str, default: str, cfg: dict[str, Any] | None = None) -> Any:
+    """The backend the calling Worker binds for ``kind``: its configuration's (``cfg``, else the
+    Worker's) ``backends: {kind: "module:Class"}``, else ``default``; made once per configuration,
+    from it. A program names only the interface it needs; which implementation runs, and over
+    which external resources, is the Worker's (docs/spec/programs.md §1.3)."""
+    cfg = config() if cfg is None else cfg
     spec = (cfg.get("backends") or {}).get(kind, default)
     with _lock:
         b = _backends.get((id(cfg), kind))

@@ -86,3 +86,6 @@ class Auth(ToolService):
         except (oauth.OAuthError, OSError) as e:
             runtime_log(f"oauth: {resource}: {e}")
             return P.refused("authorization_unavailable")
+        except credentials.StoreUnavailable as e:  # a grant not written, or written and never handed out
+            runtime_log(f"credential store: {e}")
+            return P.refused("store_unavailable")
