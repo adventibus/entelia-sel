@@ -332,7 +332,8 @@ def deployment(request, start_server, tmp_path: Path):
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
-        "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes")}))
+        "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes"),
+        **(m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {})}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json"),
                   "vault_dir": str(d / "vault"), "oauth": oauth, "resource_secrets_file": str(d / "secrets.json")})

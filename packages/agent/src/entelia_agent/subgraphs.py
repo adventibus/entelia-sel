@@ -684,11 +684,19 @@ class Invocation(Fragment):
         req = {**inv["req"], "cred": s.creds[inv["service"]]} if inv["mcp"] and inv["service"] in s.creds else inv["req"]
         Caller.send(tx, held(tx, inv["service"]), req, "tool.invoke", inv=i)
 
-    @handle(P.Reply, when=Caller.replies("tool.invoke"), moves={"invocations": [("sent", ABSENT)], "events": EV})
+    @handle(P.Reply, when=Caller.replies("tool.invoke"),
+            moves={"invocations": [("sent", ABSENT), ("sent", "pending")], "events": EV})
     def tool_answered(self, c: Any, m: P.Reply) -> None:
         """The result, also after a Stop (recorded, not acted on). ``uncertain`` is kept: never
-        repeated, and reported with the next answer."""
+        repeated, and reported with the next answer. A credential refused before anything ran
+        (``bad_credential``: expired or revoked) is replaced once and the call sent again."""
         s, call = c.state, Caller.take(c, m)
+        inv = s.invocations[call["inv"]]
+        if inv["mcp"] and m.out == P.refused("bad_credential") and not inv.get("renewed") \
+                and not (s.turn or {}).get("stopped"):
+            s.creds.pop(inv["service"], None)
+            inv["st"], inv["renewed"] = "pending", True
+            return
         inv = s.invocations.pop(call["inv"])
         out = m.out
         if "filter" in inv and P.outcome(out) == "ok":  # skill__search: the matching names

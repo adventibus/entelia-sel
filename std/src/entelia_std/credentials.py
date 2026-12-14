@@ -14,7 +14,9 @@ Binding resolution to the calling principal, expiry and revocation are the produ
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -61,7 +63,13 @@ class LocalVault:
         elif resource not in self._secrets():
             raise KeyError(resource)
         iota = "cred-" + secrets.token_hex(12)
-        (self._vault() / iota).write_text(json.dumps({"resource": resource, "principal": principal}))
+        now = time.time()
+        grant = {"issuer": self.cfg.get("credential_issuer", "entelia-auth"), "resource": resource,
+                 "principal": principal, "scope": "use", "issued_at": now,
+                 "expires_at": now + float(self.cfg.get("credential_ttl_s", 3600))}
+        fd = os.open(self._vault() / iota, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(grant, f)
         return iota
 
     def resolve(self, reference: Any, resource: str) -> str | None:
@@ -72,6 +80,8 @@ class LocalVault:
         except (OSError, ValueError):
             return None
         if grant.get("resource") != resource:
+            return None
+        if time.time() >= float(grant.get("expires_at", 0)):  # scoped in time: a new one is asked for
             return None
         from . import oauth
         if oauth.configured(self.cfg, resource) is not None:  # the principal's own token, never another's

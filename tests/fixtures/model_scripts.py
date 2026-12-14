@@ -94,6 +94,11 @@ def chat(request: dict) -> dict:
     if (s := summary(request)) is not None:
         return s
     text = task_of(request)
+    if text.startswith("mcp "):  # the MCP tool on the text; answers its result
+        got = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
+        if got is None:
+            return use("mcp__word_stats", {"text": text[len("mcp "):]}, request)
+        return result(" ".join(got["ok"]["content"]) if "ok" in got else f"refused: {got}")
     if text.startswith("sh "):  # one command in the session's sandbox; answers its stdout
         ran = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if ran is None:

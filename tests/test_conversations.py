@@ -6,11 +6,12 @@ end it holds and end; ``end`` closes every conversation of the session."""
 from __future__ import annotations
 
 import json
+import time
 import os
 
 import pytest
 from entelia_agent import harness
-from deployment import until
+from deployment import secret_leaks, until
 
 ALICE = "tok-alice"
 PLAN = "/users/alice/notes/plan.md"
@@ -202,3 +203,23 @@ def test_the_sessions_sandbox_runtime_persists_and_writes_back(deployment):
 def test_a_persistent_container_runtime_over_s3(deployment):
     """The same on a container runtime over a Workspace on S3, by configuration only."""
     _runtime_keeps_files_and_writes_back(deployment)
+
+
+
+@pytest.mark.worker_config({"credential_ttl_s": 1})
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_an_expired_credential_reference_is_replaced_and_the_call_sent_again(deployment):
+    """C5 scoped credentials: a reference expires (here after 1 s). The conversation's Agent keeps
+    its reference across turns; the expired one is refused bad_credential before anything runs, and
+    the Agent asks Auth for a new one and sends the call again, once."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
+    assert "words: 3" in say("m1", "mcp a b c")
+    time.sleep(1.5)
+    assert "words: 2" in say("m2", "mcp d e")
+    calls = [json.loads(r) for r in (d.dir / "mcp.log").read_text().splitlines()]
+    assert len(calls) == 2, calls  # each ran once
+    # settled records may be dropped from state (T0'); the recorded history keeps the refusal
+    assert secret_leaks(d, ["bad_credential"]) != []  # the expired reference was refused, then replaced
