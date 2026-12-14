@@ -332,3 +332,22 @@ def test_a_task_runs_in_a_container_over_a_workspace_on_s3(deployment):
     runs = (d.dir / "sandbox.log").read_text().splitlines()
     assert [json.loads(r)["argv"] for r in runs] == [["wc", "-l", "plan.md"]]
     assert pid
+
+
+
+@pytest.mark.mcp("http")
+def test_a_task_calls_an_mcp_server_over_streamable_http(deployment):
+    """C4 in a deployment, by Worker configuration only: the session's task calls the MCP server
+    over Streamable HTTP (the official SDK's server), with the user's credential as a Bearer token
+    and the call's idempotency key; no program changed."""
+    d = deployment
+    sid = d.session(ALICE)
+    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    assert status == 202
+    until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
+    assert answer(d, ALICE, sid, "r1", "yes")[0] == 202
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert f"words: {len(PLAN.split())}" in text, text
+    calls = [json.loads(r) for r in (d.dir / "mcp.log").read_text().splitlines()]
+    assert [(c["transport"], len(c["key"])) for c in calls] == [("http", 64)], calls

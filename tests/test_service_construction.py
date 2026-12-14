@@ -69,6 +69,7 @@ def test_mcp_is_nonrepeatable_unless_configured(monkeypatch):
         right, ended, lease_ms, lease_left_ms = 7, False, 3000, 3000
 
     monkeypatch.setattr(runtime, "current", lambda: Activation())
+    monkeypatch.setattr(runtime, "config", lambda: {"mcp_servers": {"tools": {"command": ["true"]}}})  # reachable here
     seen = []
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: seen.append(job["key"]) or P.ok({"content": ["2"]}))
     s, commits = settle(Mcp(), McpState(server="tools"), a=calls((1, CALL)))
@@ -76,6 +77,17 @@ def test_mcp_is_nonrepeatable_unless_configured(monkeypatch):
     assert [e["st"] for e in s.record] == ["done"] and s.record[0]["x"] == 7 and seen == [1]
     s, commits = settle(Mcp(), McpState(server="tools", effect="deduplicated"), a=calls((1, CALL)))
     assert len(commits) == 1 and [e["st"] for e in s.record] == ["done"]  # invoked in the reading commit
+
+
+def test_an_unreachable_mcp_server_is_never_intended_nor_answered(monkeypatch):
+    """No fallback (production.md C4): a server this Worker does not configure stops the
+    computation before the intent: nothing recorded, nothing answered."""
+    from entelia_mcp.backend import Unresolvable
+    from entelia_std import runtime
+    monkeypatch.setattr(runtime, "config", lambda: {})
+    with pytest.raises(Exception) as e:
+        settle(Mcp(), McpState(server="tools"), a=calls((1, CALL)))
+    assert isinstance(e.value, Unresolvable) or "no MCP server" in str(e.value)
 
 
 def test_mcp_descriptor_refuses_an_unknown_class():

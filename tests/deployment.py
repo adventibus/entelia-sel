@@ -215,6 +215,12 @@ def configure(server: Any, admin_token: str, plan: list[dict], timeout: float = 
     return got
 
 
+def _listening(port: int) -> bool:
+    import socket
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
 @pytest.fixture
 def deployment(request, start_server, tmp_path: Path):
     d = tmp_path / "deploy"
@@ -242,6 +248,17 @@ def deployment(request, start_server, tmp_path: Path):
     spec["sandbox_driver"] = "bwrap" if shutil.which("bwrap") else "process"
     if (m := request.node.get_closest_marker("sandbox")) is not None:
         spec["sandbox_driver"] = m.args[0]
+    mcp_tools: dict = {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
+    mcp_proc = None
+    if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] == "http":
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        mcp_proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(d / "secrets.json"), str(port)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mcp_tools = {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}
+        until(lambda: _listening(port), 30, "the MCP HTTP server")
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -250,7 +267,7 @@ def deployment(request, start_server, tmp_path: Path):
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
         **storage,
-        "mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}},
+        "mcp_servers": {"tools": mcp_tools},
         "model_scripts": ["fixtures.model_scripts"],
         "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
@@ -294,6 +311,9 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
+    if mcp_proc is not None:
+        mcp_proc.kill()
+        mcp_proc.wait()
     # no session ends yet, so nothing disposes a session's runtime: the test removes its own
     for home in (d / "sandboxes").glob("sbx-*") if (d / "sandboxes").exists() else ():
         if shutil.which("docker"):

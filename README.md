@@ -44,6 +44,16 @@ export ENTELIA_ORACLE_BIN=../entelia/target/release/oracle-check
 .venv/bin/entelia-worker --list   # the installed packages and their types
 ```
 
+The real-backend tests run when their backend is present, and are skipped otherwise:
+
+| Backend | Needs |
+|---|---|
+| S3 (MinIO) | `uv pip install boto3` and `ENTELIA_MINIO_BIN`: a MinIO server binary (MinIO ships source only: `go install github.com/minio/minio@latest`) |
+| containers | `docker` with the `alpine:3` image |
+| bubblewrap | `bwrap` (Linux) |
+| MCP over Streamable HTTP | `uv pip install mcp` (the official SDK's server plays the external server) |
+| a real model | `ENTELIA_REAL_MODEL=1` and `OPENROUTER_KEY` |
+
 A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-url> <token-file> [config.json] [worker-id]`.
 
 ## Status

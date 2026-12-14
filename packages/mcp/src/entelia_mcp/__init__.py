@@ -1,5 +1,5 @@
-"""MCP (SEL15): an MCP server's tools as Tool operations. The state names the ``server``; the Worker
-binds the client and how the server is reached (``backend.McpClient``)."""
+"""MCP (SEL15): an MCP server's tools as Tool operations. The state names the ``server`` (its
+identity); the Worker's configuration says how it is reached, by transport (``backend``)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,33 @@ from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
 
-from .backend import McpClient
+import json
+from pathlib import Path
+from typing import Any
+
+from .backend import McpClient, Unresolvable
+
+
+def connect(server: str, cfg: dict[str, Any]) -> tuple[McpClient, str | None]:
+    """The client for ``server`` under this Worker's configuration, and the connection's own secret."""
+    conf = (cfg.get("mcp_servers") or {}).get(server)
+    if not conf:
+        raise Unresolvable(f"this Worker has no MCP server {server!r}")
+    transport = conf.get("transport", "stdio")
+    secret = None
+    if conf.get("secret"):
+        path = cfg.get("resource_secrets_file")
+        secrets = json.loads(Path(path).read_text()) if path else {}
+        if conf["secret"] not in secrets:
+            raise Unresolvable(f"this Worker cannot resolve the secret {conf['secret']!r}")
+        secret = secrets[conf["secret"]]
+    if transport == "stdio":
+        from .client import StdioClient
+        return StdioClient(cfg), secret
+    if transport == "http":
+        from .http import HttpClient
+        return HttpClient(cfg, conf), secret
+    raise Unresolvable(f"MCP transport {transport!r} is not known here")
 
 
 class McpState(ToolState):
@@ -33,13 +59,16 @@ class Mcp(ToolService):
     OPS = {"list": "invoke", "invoke": "invoke"}
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}}  # fixed: no rule writes it
 
+    def reachable(self, s: McpState, job: dict) -> None:
+        connect(s.server, runtime.config())  # Unresolvable: no intent, no answer
+
     def invoke(self, s: McpState, job: dict) -> dict:
         req = job["req"]
-        client: McpClient = runtime.backend("mcp", "entelia_mcp.client:StdioClient")
+        client, own = connect(s.server, runtime.config())
         if req["op"] == "list":  # each tool with its description and schemas (SEL15)
-            [r] = client.session(s.server, [{"method": "tools/list", "params": {}}], None)
+            [r] = client.session(s.server, [{"method": "tools/list", "params": {}}], own)
             if "error" in r:
-                return P.refused("server_error")
+                return P.refused("unauthorized" if r["error"].get("message") == "unauthorized" else "server_error")
             return P.ok({"tools": [{"name": t.get("name"), "description": t.get("description", ""),
                                     "input_schema": t.get("inputSchema", {"type": "object"}),
                                     **({"output_schema": t["outputSchema"]} if "outputSchema" in t else {})}
@@ -50,6 +79,8 @@ class Mcp(ToolService):
         [r] = client.session(s.server, [{"method": "tools/call", "params": {
             "name": req.get("operation"), "arguments": req.get("input", {}),
             "_meta": {"idempotencyKey": self.idempotency_key(job)}}}], secret)
+        if r.get("error", {}).get("message") == "unauthorized":
+            return P.refused("unauthorized")
         if "error" in r or r.get("result", {}).get("isError"):
             return P.refused("tool_error")
         return P.ok({"content": [c.get("text") for c in r["result"].get("content", [])]})

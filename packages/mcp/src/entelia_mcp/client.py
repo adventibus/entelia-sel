@@ -1,8 +1,8 @@
 """The MCP client over stdio (H_MCP, SEL15). The server process gets a minimal environment — the
 server's own configured ``env`` and, for a call with a credential, ``MCP_TOKEN`` — never the
 Worker's (which may hold other services' secrets). The session follows the protocol's lifecycle:
-the ``initialize`` answer is read before anything else is sent. One process per session; a
-persistent session and other transports are M2-D."""
+the ``initialize`` answer is read before anything else is sent. One process per session. A
+request sent whose response never comes raises ``Uncertain`` (backend.py)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import selectors
 import subprocess
 import time
 from typing import Any
+
+from .backend import Uncertain
 
 PROTOCOL = "2025-06-18"
 BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -36,7 +38,13 @@ class StdioClient:
             if "result" not in init:
                 return [init for _ in requests]
             self._send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-            return [self._call(proc, i + 1, r["method"], r.get("params", {}), deadline) for i, r in enumerate(requests)]
+            out = []
+            for i, r in enumerate(requests):
+                m = self._call(proc, i + 1, r["method"], r.get("params", {}), deadline)
+                if m.get("error", {}).get("lost"):  # sent, never answered: it may have run
+                    raise Uncertain(f"{r['method']}: {m['error']['message']}")
+                out.append(m)
+            return out
         finally:
             proc.kill()
             proc.wait()
@@ -58,11 +66,11 @@ class StdioClient:
                 break
             line = proc.stdout.readline()
             if not line:
-                return {"error": {"message": "the server closed"}}
+                return {"error": {"message": "the server closed", "lost": True}}
             try:
                 m = json.loads(line)
             except ValueError:
                 continue
             if isinstance(m, dict) and m.get("id") == id_:
                 return m
-        return {"error": {"message": "no response"}}
+        return {"error": {"message": "no response", "lost": True}}

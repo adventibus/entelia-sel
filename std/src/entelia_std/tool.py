@@ -190,6 +190,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 """Invoked in the commit that reads it (a recomputation may invoke again: harmless
                 for this class), recorded done and answered."""
                 job = first(tx, "ready")
+                getattr(self, "reachable", lambda s, j: None)(tx.state, job)
                 tx.state.work.remove(job)
                 done(tx, call_of(job), self.invoke(tx.state, job))
 
@@ -203,6 +204,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 instead of becoming ``uncertain`` with nothing started."""
                 runtime.activation_live()
                 job = first(tx, "ready")
+                getattr(self, "reachable", lambda s, j: None)(tx.state, job)  # unresolvable: no intent, no answer
                 tx.state.work.remove(job)
                 extra = {k: v for k, v in job.items() if k not in ("via", "key", "req", "status")}
                 tx.state.record.append({**entry(job, "intent", None, runtime.current_right()), **extra})
@@ -262,3 +264,9 @@ class ToolService(Standard):
 
     def invoke(self, s: Any, job: dict) -> dict:
         raise NotImplementedError
+
+    def reachable(self, s: Any, job: dict) -> None:
+        """Raises if this Worker cannot reach the backend ``job`` needs (an unresolvable target),
+        **before** anything is recorded: the computation stops, the call is neither answered nor
+        recorded, and the activation is released (no fallback). Called before an intent and before
+        an immediate invocation."""
