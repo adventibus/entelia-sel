@@ -89,6 +89,22 @@ class Deployment:
             return {**env, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": self.catalogs()}
         return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
 
+    def worker_cfg(self, pool: str) -> Path:
+        """The Worker configuration; a Worker from an artifact environment also gets the system's
+        package lock, as exported from the Configurator's committed lock (``lock.json``)."""
+        if self.envs is None or pool not in self.pools:
+            return self.cfg
+        locked = self.dir / "worker-locked.json"
+        if not locked.exists():
+            locked.write_text(json.dumps({**json.loads(self.cfg.read_text()), "package_lock": str(self.dir / "lock.json")}))
+        return locked
+
+    def export_lock(self) -> dict:
+        """The Configurator's committed lock, written where the Workers read it."""
+        [lock] = [x["lock"] for _, t, x, _ in self.states() if t == "std.configurator"]
+        (self.dir / "lock.json").write_text(json.dumps(lock))
+        return lock
+
     def catalogs(self) -> str:
         """Every package known by its metadata only: acme's, and with artifacts every package's
         (its manifest and descriptors from its wheel, A4)."""
@@ -96,7 +112,7 @@ class Deployment:
         return os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])
 
     def python(self, pool: str) -> str:
-        if self.envs is not None and pool in self.pools and pool not in POOLS:
+        if self.envs is not None and pool in self.pools:  # every pool of an artifacts deployment
             return str(self.envs / pool / "bin" / "python")
         return sys.executable
 
@@ -119,7 +135,7 @@ class Deployment:
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
             [self.python(pool), "-m", "entelia.worker_cli", "--packages", ",".join({**self.pools, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
-             str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log,
+             str(self.server.dir / "worker.token"), str(self.worker_cfg(pool)), name], stdout=log, stderr=log,
             env=self.worker_env(pool))
 
     def start_pools(self, generation: int = 1) -> None:
@@ -218,14 +234,14 @@ class Deployment:
                      timeout, f"request {key} done")
 
 
-def configure(server: Any, admin_token: str, plan: list[dict], timeout: float = 90.0) -> dict:
+def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0) -> dict:
     """The Admin User's bootstrap calls (``standard.bootstrap``), each stage awaited; the answers."""
     admin = {"Authorization": f"Bearer {admin_token}"}
 
     def results():
         return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
 
-    for stage in bootstrap(plan):
+    for stage in bootstrap(plan, lock):
         for c in stage:
             raw = base64.b64encode(json.dumps(c).encode()).decode()
             httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
@@ -390,6 +406,9 @@ def deployment(request, start_server, tmp_path: Path):
             pytest.skip("artifacts: set ENTELIA_ARTIFACTS to scripts/artifacts.py's output")
         dep.envs = Path(built) / "envs"
         dep.pools = {e.name: (e / "packages.txt").read_text().split() for e in sorted(dep.envs.iterdir())}
+        # the operator's lock, from the artifacts; the Workers read its export (until bootstrap
+        # commits it, the export is the operator's file)
+        shutil.copy(Path(built) / "lock.json", d / "lock.json")
     dep.dex = dep_dex  # the OIDC issuer, under @pytest.mark.identity("oidc")
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
@@ -415,7 +434,10 @@ def deployment(request, start_server, tmp_path: Path):
             os.environ.pop("ENTELIA_CATALOG")
         else:
             os.environ["ENTELIA_CATALOG"] = known
-    configure(server, dep.admin_token, plan)
+    configure(server, dep.admin_token, plan,
+              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None)
+    if dep.envs is not None:
+        dep.export_lock()
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

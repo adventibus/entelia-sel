@@ -22,6 +22,11 @@
   descriptors, taken from its wheel), ``<out>/catalog/<package>``: a Worker that creates a type it
   does not host knows it from there (``ENTELIA_CATALOG``, A4).
 
+- ``lock``, after ``catalog`` and ``add``: ``<out>/lock.json``, the system's package lock (each
+  package's entry: version, wheel digest, state versions, operations; ``entelia_std.lock``), given
+  to bootstrap and, exported, to every Worker.
+- ``check-lock <out> <lock.json>``: the restore check: every package of a (restored) lock is
+  available among ``<out>/wheels`` with its locked digest; exits non-zero otherwise.
 - ``add``: an independent package (a project of its own, e.g. ``examples/acme-pdf``) after
   ``all``: its wheel, its lockfile, its environment and its catalog entry, the same way.
 
@@ -109,6 +114,20 @@ def extract(whl: Path, module: str, target: Path) -> str:
     return yaml.safe_load((target / "entelia.yaml").read_text())["metadata"]["name"]
 
 
+def package_lock(out: Path) -> None:
+    """The lock of every package catalogued in ``out`` (its manifest from the catalog, its digest
+    from its wheel)."""
+    import json
+
+    from entelia_std import lock as L
+    entries = {}
+    for d in sorted((out / "catalog").iterdir()):
+        manifest = yaml.safe_load((d / "entelia.yaml").read_text())
+        dist = "entelia-" + d.name if (ROOT / "packages" / d.name).exists() else d.name
+        entries[manifest["metadata"]["name"]] = L.entry(manifest, L.wheel_digest(wheel(out, dist), dist.replace("-", "_")))
+    (out / "lock.json").write_text(json.dumps(entries, indent=1, sort_keys=True))
+
+
 def catalog(out: Path) -> None:
     for p in packages():
         extract(wheel(out, f"entelia-{p}"), f"entelia_{p}", out / "catalog" / p)
@@ -135,9 +154,9 @@ def add(out: Path, project: Path) -> None:
 
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add"])
+    a.add_argument("step", choices=["build", "lock", "install", "catalog", "all", "add", "lock-file", "check-lock"])
     a.add_argument("out", type=Path)
-    a.add_argument("project", type=Path, nargs="?", help="add: the independent package's project")
+    a.add_argument("project", type=Path, nargs="?", help="add: the independent package's project; check-lock: the lock file")
     a.add_argument("--sdk", type=Path, default=ROOT.parent / "entelia" / "sdk" / "python")
     args = a.parse_args()
     out = args.out.resolve()
@@ -151,6 +170,15 @@ def main() -> None:
         catalog(out)
     if args.step == "add":
         add(out, args.project.resolve())
+    if args.step in ("all", "add", "lock-file"):
+        package_lock(out)
+    if args.step == "check-lock":
+        import json
+
+        from entelia_std import lock as L
+        bad = L.restore_problems(json.loads(args.project.read_text()), out / "wheels")
+        if bad:
+            raise SystemExit("not restorable: " + "; ".join(bad))
 
 
 if __name__ == "__main__":

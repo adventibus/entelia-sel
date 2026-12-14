@@ -25,6 +25,7 @@ import importlib
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -191,4 +192,38 @@ def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] 
     kw.setdefault("backoff", Backoff(0.02, 0.5))
     kw.setdefault("idle_retry_ms", 300)
     kw.setdefault("error_retry_ms", 300)
+    if (cfg or {}).get("package_lock"):  # the system's lock (proposals/package-lifecycle.md §1)
+        _hold_to_lock(cfg["package_lock"], programs, float(cfg.get("package_lock_check_s", 2.0)))
     return StdWorker(engine, programs, cfg, token=token, **kw)
+
+
+def _hold_to_lock(path: str, programs: Sequence[Any], every_s: float) -> None:
+    """A Worker hosts only locked packages: refused at start, and it exits once the lock no longer
+    holds its packages (an upgrade moved it). Its executors then go to Workers of the locked
+    version, as after any Worker's loss (their states are committed; nothing is lost)."""
+    import os
+    import sys
+
+    from entelia import packages as pk
+
+    from . import lock as L
+    types = {getattr(p, "type", None) for p in programs}
+    mine = [p for p in pk.installed().values() if p.code and types & set(p.programs)]
+
+    def problems() -> list[str]:
+        try:
+            return L.hosting_problems(json.loads(Path(path).read_text()), mine)
+        except (OSError, ValueError) as e:
+            return [f"the package lock {path}: {e}"]
+    bad = problems()
+    if bad:
+        sys.exit("entelia-worker: not the system's locked packages: " + "; ".join(bad))
+
+    def watch() -> None:
+        while True:
+            time.sleep(every_s)
+            bad = problems()
+            if bad:
+                log.warning("leaving: the system's lock no longer holds this Worker's packages: %s", "; ".join(bad))
+                os._exit(3)
+    threading.Thread(target=watch, name="package-lock", daemon=True).start()

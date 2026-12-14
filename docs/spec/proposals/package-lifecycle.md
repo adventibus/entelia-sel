@@ -65,3 +65,15 @@ The committed answer stays the only result. A stream is a display aid, outside t
 The trade-off is a new path from a Worker to the gateway that carries model output. The output is
 the principal's own, but it bypasses the committed record. The alternative is no streaming: the UI
 polls the committed answer.
+
+## 4. Implementation (2026-12-14)
+
+- §1: `entelia_std/lock.py` holds the entries, the digests and the compatibility rules. The
+  Configurator gains `lock`, `upgrade` and `uninstall`, and `run` may carry the lock.
+  `entelia_std.runtime.serve` refuses unlocked packages at start and exits when the lock moves
+  (`package_lock`, `package_lock_check_s`). `scripts/artifacts.py` writes `lock.json` and runs
+  `check-lock` (the restore check). `uninstall`'s executor count is the caller's reading of the
+  store; the Configurator records it as given.
+- §2: implemented as written. The target's `overrides` lists what a user may set; the standard
+  definition allows `limits` only.
+- §3: not yet implemented.

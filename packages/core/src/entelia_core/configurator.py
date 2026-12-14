@@ -34,6 +34,16 @@ as ``blocked``. A sent step that is never answered keeps the run open: ``status`
 
 ``status`` (read) answers the run's phase and every step's status.
 
+**The package lock** (proposals/package-lifecycle.md §1; ``entelia_std.lock``). ``run`` may carry
+``lock``: one entry per package, ``{name, version, digest, types, ops}``. It is committed with the
+run, and Workers given its export host only those packages. ``lock`` (read) answers it.
+``upgrade {package, manifest, digest}`` replaces a package's entry only if the new manifest is
+compatible (``lock.incompatible``: every type kept and its locked state version accepted, every
+operation kept and its input schema not narrowed). ``uninstall {package, executors}`` removes an
+entry only if no step of the plan names one of its types and the caller found no executor of them
+(``executors``: the count it read from the store, recorded as given). Every change is recorded in
+``changes``, refusals included.
+
 **Construction** (construction-review.md R3; sdk.md §7.5): the control is ``phase``, with the
 graph ``idle → running → done`` and ``running → failing → failed``. Each step is a keyed machine
 over ``st``, with the edges ``waiting → sent → done | failed``, ``waiting → done`` (an environment
@@ -46,6 +56,7 @@ step, block, finish. Answers decided by handlers go out through ``Server`` (``An
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, Keyed, handle, invariant, transition
@@ -60,6 +71,8 @@ class ConfiguratorState(StdState):
     ends: dict[str, Endpoint] = {}  # by name: "root", and the ends answers gave, by step id
     run: dict | None = None  # the run call, until it is answered
     failed: str | None = None  # the id of the step that failed the run
+    lock: dict = {}  # package → its lock entry (entelia_std.lock)
+    changes: list = []  # {op, package, out}: every upgrade and uninstall asked, in order
 
 
 def plan_error(plan: Any) -> bool:
@@ -121,7 +134,35 @@ def is_op(op: str) -> Any:
     return lambda c, m: P.is_call(m) and m.req["op"] == op
 
 
-OPS = {"run", "status"}
+OPS = {"run", "status", "lock", "upgrade", "uninstall"}
+
+
+def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
+    """The answer to an ``upgrade`` or ``uninstall``, and the lock entry it sets (None: removed;
+    the answer refused: nothing changes)."""
+    from entelia_std import lock as L
+    name = req.get("package")
+    locked = s.lock.get(name) if isinstance(name, str) else None
+    if locked is None:
+        return P.refused("not_locked"), locked
+    if req["op"] == "uninstall":
+        if req.get("executors") != 0:
+            return P.refused("in_use"), locked
+        types = set(locked["types"])
+        if any(t in json.dumps(st.get("req", {})) for st in s.plan for t in types):
+            return P.refused("in_plan"), locked
+        return P.ok({"uninstalled": name}), None
+    manifest, digest = req.get("manifest"), req.get("digest")
+    if not isinstance(manifest, dict) or not isinstance(digest, str):
+        return P.refused("bad_request"), locked
+    try:
+        why = L.incompatible(locked, manifest)
+        new = L.entry(manifest, digest)
+    except (KeyError, TypeError, AttributeError):
+        return P.refused("bad_manifest"), locked
+    if why is not None:
+        return P.refused(f"incompatible: {why}"), locked
+    return P.ok({"upgraded": name, "version": new["version"]}), new
 STEP_EDGES = {"steps": [("waiting", "sent"), ("waiting", "done")]}
 
 
@@ -152,10 +193,28 @@ class Configurator(Standard):
         s.plan = m.req["plan"]
         s.steps = {st["id"]: {"st": "waiting", "out": None} for st in s.plan}
         s.run = {"via": P.ref(c.via), "key": m.key, "req": m.req}
+        s.lock = m.req.get("lock") if isinstance(m.req.get("lock"), dict) else {}
 
     @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
     def refuse_run(self, c: Any, m: P.Call) -> None:
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused(run_refusal(c, m.req)))
+
+    @handle(P.Call, when=is_op("lock"))
+    def read_lock(self, c: Any, m: P.Call) -> None:
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": c.state.lock}))
+
+    @handle(P.Call, when=lambda c, m: is_op("upgrade")(c, m) or is_op("uninstall")(c, m))
+    def change_lock(self, c: Any, m: P.Call) -> None:
+        """An upgrade or uninstall, decided and committed in this step (never undone)."""
+        s = c.state
+        out, entry = lock_change(s, m.req)
+        if P.outcome(out) == "ok":
+            if entry is None:
+                s.lock = {k: v for k, v in s.lock.items() if k != m.req["package"]}
+            else:
+                s.lock = {**s.lock, m.req["package"]: entry}
+        s.changes = [*s.changes, {"op": m.req["op"], "package": m.req.get("package"), "out": out}]
+        Answers.queue(c, P.ref(c.via), m.key, m.req, out)
 
     @handle(P.Call, when=is_op("status"))
     def status(self, c: Any, m: P.Call) -> None:

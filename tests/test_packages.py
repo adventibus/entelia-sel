@@ -119,8 +119,10 @@ def test_every_package_runs_from_its_own_environment_installed_from_wheels(deplo
     assert "lines: 3" in text and "words:" in text, text
     for name, proc in d.workers.items():
         pool = name.rsplit("-", 1)[0]
-        exe = os.readlink(f"/proc/{proc.pid}/exe")
-        assert exe.startswith(str(d.envs / pool)) or os.path.realpath(d.envs / pool / "bin" / "python") == exe, (name, exe)
+        # the interpreter path it was started with (every venv's python resolves to the same base
+        # interpreter, so the resolved executable says nothing about the environment)
+        argv0 = Path(f"/proc/{proc.pid}/cmdline").read_bytes().split(b"\0")[0].decode()
+        assert argv0 == str(d.envs / pool / "bin" / "python"), (name, argv0)
         mine = [p.replace("/", "_") for p in d.pools[pool]]  # entelia/core: entelia_core
         code = subprocess.run([str(d.envs / pool / "bin" / "python"), "-I", "-c",
                                "import importlib; print(*[importlib.import_module(m).__file__ for m in %r])"
