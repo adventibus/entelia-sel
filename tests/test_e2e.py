@@ -459,3 +459,32 @@ def test_a_delegation_never_crosses_a_tenant(deployment):
     assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
                   {"key": "g3", "op": "delegate", "to": "bob", "scope": ["respond"]})[0] == 202  # inside her tenant
     assert d.done(ALICE, sid, "g3")["result"] == {"ok": {}}
+
+
+def require_run_approval(doc: dict) -> None:
+    """The operator's setting (gate item 10): every sandbox run waits for the user's yes."""
+    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["sandbox__run"]
+
+
+@pytest.mark.definition(require_run_approval, {})
+@pytest.mark.parametrize("said", ["yes", "no"])
+def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployment, said):
+    """Gate item 10, per-tool approval, end to end: the operator's ``approve`` names
+    ``sandbox__run``; the user sees the question among the session's prompts and answers it
+    through the gateway. On yes the command runs once; on no it never runs and the answer says
+    so."""
+    d = deployment
+    sid = d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    ask = _prompt(d, sid, "Allow sandbox__run")
+    assert '"argv": ["wc", "-l", "plan.md"]' in ask["question"], ask
+    assert not (d.dir / "sandbox.log").exists()  # nothing ran before the answer
+    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": said})[0] == 202
+    summarize = _prompt(d, sid, "Summarize")
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    log = d.dir / "sandbox.log"
+    if said == "yes":
+        assert "lines: 3" in text and len(log.read_text().splitlines()) == 1, text
+    else:
+        assert "lines: ?" in text and not log.exists(), text

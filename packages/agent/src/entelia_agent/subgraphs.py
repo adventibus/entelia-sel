@@ -17,7 +17,7 @@ from . import harness
 from .harness import limits
 
 EV = [(ABSENT, "new"), (ABSENT, "none")]  # an event appended (archived later, or never: no home)
-LIVE = ("pending", "cred", "sent", "delegated")
+LIVE = ("approve", "pending", "cred", "sent", "delegated")
 CALLS = ("ctr", "calls", "released")  # Caller.send also tracks the release bound
 
 
@@ -90,7 +90,7 @@ def stop_turn(s: Any, why: str) -> bool:
         return False
     t.update(end=why, stopped=True)
     for i, inv in list(s.invocations.items()):
-        if inv["turn"] == t["seq"] and inv["st"] in ("pending", "cred"):
+        if inv["turn"] == t["seq"] and inv["st"] in ("approve", "pending", "cred"):
             del s.invocations[i]
             result(s, inv["cid"], P.refused("stopped"))
     for sub in s.subagents.values():
@@ -144,12 +144,12 @@ class Conversation(Fragment):
                 s.allow = [n for n in m.req["allow"] if isinstance(n, str)]
         s.inbox.append({**j, "id": ident, "st": "queued"})
 
-    @handle(P.Call, when=call_of("stop"), moves={"invocations": [("pending", ABSENT), ("cred", ABSENT)], "events": EV})
+    @handle(P.Call, when=call_of("stop"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT)], "events": EV})
     def take_stop(self, c: Any, m: P.Call) -> None:
         stopped = stop_turn(c.state, "stopped")
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"stopped": stopped}))
 
-    @handle(P.Call, when=call_of("close"), moves={"invocations": [("pending", ABSENT), ("cred", ABSENT)], "events": EV})
+    @handle(P.Call, when=call_of("close"), moves={"invocations": [("approve", ABSENT), ("pending", ABSENT), ("cred", ABSENT)], "events": EV})
     def take_close(self, c: Any, m: P.Call) -> None:
         """Answered when the Agent has returned everything it holds (Ending)."""
         s = c.state
@@ -225,7 +225,8 @@ def wanted(s: Any) -> list[tuple[str, str]]:
     if fin(s, "list"):
         out += [(n, n) for n in harness.mcp_services(s) if f"mcp:{n}" not in s.boot]
     out += [(i["service"], i["service"]) for i in s.invocations.values() if i["st"] == "pending"]
-    if any(i["st"] == "cred" and "authorize" in i for i in s.invocations.values()):  # the user, to consent
+    if any((i["st"] == "cred" and "authorize" in i) or i["st"] == "approve" for i in s.invocations.values()):
+        # the user, to consent or approve
         out.append(("ui", "ui"))
     agents = harness.agents_provider(s)
     if agents is not None and any(x["st"] == "due" for x in s.subagents.values()):
@@ -515,7 +516,7 @@ class Reasoning(Fragment):
         Caller.send(tx, held(tx, "model"), req, "reasoning.infer", turn=s.turn["seq"])
 
     @handle(P.Reply, when=Caller.replies("reasoning.infer"),
-            moves={"invocations": [(ABSENT, "pending"), (ABSENT, "delegated")], "subagents": [(ABSENT, "due")],
+            moves={"invocations": [(ABSENT, "pending"), (ABSENT, "approve"), (ABSENT, "delegated")], "subagents": [(ABSENT, "due")],
                    "events": EV})
     def inferred(self, c: Any, m: P.Reply) -> None:
         """The Model's answer: calls to make (each an invocation), or the turn's end. An answer to
@@ -559,6 +560,14 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
                             if isinstance(allow, list) else None}
         s.invocations[iid] = {"st": "delegated", "cid": cid, "turn": turn, "service": harness.DELEGATE, "req": inp}
         return None
+    if tool.get("own") == "plan":
+        steps = inp.get("steps")
+        if not isinstance(steps, list) or not 0 < len(steps) <= harness.PLAN_STEPS or \
+                not all(isinstance(x, dict) and isinstance(x.get("tool"), str) for x in steps):
+            return result(s, cid, P.refused("bad_request"))
+        steps = [{"tool": x["tool"][:128], "why": str(x.get("why", ""))[:300]} for x in steps]
+        s.invocations[iid] = {"st": "approve", "cid": cid, "turn": turn, "service": "ui", "plan": steps}
+        return None
     filt = None
     if tool.get("own") == "skill":  # any installed skill, by name (indexed or found by search)
         name = inp.get("name")
@@ -581,7 +590,9 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
         return result(s, cid, P.refused("uncertain_not_repeated"))
     if len(s.uncertain) >= limits(s)["uncertain"]:
         return result(s, cid, P.refused("uncertainty_limit"))
-    s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp, "digest": d,
+    ask = harness.needs_approval(s, call["name"], turn)
+    s.invocations[iid] = {"st": "approve" if ask else "pending", "cid": cid, "turn": turn, "service": svc, "req": req,
+                          "mcp": mcp, "digest": d, **({"tool": call["name"], "input": harness.clip(inp, 600)} if ask else {}),
                           **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {})}
     return None
 
@@ -608,7 +619,47 @@ def needs_credential(g: Any) -> str | None:
 
 
 class Invocation(Fragment):
-    writes = ("invocations", "events", "next_seq", "creds", "uncertain", *CALLS)
+    writes = ("invocations", "events", "next_seq", "creds", "uncertain", "plan_ok", *CALLS)
+
+    @transition(moves={"invocations": [("approve", "approve"), ("approve", ABSENT)], "events": EV},
+                when=lambda g: (held(g, "ui") is not None or "ui" in g.state.missing)
+                and first_inv(g, lambda v: v["st"] == "approve" and not v.get("asked")) is not None)
+    def ask_approval(self, tx: Any) -> None:
+        """A call the operator's ``approve`` names, or a proposed plan: the user is asked
+        (Interaction). Without anyone to ask (no ``ui``: a subagent) it is refused."""
+        s = tx.state
+        i = first_inv(tx, lambda v: v["st"] == "approve" and not v.get("asked"))
+        v = s.invocations[i]
+        if held(tx, "ui") is None:
+            del s.invocations[i]
+            return result(s, v["cid"], P.refused("not_approved: no one to ask"))
+        v["asked"] = True
+        q = harness.plan_question(v["plan"]) if "plan" in v else harness.call_question(v["tool"], v["input"])
+        Caller.send(tx, held(tx, "ui"), {"op": "ask", "question": q}, "tool.approve", inv=i)
+
+    @handle(P.Reply, when=Caller.replies("tool.approve"),
+            moves={"invocations": [("approve", "pending"), ("approve", ABSENT)], "events": EV})
+    def approval(self, c: Any, m: P.Reply) -> None:
+        """The user's answer. A call: sent on yes, refused ``not_approved`` otherwise. A plan: on
+        yes, the tools it names need no approval for the rest of this turn; the Model is told
+        either way (with the user's words when not)."""
+        s, call = c.state, Caller.take(c, m)
+        v = s.invocations.get(call["inv"])
+        if v is None or v["st"] != "approve":  # stopped meanwhile: the answer is recorded only
+            return
+        said = str(((m.out.get("ok") or {}) if P.outcome(m.out) == "ok" else {}).get("answer", "")).strip()
+        yes = P.outcome(m.out) == "ok" and said.lower().rstrip(".!") in harness.APPROVED
+        if "plan" in v:
+            del s.invocations[call["inv"]]
+            if yes:
+                s.plan_ok = {"turn": v["turn"], "tools": sorted({x["tool"] for x in v["plan"]})}
+            return result(s, v["cid"], P.ok({"approved": True} if yes else {"approved": False, "answer": harness.clip(said, 500)}))
+        if not yes:
+            del s.invocations[call["inv"]]
+            return result(s, v["cid"], P.refused("not_approved"))
+        v["st"] = "pending"
+        for k in ("asked", "tool", "input"):
+            v.pop(k, None)
 
     @transition(moves={"invocations": [("pending", ABSENT)], "events": EV},
                 when=lambda g: first_inv(g, lambda v: v["st"] == "pending" and v["service"] in g.state.missing) is not None)
@@ -774,9 +825,12 @@ class Delegation(Fragment):
         k = sub_where(tx, lambda v: v["st"] == "due" and not v.get("stop"))
         s.subagents[k]["st"] = "prov"
         lim = limits(s)
+        approve = {"approve": s.approve, "preapproved": sorted({*s.preapproved, *(
+            s.plan_ok["tools"] if isinstance(s.plan_ok, dict) and s.turn and s.plan_ok["turn"] == s.turn["seq"] else [])})} \
+            if s.approve else {}  # its risky calls stay gated: it cannot ask, so only the approved plan's run
         Caller.send(tx, held(tx, harness.agents_provider(s)), {"op": "prov", "type": "std.agent", "def": {
-            "model_source": s.model_source, "limits": {**lim, "depth": max(lim["depth"] - 1, 0)}, "once": True}},
-            "dlg.prov", sub=k)
+            "model_source": s.model_source, "limits": {**lim, "depth": max(lim["depth"] - 1, 0)}, "once": True,
+            **approve}}, "dlg.prov", sub=k)
 
     @handle(P.Reply, when=Caller.replies("dlg.prov"),
             moves={"subagents": [("prov", "narrow"), ("prov", ABSENT)], "invocations": [("delegated", ABSENT)],

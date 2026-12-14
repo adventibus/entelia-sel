@@ -1,5 +1,8 @@
 {
  "params": {
+  "approve": {
+   "type": "array"
+  },
   "descs": {
    "type": "object"
   },
@@ -53,6 +56,9 @@
   "once": {
    "type": "boolean"
   },
+  "preapproved": {
+   "type": "array"
+  },
   "skills": {
    "type": "string"
   },
@@ -67,6 +73,14 @@
   }
  },
  "public": {
+  "approve": {
+   "items": {
+    "maxLength": 128,
+    "type": "string"
+   },
+   "maxItems": 64,
+   "type": "array"
+  },
   "limits": {
    "additionalProperties": false,
    "properties": {
@@ -197,9 +211,18 @@
   },
   "once": {
    "type": "boolean"
+  },
+  "preapproved": {
+   "items": {
+    "maxLength": 128,
+    "type": "string"
+   },
+   "maxItems": 64,
+   "type": "array"
   }
  },
  "state": {
+  "approve": [],
   "descs": {},
   "env": null,
   "home": "",
@@ -209,6 +232,7 @@
    "name": "model"
   },
   "once": false,
+  "preapproved": [],
   "skills": "",
   "stream": "",
   "tools": {}

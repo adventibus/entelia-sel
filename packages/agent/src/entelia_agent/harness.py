@@ -44,7 +44,33 @@ SUMMARIZE = ("Summarize the conversation below for your own later use: what the 
              "exactly. Answer with the summary only.")
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-SKILL_LOAD, SKILL_SEARCH, DELEGATE = "skill__load", "skill__search", "agent__delegate"
+SKILL_LOAD, SKILL_SEARCH, DELEGATE, PLAN = "skill__load", "skill__search", "agent__delegate", "plan__propose"
+PLAN_STEPS = 20  # steps of a proposed plan
+
+
+def named(patterns: Any, tool: str) -> bool:
+    """``tool`` is named by ``patterns``: exactly, or by ``<service>__*``."""
+    return isinstance(patterns, list) and any(
+        isinstance(p, str) and (p == tool or (p.endswith("__*") and tool.startswith(p[:-1]))) for p in patterns)
+
+
+def needs_approval(s: Any, tool: str, turn: int) -> bool:
+    """A call of ``tool`` waits for the user's yes: the operator's ``approve`` names it, and
+    neither the plan the user approved in this turn nor (a subagent's) ``preapproved`` does."""
+    plan_tools = s.plan_ok["tools"] if isinstance(s.plan_ok, dict) and s.plan_ok.get("turn") == turn else []
+    return named(s.approve, tool) and not named(plan_tools, tool) and not named(s.preapproved, tool)
+
+
+def plan_question(steps: list[dict]) -> str:
+    lines = [f"{i}. {st['tool']}: {clip(st.get('why', ''), 300)}" for i, st in enumerate(steps, 1)]
+    return "The agent proposes this plan:\n" + "\n".join(lines) + "\nApprove it? Answer yes or no (with what to change)."
+
+
+def call_question(tool: str, inp: Any) -> str:
+    return f"Allow {tool} with {json.dumps(clip(inp, 600), sort_keys=True)}? Answer yes or no."
+
+
+APPROVED = ("yes", "y", "ok", "approve", "approved", "allow")
 
 
 def limits(s: Any) -> dict:
@@ -147,6 +173,15 @@ def catalog(s: Any) -> dict[str, dict]:
             "input_schema": {"type": "object", "required": ["task", "prefix"], "properties": {
                 "task": {"type": "string"}, "prefix": {"type": "string"}, "write": {"type": "boolean"},
                 "tools": {"type": "array", "items": {"type": "string"}}}}}
+    if s.approve:
+        out[PLAN] = {"own": "plan", "description": (
+            "Propose a plan of tool calls to the user before making them. Some tools need the user's "
+            "approval for each call; once the user approves a plan, the tools it names run without "
+            "asking again for the rest of this request. The answer says whether it was approved, and "
+            "the user's words if not."),
+            "input_schema": {"type": "object", "required": ["steps"], "properties": {"steps": {
+                "type": "array", "maxItems": PLAN_STEPS, "items": {"type": "object", "required": ["tool"], "properties": {
+                    "tool": {"type": "string"}, "why": {"type": "string"}}}}}}}
     if s.allow is not None:
         out = {n: t for n, t in out.items() if n in s.allow}
     return out

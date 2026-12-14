@@ -69,7 +69,8 @@ services:
             policies:
               std.agent:
                 init: {}
-                overrides: {model_source: {type: object}, limits: {type: object}, once: {type: boolean}}
+                overrides: {model_source: {type: object}, limits: {type: object}, once: {type: boolean},
+                            approve: {type: array}, preapproved: {type: array}}
       # each over its type's own description (its package's operations), filled in by the loader
       descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
                      workspace: {kind: workspace}, agents: {kind: agents}}

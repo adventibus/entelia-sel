@@ -36,10 +36,10 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
+                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow", "plan_ok")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
-            "ctx.summarize", "reasoning.infer", "tool.credential", "tool.authorize", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
+            "ctx.summarize", "reasoning.infer", "tool.credential", "tool.authorize", "tool.approve", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
             "dlg.task", "dlg.ack")
 
 
@@ -55,6 +55,8 @@ class AgentState(StdState):
     limits: dict = {}  # over harness.LIMITS
     once: bool = False  # a one-shot task: the Agent ends after its first answer
     stream: str = ""  # the session's stream reference, sent with each inference (entelia_std.stream)
+    approve: list = []  # tools (``<service>__<op>``, or ``<service>__*``) whose calls wait for the user's yes
+    preapproved: list = []  # a subagent's: the tools its parent's approved plan named (it cannot ask)
 
     # Environment and Discovery
     boot: dict = {}  # step → {st: due|asked|done|failed}: list, mcp:<svc>, skills, skill:<name>
@@ -80,7 +82,8 @@ class AgentState(StdState):
     retiring: list = []  # spawn ends of stopped child registries, until they come back (§5.7)
     compact_failed: int = -2  # the turn in which a summary was refused (retried at the next)
     # Invocation and Delegation
-    invocations: dict = {}  # id → {st: pending|cred|sent|delegated, cid, turn, service, req, mcp}
+    invocations: dict = {}  # id → {st: approve|pending|cred|sent|delegated, cid, turn, service, req, mcp}
+    plan_ok: dict | None = None  # the plan the user approved: {turn, tools} (that turn only)
     next_inv: int = 0
     creds: dict = {}  # service → credential reference (never a secret)
     uncertain: list = []  # [{service, req, reported}]
@@ -103,7 +106,8 @@ BASE = frozenset({("Initializing", "Idle"), ("Initializing", "Closing"), ("Idle"
 class Agent(Standard):
     type = "std.agent"
     State = AgentState
-    PARAMS = {"model_source": MODEL_SOURCE, "limits": LIMITS_SCHEMA, "once": {"type": "boolean"}}
+    PARAMS = {"model_source": MODEL_SOURCE, "limits": LIMITS_SCHEMA, "once": {"type": "boolean"},
+              "approve": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}, "preapproved": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}}
     keyed = (Keyed("inbox", status="st", key=lambda e: e["id"]), Keyed("invocations", status="st"),
              Keyed("subagents", status="st"), Keyed("boot", status="st"),
              Keyed("events", status="arch", key=lambda e: e["seq"]))
@@ -133,7 +137,7 @@ class Agent(Standard):
     def nothing_new_after_stop(self, s: AgentState) -> bool:
         t = s.turn
         return t is None or not t["stopped"] or not any(
-            v["turn"] == t["seq"] and v["st"] in ("pending", "cred") for v in s.invocations.values())
+            v["turn"] == t["seq"] and v["st"] in ("approve", "pending", "cred") for v in s.invocations.values())
 
     @invariant(reads=("summary_through", "archived_through", "events"))
     def archived_before_discarded(self, s: AgentState) -> bool:

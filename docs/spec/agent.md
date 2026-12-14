@@ -258,6 +258,28 @@ operations (C9).
   an `uncertain` among them is reported in the stop's turn answer if still unanswered, else kept in
   `uncertain`.
 
+**User approval (gate item 10, defined by the user 2026-12-14: both forms).**
+
+- *Per-tool approval.* `approve` (an initialization parameter, set by the operator in the
+  definition's target `init`, not by a user's settings) names tools, exactly or as
+  `<service>__*`. A call of such a tool becomes `ABSENT → approve` instead of `pending`.
+  `ask_approval` asks the user through Interaction (`ui`, purpose `tool.approve`): "Allow
+  `<tool>` with `<input>`? Answer yes or no." The handler `approval` moves it `approve → pending`
+  on yes (then it is sent as any call), and `approve → ABSENT` otherwise, with the result
+  `refused(not_approved)`. A call waiting for approval belongs to its turn (`busy`). A Stop or a
+  close removes it with `refused(stopped)`, and the user's late answer is recorded only.
+  Without `ui` (a subagent) it is refused `not_approved: no one to ask`.
+- *Approved multi-step plans.* When `approve` is set, the catalog has the Agent's own
+  `plan__propose {steps: [{tool, why}]}` (at most 20 steps). It is asked as one question listing
+  the steps. On yes, `plan_ok = {turn, tools}`, and for the rest of that turn the tools it names
+  need no approval; a tool outside the plan is still asked. The Model's result is
+  `{approved: true}`, or `{approved: false, answer}` with the user's words. A plan holds for its
+  turn only.
+- *Subagents* inherit `approve`. Their `preapproved` is what the parent's approved plan of the
+  current turn names. They cannot ask, so only that runs.
+- The approval is the user's decision, recorded with the conversation (the question and the
+  answer are Interaction's records). It is not an authentication of the user beyond the session's.
+
 ### 5.7 Delegation (B5)
 
 - **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's tool names,

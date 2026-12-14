@@ -846,3 +846,141 @@ def test_the_agent_releases_settled_keys_and_never_a_key_still_outstanding():
     rel = {n: [b for m, b in sim.releases if m == n] for n in ("model", "workspace")}
     assert rel["model"] and rel["workspace"], rel
     assert all(r == sorted(r) for r in rel.values())  # only upward
+
+
+# ---- gate item 10: workflows with user approval (defined 2026-12-14: both) ---------------------------
+
+def approving(script: Callable[[dict], dict], answers: list, ui: bool = True, **kw: Any) -> Sim:
+    """An Agent whose registry has the Interaction service ``ui`` (unless not ``ui``): each
+    question is answered by the next of ``answers`` (``None``: left unanswered)."""
+    ref: list = []
+    asked: list = []
+
+    def user(req: dict, force: bool = False) -> Any:
+        asked.append(req["question"])
+        a = answers.pop(0) if answers else None
+        return P.ok({"answer": a}) if a is not None else (P.ok({"answer": "yes"}) if force else None)
+    sim = Sim(agent(skills="", **kw), {"registry": registry(ref, {"ui": {"kind": "interaction"}} if ui else None),
+                                       "workspace": workspace({}), "model": model(script), "ui": user,
+                                       "sandbox": service(lambda r: P.ok({"stdout": "3 f"})),
+                                       "mcp": service(lambda r: P.ok({"tools": [{"name": "word_stats", "description": "w"}]})
+                                                      if r["op"] == "list" else P.ok({"content": ["7 words"]}))})
+    ref.append(sim)
+    sim.asked = asked
+    return sim
+
+
+def runs(sim: Sim) -> list[dict]:
+    return [r for n, r in sim.sent if n == "sandbox" and r["op"] == "run"]
+
+
+def test_a_call_the_operator_marks_waits_for_the_users_yes():
+    """Per-tool approval: a call of a tool ``approve`` names is asked through Interaction first
+    and sent only on yes; a no refuses it ``not_approved`` and nothing runs; other tools are not
+    asked."""
+    sim = approving(calling(("sandbox__run", {"argv": ["wc"]}), ("mcp__word_stats", {"text": "a b"})),
+                    ["yes", "no"], approve=["sandbox__run"])
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "count"})
+    sim.settle()
+    assert len(sim.asked) == 1 and sim.asked[0].startswith('Allow sandbox__run with {"argv": ["wc"]')
+    assert len(runs(sim)) == 1 and any(r["op"] == "invoke" for n, r in sim.sent if n == "mcp")
+    sim.user(2, {"op": "message", "text": "again"})
+    sim.settle()
+    assert len(sim.asked) == 2 and len(runs(sim)) == 1  # refused: not sent
+    results = [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    assert P.refused("not_approved") in results
+    assert sim.replies[-1]["out"] == P.ok({"text": "done"})
+
+
+def test_an_approved_plan_runs_its_tools_without_asking_again_in_that_turn_only():
+    """Approved multi-step plans: ``plan__propose`` asks once; on yes, the plan's tools run
+    without further questions for the rest of the turn; a tool outside the plan is still asked,
+    and the next turn asks again. A refused plan is answered with the user's words."""
+    turn = {"n": 0}
+
+    def script(req: dict) -> dict:
+        last = req["messages"][-1]
+        if last["role"] == "user" and "plan" in str(last.get("text", "")):
+            turn["n"] += 1
+            return result(calls=[{"id": "p", "name": "plan__propose", "input": {"steps": [
+                {"tool": "sandbox__run", "why": "count lines"}, {"tool": "sandbox__run", "why": "count words"}]}}])
+        if last["role"] == "user":
+            return result(calls=[{"id": "r", "name": "sandbox__run", "input": {"argv": ["wc", "-w"]}}])
+        if turn["n"] and len([m for m in req["messages"] if m["role"] == "assistant"]) == 1:
+            return result(calls=[{"id": "a", "name": "sandbox__run", "input": {"argv": ["wc", "-l"]}},
+                                 {"id": "b", "name": "sandbox__start", "input": {"argv": ["sleep"]}}])
+        return result("done")
+    sim = approving(script, ["yes", "yes"], approve=["sandbox__*"])
+    sim.settle()
+    assert "plan__propose" in harness.catalog(sim.s)
+    sim.user(1, {"op": "message", "text": "make a plan"})
+    sim.settle()
+    assert sim.asked[0].startswith("The agent proposes this plan:\n1. sandbox__run: count lines")
+    assert len(sim.asked) == 2 and sim.asked[1].startswith("Allow sandbox__start")  # outside the plan: asked
+    assert len(runs(sim)) == 1  # the plan's tool: not asked
+    assert P.ok({"approved": True}) in [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    sim.user(2, {"op": "message", "text": "count words"})
+    sim.settle()
+    assert len(sim.asked) == 3 and sim.asked[2].startswith("Allow sandbox__run")  # a new turn: asked again
+    # a plan refused: the Model hears the user's words, and nothing of it is approved
+    sim2 = approving(script, ["no, only count lines"], approve=["sandbox__*"])
+    sim2.settle()
+    sim2.user(1, {"op": "message", "text": "make a plan"})
+    sim2.settle()
+    assert P.ok({"approved": False, "answer": "no, only count lines"}) in [
+        e["content"] for e in sim2.s.events if e["kind"] == "result"]
+    assert sim2.s.plan_ok is None
+
+
+def test_a_stop_while_a_call_waits_for_approval_refuses_it_and_a_late_yes_runs_nothing():
+    sim = approving(calling(("sandbox__run", {"argv": ["wc"]})), [None], approve=["sandbox__run"])
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "count"})
+    sim.settle()
+    assert len(sim.asked) == 1 and not runs(sim)
+    sim.user(2, {"op": "stop"})
+    sim.settle()
+    assert P.refused("stopped") in [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    sim.release()  # the user's yes, after the Stop
+    sim.settle()
+    assert not runs(sim) and sim.s.invocations == {}
+
+
+def test_a_subagent_cannot_ask_so_only_its_parents_approved_plan_runs():
+    """A subagent inherits ``approve`` and has no Interaction: a call needing approval is refused
+    ``not_approved: no one to ask``, unless the parent's approved plan named its tool
+    (``preapproved``)."""
+    calls = calling(("sandbox__run", {"argv": ["wc"]}))
+    sim = approving(calls, [], ui=False, approve=["sandbox__run"])
+    sim.settle()
+    sim.user(1, {"op": "task", "text": "count"})
+    sim.settle()
+    assert not runs(sim) and P.refused("not_approved: no one to ask") in [
+        e["content"] for e in sim.s.events if e["kind"] == "result"]
+    sim = approving(calls, [], ui=False, approve=["sandbox__run"], preapproved=["sandbox__run"])
+    sim.settle()
+    sim.user(1, {"op": "task", "text": "count"})
+    sim.settle()
+    assert len(runs(sim)) == 1 and sim.asked == []
+
+
+def test_a_subagent_is_provisioned_with_the_approval_setting_and_the_approved_plan():
+    from types import SimpleNamespace
+
+    from entelia_agent import subgraphs
+    s = agent(approve=["sandbox__*"], preapproved=[])
+    s.turn = {"seq": 4}
+    s.plan_ok = {"turn": 4, "tools": ["sandbox__run"]}
+    s.subagents = {"i0": {"st": "due", "task": "t", "prefix": "/u", "write": False, "allow": None}}
+    s.services = {"agents": {"kind": "agents"}}
+    s.tools = {**s.tools, "agents": WS}
+    sent = []
+    tx = SimpleNamespace(state=s, owns=lambda e: True)
+    orig = subgraphs.Caller.send
+    subgraphs.Caller.send = staticmethod(lambda tx, end, req, purpose, **tag: sent.append(req))
+    try:
+        subgraphs.Delegation.provision(None, tx)
+    finally:
+        subgraphs.Caller.send = orig
+    assert sent[0]["def"]["approve"] == ["sandbox__*"] and sent[0]["def"]["preapproved"] == ["sandbox__run"]
