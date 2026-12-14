@@ -27,6 +27,9 @@
   "ending": {
    "type": "boolean"
   },
+  "low": {
+   "type": "integer"
+  },
   "principal": {
    "type": "string"
   },
@@ -76,6 +79,7 @@
   "descs": {},
   "ending": false,
   "env": null,
+  "low": 0,
   "principal": "",
   "prompts": [],
   "r": null,

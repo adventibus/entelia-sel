@@ -339,6 +339,27 @@ def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
     return None
 
 
+def is_count(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+def release(s: Any, below: int) -> None:
+    """I0′ (proposals/ingress-record-release.md §2): ``low := max(low, b)``, then the entries
+    with ``seq < low`` go. ``b`` is lowered first to the ``seq`` of any entry not yet settled, or
+    still named by a call: the client asks this only once those are done and read, and U never
+    drops what it still needs. Entries without ``seq`` are never released."""
+    busy = {c.get("request") for c in s.calls}
+    held = [r["seq"] for k, r in s.requests.items() if "seq" in r and (r["status"] != "done" or k in busy)]
+    low = max(s.low, min([below, *held]))
+    if low == s.low:
+        return
+    s.low = low
+    gone = [k for k, r in s.requests.items() if "seq" in r and r["seq"] < low]
+    for k in gone:
+        del s.requests[k]
+    s.conflicts = [k for k in s.conflicts if k not in gone]
+
+
 def resolution(prompt: dict) -> dict:
     """A resolved prompt's recorded resolution: the answer and its responder."""
     return P.ok({"answer": prompt["answer"], "by": prompt["by"]})
@@ -363,6 +384,7 @@ class SessionState(StdState):
     delegations: list = []  # [principal, scope]
     requests: dict = {}  # the ingress record, by the client's key
     conflicts: list = []
+    low: int = 0  # I0′: the watermark; requests of a lower ``seq`` were released and are refused
     prompts: list = []  # {iota, question, status: pending|resolved, answer?, by?} (SEL10)
     refused: int = 0
     descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
@@ -384,7 +406,8 @@ def first(g: Any, status: str, *ops: str) -> str | None:
     return next((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] in ops), None)
 
 
-REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done")], "prompts": [("pending", "resolved")]}
+REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"), ("done", ABSENT)],  # done → ABSENT: a release
+                 "prompts": [("pending", "resolved")]}
 STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
 FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
@@ -466,7 +489,18 @@ class UserSession(Standard):
     def take_input(self, c: Any, body: bytes) -> None:
         value, s = json_input(body), c.state
         key = value.get("key")
-        u = admitted(s, authz.verify_assertion(value.get("assertion"), s.alias), value.get("op"))
+        claims = authz.verify_assertion(value.get("assertion"), s.alias)
+        if value.get("op") == "release":  # I0′: the principal's own, never recorded itself
+            if claims is None or claims["sub"] != s.principal or not is_count(value.get("below")):
+                s.refused += 1
+            else:
+                release(s, value["below"])
+            return
+        seq = value.get("seq")
+        if is_count(seq) and seq < s.low:  # released: refused, never recorded nor run again
+            s.refused += 1
+            return
+        u = admitted(s, claims, value.get("op"))
         if u is None or not isinstance(key, str) or not P.is_key(key):
             s.refused += 1  # not BoundAuthorized: nothing of it is committed but the count
             return
@@ -476,11 +510,13 @@ class UserSession(Standard):
                 s.conflicts.append(key)
             return
         op = value["op"]
-        entry = {"op": op, "by": u, "digest": d, "out": None}
+        entry = {"op": op, "by": u, "digest": d, "out": None, **({"seq": seq} if is_count(seq) else {})}
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
         conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
         retry = [n for n, c in s.closers.items() if c["st"] == "refused" and c.get("retry")]
-        if s.ending and op == "end" and u == s.principal and retry \
+        if seq is not None and not is_count(seq):
+            s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
+        elif s.ending and op == "end" and u == s.principal and retry \
                 and not any(r["op"] == "end" and r["status"] == "accepted" for r in s.requests.values()):
             for n in retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
                 s.closers[n].update(st="held")

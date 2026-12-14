@@ -144,7 +144,8 @@ def tool_records(h: list[Snapshot]) -> list[str]:
 
 
 def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    """I0–I4 on the committed record of every User executor ``U``. Admission itself (the
+    """I0–I4 (with I0′: settled entries released below a rising watermark) on the committed record
+    of every User executor ``U``. Admission itself (the
     assertion's verification, ``Auth(k)``) is not in committed data by design — the assertion is
     never committed — so it is shown by the negative e2e tests; what is checked here is every
     recorded decision against the policy and the recorded delegations, and every dispatch against
@@ -162,10 +163,14 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
             new_del = [d for d in after["delegations"] if d not in b["delegations"]]
             if b["delegations"] != after["delegations"][:len(b["delegations"])]:
                 bad.append(f"J≤{i} {cre}: a delegation removed or changed")
+            low0, low = b.get("low", 0), after.get("low", 0)
+            if low < low0:
+                bad.append(f"J≤{i} {cre}: the watermark fell from {low0} to {low}")  # I0′
             for k, r in b["requests"].items():
                 n = after["requests"].get(k)
-                if n is None:
-                    bad.append(f"J≤{i} {cre}: request {k} removed")  # I0
+                if n is None:  # I0′: only a settled entry below a watermark raised in this commit
+                    if not (low > low0 and r["status"] == "done" and isinstance(r.get("seq"), int) and r["seq"] < low):
+                        bad.append(f"J≤{i} {cre}: request {k} removed")  # I0
                     continue
                 if n["digest"] != r["digest"] or n.get("by") != r.get("by"):
                     bad.append(f"J≤{i} {cre}: request {k} changed")
@@ -178,6 +183,8 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
             for k, n in after["requests"].items():
                 if k in b["requests"]:
                     continue
+                if isinstance(n.get("seq"), int) and n["seq"] < low:  # I0′: a released one is never taken again
+                    bad.append(f"J≤{i} {cre}: request {k} recorded below the watermark")
                 if n["status"] == "dispatched":  # I1: acceptance and dispatch in one commit
                     bad += _dispatch(s, i, cre, after, k, n)
                 u, op = n.get("by"), n.get("op")  # BoundAuthorized's recorded decision

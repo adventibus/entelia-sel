@@ -14,7 +14,7 @@ import pytest
 from entelia_agent import harness
 from deployment import secret_leaks, until
 
-ALICE = "tok-alice"
+ALICE, BOB = "tok-alice", "tok-bob"
 PLAN = "/users/alice/notes/plan.md"
 
 
@@ -115,26 +115,61 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     assert kept == [], kept
 
 
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_client_releases_what_it_has_read_and_a_restore_across_the_release_stays_consistent(deployment):
+    """I0′ through the User API (proposals/ingress-record-release.md §4): requests carry ``seq``;
+    after reading their results the client releases them; U's record then holds only what is
+    above ``low``; a released request sent again is refused 409 and never run again; a restore to
+    before the release brings the entries back as they were (the client has read them and does
+    not send them again), and the client may release them again."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
+    for k in (1, 2):
+        assert "ok" in post(d, sid, f"m{k}", op="message", conversation="c1", text=f"hello {k}", seq=k)
+    session = lambda: next(x for _, t, x, _ in d.states() if t == "std.session")  # noqa: E731
+    assert {"c1", "m1", "m2"} <= set(session()["requests"])
+    before = d.request(ALICE, sid, "m2")["journal_length"]
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"op": "release", "below": 3})[0] in (403, 404)
+    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})
+    assert status == 202, out
+    until(lambda: d.request(ALICE, sid, "m1").get("low") == 3, 30, "the release committed")
+    assert not {"c1", "m1", "m2"} & set(session()["requests"])
+    assert d.request(ALICE, sid, "m1")["status"] == "unknown"
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                  {"key": "m1", "op": "message", "conversation": "c1", "text": "hello 1", "seq": 1}) == (409, {"error": "released"})
+    assert post(d, sid, "m3", op="message", conversation="c1", text="hello 3", seq=3)["ok"]["text"].startswith("echo: hello 3")
+    d.server.admin().restore(before)  # to before the release: the entries as they were
+    r = d.request(ALICE, sid, "m2")
+    assert r["status"] == "done" and r["low"] == 0 and r["result"]["ok"]["text"].startswith("echo: hello 2"), r
+    assert d.request(ALICE, sid, "m3")["status"] == "unknown"  # after the restore point
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
+    until(lambda: d.request(ALICE, sid, "m2").get("low") == 3, 30, "released again")
+
+
 @pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(
-    "OPEN (release-blocking): with SEL4 T0′ the 200 turns run within 10 GB, but U's request record "
-    "(SEL7.3 I0) grows ~640 B per turn and the recorded history (888 MB) is over the oracle's 128 MB "
-    "cap, so it is not oracle-checked. Opt-in with ENTELIA_LONG=1; see docs/plans/milestone-2-status.md"))
+    "OPEN (release-blocking): with T0′ and I0′ the Agent, U and the Model record stay bounded "
+    "(U flat at 2.6 KB over 200 turns), but every step records the whole Agent and Model state, "
+    "so the recorded history grows ~3.2 MB per turn (643 MB at 200): over the oracle's 128 MB cap, "
+    "and the oracle run on it alone exceeds 10 GB. Opt-in with ENTELIA_LONG=1"))
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment):
     """The directive's long-conversation verification in a deployment: 200 turns of one
     conversation through the User API. Measured at turns 50, 100, 150 and 200: the Agent's state
     (bounded: no growth with turns), U's state, the Model service's Tool record and the physical
-    journal. U's request record (SEL7.3 I0) and the Tool record (SEL4 T0) are monotone by their
-    contracts: they grow by a constant amount per turn, reported here, never pruned (a retention
-    contract would be a Formal extension)."""
+    journal. The client releases what it has read every 10 turns (I0′), so U's record is bounded,
+    as the Tool record is by T0′."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
     rows, sizes = [], []
     turns = int(os.environ.get("ENTELIA_LONG_TURNS", "200"))  # smaller only to diagnose
     for k in range(1, turns + 1):
-        out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200)
+        out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200, seq=k)
         assert "ok" in out, out
+        if k % 10 == 0:  # every result up to k read: released
+            assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": k + 1})[0] == 202
+            until(lambda: d.request(ALICE, sid, f"m{k}").get("low") == k + 1, 30, "the release committed")
         if k % 10 == 0:  # the Agent's state, finely: it rises and falls with compaction
             sizes.append(len(json.dumps(next(x for _, t, x, _ in d.states() if t == "std.agent"), sort_keys=True)))
         if k % 50 == 0:
@@ -153,8 +188,8 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
     lim = harness.LIMITS
     bound = 2 * lim["context_chars"] + lim["summary_chars"] + 16000
     assert max(sizes) <= bound, (sizes, bound)
-    per_turn = [(b["session"] - a["session"]) / 50 for a, b in zip(rows, rows[1:])]
-    assert max(per_turn) <= min(per_turn) * 1.2, per_turn  # linear in the requests (I0), not more
+    session = [r["session"] for r in rows]
+    assert max(session) - min(session) <= 4000, session  # bounded (I0′): no growth with turns
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
 
 

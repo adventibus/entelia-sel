@@ -1,7 +1,16 @@
 # Proposal: releasing U's ingress record (SEL7.3 I0 extension)
 
-Status: **approved 2026-12-14: construction §2 (ordered keys and a watermark).** It changes a
-Formal law (SEL7.3 I0/I2), the `ingress` checker and the User API; the alternative (§3) is not
+Status: **approved 2026-12-14: construction §2 (ordered keys and a watermark); implemented in
+entelia-sel (U, the `ingress` checker, the gateway).** The Lean draft for entelia-formal is
+`IngressRelease.lean` beside this file. It compiles against entelia-formal v0.1.1 with Lean
+4.35.0, adds `Entelia/SEL/IngressRelease.lean` and changes nothing existing. It states I0′
+(`RecordMonotoneReleasing`) and proves:
+- I0′ is I0 when the watermark stays 0;
+- no entry is created below the watermark;
+- only settled entries are removed.
+
+That the watermark rises only through the principal's release is not in committed data, since
+the release is never recorded. Like admission, it is shown by tests. The alternative (§3) is not
 taken.
 
 ## 1. The problem, measured (200 turns, with SEL4 T0′ in place)

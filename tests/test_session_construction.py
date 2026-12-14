@@ -116,3 +116,31 @@ def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker
     assert s.requests["e2"]["out"] == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
     s, _ = settle(us, s, [end("e3")], e1=Payload([]), e2=Payload([]))
     assert s.requests["e3"]["out"] == P.refused("ended")  # nothing refused is left to ask again
+
+
+def test_a_release_drops_settled_entries_below_the_watermark_and_a_released_request_is_never_taken_again(worker):
+    """I0′ (proposals/ingress-record-release.md §2, approved 2026-12-14): the principal's release
+    raises ``low`` and removes the settled entries below it; it is lowered to the first entry not
+    yet settled; a request below ``low`` is refused without being recorded; requests without
+    ``seq`` are never released; nobody but the principal releases."""
+    us = UserSession()
+    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
+
+    def req(op, key=None, who="alice", **x):
+        return json.dumps({"op": op, **({"key": key} if key else {}), **x,
+                           "assertion": authz.identity().mint(who, "session.cccccccc")}).encode()
+
+    s, _ = settle(us, s0, [req("respond", "k0", seq=0, prompt="p"), req("respond", "k1", seq=1, prompt="p"),
+                           req("task", "k2", seq=2, text="hi"), req("respond", "k3", seq=3, prompt="p"),
+                           req("respond", "old", prompt="p"), req("respond", "bad", seq=-1, prompt="p")])
+    assert s.requests["bad"]["out"] == P.refused("bad_request")  # a seq that is no count
+    s, _ = settle(us, s, [req("release", who="bob", below=4)])
+    assert set(s.requests) == {"k0", "k1", "k2", "k3", "old", "bad"} and s.low == 0  # not the principal's
+    s, _ = settle(us, s, [req("release", below=4)])
+    assert s.low == 2  # k2 is not settled: it and everything above it stay
+    assert set(s.requests) == {"k2", "k3", "old", "bad"}
+    refused = s.refused
+    s, _ = settle(us, s, [req("respond", "k0", seq=0, prompt="p"), req("respond", "new", seq=1, prompt="p")])
+    assert set(s.requests) == {"k2", "k3", "old", "bad"} and s.refused == refused + 2  # never taken again
+    s, _ = settle(us, s, [req("release", below=1)])
+    assert s.low == 2  # never falls

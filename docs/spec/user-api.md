@@ -100,7 +100,8 @@ the result; a delta may be missing or repeated (proposals/package-lifecycle.md Â
   `seq < low`. The release itself is not recorded, so it never grows the record.
 - A request with `seq < low` is answered `409 {error: "released"}` by the gateway and is
   ignored by `U`: it is never executed again.
-- The status of a released key is `released`.
+- `GET â€¦/requests/{key}` also returns `low`: a key whose `seq` is below it was released (its
+  status reads `unknown`).
 - Requests without `seq` are never released. Only the session's principal releases.
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;

@@ -317,3 +317,24 @@ def test_settings_reach_an_agent_only_as_the_target_allows_and_as_recorded():
     assert any("setting 'home'" in v for v in checks._declared_init(s, 0, "a", target, {"home": "/users/alice/.entelia/conversations/k"}))
     assert any("initialization parameter 'limits'" in v or "setting" in v
                for v in checks._declared_init(s, 0, "a", {**target, "init": {**target["init"], "limits": {}}}))
+
+
+def test_ingress_release():
+    """I0′: an entry goes only when settled and below a watermark raised in the same commit; the
+    watermark never falls; nothing is recorded below it."""
+    r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
+    base = {**user(a={**r, "seq": 0}, b={**r, "seq": 1}, c={**r, "seq": 2, "status": "accepted", "out": None}), "low": 0}
+    a = snap({"u": ("std.session", base)})
+
+    def check(x):
+        return checks.ingress([a, snap({"u": ("std.session", x)})], allow)
+
+    released = {**base, "low": 2, "requests": {"c": base["requests"]["c"]}}
+    assert check(released) == []
+    assert any("removed" in v for v in check({**base, "requests": {"c": base["requests"]["c"]}}))  # no release
+    assert any("removed" in v for v in check({**base, "low": 3, "requests": {}}))  # c was not settled
+    assert any("fell" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
+                                                     snap({"u": ("std.session", {**released, "low": 1})})], allow))
+    again = {**released, "requests": {**released["requests"], "a": {**r, "seq": 0}}}
+    assert any("below the watermark" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
+                                                                   snap({"u": ("std.session", again)})], allow))

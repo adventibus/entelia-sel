@@ -136,8 +136,21 @@ class Gateway:
         return 200, {"ready": True, **got[0]}
 
     def post_request(self, principal: str, sid: str, body: dict) -> tuple[int, dict]:
-        if self.session_state(sid, principal) is None:
+        got = self.session_state(sid, principal)
+        if got is None:
             return 404, {"error": "unknown_session"}
+        if body.get("op") == "release":  # I0′: the principal's; U checks it again and records nothing
+            if principal != got[1]["principal"]:
+                return 403, {"error": "forbidden"}
+            below = body.get("below")
+            if not isinstance(below, int) or isinstance(below, bool) or below < 0:
+                return 400, {"error": "bad_request"}
+            assertion = self.identity.mint(principal, f"session.{sid}")
+            status = self.submit(f"session.{sid}", {"op": "release", "below": below, "assertion": assertion})
+            return (202, {"below": below}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+        seq = body.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq < got[1].get("low", 0):
+            return 409, {"error": "released"}  # never sent again (U ignores it too)
         key = body.get("key")
         if not isinstance(key, str) or not KEY.match(key):
             return 400, {"error": "bad_key"}
@@ -165,9 +178,9 @@ class Gateway:
         elif key in x["requests"]:
             r = x["requests"][key]
             status = {"status": r["status"], **({"result": r["out"]} if r["status"] == "done" else {})}
-        else:
+        else:  # nothing committed for the key, or released (``low``: a key of a lower seq was)
             status = {"status": "unknown"}
-        return 200, {**status, **meta}
+        return 200, {**status, "low": x.get("low", 0), **meta}
 
     def get_prompts(self, principal: str, sid: str) -> tuple[int, dict]:
         got = self.session_state(sid, principal)
