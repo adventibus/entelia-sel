@@ -1,6 +1,7 @@
 """OAuth 2.1 for resources whose server needs it (docs/spec/proposals/mcp-oauth.md, approved
-2026-12-14). Every secret here stays in the vault (``vault_dir``) and the secrets file. A state, a
-message, the journal or a log carries none of them.
+2026-12-14). Every secret here stays in the credential store the Worker binds (files under
+``vault_dir`` or OpenBao: pending authorizations, tokens, registered clients) and its secrets. A
+state, a message, the journal or a log carries none of them.
 
 Configuration, shared by the Auth Worker, the Workers that resolve credentials and the gateway::
 
@@ -29,13 +30,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
-import os
 import re
 import secrets
 import time
 import urllib.parse
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -60,25 +58,15 @@ def configured(cfg: dict[str, Any], resource: str) -> dict | None:
     return (cfg.get("oauth") or {}).get(resource)
 
 
-def _vault(cfg: dict[str, Any], *parts: str) -> Path:
-    if not cfg.get("vault_dir"):
-        raise OAuthError("the configuration has no 'vault_dir'")
-    for p in parts:
-        if not NAME.match(p):
-            raise OAuthError(f"not a vault name: {p!r}")
-    d = Path(cfg["vault_dir"], "oauth", *parts[:-1])
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return d / parts[-1]
+def _store(cfg: dict[str, Any]) -> Any:
+    """The credential store the Worker (or the gateway) binds: files or OpenBao (credentials.py)."""
+    from . import credentials
+    return credentials.store(cfg)
 
 
-def _write(path: Path, value: dict) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.part")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(value, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+def _name(*parts: str) -> str:
+    """A kept entry's name: a digest of what it is for, never a path made of it."""
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:40]
 
 
 def _secret(cfg: dict[str, Any], name: str | None) -> str | None:
@@ -116,10 +104,9 @@ def _client(cfg: dict[str, Any], resource: str, conf: dict, meta: dict) -> tuple
         return conf["client_id"], _secret(cfg, conf.get("client_secret_secret"))
     if not conf.get("register"):
         raise OAuthError(f"no OAuth client configured for {resource!r} (dynamic registration is opt-in)")
-    cached = _vault(cfg, "clients", resource + ".json")
-    if cached.exists():
-        c = json.loads(cached.read_text())
-        return c["client_id"], c.get("client_secret")
+    cached = _store(cfg).kept_get("oauth-clients", _name(resource))
+    if cached is not None:
+        return cached["client_id"], cached.get("client_secret")
     if not meta.get("registration_endpoint"):
         raise OAuthError("the authorization server offers no dynamic registration")
     r = httpx.post(meta["registration_endpoint"], timeout=10, json={
@@ -127,7 +114,7 @@ def _client(cfg: dict[str, Any], resource: str, conf: dict, meta: dict) -> tuple
         "response_types": ["code"], "token_endpoint_auth_method": "none", "client_name": "entelia"})
     r.raise_for_status()
     c = r.json()
-    _write(cached, {"client_id": c["client_id"], "client_secret": c.get("client_secret")})
+    _store(cfg).kept_put("oauth-clients", _name(resource), {"client_id": c["client_id"], "client_secret": c.get("client_secret")})
     return c["client_id"], c.get("client_secret")
 
 
@@ -142,7 +129,7 @@ def begin(cfg: dict[str, Any], resource: str, principal: str) -> str:
         raise OAuthError(f"discovery or registration failed: {type(e).__name__}") from None
     state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    _write(_vault(cfg, "pending", state + ".json"), {
+    _store(cfg).kept_put("oauth-pending", _name(state), {
         "verifier": verifier, "principal": principal, "resource": resource, "at": time.time(),
         "token_endpoint": meta["token_endpoint"]})
     query = {"response_type": "code", "client_id": client_id, "redirect_uri": conf["redirect_uri"],
@@ -151,12 +138,12 @@ def begin(cfg: dict[str, Any], resource: str, principal: str) -> str:
     return meta["authorization_endpoint"] + "?" + urllib.parse.urlencode(query)
 
 
-def _store(cfg: dict[str, Any], principal: str, resource: str, tok: dict, old: dict | None = None) -> dict:
+def _keep_token(cfg: dict[str, Any], principal: str, resource: str, tok: dict, old: dict | None = None) -> dict:
     value = {"access_token": tok["access_token"],
              "refresh_token": tok.get("refresh_token") or (old or {}).get("refresh_token"),
              "expires_at": time.time() + float(tok.get("expires_in", 3600)) - 30,
              "token_endpoint": (old or {}).get("token_endpoint") or tok.get("_token_endpoint")}
-    _write(_vault(cfg, "tokens", principal, resource + ".json"), value)
+    _store(cfg).kept_put("oauth-tokens", _name(principal, resource), value)
     return value
 
 
@@ -164,13 +151,9 @@ def complete(cfg: dict[str, Any], state: str, code: str) -> str:
     """The callback: the pending authorization ``state`` completed with ``code``; its principal."""
     if not isinstance(state, str) or not NAME.match(state) or not isinstance(code, str) or not code:
         raise OAuthError("bad callback")
-    path = _vault(cfg, "pending", state + ".json")
-    try:
-        pending = json.loads(path.read_text())
-    except OSError:
-        raise OAuthError("no such authorization") from None
-    finally:
-        path.unlink(missing_ok=True)  # one use, whatever happens
+    pending = _store(cfg).kept_take("oauth-pending", _name(state))  # one use, by one callback
+    if pending is None:
+        raise OAuthError("no such authorization")
     if time.time() - pending["at"] > PENDING_S:
         raise OAuthError("the authorization expired")
     conf = configured(cfg, pending["resource"])
@@ -184,7 +167,7 @@ def complete(cfg: dict[str, Any], state: str, code: str) -> str:
         **({"client_secret": client_secret} if client_secret else {})})
     if r.status_code != 200:
         raise OAuthError(f"the token exchange failed: HTTP {r.status_code}")
-    _store(cfg, pending["principal"], pending["resource"], {**r.json(), "_token_endpoint": pending["token_endpoint"]})
+    _keep_token(cfg, pending["principal"], pending["resource"], {**r.json(), "_token_endpoint": pending["token_endpoint"]})
     return pending["principal"]
 
 
@@ -193,15 +176,14 @@ def token(cfg: dict[str, Any], resource: str, principal: str) -> str | None:
     conf = configured(cfg, resource)
     if conf is None:
         return None
-    path = _vault(cfg, "tokens", principal, resource + ".json")
-    try:
-        tok = json.loads(path.read_text())
-    except OSError:
+    kept, name = _store(cfg), _name(principal, resource)
+    tok = kept.kept_get("oauth-tokens", name)
+    if tok is None:
         return None
     if time.time() < tok["expires_at"]:
         return tok["access_token"]
     if not tok.get("refresh_token") or not tok.get("token_endpoint"):
-        path.unlink(missing_ok=True)
+        kept.kept_delete("oauth-tokens", name)
         return None
     client_id, client_secret = _client(cfg, resource, conf, {})
     try:
@@ -211,11 +193,11 @@ def token(cfg: dict[str, Any], resource: str, principal: str) -> str | None:
     except httpx.HTTPError:
         return None
     if r.status_code != 200:
-        path.unlink(missing_ok=True)  # refused: a new authorization is needed
+        kept.kept_delete("oauth-tokens", name)  # refused: a new authorization is needed
         return None
-    return _store(cfg, principal, resource, r.json(), old=tok)["access_token"]
+    return _keep_token(cfg, principal, resource, r.json(), old=tok)["access_token"]
 
 
 def forget(cfg: dict[str, Any], resource: str, principal: str) -> None:
     """Revocation here: the principal's tokens for ``resource`` are deleted."""
-    _vault(cfg, "tokens", principal, resource + ".json").unlink(missing_ok=True)
+    _store(cfg).kept_delete("oauth-tokens", _name(principal, resource))

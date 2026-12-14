@@ -87,6 +87,25 @@ class Bao:
             raise BaoError(f"read {kind}: {r.status_code}")
         return r.json()["data"]["data"]
 
+    def read_versioned(self, kind: str, name: str) -> tuple[dict, int] | None:
+        r = self._call("GET", self._path(kind, name))
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            raise BaoError(f"read {kind}: {r.status_code}")
+        body = r.json()["data"]
+        return body["data"], int(body["metadata"]["version"])
+
+    def write(self, kind: str, name: str, data: dict, cas: int | None = None) -> bool:
+        """Written (replacing); with ``cas``, only over that version: False if another came first."""
+        r = self._call("POST", self._path(kind, name), json={**({"options": {"cas": cas}} if cas is not None else {}),
+                                                              "data": data})
+        if r.status_code == 400 and cas is not None and "check-and-set" in r.text:
+            return False
+        if r.status_code != 200:
+            raise BaoError(f"write {kind}: {r.status_code}")
+        return True
+
     def create(self, kind: str, name: str, data: dict) -> None:
         """Written once: an existing entry is never replaced (check-and-set 0)."""
         r = self._call("POST", self._path(kind, name), json={"options": {"cas": 0}, "data": data})

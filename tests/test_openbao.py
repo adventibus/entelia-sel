@@ -67,3 +67,30 @@ def test_a_deployment_whose_secrets_are_only_in_openbao(deployment):
     text = d.done(alice, sid, "t1")["result"]["ok"]["text"]
     assert "words:" in text, text
     assert len((d.dir / "mcp.log").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("store", ["files", "bao"])
+def test_a_kept_entry_is_taken_by_one_caller_only(store, tmp_path, request):
+    """The one-use read the OAuth callback relies on: of many concurrent takers, one gets it."""
+    import threading
+    from entelia_std.credentials import LocalVault
+    if store == "bao":
+        bao = request.getfixturevalue("openbao")
+        v = BaoVault({"bao": bao.config()})
+    else:
+        v = LocalVault({"vault_dir": str(tmp_path / "vault")})
+    for round_ in range(5):
+        name = f"pending-{round_}"
+        v.kept_put("oauth-pending", name, {"verifier": "v", "round": round_})
+        got, barrier = [], threading.Barrier(8)
+
+        def take():
+            barrier.wait()
+            got.append(v.kept_take("oauth-pending", name))
+        threads = [threading.Thread(target=take) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert [g for g in got if g is not None] == [{"verifier": "v", "round": round_}], got
+        assert v.kept_get("oauth-pending", name) is None

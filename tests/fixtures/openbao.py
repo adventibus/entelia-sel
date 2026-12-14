@@ -22,6 +22,8 @@ POLICY = """
 path "secret/data/entelia/secrets/*"     { capabilities = ["read"] }
 path "secret/data/entelia/grants/*"      { capabilities = ["create", "read"] }
 path "secret/metadata/entelia/grants/*"  { capabilities = ["delete"] }
+path "secret/data/entelia/oauth-*"         { capabilities = ["create", "update", "read"] }
+path "secret/metadata/entelia/oauth-*"     { capabilities = ["delete"] }
 """
 
 

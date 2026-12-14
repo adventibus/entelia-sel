@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -43,6 +44,9 @@ class CredentialBackend(Protocol):
         """A secret of the Worker's own by name (a model service's key, an MCP connection's or an
         OAuth client's secret), or ``None``."""
         ...
+
+
+KEPT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
 def _reference(reference: Any) -> bool:
@@ -95,6 +99,16 @@ class Vault:
         if _reference(reference):
             self._delete(reference)
 
+    # Kept values: the store's own entries of a kind (the OAuth flows' pending authorizations,
+    # tokens and registered clients), by a name the caller makes (a digest, never a path).
+    def kept_get(self, kind: str, name: str) -> dict | None: raise NotImplementedError
+    def kept_put(self, kind: str, name: str, value: dict) -> None: raise NotImplementedError
+    def kept_delete(self, kind: str, name: str) -> None: raise NotImplementedError
+
+    def kept_take(self, kind: str, name: str) -> dict | None:
+        """Read and removed, by one caller only: of two at once, one gets it, the other None."""
+        raise NotImplementedError
+
 
 class LocalVault(Vault):
     """References in a directory (``vault_dir``, owner-only files), secrets in a file
@@ -126,6 +140,46 @@ class LocalVault(Vault):
     def _delete(self, iota: str) -> None:
         (self._vault() / iota).unlink(missing_ok=True)
 
+    def _kept(self, kind: str, name: str) -> Path:
+        if not KEPT_NAME.match(kind) or not KEPT_NAME.match(name):
+            raise ValueError("not a kept name")
+        d = self._vault() / "kept" / kind
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return d / f"{name}.json"
+
+    def kept_get(self, kind: str, name: str) -> dict | None:
+        try:
+            return json.loads(self._kept(kind, name).read_text())
+        except (OSError, ValueError):
+            return None
+
+    def kept_put(self, kind: str, name: str, value: dict) -> None:
+        path = self._kept(kind, name)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.part")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def kept_delete(self, kind: str, name: str) -> None:
+        self._kept(kind, name).unlink(missing_ok=True)
+
+    def kept_take(self, kind: str, name: str) -> dict | None:
+        path = self._kept(kind, name)
+        claimed = path.with_name(f".{path.name}.{secrets.token_hex(8)}.taken")
+        try:
+            os.rename(path, claimed)  # atomic: one renamer wins
+        except OSError:
+            return None
+        try:
+            return json.loads(claimed.read_text())
+        except ValueError:
+            return None
+        finally:
+            claimed.unlink(missing_ok=True)
+
 
 class BaoVault(Vault):
     """Grants and secrets in OpenBao or Vault (``bao``: see ``bao.py``)."""
@@ -147,6 +201,26 @@ class BaoVault(Vault):
 
     def _delete(self, iota: str) -> None:
         self.bao.delete("grants", iota)
+
+    def kept_get(self, kind: str, name: str) -> dict | None:
+        got = self.bao.read(kind, name)
+        return None if got is None or got.get("taken") else got
+
+    def kept_put(self, kind: str, name: str, value: dict) -> None:
+        self.bao.write(kind, name, value)
+
+    def kept_delete(self, kind: str, name: str) -> None:
+        self.bao.delete(kind, name)
+
+    def kept_take(self, kind: str, name: str) -> dict | None:
+        got = self.bao.read_versioned(kind, name)
+        if got is None or got[0].get("taken"):
+            return None
+        value, version = got
+        if not self.bao.write(kind, name, {"taken": True}, cas=version):  # another took it first
+            return None
+        self.bao.delete(kind, name)
+        return value
 
 
 def store(cfg: dict[str, Any] | None = None) -> CredentialBackend:

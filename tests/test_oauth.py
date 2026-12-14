@@ -12,20 +12,27 @@ import urllib.parse
 import httpx
 import pytest
 from entelia_std import credentials, oauth, runtime
+from fixtures.openbao import openbao  # noqa: F401
 from test_mcp_http import start
 
 pytest.importorskip("mcp.server.mcpserver", reason="the MCP SDK runs the test server")
 
 
-@pytest.fixture
-def setup(tmp_path):
+@pytest.fixture(params=["files", "bao"])
+def setup(tmp_path, request):
     proc, url, secrets = start(tmp_path, "--oauth", "--expires", "2")
-    cfg = {"vault_dir": str(tmp_path / "vault"), "resource_secrets_file": str(secrets),
+    store: dict = {"vault_dir": str(tmp_path / "vault"), "resource_secrets_file": str(secrets)}
+    if request.param == "bao":  # every OAuth entry (pending, tokens, clients) in OpenBao, none in a file
+        bao = request.getfixturevalue("openbao")
+        store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
+    cfg = {**store,
            "oauth": {"mcp": {"resource_url": url, "client_id": "entelia-test",
                              "redirect_uri": "http://127.0.0.1:9/v1/oauth/callback"}}}
     yield cfg, url, proc
     proc.kill()
     proc.wait()
+    if request.param == "bao":
+        assert not (tmp_path / "vault").exists()
 
 
 def consent(cfg, auth_url):

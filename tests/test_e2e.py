@@ -384,14 +384,36 @@ def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_c
     assert f"words: {len(PLAN.split())}" in text, text
     calls = [json.loads(x) for x in (d.dir / "mcp.log").read_text().splitlines()]
     assert len(calls) == 1 and calls[0]["transport"] == "http"
+    _no_oauth_secret_anywhere(d, url)
+    kept = list((d.dir / "vault" / "kept").rglob("*.json"))
+    assert kept and all(p.stat().st_mode & 0o077 == 0 for p in kept)  # the token, owner-only
+
+
+def _no_oauth_secret_anywhere(d, url):
     issued = json.loads((d.dir / "oauth-issued.json").read_text())
-    assert len(issued) >= 3  # the code, an access token, a refresh token
-    vault = [json.loads(p.read_text()) for p in (d.dir / "vault" / "oauth").rglob("*.json")]
-    verifiers = [v.get("verifier") for v in vault]
-    assert secret_leaks(d, issued + verifiers) == []
+    assert len(issued) >= 4  # the code, the PKCE verifier, an access token, a refresh token
+    assert secret_leaks(d, issued) == []
     state = re.search(r"state=([^&]+)", url).group(1)  # the CSRF nonce, in the consent URL by design:
     assert secret_leaks(d, [state]) != []  # the scan does see inside the recorded payloads
-    assert all(p.stat().st_mode & 0o077 == 0 for p in (d.dir / "vault" / "oauth").rglob("*.json"))  # owner-only
+
+
+@pytest.mark.credentials("bao")
+@pytest.mark.mcp("oauth")
+def test_oauth_with_openbao_keeps_every_token_out_of_the_hosts_files(deployment):
+    """C5 + C4: the same consent flow with OpenBao as the store of the Workers and the gateway: the
+    pending authorization, the token and its refresh are in OpenBao; no OAuth file is written."""
+    d = deployment
+    sid = d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    ask = _prompt(d, sid, "Authorize access to mcp")
+    url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
+    assert httpx.get(url, follow_redirects=True, timeout=10).status_code == 200
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "done"})
+    summarize = _prompt(d, sid, "Summarize")
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    assert f"words: {len(PLAN.split())}" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    _no_oauth_secret_anywhere(d, url)
+    assert not (d.dir / "vault").exists() or not any((d.dir / "vault").rglob("*"))
 
 
 @pytest.mark.mcp("oauth")

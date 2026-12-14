@@ -77,6 +77,8 @@ async def oauth_route(scope, body, send) -> bool:
         if f.get("grant_type") == "authorization_code":
             c = codes.pop(f.get("code", ""), None)
             verifier = f.get("code_verifier", "")
+            if verifier:
+                remember(verifier)  # the client's PKCE secret: listed so the tests can scan for it too
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
             if c is None or c["client_id"] != f.get("client_id") or c["redirect_uri"] != f.get("redirect_uri") \
                     or c["challenge"] != challenge:
