@@ -49,3 +49,19 @@ the retention spec decides them; none is changed here.
   completes the flow first binds their own account's token to the victim's principal (the victim
   then uses the attacker's account, not the reverse). Recorded as a security trade-off for the
   user, not changed.
+
+## F.4 first measurement (small, 2026-12-15)
+
+`tests/test_scale.py` (opt-in, `ENTELIA_SCALE=1`; no oracle recorder). A first small run
+(100 turns, 50 sessions) before the run was stopped by the host's memory pressure (other
+processes; not the run's own cap):
+
+- **One conversation, 100 turns:** 15 executors throughout; p50 0.32 s, p95 0.43–0.64 s (polled at
+  0.1 s); journal about 20 records per turn; store about 0.55 MB per turn; RSS flat (engine 42 MB,
+  Agent Worker 58 MB).
+- **Sessions created, used once and ended (50):** **every ended session leaves 5 executors** (its
+  User executor, UI, Sandbox, provider and registry) and about 14 channels; the store grows about
+  1.6 MB per session; p50 rises from 1.3 s to 1.9 s by session 50. At the directive's 10,000
+  sessions that is about 50,000 executors and 16 GB. The Agents of a session do end. Its other
+  executors are kept for good, because nothing ends them. This is an F.4 blocker and needs a
+  decision on session lifecycle (with the user).

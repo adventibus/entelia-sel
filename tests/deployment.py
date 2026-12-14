@@ -364,6 +364,7 @@ def deployment(request, start_server, tmp_path: Path):
             if m.args[0] == "oauth" else []
         mcp_proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(d / "secrets.json"), str(port),
                                      *flags], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        request.addfinalizer(lambda p=mcp_proc: (p.kill(), p.wait()))  # ended even if the setup fails later
         mcp_tools = {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}
         if m.args[0] == "oauth":
             oauth = {"mcp": {"resource_url": mcp_tools["url"], "client_id": "entelia-test",
@@ -378,11 +379,14 @@ def deployment(request, start_server, tmp_path: Path):
         bao_dir.mkdir()
         bao_proc, bao = bao_fixture.start(bao_dir)
         procs.append(bao_proc)
+        request.addfinalizer(lambda p=bao_proc: (p.kill(), p.wait()))  # ended even if the setup fails later
         for name, value in json.loads((d / "secrets.json").read_text()).items():
             bao.put_secret(name, value)
         secret_store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
         scanned += [bao.secret_id(), bao.root]
-    server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
+    # scale runs (F.4, tests/test_scale.py) measure, without the oracle's recorder in the way
+    server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200},
+                          oracle=request.node.get_closest_marker("scale") is None)
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),

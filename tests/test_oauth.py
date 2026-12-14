@@ -20,17 +20,19 @@ pytest.importorskip("mcp.server.mcpserver", reason="the MCP SDK runs the test se
 
 @pytest.fixture(params=["files", "bao"])
 def setup(tmp_path, request):
+    bao = request.getfixturevalue("openbao") if request.param == "bao" else None  # may skip: before the server starts
     proc, url, secrets = start(tmp_path, "--oauth", "--expires", "2")
-    store: dict = {"vault_dir": str(tmp_path / "vault"), "resource_secrets_file": str(secrets)}
-    if request.param == "bao":  # every OAuth entry (pending, tokens, clients) in OpenBao, none in a file
-        bao = request.getfixturevalue("openbao")
-        store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
-    cfg = {**store,
-           "oauth": {"mcp": {"resource_url": url, "client_id": "entelia-test",
-                             "redirect_uri": "http://127.0.0.1:9/v1/oauth/callback"}}}
-    yield cfg, url, proc
-    proc.kill()
-    proc.wait()
+    try:
+        store: dict = {"vault_dir": str(tmp_path / "vault"), "resource_secrets_file": str(secrets)}
+        if bao is not None:  # every OAuth entry (pending, tokens, clients) in OpenBao, none in a file
+            store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
+        cfg = {**store,
+               "oauth": {"mcp": {"resource_url": url, "client_id": "entelia-test",
+                                 "redirect_uri": "http://127.0.0.1:9/v1/oauth/callback"}}}
+        yield cfg, url, proc
+    finally:
+        proc.kill()
+        proc.wait()
     if request.param == "bao":
         assert not (tmp_path / "vault").exists()
 
