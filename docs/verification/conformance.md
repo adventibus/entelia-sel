@@ -129,6 +129,23 @@ A later command in the same runtime writes the kept changes back under its own l
 and lists them in its `synced` answer. The window left is the time between that check and the
 conditional writes (finding #1), not the command's run time.
 
+**A paused Worker (fault injection, finding #3).** A Worker can stop between its activation's
+check (`tool.py`, before `runtime.once`) and the command's start: paused by the operating system,
+a debugger, or swapped out. The test pauses it with `SIGSTOP` there, lets three lease periods
+pass and starts a replacement, which answers the call `uncertain` (H_NR 4). It then resumes the
+paused Worker with `SIGCONT`. Without a further check, the resumed Worker started the command in
+the runtime after its lease had ended; the write-back check kept the result out of the storage,
+but the command ran. Every runtime now checks the activation again right before the process
+starts (`_spawn`, the container's `run_in`, `launch`). The resumed Worker starts nothing and
+writes nothing
+(`test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothing`; the oracle
+finds the history conforming; without the check the test fails).
+
+The window that remains is between that last check and the process's start, or the storage's
+conditional write. It is bounded by the lease against the clock rates (§2 operating conditions),
+not by how long the Worker was stopped. No check removes it entirely: exactly-once execution is
+not claimed.
+
 **Not covered by the margin.** A Worker suspended (or its host paused) between the margin check
 and the start, for longer than the margin, starts the invocation under a lease the Engine may have
 expired. The margin narrows the window to the time between the check and the start; H_NR item 3

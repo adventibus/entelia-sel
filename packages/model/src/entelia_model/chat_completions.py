@@ -11,7 +11,9 @@ import urllib.request
 from typing import Any, Callable
 
 from .protocol import result
-from .targets import BackendError, Unavailable
+from entelia_std import runtime
+
+from .targets import BackendError
 
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
@@ -136,9 +138,11 @@ class ChatCompletions:
                 except ValueError as e:
                     raise BackendError(f"the response is not an inference result: {e}") from None
         except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
+            if e.code in runtime.TRANSIENT_STATUS:
+                raise runtime.Transient(f"HTTP {e.code}") from None
             raise BackendError(f"HTTP {e.code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:  # timeouts included
-            raise Unavailable(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
+            raise runtime.Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
         try:
             choice = answer["choices"][0]
             msg = choice.get("message") or {}

@@ -58,12 +58,16 @@ class ClaudeBackend:
         client = self.client()
         import anthropic
 
-        from .targets import BackendError, Unavailable
+        from entelia_std import runtime
+
+        from .targets import BackendError
         try:
             response = self._create(client, model, request, tools)
-        except anthropic.APIConnectionError as e:  # timeouts included
-            raise Unavailable(type(e).__name__) from None
+        except anthropic.APIConnectionError as e:  # timeouts included: tried again (finding #6)
+            raise runtime.Transient(type(e).__name__) from None
         except anthropic.APIStatusError as e:
+            if e.status_code in runtime.TRANSIENT_STATUS:
+                raise runtime.Transient(f"HTTP {e.status_code}") from None
             raise BackendError(f"HTTP {e.status_code}") from None
         text = "".join(b.text for b in response.content if b.type == "text")
         calls = [{"id": b.id, "name": b.name, "input": b.input if isinstance(b.input, dict) else {}}

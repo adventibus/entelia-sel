@@ -19,8 +19,11 @@ Worker configuration (physical, never in a state)::
 
 An adapter is ``Class(cfg, connection)`` with ``connection = {"endpoint", "secret", "ambient"}``
 and ``infer(model, request) -> result``; a response it cannot map to the contract, or an error
-status, raises ``BackendError`` (answered ``backend_error``, never repaired); a service it cannot
-reach or that does not answer in time raises ``Unavailable`` (answered ``unavailable``). A credential is used only as the
+status that will not pass (400, 401, 404, …), raises ``BackendError`` (answered ``backend_error``,
+never repaired). A failure expected to pass (no connection, a timeout, a status in
+``runtime.TRANSIENT_STATUS``: 408, 425, 429, 5xx) raises ``runtime.Transient``: the call is tried
+again after a backoff and never answered for it (directive finding #6), so a turn waits for an
+inference process that is restarting or overloaded; the user can stop it. A credential is used only as the
 connection names it: an endpoint target has none. **No fallback:** a target this Worker cannot resolve — an
 unknown driver, an unknown service, an endpoint outside its allowed prefixes — raises
 ``Unresolvable``. The call is then neither answered nor recorded: the activation fails and is
@@ -66,14 +69,8 @@ class Unresolvable(NotHere):
 
 
 class BackendError(RuntimeError):
-    """The backend answered something the inference contract cannot represent, or an error status."""
-
-
-class Unavailable(BackendError):
-    """The inference service could not be reached or did not answer in time (refused, reset, timed
-    out): answered ``unavailable``. Inference only reads, so the answer repeats no effect; the
-    caller decides whether to ask again. Without it the call would be retried forever while its
-    process is gone."""
+    """The backend answered something the inference contract cannot represent, or an error status
+    that will not pass."""
 
 
 def allowed(url: str, prefixes: list[str]) -> bool:

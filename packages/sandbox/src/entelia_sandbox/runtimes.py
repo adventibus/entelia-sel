@@ -69,6 +69,7 @@ class LocalRuntime:
         return argv, os.path.join(work, rel)
 
     def _spawn(self, work: str, argv: list[str], rel: str) -> dict:
+        activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
         command, cwd = self.command(work, argv, rel)
         try:  # the output read as it comes, its tail kept (finding #10)
             code, out, err = bounded.run(command, self.timeout_s, cwd=cwd, env=ENV, start_new_session=True,
@@ -190,6 +191,7 @@ class LocalRuntime:
         self.prepare(home / "work")
         command, cwd = self.launch_command(rid, run, argv, rel)
         limit = str(float(self.cfg.get("sandbox_async_timeout_s", 3600)))
+        activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
         p = subprocess.Popen([sys.executable, "-m", "entelia_sandbox.waiter", str(d), limit, "--", *command], cwd=cwd,
                              env={**ENV, "PYTHONPATH": os.pathsep.join(sys.path)}, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -362,6 +364,7 @@ class ContainerRuntime(LocalRuntime):
             raise NotAttachable(f"container runtime: {r.stderr.strip()[:300]}")
 
     def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
+        activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
         limit = str(max(1, int(self.timeout_s)))
         try:  # the output read as it comes, its tail kept (finding #10)
             code, out, err = bounded.run([self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "timeout", "-s",

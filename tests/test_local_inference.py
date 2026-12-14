@@ -9,8 +9,9 @@ model it serves), and ``ENTELIA_LOCAL_INFERENCE_PID`` (the server's process, whi
 and the operator's command restarts: ``ENTELIA_LOCAL_INFERENCE_CMD``). Measured here with
 ``transformers serve`` on CPU and Qwen2.5-0.5B-Instruct. A small model's answers vary, so the
 checks are on what the system guarantees: the request reaches the process through the Model
-service, a committed answer comes back, and the process's loss ends the turn with a reported
-failure, never a hang, after which a restarted process serves the next message."""
+service, a committed answer comes back, and while the process is gone a turn's inference is a
+transient failure (directive finding #6): tried again after a backoff, never answered as a
+failure, so the turn completes once the operator has restarted the process."""
 
 from __future__ import annotations
 
@@ -66,15 +67,20 @@ def test_a_local_inference_process_serves_the_agent_and_its_loss_is_reported(dep
     until = time.monotonic() + 30
     while served() and time.monotonic() < until:
         time.sleep(0.5)
-    lost = post(d, sid, "m2", op="message", conversation="c1", text="And the grass?", timeout=600)
-    assert "ok" in lost and lost["ok"]["text"].startswith("the model failed"), lost  # reported, not guessed
+    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                         {"key": "m2", "op": "message", "conversation": "c1", "text": "Answer with one word: what colour is snow?"})
+    assert status == 202, out
+    time.sleep(10)  # the inference fails meanwhile: tried again, the turn waits
+    pending = d.call("GET", f"/v1/sessions/{sid}/requests/m2", ALICE)[1]
+    assert pending["status"] == "dispatched", pending
     restarted = subprocess.Popen(cmd, shell=True, start_new_session=True,  # the operator's command, as given
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        until = time.monotonic() + 120
-        while not served() and time.monotonic() < until:
-            time.sleep(1)
-        again = post(d, sid, "m3", op="message", conversation="c1", text="Answer with one word: what colour is snow?")
-        assert "ok" in again and again["ok"]["text"].strip(), again
+        again = d.done(ALICE, sid, "m2", timeout=600)["result"]
+        assert "ok" in again and again["ok"]["text"].strip() and not again["ok"]["text"].startswith("the model failed"), again
+        [model] = [x for _, t, x, _ in d.states() if t == "std.model"]
+        assert not any("refused" in (e.get("out") or {}) for e in model["record"]), model["record"]  # nothing failed
+        logs = "".join(p.read_text(errors="replace") for p in d.dir.glob("worker-*.log"))
+        assert "transient failure" in logs  # tried again after a backoff while it was gone
     finally:
         os.killpg(restarted.pid, signal.SIGTERM)

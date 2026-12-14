@@ -396,3 +396,36 @@ def _gone(pgid: int) -> bool:
         if int(fields[2]) == pgid and fields[0] != "Z":  # state, ppid, pgrp
             return False
     return True
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothing(deployment):
+    """Finding #3, fault injection: the Worker hosting the Sandbox is paused (SIGSTOP), not
+    killed, after its activation checked it may invoke and before the command's process starts.
+    Its lease expires; a replacement answers the call uncertain (H_NR 4: never repeated). Resumed
+    (SIGCONT), the paused Worker checks again right before the process would start: nothing runs,
+    so nothing is written to the user's storage, and the oracle finds the history conforming."""
+    import signal
+    d = deployment
+    hold, log = d.dir / "hold", d.dir / "sandbox.log"
+    hold.write_text("")
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+           {"key": "m1", "op": "message", "conversation": "c1", "text": "sh echo stale > paused.txt"})
+    until(lambda: log.exists() and log.read_text().strip(), 60, "the run about to start")
+    [name] = [n for n in d.workers if "entelia/sandbox" in d.pools[n.rsplit("-", 1)[0]]]
+    pool, paused = name.rsplit("-", 1)[0], d.workers[name]
+    paused.send_signal(signal.SIGSTOP)
+    try:
+        time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
+        d.start_worker(f"{pool}-2", pool)
+        out = d.done(ALICE, sid, "m1")["result"]["ok"]
+        assert [u["tool"] for u in out.get("uncertain", [])] == ["sandbox"], out
+    finally:
+        hold.unlink()
+        paused.send_signal(signal.SIGCONT)
+    time.sleep(3.0)  # the resumed Worker goes on from where it was
+    assert len(log.read_text().splitlines()) == 1  # the replacement never started it
+    assert not (d.dir / "ws" / "users" / "alice" / "paused.txt").exists()
+    assert not list((d.dir / "sandboxes").rglob("work/paused.txt"))  # it never ran at all

@@ -127,7 +127,7 @@ class Transient(RuntimeError):
     may raise it; ``transient`` also recognizes the standard library's and httpx's forms."""
 
 
-TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
+TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504, 529}  # 529: overloaded (Anthropic)
 
 
 def transient(error: BaseException) -> bool:

@@ -67,9 +67,6 @@ class Model(ToolService):
         live = poster(req.get("stream")) if hasattr(backend, "infer_stream") else None
         try:
             out = backend.infer_stream(s.model, body, live.delta) if live else backend.infer(s.model, body)
-        except targets.Unavailable as e:
-            logging.getLogger("entelia_model").warning("backend unavailable (%s): %s", s.model, str(e)[:500])
-            return P.refused("unavailable")
         except targets.BackendError as e:
             logging.getLogger("entelia_model").warning("backend error (%s): %s", s.model, str(e)[:500])
             return P.refused("backend_error")

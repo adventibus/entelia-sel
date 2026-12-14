@@ -400,8 +400,8 @@ def test_a_command_that_outlives_its_activation_writes_nothing_back(storage, req
     rid = "rt-" + os.urandom(4).hex()
     assert rt.ensure(rid, attached) is True
 
-    class Activation:
-        ended = False
+    class Activation:  # a live leased activation, until the command has run
+        ended, lease_ms, lease_left_ms = False, 3000, 3000
     act = Activation()
     monkeypatch.setattr(activation, "current", lambda: act)
     real = rt.run_in
