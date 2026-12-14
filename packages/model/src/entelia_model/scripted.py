@@ -24,3 +24,11 @@ class ScriptedBackend:
     def infer(self, model: str, request: dict) -> dict:
         script = self.scripts.get(model)
         return script(request) if script else result(f"no model script {model!r}")
+
+    def infer_stream(self, model: str, request: dict, on_delta: Callable[[str], None]) -> dict:
+        """The script's answer, its text given in pieces as a model's would be."""
+        out = self.infer(model, request)
+        text = out.get("text") or "" if isinstance(out, dict) else ""
+        for i in range(0, len(text), 8):
+            on_delta(text[i:i + 8])
+        return out

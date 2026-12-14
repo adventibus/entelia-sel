@@ -6,6 +6,7 @@ import base64
 import re
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -318,7 +319,8 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "ws" / "users" / "alice" / "notes" / "plan.md").write_text(PLAN)
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
     real = {"openrouter": os.environ["OPENROUTER_KEY"]} if os.environ.get("OPENROUTER_KEY") else {}  # test_real_model
-    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token", **real}))
+    (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token", "stream_key": secrets.token_hex(16),
+                                                **real}))
     inference = {name: fake_inference.serve(name) for name in ("inference-a", "inference-b")}
     (d / "users.json").write_text(json.dumps(USERS))
     spec: dict = {}  # the definition's defaults: model summarize, storage users, MCP server tools
@@ -382,6 +384,7 @@ def deployment(request, start_server, tmp_path: Path):
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes"),
+        "stream_url": f"http://127.0.0.1:{gateway_port}",  # streamed output (entelia_std.stream)
         **(m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {})}))
     identity: dict = {"users_file": str(d / "users.json")}
     if (m := request.node.get_closest_marker("identity")) is not None and m.args[0] == "oidc":

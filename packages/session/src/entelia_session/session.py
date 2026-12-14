@@ -643,6 +643,7 @@ class UserSession(Standard):
             given["home"] = f"{given['home'].rstrip('/')}/conversations/{key}"
             given["descs"] = dict(s.descs)
             given["once"] = op == "task"
+            given["stream"] = f"stream:{s.session}"  # entelia_std.stream: the session's, not a secret
         return given
 
     @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")],

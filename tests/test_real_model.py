@@ -79,4 +79,14 @@ def check(d) -> None:
     events = transcript(d)
     called = {c["name"] for e in events if e["kind"] == "assistant" for c in e["calls"]}
     assert "sandbox__run" in called and "workspace__read" in called, called
+    # streamed output (entelia_std.stream): the model's deltas reached the principal, not committed;
+    # the last turn's text deltas are the committed answer (its tool calls came as fragments)
+    import httpx
+    r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0", headers={"Authorization": f"Bearer {ALICE}"})
+    streamed = [json.loads(ln[6:]) for ln in r.text.splitlines() if ln.startswith("data: ")]
+    assert streamed and all(e["committed"] is False for e in streamed), r.text[:300]
+    last = max(e["turn"] for e in streamed)
+    ends = [i for i, e in enumerate(streamed) if e.get("end") and e["turn"] == last]
+    begin = ends[-2] + 1 if len(ends) > 1 else next(i for i, e in enumerate(streamed) if e["turn"] == last)
+    assert "".join(e.get("delta", "") for e in streamed[begin:ends[-1]]) == second["ok"]["text"]
     print(f"\n{MODEL}: {first['ok']['text']!r} / {second['ok']['text']!r}; calls {sorted(called)}")

@@ -509,7 +509,10 @@ class Reasoning(Fragment):
         """The complete request (system, skills, tool schemas, summary, window), within budget."""
         s = tx.state
         s.turn["infers"] = s.turn.get("infers", 0) + 1
-        Caller.send(tx, held(tx, "model"), harness.request(s), "reasoning.infer", turn=s.turn["seq"])
+        req = harness.request(s)
+        if s.stream:  # its deltas may be shown as they come (never committed; the answer is)
+            req["stream"] = {"ref": s.stream, "turn": s.turn["seq"]}
+        Caller.send(tx, held(tx, "model"), req, "reasoning.infer", turn=s.turn["seq"])
 
     @handle(P.Reply, when=Caller.replies("reasoning.infer"),
             moves={"invocations": [(ABSENT, "pending"), (ABSENT, "delegated")], "subagents": [(ABSENT, "due")],

@@ -19,6 +19,7 @@ named by its channel ι, never by a position.
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import re
 import secrets
@@ -26,7 +27,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 import httpx
 from entelia_std import authz
@@ -48,6 +49,8 @@ class Gateway:
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
         self.oidc = Oidc(cfg["oidc"]) if cfg.get("oidc") else None
+        self.streams: dict[str, list[dict]] = {}  # session → its deltas, in memory only (never stored)
+        self.stream_cv = threading.Condition()
 
     # ---- identity ------------------------------------------------------------------------------
 
@@ -194,10 +197,44 @@ class Gateway:
             return 400, {"error": "authorization_failed"}
         return 200, {"ok": "authorized: return to the conversation and answer 'done'"}
 
+    # ---- streamed output (stream.py): not committed, kept in memory, relayed to the principal ----
+
+    STREAM_KEEP = 2000  # deltas kept per session (older ones dropped)
+
+    def stream_post(self, bearer: str | None, body: dict) -> tuple[int, dict]:
+        """A Model Worker's delta: its credential is the HMAC of the reference under ``stream_key``,
+        and the reference is the one this session's U gives its Agents."""
+        from entelia_std import credentials, stream
+        ref, key = body.get("ref"), credentials.secret("stream_key", self.cfg)
+        sid = stream.session_of(ref)
+        if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
+            return 401, {"error": "unauthorized"}
+        got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
+        if got is None or got[1] is None or got[1][0] != "std.session" or got[1][1].get("session") != sid:
+            return 404, {"error": "unknown_session"}
+        event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
+        with self.stream_cv:
+            events = self.streams.setdefault(sid, [])
+            events.append({**event, "committed": False})
+            del events[:-self.STREAM_KEEP]
+            self.stream_cv.notify_all()
+        return 202, {}
+
+    def stream_events(self, principal: str, sid: str, start: int, wait_s: float) -> list[dict] | None:
+        """The session's deltas from ``start`` (index), waiting up to ``wait_s`` for one; None if the
+        session is not the principal's."""
+        if self.session_state(sid, principal) is None:
+            return None
+        with self.stream_cv:
+            self.stream_cv.wait_for(lambda: len(self.streams.get(sid, [])) > start, timeout=wait_s)
+            return [{"id": i, **e} for i, e in enumerate(self.streams.get(sid, [])) if i >= start]
+
     def route(self, method: str, path: str, bearer: str | None, body: dict) -> tuple[int, dict]:
         path, _, query = path.partition("?")
         if method == "GET" and path == "/v1/oauth/callback":  # the browser's redirect: no bearer
             return self.oauth_callback(query)
+        if method == "POST" and path == "/v1/streams":  # a Model Worker's delta (its own credential)
+            return self.stream_post(bearer, body)
         principal = self.principal(bearer)
         if principal is None:
             return 401, {"error": "unauthorized"}
@@ -232,6 +269,9 @@ class Gateway:
                     body = None
                 auth = self.headers.get("Authorization", "")
                 bearer = auth[7:] if auth.startswith("Bearer ") else None
+                m = re.fullmatch(r"/v1/sessions/([a-z0-9]+)/stream(?:\?(.*))?", self.path)
+                if method == "GET" and m:
+                    return self._stream(bearer, m.group(1), parse_qs(m.group(2) or ""))
                 if not isinstance(body, dict):
                     status, out = 400, {"error": "bad_body"}
                 else:
@@ -242,6 +282,29 @@ class Gateway:
                 raw = json.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _stream(self, bearer: str | None, sid: str, q: dict) -> None:
+                """Server-sent events: the session's deltas from ``from``, held up to ``wait`` s."""
+                principal = gateway.principal(bearer)
+                try:
+                    start, wait = int(q.get("from", ["0"])[0]), min(float(q.get("wait", ["0"])[0]), 30.0)
+                except ValueError:
+                    start, wait = -1, 0.0
+                events = gateway.stream_events(principal, sid, start, wait) if principal and start >= 0 else None
+                if events is None:
+                    raw = json.dumps({"error": "not_found"}).encode()
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                raw = "".join(f"id: {e['id']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)

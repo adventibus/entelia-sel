@@ -56,6 +56,9 @@
   "skills": {
    "type": "string"
   },
+  "stream": {
+   "type": "string"
+  },
   "tools": {
    "additionalProperties": {
     "type": "endpoint"
@@ -207,6 +210,7 @@
   },
   "once": false,
   "skills": "",
+  "stream": "",
   "tools": {}
  },
  "type": "std.agent"

@@ -95,3 +95,32 @@ def test_a_users_settings_set_only_what_the_target_allows(deployment):
     assert u["requests"]["c0"]["settings"] == {} and u["requests"]["c1"]["settings"] == {"limits": {"turn_tool_calls": 0}}
     homes = sorted(x["home"] for _, t, x, _ in d.states() if t == "std.agent")
     assert homes == ["/users/alice/.entelia/conversations/c0", "/users/alice/.entelia/conversations/c1"]
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
+    """Streamed output (proposals/package-lifecycle.md §3): the Model Worker posts an inference's
+    deltas to the gateway with the session's stream credential; the principal reads them as
+    server-sent events, each ``committed: false``, and they make up the committed answer. Another
+    user gets nothing; a post without the credential is refused; the stream key is in no state,
+    history or log (the deployment's secret scan covers it)."""
+    import json
+
+    import httpx
+    d = deployment
+    sid = d.session(ALICE)
+    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+                             d.done(ALICE, sid, key)["result"])[1]
+    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
+    r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0&wait=5", headers={"Authorization": f"Bearer {ALICE}"})
+    assert r.status_code == 200 and r.headers["content-type"] == "text/event-stream"
+    events = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
+    assert events and all(e["committed"] is False for e in events)
+    assert "".join(e.get("delta", "") for e in events) == answer and events[-1].get("end") is True
+    assert httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream", headers={"Authorization": "Bearer tok-bob"}).status_code == 404
+    forged = httpx.post(f"{d.gateway_url}/v1/streams", headers={"Authorization": "Bearer " + "0" * 64},
+                        json={"ref": f"stream:{sid}", "turn": 0, "n": 99, "delta": "forged"})
+    assert forged.status_code == 401
+    [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
+    assert a["stream"] == f"stream:{sid}"

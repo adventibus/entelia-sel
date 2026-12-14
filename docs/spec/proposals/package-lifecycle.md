@@ -76,4 +76,9 @@ polls the committed answer.
   store; the Configurator records it as given.
 - §2: implemented as written. The target's `overrides` lists what a user may set; the standard
   definition allows `limits` only.
-- §3: not yet implemented.
+- §3: `entelia_std/stream.py`. The reference is `stream:<session>`; U gives it to its Agents, and
+  the contract checks that an Agent holds only its own session's. The credential is HMAC(reference)
+  under the store's `stream_key` (no per-session issue, no secret in state). The Model posts deltas
+  when its backend has `infer_stream`: the scripted one, and the OpenAI-compatible one with `stream:
+  true`, reassembling tool-call fragments. The gateway checks and relays them (`POST /v1/streams`,
+  `GET /v1/sessions/{id}/stream?from&wait`, server-sent events, in memory only, `committed: false`).

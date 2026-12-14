@@ -81,6 +81,11 @@ only the fields the target's `overrides` names, with their JSON types (the stand
 checks verify that the Agent's parameters are the target's, overlaid only by those recorded
 settings.
 
+**Streamed output.** `GET /v1/sessions/{id}/stream?from=<n>&wait=<s>` → `text/event-stream`: the
+session's inference deltas from index `n`, each `{id, turn, n, delta | end, committed: false}`. It
+is the principal's only, and is held in the gateway's memory, never stored. The committed answer is
+the result; a delta may be missing or repeated (proposals/package-lifecycle.md §3).
+
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,
 or after a restore). No status promises that a reply will come (no liveness). Every status is

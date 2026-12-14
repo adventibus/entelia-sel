@@ -54,6 +54,7 @@ class AgentState(StdState):
     skills: str = ""  # the principal's skills directory (<skill>/SKILL.md); "" for none
     limits: dict = {}  # over harness.LIMITS
     once: bool = False  # a one-shot task: the Agent ends after its first answer
+    stream: str = ""  # the session's stream reference, sent with each inference (entelia_std.stream)
 
     # Environment and Discovery
     boot: dict = {}  # step → {st: due|asked|done|failed}: list, mcp:<svc>, skills, skill:<name>

@@ -230,6 +230,8 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
+    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}"):
+        return [f"J≤{i} {cre}: dispatch of {k} with another session's stream reference"]
     return _declared_init(s, i, agent, x["target"], (x["requests"].get(k) or {}).get("settings") or {})
 
 
