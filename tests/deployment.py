@@ -227,6 +227,14 @@ def deployment(request, start_server, tmp_path: Path):
     inference = {name: fake_inference.serve(name) for name in ("inference-a", "inference-b")}
     (d / "users.json").write_text(json.dumps(USERS))
     spec: dict = {}  # the definition's defaults: model summarize, storage users, MCP server tools
+    storage: dict = {"storage": {"users": str(d / "ws")}}
+    if (m := request.node.get_closest_marker("storage")) is not None and m.args[0] == "s3":
+        from fixtures.minio import s3_storage
+        url = request.getfixturevalue("minio")["url"]
+        root = "dep-" + os.urandom(4).hex()  # this test's own key prefix in the shared bucket
+        s3 = s3_storage(url, root=root)
+        s3.write("users", "/", "/users/alice/notes/plan.md", PLAN)
+        storage = {"s3": s3.targets, "backends": {"storage": "entelia_workspace.s3:S3Storage"}}
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -234,20 +242,23 @@ def deployment(request, start_server, tmp_path: Path):
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
-        "storage": {"users": str(d / "ws")},
+        **{k: v for k, v in storage.items() if k != "backends"},
         "mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}},
         "model_scripts": ["fixtures.model_scripts"],
         "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
-        "backends": {"sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal"}}))
+        "backends": {"sandbox": "fixtures.backends:HeldBwrap" if shutil.which("bwrap") else "fixtures.backends:HeldLocal",
+                     **storage.get("backends", {})}}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server()
     threading.Thread(target=http.serve_forever, daemon=True).start()
+    dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
+    dep.storage = dep_storage
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
     shutil.copytree(HERE / "thirdparty" / "acme_echo", catalog, ignore=shutil.ignore_patterns("*.py", "__pycache__"))

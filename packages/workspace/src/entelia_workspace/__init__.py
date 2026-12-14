@@ -12,7 +12,7 @@ from entelia_std.tool import ToolService, ToolState, first
 
 from entelia_std import runtime
 
-from .backend import OutOfScope, StorageBackend
+from .backend import OutOfScope, StorageBackend, Unavailable
 
 
 class WorkspaceState(ToolState):
@@ -75,6 +75,8 @@ class Workspace(ToolService):
             return self.operate(store, s.resource, prefix, mode, path, req)
         except OutOfScope:
             return P.refused("out_of_scope")
+        except Unavailable:
+            return P.refused("unavailable")
 
     @staticmethod
     def operate(store: StorageBackend, resource: str, prefix: str, mode: str, path: str, req: dict) -> dict:

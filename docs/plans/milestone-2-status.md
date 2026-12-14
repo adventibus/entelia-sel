@@ -723,3 +723,28 @@ enforces T0′ exactly. The full suite passes (132 passed, 23 histories conform)
   history (888 MB) is therefore over the oracle's cap, so the 200-turn run is not
   oracle-checked. The fix is proposed in `docs/spec/proposals/ingress-record-release.md` and
   awaits approval.
+
+### 2026-12-14 — B5 closed; C2 Workspace on S3 started
+
+- **Subagent authority closed** (f43add4): the child's own registry `R_c`, together with the
+  narrowed Workspace and the restricted Auth end.
+- **C2:** `entelia_workspace.s3:S3Storage`, behind the optional extra
+  `entelia-workspace[s3]` (boto3). The Worker's configuration binds it; credentials come from the
+  environment variables it names.
+  - **Same contract on both backends:** one suite runs on the filesystem and on a real MinIO
+    server (`tests/test_storage_contract.py`). It covers reading and writing, listing, stat,
+    delete, scope escapes refused by the backend after normalization, an unknown resource, an
+    unreachable service (`Unavailable` → `refused(unavailable)`, no fallback), and one bucket
+    shared by two backends.
+  - **A deployment on S3:** a whole conversation runs on S3 with its history oracle-checked; its
+    transcript lands in the bucket and nothing is written locally.
+  - **Found and fixed:** the local backend raised `ValueError` on a NUL path where it should
+    refuse `OutOfScope`.
+  - **MinIO:** it ships source only now (Docker Hub repository gone, downloads 410). The tests
+    take `ENTELIA_MINIO_BIN`, a binary built with `go install github.com/minio/minio@latest`.
+- **Full suite with MinIO:** 159 passed, 2 skipped, 24 histories conform.
+- **C2 still open:**
+  - versions for transcripts and artifacts;
+  - the path-escape suite on macOS and Windows (needs those machines);
+  - backend-specific attachment to the Sandbox from S3;
+  - filesystem races (TOCTOU) in LocalStorage under concurrent writers.

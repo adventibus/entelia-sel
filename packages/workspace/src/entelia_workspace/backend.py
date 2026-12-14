@@ -13,6 +13,12 @@ class OutOfScope(Exception):
     """The path's physical target is outside the scope."""
 
 
+class Unavailable(Exception):
+    """The backend could not be reached or failed (a network error, a server error). The
+    operation may or may not have taken effect; every Workspace operation is idempotent, so the
+    Workspace answers ``refused(unavailable)`` and a retry converges (never a silent fallback)."""
+
+
 class StorageBackend(Protocol):
     def read(self, resource: str, prefix: str, path: str) -> str | None: ...
     def write(self, resource: str, prefix: str, path: str, text: str) -> None: ...

@@ -154,3 +154,24 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
     per_turn = [(b["session"] - a["session"]) / 50 for a, b in zip(rows, rows[1:])]
     assert max(per_turn) <= min(per_turn) * 1.2, per_turn  # linear in the requests (I0), not more
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
+
+
+@pytest.mark.storage("s3")
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
+    """C2 in a deployment: the Workspace Worker binds S3 (MinIO) by its configuration alone; the
+    Agent reads the user's file from the bucket and its transcript is written there; nothing is
+    written to the local folder (no silent fallback). No other package or the Agent changed."""
+    from entelia_workspace.s3 import S3Storage
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    out = post(d, sid, "m1", op="message", conversation="c1", text=f"read {PLAN}")["ok"]["text"]
+    assert out == "Plan: ship the standard library", out
+    assert post(d, sid, "m2", op="message", conversation="c1", text="hello")["ok"]["text"].startswith("echo: hello")
+    s3 = S3Storage({"s3": d.storage["s3"]})
+    root = "/users/alice/.entelia/conversations/c1/transcript"
+    until(lambda: len(s3.list("users", "/", root)) >= 4, 30, "the transcript archived in the bucket")
+    events = harness.transcript({n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)})
+    assert [e["text"] for e in events if e["kind"] == "user"] == [f"read {PLAN}", "hello"]
+    assert not (d.dir / "ws" / "users" / "alice" / ".entelia").exists()  # nothing on the local disk

@@ -1,0 +1,101 @@
+"""The Workspace storage contract (production.md C2), one suite run on every backend: the local
+filesystem and S3-compatible storage (a real MinIO server; set ``ENTELIA_MINIO_BIN`` to its
+binary). Scope is enforced by the backend too, after normalization; an outage is
+``Unavailable``, answered ``refused(unavailable)``, never a fallback."""
+
+from __future__ import annotations
+
+import pytest
+from entelia_std import protocol as P
+from entelia_workspace import Workspace
+from entelia_workspace.backend import OutOfScope, Unavailable
+from entelia_workspace.storage import LocalStorage
+
+from fixtures.minio import free_port, minio, s3_storage  # noqa: F401
+
+
+@pytest.fixture(params=["local", "s3"])
+def store(request, tmp_path):
+    if request.param == "local":
+        (tmp_path / "users").mkdir()
+        return LocalStorage({"storage": {"users": str(tmp_path / "users")}})
+    m = request.getfixturevalue("minio")
+    import hashlib
+    return s3_storage(m["url"], root="t-" + hashlib.sha256(request.node.name.encode()).hexdigest()[:12])
+
+
+A = "/u/alice"
+
+
+def test_written_text_reads_back_and_is_replaced_whole(store):
+    store.write("users", A, "/u/alice/notes/plan.md", "première ligne\n✓")
+    assert store.read("users", A, "/u/alice/notes/plan.md") == "première ligne\n✓"
+    store.write("users", A, "/u/alice/notes/plan.md", "v2")
+    assert store.read("users", A, "/u/alice/notes/plan.md") == "v2"
+    assert store.read("users", A, "/u/alice/notes/none.md") is None
+    assert store.read("users", A, "/u/alice/notes") is None  # a directory is not text
+
+
+def test_listing_names_the_immediate_children(store):
+    for p in ("/u/alice/a/x.txt", "/u/alice/a/b/y.txt", "/u/alice/a/b/z.txt", "/u/alice/ab.txt"):
+        store.write("users", A, p, "t")
+    assert store.list("users", A, "/u/alice/a") == ["b", "x.txt"]
+    assert store.list("users", A, "/u/alice") == ["a", "ab.txt"]
+    assert store.list("users", A, "/u/alice/none") == []
+
+
+def test_stat_tells_files_from_directories_and_missing(store):
+    store.write("users", A, "/u/alice/d/f.txt", "12345")
+    assert store.stat("users", A, "/u/alice/d/f.txt") == {"kind": "file", "size": 5}
+    assert store.stat("users", A, "/u/alice/d") == {"kind": "dir"}
+    assert store.stat("users", A, "/u/alice/nothing") is None
+
+
+def test_delete_removes_a_file_only(store):
+    store.write("users", A, "/u/alice/d/f.txt", "x")
+    assert store.delete("users", A, "/u/alice/d") is False
+    assert store.delete("users", A, "/u/alice/d/f.txt") is True
+    assert store.read("users", A, "/u/alice/d/f.txt") is None
+    assert store.delete("users", A, "/u/alice/d/f.txt") is False
+
+
+@pytest.mark.parametrize("path", ["/u/alice/../bob/x", "/u/bob/x", "/u/alice2/x", "/etc/passwd", "relative/x",
+                                  "/u/alice/\x00x"])
+def test_a_path_outside_the_scope_is_refused_by_the_backend(store, path):
+    store.write("users", "/u/bob", "/u/bob/x", "bob's")
+    for op in (lambda: store.read("users", A, path), lambda: store.write("users", A, path, "x"),
+               lambda: store.list("users", A, path), lambda: store.stat("users", A, path),
+               lambda: store.delete("users", A, path)):
+        with pytest.raises(OutOfScope):
+            op()
+    assert store.read("users", "/u/bob", "/u/bob/x") == "bob's"
+
+
+def test_an_unknown_resource_is_refused(store):
+    with pytest.raises(OutOfScope):
+        store.read("other", A, "/u/alice/x")
+
+
+def test_the_program_answers_through_the_backend(store):
+    """The Workspace's operations over this backend, read-only scopes included."""
+    op = lambda mode, req: Workspace.operate(store, "users", A, mode, req["path"], req)  # noqa: E731
+    assert op("rw", {"op": "write", "path": "/u/alice/t.txt", "text": "hi"}) == P.ok()
+    assert op("r", {"op": "read", "path": "/u/alice/t.txt"}) == P.ok({"text": "hi"})
+    assert op("r", {"op": "write", "path": "/u/alice/t.txt", "text": "no"}) == P.refused("read_only")
+    assert op("r", {"op": "list", "path": "/u/alice"}) == P.ok({"names": ["t.txt"]})
+
+
+def test_an_unreachable_s3_service_is_unavailable_never_a_fallback(minio):
+    store = s3_storage(f"http://127.0.0.1:{free_port()}")  # nothing listens there
+    with pytest.raises(Unavailable):
+        store.read("users", A, "/u/alice/x")
+    with pytest.raises(Unavailable):
+        store.write("users", A, "/u/alice/x", "t")
+
+
+def test_one_bucket_shared_by_two_workers_backends(minio):
+    """Two Workers' backends over one external resource see each other's writes (C: one resource
+    shared by several Workers; a replaced Worker reaches the same resource)."""
+    one, two = s3_storage(minio["url"], root="shared"), s3_storage(minio["url"], root="shared")
+    one.write("users", A, "/u/alice/x", "from one")
+    assert two.read("users", A, "/u/alice/x") == "from one"

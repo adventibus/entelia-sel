@@ -10,3 +10,4 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 pytest_plugins = ["entelia.testing"]
 
 from deployment import deployment  # noqa: E402, F401
+from fixtures.minio import minio  # noqa: E402, F401

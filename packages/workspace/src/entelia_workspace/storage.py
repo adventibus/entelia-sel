@@ -23,6 +23,9 @@ class LocalStorage:
     def locate(self, resource: str, prefix: str, path: str) -> Path:
         """The physical path of ``path``, inside the physical directory of ``prefix``."""
         base = self._base(resource)
+        for p in (prefix, path):  # an absolute path of text only: no relative path, no NUL
+            if not isinstance(p, str) or not p.startswith("/") or "\x00" in p:
+                raise OutOfScope(repr(path))
         scope = os.path.realpath(base / prefix.lstrip("/"))
         target = os.path.realpath(base / path.lstrip("/"))
         if target != scope and not target.startswith(scope.rstrip("/") + "/"):
