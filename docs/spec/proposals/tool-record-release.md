@@ -1,6 +1,6 @@
 # Proposal: releasing Tool record entries (SEL4 T0 extension)
 
-Status: **proposed, awaiting approval.** Nothing is implemented. This changes a Formal law
+Status: **approved 2026-12-14; implemented in entelia-sel f961d88.** The Lean draft for entelia-formal is `ToolRelease.lean` beside this file (it compiles against entelia-formal v0.1.1 with Lean 4.35.0; it adds `Entelia/SEL/ToolRelease.lean` and changes nothing existing). Originally: Nothing is implemented. This changes a Formal law
 (SEL4 T0) and a conformance checker (`tool_records`), so it needs the user's approval and a
 matching change in entelia-formal before any code.
 
