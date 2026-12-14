@@ -72,3 +72,26 @@ def test_a_conversations_history_is_its_archived_transcript_read_through_the_api
     answers = [e["text"] for e in events if e["kind"] == "answer"]
     assert users == ["hello", "again"] and answers == said, events
     assert all("prev" in json.loads(t) for t in files.values())  # the hash chain
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_users_settings_set_only_what_the_target_allows(deployment):
+    """Settings (proposals/package-lifecycle.md §2): the user's ``<home>/settings.json``, written
+    with ``file``, is read by U through its workspace end when it dispatches. Only the fields the
+    target allows (``overrides``: here ``limits``) are kept, committed in the request, and given to
+    the Agent; ``home`` is not settable. Without the file, nothing is set."""
+    import json
+    d = deployment
+    sid = d.session(ALICE)
+    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+                             d.done(ALICE, sid, key)["result"])[1]
+    assert post("c0", op="open") == {"ok": {"conversation": "c0"}}
+    settings = {"limits": {"turn_tool_calls": 0}, "home": "/users/bob", "model_source": {"name": "other"}}
+    assert "ok" in file(d, ALICE, sid, "s1", action="write", path="/users/alice/.entelia/settings.json", text=json.dumps(settings))
+    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    out = post("m1", op="message", conversation="c1", text="sh echo hi")["ok"]["text"]
+    assert "0 tool calls" in out, out  # the user's limit: no tool call in a turn
+    [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
+    assert u["requests"]["c0"]["settings"] == {} and u["requests"]["c1"]["settings"] == {"limits": {"turn_tool_calls": 0}}
+    homes = sorted(x["home"] for _, t, x, _ in d.states() if t == "std.agent")
+    assert homes == ["/users/alice/.entelia/conversations/c0", "/users/alice/.entelia/conversations/c1"]

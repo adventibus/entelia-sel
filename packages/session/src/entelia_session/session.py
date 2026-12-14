@@ -399,6 +399,32 @@ def file_request(value: dict) -> dict | None:
     return req
 
 
+SETTINGS_MAX = 4096  # characters of a user's settings file
+JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}
+
+
+def user_settings(target: dict, out: Any) -> dict:
+    """The fields of a user's settings file (the Workspace's answer) that the target lets a user
+    set (``overrides``: field → {type}); anything else, or a file that is not a JSON object, gives
+    nothing (proposals/package-lifecycle.md §2)."""
+    text = out.get("ok", {}).get("text") if isinstance(out, dict) and isinstance(out.get("ok"), dict) else None
+    if not isinstance(text, str) or len(text) > SETTINGS_MAX:
+        return {}
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return {}
+    allowed = target.get("overrides") or {}
+    return {k: v for k, v in doc.items() if k in allowed and isinstance(v, JSON_TYPES.get(allowed[k].get("type"), ()))
+            and not (allowed[k].get("type") in ("integer", "number") and isinstance(v, bool))} \
+        if isinstance(doc, dict) else {}
+
+
+def settings_path(target: dict) -> str | None:
+    home = (target.get("init") or {}).get("home")
+    return f"{home.rstrip('/')}/settings.json" if isinstance(home, str) and target.get("overrides") else None
+
+
 def file_store(s: Any) -> str | None:
     """The session's scoped service that is a workspace (by its description's kind)."""
     return next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
@@ -551,16 +577,39 @@ class UserSession(Standard):
         for name, e in held.items():
             Caller.send(tx, e, {"op": "derive"}, "derive", request=key, derive=name)
 
+    @transition(moves={"requests": [("ready", "reading")]},
+                when=lambda g: settings_path(g.state.target) is not None
+                and next((k for k, r in g.state.requests.items() if r["status"] == "ready" and r["op"] in STARTS
+                          and "settings" not in r), None) is not None)
+    def read_settings(self, tx: Any) -> None:
+        """The user's settings, read through the session's own workspace end (no file, or no
+        workspace: none)."""
+        s = tx.state
+        key = next(k for k, r in s.requests.items() if r["status"] == "ready" and r["op"] in STARTS and "settings" not in r)
+        r, name = s.requests[key], file_store(s)
+        if name is None or not tx.owns(s.scoped[name]):
+            r["settings"] = {}
+            return
+        r["status"] = "reading"
+        Caller.send(tx, s.scoped[name], {"op": "read", "path": settings_path(s.target)}, "settings", request=key)
+
+    @handle(P.Reply, moves={"requests": [("reading", "ready")]}, when=Caller.replies("settings"))
+    def settings_read(self, c: Any, m: P.Reply) -> None:
+        call = Caller.take(c, m)
+        c.state.requests[call["request"]].update(status="ready", settings=user_settings(c.state.target, m.out))
+
     @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")], "conversations": [(ABSENT, "open")]},
-                when=lambda g: g.owns(g.state.r) and first(g, "ready", *STARTS) is not None)
+                when=lambda g: g.owns(g.state.r) and next((k for k, r in g.state.requests.items() if r["status"] == "ready"
+                     and r["op"] in STARTS and ("settings" in r or settings_path(g.state.target) is None)), None) is not None)
     def dispatch_task(self, tx: Any) -> None:
-        key = first(tx, "ready", *STARTS)
+        key = next(k for k, r in tx.state.requests.items() if r["status"] == "ready" and r["op"] in STARTS
+                   and ("settings" in r or settings_path(tx.state.target) is None))
         self.dispatch(tx, key, tx.state.requests[key])
 
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new executor of the target type — its environment a new end to ``R``, its tools the
         derived scoped ends — and the task, in one commit."""
-        target, given = tx.state.target["type"], self.agent_init(tx.state, key, r["op"])
+        target, given = tx.state.target["type"], {**self.agent_init(tx.state, key, r["op"]), **r.get("settings", {})}
         tools = {n: P.ep(e) for n, e in (r.get("ends") or {}).items() if e is not None and tx.owns(P.ep(e))}
         try:  # the target's own initialization contract decides; nothing is done if it refuses
             packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),

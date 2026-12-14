@@ -74,5 +74,8 @@ services:
       descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
                      workspace: {kind: workspace}, agents: {kind: agents}}
       # one Agent per conversation; its transcript archive and the principal's skills in the workspace
-      target: {type: std.agent, init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}}
+      target:
+        type: std.agent
+        init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}
+        overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
     move: [workspace, auth]

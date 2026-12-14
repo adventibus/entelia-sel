@@ -74,6 +74,13 @@ workspace, `<home>/conversations/<c>/transcript/<seq>-<digest>.json` (`agent.md`
 `entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
 `U`'s settled request records are not a history: T0′ may drop them.
 
+**Settings.** `<home>/settings.json` in the principal's workspace, written with `file`. When `U`
+dispatches a task or opens a conversation, it reads the file through its workspace end. It keeps
+only the fields the target's `overrides` names, with their JSON types (the standard definition:
+`limits`), commits them in the request as `settings`, and gives them to the Agent. The contract
+checks verify that the Agent's parameters are the target's, overlaid only by those recorded
+settings.
+
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,
 or after a restore). No status promises that a reply will come (no liveness). Every status is

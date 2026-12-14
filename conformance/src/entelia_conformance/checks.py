@@ -31,7 +31,7 @@ from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
-ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "dispatched": 3, "done": 4}
+ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "reading": 2, "dispatched": 3, "done": 4}  # reading: ready, its settings being read
 
 
 class Snapshot:
@@ -230,10 +230,10 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
-    return _declared_init(s, i, agent, x["target"])
+    return _declared_init(s, i, agent, x["target"], (x["requests"].get(k) or {}).get("settings") or {})
 
 
-def _declared_init(s: Snapshot, i: int, agent: str, target: dict) -> list[str]:
+def _declared_init(s: Snapshot, i: int, agent: str, target: dict, settings: dict | None = None) -> list[str]:
     """The target checked by its own initialization contract (its package's descriptor), not by its
     internal state: the dispatched executor's declared parameters are those the session gave."""
     from entelia import packages
@@ -247,7 +247,13 @@ def _declared_init(s: Snapshot, i: int, agent: str, target: dict) -> list[str]:
     params = set(desc.get("params", {}))
     bad = [f"J≤{i} {agent}: initialization parameter {n!r} is not {target['type']}'s"
            for n in [*(target.get("init") or {}), "env", "tools"] if n not in params]
+    settings = settings or {}
+    for n, v in settings.items():  # the user's settings: only fields the target lets a user set
+        if n not in (target.get("overrides") or {}) or n not in params or x.get(n) != v:
+            bad.append(f"J≤{i} {agent}: setting {n!r} is not one the target allows, or not given as recorded")
     for n, v in (target.get("init") or {}).items():
+        if n in settings:
+            continue
         if n == "home" and isinstance(v, str) and isinstance(x.get(n), str) \
                 and x[n].startswith(v.rstrip("/") + "/conversations/"):
             continue  # the session gives each conversation its own directory under the target's home
