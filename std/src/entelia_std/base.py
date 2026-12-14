@@ -34,7 +34,7 @@ from entelia.program import NOT_DECODED
 from . import protocol as P
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
-INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays")  # never an initialization parameter
+INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays", "released")  # never an initialization parameter
 ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [P.SELF]},
                         {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
                          "required": ["endpoint"], "additionalProperties": False},
@@ -57,6 +57,7 @@ class StdState(State):
     member: str | None = None  # None, "due", "sent" (SEL5.4)
     answers: list[dict] = []  # answers decided by handlers, written by the next transition (fragments.Server)
     strays: int = 0  # messages read as invalid or as replies to no outstanding call (fragments)
+    released: list[list] = []  # [end, below, next]: keys below ``below`` released through end; ``next`` past the last sent
 
 
 def json_input(body: bytes) -> dict | None:

@@ -18,7 +18,7 @@ from .harness import limits
 
 EV = [(ABSENT, "new"), (ABSENT, "none")]  # an event appended (archived later, or never: no home)
 LIVE = ("pending", "cred", "sent", "delegated")
-CALLS = ("ctr", "calls")
+CALLS = ("ctr", "calls", "released")  # Caller.send also tracks the release bound
 
 
 # ---- shared reads --------------------------------------------------------------------------------

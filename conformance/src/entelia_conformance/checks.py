@@ -73,7 +73,32 @@ def _k(e: dict) -> str:
     return json.dumps([e["via"], e["key"]], sort_keys=True)
 
 
+def releases(s: Snapshot, ref: dict, below: int) -> int:
+    """How many ``release(below)`` messages are buffered on the channel of the end ``ref``."""
+    from entelia.wire import Payload
+    from entelia_std import protocol as P
+    c = s.channels.get(key(ref["chan"]))
+    if c is None:
+        return 0
+    n = 0
+    for side in ("+", "-"):
+        for m, count in Payload.from_json(c[side]["h"]).items():
+            r = P.Release.from_bytes(m)
+            if type(r) is P.Release and r.below == below:
+                n += count
+    return n
+
+
+def _below(e: dict, low: dict) -> bool:
+    k = e["key"]
+    return isinstance(k, int) and not isinstance(k, bool) and k < low.get(json.dumps(e["via"], sort_keys=True), 0)
+
+
 def tool_records(h: list[Snapshot]) -> list[str]:
+    """SEL4 T0′ (tool-record-release.md), T0 otherwise: ``low`` per caller end never decreases and
+    rises only by reading a ``release`` of exactly the new bound through that end; an entry goes
+    only below its end's ``low``; no entry is created below it; a ``done`` or ``uncertain`` entry
+    never changes, nor any entry's request; a non-repeatable entry starts as an intent."""
     bad = []
     for i in range(1, len(h)):
         for cre, (t, after) in h[i].states.items():
@@ -86,17 +111,32 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                 now[_k(e)] = e
             before = h[i - 1].states.get(cre)
             old = {_k(e): e for e in before[1]["record"]} if before else {}
+            low = {json.dumps(v, sort_keys=True): b for v, b in after.get("low", [])}
+            low0 = {json.dumps(v, sort_keys=True): b for v, b in (before[1].get("low", []) if before else [])}
+            for v, b in low.items():
+                b0 = low0.get(v, 0)
+                if b < b0:
+                    bad.append(f"J≤{i} {cre}: low of {v} decreased {b0} → {b}")
+                elif b > b0:
+                    ref = json.loads(v)
+                    if not (releases(h[i - 1], ref, b) > releases(h[i], ref, b)):
+                        bad.append(f"J≤{i} {cre}: low of {v} raised to {b} without reading release({b})")
+            if any(v not in low for v in low0):
+                bad.append(f"J≤{i} {cre}: a low removed")
             if before and before[1].get("effect") != after.get("effect"):
                 bad.append(f"J≤{i} {cre}: its effect class changed")  # SEL4: one class, fixed
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
-                    bad.append(f"J≤{i} {cre}: entry {k} removed")
+                    if not _below(e, low):
+                        bad.append(f"J≤{i} {cre}: entry {k} removed")
                 elif e["st"] in ("done", "uncertain") and n != e:
                     bad.append(f"J≤{i} {cre}: a {e['st']} entry {k} changed")
                 elif e["req"] != n["req"]:
                     bad.append(f"J≤{i} {cre}: the request of {k} changed")
             for k, n in now.items():
+                if k not in old and _below(n, low):
+                    bad.append(f"J≤{i} {cre}: entry {k} created below its end's low")
                 nr = (t, n["req"].get("op")) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
                 if k not in old and nr and n["st"] != "intent":
                     bad.append(f"J≤{i} {cre}: non-repeatable {k} entered as {n['st']}, not as an intent")

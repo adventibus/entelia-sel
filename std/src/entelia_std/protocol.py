@@ -64,6 +64,14 @@ class Stop(StdMessage, tag="stop"):  # C3.5 X2: the writer asks the reader to en
     pass
 
 
+class Release(StdMessage, tag="release"):  # SEL3/SEL4 T0′: the caller will never send a key below ``below`` here
+    below: int
+
+
+def is_release(m: Release) -> bool:
+    return isinstance(m.below, int) and not isinstance(m.below, bool) and m.below >= 0
+
+
 def give(e: Ref, role: str, **extra: Any) -> dict:
     """Names an endpoint transferred in the same commit, with the role it is given for (C3.3);
     ``"as"`` is not a field name a message class can have, so this one is a plain map."""

@@ -137,3 +137,63 @@ def test_a_derived_auth_end_is_restricted_to_at_most_its_parents_resources(monke
     assert outs == [P.refused("bad_request")]
     s, outs = ask(s, top, 3, {"op": "acquireCredential", "resource": "mail"})
     assert outs == [P.ok({"cred": "cred-alice-mail"})]  # the parent's own end is unchanged
+
+
+# ---- Tool record release (SEL4 T0′, docs/spec/proposals/tool-record-release.md) ---------------------
+
+def release(b: int) -> Payload:
+    return P.Release(b).payload()
+
+
+def test_a_release_drops_the_entries_below_it_and_refuses_released_keys(monkeypatch):
+    """T0′: ``release(b)`` through an end raises its ``low`` to ``max(low, b)`` and drops that
+    end's entries below it, not another end's; a released key is refused ``released`` and not
+    recorded; ``low`` never decreases; at or above ``low`` the T0 laws hold (a repeated key gets
+    its recorded answer)."""
+    from entelia_auth import authz, credentials
+    monkeypatch.setattr(authz, "allow", lambda p, a: True)
+    monkeypatch.setattr(credentials, "issue", lambda resource, principal: f"cred-{resource}")
+    s, _ = settle(Auth(), AuthState(admins=[A]), a=calls((0, {"op": "session", "principal": "alice"})))
+    bound = P.ep(s.bound[0][0])
+    n = iter(range(10, 200))
+
+    def step(s, payload_for_bound=None, payload_for_a=None):
+        view = View(Auth().typed_state(s), {A: payload_for_a or Payload([]), B: Payload([]),
+                                            bound: payload_for_bound or Payload([])})
+        commits = []
+        while True:
+            c = translate(Auth(), view, x=next(n), n=1, trace=True)
+            if c.kind != "step":
+                return s, commits
+            commits.append(c)
+            s = c.states[-1]
+            view = View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), bound: Payload([])})
+
+    req = {"op": "acquireCredential", "resource": "r"}
+    s, _ = step(s, calls(*[(k, req) for k in range(10)]))
+    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == list(range(10))
+    s, _ = step(s, release(8))
+    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == [8, 9]
+    assert any(e["via"] == P.ref(A) for e in s.record)  # the admin end's entry stays
+    s, commits = step(s, calls((3, req), (9, req)))
+    outs = {m.key: m.out for m in written(commits, bound)}
+    assert outs == {3: P.refused("released"), 9: P.ok({"cred": "cred-r"})}
+    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == [8, 9]  # 3 not recorded
+    s, _ = step(s, release(4))  # never lowered
+    assert s.low == [[P.ref(bound), 8]]
+
+
+def test_a_release_waits_while_a_call_below_it_is_still_served(monkeypatch):
+    """T0′ creates no entry below ``low``: a release covering a call still in ``work`` stays
+    unread in that commit (the call is served and recorded first) and is read in the next one."""
+    from entelia_auth import authz
+    monkeypatch.setattr(authz, "allow", lambda p, a: True)
+    s0 = AuthState(admins=[A], work=[{"via": P.ref(A), "key": 2, "req": {"op": "session", "principal": "alice"},
+                                      "status": "accepted"}])
+    view = View(Auth().typed_state(s0), {A: release(5), B: Payload([]), ENV: Payload([])})
+    c = translate(Auth(), view, x=3, n=1, trace=True)
+    s1 = c.states[-1]
+    assert s1.low == [] and [e["key"] for e in s1.record] == [2]  # served, recorded, release not read
+    view = View(Auth().typed_state(s1), {A: release(5), B: Payload([]), ENV: Payload([])})
+    c = translate(Auth(), view, x=4, n=1, trace=True)
+    assert c.states[-1].low == [[P.ref(A), 5]] and c.states[-1].record == []

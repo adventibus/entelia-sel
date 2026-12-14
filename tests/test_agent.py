@@ -41,6 +41,7 @@ class Sim:
         self.answer = answer
         self.held: list[tuple[Endpoint, P.Call]] = []
         self.sent: list[tuple[str, dict]] = []  # every call the Agent wrote: (service, request)
+        self.releases: list[tuple[str, int]] = []  # every release the Agent wrote: (service, below)
         self.replies: list[dict] = []  # every answer the Agent wrote to the user
         self.commits, self.phases = [], [phase(state)]
         self.n = 1
@@ -91,7 +92,9 @@ class Sim:
             if type(st).__name__ != "Write":
                 continue
             for m, _ in st.value.items():
-                call, reply = P.Call.from_bytes(m), P.Reply.from_bytes(m)
+                call, reply, rel = P.Call.from_bytes(m), P.Reply.from_bytes(m), P.Release.from_bytes(m)
+                if type(rel) is P.Release and st.ep in self.names:
+                    self.releases.append((self.names[st.ep], rel.below))
                 if type(reply) is P.Reply and self.names.get(st.ep) == "user":
                     self.replies.append({"key": reply.key, "out": reply.out})
                 if type(call) is P.Call and st.ep in self.names and self.names[st.ep] != "user":
@@ -541,9 +544,10 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     assert sim.replies == [{"key": 1, "out": P.ok({"text": "parent done"})}]
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [child_answer]
     sim.incoming[g.dual] = Counter()  # the child ended and returned its end
+    seen = len(sim.commits)
     sim.settle()
     assert sim.s.subagents == {} and g not in sim.incoming and g.dual not in sim.incoming
-    assert any(type(st).__name__ == "Close" for st in sim.commits[-1].steps)
+    assert any(type(st).__name__ == "Close" for c in sim.commits[seen:] for st in c.steps)
 
 
 def test_the_request_shows_each_call_with_its_result_and_the_skill_index():
@@ -790,3 +794,38 @@ def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_
     sim.incoming[g.dual] = Counter()
     sim.settle()
     assert sim.s.subagents == {} and g not in sim.incoming
+
+
+
+def test_the_agent_releases_settled_keys_and_never_a_key_still_outstanding():
+    """SEL4 T0′, the caller's side: after enough settled calls through an end, ``release(b)``;
+    the bound only rises, and never passes a call still outstanding through that end (checked
+    after every commit, with the Workspace's answers held back and given late)."""
+    sim = make(calling(("sandbox__run", {"argv": ["a"]})), held=("workspace",))
+
+    def check() -> None:
+        for via, below, _ in sim.s.released:
+            assert all(c["key"] >= below for c in sim.s.calls if c["via"] == via and isinstance(c["key"], int))
+
+    def run() -> None:
+        for _ in range(400):
+            if sim.step().kind != "step":
+                return
+            check()
+
+    def answer_held() -> None:
+        for e, c in list(sim.held):
+            sim.held.remove((e, c))
+            sim.deliver(e, P.Reply(c.key, c.req, sim.answer["workspace"](c.req, force=True)))
+
+    run()
+    answer_held()
+    run()
+    for k in range(12):
+        sim.user(k, {"op": "message", "text": f"m{k}"})
+        run()
+        answer_held()
+        run()
+    rel = {n: [b for m, b in sim.releases if m == n] for n in ("model", "workspace")}
+    assert rel["model"] and rel["workspace"], rel
+    assert all(r == sorted(r) for r in rel.values())  # only upward

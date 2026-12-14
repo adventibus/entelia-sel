@@ -32,6 +32,33 @@ def test_tool_records():
     assert any("removed" in v for v in checks.tool_records([b, a]))
 
 
+def test_tool_records_enforce_the_release_rule_exactly():
+    """SEL4 T0′: an entry goes only below its end's ``low``, ``low`` rises only by a ``release``
+    of that bound read through the end (gone from the channel), never falls, and no entry is
+    created below it."""
+    from entelia_std import protocol as P
+    from entelia.wire import Payload
+    via = ref(1, "-")
+    e = lambda k: {"via": via, "key": k, "req": {"op": "read"}, "st": "done", "out": {"ok": {}}, "x": None}  # noqa: E731
+    rel = lambda b: [{"msg": m["msg"], "count": m["count"]} for m in P.Release(b).payload().to_json()]  # noqa: E731
+    buffered = {"alloc:1:0:1": {"+": {"owner": "c", "h": []}, "-": {"owner": "w", "h": rel(2)}}}
+    empty = {"alloc:1:0:1": chan("c", "w")}
+    a = snap({"w": ("std.workspace", {"record": [e(0), e(1), e(2)]})}, buffered)
+    b = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 2]]})}, empty)
+    assert checks.tool_records([a, b]) == []  # the release read, the entries below it gone
+    unread = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 2]]})}, buffered)
+    assert any("without reading release(2)" in v for v in checks.tool_records([a, unread]))
+    no_release = snap({"w": ("std.workspace", {"record": [e(0), e(1), e(2)]})}, empty)
+    assert any("removed" in v for v in checks.tool_records([no_release, snap({"w": ("std.workspace", {"record": [e(2)]})}, empty)]))
+    above = snap({"w": ("std.workspace", {"record": [e(0)], "low": [[via, 2]]})}, empty)
+    assert any("entry" in v and "removed" in v for v in checks.tool_records([a, above]))  # entry 2 is not below 2
+    fell = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 1]]})}, empty)
+    assert any("decreased" in v for v in checks.tool_records([b, fell]))
+    new_below = snap({"w": ("std.workspace", {"record": [e(2), e(1)], "low": [[via, 2]]})}, empty)
+    assert any("created below" in v for v in checks.tool_records([b, new_below]))
+    assert Payload  # imported for the wire form above
+
+
 def user(**requests):
     return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "scoped": {}, "children": {}, "target": {"type": "std.agent"},
             "delegations": [], "calls": []}

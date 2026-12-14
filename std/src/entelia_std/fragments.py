@@ -34,8 +34,21 @@ from entelia.program import NOT_DECODED
 from . import protocol as P
 
 
+RELEASE_EVERY = 8  # a release once this many keys on an end are settled (SEL4 T0′)
+
+
+def release_bound(s: Any, r: list) -> int:
+    """The keys an end may release: below every call still outstanding through it."""
+    return min([c["key"] for c in s.calls if c["via"] == r[0] and isinstance(c["key"], int)] or [r[2]])
+
+
 class Caller(Fragment):
-    writes = ("ctr", "calls", "strays")
+    """SEL3 keyed calls, and the release of settled keys (SEL4 T0′, tool-record-release.md): once
+    ``RELEASE_EVERY`` keys through an end are settled (none of them outstanding), ``release(b)``
+    tells the server that no key below ``b`` is sent there again, so a Tool may drop their entries.
+    Keys are never reused, so the obligation holds by construction."""
+
+    writes = ("ctr", "calls", "strays", "released")
 
     @staticmethod
     def send(tx: Any, via: Any, req: dict, purpose: str, **tag: Any) -> int:
@@ -46,7 +59,27 @@ class Caller(Fragment):
         tx.state.ctr += 1
         tx.state.calls.append({"via": P.ref(via), "key": key, "req": req, "purpose": purpose, **tag})
         tx.send(via, P.Call(key, req))
+        r = next((r for r in tx.state.released if r[0] == P.ref(via)), None)
+        if r is None:
+            tx.state.released.append([P.ref(via), 0, key + 1])
+        else:
+            r[2] = key + 1
         return key
+
+    @transition(when=lambda g: any(release_bound(g.state, r) - r[1] >= RELEASE_EVERY and g.owns(P.ep(r[0]))
+                                   for r in g.state.released))
+    def release(self, tx: Any) -> None:
+        s = tx.state
+        r = next(r for r in s.released if release_bound(s, r) - r[1] >= RELEASE_EVERY and tx.owns(P.ep(r[0])))
+        r[1] = release_bound(s, r)
+        tx.send(P.ep(r[0]), P.Release(r[1]))
+
+    @transition(when=lambda g: any(not g.owns(P.ep(r[0])) and not any(c["via"] == r[0] for c in g.state.calls)
+                                   for r in g.state.released))
+    def forget_released(self, tx: Any) -> None:
+        """An end given away or closed: nothing more is sent through it."""
+        s = tx.state
+        s.released = [r for r in s.released if tx.owns(P.ep(r[0])) or any(c["via"] == r[0] for c in s.calls)]
 
     @staticmethod
     def matched(c: Any, m: Any) -> dict | None:
@@ -111,6 +144,10 @@ def Server(ops: set[str] | frozenset[str]) -> type:  # noqa: N802 — a fragment
         def unknown_op(self, c: Any, m: Any) -> None:
             Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused("unknown_op"))
 
+        @handle(P.Release, when=lambda c, m: not hasattr(c.state, "low"))
+        def release_ignored(self, c: Any, m: Any) -> None:
+            """A server that keeps no record of calls (SEL4 T0′ concerns Tools): nothing to drop."""
+
     Server.ops = known
     return Server
 
@@ -168,6 +205,11 @@ def _names(v: Any, ends: tuple) -> bool:
     return False
 
 
+# Fields that may name a closed channel's end: a Tool's release bounds and a caller's release
+# bookkeeping (SEL4 T0′; the caller forgets an end once it no longer holds it).
+ALWAYS_KEPT = ("low", "released")
+
+
 def returned_channel(g: Any, kept: tuple[str, ...]) -> Endpoint | None:
     """A channel both of whose ends are this executor's: the other end came back (a caller or
     member that ended returned it, ``xfer e e``, C6.5). It may be closed when nothing is unread on
@@ -175,6 +217,7 @@ def returned_channel(g: Any, kept: tuple[str, ...]) -> Endpoint | None:
     answer or table entry (every field outside ``kept``), and no unsettled entry of a ``kept``
     field (e.g. a Tool's ``intent``)."""
     ends = g.view.endpoints
+    kept = (*kept, *ALWAYS_KEPT)
     for e in ends:
         if e.sign != "+" or e.dual not in ends or len(ends[e]) or len(ends[e.dual]):
             continue
@@ -182,7 +225,7 @@ def returned_channel(g: Any, kept: tuple[str, ...]) -> Endpoint | None:
         if any(_names(getattr(g.state, f), pair) for f in type(g.state).field_schemas() if f not in kept):
             continue
         if any(isinstance(x, dict) and x.get("st", "done") not in SETTLED and _names(x, pair)
-               for f in kept for x in getattr(g.state, f)):
+               for f in kept for x in getattr(g.state, f, ())):
             continue
         return e
     return None

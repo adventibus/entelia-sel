@@ -63,8 +63,9 @@ from .fragments import Invalid, Returned, Server
 
 
 class ToolState(StdState):
-    omit_defaults = (*StdState.omit_defaults, "record")  # the record is the Tool's, never a parameter
+    omit_defaults = (*StdState.omit_defaults, "record", "low")  # the record is the Tool's, never a parameter
     record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, …}
+    low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′)
 
 
 def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
@@ -74,6 +75,15 @@ def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
 CONFIGURED = "configured"  # the class is the executor's own ``effect`` field, fixed at initialization
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
 KEYED = (Keyed("work", status="status", key=job_id), Keyed("record", status="st", key=job_id))
+
+
+def low_of(s: Any, via: Any) -> int:
+    """The release bound of the caller's end ``via``: 0 until it releases."""
+    return next((b for v, b in s.low if v == via), 0)
+
+
+def released(s: Any, via: Any, key: Any) -> bool:
+    return isinstance(key, int) and not isinstance(key, bool) and key < low_of(s, via)
 
 
 def recorded(s: Any, job: dict) -> dict | None:
@@ -132,10 +142,28 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
     nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend / invoke_intent may apply
 
     class Tool(Fragment):
-        writes = ("work", "record")
+        writes = ("work", "record", "low", "answers")
+
+        @handle(P.Call, when=lambda c, m: P.is_call(m) and released(c.state, P.ref(c.via), m.key))
+        def released_call(self, c: Any, m: P.Call) -> None:
+            """T0′: a key the caller released is never executed nor recorded."""
+            c.state.answers.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "out": P.refused("released")})
+
+        @handle(P.Release, moves={"record": [("done", ABSENT), ("uncertain", ABSENT), ("intent", ABSENT)]},
+                when=lambda c, m: P.is_release(m) and not any(
+                    j["via"] == P.ref(c.via) and released(c.state, j["via"], j["key"]) or
+                    j["via"] == P.ref(c.via) and isinstance(j["key"], int) and j["key"] < m.below
+                    for j in c.state.work))
+        def take_release(self, c: Any, m: P.Release) -> None:
+            """T0′: ``low`` rises to ``max(low, b)`` for this end only, and the entries below it
+            go. Read only once no call of this end below ``b`` is still being served."""
+            s, via = c.state, P.ref(c.via)
+            b = max(low_of(s, via), m.below)
+            s.low = [[v, x] for v, x in s.low if v != via] + [[via, b]]
+            s.record = [e for e in s.record if not (e["via"] == via and released(s, via, e["key"]))]
 
         @handle(P.Call, moves={"work": [(ABSENT, "ready"), (ABSENT, "accepted")]},
-                when=lambda c, m: P.is_call(m) and m.req["op"] in known
+                when=lambda c, m: P.is_call(m) and m.req["op"] in known and not released(c.state, P.ref(c.via), m.key)
                 and all(job_id(j) != job_id({"via": P.ref(c.via), "key": m.key}) for j in c.state.work))
         def take_call(self, c: Any, m: P.Call) -> None:
             op = m.req["op"]
