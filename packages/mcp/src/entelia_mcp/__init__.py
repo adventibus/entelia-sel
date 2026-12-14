@@ -18,6 +18,7 @@ def connect(server: str, cfg: dict[str, Any]) -> tuple[McpClient, str | None]:
     conf = (cfg.get("mcp_servers") or {}).get(server)
     if not conf:
         raise Unresolvable(f"this Worker has no MCP server {server!r}")
+    trusted(server, cfg)
     transport = conf.get("transport", "stdio")
     secret = None
     if conf.get("secret"):
@@ -31,6 +32,16 @@ def connect(server: str, cfg: dict[str, Any]) -> tuple[McpClient, str | None]:
         from .http import HttpClient
         return HttpClient(cfg, conf), secret
     raise Unresolvable(f"MCP transport {transport!r} is not known here")
+
+
+def trusted(server: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """The trust domain whose credential references this server's calls accept
+    (``mcp_servers.<server>.trust_domain``; none named: the Worker's own)."""
+    name = ((cfg.get("mcp_servers") or {}).get(server) or {}).get("trust_domain", "")
+    try:
+        return credentials.domain(name, cfg)
+    except credentials.UnknownDomain:
+        raise Unresolvable(f"this Worker has no trust domain {name!r}") from None
 
 
 class McpState(ToolState):
@@ -70,7 +81,7 @@ class Mcp(ToolService):
                                     **({"output_schema": t["outputSchema"]} if "outputSchema" in t else {})}
                                    for t in r.get("result", {}).get("tools", [])]})
         try:
-            secret = credentials.resolve(req.get("cred"), s.resource)
+            secret = credentials.resolve(req.get("cred"), s.resource, trusted(s.server, runtime.config()))
         except credentials.StoreUnavailable:  # before anything was sent: a refusal, not an uncertainty
             return P.refused("store_unavailable")
         if secret is None:

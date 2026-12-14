@@ -11,12 +11,16 @@
     "type": "array"
    },
    "type": "array"
+  },
+  "domain": {
+   "type": "string"
   }
  },
  "public": {},
  "state": {
   "admins": [],
   "bound": [],
+  "domain": "",
   "env": null
  },
  "type": "std.auth"

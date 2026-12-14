@@ -80,7 +80,7 @@ def test_the_program_answers_over_http(server, monkeypatch):
     url, secrets = server
     token = json.loads(secrets.read_text())["mcp"]
     from entelia_std import credentials
-    monkeypatch.setattr(credentials, "resolve", lambda ref, res: token if ref == "cred-ok" else ("bad" if ref else None))
+    monkeypatch.setattr(credentials, "resolve", lambda ref, res, cfg=None: token if ref == "cred-ok" else ("bad" if ref else None))
     runtime.configure(cfg(url, secrets))
     try:
         s, mcp = McpState(server="tools"), Mcp()

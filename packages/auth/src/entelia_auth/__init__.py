@@ -16,6 +16,9 @@ from entelia_std.tool import ToolService, ToolState, first
 
 
 class AuthState(ToolState):
+    # The trust domain (M2-E): its issuer, policy and credential store, as the Worker's
+    # configuration names them (``trust_domains``); "" is the Worker's own. Fixed at initialization.
+    domain: str = ""
     admins: list[Endpoint] = []
     bound: list[list] = []  # [end, principal] or [end, principal, resources]: a derived end may be restricted
 
@@ -31,6 +34,9 @@ class Auth(ToolService):
     State = AuthState
     EFFECT = "idempotent"
     OPS = {"session": "local", "derive": "local", "acquireCredential": "invoke"}
+
+    def reachable(self, s: AuthState, job: dict) -> None:
+        credentials.domain(s.domain)  # UnknownDomain: no intent, no answer, never another domain
 
     @staticmethod
     def principal(s: AuthState, via: P.Ref) -> str | None:
@@ -74,11 +80,12 @@ class Auth(ToolService):
         within = self.resources(s, job["via"])
         if within is not None and resource not in within:
             return P.refused("denied")  # outside what the end was derived for
-        if not authz.allow(principal, "credential:" + resource):
+        cfg = credentials.domain(s.domain)
+        if not authz.allow(principal, "credential:" + resource, cfg):
             return P.refused("denied")
         from entelia_std import oauth
         try:
-            return P.ok({"cred": credentials.issue(resource, principal)})
+            return P.ok({"cred": credentials.issue(resource, principal, cfg)})
         except KeyError:
             return P.refused("unknown_resource")
         except oauth.AuthorizationRequired as e:  # the user must consent first (mcp-oauth.md)

@@ -27,6 +27,27 @@ class StoreUnavailable(RuntimeError):
     """The credential store did not answer: not a missing secret, and nothing was used."""
 
 
+class UnknownDomain(RuntimeError):
+    """The Worker's configuration has no such trust domain: unresolvable, never another one."""
+
+
+def domain(name: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The configuration of trust domain ``name``: its issuer (``credential_issuer``) and its own
+    stores (``backends``, ``vault_dir``, ``resource_secrets_file``, ``bao``, a policy file). The
+    empty name is the Worker's own configuration; any other must be one of its ``trust_domains``."""
+    cfg = runtime.config() if cfg is None else cfg
+    if not name:
+        return cfg
+    d = (cfg.get("trust_domains") or {}).get(name)
+    if not isinstance(d, dict):
+        raise UnknownDomain(name)
+    return d
+
+
+def issuer(cfg: dict[str, Any]) -> str:
+    return cfg.get("credential_issuer", "entelia-auth")
+
+
 class CredentialBackend(Protocol):
     def issue(self, resource: str, principal: str) -> str:
         """A reference ι for ``resource``; ``KeyError`` if the resource is unknown."""
@@ -77,7 +98,7 @@ class Vault:
             raise KeyError(resource)
         iota = "cred-" + secrets.token_hex(12)
         now = time.time()
-        self._create(iota, {"issuer": self.cfg.get("credential_issuer", "entelia-auth"), "resource": resource,
+        self._create(iota, {"issuer": issuer(self.cfg), "resource": resource,
                             "principal": principal, "scope": "use", "issued_at": now,
                             "expires_at": now + float(self.cfg.get("credential_ttl_s", 3600))})
         return iota
@@ -86,7 +107,8 @@ class Vault:
         if not _reference(reference):
             return None
         grant = self._read(reference)
-        if grant is None or grant.get("resource") != resource:
+        # issuer-bound: a reference made in another trust domain resolves to nothing, store shared or not
+        if grant is None or grant.get("resource") != resource or grant.get("issuer") != issuer(self.cfg):
             return None
         if time.time() >= float(grant.get("expires_at", 0)):  # scoped in time: a new one is asked for
             return None
@@ -227,12 +249,12 @@ def store(cfg: dict[str, Any] | None = None) -> CredentialBackend:
     return runtime.backend("credentials", "entelia_std.credentials:LocalVault", cfg)
 
 
-def issue(resource: str, principal: str) -> str:
-    return store().issue(resource, principal)
+def issue(resource: str, principal: str, cfg: dict[str, Any] | None = None) -> str:
+    return store(cfg).issue(resource, principal)
 
 
-def resolve(reference: Any, resource: str) -> str | None:
-    return store().resolve(reference, resource)
+def resolve(reference: Any, resource: str, cfg: dict[str, Any] | None = None) -> str | None:
+    return store(cfg).resolve(reference, resource)
 
 
 def revoke(reference: Any) -> None:

@@ -95,13 +95,14 @@ def identity() -> IdentityBackend:
     return runtime.backend("identity", "entelia_std.authz:LocalIdentity")
 
 
-def policy() -> PolicyBackend:
-    return runtime.backend("policy", "entelia_std.authz:LocalPolicy")
+def policy(cfg: dict | None = None) -> PolicyBackend:
+    return runtime.backend("policy", "entelia_std.authz:LocalPolicy", cfg)
 
 
 def verify_assertion(assertion: Any, audience: str) -> dict | None:
     return identity().verify(assertion, audience)
 
 
-def allow(principal: str, action: str) -> bool:
-    return policy().allow(principal, action)
+def allow(principal: str, action: str, cfg: dict | None = None) -> bool:
+    """Under the Worker's policy, or under ``cfg``'s (a trust domain's)."""
+    return policy(cfg).allow(principal, action)

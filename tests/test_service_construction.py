@@ -102,8 +102,8 @@ def test_mcp_descriptor_refuses_an_unknown_class():
 
 def test_auth_binds_ends_only_through_admins_and_bound_ends(monkeypatch):
     from entelia_auth import authz, credentials
-    monkeypatch.setattr(authz, "allow", lambda p, a: (p, a) == ("alice", "credential:mcp"))
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal: f"cred-{principal}-{resource}")
+    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: (p, a) == ("alice", "credential:mcp"))
+    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{principal}-{resource}")
     s0 = AuthState(admins=[A])
     s, commits = settle(Auth(), s0, a=calls((1, {"op": "session", "principal": "alice"})),
                         b=calls((1, {"op": "session", "principal": "mallory"})))
@@ -120,12 +120,101 @@ def test_auth_binds_ends_only_through_admins_and_bound_ends(monkeypatch):
     assert [m.out for m in written(commits, A)] == [P.refused("unbound")]  # the admin end is not bound
 
 
+def test_two_auth_executors_of_different_trust_domains_never_share_a_credential(tmp_path):
+    """Gate 34–35 (M2-E: per-executor trust domains, issuer-bound references). One Worker, two Auth
+    executors: ``corp`` and ``lab``, each with its own issuer, policy and credential store, and a
+    third domain ``lab-shared`` that keeps its grants in ``corp``'s very store. Each issues only
+    under its own policy; a reference resolves only where its own issuer is trusted, store shared
+    or not; an executor naming a domain the Worker does not have is never answered."""
+    import json
+    from entelia_std import credentials, runtime
+
+    def domain(name, store, allowed):
+        (tmp_path / f"{name}-secrets.json").write_text(json.dumps({"mcp": f"{name}-secret"}))
+        return {"credential_issuer": f"https://{name}.example", "vault_dir": str(tmp_path / store),
+                "resource_secrets_file": str(tmp_path / f"{name}-secrets.json"),
+                "policy": {"allow": {p: ["credential:mcp"] for p in allowed}}}
+    cfg = {"trust_domains": {"corp": domain("corp", "corp-vault", ["alice"]),
+                             "lab": domain("lab", "lab-vault", ["alice", "bob"]),
+                             "lab-shared": domain("lab", "corp-vault", ["alice", "bob"])}}
+    runtime.configure(cfg)
+    try:
+        def acquire(name, principal):
+            s, _ = settle(Auth(), AuthState(admins=[A], domain=name), a=calls((1, {"op": "session", "principal": principal})))
+            [[end, _p]] = s.bound
+            c = translate(Auth(), View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), P.ep(end): calls(
+                (1, {"op": "acquireCredential", "resource": "mcp"}))}), x=7, n=1, trace=True)
+            [out] = [m.out for m in written([c], P.ep(end))]
+            return out
+        assert acquire("lab", "bob")["ok"]["cred"].startswith("cred-")
+        assert acquire("corp", "bob") == P.refused("denied")  # corp's policy, not lab's
+        corp, lab, shared = (acquire(d, "alice")["ok"]["cred"] for d in ("corp", "lab", "lab-shared"))
+        at = {d: cfg["trust_domains"][d] for d in cfg["trust_domains"]}
+        assert credentials.resolve(corp, "mcp", at["corp"]) == "corp-secret"
+        assert credentials.resolve(lab, "mcp", at["lab"]) == "lab-secret"
+        assert credentials.resolve(corp, "mcp", at["lab"]) is None  # another store
+        assert credentials.resolve(lab, "mcp", at["corp"]) is None
+        assert (tmp_path / "corp-vault" / shared).exists()  # the same store as corp's ...
+        assert credentials.resolve(shared, "mcp", at["corp"]) is None  # ... and another issuer: refused
+        assert credentials.resolve(corp, "mcp", at["lab-shared"]) is None
+        assert credentials.resolve(shared, "mcp", at["lab-shared"]) == "lab-secret"
+        with pytest.raises(Exception) as e:  # no such domain here: nothing recorded, nothing answered
+            settle(Auth(), AuthState(admins=[A], domain="elsewhere"), a=calls((1, {"op": "session", "principal": "alice"})))
+            acquire("elsewhere", "alice")
+        assert isinstance(e.value, credentials.UnknownDomain) or "elsewhere" in str(e.value)
+    finally:
+        runtime.configure({})
+
+
+def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypatch, tmp_path):
+    """The consuming side of gate 34: an MCP server's calls resolve references in the trust domain
+    its connection names; one from another domain is ``bad_credential``, sent nowhere; a domain the
+    Worker does not have makes the server unresolvable."""
+    import json
+    from entelia_mcp.backend import Unresolvable
+    from entelia_std import credentials, runtime
+    (tmp_path / "s.json").write_text(json.dumps({"mcp": "the-secret"}))
+    corp = {"credential_issuer": "https://corp.example", "vault_dir": str(tmp_path / "v"),
+            "resource_secrets_file": str(tmp_path / "s.json")}
+    lab = {**corp, "credential_issuer": "https://lab.example"}
+    sent = []
+
+    class Client:
+        def session(self, server, msgs, secret):
+            sent.append(secret)
+            return [{"result": {"content": [{"text": "done"}]}}]
+    import entelia_mcp.client
+    monkeypatch.setattr(entelia_mcp.client, "StdioClient", lambda cfg: Client())
+    cfg = {"trust_domains": {"corp": corp, "lab": lab}, "mcp_servers": {"tools": {"trust_domain": "corp"}}}
+    monkeypatch.setattr(runtime, "config", lambda: cfg)
+
+    rights = iter(range(9100, 9200))  # each settle its own activation: the runtime keeps one start per right
+
+    class Activation:
+        ended, lease_ms, lease_left_ms = False, 3000, 3000
+
+        def __init__(self, right):
+            self.right = right
+    current = []
+    monkeypatch.setattr(runtime, "current", lambda: current[-1])
+    good, other = credentials.issue("mcp", "alice", corp), credentials.issue("mcp", "alice", lab)
+    for cred, want in ((good, P.ok({"content": ["done"]})), (other, P.refused("bad_credential"))):
+        current.append(Activation(next(rights)))
+        s, commits = settle(Mcp(), McpState(server="tools"), a=calls((1, {**CALL, "cred": cred})))
+        assert [m.out for m in written(commits, A)] == [want]
+    assert sent == ["the-secret"]
+    cfg["mcp_servers"]["tools"]["trust_domain"] = "elsewhere"
+    with pytest.raises(Exception) as e:
+        settle(Mcp(), McpState(server="tools"), a=calls((2, {**CALL, "cred": good})))
+    assert isinstance(e.value, Unresolvable) or "trust domain" in str(e.value)
+
+
 def test_a_derived_auth_end_is_restricted_to_at_most_its_parents_resources(monkeypatch):
     """B5 (agent.md §5.7): ``derive`` with ``resources`` makes an end of the same principal that
     acquires credentials only for those resources, and never more than the deriving end's."""
     from entelia_auth import authz, credentials
-    monkeypatch.setattr(authz, "allow", lambda p, a: p == "alice")
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal: f"cred-{principal}-{resource}")
+    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: p == "alice")
+    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{principal}-{resource}")
     s, commits = settle(Auth(), AuthState(admins=[A]), a=calls((1, {"op": "session", "principal": "alice"})))
     top = P.ep(s.bound[0][0])
 
@@ -163,8 +252,8 @@ def test_a_release_drops_the_entries_below_it_and_refuses_released_keys(monkeypa
     recorded; ``low`` never decreases; at or above ``low`` the T0 laws hold (a repeated key gets
     its recorded answer)."""
     from entelia_auth import authz, credentials
-    monkeypatch.setattr(authz, "allow", lambda p, a: True)
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal: f"cred-{resource}")
+    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: True)
+    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{resource}")
     s, _ = settle(Auth(), AuthState(admins=[A]), a=calls((0, {"op": "session", "principal": "alice"})))
     bound = P.ep(s.bound[0][0])
     n = iter(range(10, 200))
@@ -199,7 +288,7 @@ def test_a_release_waits_while_a_call_below_it_is_still_served(monkeypatch):
     """T0′ creates no entry below ``low``: a release covering a call still in ``work`` stays
     unread in that commit (the call is served and recorded first) and is read in the next one."""
     from entelia_auth import authz
-    monkeypatch.setattr(authz, "allow", lambda p, a: True)
+    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: True)
     s0 = AuthState(admins=[A], work=[{"via": P.ref(A), "key": 2, "req": {"op": "session", "principal": "alice"},
                                       "status": "accepted"}])
     view = View(Auth().typed_state(s0), {A: release(5), B: Payload([]), ENV: Payload([])})
