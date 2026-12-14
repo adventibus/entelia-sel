@@ -168,7 +168,26 @@ class Gateway:
 
     # ---- HTTP ------------------------------------------------------------------------------------
 
+    def oauth_callback(self, query: str) -> tuple[int, dict]:
+        """The OAuth redirect (mcp-oauth.md, approved 2026-12-14): the code is exchanged here, and
+        the tokens stored in the vault the Workers share. Nothing is committed and nothing logged.
+        The user then answers the Agent's prompt, and the Agent asks Auth again. The ``state`` is
+        the binding: one use, recorded with its principal when the authorization began."""
+        from urllib.parse import parse_qs
+        from entelia_std import oauth
+        q = {k: v[0] for k, v in parse_qs(query).items()}
+        if "error" in q:
+            return 400, {"error": "authorization_refused"}
+        try:
+            oauth.complete(self.cfg, q.get("state", ""), q.get("code", ""))
+        except (oauth.OAuthError, httpx.HTTPError):
+            return 400, {"error": "authorization_failed"}
+        return 200, {"ok": "authorized: return to the conversation and answer 'done'"}
+
     def route(self, method: str, path: str, bearer: str | None, body: dict) -> tuple[int, dict]:
+        path, _, query = path.partition("?")
+        if method == "GET" and path == "/v1/oauth/callback":  # the browser's redirect: no bearer
+            return self.oauth_callback(query)
         principal = self.principal(bearer)
         if principal is None:
             return 401, {"error": "unauthorized"}

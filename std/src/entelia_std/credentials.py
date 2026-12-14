@@ -35,6 +35,7 @@ class LocalVault:
     """References in a directory (``vault_dir``), secrets in a file (``resource_secrets_file``)."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
         self.dir = cfg.get("vault_dir")
         self.secrets_file = cfg.get("resource_secrets_file")
 
@@ -51,7 +52,13 @@ class LocalVault:
         return d
 
     def issue(self, resource: str, principal: str) -> str:
-        if resource not in self._secrets():
+        """For an OAuth resource (``oauth``), ι only once the principal has a token; else
+        ``oauth.AuthorizationRequired`` with the URL that starts the authorization."""
+        from . import oauth
+        if oauth.configured(self.cfg, resource) is not None:
+            if oauth.token(self.cfg, resource, principal) is None:
+                raise oauth.AuthorizationRequired(oauth.begin(self.cfg, resource, principal))
+        elif resource not in self._secrets():
             raise KeyError(resource)
         iota = "cred-" + secrets.token_hex(12)
         (self._vault() / iota).write_text(json.dumps({"resource": resource, "principal": principal}))
@@ -64,7 +71,12 @@ class LocalVault:
             grant = json.loads((self._vault() / reference).read_text())
         except (OSError, ValueError):
             return None
-        return self._secrets().get(resource) if grant.get("resource") == resource else None
+        if grant.get("resource") != resource:
+            return None
+        from . import oauth
+        if oauth.configured(self.cfg, resource) is not None:  # the principal's own token, never another's
+            return oauth.token(self.cfg, resource, grant["principal"])
+        return self._secrets().get(resource)
 
 
 def store() -> CredentialBackend:

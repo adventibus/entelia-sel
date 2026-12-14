@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint
+import logging
+
 from entelia_std import authz, credentials
+
+runtime_log = logging.getLogger("entelia_auth").warning
 from entelia_std import protocol as P
 from entelia import ABSENT, transition
 from entelia_std.tool import ToolService, ToolState, first
@@ -72,7 +76,13 @@ class Auth(ToolService):
             return P.refused("denied")  # outside what the end was derived for
         if not authz.allow(principal, "credential:" + resource):
             return P.refused("denied")
+        from entelia_std import oauth
         try:
             return P.ok({"cred": credentials.issue(resource, principal)})
         except KeyError:
             return P.refused("unknown_resource")
+        except oauth.AuthorizationRequired as e:  # the user must consent first (mcp-oauth.md)
+            return P.ok({"authorize": e.url})
+        except (oauth.OAuthError, OSError) as e:
+            runtime_log(f"oauth: {resource}: {e}")
+            return P.refused("authorization_unavailable")

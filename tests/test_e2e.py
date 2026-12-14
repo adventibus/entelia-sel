@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import base64
 import json
+import httpx
+import re
 
 import pytest
-from deployment import PLAN, SECRET, until
+from deployment import PLAN, SECRET, secret_leaks, until
 from entelia_agent import harness
 
 ALICE, BOB, CAROL, DAVE = "tok-alice", "tok-bob", "tok-carol", "tok-dave"
@@ -351,3 +353,56 @@ def test_a_task_calls_an_mcp_server_over_streamable_http(deployment):
     assert f"words: {len(PLAN.split())}" in text, text
     calls = [json.loads(r) for r in (d.dir / "mcp.log").read_text().splitlines()]
     assert [(c["transport"], len(c["key"])) for c in calls] == [("http", 64)], calls
+
+
+def _prompt(d, sid, starts):
+    return until(lambda: next((p for p in d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
+                               if p["status"] != "resolved" and p["question"].startswith(starts)), None),
+                 what=f"a prompt {starts!r}")
+
+
+@pytest.mark.mcp("oauth")
+def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_committed(deployment):
+    """C4 OAuth (mcp-oauth.md, approved 2026-12-14). The MCP server needs OAuth: Auth answers the
+    consent URL; the Agent asks the user (Interaction); the user follows it and the authorization
+    server redirects to the gateway, which exchanges the code into the vault; the user answers
+    'done'; the call runs with the user's token. No code, verifier or token is anywhere in the
+    recorded history, the committed states or the logs."""
+    d = deployment
+    sid = d.session(ALICE)
+    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    assert status == 202
+    ask = _prompt(d, sid, "Authorize access to mcp")
+    url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
+    r = httpx.get(url, follow_redirects=True, timeout=10)  # the user's browser: consent, then the callback
+    assert r.status_code == 200 and "authorized" in r.text, r.text
+    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "done"})[0] == 202
+    summarize = _prompt(d, sid, "Summarize")
+    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})[0] == 202
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert f"words: {len(PLAN.split())}" in text, text
+    calls = [json.loads(x) for x in (d.dir / "mcp.log").read_text().splitlines()]
+    assert len(calls) == 1 and calls[0]["transport"] == "http"
+    issued = json.loads((d.dir / "oauth-issued.json").read_text())
+    assert len(issued) >= 3  # the code, an access token, a refresh token
+    vault = [json.loads(p.read_text()) for p in (d.dir / "vault" / "oauth").rglob("*.json")]
+    verifiers = [v.get("verifier") for v in vault]
+    assert secret_leaks(d, issued + verifiers) == []
+    state = re.search(r"state=([^&]+)", url).group(1)  # the CSRF nonce, in the consent URL by design:
+    assert secret_leaks(d, [state]) != []  # the scan does see inside the recorded payloads
+    assert all(p.stat().st_mode & 0o077 == 0 for p in (d.dir / "vault" / "oauth").rglob("*.json"))  # owner-only
+
+
+@pytest.mark.mcp("oauth")
+def test_refusing_the_authorization_refuses_the_call(deployment):
+    d = deployment
+    sid = d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    ask = _prompt(d, sid, "Authorize access to mcp")
+    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "no"})[0] == 202
+    summarize = _prompt(d, sid, "Summarize")
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert "| ? |" in text or "words: ?" in text or "not_authorized" in text, text  # no word statistics
+    assert not (d.dir / "mcp.log").exists()  # the tool never ran

@@ -225,6 +225,8 @@ def wanted(s: Any) -> list[tuple[str, str]]:
     if fin(s, "list"):
         out += [(n, n) for n in harness.mcp_services(s) if f"mcp:{n}" not in s.boot]
     out += [(i["service"], i["service"]) for i in s.invocations.values() if i["st"] == "pending"]
+    if any(i["st"] == "cred" and "authorize" in i for i in s.invocations.values()):  # the user, to consent
+        out.append(("ui", "ui"))
     agents = harness.agents_provider(s)
     if agents is not None and any(x["st"] == "due" for x in s.subagents.values()):
         out.append((agents, agents))
@@ -590,6 +592,9 @@ def sendable(g: Any) -> str | None:
                      and (not v["mcp"] or v["service"] in s.creds or held(g, "auth") is None))
 
 
+AUTH_TRIES = 2  # authorization rounds a call waits through before it is refused not_authorized
+
+
 def needs_credential(g: Any) -> str | None:
     s = g.state
     return first_inv(g, lambda v: v["st"] == "pending" and v["mcp"] and v["service"] not in s.creds
@@ -618,19 +623,57 @@ class Invocation(Fragment):
         Caller.send(tx, held(tx, "auth"), {"op": "acquireCredential", "resource": svc}, "tool.credential", res=svc)
 
     @handle(P.Reply, when=Caller.replies("tool.credential"),
-            moves={"invocations": [("cred", "pending"), ("cred", ABSENT)], "events": EV})
+            moves={"invocations": [("cred", "pending"), ("cred", ABSENT), ("cred", "cred")], "events": EV})
     def credential(self, c: Any, m: P.Reply) -> None:
+        """A credential reference, or (an OAuth resource without the principal's consent yet) the
+        URL the user must open: then the user is asked (``ask_authorization``), and the credential
+        asked for again after the answer (mcp-oauth.md). Two refused rounds end the call."""
         s, call = c.state, Caller.take(c, m)
-        cred = (m.out.get("ok") or {}).get("cred") if P.outcome(m.out) == "ok" else None
+        ok = (m.out.get("ok") or {}) if P.outcome(m.out) == "ok" else {}
+        cred, url = ok.get("cred"), ok.get("authorize")
         if cred is not None:
             s.creds[call["res"]] = cred
         for i, v in list(s.invocations.items()):
             if v["st"] == "cred" and v["service"] == call["res"]:
                 if cred is not None:
                     v["st"] = "pending"
+                elif isinstance(url, str) and v.get("auth_tries", 0) < AUTH_TRIES:  # asked by ask_authorization
+                    v["authorize"] = url
                 else:
                     del s.invocations[i]
-                    result(s, v["cid"], m.out)
+                    result(s, v["cid"], P.refused("not_authorized") if url else m.out)
+
+    @transition(moves={"invocations": [("cred", "cred"), ("cred", ABSENT)], "events": EV},
+                when=lambda g: (held(g, "ui") is not None or "ui" in g.state.missing)
+                and first_inv(g, lambda v: v["st"] == "cred" and "authorize" in v and not v.get("asked")) is not None)
+    def ask_authorization(self, tx: Any) -> None:
+        """The user is asked to authorize: the question carries the URL (consent through
+        Interaction; the Agent never opens it, and the token never comes here)."""
+        s = tx.state
+        i = first_inv(tx, lambda v: v["st"] == "cred" and "authorize" in v and not v.get("asked"))
+        v = s.invocations[i]
+        if held(tx, "ui") is None:  # the registry has no ui: nobody to ask
+            del s.invocations[i]
+            return result(s, v["cid"], P.refused("not_authorized"))
+        v["asked"] = True
+        q = f"Authorize access to {v['service']}: open {v['authorize']} and answer 'done' (or 'no' to refuse)."
+        Caller.send(tx, held(tx, "ui"), {"op": "ask", "question": q}, "tool.authorize", inv=i)
+
+    @handle(P.Reply, when=Caller.replies("tool.authorize"),
+            moves={"invocations": [("cred", "pending"), ("cred", ABSENT)], "events": EV})
+    def authorized(self, c: Any, m: P.Reply) -> None:
+        """The user's answer: asked for the credential again, unless they refused."""
+        s, call = c.state, Caller.take(c, m)
+        v = s.invocations.get(call["inv"])
+        if v is None or v["st"] != "cred":
+            return
+        answer = str(((m.out.get("ok") or {}) if P.outcome(m.out) == "ok" else {}).get("answer", "")).strip().lower()
+        if P.outcome(m.out) != "ok" or answer in ("no", "n", "refuse", "cancel"):
+            del s.invocations[call["inv"]]
+            return result(s, v["cid"], P.refused("not_authorized"))
+        v["st"], v["auth_tries"] = "pending", v.get("auth_tries", 0) + 1
+        v.pop("authorize", None)
+        v.pop("asked", None)
 
     @transition(moves={"invocations": [("pending", "sent")]}, when=lambda g: sendable(g) is not None)
     def send_call(self, tx: Any) -> None:
@@ -653,6 +696,8 @@ class Invocation(Fragment):
             out = P.ok({"names": [n for n in names if isinstance(n, str) and inv["filter"] in n.lower()][:50]
                         if isinstance(names, list) else []})
         result(s, inv["cid"], out)
+        if inv["mcp"] and m.out == P.refused("unauthorized"):  # revoked or expired: asked again next time
+            s.creds.pop(inv["service"], None)
         if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped
             s.uncertain.append({"service": inv["service"], "reported": False,
                                 "digest": harness.digest(json.dumps([inv["service"], inv["req"]], sort_keys=True)),

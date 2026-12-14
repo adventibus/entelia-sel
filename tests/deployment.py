@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import json
 import os
 import shutil
@@ -215,6 +216,58 @@ def configure(server: Any, admin_token: str, plan: list[dict], timeout: float = 
     return got
 
 
+def _texts(value: Any) -> Any:
+    """Every string in ``value``, and what base64 or JSON strings decode to, recursively."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k)
+            yield from _texts(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _texts(v)
+    elif isinstance(value, str):
+        yield value
+        if len(value) >= 8 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", value):
+            try:  # payloads are CBOR: text strings are contiguous bytes, so the bytes are searched as such
+                raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_" if "-" in value or "_" in value else None)
+                text = raw.decode("latin-1")
+            except ValueError:
+                text = None
+            if text:
+                yield text
+                try:
+                    yield from _texts(json.loads(text))
+                except ValueError:
+                    pass
+
+
+def secret_leaks(dep: Any, secrets_: list[str]) -> list[str]:
+    """Where any of ``secrets_`` appears (each must be ASCII, as tokens are): the recorded history (every input, message and state the
+    Engine saw, payloads decoded), the committed states, and every log of the deployment."""
+    found = []
+    wanted = [x for x in secrets_ if x]
+    recorded = dep.server.dir / "recorded.jsonl"
+    for n, line in enumerate(recorded.read_text().splitlines() if recorded.exists() else []):
+        try:
+            texts = list(_texts(json.loads(line)))
+        except ValueError:
+            texts = [line]
+        found += [f"recorded.jsonl:{n}" for x in wanted if any(x in t for t in texts)]
+    states = json.dumps(dep.states(), default=str)
+    found += ["states" for x in wanted if x in states or any(x in t for t in _texts(json.loads(states)))]
+    for log in [*dep.dir.glob("*.log"), *dep.server.dir.glob("*.log"), *dep.server.dir.glob("*.err")]:
+        text = log.read_text(errors="replace")
+        found += [log.name for x in wanted if x in text]
+    return sorted(set(found))
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def _listening(port: int) -> bool:
     import socket
     with socket.socket() as sock:
@@ -249,15 +302,21 @@ def deployment(request, start_server, tmp_path: Path):
     if (m := request.node.get_closest_marker("sandbox")) is not None:
         spec["sandbox_driver"] = m.args[0]
     mcp_tools: dict = {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
-    mcp_proc = None
-    if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] == "http":
+    mcp_proc, oauth = None, {}
+    gateway_port = _free_port()  # known before the Workers' configuration: the OAuth redirect names it
+    if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] in ("http", "oauth"):
         import socket
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        mcp_proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(d / "secrets.json"), str(port)],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        flags = ["--oauth", *(["--expires", str(m.kwargs["expires"])] if "expires" in m.kwargs else [])] \
+            if m.args[0] == "oauth" else []
+        mcp_proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(d / "secrets.json"), str(port),
+                                     *flags], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         mcp_tools = {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}
+        if m.args[0] == "oauth":
+            oauth = {"mcp": {"resource_url": mcp_tools["url"], "client_id": "entelia-test",
+                             "redirect_uri": f"http://127.0.0.1:{gateway_port}/v1/oauth/callback"}}
         until(lambda: _listening(port), 30, "the MCP HTTP server")
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
@@ -267,7 +326,7 @@ def deployment(request, start_server, tmp_path: Path):
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
         **storage,
-        "mcp_servers": {"tools": mcp_tools},
+        "mcp_servers": {"tools": mcp_tools}, "oauth": oauth,
         "model_scripts": ["fixtures.model_scripts"],
         "model_drivers": {"scripted": "fixtures.backends:HeldModel"},
         "model_services": {"inference-a": {"endpoint": inference["inference-a"][1]},
@@ -275,9 +334,10 @@ def deployment(request, start_server, tmp_path: Path):
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes")}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
-                  "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
+                  "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json"),
+                  "vault_dir": str(d / "vault"), "oauth": oauth, "resource_secrets_file": str(d / "secrets.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
-    http = gw.server()
+    http = gw.server(port=gateway_port)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))

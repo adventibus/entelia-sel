@@ -1,6 +1,6 @@
 # MCP OAuth (production.md C4): proposal
 
-Status: **proposal; needs a decision** (a security trade-off, implementation-directive.md). No
+Status: **approved 2026-12-14**: the code exchange outside committed state; configured OAuth clients first, dynamic registration only by a server's opt-in. No
 Formal change and no Engine primitive.
 
 ## 1. The requirement
@@ -60,3 +60,34 @@ client_secret_secret}`).
 - **Token expiry and revocation:** an expired token is refreshed without a prompt, and a revoked one
   leads to a new prompt.
 - **Isolation between principals:** one principal's token is never used for another's call.
+
+## 5. Implementation (2026-12-14)
+
+**Where each piece is:**
+
+- `entelia_std.oauth`: discovery, PKCE, the configured client, opt-in registration, `complete`,
+  refresh and forget. Files in the vault are written owner-only.
+- The vault's `issue` and `resolve`: a reference resolves to its own principal's token.
+- Auth answers `ok({authorize: url})`.
+- The Agent:
+  - waits in `cred`, looks up `ui` on demand and asks the user (`tool.authorize`);
+  - asks Auth again after the answer;
+  - refuses the call `not_authorized` on "no", after two rounds, or when there is no `ui`;
+  - forgets a credential that MCP answered `unauthorized`.
+- The gateway: `GET /v1/oauth/callback`.
+
+**Tests:**
+
+- `test_oauth.py`, against a running authorization server: PKCE, the one-use state, refresh on
+  expiry, revocation leading to a new consent, one principal's token never another's, registration
+  opt-in, a forged or stale callback.
+- `test_e2e.py`: the whole flow in a deployment, oracle-checked.
+- **The secret scan** decodes the CBOR payloads of the recorded history, the states and every log.
+  It finds no code, token or verifier. A positive control checks it does find the `state` nonce,
+  which is in the consent URL by design: a CSRF binding, not a credential.
+
+**Not yet:**
+
+- the authorization server is the tests' own RFC-conformant one, not an external IdP;
+- revocation at the server's revocation endpoint (RFC 7009);
+- persistent MCP sessions.
