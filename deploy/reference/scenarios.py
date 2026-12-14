@@ -99,7 +99,7 @@ class Client:
 
     def transcript(self, user: str, sid: str, conv: str) -> list[dict]:
         from entelia_agent.harness import transcript
-        home = f"/users/{user}/.entelia/conversations/{conv}/transcript"
+        home = f"/users/{user}/.entelia/conversations/{sid}/{conv}/transcript"
         names = self.file(user, sid, f"ls-{conv}-{time.monotonic_ns()}", action="list", path=home)["ok"]["names"]
         files = {n: self.file(user, sid, f"rd-{conv}-{i}-{time.monotonic_ns()}", action="read", path=f"{home}/{n}")["ok"]["text"]
                  for i, n in enumerate(names)}
@@ -232,7 +232,8 @@ def s8_s9_killed_during_execution(c: Client, ctx: dict) -> str:
             time.sleep(0.2)
     threading.Thread(target=watch, daemon=True).start()
     c.until(lambda: seen, 180, "the command under way")
-    killed = ["worker-agent", "worker-sandbox", "entelia-ref-worker-model", "minio"]
+    killed = [n for n in ("worker-agent", "worker-sandbox", f"entelia-{c.d.get('name', 'ref')}-worker-model", "minio")
+              if n in ref.procs or n in ref.containers]  # MinIO when the storage is S3
     for n in killed:
         ref.kill(n)
     time.sleep(2)

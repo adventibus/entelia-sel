@@ -1,0 +1,41 @@
+# The reference deployment, second backend combination: the users' storage a local directory,
+# the container Sandbox, another model family. Otherwise as reference.yaml.
+name: ref2
+# `python deploy/reference/launch.py up deploy/reference/reference-2.yaml`; it can run beside the
+# first (its own ports, directory and container names).
+dir: ../../../.reference-2           # the deployment's state: store, tokens, logs (relative to this file)
+engine: ../../../entelia/target/debug/entelia-server
+artifacts: ../../../.artifacts       # scripts/artifacts.py all + add examples/acme-pdf
+definition: ../../definitions/standard-agent-system.yaml
+spec: {model: qwen/qwen3-235b-a22b-2507, storage_driver: filesystem, sandbox_driver: container}
+storage: filesystem
+patch:                               # the operator's changes to the definition, by path
+  - path: services.model.init
+    value: {model: qwen/qwen3-235b-a22b-2507, target: {driver: openai-compatible, service: openrouter}}
+  - path: services.docs                # the independent package (examples/acme-pdf), granted to sessions
+    value: {type: acme.pdf, init: {}, description: {kind: pdf}}
+  - path: services.sessions.init.grants.docs
+    value: "$grant:docs"
+  - path: services.sessions.init.services
+    append: true
+    value: {name: docs, kind: shared, grant: docs}
+  - path: services.sessions.init.descriptions.docs
+    value: {kind: pdf}
+ports: {engine: 8711, gateway: 8712, minio: 8713, keycloak: 8714}
+minio: ../../../.tools/bin/minio
+keycloak: {image: "quay.io/keycloak/keycloak:26.4", realm: keycloak-realm.json}
+secrets:                             # name in the store ← environment variable
+  openrouter: OPENROUTER_KEY
+worker:                              # merged into every Worker's configuration
+  lease_ms: 3000
+  model_services: {openrouter: {endpoint: "https://openrouter.ai/api/v1", secret: openrouter}}
+pools:                               # one Worker per artifact environment; container: another host
+  - {env: control}
+  - {env: agent}
+  - {env: interaction}
+  - {env: model, container: true}
+  - {env: workspace}
+  - {env: sandbox}
+  - {env: mcp}
+  - {env: auth}
+  - {env: acme-pdf}

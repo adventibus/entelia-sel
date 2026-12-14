@@ -60,6 +60,7 @@ class Reference:
         self.dir = self.path(self.c["dir"])
         self.artifacts = self.path(self.c["artifacts"])
         self.ports = self.c["ports"]
+        self.name = str(self.c.get("name", "ref"))  # container names: entelia-<name>-…
         self.procs: dict[str, int] = {}
         self.how: dict[str, dict] = {}  # how each process was started, to start it again (no secret values)
         self.containers: list[str] = []
@@ -145,7 +146,7 @@ class Reference:
 
     def keycloak(self) -> str:
         kc = self.c["keycloak"]
-        self.docker("entelia-ref-keycloak", [
+        self.docker(f"entelia-{self.name}-keycloak", [
             "-p", f"127.0.0.1:{self.ports['keycloak']}:8080", "-e", "KC_BOOTSTRAP_ADMIN_USERNAME=admin",
             "-e", "KC_BOOTSTRAP_ADMIN_PASSWORD=" + rnd.token_hex(8),
             "-v", f"{self.path(kc['realm'])}:/opt/keycloak/data/import/realm.json:ro",
@@ -186,7 +187,7 @@ class Reference:
             "assertion_key_file": str(self.dir / "assertion.key"), "policy": self.c.get("policy", POLICY),
             "vault_dir": str(self.dir / "vault"), "resource_secrets_file": str(secrets_file),
             "exposure_token_file": str(self.dir / "engine" / "exposure.token"),
-            "s3": s3, "mcp_servers": mcp, "sandbox_root": str(self.dir / "sandboxes"),
+            **s3, "mcp_servers": mcp, "sandbox_root": str(self.dir / "sandboxes"),
             "stream_url": f"http://127.0.0.1:{self.ports['gateway']}",
             "package_lock": str(self.dir / "lock.json"),
             **(self.c.get("worker") or {})}
@@ -234,7 +235,7 @@ class Reference:
         c = json.loads(cfg.read_text())
         c["stream_url"] = f"http://host.docker.internal:{self.ports['gateway']}"
         Path(f"{cfg}.container").write_text(json.dumps(c))
-        self.docker(f"entelia-ref-worker-{name}", [
+        self.docker(f"entelia-{self.name}-worker-{name}", [
             "--add-host", "host.docker.internal:host-gateway",
             "-v", f"{a}:{a}:ro", "-v", f"{self.dir}:{self.dir}",
             "-e", f"ENTELIA_CATALOG={env['ENTELIA_CATALOG']}",
@@ -290,7 +291,11 @@ class Reference:
         shutil.copy(self.artifacts / "lock.json", self.dir / "lock.json")  # the operator's, exported again after the bootstrap
         secrets_file = self.secrets()
         s = json.loads(secrets_file.read_text())
-        s3 = self.minio(s)
+        if self.c.get("storage", "s3") == "s3":  # MinIO: the users' storage on S3
+            s3 = {"s3": self.minio(s)}
+        else:  # a local filesystem: the users' storage a directory of the deployment
+            (self.dir / "ws" / "users").mkdir(parents=True)
+            s3 = {"storage": {"users": str(self.dir / "ws")}}
         issuer = self.keycloak()
         engine = self.engine()
         mcp = self.mcp(secrets_file)
@@ -300,7 +305,7 @@ class Reference:
         self.bootstrap(engine)
         (self.dir / "deployment.json").write_text(json.dumps({
             "engine": engine, "gateway": gateway, "admin_token_file": str(self.dir / "admin.token"),
-            "issuer": issuer, "client_id": "entelia-gateway", "minio": s3["users"]["endpoint"],
+            "issuer": issuer, "client_id": "entelia-gateway", "storage": self.c.get("storage", "s3"), "name": self.name,
             "pools": [p["env"] for p in self.c["pools"]], "config": str(self.config)}, indent=1))
         print(json.dumps({"gateway": gateway, "engine": engine, "issuer": issuer}))
 

@@ -400,7 +400,7 @@ declared and checked; the base graph is checked as a projection at every rule (P
 `close {conversation}` and `end`, each a keyed request (I0–I4 unchanged; the delegable scope adds
 `open`, `message`, `stop`, `close`). A conversation's id is its `open` request's key.
 `conversations[cid].status`: `ABSENT → open → closing → closed`. `open` derives the scoped ends and
-spawns the Agent with `home = <target home>/conversations/<cid>` (the target's `{principal}` filled
+spawns the Agent with `home = <target home>/conversations/<session>/<cid>` (the target's `{principal}` filled
 in by the Session Provider), `descs`, `once = false`; it is answered `ok {conversation}`.
 `message`, `stop` and `close` are relayed to that Agent (`relay`) and answered with its answer.
 `task` is a one-shot conversation (`once = true`). `end` closes every open conversation, then

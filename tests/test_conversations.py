@@ -73,7 +73,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     assert u["conversations"]["c1"]["status"] == "closed" and u["spawned"] == []  # its channel closed
 
     # the transcript, one file per event, in Alice's workspace
-    root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / "c1" / "transcript"
+    root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / sid / "c1" / "transcript"
     events = harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
     assert [e["text"] for e in events if e["kind"] == "user"] == ["hello", f"read {PLAN}", "again", "still", "slow", "after"]
 
@@ -172,7 +172,7 @@ def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
     assert out == "Plan: ship the standard library", out
     assert post(d, sid, "m2", op="message", conversation="c1", text="hello")["ok"]["text"].startswith("echo: hello")
     s3 = S3Storage({"s3": d.storage["s3"]})
-    root = "/users/alice/.entelia/conversations/c1/transcript"
+    root = f"/users/alice/.entelia/conversations/{sid}/c1/transcript"
     until(lambda: len(s3.list("users", "/", root)) >= 4, 30, "the transcript archived in the bucket")
     events = harness.transcript({n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)})
     assert [e["text"] for e in events if e["kind"] == "user"] == [f"read {PLAN}", "hello"]

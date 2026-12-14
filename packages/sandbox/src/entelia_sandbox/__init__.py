@@ -173,7 +173,8 @@ class Sandbox(ToolService):
         if where is not None:  # a directory of the bound scope
             where = S.norm(where)
             if attached is None or where is None or not S.within(where, attached["prefix"]):
-                return P.refused("out_of_scope")
+                # the scope named: the caller's own, and what the model needs to correct the call
+                return P.refused(f"out_of_scope: dir must be within {attached['prefix']}" if attached else "out_of_scope")
             rel = where[len(attached["prefix"]):].strip("/")
         rt, rid = resolve(s.driver), s.runtime["id"]
         op = job["req"]["op"]

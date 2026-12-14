@@ -43,8 +43,8 @@ def post(d, sid: str, key: str, **body) -> dict:
 
 
 def transcript(d) -> list[dict]:
-    root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / "c1" / "transcript"
-    return harness.transcript({f.name: f.read_text() for f in root.glob("*.json")}) if root.exists() else []
+    roots = list((d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations").glob("*/c1/transcript"))
+    return harness.transcript({f.name: f.read_text() for f in roots[0].glob("*.json")}) if roots else []  # one session
 
 
 @pytest.mark.definition(real_model, {})

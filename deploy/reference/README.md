@@ -15,6 +15,16 @@ backends:
 | Sandbox | bubblewrap, with the session's scoped Workspace |
 | Package | `acme/pdf`, an independent package |
 
+Two backend combinations, each its own configuration (ports, directory, container names), so both
+can run at once:
+
+| | `reference.yaml` | `reference-2.yaml` |
+|---|---|---|
+| storage | MinIO (S3) | a local directory |
+| Sandbox | bubblewrap | containers (`alpine:3`, docker) |
+| model | `openai/gpt-oss-20b` | `qwen/qwen3-235b-a22b-2507` |
+| identity, MCP, package, Worker in a container | the same | the same |
+
 ```sh
 python scripts/artifacts.py all ../.artifacts && python scripts/artifacts.py add ../.artifacts examples/acme-pdf
 OPENROUTER_KEY=… python deploy/reference/launch.py up deploy/reference/reference.yaml
@@ -49,6 +59,4 @@ between tools (base64 into `docs__text`), up to three attempts are made and coun
 scenarios must run on a deployment as built: s11 refuses one already upgraded.
 
 **Not yet.** Workers on another machine: the container is another network host on the same
-machine. Backend combinations other than this one (local filesystem storage; the process or
-container Sandbox; another model). The security, performance, failure-injection and backup
-sections of E.
+machine. The security, performance, failure-injection and backup sections of E.

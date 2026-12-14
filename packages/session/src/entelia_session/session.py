@@ -636,11 +636,12 @@ class UserSession(Standard):
     @staticmethod
     def agent_init(s: Any, key: str, op: str) -> dict:
         """The target's initialization: the configured fields; for an Agent (a type taking
-        ``home``), its conversation's archive under the configured ``home``, the scoped services'
+        ``home``), its conversation's archive under the configured ``home`` (by session, then
+        conversation: two sessions of one principal may use the same key), the scoped services'
         descriptions, and ``once`` for a one-shot task."""
         given = dict(s.target.get("init") or {})
         if "home" in given:
-            given["home"] = f"{given['home'].rstrip('/')}/conversations/{key}"
+            given["home"] = f"{given['home'].rstrip('/')}/conversations/{s.session}/{key}"
             given["descs"] = dict(s.descs)
             given["once"] = op == "task"
             given["stream"] = f"stream:{s.session}"  # entelia_std.stream: the session's, not a secret

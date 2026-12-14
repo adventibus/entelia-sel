@@ -49,9 +49,9 @@ def test_a_run_stays_within_the_bound_scope():
     s = SandboxState(ws=WS)
     job = {"via": VIA.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"], "dir": "/users/bob"},
            "attached": {"resource": "x", "prefix": "/users/alice", "mode": "rw"}}
-    assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
+    assert Sandbox().invoke(s, job) == {"refused": "out_of_scope: dir must be within /users/alice"}
     job["req"]["dir"] = "/users/alice/../bob"
-    assert Sandbox().invoke(s, job) == {"refused": "out_of_scope"}
+    assert Sandbox().invoke(s, job) == {"refused": "out_of_scope: dir must be within /users/alice"}
 
 
 def test_an_empty_dir_is_no_directory_given(monkeypatch):

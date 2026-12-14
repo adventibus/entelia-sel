@@ -202,8 +202,8 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
 
 def transcript(d, principal: str, conversation: str) -> list[dict]:
     """A conversation's archived transcript (docs/spec/agent.md §5.4), from the storage backend."""
-    root = d.dir / "ws" / "users" / principal / ".entelia" / "conversations" / conversation / "transcript"
-    return harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
+    [root] = (d.dir / "ws" / "users" / principal / ".entelia" / "conversations").glob(f"*/{conversation}/transcript")
+    return harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})  # the test's one session
 
 
 def test_restore_shows_the_retained_state(deployment):

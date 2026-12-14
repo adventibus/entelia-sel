@@ -70,7 +70,8 @@ is), so text or data is bounded to 1 MiB characters per request. The contract ch
 dispatched `file` request is one call, the admitted one, through that end.
 
 **History.** A conversation's history is the transcript its Agent archives in the principal's own
-workspace, `<home>/conversations/<c>/transcript/<seq>-<digest>.json` (`agent.md`; a hash chain,
+workspace, `<home>/conversations/<session>/<c>/transcript/<seq>-<digest>.json` (by session: two
+sessions may name a conversation alike; `agent.md`; a hash chain,
 `entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
 `U`'s settled request records are not a history: T0′ may drop them.
 
