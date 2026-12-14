@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 
+import pytest
 from fixtures.pdf import document
 
 ALICE, BOB = "tok-alice", "tok-bob"
@@ -46,3 +47,28 @@ def test_another_user_cannot_reach_a_sessions_files(deployment):
     assert status == 404  # not bob's session: the gateway does not submit it
     bobs = d.session(BOB)
     assert file(d, BOB, bobs, "x2", action="read", path="/users/alice/notes/plan.md") == {"refused": "out_of_scope"}
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_conversations_history_is_its_archived_transcript_read_through_the_api(deployment):
+    """History (production.md D): each Agent archives its conversation, a hash chain of events, in
+    the principal's own workspace (``<home>/conversations/<c>/transcript``). It is durable where
+    ``U``'s settled request records are not (T0′ drops them), and the user reads it with ``file``."""
+    import json
+
+    from entelia_agent.harness import transcript
+    d = deployment
+    sid = d.session(ALICE)
+    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+                             d.done(ALICE, sid, key)["result"])[1]
+    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    said = [post(f"m{i}", op="message", conversation="c1", text=t)["ok"]["text"] for i, t in enumerate(["hello", "again"])]
+    assert post("x", op="close", conversation="c1") is not None
+    home = "/users/alice/.entelia/conversations/c1/transcript"
+    names = file(d, ALICE, sid, "h0", action="list", path=home)["ok"]["names"]
+    files = {n: file(d, ALICE, sid, f"h{i + 1}", action="read", path=f"{home}/{n}")["ok"]["text"] for i, n in enumerate(names)}
+    events = transcript(files)
+    users = [e["text"] for e in events if e["kind"] == "user"]
+    answers = [e["text"] for e in events if e["kind"] == "answer"]
+    assert users == ["hello", "again"] and answers == said, events
+    assert all("prev" in json.loads(t) for t in files.values())  # the hash chain

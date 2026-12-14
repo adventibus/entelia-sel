@@ -69,6 +69,11 @@ base64`, `data` carries any bytes. The answer is committed in the request's reco
 is), so text or data is bounded to 1 MiB characters per request. The contract checks verify that a
 dispatched `file` request is one call, the admitted one, through that end.
 
+**History.** A conversation's history is the transcript its Agent archives in the principal's own
+workspace, `<home>/conversations/<c>/transcript/<seq>-<digest>.json` (`agent.md`; a hash chain,
+`entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
+`U`'s settled request records are not a history: T0′ may drop them.
+
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,
 or after a restore). No status promises that a reply will come (no liveness). Every status is
