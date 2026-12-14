@@ -1,0 +1,317 @@
+"""The reference deployment (production.md E): the standard system built from a minimal M0 on
+independent processes, with real backends and one Worker pool in a container.
+
+    python deploy/reference/launch.py up   deploy/reference/reference.yaml
+    python deploy/reference/launch.py down deploy/reference/reference.yaml
+
+``up`` starts, in order:
+1. MinIO (a process) and Keycloak (a container, the realm imported).
+2. The engine, initialized from ``M0`` (``entelia_core.bootstrap.m0``).
+3. The gateway, with OIDC from Keycloak.
+4. The MCP server over Streamable HTTP (the official SDK's).
+5. One Worker per pool, each from its artifact environment; a ``container`` pool runs in a container,
+   installed there from its hashed lockfile.
+6. The bootstrap: the definition compiled and run by the Configurator, with the package lock.
+
+It writes ``<dir>/deployment.json``: the URLs, the admin token's file, Keycloak's issuer. Secrets
+are read from the environment (``secrets``) or generated (the MCP server's, the stream key). They
+are written owner-only into the secrets file, never into the configuration. ``down`` stops what
+``up`` recorded, by process id and container name.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets as rnd
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import yaml
+
+SEL = Path(__file__).resolve().parents[2]
+
+
+def until(test, timeout: float, what: str):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            v = test()
+        except (httpx.HTTPError, OSError):
+            v = None
+        if v:
+            return v
+        if time.monotonic() > deadline:
+            raise SystemExit(f"timed out: {what}")
+        time.sleep(0.5)
+
+
+class Reference:
+    def __init__(self, path: Path) -> None:
+        self.base = path.parent.resolve()
+        self.c = yaml.safe_load(path.read_text())
+        self.dir = self.path(self.c["dir"])
+        self.artifacts = self.path(self.c["artifacts"])
+        self.ports = self.c["ports"]
+        self.procs: dict[str, int] = {}
+        self.containers: list[str] = []
+
+    def path(self, p: str) -> Path:
+        return (self.base / p).resolve()
+
+    def record(self) -> None:
+        (self.dir / "pids.json").write_text(json.dumps({"procs": self.procs, "containers": self.containers}))
+
+    def spawn(self, name: str, argv: list[str], env: dict | None = None, cwd: Path | None = None) -> None:
+        log = open(self.dir / "logs" / f"{name}.log", "ab")
+        p = subprocess.Popen(argv, stdout=log, stderr=log, env=env, cwd=cwd, start_new_session=True)
+        self.procs[name] = p.pid
+        self.record()
+
+    def docker(self, name: str, args: list[str]) -> None:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "run", "-d", "--name", name, *args], check=True, capture_output=True)
+        self.containers.append(name)
+        self.record()
+
+    # ---- the steps ----------------------------------------------------------------------------
+
+    def secrets(self) -> Path:
+        values = {name: os.environ[var] for name, var in (self.c.get("secrets") or {}).items() if os.environ.get(var)}
+        missing = [var for name, var in (self.c.get("secrets") or {}).items() if not os.environ.get(var)]
+        if missing:
+            raise SystemExit(f"missing in the environment: {missing}")
+        values |= {"mcp": rnd.token_hex(16), "stream_key": rnd.token_hex(16),
+                   "minio-user": "entelia" + rnd.token_hex(4), "minio-password": rnd.token_hex(16)}
+        f = self.dir / "secrets.json"
+        f.touch(mode=0o600)
+        f.write_text(json.dumps(values))
+        return f
+
+    def minio(self, s: dict) -> dict:
+        data = self.dir / "minio"
+        data.mkdir(exist_ok=True)
+        env = {**os.environ, "MINIO_ROOT_USER": s["minio-user"], "MINIO_ROOT_PASSWORD": s["minio-password"]}
+        self.spawn("minio", [str(self.path(self.c["minio"])), "server", str(data), "--address",
+                             f"127.0.0.1:{self.ports['minio']}", "--console-address", "127.0.0.1:0"], env)
+        url = f"http://127.0.0.1:{self.ports['minio']}"
+        until(lambda: httpx.get(f"{url}/minio/health/ready").status_code == 200, 60, "MinIO")
+        import boto3
+        s3 = boto3.client("s3", endpoint_url=url, aws_access_key_id=s["minio-user"], aws_secret_access_key=s["minio-password"],
+                          region_name="us-east-1")
+        if "users" not in [b["Name"] for b in s3.list_buckets().get("Buckets", [])]:
+            s3.create_bucket(Bucket="users")
+        return {"users": {"endpoint": url, "bucket": "users", "root": "", "access_key_env": "ENTELIA_S3_KEY",
+                          "secret_key_env": "ENTELIA_S3_SECRET"}}
+
+    def keycloak(self) -> str:
+        kc = self.c["keycloak"]
+        self.docker("entelia-ref-keycloak", [
+            "-p", f"127.0.0.1:{self.ports['keycloak']}:8080", "-e", "KC_BOOTSTRAP_ADMIN_USERNAME=admin",
+            "-e", "KC_BOOTSTRAP_ADMIN_PASSWORD=" + rnd.token_hex(8),
+            "-v", f"{self.path(kc['realm'])}:/opt/keycloak/data/import/realm.json:ro",
+            kc["image"], "start-dev", "--import-realm"])
+        issuer = f"http://127.0.0.1:{self.ports['keycloak']}/realms/entelia"
+        until(lambda: httpx.get(f"{issuer}/.well-known/openid-configuration").status_code == 200, 240, "Keycloak")
+        return issuer
+
+    def engine(self) -> str:
+        from entelia_core.bootstrap import m0
+        e = self.dir / "engine"
+        (e / "aliases").mkdir(parents=True, exist_ok=True)
+        (e / "server.toml").write_text("\n".join([
+            "[store]", 'path = "state.db"', "[server]", f'listen = "0.0.0.0:{self.ports["engine"]}"',
+            'exposure_token_file = "exposure.token"', "[log]", 'level = "info"', 'format = "text"',
+            "[lease]", "reaper_interval_ms = 500", ""]))
+        (e / "m0.json").write_text(json.dumps(m0()))
+        binary = str(self.path(self.c["engine"]))
+        subprocess.run([binary, "init", "--initial", "m0.json", "--config", "server.toml"], cwd=e, check=True,
+                       capture_output=True)
+        self.spawn("engine", [binary, "serve", "--config", "server.toml"], cwd=e)
+        url = f"http://127.0.0.1:{self.ports['engine']}"
+        until(lambda: (e / "admin.token").exists() and (e / "worker.token").exists(), 60, "the engine's tokens")
+        token = (e / "admin.token").read_text().strip()
+        until(lambda: httpx.get(f"{url}/v1/admin/executors", headers={"Authorization": f"Bearer {token}"}).status_code < 500,
+              60, "the engine")
+        return url
+
+    def mcp(self, secrets_file: Path) -> dict:
+        port = rnd.randbelow(10000) + 40000
+        py = self.artifacts / "envs" / "mcp" / "bin" / "python"
+        self.spawn("mcp-http", [sys.executable, str(SEL / "tests" / "mcp_http_server.py"), str(secrets_file), str(port)])
+        del py
+        until(lambda: httpx.post(f"http://127.0.0.1:{port}/mcp", json={}).status_code in (400, 401, 404, 405, 406), 60,
+              "the MCP server")
+        return {"tools": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
+
+    def worker_config(self, secrets_file: Path, s3: dict, mcp: dict, issuer: str) -> Path:
+        cfg = {
+            "assertion_key_file": str(self.dir / "assertion.key"), "policy": self.c.get("policy", POLICY),
+            "vault_dir": str(self.dir / "vault"), "resource_secrets_file": str(secrets_file),
+            "exposure_token_file": str(self.dir / "engine" / "exposure.token"),
+            "s3": s3, "mcp_servers": mcp, "sandbox_root": str(self.dir / "sandboxes"),
+            "stream_url": f"http://127.0.0.1:{self.ports['gateway']}",
+            "package_lock": str(self.dir / "lock.json"),
+            **(self.c.get("worker") or {})}
+        f = self.dir / "worker.json"
+        f.write_text(json.dumps(cfg))
+        return f
+
+    def gateway(self, secrets_file: Path, issuer: str) -> str:
+        cfg = {"engine": f"http://127.0.0.1:{self.ports['engine']}", "alias_dir": str(self.dir / "engine" / "aliases"),
+               "policy": self.c.get("policy", POLICY), "assertion_key_file": str(self.dir / "assertion.key"),
+               "oidc": {"issuer": issuer, "audience": "entelia-gateway", "principal_claim": "preferred_username"},
+               "vault_dir": str(self.dir / "vault"), "resource_secrets_file": str(secrets_file)}
+        (self.dir / "gateway.json").write_text(json.dumps(cfg))
+        py = self.artifacts / "envs" / "control" / "bin" / "python"
+        self.spawn("gateway", [str(py), "-m", "entelia_session.gateway", str(self.dir / "gateway.json"),
+                               f"127.0.0.1:{self.ports['gateway']}"])
+        url = f"http://127.0.0.1:{self.ports['gateway']}"
+        until(lambda: httpx.get(f"{url}/v1/sessions").status_code == 401, 60, "the gateway")
+        return url
+
+    def workers(self, cfg: Path, s: dict) -> None:
+        token = self.dir / "engine" / "worker.token"
+        catalog = os.pathsep.join(str(p) for p in sorted((self.artifacts / "catalog").iterdir()))
+        env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
+        env |= {"ENTELIA_CATALOG": catalog, "ENTELIA_S3_KEY": s["minio-user"], "ENTELIA_S3_SECRET": s["minio-password"]}
+        for pool in self.c["pools"]:
+            name = pool["env"]
+            packages = (self.artifacts / "envs" / name / "packages.txt").read_text().split()
+            if pool.get("container"):
+                self.container_worker(name, packages, cfg, token, env)
+                continue
+            py = self.artifacts / "envs" / name / "bin" / "python"
+            self.spawn(f"worker-{name}", [str(py), "-m", "entelia.worker_cli", "--packages", ",".join(packages),
+                                          f"http://127.0.0.1:{self.ports['engine']}", str(token), str(cfg), f"{name}-1"],
+                       env)
+
+    def container_worker(self, name: str, packages: list[str], cfg: Path, token: Path, env: dict) -> None:
+        """A Worker on another network host: a container that installs its environment from the
+        hashed lockfile (the wheels mounted where the lockfile names them) and reaches the engine
+        through the host's address."""
+        a = self.artifacts
+        script = (f"python -m venv /env && /env/bin/pip install -q --require-hashes -r {a}/locks/{name}.txt && "
+                  f"exec /env/bin/python -m entelia.worker_cli --packages {','.join(packages)} "
+                  f"http://host.docker.internal:{self.ports['engine']} {token} {cfg}.container {name}-c1")
+        c = json.loads(cfg.read_text())
+        c["stream_url"] = f"http://host.docker.internal:{self.ports['gateway']}"
+        Path(f"{cfg}.container").write_text(json.dumps(c))
+        self.docker(f"entelia-ref-worker-{name}", [
+            "--add-host", "host.docker.internal:host-gateway",
+            "-v", f"{a}:{a}:ro", "-v", f"{self.dir}:{self.dir}",
+            "-e", f"ENTELIA_CATALOG={env['ENTELIA_CATALOG']}",
+            "python:3.12-slim", "sh", "-c", script])
+
+    def bootstrap(self, engine: str) -> dict:
+        from entelia_core.bootstrap import bootstrap
+        from entelia_core.definitions import compile_definition
+        doc = yaml.safe_load(self.path(self.c["definition"]).read_text())
+        for p in self.c.get("patch") or []:
+            *parents, last = p["path"].split(".")
+            node = doc
+            for k in parents:
+                node = node[k]
+            if p.get("append"):
+                node[last].append(p["value"])
+            else:
+                node[last] = p["value"]
+        os.environ["ENTELIA_CATALOG"] = os.pathsep.join(str(p) for p in sorted((self.artifacts / "catalog").iterdir()))
+        plan = compile_definition(doc, self.c.get("spec") or {})
+        lock = json.loads((self.artifacts / "lock.json").read_text())
+        admin = rnd.token_hex(16)
+        alias = self.dir / "engine" / "aliases"
+        (alias / ".admin.part").write_text(admin)
+        (alias / ".admin.part").replace(alias / "admin")
+        (self.dir / "admin.token").write_text(admin)
+        os.chmod(self.dir / "admin.token", 0o600)
+        h = {"Authorization": f"Bearer {admin}"}
+        import base64
+
+        def results():
+            data = httpx.get(f"{engine}/v1/external/admin/data", headers=h).json()["data"]
+            from entelia_std.protocol import state_of
+            return state_of(data)[1]["results"]
+        for stage in bootstrap(plan, lock):
+            for c in stage:
+                raw = base64.b64encode(json.dumps(c).encode()).decode()
+                until(lambda: httpx.post(f"{engine}/v1/external/admin/inputs", json={"input": raw}, headers=h).status_code < 300,
+                      120, "the admin alias")
+            got = until(lambda: all(c["key"] in results() for c in stage) and results(), 300, "the bootstrap stage")
+            if not all("ok" in got[c["key"]] for c in stage):
+                raise SystemExit(f"bootstrap refused: {got}")
+        if got["bootstrap:run"]["ok"]["phase"] != "done":
+            raise SystemExit(f"bootstrap failed: {got['bootstrap:run']}")
+        return got
+
+    def up(self) -> None:
+        if self.dir.exists():
+            raise SystemExit(f"{self.dir} exists: down first")
+        (self.dir / "logs").mkdir(parents=True)
+        (self.dir / "assertion.key").write_text(rnd.token_hex(32))
+        os.chmod(self.dir / "assertion.key", 0o600)
+        shutil.copy(self.artifacts / "lock.json", self.dir / "lock.json")  # the operator's, exported again after the bootstrap
+        secrets_file = self.secrets()
+        s = json.loads(secrets_file.read_text())
+        s3 = self.minio(s)
+        issuer = self.keycloak()
+        engine = self.engine()
+        mcp = self.mcp(secrets_file)
+        cfg = self.worker_config(secrets_file, s3, mcp, issuer)
+        gateway = self.gateway(secrets_file, issuer)
+        self.workers(cfg, s)
+        self.bootstrap(engine)
+        (self.dir / "deployment.json").write_text(json.dumps({
+            "engine": engine, "gateway": gateway, "admin_token_file": str(self.dir / "admin.token"),
+            "issuer": issuer, "client_id": "entelia-gateway", "minio": s3["users"]["endpoint"],
+            "pools": [p["env"] for p in self.c["pools"]]}, indent=1))
+        print(json.dumps({"gateway": gateway, "engine": engine, "issuer": issuer}))
+
+    def down(self) -> None:
+        f = self.dir / "pids.json"
+        if not f.exists():
+            return
+        rec = json.loads(f.read_text())
+        for name, pid in rec["procs"].items():
+            try:
+                os.killpg(pid, signal.SIGTERM)  # each was started in its own session
+            except ProcessLookupError:
+                pass
+        for c in rec["containers"]:
+            subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        f.unlink()
+
+
+POLICY = {"allow": {
+    "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui", "use:agents",
+              "use:docs", "credential:mcp", "session:task", "session:respond", "session:open", "session:message",
+              "session:stop", "session:close", "session:refresh", "session:end", "session:file", "session:delegate"],
+    "bob": ["createSession", "use:model", "use:workspace", "use:ui", "session:task", "session:respond", "session:open",
+            "session:message", "session:close", "session:end", "session:file"],
+}, "tenants": {"example": {"members": ["alice", "bob", "carol"]}, "other": {"members": ["erin"]}}}
+
+
+def main() -> None:
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("cmd", choices=["up", "down"])
+    a.add_argument("config", type=Path)
+    args = a.parse_args()
+    r = Reference(args.config)
+    if args.cmd == "down":
+        r.down()
+        return
+    try:
+        r.up()
+    except BaseException:
+        r.down()
+        raise
+
+
+if __name__ == "__main__":
+    main()

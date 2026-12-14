@@ -1,0 +1,94 @@
+{
+ "realm": "entelia",
+ "enabled": true,
+ "accessTokenLifespan": 900,
+ "users": [
+  {
+   "username": "alice",
+   "enabled": true,
+   "email": "alice@example.test",
+   "emailVerified": true,
+   "firstName": "Alice",
+   "lastName": "Test",
+   "credentials": [
+    {
+     "type": "password",
+     "value": "password",
+     "temporary": false
+    }
+   ]
+  },
+  {
+   "username": "bob",
+   "enabled": true,
+   "email": "bob@example.test",
+   "emailVerified": true,
+   "firstName": "Bob",
+   "lastName": "Test",
+   "credentials": [
+    {
+     "type": "password",
+     "value": "password",
+     "temporary": false
+    }
+   ]
+  },
+  {
+   "username": "carol",
+   "enabled": true,
+   "email": "carol@example.test",
+   "emailVerified": true,
+   "firstName": "Carol",
+   "lastName": "Test",
+   "credentials": [
+    {
+     "type": "password",
+     "value": "password",
+     "temporary": false
+    }
+   ]
+  },
+  {
+   "username": "erin",
+   "enabled": true,
+   "email": "erin@example.test",
+   "emailVerified": true,
+   "firstName": "Erin",
+   "lastName": "Test",
+   "credentials": [
+    {
+     "type": "password",
+     "value": "password",
+     "temporary": false
+    }
+   ]
+  }
+ ],
+ "clients": [
+  {
+   "clientId": "entelia-gateway",
+   "enabled": true,
+   "publicClient": true,
+   "directAccessGrantsEnabled": true,
+   "standardFlowEnabled": true,
+   "redirectUris": [
+    "http://127.0.0.1/*"
+   ],
+   "webOrigins": [
+    "+"
+   ],
+   "protocolMappers": [
+    {
+     "name": "audience",
+     "protocol": "openid-connect",
+     "protocolMapper": "oidc-audience-mapper",
+     "config": {
+      "included.client.audience": "entelia-gateway",
+      "access.token.claim": "true",
+      "id.token.claim": "false"
+     }
+    }
+   ]
+  }
+ ]
+}

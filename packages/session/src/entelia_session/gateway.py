@@ -319,3 +319,25 @@ class Gateway:
                 pass
 
         return ThreadingHTTPServer((host, port), Handler)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """``python -m entelia_session.gateway <config.json> [host:port]``: the gateway as a process (the
+    reference deployment); it grants itself the ``sessions`` alias and serves until stopped."""
+    import argparse
+    import logging
+    a = argparse.ArgumentParser(prog="entelia-gateway", description=main.__doc__)
+    a.add_argument("config", type=Path)
+    a.add_argument("listen", nargs="?", default="127.0.0.1:8090")
+    args = a.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    gw = Gateway(json.loads(args.config.read_text()))
+    gw.alias_token("sessions")
+    host, _, port = args.listen.rpartition(":")
+    http = gw.server(host or "127.0.0.1", int(port))
+    logging.getLogger("entelia_session").info("gateway on http://%s:%s", *http.server_address[:2])
+    http.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

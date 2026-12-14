@@ -139,8 +139,9 @@ def catalog(s: Any) -> dict[str, dict]:
     if limits(s)["depth"] > 0 and agents_provider(s) is not None and "workspace" in s.tools:
         out[DELEGATE] = {"own": "delegate", "description": (
             "Give a self-contained task to a subagent. It works only inside `prefix` of your workspace "
-            "(read-only unless `write`), with the tools named in `tools` (default: all of yours but "
-            "this one), and answers with its result."),
+            "(read-only unless `write`), with the tools named in `tools`, and answers with its result. "
+            "Omit `tools` to give it all of yours but this one; an empty list gives it no tool at all, "
+            "so it cannot read or run anything."),
             "input_schema": {"type": "object", "required": ["task", "prefix"], "properties": {
                 "task": {"type": "string"}, "prefix": {"type": "string"}, "write": {"type": "boolean"},
                 "tools": {"type": "array", "items": {"type": "string"}}}}}
