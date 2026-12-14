@@ -140,6 +140,8 @@ class RegistryState(StdState):
     consents: list[list] = []  # [μ, member end, migration end, "due" | "sent"]: consents given, awaiting moved
     retired: list[Endpoint] = []  # ends of unregistered names: still owned (not Stop, not revocation)
     record: list[list] = []  # [end, key, request, answer] of the RECORDED requests
+    closing: str | None = None  # None, "stopping" (asked through an admin end), "ended" (ends returned)
+    omit_defaults = (*StdState.omit_defaults, "closing")
 
 
 FORWARD_MOVES = {"work": [("forwarded", "given"), ("forwarded", "failed")]}
@@ -347,6 +349,28 @@ class Registry(Standard):
             s.desc[name] = req["desc"]
         if req.get("mig"):
             s.mig.append(q)
+
+    # ---- Ending (agent.md §5.7: a subagent's own registry) ------------------------------------------
+
+    @handle(P.Stop, when=lambda c, m: c.via in c.state.admins and c.state.closing is None)
+    def take_stop(self, c: Any, m: P.Stop) -> None:
+        """``stop`` through an admin end (C3.5 X2): the registry ends once nothing is left to do."""
+        c.state.closing = "stopping"
+
+    @transition(when=lambda g: g.state.closing == "stopping" and not g.state.members and not g.state.work
+                and not g.state.calls and not g.state.answers
+                and not any(e.dual in g.view.endpoints for e in g.view.endpoints))
+    def give_back(self, tx: Any) -> None:
+        """No member, no work, no returned channel still open: every end goes back to the owner of
+        its dual (``xfer e e``, as an Agent's Ending): each service closes its returned channel,
+        and the admin gets its spawn end back."""
+        for e in list(tx.view.endpoints):
+            tx.xfer(e, e)
+        tx.state.closing = "ended"
+
+    @transition(when=lambda g: g.state.closing == "ended" and not g.view.endpoints)
+    def end(self, tx: Any) -> None:
+        tx.terminate()
 
     # ---- member record and migration (SEL5.4, SEL5.5) ---------------------------------------------
 

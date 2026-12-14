@@ -36,7 +36,7 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "archive_head", "skills_more", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
+                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
             "ctx.summarize", "reasoning.infer", "tool.credential", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
@@ -76,6 +76,7 @@ class AgentState(StdState):
     archived_through: int = -1
     archive_head: str = ""  # the digest of the latest archived event: this execution's transcript chain
     skills_more: int = 0  # installed skills beyond the index (named in the prompt, found by skill__search)
+    retiring: list = []  # spawn ends of stopped child registries, until they come back (§5.7)
     compact_failed: int = -2  # the turn in which a summary was refused (retried at the next)
     # Invocation and Delegation
     invocations: dict = {}  # id → {st: pending|cred|sent|delegated, cid, turn, service, req, mcp}

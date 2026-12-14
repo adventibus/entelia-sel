@@ -84,6 +84,25 @@ def mcp_services(s: Any) -> list[str]:
     return sorted(n for n, d in s.services.items() if isinstance(d, dict) and d.get("interface") == "mcp")
 
 
+def child_model(s: Any) -> tuple[str, str]:
+    """``(name in the child's registry, the parent's tool key)`` of the end the child gets its
+    model through: the Model service, or the provider it provisions one from."""
+    src = s.model_source
+    if src.get("mode") == "provision":
+        return src["provider"], src["provider"]
+    return src.get("name", "model"), "model"
+
+
+def child_services(s: Any, allow: list | None) -> list[str]:
+    """The services a subagent's own registry lists (agent.md §5.7): those of the tools ``allow``
+    names (every listed one without it), never the Workspace and Auth (the child gets narrowed and
+    derived ends of its own) nor the subagents' provider."""
+    allowed = None if allow is None else {n.split("__")[0] for n in allow}
+    return sorted(n for n, d in s.services.items()
+                  if n not in ("workspace", "auth") and not (isinstance(d, dict) and d.get("kind") == "agents")
+                  and n != child_model(s)[0] and (allowed is None or n in allowed))
+
+
 def agents_provider(s: Any) -> str | None:
     """The registry's provider of subagents (its description's ``kind``), if any."""
     return next((n for n, d in sorted(s.services.items()) if isinstance(d, dict) and d.get("kind") == "agents"), None)

@@ -533,6 +533,10 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     g = next(e for e, n in sim.names.items() if n == "child")
     kinds = [(type(st).__name__, getattr(st, "ep", None) == g or getattr(st, "via", None) == g) for st in start.steps]
     assert ("Dup", False) in kinds and kinds.count(("Xfer", True)) == 3 and ("Write", True) in kinds
+    spawn = next(st for st in start.steps if type(st).__name__ == "Spawn")
+    from entelia_core.registry import Registry
+    rc = Registry().state_of(spawn.init)
+    assert sorted(e[0] for e in rc.D) == ["mcp", "model"], rc.D  # the child's own registry: only these
     task = next(r for n, r in sim.sent if n == "child")
     assert task["op"] == "task" and task["tools"] == {"workspace": P.ref(narrowed), "auth": P.ref(derived)}
     assert task["allow"] == ["mcp__grep", "mcp__find"]

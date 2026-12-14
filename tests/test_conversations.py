@@ -95,6 +95,8 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     gets a credential by reference through its own Auth end; it ends and both channels close."""
     d = deployment
     sid = d.session(ALICE)
+    registries = lambda: sum(t == "std.registry" for _, t, _, _ in d.states())  # noqa: E731
+    before = registries()  # the root and the session's
     out = post(d, sid, "t1", text=f"delegate {PLAN}")["ok"]["text"]
     assert out.startswith("subagent: tools ['mcp__word_stats', 'workspace__read']; words "), out
     assert "'ok'" in out and "refused" not in out, out  # the MCP call ran, with a credential
@@ -103,6 +105,12 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     # the child's end acquires credentials only for the services of its allowed tools
     assert [b[2] for b in auth["bound"] if len(b) > 2] == [["mcp", "workspace"]], auth["bound"]
     until(lambda: agents(d) == 0, 60, "both Agents ended")
+    # the child's own registry (agent.md §5.7) is gone too, and every channel it held closed
+    until(lambda: registries() == before, 60, "the child's registry ended")
+    final = d.history()[-1]
+    kept = [k for k, c in final.channels.items() if c["+"]["owner"] == c["-"]["owner"]
+            and final.states.get(c["+"]["owner"], ("?",))[0] == "std.agent"]
+    assert kept == [], kept
 
 
 @pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(

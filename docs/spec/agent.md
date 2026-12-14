@@ -279,14 +279,11 @@ operations (C9).
   | Capability: Auth | a derived end bound to the same principal, with `resources` = the services of the tools `allow` names (2026-12-14); Auth refuses `denied` outside them, and a derivation never widens its deriving end's resources | **yes, enforced by the service** (when `allow` is given) |
   | Capability: Registry | an end to the session's registry `R` | no: the child may look up any name in `R` (it does look up every MCP service to list its tools) |
 
-  So a subagent's authority is narrowed in the Workspace and in Auth. **Open (B, not met): the
-  registry.** An end of `R` that lists or looks up only some names is not possible as a plain
-  restriction: SEL8 D1 requires a listing to be complete over the registry's table. The
-  Formal-faithful construction is a registry of the child's own, a session member holding only
-  the allowed entries. That is an architecture decision (who may create it, its name in `R`,
-  its cleanup), to be approved before it is built. Until then the child can look up any name in
-  `R`, but cannot get credentials for services outside `allow`.
-- **The child's own registry (construction, approved 2026-12-14; being built).**
+  The registry level is narrowed by the child's own registry (below): it lists and resolves only
+  the model and the allowed services. SEL8 D1 rules out a partial view of `R`, so the narrowing
+  is a separate registry, not a filter on `R`.
+  | Capability: Registry (since 2026-12-14) | the child's own `R_c` | **yes**: its table is only what `allow` names |
+- **The child's own registry (approved 2026-12-14; built and verified, program and deployment).**
   - **Made by the parent.** The parent spawns `R_c`, a `std.registry`, in the start commit, the
     same way U spawns `R` (session.py):
     - its table `D` holds, for each service the child may use, a new end the parent makes from its

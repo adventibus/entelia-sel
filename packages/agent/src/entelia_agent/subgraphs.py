@@ -228,6 +228,9 @@ def wanted(s: Any) -> list[tuple[str, str]]:
     agents = harness.agents_provider(s)
     if agents is not None and any(x["st"] == "due" for x in s.subagents.values()):
         out.append((agents, agents))
+    for x in s.subagents.values():  # the ends a subagent's own registry will hold (§5.7)
+        if x["st"] in ("narrow", "narrowing", "derive", "deriving", "start"):
+            out += [(n, n) for n in harness.child_services(s, x["allow"])]
     asked = {c["keep"] for c in outstanding(s, "lookup")}
     return [(n, k) for n, k in out if k not in s.tools and k not in s.missing and k not in asked]
 
@@ -661,6 +664,21 @@ def sub_where(g: Any, test: Any) -> str | None:
     return next((k for k, v in sorted(g.state.subagents.items()) if test(v)), None)
 
 
+def startable(g: Any, v: dict) -> bool:
+    """A subagent ready to start: its ends ours, and every service its registry will hold either
+    held or known missing."""
+    return v["st"] == "start" and g.owns(P.ep(v["end"])) and g.owns(P.ep(v["ws"])) \
+        and harness.child_model(g.state)[1] in g.state.tools \
+        and all(n in g.state.tools or n in g.state.missing for n in harness.child_services(g.state, v["allow"]))
+
+
+def retired(g: Any, r: Any) -> bool:
+    """A child registry's spawn channel with both ends ours and nothing unread."""
+    end = P.ep(r)
+    return g.owns(end) and g.owns(end.dual) and not len(g.view.endpoints[end]) \
+        and not len(g.view.endpoints[end.dual])
+
+
 def reclaimable(g: Any, v: dict) -> bool:
     """A subagent that has ended: both ends of its channel ours, nothing unread on them."""
     end = P.ep(v.get("end"))
@@ -670,7 +688,7 @@ def reclaimable(g: Any, v: dict) -> bool:
 
 
 class Delegation(Fragment):
-    writes = ("subagents", "invocations", "events", "next_seq", *CALLS)
+    writes = ("subagents", "invocations", "events", "next_seq", "retiring", *CALLS)
 
     @handle(P.Call, when=lambda c, m: echo(c))
     def returned_call(self, c: Any, m: P.Call) -> None:
@@ -763,16 +781,25 @@ class Delegation(Fragment):
         result(s, s.invocations.pop(call["sub"])["cid"], m.out)
 
     @transition(moves={"subagents": [("start", "run")]},
-                when=lambda g: env_ready(g) and sub_where(g, lambda v: v["st"] == "start" and g.owns(P.ep(v["end"]))
-                                                          and g.owns(P.ep(v["ws"]))) is not None)
+                when=lambda g: env_ready(g) and sub_where(g, lambda v: startable(g, v)) is not None)
     def start(self, tx: Any) -> None:
-        """One commit: a new end to the registry delivered as the child's environment (C6.1), the
-        narrowed workspace and the derived Auth end transferred, and the task."""
+        """One commit: the child's own registry spawned with new ends to the services it may use
+        (§5.7), a new end to it delivered as the child's environment (C6.1), the narrowed
+        workspace and the derived Auth end transferred, and the task."""
         s = tx.state
-        k = sub_where(tx, lambda v: v["st"] == "start" and tx.owns(P.ep(v["end"])) and tx.owns(P.ep(v["ws"])))
+        k = sub_where(tx, lambda v: startable(tx, v))
         v = s.subagents[k]
         g, ws = P.ep(v["end"]), P.ep(v["ws"])
-        f = tx.dup(env_end(s))
+        name, key = harness.child_model(s)
+        names = {name: key, **{n: n for n in harness.child_services(s, v["allow"]) if n in s.tools}}
+        given = {n: tx.dup(P.ep(s.tools[key])) for n, key in names.items()}
+        table = [[n, P.ref(e), "dup"] for n, e in given.items()]
+        desc = {n: s.services[n] for n in given if n in s.services}
+        rc = tx.spawn("std.registry", lambda ends: {"D": table, "desc": desc, "admins": [P.ref(ends.spawn)]})
+        for e in given.values():
+            tx.xfer(e, rc)
+        v["reg"] = P.ref(rc)
+        f = tx.dup(rc)
         tx.xfer(f, g)
         tx.send(g, P.Env(ep=P.ref(f)))
         tx.xfer(ws, g)
@@ -822,8 +849,20 @@ class Delegation(Fragment):
     @transition(moves={"subagents": [("wait", ABSENT)]},
                 when=lambda g: sub_where(g, lambda v: reclaimable(g, v)) is not None)
     def reclaim(self, tx: Any) -> None:
+        """The child's channel closed; its own registry, if made, is told to stop (§5.7)."""
         k = sub_where(tx, lambda v: reclaimable(tx, v))
-        tx.close(P.ep(tx.state.subagents.pop(k)["end"]))
+        v = tx.state.subagents.pop(k)
+        tx.close(P.ep(v["end"]))
+        if v.get("reg") is not None and tx.owns(P.ep(v["reg"])):
+            tx.send(P.ep(v["reg"]), P.Stop())
+            tx.state.retiring.append(v["reg"])
+
+    @transition(when=lambda g: any(retired(g, r) for r in g.state.retiring))
+    def close_registry(self, tx: Any) -> None:
+        """A stopped child registry returned its spawn end: the channel is closed."""
+        r = next(r for r in tx.state.retiring if retired(tx, r))
+        tx.state.retiring.remove(r)
+        tx.close(P.ep(r))
 
 
 # ---- Ending (§5.8) ------------------------------------------------------------------------------------------
