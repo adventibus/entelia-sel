@@ -223,3 +223,32 @@ def test_an_expired_credential_reference_is_replaced_and_the_call_sent_again(dep
     assert len(calls) == 2, calls  # each ran once
     # settled records may be dropped from state (T0'); the recorded history keeps the refusal
     assert secret_leaks(d, ["bad_credential"]) != []  # the expired reference was refused, then replaced
+
+
+@pytest.mark.storage("s3")
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_replaced_tools_worker_reaches_the_same_bucket_resource(deployment):
+    """C2 (production.md: several Workers on one backend; a replaced Worker reaching the same
+    resource, the target kept in the executor): turn 1 writes a file through the Sandbox's write
+    back into the Workspace on S3; a second tools Worker, configured on the same bucket, starts and
+    the first is killed; turn 2 is served by the second, which reads the file from the resource the
+    Workspace executor recorded. The executors' targets are unchanged by the replacement."""
+    from entelia_workspace.s3 import S3Storage
+    d = deployment
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
+    assert say("m1", "sh mkdir -p out; echo written-before > out/w.txt; echo done") == "done"
+    targets = lambda: sorted((x["driver"], x["resource"]) for _, t, x, *_ in d.states() if t == "std.workspace")  # noqa: E731
+    before = targets()
+    assert before and all(drv == "s3" and res for drv, res in before), before
+    d.start_worker("tools-2", "tools")  # the same configuration: the same bucket
+    d.kill_worker("tools-1")
+    assert say("m2", "read /users/alice/out/w.txt") == "written-before"
+    assert say("m3", "sh cat out/w.txt") == "written-before"
+    assert targets() == before
+    s3 = S3Storage({"s3": d.storage["s3"]})
+    assert s3.read("users", "/", "/users/alice/out/w.txt").strip() == "written-before"
+    commits = [json.loads(line)["send"]["body"] for line in (d.server.dir / "recorded.jsonl").read_text().splitlines()
+               if json.loads(line).get("send", {}).get("path") == "/v1/engine/commit"]
+    assert any(c["worker"] == "tools-2" and c["steps"] for c in commits)  # the second Worker served
