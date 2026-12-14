@@ -13,7 +13,13 @@ last agreed with the storage.
 - **After a run** (``write_back``, ``rw`` only): files the run changed are written to the storage,
   where the storage is unchanged; files the run deleted are deleted. A file changed on both sides is
   a **conflict**: the storage's version is kept, the runtime's is left in place, and the conflict is
-  reported. Nothing is overwritten blindly.
+  reported. Nothing is overwritten blindly: each change is **conditional at the backend**, so a
+  writer in between makes it a conflict, never a lost update. On a filesystem the writers' lock
+  (``flock`` of the file's directory, kept by every writer: entelia-workspace storage). On S3 the
+  store's own conditions: ``If-Match`` on the compared ETag, ``If-None-Match`` for a new file.
+  Deletion on S3 is made only where the target says the store honours ``If-Match`` on DELETE
+  (``conditional_delete: true``; MinIO ignores it). Otherwise it is reported as ``not_deleted``,
+  never made unconditionally.
 
 Anything that cannot be attached raises ``NotAttachable`` **before a run**: an unknown driver or
 resource, a scope whose directory leaves its resource, a key leaving the scope, a scope over the
@@ -22,6 +28,7 @@ filesystem scope are copied as links and never followed."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -38,6 +45,10 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+MARKER = ".entelia-resource"  # the storage's own identity (entelia-workspace targets), never synchronized
+_proven: set[str] = set()
+
+
 def _rel_ok(rel: str) -> bool:
     parts = rel.split("/")
     return bool(rel) and not rel.startswith("/") and all(p not in ("", ".", "..") for p in parts) and "\x00" not in rel
@@ -48,6 +59,7 @@ class FsScope:
 
     def __init__(self, cfg: dict[str, Any], attached: dict) -> None:
         self.dir = filesystem_source(cfg, attached)
+        self.root = os.path.realpath((cfg.get("storage") or {})[attached["resource"]]) == str(self.dir)
 
     def files(self) -> Iterator[tuple[str, int]]:
         if not self.dir.is_dir():
@@ -57,10 +69,12 @@ class FsScope:
                 p = Path(root) / n
                 if p.is_symlink() or not p.is_file():
                     continue  # only regular files are synchronized; links stay where they are
-                yield str(p.relative_to(self.dir)), p.lstat().st_size
+                rel = str(p.relative_to(self.dir))
+                if not (self.root and rel == MARKER):
+                    yield rel, p.lstat().st_size
 
     def _path(self, rel: str) -> Path:
-        if not _rel_ok(rel):
+        if not _rel_ok(rel) or (self.root and rel.split("/")[0] == MARKER):
             raise NotAttachable(f"a name leaves the scope: {rel!r}")
         p = self.dir / rel
         real = os.path.realpath(p.parent)
@@ -70,6 +84,11 @@ class FsScope:
 
     def read(self, rel: str) -> bytes | None:
         p = self._path(rel)
+        return p.read_bytes() if p.is_file() and not p.is_symlink() else None
+
+    def marker(self) -> bytes | None:
+        """The identity entry at the resource's root (this scope made with prefix "/")."""
+        p = self.dir / MARKER
         return p.read_bytes() if p.is_file() and not p.is_symlink() else None
 
     def write(self, rel: str, data: bytes) -> None:
@@ -85,6 +104,63 @@ class FsScope:
         if p.is_file() and not p.is_symlink():
             p.unlink()
 
+    def _locked_dir(self, rel: str, create: bool) -> int | None:
+        """The file's directory, opened without following a link and locked with the writers'
+        lock (entelia-workspace storage): None if it is absent and not ``create``."""
+        p = self._path(rel)
+        if create:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._path(rel)  # again, now that the parents exist
+        try:
+            d = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        fcntl.flock(d, fcntl.LOCK_EX)
+        return d
+
+    @staticmethod
+    def _current(d: int, name: str) -> str | None:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=d)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            return digest(f.read())
+
+    def put_if(self, rel: str, allowed: set, data: bytes) -> str:
+        """``data`` written only if the stored file's digest (None: absent) is in ``allowed``,
+        compared and replaced under the writers' lock: "done" or "conflict"."""
+        d, name = self._locked_dir(rel, create=True), rel.rsplit("/", 1)[-1]
+        try:
+            if self._current(d, name) not in allowed:
+                return "conflict"
+            tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}.part"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, name, src_dir_fd=d, dst_dir_fd=d)
+            os.fsync(d)
+            return "done"
+        finally:
+            os.close(d)
+
+    def delete_if(self, rel: str, allowed: set) -> str:
+        d, name = self._locked_dir(rel, create=False), rel.rsplit("/", 1)[-1]
+        if d is None:
+            return "done" if None in allowed else "conflict"
+        try:
+            now = self._current(d, name)
+            if now not in allowed:
+                return "conflict"
+            if now is not None:
+                os.unlink(name, dir_fd=d)
+                os.fsync(d)
+            return "done"
+        finally:
+            os.close(d)
+
 
 class S3Scope:
     """A scope on an S3-compatible resource (``s3: {resource: {endpoint, bucket, root?, …}}``)."""
@@ -99,9 +175,13 @@ class S3Scope:
         except ImportError as e:
             raise NotAttachable("the s3 driver needs entelia-sandbox[s3]") from e
         prefix = os.path.normpath("/" + str(attached.get("prefix", "/"))).lstrip("/")
+        self.root = prefix == ""
         key = "/".join(p for p in (str(t.get("root", "")).strip("/"), prefix) if p)
         self.base = f"{key}/" if key else ""
         self.bucket = t["bucket"]
+        # a store that honours If-Match on DELETE (AWS S3 does; MinIO ignores it): only then is a
+        # deletion written back; otherwise it is reported, never made unconditionally
+        self.conditional_delete = t.get("conditional_delete") is True
         self.client = boto3.client("s3", endpoint_url=t["endpoint"], region_name=t.get("region", "us-east-1"),
                                    aws_access_key_id=os.environ.get(t["access_key_env"]),
                                    aws_secret_access_key=os.environ.get(t["secret_key_env"]),
@@ -114,7 +194,8 @@ class S3Scope:
                 rel = o["Key"][len(self.base):]
                 if not _rel_ok(rel):
                     raise NotAttachable(f"a key leaves the scope: {o['Key']!r}")
-                yield rel, o["Size"]
+                if not (self.root and rel == MARKER):
+                    yield rel, o["Size"]
 
     def read(self, rel: str) -> bytes | None:
         try:
@@ -122,14 +203,63 @@ class S3Scope:
         except self.client.exceptions.NoSuchKey:
             return None
 
+    def marker(self) -> bytes | None:
+        return self.read(MARKER)  # with prefix "/": the resource's root
+
     def write(self, rel: str, data: bytes) -> None:
-        if not _rel_ok(rel):
+        if not _rel_ok(rel) or (self.root and rel.split("/")[0] == MARKER):
             raise NotAttachable(f"a name leaves the scope: {rel!r}")
         self.client.put_object(Bucket=self.bucket, Key=self.base + rel, Body=data)
 
     def delete(self, rel: str) -> None:
-        if _rel_ok(rel):
+        if _rel_ok(rel) and not (self.root and rel.split("/")[0] == MARKER):
             self.client.delete_object(Bucket=self.bucket, Key=self.base + rel)
+
+    def _current(self, rel: str) -> tuple[str | None, str | None]:
+        """The stored object's digest and ETag, or (None, None) if absent."""
+        try:
+            got = self.client.get_object(Bucket=self.bucket, Key=self.base + rel)
+        except self.client.exceptions.NoSuchKey:
+            return None, None
+        return digest(got["Body"].read()), got["ETag"]
+
+    def _precondition(self, e: Exception) -> bool:
+        return getattr(e, "response", {}).get("Error", {}).get("Code") in ("PreconditionFailed", "412")
+
+    def put_if(self, rel: str, allowed: set, data: bytes) -> str:
+        """Written only over the version compared, by the store's own condition (If-Match on its
+        ETag, If-None-Match when absent): "done" or "conflict"."""
+        if not _rel_ok(rel) or (self.root and rel.split("/")[0] == MARKER):
+            raise NotAttachable(f"a name leaves the scope: {rel!r}")
+        now, etag = self._current(rel)
+        if now not in allowed:
+            return "conflict"
+        cond = {"IfMatch": etag} if etag is not None else {"IfNoneMatch": "*"}
+        try:
+            self.client.put_object(Bucket=self.bucket, Key=self.base + rel, Body=data, **cond)
+        except self.client.exceptions.ClientError as e:
+            if self._precondition(e):
+                return "conflict"
+            raise
+        return "done"
+
+    def delete_if(self, rel: str, allowed: set) -> str:
+        if not _rel_ok(rel) or (self.root and rel.split("/")[0] == MARKER):
+            return "conflict"
+        now, etag = self._current(rel)
+        if now not in allowed:
+            return "conflict"
+        if now is None:
+            return "done"
+        if not self.conditional_delete:
+            return "unsupported"
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=self.base + rel, IfMatch=etag)
+        except self.client.exceptions.ClientError as e:
+            if self._precondition(e):
+                return "conflict"
+            raise
+        return "done"
 
 
 def filesystem_source(cfg: dict[str, Any], attached: dict) -> Path:
@@ -151,6 +281,20 @@ def scope(cfg: dict[str, Any], attached: dict) -> Any:
     kind = SCOPES.get(attached.get("driver", "filesystem"))
     if kind is None:
         raise NotAttachable(f"no storage driver {attached.get('driver')!r} here")
+    proof = json.dumps([attached.get("driver", "filesystem"), attached.get("resource"),
+                        (cfg.get("storage") or {}).get(attached.get("resource")),
+                        (cfg.get("s3") or {}).get(attached.get("resource"))], sort_keys=True, default=str)
+    if proof not in _proven:  # the storage this Worker reaches says it is the attached resource
+        whole = kind(cfg, {**attached, "prefix": "/"})
+        try:
+            found = json.loads(whole.marker() or b"null")
+        except ValueError:
+            found = None
+        name = found.get("resource") if isinstance(found, dict) else None
+        if name != attached.get("resource"):
+            raise NotAttachable(f"the storage bound here as {attached.get('resource')!r} is "
+                                f"{'unstamped' if name is None else repr(name)}")
+        _proven.add(proof)
     return kind(cfg, attached)
 
 
@@ -194,7 +338,8 @@ def materialize(cfg: dict[str, Any], attached: dict, work: str, max_bytes: int, 
         if total > max_bytes:
             raise NotAttachable(f"the scope is over {max_bytes} bytes")
         if sc.dir.is_dir():
-            shutil.copytree(sc.dir, work, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(sc.dir, work, symlinks=True, dirs_exist_ok=True,
+                            ignore=(lambda d, names: [MARKER] if sc.root and d == str(sc.dir) else []))
         return
     m: dict[str, str] = {}
     total = 0
@@ -256,24 +401,26 @@ def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) ->
     sc, top, man = scope(cfg, attached), Path(work), Path(manifest)
     m = _load(man)
     local = _local_files(top)
-    written, deleted, conflicts = [], [], []
+    written, deleted, conflicts, kept = [], [], [], []
     for rel in sorted(set(local) | set(m)):
         data = local[rel].read_bytes() if rel in local else None
         mine = digest(data) if data is not None else None
         if mine == m.get(rel):
             continue  # the run did not change it
-        current = sc.read(rel)
-        theirs = digest(current) if current is not None else None
-        if theirs != m.get(rel) and theirs != mine:
+        # conditional, by the backend: changed only if the storage still holds what the run
+        # started from (or already what the run made); never a check, then a separate write
+        allowed = {m.get(rel), mine}
+        got = sc.delete_if(rel, allowed) if data is None else sc.put_if(rel, allowed, data)
+        if got == "conflict":
             conflicts.append(rel)
-            continue
-        if data is None:
-            sc.delete(rel)
+        elif got == "unsupported":  # the store cannot delete conditionally: the file is left there
+            kept.append(rel)
+        elif data is None:
             m.pop(rel, None)
             deleted.append(rel)
         else:
-            sc.write(rel, data)
             m[rel] = mine
             written.append(rel)
     _save(man, m)
-    return {"written": written, "deleted": deleted, "conflicts": conflicts}
+    return {"written": written, "deleted": deleted, "conflicts": conflicts,
+            **({"not_deleted": kept} if kept else {})}

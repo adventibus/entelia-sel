@@ -79,21 +79,75 @@ def entry(manifest: dict, digest: str) -> dict:
             "types": {p["type"]: state_version(p)[0] for p in manifest.get("programs", [])},
             "ops": {p["type"]: {op: spec.get("input_schema") or {}
                                 for op, spec in ((p.get("description") or {}).get("operations") or {}).items()}
-                    for p in manifest.get("programs", [])}}
+                    for p in manifest.get("programs", [])},
+            "interop": manifest.get("interop") or {},
+            "effects": {p["type"]: (p.get("description") or {}).get("effect") for p in manifest.get("programs", [])}}
 
 
-def _widens(old: dict, new: dict) -> bool:
-    """Every input the old schema accepts, the new one does (checked conservatively)."""
+NOTES = {"description", "title", "default", "examples", "$comment"}  # say nothing of what is accepted
+LOWER = ("minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties")  # new may be lower
+UPPER = ("maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties")  # new may be higher
+HANDLED = {"type", "required", "properties", "additionalProperties", "items", "enum", "const", *LOWER, *UPPER}
+
+
+def _types(schema: dict) -> set | None:
+    t = schema.get("type")
+    return None if t is None else {t} if isinstance(t, str) else set(t)
+
+
+def _widens(old: Any, new: Any) -> bool:
+    """Every input ``old`` accepts, ``new`` accepts too: checked conservatively. Only the keywords
+    it understands may change, each in the widening direction; any other constraint must be the
+    same in both. When in doubt, it is a narrowing."""
+    if new in ({}, True) or new == old:
+        return True
+    if old is False:
+        return True
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    old = {k: v for k, v in old.items() if k not in NOTES}
+    new = {k: v for k, v in new.items() if k not in NOTES}
+    for k in set(old) | set(new):  # constraints it does not understand: unchanged, or narrowing
+        if k not in HANDLED and old.get(k) != new.get(k):
+            return False
+    ot, nt = _types(old), _types(new)
+    if nt is not None:  # new limits the type: old must have, to types new covers (an integer is a number)
+        covered = nt | ({"integer"} if "number" in nt else set())
+        if ot is None or not ot <= covered:
+            return False
     if not set(new.get("required") or []) <= set(old.get("required") or []):
         return False
+    if "enum" in new and ("enum" not in old or not all(v in new["enum"] for v in old["enum"])):
+        return False
+    if "const" in new and old.get("const", object()) != new["const"]:
+        return False
+    for k in LOWER:
+        if k in new and (k not in old or new[k] > old[k]):
+            return False
+    for k in UPPER:
+        if k in new and (k not in old or new[k] < old[k]):
+            return False
+    if "items" in new and not _widens(old.get("items", {}), new["items"]):
+        return False
     op, np_ = old.get("properties") or {}, new.get("properties") or {}
-    return all(k in np_ and (np_[k].get("type") == v.get("type")) for k, v in op.items())
+    oa, na = old.get("additionalProperties", True), new.get("additionalProperties", True)
+    for k, v in op.items():  # each property the old accepted: the new must accept it as well
+        if not _widens(v, np_[k] if k in np_ else na):
+            return False
+    for k, v in np_.items():  # a property new names: what old accepted under that name (its extras)
+        if k not in op and not _widens(oa, v):
+            return False
+    return _widens(oa, na)
 
 
 def incompatible(locked: dict, new_manifest: dict) -> str | None:
-    """Why ``new_manifest`` cannot replace the locked package; None if it can."""
+    """Why ``new_manifest`` cannot replace the locked package; None if it can. Conservative: what
+    cannot be shown compatible from the manifests (state versions, the SEL protocol, each type's
+    declared effect class, each operation and its input schema) is refused."""
     if new_manifest.get("metadata", {}).get("name") != locked["name"]:
         return "another package"
+    if "interop" in locked and (new_manifest.get("interop") or {}) != locked["interop"]:
+        return "its protocol (interop) changed"
     programs = {p["type"]: p for p in new_manifest.get("programs", [])}
     for t, v in locked["types"].items():
         if t not in programs:
@@ -101,6 +155,9 @@ def incompatible(locked: dict, new_manifest: dict) -> str | None:
         lo, hi = state_version(programs[t])[1]
         if not lo <= v <= hi:
             return f"type {t}: state version {v} not accepted ({lo}..{hi})"
+    for t, effect in (locked.get("effects") or {}).items():
+        if effect != entry(new_manifest, "")["effects"].get(t):
+            return f"type {t}: its effect class changed"
     new = entry(new_manifest, "")["ops"]
     for t, ops in locked["ops"].items():
         for op, schema in ops.items():

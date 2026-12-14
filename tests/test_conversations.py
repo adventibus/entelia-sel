@@ -275,10 +275,12 @@ def test_a_runtime_lost_with_its_worker_is_recreated_and_recorded(deployment):
     shutil.rmtree(d.dir / "sandboxes" / rid)
     d.start_worker("tools-2", "tools")
     assert say("m2", "sh cat kept.txt") == "kept"  # the Workspace's copy, materialized again
-    until(lambda: len(sandbox()["runtime"].get("lost", [])) == 1, 30, "the loss committed")
+    until(lambda: sandbox()["runtime"].get("lost") == 1, 30, "the loss committed")
     assert sandbox()["runtime"]["id"] == rid
     assert say("m3", "sh cat kept.txt") == "kept"
-    assert len(sandbox()["runtime"]["lost"]) == 1  # reused since
+    assert sandbox()["runtime"]["lost"] == 1 and sandbox()["runtime"]["last_lost"][1] is not None  # reused since
+    rt = sandbox()["runtime"]  # observations named by their call (end, key), only while their entry is kept
+    assert all(isinstance(m, list) and len(m) == 2 for m in rt["seen"]) and len(rt["seen"]) <= 2
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
@@ -326,7 +328,7 @@ def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deploym
     assert post(d, sid, "e1", op="end") == {"ok": {}}
     assert _gone(pid) and not runtime.exists()
     [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
-    assert u["closers"]["sandbox"]["st"] == "done" and u["closers"]["sandbox"]["out"] == {"ok": {"disposed": True}}
+    assert u["closers"]["sandbox"]["st"] == "settled" and u["closers"]["sandbox"]["out"] == {"ok": {"disposed": True}}
 
 
 def _gone(pgid: int) -> bool:

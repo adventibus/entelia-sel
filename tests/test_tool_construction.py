@@ -147,3 +147,60 @@ def test_no_intent_without_enough_lease_left(monkeypatch):
     monkeypatch.setattr(runtime, "current", lambda: Activation())
     with pytest.raises(ActivationOver):
         translate(sb, view, x=7, n=1, trace=True)
+
+
+def test_a_poison_request_is_answered_after_bounded_attempts_and_the_next_call_is_served(monkeypatch):
+    """Directive F.2 #6. A repeatable Tool whose invoke raises on one request (a defect, as acme/pdf
+    on a file that was not a PDF) is tried a bounded number of times on a Worker, then answered
+    ``refused(program_error)`` with the traceback logged; the call behind it is then served. A
+    ``NotHere`` failure (the backend is not reachable from this Worker) is never answered."""
+    import pytest
+    from entelia_std import runtime
+    from entelia_std.tool import ToolService, ToolState
+    monkeypatch.setattr(runtime.time, "sleep", lambda s: None)
+
+    class Pdf(ToolService):
+        type = "test.pdf"
+        State = ToolState
+        EFFECT = "read"
+        OPS = {"text": "invoke"}
+
+        def invoke(self, s, job):
+            if job["req"].get("file") == "bad":
+                raise ValueError("not a pdf")
+            if job["req"].get("file") == "elsewhere":
+                raise runtime.NotHere("no such storage here")
+            return P.ok({"text": job["req"]["file"]})
+
+    tool = Pdf()
+    pending = calls((1, {"op": "text", "file": "bad"}), (2, {"op": "text", "file": "good"}))
+    s = ToolState()
+    for attempt in range(runtime.FAILURES - 1):  # each attempt fails the activation: nothing committed
+        with pytest.raises(ValueError):
+            settle(tool, s, a=pending)
+    s, commits = settle(tool, s, a=pending)
+    assert [(m.key, m.out) for m in written(commits, A)] == [(1, P.refused("program_error")), (2, P.ok({"text": "good"}))]
+    for attempt in range(runtime.FAILURES + 1):  # never answered: another Worker may reach it
+        with pytest.raises(runtime.NotHere):
+            settle(tool, ToolState(), a=calls((3, {"op": "text", "file": "elsewhere"})))
+    # A transient failure (a rate limit, as a model provider's 429) is never counted as a defect:
+    # tried again until it passes, then answered.
+    import urllib.error
+    limited = {"n": runtime.FAILURES + 2}
+
+    class Busy(Pdf):
+        def invoke(self, s, job):
+            if limited["n"] > 0:
+                limited["n"] -= 1
+                raise urllib.error.HTTPError("https://model", 429, "Too Many Requests", {}, None)
+            return P.ok({"text": "late"})
+
+    busy, pending = Busy(), calls((4, {"op": "text", "file": "x"}))
+    for attempt in range(runtime.FAILURES + 2):
+        with pytest.raises(urllib.error.HTTPError):
+            settle(busy, ToolState(), a=pending)
+    s, commits = settle(busy, ToolState(), a=pending)
+    assert [(m.key, m.out) for m in written(commits, A)] == [(4, P.ok({"text": "late"}))]
+    assert runtime.transient(urllib.error.HTTPError("u", 503, "x", {}, None))
+    assert not runtime.transient(urllib.error.HTTPError("u", 400, "x", {}, None))
+    assert not runtime.transient(ValueError("not a pdf"))

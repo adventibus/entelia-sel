@@ -371,7 +371,12 @@ class SessionState(StdState):
     ending: bool = False  # an ``end`` request was admitted: nothing new is opened or sent
     # the provisioned services whose configuration names an end call (``end``, e.g. a Sandbox's
     # dispose): U's own end to each, the call, and whether it was sent/answered at the session's end
-    closers: dict = {}  # name → {end, call, st: held|sent|done, out?}
+    # name → {end, call, st, out?}. st: held, sent, then what the answer showed: settled (ok),
+    # refused (U may send it again at a later ``end``) or uncertain (reported, never repeated)
+    closers: dict = {}
+
+
+SETTLED = ("settled", "refused", "uncertain")  # a closer whose answer came (or cannot come)
 
 
 def first(g: Any, status: str, *ops: str) -> str | None:
@@ -474,7 +479,13 @@ class UserSession(Standard):
         entry = {"op": op, "by": u, "digest": d, "out": None}
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
         conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
-        if s.ending and op in (*STARTS, *RELAYED, "end", "file"):
+        retry = [n for n, c in s.closers.items() if c["st"] == "refused" and c.get("retry")]
+        if s.ending and op == "end" and u == s.principal and retry \
+                and not any(r["op"] == "end" and r["status"] == "accepted" for r in s.requests.values()):
+            for n in retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
+                s.closers[n].update(st="held")
+            s.requests[key] = {**entry, "status": "accepted"}
+        elif s.ending and op in (*STARTS, *RELAYED, "end", "file"):
             s.requests[key] = {**entry, "status": "done", "out": P.refused("ended")}
         elif op == "task" and isinstance(value.get("text"), str):
             s.requests[key] = {**entry, "text": value["text"], "status": "accepted"}
@@ -701,7 +712,7 @@ class UserSession(Standard):
         name = next(n for n, c in sorted(tx.state.closers.items()) if c["st"] == "held")
         c = tx.state.closers[name]
         if not tx.owns(P.ep(c["end"])):
-            c.update(st="done", out=P.refused("not_held"))
+            c.update(st="refused", out=P.refused("not_held"), retry=False)
             return
         c["st"] = "sent"
         Caller.send(tx, P.ep(c["end"]), dict(c["call"]), "session.close", closer=name)
@@ -709,15 +720,21 @@ class UserSession(Standard):
     @handle(P.Reply, when=Caller.replies("session.close"))
     def provisioned_closed(self, c: Any, m: P.Reply) -> None:
         call = Caller.take(c, m)
-        c.state.closers[call["closer"]].update(st="done", out=m.out)
+        outcome = P.outcome(m.out)
+        c.state.closers[call["closer"]].update(st={"ok": "settled", "uncertain": "uncertain"}.get(outcome, "refused"),
+                                               out=m.out, retry=outcome == "refused")
 
     @transition(moves={"requests": [("accepted", "done")]},
                 when=lambda g: first(g, "accepted", "end") is not None
                 and all(v["status"] == "closed" for v in g.state.conversations.values())
                 and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values())
-                and all(c["st"] == "done" for c in g.state.closers.values()))
+                and all(c["st"] in SETTLED for c in g.state.closers.values()))
     def ended(self, tx: Any) -> None:
-        tx.state.requests[first(tx, "accepted", "end")].update(status="done", out=P.ok())
+        """The session is ended either way; its answer says whether every cleanup was observed
+        done. One refused or uncertain is ``cleanup_required``, with its answer: never ok alone."""
+        left = {n: c["out"] for n, c in sorted(tx.state.closers.items()) if c["st"] != "settled"}
+        tx.state.requests[first(tx, "accepted", "end")].update(
+            status="done", out=P.ok({"cleanup_required": left} if left else {}))
 
     @transition(when=lambda g: any(reclaimable(g, e) for e in g.state.spawned))
     def reclaim(self, tx: Any) -> None:

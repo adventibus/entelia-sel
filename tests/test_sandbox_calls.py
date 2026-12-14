@@ -108,3 +108,17 @@ def test_an_unresolvable_driver_is_never_answered_nor_intended():
     with pytest.raises(Exception) as e:
         run(s)
     assert isinstance(e.value, Unresolvable) or "Unresolvable" in repr(e.value) or "nfs-vm" in str(e.value)
+
+
+def test_observations_are_named_by_their_call_and_go_with_their_released_entries():
+    """Directive F.2 (review): the runtime's history is bounded. ``seen`` marks an observed run by
+    (end, key), never by key alone (two callers may use one key), and keeps only marks whose
+    record entries are still kept; ``lost`` is a count."""
+    from entelia_sandbox import SandboxState, _unobserved
+    a, b = "end-a", "end-b"
+    created = {"ok": {"runtime": "created"}}
+    s = SandboxState(runtime={"id": "rt-1", "status": "bound", "seen": [[a, 1]]},
+                     record=[{"via": a, "key": 1, "req": {"op": "run"}, "st": "done", "out": created},
+                             {"via": b, "key": 1, "req": {"op": "run"}, "st": "done", "out": {"ok": {"runtime": "recreated"}}}])
+    e = _unobserved(s)
+    assert (e["via"], e["key"]) == (b, 1)  # the same key on another end is another observation

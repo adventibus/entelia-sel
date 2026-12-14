@@ -22,10 +22,12 @@ and never repeated (H_NR).
 
 from __future__ import annotations
 
+from entelia_std.runtime import NotHere
+
 from typing import Protocol
 
 
-class Unresolvable(RuntimeError):
+class Unresolvable(NotHere):
     """This Worker cannot reach the server the executor names."""
 
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -104,6 +105,9 @@ class LocalRuntime:
             return False
         shutil.rmtree(home, ignore_errors=True)  # a creation that did not finish
         (home / "work").mkdir(parents=True)
+        # this creation's own mark: a runtime id repeats across deployments (it comes from the
+        # executor's identity), so whatever the driver makes for it is named by this too
+        (home / "token").write_text(secrets.token_hex(6))
         materialize(self.cfg, attached, str(home / "work"), self.max_bytes, manifest=str(home / "manifest.json"))
         self.prepare(home / "work")
         self.start(rid)
@@ -135,7 +139,8 @@ class LocalRuntime:
             return {**out, "synced": None, "sync_error": str(e)}
         conflicts = sorted(set(pulled["conflicts"]) | set(synced["conflicts"]))
         return {**out, "pulled": pulled["pulled"], "conflicts": conflicts,
-                "synced": {"written": synced["written"], "deleted": synced["deleted"]}}
+                "synced": {"written": synced["written"], "deleted": synced["deleted"],
+                           **({"not_deleted": synced["not_deleted"]} if "not_deleted" in synced else {})}}
 
     def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
         return self._spawn(str(self.work(rid)), argv, rel)
@@ -173,24 +178,29 @@ class LocalRuntime:
         p = subprocess.Popen([sys.executable, "-m", "entelia_sandbox.waiter", str(d), limit, "--", *command], cwd=cwd,
                              env={**ENV, "PYTHONPATH": os.pathsep.join(sys.path)}, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # the run's identity: its waiter's pid, with the host's boot and the process's start, so that
+        # a pid reused by another process (after a restart, or a long pause) is never taken for it
+        (d / "identity").write_text(json.dumps({"pid": p.pid, "id": process_identity(p.pid)}))
         (d / "pid").write_text(str(p.pid))
         return True
 
-    def _alive(self, d: Path) -> bool:
+    def _waiter(self, d: Path) -> int | None:
+        """The run's waiter's pid if that very process is still there, else None."""
         try:
-            pid = int((d / "pid").read_text())
-        except (OSError, ValueError):
-            return False
+            known = json.loads((d / "identity").read_text())
+            pid = int(known["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
         try:  # the launching Worker's own child: reaped here, else it stays a zombie that looks alive
             if os.waitpid(pid, os.WNOHANG)[0] == pid:
-                return False
+                return None
         except ChildProcessError:  # another Worker's (or one before a replacement): not ours to reap
             pass
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        return not (d / "exit").exists()
+        now = process_identity(pid)
+        return pid if now is not None and now == known.get("id") else None
+
+    def _alive(self, d: Path) -> bool:
+        return self._waiter(d) is not None and not (d / "exit").exists()
 
     def poll(self, rid: str, run: str, attached: dict) -> dict:
         """``{status: running}``; or the run's end, written back once (``rw``):
@@ -214,7 +224,8 @@ class LocalRuntime:
         except NotAttachable as e:
             return {"status": "cancelled" if cancelled else "exited", **out, "synced": None, "sync_error": str(e)}
         result = {"status": "cancelled" if cancelled else "exited", **out, "conflicts": synced["conflicts"],
-                  "synced": {"written": synced["written"], "deleted": synced["deleted"]}}
+                  "synced": {"written": synced["written"], "deleted": synced["deleted"],
+                           **({"not_deleted": synced["not_deleted"]} if "not_deleted" in synced else {})}}
         tmp = d / "result.part"
         tmp.write_text(json.dumps(result))
         os.replace(tmp, d / "result.json")
@@ -230,9 +241,12 @@ class LocalRuntime:
         return True
 
     def kill_run(self, rid: str, run: str, d: Path) -> None:
-        try:
-            os.killpg(int((d / "pid").read_text()), signal.SIGKILL)  # the waiter's whole session
-        except (OSError, ValueError):
+        pid = self._waiter(d)  # only the run's own waiter, checked by identity, never a bare pid
+        if pid is None:
+            return
+        try:  # its whole session: while any member lives, the kernel never gives its id to another
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
             pass
 
     def dispose(self, rid: str) -> bool:
@@ -305,7 +319,11 @@ class ContainerRuntime(LocalRuntime):
                 "--env", "PATH=/usr/bin:/bin", self.image, *argv], None
 
     def name(self, rid: str) -> str:
-        return f"entelia-sbx-{rid}"
+        """The container of this runtime home: the id and the home's creation mark, so another
+        deployment's container for the same id (its files gone) is never taken for it."""
+        token = self._home(rid) / "token"
+        mark = token.read_text().strip() if token.exists() else ""
+        return f"entelia-sbx-{rid}-{mark}" if mark else f"entelia-sbx-{rid}"
 
     def _cli(self, *args: str) -> subprocess.CompletedProcess:
         try:
@@ -320,7 +338,8 @@ class ContainerRuntime(LocalRuntime):
         if state.returncode == 0:
             r = self._cli("start", self.name(rid))
         else:
-            r = self._cli("run", "-d", "--name", self.name(rid), *self.limits(), "-v", f"{self.work(rid)}:/work",
+            r = self._cli("run", "-d", "--name", self.name(rid), "--label", f"entelia.sandbox.root={self.root}",
+                          *self.limits(), "-v", f"{self.work(rid)}:/work",
                           "-w", "/work", "--env", "PATH=/usr/bin:/bin", self.image, "sleep", "2147483647")
         if r.returncode != 0:
             raise NotAttachable(f"container runtime: {r.stderr.strip()[:300]}")
@@ -341,12 +360,36 @@ class ContainerRuntime(LocalRuntime):
         # its own process group inside the container, its leader's pid in the container's /tmp (not
         # in /work: that is written back), so a cancel can reach it there
         limit = str(max(1, int(float(self.cfg.get("sandbox_async_timeout_s", 3600)))))
+        # its pid with its start time (field 22 of /proc/<pid>/stat): a cancel kills that process's
+        # group only if the process there is still the same one
         return [self.cli, "exec", "-w", "/work/" + rel, self.name(rid), "setsid", "sh", "-c",
-                f'echo $$ > /tmp/entelia-run-{run}; exec timeout -s KILL {limit} "$@"', "sh", *argv], None
+                f'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" > /tmp/entelia-run-{run}; '
+                f'exec timeout -s KILL {limit} "$@"', "sh", *argv], None
 
     def kill_run(self, rid: str, run: str, d: Path) -> None:
-        self._cli("exec", self.name(rid), "sh", "-c", f"kill -KILL -$(cat /tmp/entelia-run-{run})")
+        self._cli("exec", self.name(rid), "sh", "-c",
+                  f'set -- $(cat /tmp/entelia-run-{run}); '
+                  f'[ -n "$1" ] && [ "$(cut -d" " -f22 /proc/$1/stat 2>/dev/null)" = "$2" ] && kill -KILL -"$1"')
         super().kill_run(rid, run, d)
+
+
+def process_identity(pid: int) -> str | None:
+    """What makes the process ``pid`` this one and no later one: the host's boot and the process's
+    start time. None if there is no such process. Linux reads /proc; elsewhere ``ps``."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return f"{boot}:{stat.rsplit(')', 1)[1].split()[19]}"  # field 22: after the comm field
+    except FileNotFoundError:
+        if Path("/proc/self/stat").exists():
+            return None  # Linux, and no such process
+    except (OSError, IndexError):
+        return None
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return f"ps:{r.stdout.strip()}" if r.returncode == 0 and r.stdout.strip() else None
 
 
 DRIVERS = {

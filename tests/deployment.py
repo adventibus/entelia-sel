@@ -299,10 +299,20 @@ def secret_leaks(dep: Any, secrets_: list[str]) -> list[str]:
 
 
 def _free_port() -> int:
+    """A TCP port on 127.0.0.1, free now, below the kernel's ephemeral range (32768 and up on
+    Linux): a port bound later, after other processes start, is then never taken by one of their
+    outgoing connections."""
+    import random
     import socket
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
 
 
 def _listening(port: int) -> bool:
@@ -317,6 +327,7 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "ws" / "users" / "alice" / "notes").mkdir(parents=True)
     (d / "ws" / "users" / "bob").mkdir(parents=True)
     (d / "ws" / "users" / "alice" / "notes" / "plan.md").write_text(PLAN)
+    (d / "ws" / ".entelia-resource").write_text(json.dumps({"resource": "users"}))  # the storage's identity (targets.stamp)
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
     real = {"openrouter": os.environ["OPENROUTER_KEY"]} if os.environ.get("OPENROUTER_KEY") else {}  # test_real_model
     (d / "secrets.json").write_text(json.dumps({"mcp": SECRET, "inference-b": "b-token", "stream_key": secrets.token_hex(16),
@@ -331,6 +342,8 @@ def deployment(request, start_server, tmp_path: Path):
         root = "dep-" + os.urandom(4).hex()  # this test's own key prefix in the shared bucket
         s3 = s3_storage(url, root=root)
         s3.write("users", "/", "/users/alice/notes/plan.md", PLAN)
+        from entelia_workspace import targets as storage_targets
+        storage_targets.stamp(s3, "users")
         storage = {"s3": s3.targets}  # the executor selects s3 (the definition's storage_driver)
         spec["storage_driver"] = "s3"
     # the executor selects the runtime (the definition's sandbox_driver); the held adapters log and hold
@@ -449,9 +462,11 @@ def deployment(request, start_server, tmp_path: Path):
         proc.kill()
         proc.wait()
     # no session ends yet, so nothing disposes a session's runtime: the test removes its own
-    for home in (d / "sandboxes").glob("sbx-*") if (d / "sandboxes").exists() else ():
-        if shutil.which("docker"):
-            subprocess.run(["docker", "rm", "-f", f"entelia-sbx-{home.name}"], capture_output=True, check=False)
+    if shutil.which("docker"):  # its containers are labelled with its sandboxes root
+        found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=entelia.sandbox.root={d / 'sandboxes'}"],
+                               capture_output=True, text=True, check=False)
+        for c in found.stdout.split():
+            subprocess.run(["docker", "rm", "-f", c], capture_output=True, check=False)
     problems += [f"contract: {v}" for v in dep.contract_violations()]
     # production.md C5: no configured secret anywhere in the history, the states or the logs
     configured = [v for v in json.loads((d / "secrets.json").read_text()).values() if isinstance(v, str)]

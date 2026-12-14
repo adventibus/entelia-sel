@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from entelia_std.runtime import NotHere
+
 import hashlib
 import importlib
 import json
@@ -24,7 +26,7 @@ DRIVERS = {"process": "entelia_sandbox.runtimes:LocalRuntime", "bwrap": "entelia
            "container": "entelia_sandbox.runtimes:ContainerRuntime"}
 
 
-class Unresolvable(RuntimeError):
+class Unresolvable(NotHere):
     """This Worker cannot run the driver the executor selected: no answer, no fallback."""
 
 
@@ -56,8 +58,9 @@ def run_id(job: dict) -> str:
 
 def _unobserved(s: SandboxState) -> dict | None:
     """A done run whose answer says what it found of the runtime, not yet in its history."""
-    seen = set(s.runtime.get("seen", [])) if s.runtime else set()
-    return next((e for e in s.record if e["st"] == "done" and e["req"].get("op") in ("run", "start") and e["key"] not in seen
+    seen = s.runtime.get("seen", []) if s.runtime else []
+    return next((e for e in s.record if e["st"] == "done" and e["req"].get("op") in ("run", "start")
+                 and [e["via"], e["key"]] not in seen
                  and isinstance(e.get("out"), dict) and e["out"].get("ok", {}).get("runtime") in ("created", "recreated")),
                 None)
 
@@ -208,12 +211,17 @@ class Sandbox(ToolService):
     @transition(when=lambda g: g.state.runtime is not None and _unobserved(g.state) is not None)
     def observed(self, tx: Any) -> None:
         """The runtime's history, from the runs' answers: ``provisioned`` once a run created it;
-        each run that found it gone and recreated it is recorded in ``lost`` (lost, then ready
-        again: the files outside the Workspace are gone, the Workspace's are back)."""
+        each run that found it gone and recreated it counts in ``lost`` (lost, then ready again:
+        the files outside the Workspace are gone, the Workspace's are back), the last one named.
+        ``seen`` names the observed runs by their call (end and key) while their record entries
+        are kept: a released entry is never read again, so its mark goes with it (bounded)."""
         s = tx.state
         e = _unobserved(s)
         found = e["out"]["ok"]["runtime"]
-        rt = {**s.runtime, "provisioned": True, "seen": [*s.runtime.get("seen", []), e["key"]]}
+        kept = [[r["via"], r["key"]] for r in s.record]
+        seen = [m for m in s.runtime.get("seen", []) if m in kept]
+        rt = {**s.runtime, "provisioned": True, "seen": [*seen, [e["via"], e["key"]]]}
         if found == "recreated":
-            rt["lost"] = [*rt.get("lost", []), e["key"]]
+            rt["lost"] = (rt["lost"] if isinstance(rt.get("lost"), int) else len(rt.get("lost") or [])) + 1
+            rt["last_lost"] = [e["via"], e["key"]]
         s.runtime = rt

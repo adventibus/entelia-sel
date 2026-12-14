@@ -1,7 +1,8 @@
 # Proposal: releasing U's ingress record (SEL7.3 I0 extension)
 
-Status: **proposed, awaiting approval.** It changes a Formal law (SEL7.3 I0/I2), the `ingress`
-checker and the User API, so nothing is implemented.
+Status: **approved 2026-12-14: construction §2 (ordered keys and a watermark).** It changes a
+Formal law (SEL7.3 I0/I2), the `ingress` checker and the User API; the alternative (§3) is not
+taken.
 
 ## 1. The problem, measured (200 turns, with SEL4 T0′ in place)
 

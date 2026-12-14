@@ -27,6 +27,7 @@ import os
 import secrets as rnd
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -37,6 +38,23 @@ import yaml
 
 SEL = Path(__file__).resolve().parents[2]
 
+
+
+def free_port() -> int:
+    """A TCP port on 127.0.0.1, free now, below the kernel's ephemeral range (32768 and up on
+    Linux): a port bound later, after other processes start, is then never taken by one of their
+    outgoing connections."""
+    import random
+    import socket
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
 
 def until(test, timeout: float, what: str):
     deadline = time.monotonic() + timeout
@@ -141,6 +159,12 @@ class Reference:
                           region_name="us-east-1")
         if "users" not in [b["Name"] for b in s3.list_buckets().get("Buckets", [])]:
             s3.create_bucket(Bucket="users")
+        try:  # the storage's identity (entelia-workspace targets), written once, never renamed
+            s3.put_object(Bucket="users", Key=".entelia-resource", Body=json.dumps({"resource": "users"}).encode(),
+                          IfNoneMatch="*")
+        except s3.exceptions.ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "PreconditionFailed":
+                raise
         return {"users": {"endpoint": url, "bucket": "users", "root": "", "access_key_env": "ENTELIA_S3_KEY",
                           "secret_key_env": "ENTELIA_S3_SECRET"}}
 
@@ -176,7 +200,7 @@ class Reference:
         return url
 
     def mcp(self, secrets_file: Path) -> dict:
-        port = rnd.randbelow(10000) + 40000
+        port = free_port()  # a port the kernel reports free, never a guess in its ephemeral range
         self.spawn("mcp-http", [sys.executable, str(SEL / "tests" / "mcp_http_server.py"), str(secrets_file), str(port)])
         until(lambda: httpx.post(f"http://127.0.0.1:{port}/mcp", json={}).status_code in (400, 401, 404, 405, 406), 60,
               "the MCP server")
@@ -295,6 +319,7 @@ class Reference:
             s3 = {"s3": self.minio(s)}
         else:  # a local filesystem: the users' storage a directory of the deployment
             (self.dir / "ws" / "users").mkdir(parents=True)
+            (self.dir / "ws" / ".entelia-resource").write_text(json.dumps({"resource": "users"}))  # its identity
             s3 = {"storage": {"users": str(self.dir / "ws")}}
         issuer = self.keycloak()
         engine = self.engine()
@@ -320,6 +345,11 @@ class Reference:
             except ProcessLookupError:
                 pass
         for c in rec["containers"]:
+            subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        # the Sandbox's runtime containers of this deployment (labelled with its sandboxes root)
+        found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=entelia.sandbox.root={self.dir / 'sandboxes'}"],
+                               capture_output=True, text=True)
+        for c in found.stdout.split():
             subprocess.run(["docker", "rm", "-f", c], capture_output=True)
         f.unlink()
 

@@ -13,6 +13,14 @@ configuration (physical, never in a state)::
 One Worker serves executors of several drivers and resources at once. An adapter is
 ``Class(cfg)`` with ``serves(resource)`` and the ``StorageBackend`` operations.
 
+**The resource's own identity** (gate 42): a storage carries its name at its root, in
+``.entelia-resource`` (``{"resource": name}``), written once by the deployment tool (``stamp``).
+A Worker serves ``resource`` only from a storage that says it is ``resource``. Two Workers that
+reach it by different addresses serve the same executor. A Worker whose binding reaches another
+storage, or an unstamped one, refuses it: it never serves what is merely configured under the name.
+The entry is the deployment's, not the users': the Workspace neither shows it nor lets it be
+touched.
+
 **No fallback:** a target this Worker cannot resolve (an unknown driver, or a resource its
 configuration does not bind for that driver) raises ``Unresolvable``: the call is neither answered
 nor recorded, the activation fails and is released, and another Worker (or this one, reconfigured)
@@ -20,6 +28,8 @@ serves it. Another backend or resource is never used in its place.
 """
 
 from __future__ import annotations
+
+from entelia_std.runtime import NotHere
 
 import importlib
 import json
@@ -33,9 +43,36 @@ DRIVERS = {
 
 _lock = threading.Lock()
 _adapters: dict[tuple, Any] = {}
+_proven: set[tuple] = set()
+
+MARKER = ".entelia-resource"
 
 
-class Unresolvable(RuntimeError):
+def hidden(path: str) -> bool:
+    """The identity entry, or below it: never a user's path."""
+    return path == "/" + MARKER or path.startswith("/" + MARKER + "/")
+
+
+def identity(adapter: Any, resource: str) -> str | None:
+    """The name the storage bound here as ``resource`` gives itself, or None (unstamped, unreadable)."""
+    try:
+        data = adapter.read_bytes(resource, "/", "/" + MARKER)
+        found = json.loads(data).get("resource") if data is not None else None
+    except ValueError:
+        return None
+    return found if isinstance(found, str) else None
+
+
+def stamp(adapter: Any, resource: str) -> None:
+    """The deployment tool's: gives the storage bound as ``resource`` that identity, once. A
+    storage that already says it is another resource is never renamed."""
+    adapter.create(resource, "/", "/" + MARKER, json.dumps({"resource": resource}))
+    found = identity(adapter, resource)
+    if found != resource:
+        raise ValueError(f"the storage bound as {resource!r} is {found!r}")
+
+
+class Unresolvable(NotHere):
     """This Worker cannot reach the storage the executor selected."""
 
 
@@ -52,4 +89,11 @@ def resolve(driver: str, resource: str, cfg: dict[str, Any]) -> Any:
             adapter = _adapters[key] = getattr(importlib.import_module(module), name)(cfg)
     if not adapter.serves(resource):
         raise Unresolvable(f"this Worker binds no {driver} storage {resource!r}")
+    if (key, resource) not in _proven:  # once per binding: the storage behind it says who it is
+        found = identity(adapter, resource)
+        if found != resource:
+            raise Unresolvable(f"the {driver} storage this Worker binds as {resource!r} is "
+                               f"{'unstamped' if found is None else repr(found)}")
+        with _lock:
+            _proven.add((key, resource))
     return adapter

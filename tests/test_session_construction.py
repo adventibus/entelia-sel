@@ -87,3 +87,32 @@ def test_ingress_record_conflict_and_bad_requests(worker):
     assert s.requests["k1"]["status"] == "accepted"  # waits for R: nothing else does
     assert s.conflicts == ["k1"]
     assert s.requests["k2"] == {**s.requests["k2"], "status": "done", "out": P.refused("unknown_prompt")}
+
+
+def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker):
+    """Directive F.2 (review): ending a session is not reported ok when a cleanup was refused or
+    is uncertain. Every closer's answer is kept: settled, refused (sent again at a later ``end``)
+    or uncertain (reported, never repeated automatically)."""
+    runtime.configure({**runtime.config(), "policy": {"allow": {"alice": ["session:end"]}}})
+    us = UserSession()
+    closers = {"sandbox": {"end": P.ref(E1), "call": {"op": "dispose"}, "st": "held"},
+               "vm": {"end": P.ref(E2), "call": {"op": "dispose"}, "st": "held"}}
+    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc", closers=closers)
+    end = lambda key: json.dumps({"op": "end", "key": key,  # noqa: E731
+                                  "assertion": authz.identity().mint("alice", "session.cccccccc")}).encode()
+    s, commits = settle(us, s0, [end("e1")], e1=Payload([]), e2=Payload([]))
+    [d1], [d2] = written(commits, E1, P.Call), written(commits, E2, P.Call)
+    assert d1.req == d2.req == {"op": "dispose"}
+    s, _ = settle(us, s, e1=P.Reply(d1.key, d1.req, P.refused("store_unavailable")).payload(), e2=Payload([]))
+    assert s.requests["e1"]["status"] == "accepted"  # not answered while a cleanup is outstanding
+    s, _ = settle(us, s, e2=P.Reply(d2.key, d2.req, P.UNCERTAIN).payload(), e1=Payload([]))
+    assert s.requests["e1"]["out"] == P.ok({"cleanup_required": {"sandbox": P.refused("store_unavailable"),
+                                                                 "vm": P.UNCERTAIN}})
+    assert {n: c["st"] for n, c in s.closers.items()} == {"sandbox": "refused", "vm": "uncertain"}
+    s, commits = settle(us, s, [end("e2")], e1=Payload([]), e2=Payload([]))  # asked again: the refused one only
+    assert len(written(commits, E1, P.Call)) == 1 and written(commits, E2, P.Call) == []
+    [again] = written(commits, E1, P.Call)
+    s, _ = settle(us, s, e1=P.Reply(again.key, again.req, P.ok({"disposed": True})).payload(), e2=Payload([]))
+    assert s.requests["e2"]["out"] == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
+    s, _ = settle(us, s, [end("e3")], e1=Payload([]), e2=Payload([]))
+    assert s.requests["e3"]["out"] == P.refused("ended")  # nothing refused is left to ask again

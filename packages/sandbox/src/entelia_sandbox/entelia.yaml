@@ -15,13 +15,13 @@ programs:
             Run a command (argv, no shell) in an isolated sandbox over your workspace; `dir` is the
             working directory, an absolute workspace path (omitted or empty: the root of your workspace). Nonrepeatable: an uncertain run is not retried.
           effect_group: command
-          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
+          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string, default: ""}}}
         start:
           description: >-
             Start a long command (argv, no shell) in the background over your workspace; answers its `run`
             id at once. Follow it with poll; stop it with cancel. Nonrepeatable.
           effect_group: command
-          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string}}}
+          input_schema: {type: object, required: [argv], properties: {argv: {type: array, items: {type: string}}, dir: {type: string, default: ""}}}
         poll:
           description: >-
             The state of a started run: `running`, or its end (`exited` or `cancelled`, with exit, stdout,

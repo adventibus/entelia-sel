@@ -29,6 +29,8 @@ reconfigured) serves it. Another backend is never used in its place.
 
 from __future__ import annotations
 
+from entelia_std.runtime import NotHere
+
 import importlib
 import json
 import threading
@@ -58,7 +60,7 @@ _lock = threading.Lock()
 _adapters: dict[tuple, Any] = {}
 
 
-class Unresolvable(RuntimeError):
+class Unresolvable(NotHere):
     """This Worker cannot reach the target the executor selected."""
 
 

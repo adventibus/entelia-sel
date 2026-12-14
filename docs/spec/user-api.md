@@ -83,9 +83,25 @@ checks verify that the Agent's parameters are the target's, overlaid only by tho
 settings.
 
 **Streamed output.** `GET /v1/sessions/{id}/stream?from=<n>&wait=<s>` → `text/event-stream`: the
-session's inference deltas from index `n`, each `{id, turn, n, delta | end, committed: false}`. It
+session's inference deltas whose sequence number `id` is `n` or later, each `{id, turn, n, delta |
+end, committed: false}`. `id` is the session's own counter, never reused; the gateway keeps the last
+2,000. A reader behind them gets first `{id: n, gap: {from, to}, next, committed: false}`: the
+deltas `from`…`to−1` are gone, the committed history covers them, and it reads on from `next`. It
 is the principal's only, and is held in the gateway's memory, never stored. The committed answer is
 the result; a delta may be missing or repeated (proposals/package-lifecycle.md §3).
+
+**Releasing the record (I0′, approved 2026-12-14; proposals/ingress-record-release.md §2).**
+- A request may carry `seq`, a non-negative integer that the client increases with each request
+  of the session, alongside its `key`.
+- The client may send `POST /v1/sessions/{id}/requests` `{op: "release", below: b}` once every
+  request with `seq < b` is `done` and its result has been read; it never sends one with
+  `seq < b` again.
+- `U` then raises its watermark `low` to `max(low, b)` and drops the settled entries with
+  `seq < low`. The release itself is not recorded, so it never grows the record.
+- A request with `seq < low` is answered `409 {error: "released"}` by the gateway and is
+  ignored by `U`: it is never executed again.
+- The status of a released key is `released`.
+- Requests without `seq` are never released. Only the session's principal releases.
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,

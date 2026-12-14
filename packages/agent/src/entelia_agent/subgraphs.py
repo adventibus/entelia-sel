@@ -574,12 +574,14 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
     else:
         svc, req, mcp = tool["service"], {**inp, "op": tool["op"]}, False
     group = tool.get("group")
-    d = harness.effect_digest(svc, req, group)
+    one = harness.canonical(inp, tool.get("input_schema"))  # the effect, whatever defaults were spelled out
+    same = {**req, "input": one} if mcp else ({**one, "op": req["op"]} if isinstance(one, dict) else req)
+    d = harness.effect_digest(svc, same, group)
     if any(u["digest"] == d for u in s.uncertain):  # whatever the tool's name, the call's key or its group's op
         return result(s, cid, P.refused("uncertain_not_repeated"))
     if len(s.uncertain) >= limits(s)["uncertain"]:
         return result(s, cid, P.refused("uncertainty_limit"))
-    s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp,
+    s.invocations[iid] = {"st": "pending", "cid": cid, "turn": turn, "service": svc, "req": req, "mcp": mcp, "digest": d,
                           **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {})}
     return None
 
@@ -712,7 +714,7 @@ class Invocation(Fragment):
             s.creds.pop(inv["service"], None)
         if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped
             s.uncertain.append({"service": inv["service"], "reported": False,
-                                "digest": harness.effect_digest(inv["service"], inv["req"], inv.get("group")),
+                                "digest": inv.get("digest") or harness.effect_digest(inv["service"], inv["req"], inv.get("group")),
                                 "req": harness.clip(inv["req"], 500)})
 
 

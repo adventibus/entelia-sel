@@ -26,9 +26,20 @@ pytest.importorskip("mcp.server.mcpserver", reason="the MCP SDK (pip install mcp
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A TCP port on 127.0.0.1, free now, below the kernel's ephemeral range (32768 and up on
+    Linux): a port bound later, after other processes start, is then never taken by one of their
+    outgoing connections."""
+    import random
+    import socket
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
 
 
 def start(tmp_path: Path, *flags: str):

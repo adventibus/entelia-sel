@@ -171,9 +171,24 @@ def s5_package_and_mcp_tools(c: Client, ctx: dict) -> str:
 def s6_sandbox(c: Client, ctx: dict) -> str:
     sid = ctx["sid"]
     out = c.say("alice", sid, "c1", "m4", "Run the command `wc -l notes/plan.md` in the sandbox and tell me the number.")
-    called = c.tools_called("alice", sid, "c1")
-    assert "sandbox__run" in called, called
-    return f"sandbox__run used; {out.get('ok', {}).get('text', out)!r:.80}"
+    events = c.transcript("alice", sid, "c1")
+    runs = {x["id"] for e in events if e["kind"] == "assistant" for x in e["calls"] if x["name"] == "sandbox__run"}
+    assert runs, {x["name"] for e in events if e["kind"] == "assistant" for x in e["calls"]}
+    # the command ran: some run's answer is an exit of 0 whose output counts the plan's 4 lines
+    # (a run that could not start answers an error or a nonzero exit, and must not pass)
+    def parsed(content):
+        if isinstance(content, str):
+            try:
+                return json.loads(content)
+            except ValueError:
+                return content
+        return content
+    results = [parsed(e["content"]) for e in events if e["kind"] == "result" and e["cid"] in runs]
+    ran = [r for r in results if isinstance(r, dict) and r.get("ok", {}).get("exit") == 0
+           and r["ok"].get("stdout", "").split()[:1] == ["4"]]
+    assert ran, results
+    assert "4" in out.get("ok", {}).get("text", ""), out
+    return f"sandbox__run ran (exit 0, 4 lines); {out['ok']['text']!r:.80}"
 
 
 def s7_subagent(c: Client, ctx: dict) -> str:
@@ -221,7 +236,8 @@ def s8_s9_killed_during_execution(c: Client, ctx: dict) -> str:
     key = f"m8-{time.monotonic_ns()}"
     status, out = c.call("alice", "POST", f"/v1/sessions/{sid}/requests", {
         "key": key, "op": "message", "conversation": "c8",
-        "text": f"Run exactly this command in the sandbox, once: `{marker} && echo finished`. Then tell me its output."})
+        "text": f"Run this command in the sandbox, once, with argv exactly "
+                f"[\"/bin/sh\", \"-c\", \"{marker} && echo finished\"]. Then tell me its output."})
     assert status == 202, (status, out)
     seen: set[int] = set()
     stop = threading.Event()

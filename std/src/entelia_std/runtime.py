@@ -96,6 +96,92 @@ class InvocationFailed(Exception):
     """An invocation started and raised: its external effect is unknown."""
 
 
+class NotHere(RuntimeError):
+    """This Worker cannot serve the call: the backend its executor selected is not reachable or not
+    resolvable here. No answer and nothing recorded; another Worker (or this one, reconfigured)
+    serves it. Every package's ``Unresolvable`` is one."""
+
+
+class Transient(RuntimeError):
+    """A backend failure expected to pass (rate limits, overload, timeouts, lost connections):
+    the call is tried again later, never answered for it and never counted as a defect. A package
+    may raise it; ``transient`` also recognizes the standard library's and httpx's forms."""
+
+
+TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+
+def transient(error: BaseException) -> bool:
+    """Whether ``error`` is a transient backend failure (``Transient``, a timeout, a lost or
+    refused connection, or an HTTP status in ``TRANSIENT_STATUS``)."""
+    import urllib.error
+    if isinstance(error, (Transient, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in TRANSIENT_STATUS
+    if isinstance(error, urllib.error.URLError):
+        return True
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - httpx is a dependency of every Worker
+        return False
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in TRANSIENT_STATUS
+    return isinstance(error, httpx.TransportError)
+
+
+_transients: dict[str, int] = {}
+
+
+def wait_transient(key: Any, error: BaseException) -> None:
+    """Backs off before a transient failure of ``key`` is tried again (doubling, at most 30 s
+    on this Worker), and logs it. Nothing is counted toward ``FAILURES``."""
+    k = json.dumps(key, sort_keys=True, default=str)
+    with _lock:
+        n = _transients[k] = min(_transients.get(k, 0) + 1, 16)
+        if len(_transients) > 4096:  # bounded: the oldest marks go first
+            for old in list(_transients)[:1024]:
+                _transients.pop(old, None)
+    _log.warning("transient failure (attempt %d), tried again: %s: %s", n, type(error).__name__, error)
+    time.sleep(min(0.5 * 2 ** (n - 1), 30.0))
+
+
+def succeeded(key: Any) -> None:
+    """Clears the failure counts of ``key`` once it succeeded."""
+    k = json.dumps(key, sort_keys=True, default=str)
+    with _lock:
+        _transients.pop(k, None)
+        _failures.pop(k, None)
+
+
+FAILURES = 3  # failed attempts of one repeatable call on this Worker before it is answered refused
+_failures: dict[str, int] = {}
+_log = logging.getLogger("entelia_std.runtime")
+
+
+def failed_again(key: Any, error: BaseException) -> bool:
+    """Counts a repeatable invocation that raised (not ``NotHere``) on this Worker: True while it
+    may be tried again, False once it has failed ``FAILURES`` times. The defect is then logged with
+    its traceback for the operator, and the caller answers it refused, so that one bad request
+    never holds its executor's later calls behind it for good. Repeating, or not repeating, such a
+    call loses nothing: it is read, idempotent or deduplicated."""
+    k = json.dumps(key, sort_keys=True, default=str)
+    with _lock:
+        n = _failures[k] = _failures.get(k, 0) + 1
+        if n >= FAILURES:
+            _failures.pop(k, None)
+        if len(_failures) > 4096:  # bounded: the oldest marks go first
+            for old in list(_failures)[:1024]:
+                _failures.pop(old, None)
+    if n < FAILURES:
+        _log.warning("invocation failed (%d of %d): %s: %s", n, FAILURES, type(error).__name__, error)
+        time.sleep(min(0.2 * 2 ** n, 2.0))  # backoff before the activation is given up
+        return True
+    _log.error("invocation failed %d times, answered refused(program_error): %s", n, key,
+               exc_info=(type(error), error, error.__traceback__))
+    return False
+
+
 _STARTED = object()
 
 

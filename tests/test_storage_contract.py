@@ -140,7 +140,8 @@ def test_one_worker_serves_executors_of_different_backends(minio, tmp_path):
     from entelia_std import runtime
     from entelia_workspace import WorkspaceState, targets
     (tmp_path / "local").mkdir()
-    s3 = s3_storage(minio["url"], root="two-drivers")
+    s3 = s3_storage(minio["url"], root="two-drivers", stamp=True)
+    (tmp_path / "local" / ".entelia-resource").write_text('{"resource": "local-users"}')
     cfg = {"storage": {"local-users": str(tmp_path / "local")}, "s3": s3.targets}
     runtime.configure(cfg)
     try:
@@ -159,5 +160,57 @@ def test_one_worker_serves_executors_of_different_backends(minio, tmp_path):
         # a replacement Worker binding the same resource names reaches the same storage
         runtime.configure({"storage": {"local-users": str(tmp_path / "local")}, "s3": dict(s3.targets)})
         assert run(ob, {"op": "read", "path": "/u/alice/x"}) == P.ok({"text": "in the bucket"})
+    finally:
+        runtime.configure({})
+
+
+def test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it(minio, tmp_path):
+    """Gate 42. Two Workers reach one storage by different addresses (127.0.0.1 and localhost, a
+    directory and a link to it): both serve it, because the storage says it is ``users``. A Worker
+    whose binding under that name reaches another storage, unstamped or stamped as another
+    resource, refuses it and serves nothing from it. The identity is the deployment's: the
+    Workspace neither shows nor lets anyone touch it."""
+    from fixtures.minio import s3_storage
+    from entelia_workspace import targets
+    s3 = s3_storage(minio["url"], root="ident", stamp=True)
+    s3.write("users", "/", "/u/alice/x", "the one")
+    by_name = {**s3.targets["users"], "endpoint": minio["url"].replace("127.0.0.1", "localhost")}
+    for t in (s3.targets["users"], by_name):
+        store = targets.resolve("s3", "users", {"s3": {"users": t}})
+        assert Workspace.operate(store, "users", A, "rw", "/u/alice/x", {"op": "read", "path": "/u/alice/x"}) == \
+            P.ok({"text": "the one"})
+    for wrong in ("ident-other", "ident-unstamped"):  # the same bucket, another root: another storage
+        other = s3_storage(minio["url"], root=wrong)
+        if wrong == "ident-other":
+            other.write("users", "/", "/.entelia-resource", '{"resource": "archive"}')
+        with pytest.raises(targets.Unresolvable, match="unstamped" if wrong.endswith("unstamped") else "archive"):
+            targets.resolve("s3", "users", {"s3": {"users": dict(other.targets["users"])}})
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / ".entelia-resource").write_text('{"resource": "users"}')
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    for d in ("real", "link"):
+        targets.resolve("filesystem", "users", {"storage": {"users": str(tmp_path / d)}})
+    (tmp_path / "elsewhere").mkdir()
+    with pytest.raises(targets.Unresolvable, match="unstamped"):
+        targets.resolve("filesystem", "users", {"storage": {"users": str(tmp_path / "elsewhere")}})
+
+
+def test_the_identity_entry_is_never_a_users_file(monkeypatch, tmp_path):
+    """The root scope's holder neither sees, reads, writes nor deletes the identity entry."""
+    from entelia_std import runtime
+    from entelia_workspace import WorkspaceState
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / ".entelia-resource").write_text('{"resource": "users"}')
+    (tmp_path / "w" / "a.txt").write_text("a")
+    runtime.configure({"storage": {"users": str(tmp_path / "w")}})
+    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: ("end", "/", "rw")))  # the root scope
+    try:
+        ws, s = Workspace(), WorkspaceState(resource="users", driver="filesystem")
+        call = lambda req: ws.invoke(s, {"via": "end", "req": req})  # noqa: E731
+        assert call({"op": "list", "path": "/"}) == P.ok({"names": ["a.txt"]})
+        for req in ({"op": "read", "path": "/.entelia-resource"}, {"op": "write", "path": "/.entelia-resource", "text": "x"},
+                    {"op": "delete", "path": "/.entelia-resource"}, {"op": "stat", "path": "/.entelia-resource/x"}):
+            assert call(req)["refused"].startswith("out_of_scope"), req
+        assert (tmp_path / "w" / ".entelia-resource").read_text() == '{"resource": "users"}'
     finally:
         runtime.configure({})

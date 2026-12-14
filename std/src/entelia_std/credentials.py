@@ -27,7 +27,7 @@ class StoreUnavailable(RuntimeError):
     """The credential store did not answer: not a missing secret, and nothing was used."""
 
 
-class UnknownDomain(RuntimeError):
+class UnknownDomain(runtime.NotHere):
     """The Worker's configuration has no such trust domain: unresolvable, never another one."""
 
 

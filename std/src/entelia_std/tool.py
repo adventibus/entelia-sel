@@ -192,7 +192,20 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 job = first(tx, "ready")
                 getattr(self, "reachable", lambda s, j: None)(tx.state, job)
                 tx.state.work.remove(job)
-                done(tx, call_of(job), self.invoke(tx.state, job))
+                key = [type(self).__name__, job["via"], job["key"]]
+                try:
+                    out = self.invoke(tx.state, job)
+                except runtime.NotHere:
+                    raise  # no answer: another Worker serves it
+                except Exception as e:  # noqa: BLE001 — told apart below
+                    if runtime.transient(e):
+                        runtime.wait_transient(key, e)
+                        raise  # no answer: tried again after the backoff, never counted
+                    if runtime.failed_again(key, e):
+                        raise  # a defect, perhaps: tried again a bounded number of times
+                    out = P.refused("program_error")
+                runtime.succeeded(key)
+                done(tx, call_of(job), out)
 
         if nonrepeatable:
             @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "intent")]},

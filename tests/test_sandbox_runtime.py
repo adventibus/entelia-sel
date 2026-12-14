@@ -17,6 +17,7 @@ def store(tmp_path):
     (tmp_path / "scope").mkdir()
     (tmp_path / "scope" / "f.txt").write_text("a\nb\n")
     (tmp_path / "outside.txt").write_text("host secret")
+    (tmp_path / ".entelia-resource").write_text('{"resource": "r"}')  # its identity, as deployed
     return tmp_path
 
 
@@ -31,6 +32,22 @@ def test_bwrap_isolates(store):
     net = rt.run(["cat", "/proc/net/dev"], attached)["stdout"]
     assert [line.split(":")[0].strip() for line in net.splitlines()[2:]] == ["lo"]  # no network but loopback
     assert LocalRuntime({"storage": {"r": str(store)}}).run(["cat", secret], attached)["stdout"] == "host secret"
+
+
+def test_a_storage_that_is_not_the_attached_resource_is_not_attached(store, tmp_path_factory):
+    """Gate 42 at the Sandbox: it reaches the storage by its own Worker's binding, and attaches only
+    a storage that says it is the attached resource; the identity entry is never synchronized."""
+    for given in (None, '{"resource": "archive"}'):
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        (elsewhere / "scope").mkdir()
+        if given:
+            (elsewhere / ".entelia-resource").write_text(given)
+        with pytest.raises(NotAttachable, match="archive" if given else "unstamped"):
+            LocalRuntime({"storage": {"r": str(elsewhere)}}).run(["ls"], {"resource": "r", "prefix": "/scope", "mode": "r"})
+    out = LocalRuntime({"storage": {"r": str(store)}}).run(["sh", "-c", "ls -A; echo x > .entelia-resource"],
+                                                           {"resource": "r", "prefix": "/", "mode": "rw"})
+    assert ".entelia-resource" not in out["stdout"].split()
+    assert (store / ".entelia-resource").read_text() == '{"resource": "r"}'
 
 
 def test_a_scope_whose_directory_is_outside_its_resource_is_not_attached(store, tmp_path_factory):
@@ -58,7 +75,7 @@ def test_a_scope_on_s3_is_copied_in_and_nothing_else(minio, runtime):
     """C2: a Workspace scope on S3 attached to a run: the objects under the prefix only, in the
     scratch copy (isolated too: the runtime has no network); over the size limit, not attached."""
     from fixtures.minio import s3_storage
-    s3 = s3_storage(minio["url"], root="sandbox-" + runtime.__name__)
+    s3 = s3_storage(minio["url"], root="sandbox-" + runtime.__name__, stamp=True)
     s3.write("users", "/", "/u/alice/notes/f.txt", "a\nb\n")
     s3.write("users", "/", "/u/alice/top.txt", "t")
     s3.write("users", "/", "/u/bob/secret.txt", "bob's")
@@ -122,6 +139,7 @@ def _scope(kind, request, tmp_path):
     if kind == "filesystem":
         (tmp_path / "res" / "u" / "alice").mkdir(parents=True)
         base = tmp_path / "res" / "u" / "alice"
+        (tmp_path / "res" / ".entelia-resource").write_text('{"resource": "users"}')
         cfg = {"storage": {"users": str(tmp_path / "res")}}
         rd = lambda rel: (base / rel).read_text() if (base / rel).exists() else None  # noqa: E731
         wr = lambda rel, t: ((base / rel).parent.mkdir(parents=True, exist_ok=True), (base / rel).write_text(t))  # noqa: E731
@@ -129,7 +147,7 @@ def _scope(kind, request, tmp_path):
         import hashlib
         from fixtures.minio import s3_storage
         m = request.getfixturevalue("minio")
-        s3 = s3_storage(m["url"], root="rt-" + hashlib.sha256(request.node.name.encode()).hexdigest()[:10])
+        s3 = s3_storage(m["url"], root="rt-" + hashlib.sha256(request.node.name.encode()).hexdigest()[:10], stamp=True)
         cfg = {"s3": s3.targets}
         rd = lambda rel: s3.read("users", "/", "/u/alice/" + rel)  # noqa: E731
         wr = lambda rel, t: s3.write("users", "/", "/u/alice/" + rel, t)  # noqa: E731
@@ -154,8 +172,12 @@ def test_a_persistent_runtime_keeps_its_files_and_writes_back(runtime, storage, 
         wr("notes/c.txt", "from the workspace\n")
         out = rt.exec(rid, ["sh", "-c", "cat tmp.txt notes/c.txt; rm notes/b.txt"], "", attached)
         assert out["stdout"] == "kept\nfrom the workspace\n", out
-        assert out["pulled"] == ["notes/c.txt"] and out["synced"]["deleted"] == ["notes/b.txt"]
-        assert rd("notes/b.txt") is None
+        assert out["pulled"] == ["notes/c.txt"]
+        if storage == "filesystem":
+            assert out["synced"]["deleted"] == ["notes/b.txt"] and rd("notes/b.txt") is None
+        else:  # MinIO ignores If-Match on DELETE: the deletion is reported, never made unconditionally
+            assert out["synced"]["deleted"] == [] and out["synced"]["not_deleted"] == ["notes/b.txt"]
+            assert rd("notes/b.txt") == "new\n"
         # a change of the storage between runs is pulled in first, then the run's own goes back
         wr("notes/a.txt", "workspace edit\n")
         out = rt.exec(rid, ["sh", "-c", "cat a.txt; echo run edit > a.txt"], "notes", attached)
@@ -256,3 +278,110 @@ def test_disposing_a_runtime_ends_its_started_runs(runtime, request, tmp_path):
         time.sleep(0.1)
     else:
         raise AssertionError(f"the run's process group {pid} outlived the disposal")
+
+
+@pytest.mark.parametrize("storage", ["filesystem", "s3"])
+def test_a_write_between_the_compare_and_the_write_back_is_a_conflict_never_lost(storage, request, tmp_path, monkeypatch):
+    """Directive F.2 #1. Write-back is conditional at the backend: another writer's change that lands
+    after the Sandbox compared the file and before it writes is never overwritten. On a filesystem
+    the Workspace's own write waits for the writers' lock; on S3 the store refuses the stale
+    If-Match. Either way that change survives and the run's is reported as a conflict."""
+    import threading
+    from entelia_sandbox import attachment
+    cfg, attached, rd, wr = _scope(storage, request, tmp_path)
+    wr("notes/a.txt", "base\n")
+    rt = LocalRuntime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    rt.ensure(rid, attached)
+    try:
+        cls = attachment.FsScope if storage == "filesystem" else attachment.S3Scope
+        real = cls.__dict__["_current"]
+        real = real.__func__ if isinstance(real, staticmethod) else real.__get__
+        other: list = []
+
+        def between(self, *a):  # the compare: then another writer, before the Sandbox's write
+            got = real(*a) if storage == "filesystem" else real(self)(*a)
+            if not other:
+                if storage == "filesystem":  # the Workspace's write: it must wait for the lock
+                    from entelia_workspace.storage import LocalStorage
+                    t = threading.Thread(target=LocalStorage(cfg).write,
+                                         args=("users", "/u/alice", "/u/alice/notes/a.txt", "workspace\n"))
+                    t.start()
+                    other.append(t)
+                    t.join(0.5)
+                    assert t.is_alive()  # held off by the Sandbox's lock until its write is done
+                else:
+                    wr("notes/a.txt", "workspace\n")
+                    other.append(None)
+            return got
+        monkeypatch.setattr(cls, "_current", between)
+        out = rt.exec(rid, ["sh", "-c", "echo sandbox > notes/a.txt"], "", attached)
+        if storage == "filesystem":  # the Sandbox won the lock: its write, then the Workspace's
+            other[0].join(5)
+            assert out["synced"]["written"] == ["notes/a.txt"] and rd("notes/a.txt") == "workspace\n"
+        else:  # the store saw the other write first: the Sandbox's is refused, reported
+            assert out["conflicts"] == ["notes/a.txt"] and rd("notes/a.txt") == "workspace\n"
+    finally:
+        rt.dispose(rid)
+
+
+def test_a_reused_pid_is_never_taken_for_the_run(request, tmp_path):
+    """Directive F.2 #2. A run is known by its waiter's identity (the host's boot and the process's
+    start), not by a pid alone. When the pid now names another process (after a host restart or a
+    long pause), the run is not running (``lost``: its effects unknown), and a cancel kills nothing."""
+    import json
+    import subprocess
+    import time
+    cfg, attached, _, _ = _scope("filesystem", request, tmp_path)
+    rt = LocalRuntime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid, run = "rt-" + os.urandom(4).hex(), "run-00000000000000e1"
+    rt.ensure(rid, attached)
+    rt.launch(rid, run, ["sleep", "30"], "", attached)
+    d = rt._run_dir(rid, run)
+    assert rt.poll(rid, run, attached) == {"status": "running"}
+    rt.cancel(rid, run)
+    time.sleep(0.5)
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)  # an unrelated process ...
+    try:
+        (d / "cancelled").unlink()
+        known = json.loads((d / "identity").read_text())
+        (d / "identity").write_text(json.dumps({"pid": other.pid, "id": known["id"]}))  # ... at the run's pid
+        (d / "pid").write_text(str(other.pid))
+        assert rt.poll(rid, run, attached) == {"status": "lost"}
+        assert rt.cancel(rid, run) is False
+        time.sleep(0.2)
+        assert other.poll() is None  # untouched
+    finally:
+        other.kill()
+        other.wait()
+        rt.dispose(rid)
+
+
+@needs_docker
+def test_a_container_of_another_deployment_with_the_same_runtime_id_is_never_taken(store, tmp_path):
+    """Found by the reference run: a runtime id comes from the executor's identity, so it repeats
+    across deployments. A container left by an earlier deployment for the same id (its files
+    gone) must never serve this one: each runtime home's container is named by the home's own
+    creation mark, and labelled with its sandboxes root."""
+    import subprocess
+    rid = "sbx-" + "0" * 20
+    stale = f"entelia-sbx-{rid}"  # an older deployment's container, by the id alone
+    subprocess.run(["docker", "rm", "-f", stale], capture_output=True)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    subprocess.run(["docker", "run", "-d", "--name", stale, "-v", f"{gone}:/work", "alpine:3", "sleep", "600"],
+                   capture_output=True, check=True)
+    gone.rmdir()
+    try:
+        rt = ContainerRuntime({"storage": {"r": str(store)}, "sandbox_root": str(tmp_path / "sandboxes")})
+        sc = {"resource": "r", "prefix": "/scope", "mode": "r"}
+        assert rt.ensure(rid, sc) is True
+        assert rt.name(rid) != stale
+        out = rt.exec(rid, ["sh", "-c", "pwd && ls"], "", sc)
+        assert out["exit"] == 0 and out["stdout"].startswith("/work"), out
+        label = subprocess.run(["docker", "inspect", "-f", "{{index .Config.Labels \"entelia.sandbox.root\"}}", rt.name(rid)],
+                               capture_output=True, text=True).stdout.strip()
+        assert label == str(tmp_path / "sandboxes")
+        rt.stop(rid)
+    finally:
+        subprocess.run(["docker", "rm", "-f", stale], capture_output=True)

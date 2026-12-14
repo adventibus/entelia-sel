@@ -74,7 +74,7 @@ class Workspace(ToolService):
         path = S.norm(req.get("path"))
         # the scope named (the caller's own): a model that sent "users/a", "" or "/" can correct it
         outside = P.refused(f"out_of_scope: path must be absolute, within {prefix}")
-        if path is None or not S.within(path, prefix):
+        if path is None or not S.within(path, prefix) or targets.hidden(path):
             return outside
         store: StorageBackend = targets.resolve(s.driver, s.resource, runtime.config())  # Unresolvable: no answer
         try:
@@ -94,7 +94,8 @@ class Workspace(ToolService):
             text = store.read(resource, prefix, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
         if op == "list":
-            return P.ok({"names": store.list(resource, prefix, path)})
+            names = store.list(resource, prefix, path)
+            return P.ok({"names": [n for n in names if not (path == "/" and n == targets.MARKER)]})
         if op == "stat":
             st = store.stat(resource, prefix, path)
             return P.ok(st) if st is not None else P.refused("not_found")

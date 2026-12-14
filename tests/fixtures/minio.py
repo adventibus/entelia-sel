@@ -14,9 +14,20 @@ MINIO = os.environ.get("ENTELIA_MINIO_BIN")
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A TCP port on 127.0.0.1, free now, below the kernel's ephemeral range (32768 and up on
+    Linux): a port bound later, after other processes start, is then never taken by one of their
+    outgoing connections."""
+    import random
+    import socket
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
 
 
 @pytest.fixture(scope="session")
@@ -47,10 +58,16 @@ def minio(tmp_path_factory):
     proc.wait()
 
 
-def s3_storage(url: str, root: str = "") -> object:
+def s3_storage(url: str, root: str = "", stamp: bool = False) -> object:
+    """An adapter on resource ``users`` (``root`` in the bucket); ``stamp``: given its identity, as
+    a deployment tool does, so that Workers serve it (entelia-workspace targets)."""
     from entelia_workspace.s3 import S3Storage
-    return S3Storage({"s3": {"users": {"endpoint": url, "bucket": "users", "root": root,
-                                       "access_key_env": "ENTELIA_TEST_S3_KEY",
-                                       "secret_key_env": "ENTELIA_TEST_S3_SECRET"}}})
+    from entelia_workspace import targets
+    s = S3Storage({"s3": {"users": {"endpoint": url, "bucket": "users", "root": root,
+                                    "access_key_env": "ENTELIA_TEST_S3_KEY",
+                                    "secret_key_env": "ENTELIA_TEST_S3_SECRET"}}})
+    if stamp:
+        targets.stamp(s, "users")
+    return s
 
 

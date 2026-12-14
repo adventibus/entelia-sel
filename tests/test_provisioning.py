@@ -57,6 +57,8 @@ def m0():
 def system(start_server, tmp_path):
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     cfg = tmp_path / "worker.json"
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    (tmp_path / "ws" / ".entelia-resource").write_text('{"resource": "files"}')  # its identity, as deployed
     cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}}))
     workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
                                  str(server.dir / "worker.token"), str(cfg), f"w{i}"],

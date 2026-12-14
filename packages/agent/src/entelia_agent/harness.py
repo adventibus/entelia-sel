@@ -291,6 +291,16 @@ UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is n
                   "Ask the user before doing it again in any form.")
 
 
+def canonical(inp: Any, input_schema: Any) -> Any:
+    """The input as one effect: a property given its schema's declared ``default`` is the same
+    call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``)."""
+    props = input_schema.get("properties") if isinstance(input_schema, dict) else None
+    if not isinstance(inp, dict) or not isinstance(props, dict):
+        return inp
+    return {k: v for k, v in inp.items()
+            if not (isinstance(props.get(k), dict) and "default" in props[k] and props[k]["default"] == v)}
+
+
 def effect_digest(service: str, req: dict, group: str | None = None) -> str:
     """What makes two calls one effect (decision 1): the service and the request, or, for
     operations whose description declares one ``effect_group``, the service, the group and the

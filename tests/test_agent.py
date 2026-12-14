@@ -23,8 +23,9 @@ from entelia_std import protocol as P
 
 U, ENV, WS, AUTH = (Endpoint(Init(i), "+") for i in range(4))
 FRESH = iter(range(100, 10_000))
-OPS = {"run": {"description": "run", "input_schema": {"type": "object"}, "effect_group": "command"},
-       "start": {"description": "start", "input_schema": {"type": "object"}, "effect_group": "command"},
+DIR = {"type": "object", "properties": {"argv": {"type": "array"}, "dir": {"type": "string", "default": ""}}}
+OPS = {"run": {"description": "run", "input_schema": DIR, "effect_group": "command"},
+       "start": {"description": "start", "input_schema": DIR, "effect_group": "command"},
        "poll": {"description": "poll", "input_schema": {"type": "object"}}}
 SKILL = "---\nname: review\ndescription: How to review a change.\n---\nRead the diff first.\n"
 
@@ -277,8 +278,10 @@ def test_a_follow_up_waits_and_stop_ends_the_turn_while_late_replies_are_recorde
 def test_an_uncertain_effect_is_reported_and_never_repeated():
     """Decision 1: a call answered uncertain is not made again, by the same operation or by another
     of its effect group (the Sandbox's run and start: one command); the result tells the model to
-    ask the user; the answer reports it. Another command of the group is still made."""
-    calls = iter([("sandbox__run", {"argv": ["rm"]}), ("sandbox__start", {"argv": ["rm"]}),
+    ask the user; the answer reports it. Another command of the group is still made. A property
+    spelled out at its schema's default is the same call (the reference run: gpt-oss repeated an
+    uncertain ``run`` as ``start`` with ``dir: ""``)."""
+    calls = iter([("sandbox__run", {"argv": ["rm"]}), ("sandbox__start", {"argv": ["rm"], "dir": ""}),
                   ("sandbox__run", {"argv": ["rm"]}), ("sandbox__start", {"argv": ["ls"]})])
 
     def script(req: dict) -> dict:

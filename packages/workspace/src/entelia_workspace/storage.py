@@ -13,11 +13,18 @@ separate check.
 are on stable storage (``fsync`` of the file and its directory), on a filesystem that honours
 ``fsync``. A reader never sees a partial file: text goes to a temporary name and is moved into place
 by ``rename`` (``write``: the whole file replaced) or ``link`` (``create``: never replaces,
-backend.py)."""
+backend.py).
+
+**Writers' lock.** Every writer of a resource (this storage, a Sandbox's write-back) changes a
+file only while it holds an exclusive ``flock`` on the file's directory, so that a writer that
+compares a file before replacing it (the Sandbox's conditional write-back) does so atomically
+against every other writer. The lock is advisory: anything else that writes into the resource's
+directory is outside this contract."""
 
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
 import posixpath
 import stat as st
@@ -155,6 +162,7 @@ class LocalStorage:
             d = self._dir(w, resource, comps, create=True)
             if d is None:  # a directory on the way vanished as it was made: someone else's change
                 raise OutOfScope(f"the scope changed under {path!r}")
+            fcntl.flock(d, fcntl.LOCK_EX)  # the writers' lock, released when the walk closes d
             mode = self._kind(d, name)
             if mode is not None and st.S_ISLNK(mode):
                 raise OutOfScope(f"a link: {path!r}")
@@ -226,6 +234,7 @@ class LocalStorage:
             d = self._dir(w, resource, comps)
             if d is None:
                 return False
+            fcntl.flock(d, fcntl.LOCK_EX)  # the writers' lock
             mode = self._kind(d, name)
             if mode is None or not st.S_ISREG(mode):
                 if mode is not None and st.S_ISLNK(mode):

@@ -167,3 +167,33 @@ def test_a_principal_without_createSession_is_answered_403_at_once(deployment):
     d = deployment
     assert d.call("POST", "/v1/sessions", "tok-carol") == (403, {"error": "forbidden"})  # authenticated, no grant
     assert d.call("POST", "/v1/sessions", "tok-dave")[0] == 202
+
+
+def test_stream_ids_are_a_sequence_and_a_reader_behind_the_buffer_is_told_the_gap(monkeypatch):
+    """Directive F.2 #4. Delta ids are the session's own counter, never positions in the bounded
+    buffer: past ``STREAM_KEEP`` deltas, a reader at its last id gets exactly the next ones, and one
+    behind the buffer gets a ``gap`` first. The session is read from the Engine at most every few
+    seconds, not at every delta."""
+    import threading
+    from entelia_session import gateway as gw
+    from entelia_std import credentials, stream
+    g = object.__new__(gw.Gateway)
+    g.cfg, g.streams, g.stream_seq, g.stream_known, g.stream_cv = {}, {}, {}, {}, threading.Condition()
+    g.STREAM_KEEP = 5
+    reads = []
+    sid = "abcdef12"
+    monkeypatch.setattr(gw.Gateway, "data", lambda self, alias: reads.append(alias) or ("x", ("std.session", {"session": sid})))
+    monkeypatch.setattr(gw.Gateway, "session_state", lambda self, s, p: {} if p == "alice" else None)
+    monkeypatch.setattr(credentials, "secret", lambda name, cfg=None: "k" * 32)
+    ref = f"stream:{sid}"
+    bearer = stream.credential("k" * 32, ref)
+    for n in range(12):
+        assert g.stream_post(bearer, {"ref": ref, "turn": 0, "n": n, "delta": f"d{n}"}) == (202, {})
+    assert len(reads) == 1  # one read of the session for twelve deltas
+    got = g.stream_events("alice", sid, 9, 0)
+    assert [e["id"] for e in got] == [9, 10, 11] and [e["delta"] for e in got] == ["d9", "d10", "d11"]
+    behind = g.stream_events("alice", sid, 2, 0)
+    assert behind[0] == {"id": 2, "gap": {"from": 2, "to": 7}, "next": 7, "committed": False}
+    assert [e["id"] for e in behind[1:]] == [7, 8, 9, 10, 11]
+    assert g.stream_events("alice", sid, 12, 0) == []  # nothing new yet: an empty wait, not a gap
+    assert g.stream_events("bob", sid, 0, 0) is None

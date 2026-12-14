@@ -24,6 +24,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,9 @@ class Gateway:
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
         self.oidc = Oidc(cfg["oidc"]) if cfg.get("oidc") else None
-        self.streams: dict[str, list[dict]] = {}  # session → its deltas, in memory only (never stored)
+        self.streams: dict[str, list[dict]] = {}  # session → its last deltas, in memory only (never stored)
+        self.stream_seq: dict[str, int] = {}  # session → the next delta's sequence number (never reused)
+        self.stream_known: dict[str, float] = {}  # session → when its existence was last read from the Engine
         self.stream_cv = threading.Condition()
 
     # ---- identity ------------------------------------------------------------------------------
@@ -201,7 +204,8 @@ class Gateway:
 
     # ---- streamed output (stream.py): not committed, kept in memory, relayed to the principal ----
 
-    STREAM_KEEP = 2000  # deltas kept per session (older ones dropped)
+    STREAM_KEEP = 2000  # deltas kept per session (older ones dropped: a reader behind them is told)
+    STREAM_RECHECK_S = 5.0  # how long a session's existence, read for a delta, is taken as known
 
     def stream_post(self, bearer: str | None, body: dict) -> tuple[int, dict]:
         """A Model Worker's delta: its credential is the HMAC of the reference under ``stream_key``,
@@ -211,25 +215,38 @@ class Gateway:
         sid = stream.session_of(ref)
         if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
             return 401, {"error": "unauthorized"}
-        got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
-        if got is None or got[1] is None or got[1][0] != "std.session" or got[1][1].get("session") != sid:
-            return 404, {"error": "unknown_session"}
+        if time.monotonic() - self.stream_known.get(sid, -1e9) > self.STREAM_RECHECK_S:
+            # the session read from the Engine at most every few seconds, not at every delta
+            got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
+            if got is None or got[1] is None or got[1][0] != "std.session" or got[1][1].get("session") != sid:
+                return 404, {"error": "unknown_session"}
+            self.stream_known[sid] = time.monotonic()
         event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
         with self.stream_cv:
+            seq = self.stream_seq.get(sid, 0)
+            self.stream_seq[sid] = seq + 1
             events = self.streams.setdefault(sid, [])
-            events.append({**event, "committed": False})
+            events.append({"id": seq, **event, "committed": False})
             del events[:-self.STREAM_KEEP]
             self.stream_cv.notify_all()
         return 202, {}
 
     def stream_events(self, principal: str, sid: str, start: int, wait_s: float) -> list[dict] | None:
-        """The session's deltas from ``start`` (index), waiting up to ``wait_s`` for one; None if the
-        session is not the principal's."""
+        """The session's deltas whose sequence number is ``start`` or later, waiting up to
+        ``wait_s`` for one; None if the session is not the principal's. Numbers are never reused.
+        When deltas from ``start`` were dropped (the buffer keeps the last ``STREAM_KEEP``), the
+        first event is a ``gap`` naming the missing range: the client reads the committed history
+        for it (deltas are not committed) and goes on from ``next``."""
         if self.session_state(sid, principal) is None:
             return None
         with self.stream_cv:
-            self.stream_cv.wait_for(lambda: len(self.streams.get(sid, [])) > start, timeout=wait_s)
-            return [{"id": i, **e} for i, e in enumerate(self.streams.get(sid, [])) if i >= start]
+            self.stream_cv.wait_for(lambda: self.stream_seq.get(sid, 0) > start, timeout=wait_s)
+            events = self.streams.get(sid, [])
+            kept = [e for e in events if e["id"] >= start]
+            first = events[0]["id"] if events else self.stream_seq.get(sid, 0)
+            gap = [{"id": start, "gap": {"from": start, "to": first}, "next": first, "committed": False}] \
+                if start < first else []
+            return gap + kept
 
     def route(self, method: str, path: str, bearer: str | None, body: dict) -> tuple[int, dict]:
         path, _, query = path.partition("?")
