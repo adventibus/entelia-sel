@@ -65,3 +65,28 @@ processes; not the run's own cap):
   sessions that is about 50,000 executors and 16 GB. The Agents of a session do end. Its other
   executors are kept for good, because nothing ends them. This is an F.4 blocker and needs a
   decision on session lifecycle (with the user).
+
+## F.4 second measurement (small, after the session ending; 2026-12-15)
+
+100 turns, 100 sessions created, used, ended and released one after another, then 8 and 32
+concurrent sessions. Capped at 10 GB. The run was stopped during the 32-session level (below).
+
+- **Live executors bounded:** per tenth 23, 33, 43, 53, 50, 47, 45, 41, 39, 36 (baseline 9).
+  The sessions of the last minute are still ending (the scheduler's idle offer interval). Channels
+  stay at about 25.
+- **Shared services' state still grows per session:**
+  - Model: 47 KB at 10 sessions, 473 KB at 100;
+  - Workspace: 5 KB, then 85 KB;
+  - Auth: 2.6 KB, then 19.5 KB;
+  - Session Provider: 6.3 KB, then 19.1 KB.
+
+  This is the T0′ record of closed caller ends (a `low` row and the entries above it per end),
+  plus the Provider's id guard. The Engine records the actor's whole state in every step that
+  carries data, so the store grows faster than linearly: 13 MB at 10 sessions, 275 MB at 100.
+  The median latency rises with it, from 1.3 s to 2.9 s. Proposal: SEL4 T0″
+  (`docs/spec/proposals/tool-record-closed.md`, for approval).
+- **One conversation, 100 turns:** 15 executors, p50 0.32 s, journal about 21 records per
+  turn, store 0.56 MB per turn, RSS flat.
+- **32 concurrent sessions:** the test process, which also hosts the gateway, grew past 10 GB
+  (616 MB during the sequential phase) and the run was stopped. The cause is open, and the next
+  thing to find: the gateway, or the test's own polling and measurement.
