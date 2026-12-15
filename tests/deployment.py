@@ -67,6 +67,9 @@ def until(f, timeout: float = 60.0, what: str = "") -> Any:
         time.sleep(0.1)
 
 
+_CLIENT = httpx.Client(limits=httpx.Limits(max_connections=256, max_keepalive_connections=64))
+
+
 @dataclass
 class Deployment:
     server: Any
@@ -212,13 +215,15 @@ class Deployment:
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
-        return checks.all_checks(h, policy.allow, records[:len(h) - 1])
+        return checks.all_checks(h, policy.allow, records)  # records past J≤len(h)-1 are never read
 
     # ---- the user's side: the gateway -----------------------------------------------------------
 
     def call(self, method: str, path: str, token: str, body: dict | None = None) -> tuple[int, dict]:
-        r = httpx.request(method, self.gateway_url + path, json=body or {}, timeout=60,
-                          headers={"Authorization": f"Bearer {token}"})
+        # One client for every call and thread: a client per call is a new TLS context each time,
+        # native memory that many polling threads multiply (F.4).
+        r = _CLIENT.request(method, self.gateway_url + path, json=body or {}, timeout=60,
+                            headers={"Authorization": f"Bearer {token}"})
         return r.status_code, r.json()
 
     def session(self, token: str) -> str:
@@ -285,12 +290,13 @@ def secret_leaks(dep: Any, secrets_: list[str]) -> list[str]:
     found = []
     wanted = [x for x in secrets_ if x]
     recorded = dep.server.dir / "recorded.jsonl"
-    for n, line in enumerate(recorded.read_text().splitlines() if recorded.exists() else []):
-        try:
-            texts = list(_texts(json.loads(line)))
-        except ValueError:
-            texts = [line]
-        found += [f"recorded.jsonl:{n}" for x in wanted if any(x in t for t in texts)]
+    with (recorded.open() if recorded.exists() else open(os.devnull)) as lines:  # line by line: it can be large
+        for n, line in enumerate(lines):
+            try:
+                texts = list(_texts(json.loads(line)))
+            except ValueError:
+                texts = [line]
+            found += [f"recorded.jsonl:{n}" for x in wanted if any(x in t for t in texts)]
     states = json.dumps(dep.states(), default=str)
     found += ["states" for x in wanted if x in states or any(x in t for t in _texts(json.loads(states)))]
     for log in [*dep.dir.glob("*.log"), *dep.server.dir.glob("*.log"), *dep.server.dir.glob("*.err")]:

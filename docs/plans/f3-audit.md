@@ -90,3 +90,25 @@ concurrent sessions. Capped at 10 GB. The run was stopped during the 32-session 
 - **32 concurrent sessions:** the test process, which also hosts the gateway, grew past 10 GB
   (616 MB during the sequential phase) and the run was stopped. The cause is open, and the next
   thing to find: the gateway, or the test's own polling and measurement.
+
+### F.4 concurrency diagnosis (2026-12-15)
+
+8 and 16 concurrent sessions, 2 messages each, capped at 6 GB:
+
+| Level | Harness | Messages | Errors | Wall | Throughput | p50 | p95 |
+|---|---|---|---|---|---|---|---|
+| 8 | client per call | 16 | 0 | 68.6 s | 0.23 msg/s | 26.5 s | 36.5 s |
+| 16 | client per call | 32 | 0 | 203.7 s | 0.16 msg/s | 72.4 s | 149.1 s |
+| 8 | one shared client | 16 | 0 | 3.4 s | 4.66 msg/s | 1.0 s | 1.9 s |
+| 16 | one shared client | 32 | 0 | 9.8 s | 3.27 msg/s | 2.9 s | 5.9 s |
+
+- **The cause was the test harness, not the system.** `Deployment.call` made a new `httpx`
+  client, with a new TLS context, on every poll: 10 polls a second per session thread. That is
+  native memory (traced Python allocations stayed near 20 MB while RSS passed 1 GB, and 10 GB at
+  32 sessions). It also took the GIL from the gateway, which runs in the test's process. With one
+  shared client, latency and throughput are those of the system.
+- **Teardown checks bounded.** The contract checks held the state after every journal prefix in
+  memory (records × state size). They now keep it in a temporary SQLite file, compressed, and
+  read it back a few states at a time (`checks.Spilled`). The per-session SEL-21 flows run in one
+  pass instead of one pass per session. The secret scan reads the recorded history line by
+  line. None of the checks changed.

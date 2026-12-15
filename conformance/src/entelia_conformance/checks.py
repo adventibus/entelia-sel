@@ -25,6 +25,10 @@ replace the Engine oracle, which checks the history against the DEM.
 from __future__ import annotations
 
 import json
+import sqlite3
+import zlib
+from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any, Callable
 
 from entelia_std.protocol import state_of
@@ -64,9 +68,47 @@ def key(chan: dict) -> str:
     return f"alloc:{x}:{n}:{i}"
 
 
-def history(get: Callable[[int], dict], length: int) -> list[Snapshot]:
+class Spilled(Sequence):
+    """A sequence kept on disk, read back one item at a time: each item is stored as compressed
+    JSON in a private temporary SQLite file and rebuilt by ``make`` on reading, with the last few
+    kept. The checks walk a history in order, an item and the one before it, so a long history is
+    checked in memory bounded by a few items, not by its length."""
+
+    def __init__(self, make: Callable[[Any], Any] = lambda raw: raw, keep: int = 8) -> None:
+        self._make, self._keep, self._n = make, keep, 0
+        self._db = sqlite3.connect("")  # "": a temporary file, removed when closed
+        self._db.execute("CREATE TABLE item (i INTEGER PRIMARY KEY, raw BLOB NOT NULL)")
+        self._kept: OrderedDict[int, Any] = OrderedDict()
+
+    def append(self, raw: Any) -> None:
+        self._db.execute("INSERT INTO item VALUES (?, ?)", (self._n, zlib.compress(json.dumps(raw).encode(), 1)))
+        self._n += 1
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, i: Any) -> Any:
+        if isinstance(i, slice):
+            return [self[k] for k in range(*i.indices(self._n))]
+        i = i + self._n if i < 0 else i
+        if not 0 <= i < self._n:
+            raise IndexError(i)
+        if i in self._kept:
+            self._kept.move_to_end(i)
+            return self._kept[i]
+        (raw,) = self._db.execute("SELECT raw FROM item WHERE i = ?", (i,)).fetchone()
+        item = self._kept[i] = self._make(json.loads(zlib.decompress(raw)))
+        if len(self._kept) > self._keep:
+            self._kept.popitem(last=False)
+        return item
+
+
+def history(get: Callable[[int], dict], length: int) -> Sequence[Snapshot]:
     """The states after each prefix; ``get(i)`` is ``GET /v1/admin/snapshot?prefix=i``."""
-    return [Snapshot(get(i)) for i in range(length + 1)]
+    out = Spilled(Snapshot)
+    for i in range(length + 1):
+        out.append(get(i))
+    return out
 
 
 def _k(e: dict) -> str:
@@ -561,16 +603,19 @@ def _reachable(edges: set, a: Any, b: Any, absent: Any) -> bool:
     return False
 
 
-def journal(get: Callable[[int, int], dict], length: int) -> list[dict]:
+def journal(get: Callable[[int, int], dict], length: int) -> Sequence[dict]:
     """The retained journal's records ``1..length``; ``get(from, limit)`` is
-    ``GET /v1/admin/journal``."""
-    out: list[dict] = []
+    ``GET /v1/admin/journal`` (a page may be shorter than its limit)."""
+    out = Spilled()
     while len(out) < length:
-        out += get(len(out) + 1, min(1000, length - len(out)))["records"]
+        page = get(len(out) + 1, min(1000, length - len(out)))["records"]
+        assert page and page[0]["index"] == len(out) + 1, "the journal pages follow on"
+        for r in page:
+            out.append(r)
     return out
 
 
-def capability_flow(h: list[Snapshot], records: list[dict], start: Callable[[Snapshot], tuple[set, set] | None]) -> list[str]:
+def capability_flow(h: Sequence[Snapshot], records: Sequence[dict], start: Callable[[Snapshot], tuple[set, set] | None]) -> list[str]:
     """SEL-21's premises over the steps of the retained journal, from the first state ``t0`` where
     ``start`` gives ``(K, H)`` (channel keys, executors): every end of every ``K``-channel owned in
     ``H`` at ``t0``; then, step by step, ``K`` and ``H`` evolve as SEL19 defines them (dup across a
@@ -579,33 +624,43 @@ def capability_flow(h: list[Snapshot], records: list[dict], start: Callable[[Sna
     transfers an end of a ``K``-channel to an executor outside ``H``. The theorem's conclusion is
     checked after every commit as well, as a check of this checker. The journal is the retained
     one, so every restore went to a state at or after ``t0`` if ``t0`` is in it."""
-    bad, K, H = [], None, None
+    return capability_flows(h, records, {"": start})[""]
+
+
+def capability_flows(h: Sequence[Snapshot], records: Sequence[dict],
+                     starts: dict[str, Callable[[Snapshot], tuple[set, set] | None]]) -> dict[str, list[str]]:
+    """``capability_flow`` for each of ``starts``, all in one pass over the history."""
+    bad: dict[str, list[str]] = {n: [] for n in starts}
+    flows: dict[str, tuple[set, set]] = {}  # name → (K, H), from its t0 on
     for i, s in enumerate(h):
-        if K is None:
-            got = start(s)
-            if got is None:
-                continue
-            K, H = set(got[0]), set(got[1])
+        steps = records[i - 1]["steps"] if i > 0 and flows else []
+        for name, (K, H) in flows.items():
+            for st in steps:
+                op = st["op"]
+                if op == "spawn" and st["actor"] in H:
+                    H.add(st["child"])
+                    K.add(key(st["chan"]))
+                elif op == "dup" and key(st["via"]["chan"]) in K:
+                    K.add(key(st["chan"]))
+                elif op == "xfer" and key(st["ep"]["chan"]) in K and st["target"] not in H:
+                    bad[name].append(f"J≤{i}: an end of K-channel {key(st['ep']['chan'])} transferred to {st['target']}, outside H")
+                elif op == "close":
+                    K.discard(key(st["chan"]))
             for c in K:
                 ch = s.channels.get(c)
                 if ch and (ch["+"]["owner"] not in H or ch["-"]["owner"] not in H):
-                    bad.append(f"J≤{i} premise: K-channel {c} has an end outside H")
-            continue
-        for st in records[i - 1]["steps"]:
-            op = st["op"]
-            if op == "spawn" and st["actor"] in H:
-                H.add(st["child"])
-                K.add(key(st["chan"]))
-            elif op == "dup" and key(st["via"]["chan"]) in K:
-                K.add(key(st["chan"]))
-            elif op == "xfer" and key(st["ep"]["chan"]) in K and st["target"] not in H:
-                bad.append(f"J≤{i}: an end of K-channel {key(st['ep']['chan'])} transferred to {st['target']}, outside H")
-            elif op == "close":
-                K.discard(key(st["chan"]))
-        for c in K:
-            ch = s.channels.get(c)
-            if ch and (ch["+"]["owner"] not in H or ch["-"]["owner"] not in H):
-                bad.append(f"J≤{i} conclusion: K-channel {c} has an end outside H")
+                    bad[name].append(f"J≤{i} conclusion: K-channel {c} has an end outside H")
+        for name, start in starts.items():
+            if name in flows:
+                continue
+            got = start(s)
+            if got is None:
+                continue
+            K, H = flows[name] = (set(got[0]), set(got[1]))
+            for c in K:
+                ch = s.channels.get(c)
+                if ch and (ch["+"]["owner"] not in H or ch["-"]["owner"] not in H):
+                    bad[name].append(f"J≤{i} premise: K-channel {c} has an end outside H")
     return bad
 
 
@@ -613,17 +668,18 @@ def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
     """``capability_flow`` for every session on its own, from the commit that creates its ``U``:
     ``H`` its members (``session_members``), ``K`` the channels both of whose ends they own. Two
     sessions of one principal are two segments, each with its own ``K`` and ``H``."""
-    bad = []
     us = {u: x["principal"] for s in h for u, x in s.of("std.session").items()}
-    for u in sorted(us):
-        def start(s: Snapshot, u: str = u) -> tuple[set, set] | None:
+
+    def start(u: str) -> Callable[[Snapshot], tuple[set, set] | None]:
+        def at(s: Snapshot) -> tuple[set, set] | None:
             if s.states.get(u, ("",))[0] != "std.session":
                 return None
             H = session_members(s, u)
             K = {n for n, c in s.channels.items() if c["+"]["owner"] in H and c["-"]["owner"] in H}
             return K, H
-        bad += [f"session {u} of {us[u]}: {b}" for b in capability_flow(h, records, start)]
-    return bad
+        return at
+    found = capability_flows(h, records, {u: start(u) for u in sorted(us)})
+    return [f"session {u} of {us[u]}: {b}" for u in sorted(us) for b in found[u]]
 
 
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None) -> list[str]:
