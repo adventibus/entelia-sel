@@ -105,10 +105,12 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     out = post(d, sid, "t1", text=f"delegate {PLAN}")["ok"]["text"]
     assert out.startswith("subagent: tools ['mcp__word_stats', 'workspace__read']; words "), out
     assert "'ok'" in out and "refused" not in out, out  # the MCP call ran, with a credential
-    auth = next(x for _, t, x, _ in d.states() if t == "std.auth")
-    assert len({b[1] for b in auth["bound"]}) <= 1  # every end, the derived one too, bound to alice
-    # the child's end acquires credentials only for the services of its allowed tools
-    assert [b[2] for b in auth["bound"] if len(b) > 2] == [["mcp", "workspace"]], auth["bound"]
+    # over the whole history (a binding is forgotten once its end is closed, state-lifecycle.md
+    # row 4): every end, the derived one too, bound to alice, and the child's end restricted to
+    # the services of its allowed tools
+    bound = [b for snap in d.history() for x in snap.of("std.auth").values() for b in x["bound"]]
+    assert {b[1] for b in bound} == {"alice"}, bound
+    assert {json.dumps(b[2]) for b in bound if len(b) > 2} == {json.dumps(["mcp", "workspace"])}, bound
     until(lambda: agents(d) == 0, 60, "both Agents ended")
     # the child's own registry (agent.md §5.7) is gone too, and every channel it held closed
     until(lambda: registries() == before, 60, "the child's registry ended")
@@ -449,7 +451,10 @@ def test_a_session_over_and_released_ends_what_was_made_for_it(deployment):
         r = httpx.get(f"{d.server.direct_url}/v1/admin/channels", timeout=30,
                       headers={"Authorization": f"Bearer {d.server.token('admin.token')}"}).json()
         return len(r["channels"])
-    before, chans = by_type(), channels()
+    def bindings() -> tuple:
+        st = {t: x for _, t, x, _ in d.states() if t in ("std.auth", "std.workspace")}
+        return len(st["std.auth"]["bound"]), len(st["std.workspace"]["scopes"])
+    before, chans, bound = by_type(), channels(), bindings()
     sid = d.session(ALICE)
     assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
     assert "ok" in post(d, sid, "m1", op="message", conversation="c1", text="hello", seq=1)
@@ -469,4 +474,49 @@ def test_a_session_over_and_released_ends_what_was_made_for_it(deployment):
     for t in ("std.model", "std.workspace", "std.auth", "std.mcp", "std.sessions"):
         assert after.get(t) == before.get(t), (t, after)
     until(lambda: channels() == chans, 30, "no channel of the session left")
+    until(lambda: bindings() == bound, 30, "its Auth binding and Workspace scopes forgotten")
     assert d.call("GET", f"/v1/sessions/{sid}", ALICE)[0] == 404  # gone
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_nothing(deployment):
+    """Finding #3, network partition: the Worker hosting the Sandbox reaches the Engine through a
+    proxy, which cuts every connection (nothing passes; nothing is refused) after the activation
+    checked it may invoke and before the command's process starts. The Worker runs on, unable to
+    renew its lease; a replacement answers the call uncertain (H_NR 4: never repeated). When the
+    command would start, the partitioned Worker finds its lease over (H_NR 3): nothing runs, so
+    nothing is written to the user's storage. Healed, it commits nothing stale, and the oracle
+    finds the history conforming."""
+    from fixtures.partition import Partition
+    from urllib.parse import urlsplit
+    d = deployment
+    hold, log = d.dir / "hold", d.dir / "sandbox.log"
+    [name] = [n for n in d.workers if "entelia/sandbox" in d.pools[n.rsplit("-", 1)[0]]]
+    pool = name.rsplit("-", 1)[0]
+    engine = urlsplit(d.server.url)
+    net = Partition(engine.hostname, engine.port)
+    try:
+        d.kill_worker(name)  # the pool's Worker, from now on behind the partition
+        d.start_worker(f"{pool}-p", pool, url=net.url)
+        hold.write_text("")
+        sid = d.session(ALICE)
+        assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+        d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
+               {"key": "m1", "op": "message", "conversation": "c1", "text": "sh echo stale > partitioned.txt"})
+        until(lambda: log.exists() and log.read_text().strip(), 60, "the run about to start")
+        net.cut()
+        time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
+        d.start_worker(f"{pool}-2", pool)
+        out = d.done(ALICE, sid, "m1")["result"]["ok"]
+        assert [u["tool"] for u in out.get("uncertain", [])] == ["sandbox"], out
+        hold.unlink()  # the partitioned Worker goes on: its lease is over
+        time.sleep(3.0)
+        net.heal()
+        time.sleep(3.0)  # healed: whatever it tries now is refused by the Engine
+    finally:
+        if hold.exists():
+            hold.unlink()
+        net.close()
+    assert len(log.read_text().splitlines()) == 1  # the replacement never started it
+    assert not (d.dir / "ws" / "users" / "alice" / "partitioned.txt").exists()
+    assert not list((d.dir / "sandboxes").rglob("work/partitioned.txt"))  # it never ran at all

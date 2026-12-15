@@ -102,3 +102,11 @@ channel of the session is left.
 **Still per session, for good:** the Engine's exposure row for `session.<id>`, which an operator
 unbinds (`DELETE /v1/admin/exposure/{alias}`; the gateway holds no Engine admin credential), and
 the Provider's `sessions` entry (the guard against reusing an id; table row 7).
+
+**Bindings of closed ends (row 4, built 2026-12-15).** `fragments.Forgets(fields)`, used by every
+`ToolService` that declares `BINDINGS`: Auth `bound` and Workspace `scopes`. Once the
+service no longer holds a binding's end (the caller's end came back and `Returned` closed the
+channel), the entry goes. Nothing can arrive through a closed end, because a channel's identity is
+never reused. A Tool's `record` and `low` rows of closed ends (row 2) are **not** removed:
+SEL4 T0′ allows an entry to go only below its end's `low`. Removing them changes the approved release
+contract, so that needs its own decision.

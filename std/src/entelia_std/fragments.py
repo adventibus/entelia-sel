@@ -284,3 +284,29 @@ def Stoppable(admin: str, kept: tuple[str, ...] = ()) -> type:  # noqa: N802 —
             tx.terminate()
 
     return Stoppable
+
+
+def Forgets(fields: tuple[str, ...]) -> type:  # noqa: N802 — made per program
+    """Bindings ``[end, …]`` (an Auth binding, a Workspace scope) of ends this executor no longer
+    holds are forgotten (state-lifecycle.md row 4). The service keeps its end of a binding until
+    the caller's end comes back and ``Returned`` closes the channel: then no message can ever
+    arrive through it (a channel's identity is never reused), and the entry is dead."""
+    names = tuple(fields)
+
+    def dead(g: Any) -> tuple[str, int] | None:
+        held = g.view.endpoints
+        for f in names:
+            for i, b in enumerate(getattr(g.state, f)):
+                if isinstance(b, list) and b and P.ep(b[0]) not in held:
+                    return f, i
+        return None
+
+    class Forgets(Fragment):
+        writes = names
+
+        @transition(when=lambda g: dead(g) is not None)
+        def forget_binding(self, tx: Any) -> None:
+            f, i = dead(tx)
+            del getattr(tx.state, f)[i]
+
+    return Forgets

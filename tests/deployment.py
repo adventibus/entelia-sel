@@ -129,13 +129,14 @@ class Deployment:
             return state_of(data)[1]["results"].get(key)
         return until(answer, timeout, f"admin {key}")
 
-    def start_worker(self, name: str, pool: str) -> None:
-        """A Worker of ``pool``: it hosts that pool's packages only (``entelia-worker --packages``)."""
+    def start_worker(self, name: str, pool: str, url: str | None = None) -> None:
+        """A Worker of ``pool``: it hosts that pool's packages only (``entelia-worker --packages``),
+        reaching the Engine at ``url`` (default: the server's; a test may put a proxy between)."""
         path = self.dir / f"worker-{name}.log"
         self.logs.append(path)
         log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
-            [self.python(pool), "-m", "entelia.worker_cli", "--packages", ",".join({**self.pools, **SPLIT, **THIRD_PARTY}[pool]), self.server.url,
+            [self.python(pool), "-m", "entelia.worker_cli", "--packages", ",".join({**self.pools, **SPLIT, **THIRD_PARTY}[pool]), url or self.server.url,
              str(self.server.dir / "worker.token"), str(self.worker_cfg(pool)), name], stdout=log, stderr=log,
             env=self.worker_env(pool))
 

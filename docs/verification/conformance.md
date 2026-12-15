@@ -141,6 +141,15 @@ writes nothing
 (`test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothing`; the oracle
 finds the history conforming; without the check the test fails).
 
+**A partitioned Worker (finding #3).** The same window, with the Worker running on but cut off:
+the Sandbox Worker reaches the Engine through a proxy (`tests/fixtures/partition.py`), which
+holds every connection open and passes nothing once cut. Its heartbeats time out, and after a
+whole lease without renewal it assumes the right lost. A replacement answers the call
+`uncertain`. When the held command would start, the activation is over, so nothing starts and
+nothing is written. Healed, the Worker commits nothing stale
+(`test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_nothing`; the oracle
+finds the history conforming).
+
 The window that remains is between that last check and the process's start, or the storage's
 conditional write. It is bounded by the lease against the clock rates (§2 operating conditions),
 not by how long the Worker was stopped. No check removes it entirely: exactly-once execution is

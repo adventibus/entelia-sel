@@ -18,10 +18,21 @@ NAMES = {"a": A, "b": B, "parent": PARENT}
 
 
 
+def issued(s) -> list:
+    """The service's own ends of the bindings it issued (``issue_end``): it holds them, as nobody
+    in these tests gives the far end back (a binding of a closed end is forgotten, Forgets)."""
+    out = []
+    for f in ("bound", "scopes"):
+        for b in (s.get(f) if isinstance(s, dict) else getattr(s, f, None)) or []:
+            out.append(P.ep(b[0]) if isinstance(b[0], dict) else b[0])
+    return out
+
+
 def settle(program, s, **chans: Payload):
     commits = []
     while True:
-        view = View(program.typed_state(s), {e: chans.get(n, Payload([])) for n, e in NAMES.items()})
+        view = View(program.typed_state(s), {**{e: Payload([]) for e in issued(s)},
+                                             **{e: chans.get(n, Payload([])) for n, e in NAMES.items()}})
         c = translate(program, view, x=7, n=1, trace=True)
         chans = {}
         if c.kind != "step":

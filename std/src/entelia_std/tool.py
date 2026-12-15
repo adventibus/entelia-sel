@@ -59,7 +59,7 @@ from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
 from . import protocol as P
 from . import runtime
 from .base import Standard, StdState, job_id
-from .fragments import Invalid, Returned, Server
+from .fragments import Forgets, Invalid, Returned, Server
 
 
 class ToolState(StdState):
@@ -257,12 +257,14 @@ class ToolService(Standard):
     OPS: dict[str, str] = {}
     PREPARE: tuple[str, ...] = ()
     KEPT: tuple[str, ...] = ()  # further lists whose entries may name a closed caller's end (kept as they are)
+    BINDINGS: tuple[str, ...] = ()  # lists of [end, …] bindings, forgotten once their channel is closed
     uses_env = False
 
     def __init_subclass__(cls, **kw: Any) -> None:
         if "fragments" not in cls.__dict__:
             cls.fragments = (Server(set(cls.OPS)), OWN, Tool(cls.EFFECT, cls.OPS, cls.PREPARE),
-                             Returned(("record", *cls.KEPT)), Invalid)
+                             Returned(("record", *cls.KEPT)),
+                             *((Forgets(cls.BINDINGS),) if cls.BINDINGS else ()), Invalid)
         if "keyed" not in cls.__dict__:
             cls.keyed = KEYED
         super().__init_subclass__(**kw)

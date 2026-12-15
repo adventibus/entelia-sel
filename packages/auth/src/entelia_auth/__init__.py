@@ -24,7 +24,8 @@ class AuthState(ToolState):
 
 
 class Auth(ToolService):
-    KEPT = ("bound",)  # a binding stays when its end comes back and the channel closes
+    KEPT = ("bound",)  # a binding stays while its end comes back and the channel closes
+    BINDINGS = ("bound",)  # then it is forgotten: nothing can arrive through a closed end
 
     """Credential mediation (SEL9): ends bound to a principal, made only by the service
     (``session`` through an admin end, ``derive`` through a bound end); ``acquireCredential``

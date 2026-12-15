@@ -35,7 +35,8 @@ class Workspace(ToolService):
     OPS = {"read": "invoke", "list": "invoke", "stat": "invoke", "attach": "invoke", "write": "invoke",
            "delete": "invoke", "narrow": "local", "derive": "local"}
     PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
-    KEPT = ("scopes",)  # a scope stays when its end comes back and the channel closes
+    KEPT = ("scopes",)  # a scope stays while its end comes back and the channel closes
+    BINDINGS = ("scopes",)  # then it is forgotten: nothing can arrive through a closed end
 
     @staticmethod
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:
