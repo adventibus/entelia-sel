@@ -1,5 +1,15 @@
 {
  "params": {
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "ids": {
    "items": {
     "type": "endpoint"
@@ -19,6 +29,7 @@
  },
  "public": {},
  "state": {
+  "closing": null,
   "env": null,
   "ids": [],
   "parent": null

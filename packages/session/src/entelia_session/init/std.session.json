@@ -12,6 +12,16 @@
   "closers": {
    "type": "object"
   },
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "conflicts": {
    "type": "array"
   },
@@ -73,6 +83,7 @@
   "alias": "",
   "children": {},
   "closers": {},
+  "closing": null,
   "conflicts": [],
   "conversations": {},
   "delegations": [],

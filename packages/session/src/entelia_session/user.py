@@ -120,6 +120,9 @@ class SessionState(StdState):
     # name → {end, call, st, out?}. st: held, sent, then what the answer showed: settled (ok),
     # refused (U may send it again at a later ``end``) or uncertain (reported, never repeated)
     closers: dict = {}
+    # the session's own ending once it is over (ended, every request released): None, then
+    # registry (R stopped), children (its own executors stopped), ended (every end given back)
+    closing: str | None = None
 
 
 SETTLED = ("settled", "refused", "uncertain")  # a closer whose answer came (or cannot come)
@@ -502,3 +505,73 @@ class UserSession(Standard):
         e = next(e for e in tx.state.spawned if reclaimable(tx, e))
         tx.state.spawned.remove(e)
         tx.close(P.ep(e))
+
+    # ---- the session's own ending (after ``end`` and every release; F.4, decided 2026-12-15) -----
+    # Once the session is over (``end`` answered, every request released by the client, no Agent
+    # left), U ends itself and what was made for the session, in an order where no two executors
+    # hand back the two ends of one channel at once:
+    # 1. U leaves R and stops it (its admin end); R gives every end back: each service closes its
+    #    table entry, U gets R's admin end back and closes that channel;
+    # 2. U stops the session's own executors (UI, subagent provider) through their spawn ends; each
+    #    gives every end back, the spawn end to U, which closes it;
+    # 3. U gives every remaining end back (scoped ends, closer ends): their services close them;
+    #    then a fresh activation terminates U. Its alias stays bound in the Engine (engine.md §13).
+
+    @transition(when=lambda g: session_over(g))
+    def retire(self, tx: Any) -> None:
+        s = tx.state
+        if s.r is not None and tx.owns(s.r):
+            if s.member == "sent":
+                tx.send(s.r, P.Leave())
+                s.member = "left"  # SEL5.4: the notice withdrawn; R removes it from M when it reads this
+            tx.send(s.r, P.Stop())
+            s.closing = "registry"
+        else:
+            s.closing = "children"
+            stop_children(tx)
+
+    @transition(when=lambda g: g.state.closing is not None and returned_here(g) is not None)
+    def close_returned(self, tx: Any) -> None:
+        """A channel both of whose ends are U's, nothing unread: closed, and forgotten."""
+        e = returned_here(tx)
+        s, pair = tx.state, (e, e.dual)
+        if s.r in pair:
+            s.r = None
+        s.children = {n: c for n, c in s.children.items() if c not in pair}
+        tx.close(e)
+
+    @transition(when=lambda g: g.state.closing == "registry" and g.state.r is None)
+    def stop_own(self, tx: Any) -> None:
+        tx.state.closing = "children"
+        stop_children(tx)
+
+    @transition(when=lambda g: g.state.closing == "children" and not g.state.children
+                and returned_here(g) is None)
+    def give_back(self, tx: Any) -> None:
+        for e in list(tx.view.endpoints):
+            tx.xfer(e, e)
+        tx.state.closing = "ended"
+
+    @transition(when=lambda g: g.state.closing == "ended" and not g.view.endpoints)
+    def end(self, tx: Any) -> None:
+        tx.terminate()
+
+
+def session_over(g: Any) -> bool:
+    """Ended and every request released: nothing of the session can be asked for again."""
+    s = g.state
+    return (s.closing is None and s.ending and not s.requests and not s.spawned and not s.calls
+            and not s.answers and all(v["status"] == "closed" for v in s.conversations.values()))
+
+
+def stop_children(tx: Any) -> None:
+    for end in tx.state.children.values():
+        if tx.owns(end):
+            tx.send(end, P.Stop())
+
+
+def returned_here(g: Any) -> Any:
+    """The ``+`` end of a channel both of whose ends are here, with nothing unread on either."""
+    ends = g.view.endpoints
+    return next((e for e in ends if e.sign == "+" and e.dual in ends and not len(ends[e]) and not len(ends[e.dual])),
+                None)

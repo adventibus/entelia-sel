@@ -245,3 +245,42 @@ def Returned(kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per pro
             tx.close(returned_channel(tx, fields))
 
     return Returned
+
+
+def idle_for_ending(g: Any, kept: tuple[str, ...] = ()) -> bool:
+    """Nothing in flight: no request read and unanswered, no outstanding call, no queued answer, no
+    unsettled entry of a ``kept`` record (an intent: an effect not yet known), and no returned
+    channel still open (``Returned`` closes those first)."""
+    s = g.state
+    if s.work or s.calls or s.answers:
+        return False
+    if any(isinstance(x, dict) and x.get("st", "done") not in SETTLED for f in kept for x in getattr(s, f, ())):
+        return False
+    return not any(e.dual in g.view.endpoints for e in g.view.endpoints)
+
+
+def Stoppable(admin: str, kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per program
+    """C3.5 X2 for an executor made for one session (its parent is that session's User executor):
+    ``stop`` read through the end in field ``admin`` (its spawn channel: only the parent writes
+    there) ends it once nothing is in flight (``idle_for_ending``). Every end then goes back to the
+    owner of its dual (``xfer e e``, C6.5), the parent's spawn end included, and a fresh activation
+    terminates it. The state has ``closing``: ``None → stopping → ended``."""
+
+    class Stoppable(Fragment):
+        writes = ("closing",)
+
+        @handle(P.Stop, when=lambda c, m: c.via == getattr(c.state, admin) and c.state.closing is None)
+        def take_stop(self, c: Any, m: Any) -> None:
+            c.state.closing = "stopping"
+
+        @transition(when=lambda g: g.state.closing == "stopping" and idle_for_ending(g, kept))
+        def give_back(self, tx: Any) -> None:
+            for e in list(tx.view.endpoints):
+                tx.xfer(e, e)
+            tx.state.closing = "ended"
+
+        @transition(when=lambda g: g.state.closing == "ended" and not g.view.endpoints)
+        def end(self, tx: Any) -> None:
+            tx.terminate()
+
+    return Stoppable

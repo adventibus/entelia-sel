@@ -15,7 +15,7 @@ from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std import scope as S
 from entelia_std.base import job_id
-from entelia_std.fragments import Caller, Invalid, Server
+from entelia_std.fragments import Caller, Invalid, Returned, Server, idle_for_ending
 from entelia_std.tool import Tool, ToolService, ToolState, first
 
 from .attachment import NotAttachable
@@ -44,6 +44,8 @@ class SandboxState(ToolState):
     ws: Endpoint | None = None  # the Workspace end it runs over, bound once by its provisioner
     driver: str = "bwrap"  # the runtime the executor selects (process, bwrap, container, a Worker's own)
     runtime: dict | None = None  # {id, status}: committed at bind, before any external effect
+    spawn: Endpoint | None = None  # its own end of its spawn channel (the provider's template: {$ref: self})
+    closing: str | None = None  # ended: unreachable, every end given back (then term)
     omit_defaults = (*ToolState.omit_defaults, "runtime")
 
 
@@ -63,6 +65,18 @@ def _unobserved(s: SandboxState) -> dict | None:
                  and [e["via"], e["key"]] not in seen
                  and isinstance(e.get("out"), dict) and e["out"].get("ok", {}).get("runtime") in ("created", "recreated")),
                 None)
+
+
+def unreachable(g: Any) -> bool:
+    """Made by a provider that gave it its spawn end (``spawn``), with no end left but that one
+    and its Workspace end: no caller can reach it again. Its runtime is disposed or was never
+    bound, and nothing is in flight (an intent's effect still unknown holds it)."""
+    s = g.state
+    if s.closing is not None or s.spawn is None:
+        return False
+    if s.runtime is not None and s.runtime.get("status") != "disposing":
+        return False
+    return idle_for_ending(g, ("record",)) and all(e in (s.spawn, s.ws) for e in g.view.endpoints)
 
 
 class Sandbox(ToolService):
@@ -87,7 +101,24 @@ class Sandbox(ToolService):
     OPS = {"run": "invoke", "start": "invoke", "poll": "invoke", "cancel": "invoke", "dispose": "invoke",
            "bind": "local", "status": "local"}
     PREPARE = ("run", "start", "poll", "cancel", "dispose")
-    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Invalid)
+    # Returned: a channel whose other end came back (the session's closer end, its registry's
+    # entry at the session's end) is closed; the record stays (T0)
+    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Returned(("record",)), Invalid)
+
+    # ---- its own ending (F.4): once nobody can reach it -------------------------------------------
+    # At its session's end the session disposes it, then every end that led to it comes back and is
+    # closed (Returned). When nothing but its own spawn end and its Workspace end is left, nothing
+    # is in flight and its runtime is gone (or never was), it gives both back and ends.
+
+    @transition(when=lambda g: unreachable(g))
+    def give_back(self, tx: Any) -> None:
+        for e in list(tx.view.endpoints):
+            tx.xfer(e, e)
+        tx.state.closing = "ended"
+
+    @transition(when=lambda g: g.state.closing == "ended" and not g.view.endpoints)
+    def end(self, tx: Any) -> None:
+        tx.terminate()
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
                 when=lambda g: first(g, "accepted", {"bind"}) is not None)

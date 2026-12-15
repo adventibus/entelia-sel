@@ -7,13 +7,14 @@ from typing import Any
 from entelia import ABSENT, OWN, Endpoint, handle, transition
 from entelia_std import protocol as P
 from entelia_std.base import Standard
-from entelia_std.fragments import Answers, Invalid, Returned, Server
+from entelia_std.fragments import Answers, Invalid, Returned, Server, Stoppable
 from entelia_std.tool import KEYED, Tool, ToolState, first
 
 
 class InteractionState(ToolState):
     parent: Endpoint | None = None  # the end toward the User executor
     ids: list[Endpoint] = []  # every ι made, never reused
+    closing: str | None = None  # stopped by its User executor at the session's end: stopping, ended
 
 
 OPS = {"ask": "local"}
@@ -35,7 +36,9 @@ class UserInteraction(Standard):
     State = InteractionState
     uses_env = False
     keyed = KEYED
-    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), Returned(("record", "ids")), Invalid)
+    # Stoppable: at the session's end its User executor stops it; an unanswered question is no
+    # effect, so it does not hold the ending
+    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), Returned(("record", "ids")), Stoppable("parent"), Invalid)
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "intent")]},
                 when=lambda g: first(g, "accepted") is not None)

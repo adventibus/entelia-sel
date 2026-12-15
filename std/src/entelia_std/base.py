@@ -54,7 +54,7 @@ class StdState(State):
     ctr: int = 0  # the next call key
     calls: list[dict] = []  # outstanding calls {via, key, req, …tags}
     work: list[dict] = []  # requests read and not yet answered {via, key, req, status, …}, oldest first
-    member: str | None = None  # None, "due", "sent" (SEL5.4)
+    member: str | None = None  # None, "due", "sent", "left" (SEL5.4; left: a leave notice sent)
     answers: list[dict] = []  # answers decided by handlers, written by the next transition (fragments.Server)
     strays: int = 0  # messages read as invalid or as replies to no outstanding call (fragments)
     released: list[list] = []  # [end, below, next]: keys below ``below`` released through end; ``next`` past the last sent

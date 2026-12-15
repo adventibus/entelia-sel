@@ -429,3 +429,44 @@ def test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothi
     assert len(log.read_text().splitlines()) == 1  # the replacement never started it
     assert not (d.dir / "ws" / "users" / "alice" / "paused.txt").exists()
     assert not list((d.dir / "sandboxes").rglob("work/paused.txt"))  # it never ran at all
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_session_over_and_released_ends_what_was_made_for_it(deployment):
+    """F.4 (decided 2026-12-15): once a session is ended and the client has released every
+    request, its User executor ends itself and what was made for it: its registry, its UI, its
+    own provider of subagents and its Sandbox (disposed, then unreachable). Before the release nothing ends (a retry still gets its result);
+    after, the session reads as gone. The services it used are untouched."""
+    d = deployment
+
+    def by_type() -> dict:
+        out: dict = {}
+        for _, t, _, _ in d.states():
+            out[t] = out.get(t, 0) + 1
+        return out
+    def channels() -> int:
+        import httpx
+        r = httpx.get(f"{d.server.direct_url}/v1/admin/channels", timeout=30,
+                      headers={"Authorization": f"Bearer {d.server.token('admin.token')}"}).json()
+        return len(r["channels"])
+    before, chans = by_type(), channels()
+    sid = d.session(ALICE)
+    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
+    assert "ok" in post(d, sid, "m1", op="message", conversation="c1", text="hello", seq=1)
+    assert post(d, sid, "e1", op="end", seq=2) == {"ok": {}}
+    until(lambda: agents(d) == 0, what="the Agent ended")
+    during = by_type()
+    assert during["std.session"] == before.get("std.session", 0) + 1  # ended, not released: kept
+    assert d.request(ALICE, sid, "m1")["result"]["ok"]  # a retry still reads its result
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
+    per_session = ("std.session", "std.registry", "std.ui", "std.sandbox")
+    # U's own term is the first commit of a later activation; an exposed executor (its alias stays
+    # bound, engine.md §13) is offered again within the scheduler's idle_offer_interval_ms (60 s)
+    until(lambda: all(by_type().get(t, 0) == before.get(t, 0) for t in per_session), 150,
+          "the session's own executors ended")
+    after = by_type()
+    assert after.get("std.provider", 0) == before.get("std.provider", 0), after  # the session's own provider ended
+    for t in ("std.model", "std.workspace", "std.auth", "std.mcp", "std.sessions"):
+        assert after.get(t) == before.get(t), (t, after)
+    until(lambda: channels() == chans, 30, "no channel of the session left")
+    assert d.call("GET", f"/v1/sessions/{sid}", ALICE)[0] == 404  # gone

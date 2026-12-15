@@ -30,7 +30,8 @@ services:
     type: std.provider
     init:
       policies:
-        std.sandbox: {init: {driver: "${sandbox_driver}"}, overrides: {}}
+        # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then)
+        std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}}, overrides: {}}
   mcp:
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}"}

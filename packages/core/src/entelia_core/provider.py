@@ -41,7 +41,7 @@ from entelia_std.base import init_info
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
-from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server
+from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server, Stoppable
 
 from entelia_core import policy
 
@@ -62,6 +62,7 @@ class ProviderState(StdState):
     parent: Endpoint | None = None  # made for one session (kind ``session``): its end toward that User executor
     record: list[list] = []  # [end, key, request, answer] (§8.2 (4))
     made: int = 0
+    closing: str | None = None  # a session's own provider, stopped at the session's end: stopping, ended
 
 
 def oldest(g: Any, again: bool) -> dict | None:
@@ -74,7 +75,9 @@ class ConfiguredProvider(Standard):
     State = ProviderState
     uses_env = False
     keyed = (Keyed("work", status="status", key=job_id),)
-    fragments = (Server({"prov"}), OWN, Caller, Returned(("record",)), Invalid)
+    # Stoppable: a session's own provider (``parent`` set) is stopped by its User executor at the
+    # session's end; a shared one has no parent and is never stopped this way
+    fragments = (Server({"prov"}), OWN, Caller, Returned(("record",)), Stoppable("parent"), Invalid)
 
     @staticmethod
     def refusal(c: Any, req: dict) -> str | None:

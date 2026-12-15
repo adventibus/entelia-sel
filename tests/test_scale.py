@@ -135,7 +135,9 @@ def test_sessions_created_and_ended(deployment, request):
         assert "ok" in post(d, sid, "c1", op="open", seq=0)[0]
         out, _ = post(d, sid, "m1", op="message", conversation="c1", text="hello", seq=1)
         assert "ok" in out, out
-        assert post(d, sid, "e1", op="end")[0] == {"ok": {}}
+        assert post(d, sid, "e1", op="end", seq=2)[0] == {"ok": {}}
+        # everything read: released, and the session ends what was made for it
+        assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
         lat.append(time.monotonic() - t0)
         if k % every == 0:
             m = measure(d)
@@ -148,6 +150,9 @@ def test_sessions_created_and_ended(deployment, request):
     out_file(request, "sessions").write_text(json.dumps(result, indent=1))
     live = [r["executors"] for r in rows]
     print("live executors per tenth:", live, "baseline", base)
+    # ended sessions end their executors (within the scheduler's idle offer interval, 60 s): the
+    # live count stays near the baseline plus the sessions of the last minute, never grows with n
+    assert max(live[len(live) // 2:]) <= max(live[:len(live) // 2]) + 10, live
 
 
 def test_concurrent_sessions(deployment, request):

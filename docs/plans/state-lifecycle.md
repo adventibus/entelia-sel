@@ -70,3 +70,35 @@ Tests to add:
 - a withdrawn type is refused while its existing child keeps serving;
 - an uninstall with a live executor is refused even when the request claims none;
 - pruning refuses an artifact named by a backup's lock.
+
+## A session's own executors end with it (F.4, decided 2026-12-15)
+
+The first scale measurement found every ended session leaving 5 executors and about 14 channels
+for good. Decision (the user, 2026-12-15): **after `end` and the release of every request**. A
+retry still gets its result until the client releases it; then nothing of the session can be
+asked for again, and it ends.
+
+**As built.** U's `retire` fires when the session is over: `ending`, no request left, no Agent,
+nothing in flight. The order is chosen so that no two executors ever hand back the two ends of
+one channel at once:
+
+1. U sends `leave` (its member notice withdrawn: `member: left`) and `stop` to R through its admin
+   end. R (existing `take_stop`) gives every end back: each service closes its table entry
+   (`Returned`), and U gets R's admin end back and closes the channel.
+2. U sends `stop` to its own children (UI, subagent provider) through their spawn ends.
+   `fragments.Stoppable(parent)` accepts `stop` only through that end. Once idle, the child gives
+   every end back and terminates, and U closes the returned spawn channels.
+3. U gives every remaining end back (its scoped ends, its closer ends) and terminates.
+4. The Sandbox, disposed by U's closer before the session's `end` was answered, now has no end
+   left but its own spawn end (`spawn`, given by the provider's template `{$ref: self}`) and its
+   Workspace end. Nobody can reach it, so it gives both back and terminates. The provider closes
+   the returned spawn channel.
+
+A `term` is taken only as an activation's first commit. U is exposed (its alias stays bound,
+engine.md §13), so it is offered again within `idle_offer_interval_ms` (60 s). The test
+`test_a_session_over_and_released_ends_what_was_made_for_it` checks that no executor and no
+channel of the session is left.
+
+**Still per session, for good:** the Engine's exposure row for `session.<id>`, which an operator
+unbinds (`DELETE /v1/admin/exposure/{alias}`; the gateway holds no Engine admin credential), and
+the Provider's `sessions` entry (the guard against reusing an id; table row 7).

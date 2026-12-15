@@ -1,7 +1,27 @@
 {
  "params": {
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "driver": {
    "type": "string"
+  },
+  "spawn": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
   },
   "ws": {
    "anyOf": [
@@ -16,8 +36,10 @@
  },
  "public": {},
  "state": {
+  "closing": null,
   "driver": "bwrap",
   "env": null,
+  "spawn": null,
   "ws": null
  },
  "type": "std.sandbox"

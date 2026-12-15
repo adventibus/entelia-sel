@@ -102,7 +102,9 @@ class Gateway:
     def data(self, alias: str) -> tuple[dict, Any] | None:
         r = self.http.get(f"/v1/external/{alias}/data",
                           headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
-        if r.status_code == 404 and alias != "sessions":  # no executor bound to it: nothing kept
+        # no executor bound to it (404), or it has ended (410: a session that ended itself once
+        # every request was released): the token is not kept
+        if r.status_code in (404, 410) and alias != "sessions":
             self.forget_alias(alias)
         if r.status_code != 200:
             return None
