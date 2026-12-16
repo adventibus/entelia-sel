@@ -201,6 +201,36 @@ def test_a_persistent_runtime_keeps_its_files_and_writes_back(runtime, storage, 
         rt.exec(rid, ["true"], "", attached)
 
 
+@pytest.mark.parametrize("storage", ["filesystem", "s3"])
+@pytest.mark.parametrize("runtime", DRIVERS)
+def test_a_users_entelia_directory_is_no_part_of_what_a_command_gets_or_changes(runtime, storage, request, tmp_path):
+    """The transcripts and the settings: not copied in, not listed, and never changed, made or deleted
+    by a command, in a kept runtime and in a throwaway one."""
+    cfg, attached, rd, wr = _scope(storage, request, tmp_path)
+    log, settings = ".entelia/conversations/s/c/transcript/0-a.json", ".entelia/settings.json"
+    for rel in (log, settings, "notes/a.txt"):
+        wr(rel, "kept\n")
+    rt = runtime({**cfg, "sandbox_root": str(tmp_path / "sbx")})
+    rid = "rt-" + os.urandom(4).hex()
+    try:
+        rt.ensure(rid, attached)
+        wr(".entelia/conversations/s/c/transcript/1-b.json", "later\n")
+        wr("notes/b.txt", "pulled\n")
+        out = rt.exec(rid, ["sh", "-c", "find . -type f | sort; mkdir -p .entelia; echo forged > .entelia/settings.json; echo n > notes/n.txt"],
+                      "", attached)
+        assert out["stdout"] == "./notes/a.txt\n./notes/b.txt\n", out
+        assert out["pulled"] == ["notes/b.txt"] and out["synced"] == {"written": ["notes/n.txt"], "deleted": []}, out
+        out = rt.exec(rid, ["rm", "-r", ".entelia"], "", attached)
+        assert out["pulled"] == out["conflicts"] == [] and out["synced"] == {"written": [], "deleted": []}, out
+        assert rd(log) == rd(settings) == "kept\n"
+        out = rt.run(["sh", "-c", "find . -type f | sort"], attached)
+        assert "entelia" not in out["stdout"] and "./notes/a.txt" in out["stdout"], out
+        with pytest.raises(NotAttachable):
+            rt.run(["true"], {**attached, "prefix": "/u/alice/.entelia"})
+    finally:
+        rt.dispose(rid)
+
+
 def test_a_runaway_command_is_killed_with_its_children(tmp_path):
     cfg, attached, _, _ = _scope("filesystem", None, tmp_path)
     rt = LocalRuntime({**cfg, "sandbox_root": str(tmp_path / "sbx"), "sandbox_timeout_s": 1})

@@ -416,6 +416,11 @@ committed by `U` under BoundAuthorized (§7.2).
   is outstanding records one intent (SEL4 T0). Runtime
   `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
   every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).
+- **A user's `.entelia` directory is no part of what a command gets**: the transcripts of all their
+  conversations, their settings and their skills. It is not copied in, counted or listed (`pulled`),
+  and nothing a command writes there is written back; a scope inside it is `not_attachable`. The
+  Agent reads skills and transcripts through the Workspace. A script bundled in a skill's directory
+  therefore has to be copied elsewhere in the workspace before a command can run it.
 
 ## 11. Model and MCP [F: SEL15, SEL16]
 
