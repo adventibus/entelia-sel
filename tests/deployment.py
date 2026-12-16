@@ -88,6 +88,7 @@ class Deployment:
     clients: dict = field(default_factory=dict)  # (token, session) → SessionClient
     submitted: list = field(default_factory=list)  # every input sent to a session's U: {alias, id, by, body}
     gateway: Any = None
+    lost_in_gap: list = field(default_factory=list)  # the rows of calls the test made and then lost with the ledger
     forgotten: bool = False  # the test checked the history itself, then had the Engine forget it
 
     def worker_env(self, pool: str) -> dict:
@@ -237,7 +238,8 @@ class Deployment:
             if path.exists() and not (log == "mcp.log" and (self.dir / "mcp-started.log").exists()):
                 executed += [v for line in path.read_text().splitlines() if (v := json.loads(line).get(field_))]
         return checker.ledger(checker.dump(cfg["effect_ledger"]), h, allow, executed,
-                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 0)  # the first is 0
+                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 0,  # the first is 0
+                              lost=self.lost_in_gap)
 
     # ---- the input evidence of request-identity.md §7 -----------------------------------------------
 

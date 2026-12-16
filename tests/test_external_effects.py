@@ -254,6 +254,42 @@ def test_ef06_without_its_ledger_a_worker_invokes_nothing_and_says_so(deployment
 
 
 @CHAT
+def test_cb_a_lost_ledger_is_recovered_from_its_backup(deployment):
+    """C-b on the deployment: the ledger and its head file are lost. The system refuses a new one;
+    recovered from the backup set, what was made after it is reported unknown, and work goes on."""
+    d = deployment
+    sid = d.session(ALICE)
+    opened(d, sid, "c1")
+    post(d, sid, "m1", op="message", conversation="c1", text="sh echo one")
+    path, copy = Path(setting(d, "effect_ledger")), str(d.dir / "set.sqlite")
+    command(d, "fence", "--by", "op", "--reason", "backup")
+    assert command(d, "drain", "--wait", "20")["drained"]
+    command(d, "backup", "--by", "op", "--to", copy)
+    command(d, "unfence", "--by", "op")
+    known = {r["call_id"] for r in ledger(d).rows()}
+    post(d, sid, "m2", op="message", conversation="c1", text="sh echo two")
+    name, pool = tools_worker(d)
+    d.kill_worker(name)
+    d.lost_in_gap = [r for r in ledger(d).rows() if r["call_id"] not in known]
+    assert [r["identity"]["op"] for r in d.lost_in_gap].count("run") == 1
+    path.unlink()
+    path.with_name(f"{path.name}.head").unlink()
+    with pytest.raises(AssertionError, match="refused|Refused|recover"):
+        command(d, "init")
+    assert not path.exists()
+    said = command(d, "recover", "--by", "op", "--reason", "disk lost", "--from", copy)
+    assert said["fenced"] and said["gap"]["from_range"]
+    made = {(r["identity"]["tool"], json.dumps(r["identity"]["end"]), r["identity"]["key"]) for r in d.lost_in_gap}
+    lost = command(d, "effects")["unknown_in_gaps"]  # those the Tools' states still name
+    assert lost and all(e["effect"] == "unknown" for e in lost)
+    assert {(e["tool"], json.dumps(e["end"]), e["key"]) for e in lost} <= made
+    d.start_worker(f"{pool}-2", pool)
+    command(d, "unfence", "--by", "op")
+    assert post(d, sid, "m3", op="message", conversation="c1", text="sh echo three") == {"ok": {"text": "three"}}
+    assert len(runs(d)) == 3
+
+
+@CHAT
 def test_ef04_released_reclaimed_and_forgotten(deployment):
     """EF-04, C-e with the Engine's own forget: calls whose records are released stay ``applied``;
     with the history before now forgotten and no audit period left they are removed, and the calls

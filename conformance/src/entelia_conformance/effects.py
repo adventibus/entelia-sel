@@ -23,7 +23,8 @@ Each violation is tagged ``[effects/<rule>]``:
 **Boundary.** A history after a restore is the retained one: a resolution decided in the part
 removed has no Agent state left. ``restored`` says so, and such a resolution is then not judged. A ledger
 that was pruned has no row for what was removed: ``unreserved`` is then checked on the services'
-logs alone."""
+logs alone. A ledger recovered over a ``gap`` has none for what was made after its backup: the calls
+``lost`` names, and no others, are then not judged."""
 
 from __future__ import annotations
 
@@ -71,9 +72,10 @@ def dump(path: Any) -> dict:
         for call_id, at in db.execute("SELECT call_id, at FROM attempts ORDER BY call_id, n"):
             rows[call_id]["attempts"].append({"at": at})
         pruned = db.execute("SELECT count(*) FROM log WHERE kind = 'pruned'").fetchone()[0] > 0
+        gaps = json.loads(db.execute("SELECT doc FROM meta").fetchone()[0])["gaps"]
     finally:
         db.close()
-    return {"rows": rows, "pruned": pruned}
+    return {"rows": rows, "pruned": pruned, "gaps": gaps}
 
 
 def _where(tool: str, end: Any, key: Any) -> str:
@@ -82,16 +84,19 @@ def _where(tool: str, end: Any, key: Any) -> str:
 
 def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], executed: Iterable[str] = (),
            outcome: Callable[[int, int], str] | None = None, restored: bool = False,
-           abandoned: Iterable[str] = ()) -> list[str]:
+           abandoned: Iterable[str] = (), lost: Iterable[dict] = ()) -> list[str]:
     """Every rule. ``d``: ``dump``; ``h``: the history (``checks.history``); ``executed``: the
     ``call_id`` of every execution the external services logged; ``outcome(x, n)``: the Engine's
-    status of a commit; ``abandoned``: the calls the operator's report called abandoned."""
+    status of a commit; ``abandoned``: the calls the operator's report called abandoned; ``lost``: the
+    rows of the calls known to have been made in the time of a recorded gap."""
     bad: list[str] = []
 
     def fail(tag: str, text: str) -> None:
         bad.append(f"[effects/{tag}] {text}")
 
     rows = d["rows"]
+    lost = {r["call_id"]: _where(r["identity"]["tool"], r["identity"]["end"], r["identity"]["key"])
+            for r in lost} if d.get("gaps") else {}
     at: dict[str, dict] = {}
     for cid, r in rows.items():
         i = r["identity"]
@@ -106,7 +111,7 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
     # ---- unreserved, identity --------------------------------------------------------------------
     executed = Counter(executed)
     for cid in executed:
-        if cid not in rows or not rows[cid]["attempts"]:
+        if cid not in lost and (cid not in rows or not rows[cid]["attempts"]):
             fail("unreserved", f"a service executed {cid}, which was never reserved")
     seen: set = set()
     for j in range(len(h)):
@@ -124,7 +129,7 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                 seen.add(mark)
                 r = by_request.get((_where(cre, e["via"], e["key"]), digest(req)))
                 if r is None or e["st"] == "done" and not r["attempts"]:
-                    if not d["pruned"]:
+                    if not d["pruned"] and _where(cre, e["via"], e["key"]) not in lost.values():
                         fail("unreserved", f"J≤{j} {cre}: {e['req']['op']} {e['key']} {e['st']}, never reserved")
                 elif digest({**r["identity"], "req": req}) != r["call_id"] or e.get("call_id") not in (None, r["call_id"]):
                     fail("identity", f"J≤{j} {cre}: {e['key']} is not the call {r['call_id']}")

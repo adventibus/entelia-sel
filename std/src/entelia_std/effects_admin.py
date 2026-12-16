@@ -74,11 +74,16 @@ class Engine:
 
 
 def tools_of(snapshot: dict) -> dict[str, dict]:
-    """Every executor with a Tool record in a snapshot: its state, by executor."""
+    """Every executor with a Tool record in a snapshot: its state, by executor. Others keep something
+    else under that name (a provider: what it made, as pairs)."""
     out = {}
     for name, e in snapshot["executors"].items():
         s = state_of(e["data"])
-        if s is not None and isinstance(s[1], dict) and (s[1].get("record") or s[1].get("ledger_id")):
+        if s is None or not isinstance(s[1], dict):
+            continue
+        record = s[1].get("record")
+        if s[1].get("ledger_id") or isinstance(record, list) and record and all(
+                isinstance(r, dict) and {"via", "key", "st"} <= set(r) for r in record):
             out[name] = s[1]
     return out
 
@@ -226,7 +231,8 @@ def report(held: Ledger, engine: Engine, all_: bool = False, bodies: bool = Fals
     rows = [(r, provenance(r, engine)) for r in held.rows()]
     meta, known = held.meta(), {r["call_id"] for r, _ in rows}
     # after a recovery: calls the Tools' states name that no ledger has any more (C-b)
-    lost = [{"call_id": e["call_id"], "tool": name, "op": e["req"]["op"], "key": e["key"], "effect": "unknown"}
+    lost = [{"call_id": e["call_id"], "tool": name, "op": e["req"]["op"], "end": e["via"], "key": e["key"],
+             "effect": "unknown"}
             for name, s in (tools_of(now_of(engine)).items() if meta["gaps"] else ())
             for e in s.get("record", []) if e.get("call_id") and e["call_id"] not in known]
     return {"ledger_id": meta["ledger_id"], "generation": engine.point()["generation"], "fence": meta["fence"],

@@ -126,9 +126,9 @@ def recorded_call(g: Any) -> dict | None:
     return first(g, "ready", again=True) or first(g, "accepted", again=True) or first(g, "effect", again=True)
 
 
-def done(tx: Any, job: dict, out: dict) -> None:
-    """Records ``job`` done with ``out`` and answers it, in one commit."""
-    tx.state.record.append(entry(job, "done", out))
+def done(tx: Any, job: dict, out: dict, **more: Any) -> None:
+    """Records ``job`` done with ``out`` (and ``more`` fields) and answers it, in one commit."""
+    tx.state.record.append({**entry(job, "done", out), **more})
     answer(tx, job, out)
 
 
@@ -340,7 +340,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                     if call is not None:
                         call.told("done", commit)
                 runtime.succeeded(key)
-                done(tx, call_of(job), out)
+                done(tx, call_of(job), out, **({"call_id": call.call_id} if call is not None else {}))
 
         if nonrepeatable:
             @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "intent")]},
