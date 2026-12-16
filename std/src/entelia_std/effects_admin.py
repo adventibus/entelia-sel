@@ -3,7 +3,7 @@ docs/spec/proposals/external-effects.md X3, X5–X7, C-b, C-d, C-e).
 
     entelia-effects <command> --ledger <file> [--engine <url> --admin-token <file> --worker-token <file>] …
 
-- ``init``            a new, empty ledger. Refused while any Tool has an open intent or is bound to one
+- ``init``            a new, empty ledger. Refused once a Tool is bound to one, or has an intent made under one
 - ``check``           whether Workers can use it, and why not
 - ``effects``         what the ledger's calls did, by provenance; ``--all``, ``--bodies``
 - ``fence`` / ``unfence`` / ``drain``   no new effect starts / starts again / none is running
@@ -140,15 +140,18 @@ def create(path: Path, ns: str) -> dict:
 
 def init(path: Path, ns: str | None, snapshot: dict) -> dict:
     """``create`` for the system ``ns`` (by default the namespace its Configurator committed), unless
-    something could be missing from an empty ledger."""
+    something could be missing from an empty ledger. Intents from before the system had a ledger
+    (no ``call_id``) were in none: their right has ended with their Worker, so they become
+    ``uncertain`` and are never invoked (H_NR)."""
     committed, tools = namespace_of(snapshot), tools_of(snapshot)
     if ns and committed and ns != committed:
         raise Refused(f"this system's namespace is {committed}")
     ns = ns or committed
     if not ns:
         raise Refused("the system has no namespace yet: give --namespace")
-    if open_intents(tools):
-        raise Refused(f"{len(open_intents(tools))} intents are open: what became of them is in the ledger that is "
+    lost = [e for _, e in open_intents(tools) if e.get("call_id")]
+    if lost:
+        raise Refused(f"{len(lost)} intents are open: what became of them is in the ledger that is "
                       "missing. Use recover")
     bound = sorted({s["ledger_id"] for s in tools.values() if s.get("ledger_id")})
     if bound:

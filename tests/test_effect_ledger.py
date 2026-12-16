@@ -301,6 +301,20 @@ def tool_at(ledger_id: str, seq: int, record=(), low=(), ns="") -> dict:
             "channels": {"init:1": {"+": {"owner": "local"}, "-": {"owner": "x"}}}}
 
 
+def test_a_system_built_before_there_was_a_ledger_is_given_its_namespace_once():
+    from entelia.program import translate
+    from entelia.wire import Endpoint, Init, Payload, View
+    from entelia_core.configurator import Configurator, ConfiguratorState
+    from entelia_std import protocol as P
+    conf, a, s, outs = Configurator(), Endpoint(Init(0), "+"), ConfiguratorState(phase="done"), []
+    for k, req in enumerate(({}, {"set": "ns-1"}, {"set": "ns-2"}, {}), 1):
+        chan = P.Call(k, {"op": "namespace", **req}).payload()
+        while (c := translate(conf, View(conf.typed_state(s), {a: chan}), x=1, n=1, trace=True)).kind == "step":
+            s, chan = c.states[-1], Payload([])
+            outs += [P.Reply.from_bytes(m).out for st in c.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
+    assert [o["ok"]["namespace"] for o in outs] == ["", "ns-1", "ns-1", "ns-1"]
+
+
 def test_a_new_ledger_only_where_nothing_can_be_missing(effect_ledger, tmp_path):
     ns, path = effect_ledger["system_namespace"], tmp_path / "new.sqlite"
     intent = {**job(1), "st": "intent", "x": 1, "n": 1, "call_id": "c"}
@@ -308,7 +322,8 @@ def test_a_new_ledger_only_where_nothing_can_be_missing(effect_ledger, tmp_path)
         with pytest.raises(effects_admin.Refused):
             effects_admin.init(path, None, snap)
         assert not path.exists()
-    assert effects_admin.init(path, None, tool_at("", 0, ns=ns))["namespace"] == ns
+    before = {**job(1), "st": "intent", "out": None, "x": 1}  # a run cut off in a system that had no ledger yet
+    assert effects_admin.init(path, None, tool_at("", 0, [before], ns=ns))["namespace"] == ns
     with pytest.raises(effects_admin.Refused):  # never over another
         effects_admin.init(path, None, tool_at("", 0, ns=ns))
 

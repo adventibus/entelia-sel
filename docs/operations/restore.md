@@ -21,14 +21,25 @@ stderr); 2 when the ledger cannot be used.
 
 1. Make a namespace: `python -c "from entelia_std.effects import new_namespace; print(new_namespace())"`.
    Keep it with the deployment's configuration.
-2. Start the Engine, then `E init --namespace <ns>`, once. It refuses when a ledger is there, when a Tool
-   has an open intent, and when a Tool is bound to a ledger already.
+2. Start the Engine, then `E init --namespace <ns>`, once, before any Worker runs. It refuses when a
+   ledger is there, when a Tool is bound to one, and when a Tool has an intent made under one. An
+   installer that makes the Engine's store itself can make the file before it, with no Engine running:
+   `effects_admin.create(path, ns)`, **only when that store does not exist yet**.
 3. Give every Worker that hosts a Tool `effect_ledger` (the same file) and `system_namespace`; the
    gateway too, if it is to show abandoned effects.
 4. `bootstrap(plan, lock, namespace)`.
 
-A system bootstrapped before there was a ledger: send the Configurator `{"op": "namespace", "set": <ns>}`
-once through the administrator, stop the Tools' Workers, settle or wait for open intents, then `E init`.
+**A system built before there was a ledger** keeps its state. Until it is given one, its Tools answer
+no call of a class other than `read`: conversations wait at their first use of the Workspace, the Sandbox, a tool server or
+a credential, and the Workers report `ledger_unavailable`. To give it one:
+1. Stop the Workers of the Tools. Leave those of the Configurator and the Engine running.
+2. As the Admin User, send `{"op": "call", "key": "effects:namespace", "to": "bootstrap:lookup", "req": {"op": "namespace",
+   "set": "<ns>"}}`. The answer, `{"ok": {"namespace": …}}`, is the namespace to use: it may have one already.
+3. `E init` (it takes the committed namespace). What a stopped Worker left open is answered `uncertain` and never run again.
+4. Put both settings in the configuration, and start the Workers.
+
+Do this only for a system that never had a ledger, and not after restoring one to a point before it had: then use
+`recover` from the last ledger.
 
 The file and `<ledger>.head` belong on a local disk of the one host the pool runs on, never on a
 network file system. **Never make a missing ledger again in a start script.** A Worker without it refuses to
