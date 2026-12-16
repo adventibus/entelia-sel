@@ -36,6 +36,14 @@ def test_written_text_reads_back_and_is_replaced_whole(store):
     assert store.read("users", A, "/u/alice/notes") is None  # a directory is not text
 
 
+def test_a_range_of_a_file_is_read_alone(store):
+    text = "0123456789" * 10
+    store.write("users", "/users/alice", "/users/alice/r.txt", text)
+    part = lambda at, n, path="r.txt": store.read_range("users", "/users/alice", f"/users/alice/{path}", at, n)  # noqa: E731
+    assert part(0, 5) == b"01234" and part(95, 50) == b"56789" and part(99, 1) == b"9"
+    assert part(0, 5, "absent.txt") is None
+
+
 def test_listing_names_the_immediate_children(store):
     for p in ("/u/alice/a/x.txt", "/u/alice/a/b/y.txt", "/u/alice/a/b/z.txt", "/u/alice/ab.txt"):
         store.write("users", A, p, "t")
