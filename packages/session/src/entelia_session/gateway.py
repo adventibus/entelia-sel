@@ -424,7 +424,8 @@ class Gateway:
         # R6, R7 (interaction-lifecycle.md): ``U``'s committed mirror, each prompt to the users who
         # may observe it: allowed by U's policy when U took it, and by the question. ``pending`` is "not resolved as of U's last read";
         # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
-        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
+        prompts = [{"prompt": prompt_id(p["iota"]), "kind": p.get("kind", "question"), "conversation": p.get("conversation"),
+                    "question": p["question"], **(p.get("about") or {}), "status": p["status"],
                     **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}
                    for p in x["prompts"] if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
@@ -508,7 +509,7 @@ class Gateway:
             if not self.session_exists(sid):
                 return 404, {"error": "unknown_session"}
             self.stream_known[sid] = time.monotonic()
-        event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
+        event = {"conversation": stream.conversation_of(ref), **{k: body[k] for k in ("turn", "n", "delta", "end") if k in body}}
         with self.stream_cv:
             seq = self.stream_seq.get(sid, 0)
             self.stream_seq[sid] = seq + 1

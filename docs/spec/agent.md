@@ -279,7 +279,10 @@ stopped by the close. A cancel of a run already ended is a no-op.
   on yes (then it is sent as any call), and `approve → ABSENT` otherwise, with the result
   `refused(not_approved)`. A call waiting for approval belongs to its turn (`busy`). A Stop or a
   close removes it with `refused(stopped)`, and the user's late answer is recorded only.
-  Without `ui` (a subagent) it is refused `not_approved: no one to ask`.
+  Without `ui` (a subagent) it is refused `not_approved: no one to ask`. The question is of kind
+  `approve` and carries the tool and its input as fields (user-api.md §3, "Prompts"); a plan is of
+  kind `plan`, a consent URL `authorize`. The Agent's code sets the kind (`harness.asking`): the
+  Model's own question (`ui__ask`) is built from its text alone and is always a `question`.
 - *Approved multi-step plans.* When `approve` is set, the catalog has the Agent's own
   `plan__propose {steps: [{tool, why}]}` (at most 20 steps). It is asked as one question listing
   the steps. On yes, `plan_ok = {turn, tools}`, and for the rest of that turn the tools it names

@@ -82,8 +82,8 @@ relation, and uses nothing else of the implementation.
 
 - **Each rule fails on what it forbids.** `tests/test_contract_mutations.py` takes a history that a real
   deployment committed (`tests/histories`), makes one forbidden change, asserts that the history
-  changed and that exactly the named rule reports it: 96 mutations, at least one for each of the
-  62 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
+  changed and that exactly the named rule reports it: 98 mutations, at least one for each of the
+  63 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
   case names both.
 - **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
   full suite (60 histories, 12,044 commits):

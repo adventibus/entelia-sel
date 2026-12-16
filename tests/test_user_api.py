@@ -130,19 +130,19 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    d.open(ALICE, sid, "c1")
+    c1 = d.open(ALICE, sid, "c1")
     answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
     r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0&wait=5", headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200 and r.headers["content-type"] == "text/event-stream"
     events = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
-    assert events and all(e["committed"] is False for e in events)
+    assert events and all(e["committed"] is False and e["conversation"] == c1 for e in events)
     assert "".join(e.get("delta", "") for e in events) == answer and events[-1].get("end") is True
     assert httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream", headers={"Authorization": "Bearer tok-bob"}).status_code == 404
     forged = httpx.post(f"{d.gateway_url}/v1/streams", headers={"Authorization": "Bearer " + "0" * 64},
                         json={"ref": f"stream:{sid}", "turn": 0, "n": 99, "delta": "forged"})
     assert forged.status_code == 401
     [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-    assert a["stream"] == f"stream:{sid}"
+    assert a["stream"] == f"stream:{sid}:{c1}"
 
 
 def test_administration_is_apart_from_the_user_api(deployment):

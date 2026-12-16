@@ -54,7 +54,7 @@ class AgentState(StdState):
     skills: str = ""  # the principal's skills directory (<skill>/SKILL.md); "" for none
     limits: dict = {}  # over harness.LIMITS
     once: bool = False  # a one-shot task: the Agent ends after its first answer
-    stream: str = ""  # the session's stream reference, sent with each inference (entelia_std.stream)
+    stream: str = ""  # the conversation's stream reference, sent with each inference (entelia_std.stream)
     approve: list = []  # tools (``<service>__<op>``, or ``<service>__*``) whose calls wait for the user's yes
     preapproved: list = []  # a subagent's: the tools its parent's approved plan named (it cannot ask)
 

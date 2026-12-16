@@ -768,8 +768,8 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
-    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}"):
-        return [f"J≤{i} {cre}: dispatch of {k} with another session's stream reference"]
+    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}:{(_chan(via) or '').replace(':', '.')}"):
+        return [f"J≤{i} {cre}: dispatch of {k} with another conversation's stream reference"]
     return _declared_init(s, i, agent, x["target"], (x["requests"].get(k) or {}).get("settings") or {})
 
 
@@ -1270,6 +1270,13 @@ def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
     return op == "end" and isinstance(ok, dict) and set(ok) <= {"cleanup_required"}
 
 
+def _what(m: Any) -> tuple:
+    """What a question is: its kind, that kind's fields, and the conversation it is asked in (of a
+    ``Prompt`` or of ``U``'s record of it)."""
+    get = m.get if isinstance(m, dict) else lambda f, d=None: getattr(m, f, d)
+    return get("kind", "question"), get("about"), get("conversation")
+
+
 def _chan(x: Any) -> str | None:
     """The channel key of an end, as states and steps write it."""
     if isinstance(x, dict) and "chan" in x:
@@ -1384,6 +1391,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     fail("service", i, actor, f"Resolved on ι {ck} is not the service's committed resolution")
             if isinstance(m, P.Prompt) and ui and not any(
                     _chan(e.get("iota")) == ck and e["req"].get("question") == m.question
+                    and (e["req"].get("kind", "question"), e["req"].get("about"), e["req"].get("conversation")) == _what(m)
                     and all(_users(e["req"].get(f)) == _users(getattr(m, f)) for f in ("responders", "observers"))
                     for y in ui for e in y["record"]):
                 fail("announced", i, actor, f"the prompt told on ι {ck} is not the recorded question")
@@ -1411,7 +1419,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                         fail("responder", i, cre, f"prompt {k}: allowed {p.get('allowed')} is not the view's principal and respond delegates {view_allowed}")
                     # the question and its restrictions: exactly what the prompt read on ι carried
                     carried = [m for ck, m in reads if ck == k and isinstance(m, P.Prompt)] if actor == cre else []
-                    if not any(m.question == p.get("question") for m in carried):
+                    if not any((m.question, _what(m)) == (p.get("question"), _what(p)) for m in carried):
                         fail("mirror", i, cre, f"prompt {k} recorded without reading that question on ι")
                     for f in ("responders", "observers"):
                         if carried and _users(p.get(f)) != _users(getattr(carried[0], f)):
@@ -1419,7 +1427,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     continue
                 if any(p.get(f) != q.get(f) for f in ("allowed", "responders", "observers")):
                     fail("responder", i, cre, f"prompt {k}: who may answer or observe it changed")
-                if p.get("question") != q.get("question"):
+                if (p.get("question"), _what(p)) != (q.get("question"), _what(q)):
                     fail("mirror", i, cre, f"prompt {k}: its question changed")
                 if q["status"] == "resolved" and (p["status"] != "resolved" or (p.get("answer"), p.get("by")) != (q.get("answer"), q.get("by"))):
                     fail("mirror", i, cre, f"prompt {k}: a resolution changed ({q['status']} → {p['status']})")

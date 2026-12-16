@@ -14,6 +14,7 @@ from typing import Any
 
 from entelia_std import bounds
 from entelia_std import protocol as P
+from entelia_std import stream
 
 LIMITS = {
     "turn_tool_calls": 32,  # tool calls in one turn
@@ -62,13 +63,62 @@ def needs_approval(s: Any, tool: str, turn: int) -> bool:
     return named(s.approve, tool) and not named(plan_tools, tool) and not named(s.preapproved, tool)
 
 
+ASKED = 10 << 10  # bytes of a question's field: the question says it again, and both fit in ``bounds.prompt``
+
+
+def shorter(v: Any, n: int) -> Any:
+    """``v`` with each text of more than ``n`` characters cut, saying how many are left out."""
+    if isinstance(v, dict):
+        return {k: shorter(x, n) for k, x in v.items()}
+    if isinstance(v, list):
+        return [shorter(x, n) for x in v]
+    return f"{v[:n]}… ({len(v) - n} more characters)" if isinstance(v, str) and len(v) > n else v
+
+
+def readable(v: Any) -> Any:
+    """``v`` as a user can read it within ``ASKED``: whole, or with its long texts cut, or (too many
+    parts) the beginning of its JSON text."""
+    for n in (1 << 20, 4000, 1000, 250, 100):
+        out = shorter(v, n)
+        if bounds.size(out) <= ASKED:
+            return out
+    text = json.dumps(v, sort_keys=True, ensure_ascii=False)
+    return f"{bounds.cut(text, ASKED // 2)}… ({len(text)} characters in all)"
+
+
+def steps_of(steps: list[dict]) -> list[dict]:
+    """A proposed plan as it is asked and recorded: each step's tool and reason, in words."""
+    whys = readable([str(x.get("why", "")) for x in steps])  # at most PLAN_STEPS texts: always a list
+    return [{"tool": x["tool"][:128], "reason": w} for x, w in zip(steps, whys, strict=True)]
+
+
+def conversation_of(s: Any) -> str | None:
+    """The conversation this Agent works for, as its stream reference names it (entelia_std.stream)."""
+    return stream.conversation_of(s.stream)
+
+
+def asking(s: Any, question: str, kind: str, about: dict | None = None) -> dict:
+    """The call that asks the user. ``kind`` and ``about`` are the Agent's own words: a question of the
+    Model's (``own_question``) never carries them."""
+    conv = conversation_of(s)
+    return {"op": "ask", "question": question, "kind": kind, **({"about": about} if about is not None else {}),
+            **({"conversation": conv} if conv is not None else {})}
+
+
+def own_question(s: Any, inp: dict) -> dict:
+    """The Model's question (``ui__ask``): its text only, and always of kind ``question``, whatever
+    else the Model put in the call."""
+    return asking(s, inp.get("question"), "question")
+
+
 def plan_question(steps: list[dict]) -> str:
-    lines = [f"{i}. {st['tool']}: {clip(st.get('why', ''), 300)}" for i, st in enumerate(steps, 1)]
+    lines = [f"{i}. {st['tool']}: {st['reason']}" for i, st in enumerate(steps, 1)]
     return "The agent proposes this plan:\n" + "\n".join(lines) + "\nApprove it? Answer yes or no (with what to change)."
 
 
 def call_question(tool: str, inp: Any) -> str:
-    return f"Allow {tool} with {json.dumps(clip(inp, 600), sort_keys=True)}? Answer yes or no."
+    text = json.dumps(inp, sort_keys=True, ensure_ascii=False)
+    return f"Allow {tool} with {text if len(text) <= 600 else shorter(text, 600)}? Answer yes or no."
 
 
 APPROVED = ("yes", "y", "ok", "approve", "approved", "allow")
@@ -126,6 +176,12 @@ def fits(s: Any) -> bool:
 def mcp_services(s: Any) -> list[str]:
     """The registry's services that serve MCP tools (their description's ``interface``)."""
     return sorted(n for n, d in s.services.items() if isinstance(d, dict) and d.get("interface") == "mcp")
+
+
+def kind_of(s: Any, service: str) -> str | None:
+    """A service's kind, from its description."""
+    d = s.services.get(service) or s.descs.get(service)
+    return d.get("kind") if isinstance(d, dict) else None
 
 
 def child_model(s: Any) -> tuple[str, str]:

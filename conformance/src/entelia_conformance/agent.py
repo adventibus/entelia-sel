@@ -75,6 +75,7 @@ class AgentContract(Contract):
         self.transcript(c, x0, x1, answered)
         self.turn(c, x0, x1, answered)
         self.replies(c, x0, x1, answered)
+        self.asks(c, x1)
 
     # ---- A1 ---------------------------------------------------------------------------------------
 
@@ -163,6 +164,26 @@ class AgentContract(Contract):
         finals = [model_text(out) for k, out in answered if k["purpose"] == "reasoning.infer"
                   and isinstance(ok(out), dict) and not ok(out).get("calls")]
         return Ends([f for f in finals if f] or None)
+
+    # ---- what the user is asked -----------------------------------------------------------------------
+
+    KINDS = {"tool.approve": ("approve", "plan"), "tool.authorize": ("authorize",)}
+
+    def asks(self, c: Commit, x1: dict) -> None:
+        """A question says what it is by its ``kind``, which the Agent's own code sets: the Model's
+        question is ``question`` and carries no fields, and an approval names the tool it lets run."""
+        made = {(end(k["via"]), k["key"]): k for k in x1.get("calls") or []}
+        names = {k["id"]: k["name"] for e in x1.get("events") or [] if e["kind"] == "assistant" for k in e.get("calls") or []}
+        for e, m in c.writes:
+            if m["p"] != "call" or m["req"].get("op") != "ask":
+                continue
+            call, kind, about = made.get((e, m["key"]), {}), m["req"].get("kind", "question"), m["req"].get("about")
+            self.met[f"asked: {kind}"] += 1
+            if kind not in self.KINDS.get(call.get("purpose"), ("question",)) or (kind == "question") != (about is None):
+                self.fail("asks", c, f"a question of kind {kind} asked for {call.get('purpose')}")
+            cid = (x1.get("invocations") or {}).get(call.get("inv"), {}).get("cid")
+            if kind == "approve" and cid in names and about.get("tool") != names[cid]:
+                self.fail("asks", c, f"approval of {about.get('tool')} asked for a call of {names[cid]}")
 
     # ---- A2 ---------------------------------------------------------------------------------------
 

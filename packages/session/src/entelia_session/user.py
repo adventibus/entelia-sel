@@ -31,7 +31,7 @@ from entelia import (
     transition,
 )
 from entelia.initialization import InitError
-from entelia_std import authz, bounds, runtime
+from entelia_std import authz, bounds, runtime, stream
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
 from entelia_std.fragments import Caller, Environment, Invalid, Server
@@ -520,7 +520,8 @@ class UserSession(Standard):
         prompt (None: none)."""
         only = {f: us if P.is_users(us) else [] for f, us in (("responders", m.responders), ("observers", m.observers))}
         c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "status": "pending",
-                                "allowed": allowed_responders(c.state), **only, "sent": None})
+                                "allowed": allowed_responders(c.state), **only, "sent": None,
+                                "kind": m.kind, "about": m.about, "conversation": m.conversation})
 
     @handle(P.Resolved, moves={"prompts": [("pending", "resolved")], "requests": [("dispatched", "done")]},
             when=lambda c, m: told_on(c, m) is not None)
@@ -699,8 +700,8 @@ class UserSession(Standard):
 
         def params(ends: Any) -> dict:
             names["conversation"] = conv = prompt_id(P.ref(ends.spawn.dual))
-            home = self.agent_init(tx.state, conv, r["op"]).get("home")
-            return {**given, **({"home": home} if home is not None else {}), "env": P.endpoint_env(P.ref(f)),
+            named = self.agent_init(tx.state, conv, r["op"])
+            return {**given, **{f: named[f] for f in ("home", "stream") if "home" in named}, "env": P.endpoint_env(P.ref(f)),
                     "tools": {n: P.ref(e) for n, e in tools.items()}}
 
         q_a = tx.spawn(target, params)
@@ -728,7 +729,7 @@ class UserSession(Standard):
             given["home"] = f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}"
             given["descs"] = dict(s.descs)
             given["once"] = op == "task"
-            given["stream"] = f"stream:{s.session}"  # entelia_std.stream: the session's, not a secret
+            given["stream"] = stream.reference(s.session, conversation)  # the conversation's, not a secret
         return given
 
     @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")],

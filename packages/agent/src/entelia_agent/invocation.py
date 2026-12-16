@@ -38,8 +38,7 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
         if not isinstance(steps, list) or not 0 < len(steps) <= harness.PLAN_STEPS or \
                 not all(isinstance(x, dict) and isinstance(x.get("tool"), str) for x in steps):
             return result(s, cid, P.refused("bad_request"))
-        steps = [{"tool": x["tool"][:128], "why": str(x.get("why", ""))[:300]} for x in steps]
-        s.invocations[iid] = {"st": "approve", "cid": cid, "turn": turn, "service": "ui", "plan": steps}
+        s.invocations[iid] = {"st": "approve", "cid": cid, "turn": turn, "service": "ui", "plan": harness.steps_of(steps)}
         return None
     filt = None
     if tool.get("own") == "skill":  # any installed skill, by name (indexed or found by search)
@@ -53,6 +52,8 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
         svc, req, mcp, filt = "workspace", {"op": "list", "path": s.skills}, False, inp["query"].lower()
     elif tool.get("mcp"):
         svc, req, mcp = tool["service"], {"op": "invoke", "operation": tool["tool"], "input": inp}, True
+    elif tool["op"] == "ask" and harness.kind_of(s, tool["service"]) == "interaction":
+        svc, req, mcp = tool["service"], harness.own_question(s, inp), False
     else:
         svc, req, mcp = tool["service"], {**inp, "op": tool["op"]}, False
     group = tool.get("group")
@@ -65,7 +66,8 @@ def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
         return result(s, cid, P.refused("uncertainty_limit"))
     ask = harness.needs_approval(s, call["name"], turn)
     s.invocations[iid] = {"st": "approve" if ask else "pending", "cid": cid, "turn": turn, "service": svc, "req": req,
-                          "mcp": mcp, "digest": d, **({"tool": call["name"], "input": harness.clip(inp, 600)} if ask else {}),
+                          "mcp": mcp, "digest": d, **({"tool": call["name"], "input": harness.readable(inp),
+                                                           **({"cut": True} if harness.readable(inp) != inp else {})} if ask else {}),
                           **({"filter": filt} if filt is not None else {}), **({"group": group} if group else {}),
                           **({"on_stop": tool["on_stop"]} if "on_stop" in tool else {})}
     return None
@@ -126,8 +128,12 @@ class Invocation(Fragment):
             del s.invocations[i]
             return result(s, v["cid"], P.refused("not_approved: no one to ask"))
         v["asked"] = True
-        q = harness.plan_question(v["plan"]) if "plan" in v else harness.call_question(v["tool"], v["input"])
-        Caller.send(tx, held(tx, "ui"), {"op": "ask", "question": q}, "tool.approve", inv=i)
+        if "plan" in v:
+            ask = harness.asking(s, harness.plan_question(v["plan"]), "plan", {"plan": v["plan"]})
+        else:
+            ask = harness.asking(s, harness.call_question(v["tool"], v["input"]), "approve",
+                                 {k: v[k] for k in ("tool", "input", "cut") if k in v})
+        Caller.send(tx, held(tx, "ui"), ask, "tool.approve", inv=i)
 
     @transition(when=lambda g: abandoned_ask(g) is not None)
     def withdraw_ask(self, tx: Any) -> None:
@@ -158,7 +164,7 @@ class Invocation(Fragment):
             del s.invocations[call["inv"]]
             return result(s, v["cid"], P.refused("not_approved"))
         v["st"] = "pending"
-        for k in ("asked", "tool", "input"):
+        for k in ("asked", "tool", "input", "cut"):
             v.pop(k, None)
 
     @transition(moves={"invocations": [("pending", ABSENT)], "events": EV},
@@ -214,7 +220,8 @@ class Invocation(Fragment):
             return result(s, v["cid"], P.refused("not_authorized"))
         v["asked"] = True
         q = f"Authorize access to {v['service']}: open {v['authorize']} and answer 'done' (or 'no' to refuse)."
-        Caller.send(tx, held(tx, "ui"), {"op": "ask", "question": q}, "tool.authorize", inv=i)
+        Caller.send(tx, held(tx, "ui"), harness.asking(s, q, "authorize", {"service": v["service"], "url": v["authorize"]}),
+                    "tool.authorize", inv=i)
 
     @handle(P.Reply, when=Caller.replies("tool.authorize"),
             moves={"invocations": [("cred", "pending"), ("cred", ABSENT)], "events": EV})

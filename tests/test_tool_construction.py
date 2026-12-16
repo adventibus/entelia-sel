@@ -56,6 +56,25 @@ def test_interaction_refuses_without_a_parent_and_records_nothing():
     assert [m.out for m in written(commits, A)] == [P.refused("bad_request")] and s.record == []
 
 
+def test_a_question_says_what_it_is_and_only_in_a_kinds_own_fields():
+    """The ``kind`` and its fields are told on ι as the asking code gave them; fields that are not the
+    kind's, or an address that is no web page, are refused."""
+    good = [{}, {"kind": "approve", "about": {"tool": "t", "input": {"a": [1]}}, "conversation": "alloc.1.2.3"},
+            {"kind": "plan", "about": {"plan": [{"tool": "t", "reason": "because"}]}},
+            {"kind": "authorize", "about": {"service": "mcp", "url": "https://idp.example/consent"}}]
+    bad = [{"kind": "other"}, {"kind": "question", "about": {"tool": "t", "input": {}}}, {"kind": "approve"},
+           {"kind": "plan", "about": {"plan": []}}, {"kind": "authorize", "about": {"service": "mcp", "url": "javascript:alert(1)"}},
+           {"conversation": 3}]
+    for what in good:
+        _, commits = settle(UserInteraction(), InteractionState(parent=PARENT), a=calls((1, {"op": "ask", "question": "q", **what})))
+        [told] = [P.Prompt.from_bytes(m) for c in commits for st in c.steps if type(st).__name__ == "Write"
+                  for m, _ in st.value.items()]
+        assert (told.kind, told.about, told.conversation) == (what.get("kind", "question"), what.get("about"), what.get("conversation"))
+    for what in bad:
+        s, commits = settle(UserInteraction(), InteractionState(parent=PARENT), a=calls((1, {"op": "ask", "question": "q", **what})))
+        assert [m.out for m in written(commits, A)] == [P.refused("bad_request")] and s.record == [], what
+
+
 def test_workspace_scopes_narrow_only(monkeypatch):
     ws = Workspace()
     s0 = WorkspaceState(resource="r", scopes=[[A.to_json(), "/users/alice", "r"]])

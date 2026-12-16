@@ -97,6 +97,26 @@ class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     question: str
     responders: Any = None  # mayRespond: the users the asker accepts an answer from; None: anybody
     observers: Any = None  # mayObserve: the users who may see the question and its resolution; None: as responders
+    kind: str = "question"  # what is asked (``is_about``): set by the code that asks, never by a model
+    about: Any = None  # the fields of that kind, to show as they are; the question says the same in words
+    conversation: Any = None  # the conversation the asker works for
+
+
+def is_about(kind: Any, about: Any) -> bool:
+    """``about`` has the fields of ``kind``: ``question`` none; ``approve`` ``{tool, input, cut?}``;
+    ``plan`` ``{plan: [{tool, reason}]}``; ``authorize`` ``{service, url}``, a web address."""
+    if kind == "question":
+        return about is None
+    if not isinstance(about, dict):
+        return False
+    text = lambda d, *fs: all(isinstance(d.get(f), str) for f in fs)  # noqa: E731
+    if kind == "approve":
+        return text(about, "tool") and set(about) in ({"tool", "input"}, {"tool", "input", "cut"})
+    if kind == "plan":
+        return set(about) == {"plan"} and isinstance(about["plan"], list) and bool(about["plan"]) \
+            and all(isinstance(x, dict) and set(x) == {"tool", "reason"} and text(x, "tool", "reason") for x in about["plan"])
+    return kind == "authorize" and set(about) == {"service", "url"} and text(about, "service", "url") \
+        and about["url"].startswith(("https://", "http://"))
 
 
 class Respond(StdMessage, tag="respond"):  # SEL10 ``response μ = (ι, u, r)``: the answer, through ι

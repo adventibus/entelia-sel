@@ -902,6 +902,26 @@ def _(m: Mutation) -> None:
     m.everywhere(lambda x: {**x, "out": {"ok": {**v["out"]["ok"], "text": "another"}}} if isinstance(x, dict) and x.get("out") == v["out"] else x)
 
 
+def asked_by_model(c: Commit) -> Any:
+    """The Model's question (``ui__ask``) written by its Agent: ``(end, message)``."""
+    return wrote("std.agent", test=lambda v: is_call(v, "ask"))(c)
+
+
+@case("the Model's question told as an approval", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "sandbox__run", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+
+
+@case("an approval that names another tool", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "another", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+    m.state(c.actor, c.i, lambda x: [k.update(purpose="tool.approve") for k in x.get("calls", []) if k["req"] == req], until=c.i + 1)
+
+
 @case("an answer cut that had room", SESSION, "agent/A2")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))

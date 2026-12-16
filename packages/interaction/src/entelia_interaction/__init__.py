@@ -106,12 +106,15 @@ class UserInteraction(Standard):
         job = {k: job[k] for k in ("via", "key", "req")}
         question = job["req"].get("question")
         only = {f: job["req"].get(f) for f in ("responders", "observers")}
-        if not isinstance(question, str) or not tx.owns(tx.state.parent) or not all(map(P.is_users, only.values())):
+        what = {"kind": job["req"].get("kind", "question"), "about": job["req"].get("about"),
+                "conversation": job["req"].get("conversation")}
+        if not isinstance(question, str) or not tx.owns(tx.state.parent) or not all(map(P.is_users, only.values())) \
+                or not P.is_about(what["kind"], what["about"]) or not isinstance(what["conversation"], str | None):
             return Answers.reply(tx, job, P.refused("bad_request"))
         if bounds.size(job["req"]) > bounds.prompt():
             return Answers.reply(tx, job, P.refused("too_long"))
         iota = tx.dup(tx.state.parent)
-        tx.send(iota, P.Prompt(question, **{f: None if us is None else sorted(set(us)) for f, us in only.items()}))
+        tx.send(iota, P.Prompt(question, **{f: None if us is None else sorted(set(us)) for f, us in only.items()}, **what))
         tx.state.record.append({**job, "st": "intent", "out": None, "x": None, "iota": P.ref(iota)})
         tx.state.ids.append(iota)
 
