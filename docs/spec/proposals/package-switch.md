@@ -31,7 +31,7 @@ server runs. The Engine still knows nothing of packages, versions or SEL. No For
 
 **C1. One Engine credential per package version.**
 - Each `(package, version, digest)` that a lock names runs under its own scoped Worker credential.
-  - Its name is `pkg-<name>-<version>-<digest8>`.
+  - Its name is `pkg-<name>@<version>@<digest8>@<epoch>` (the epoch random: a name is used once).
   - Its `classes` are the package's program types (api.md: scoped Worker credentials, the
     `typed-state` classifier).
 - A Worker of that version holds only that credential, so it can acquire and commit only
@@ -47,10 +47,10 @@ Engine's credential list (E-10), and continues from there. The phases:
 
 | Phase | Entered when (committed by the Configurator, at the supervisor's call) | What the supervisor does in it |
 |---|---|---|
-| `prepared` | the new version's wheels are installed, its digest verified against the manifest, its catalog entry written; the upgrade passes `lock.incompatible` | adds the new credential (E-10); starts no Worker |
+| `prepared` | the new version's wheels are installed, its digest verified against the manifest, its catalog entry written; the upgrade passes `lock.incompatible` | issues nothing; starts no Worker (production.md §8.6: the new credential comes only after the fence) |
 | `fencing` | the lock's hosted version becomes `to` | disables `from`'s credential (E-10): every right under it is revoked in the same transaction, and no later acquire or commit is accepted |
-| `activating` | the Engine confirms the disable (its list shows `disabled`) | starts `to`'s Workers under the new credential |
-| `active` | a Worker of `to` has acquired and committed | `switch` is cleared; the old version's artifacts are kept (C4) |
+| `activating` | the Engine confirms the disable (its list shows `disabled`) | has issued `to`'s new credential (added once the list showed the disable) and handed it to `to`'s Workers; checks it, and issues another if its token was lost |
+| `active` | the credential is enabled and handed over; no executor need exist (§8.6) | `switch` is cleared; the old version's artifacts are kept (C4) |
 
 - A switch is complete only at `active`. Reading the lock alone never means "switched".
 - Old code may commit between the upgrade's commit and `fencing`'s disable. The compatibility
@@ -58,7 +58,7 @@ Engine's credential list (E-10), and continues from there. The phases:
   bounded by the supervisor's next step, not by a poll.
 - An old effect cut off by the disable is `uncertain`, never repeated (SEL-04).
 - A switch is abandoned only before `fencing`: the new credential is disabled and the lock entry
-  kept. From `fencing` on, it can only go forward, or be undone by another switch back to the
+  kept. (As built, no credential exists yet at `prepared`: there is nothing to disable.) From `fencing` on, it can only go forward, or be undone by another switch back to the
   old version, which is a new switch with a new credential (C5).
 
 **C3. Withdrawal is committed state.**

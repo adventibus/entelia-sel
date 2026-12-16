@@ -110,7 +110,8 @@ polls the committed answer.
   (`switch_in_progress`). It checks compatibility and installs an absent or uninstalled package
   (re-hosting). `advance` moves one phase only and answers again a phase already reached. The
   entry becomes `to` at `fencing`. `activating` needs the fence evidence (the disabled
-  credentials). `active` clears the switch. `abandon` works only at `prepared`. The legacy
+  credentials). `active` clears the switch. A withdrawal made before the switch or at `prepared`
+  stays on the new version, with the types it adds. `abandon` works only at `prepared`. The legacy
   `upgrade` (no fencing) is refused during a switch.
 - **C6: the platform tool `entelia-packages`** (`tools/packages`, its own distribution, the console
   script `entelia-packages`). Its `Supervisor`:
@@ -128,20 +129,29 @@ polls the committed answer.
     and `check-lock` moved into the tool (`purge`, `check-lock`).
 - **C4.**
   - `uninstall` disables the package's credentials, then the Configurator moves the entry to
-    `uninstalled`. Nothing is deleted and no executor is ended.
+    `uninstalled`. Nothing is deleted and no executor is ended. The Configurator is asked first
+    without the disabled list: a package that is not withdrawn, not acknowledged, in a switch, or
+    named by the system's plan (`in_plan`) is refused before anything is disabled. `--dry-run`
+    shows the executors that would wait.
   - `unhostable` lists the executors of uninstalled types, with their pending calls.
   - `purge` refuses outside a quiesced boundary: an enabled credential, or the unrestricted
     `worker_token_file` accepted (E10-08). Inside it, it stages the candidates, checks the
     boundary, the credential names and the executor types again, then deletes. A change seen
     meanwhile restores them.
-  - Retained: the current lock; the lock at the horizon and every change after it; the
-    `--keep-lock` backups; and what current executors of uninstalled types need.
+  - Retained: the current lock; the lock at the horizon and every change after it; what executors
+    of uninstalled types need, now and at the horizon; and the backups. A purge cannot see the
+    backups: `references`, run when a backup is taken, writes what it needs, and `purge` takes
+    those files (`--keep`) or the statement that there are none (`--no-backups`).
+  - E-10 has no operation that forbids adding credentials. A credential added during a purge, by
+    someone else holding the Engine's admin token, is detected before the deletion and everything
+    is put back; one added between that check and the deletion itself is not.
 - **C5.**
   - `restore-reconcile` quiesces, restores (guarded by the expected generation), runs the restore
     check, and only then issues new credentials for the restored lock's versions. It continues an
     unfinished switch from its restored phase and syncs the policy.
   - `recover` first runs the E-10 bootstrap (`disable-all`), deletes the old tokens, then resumes
-    the same way.
+    the same way. A credential disabled after the backup is enabled in it, so `entelia-server
+    credentials disable-all` runs on the store before the Engine serves it; `recover` repeats it.
 - **Tests** (`tests/test_package_lifecycle.py`, `tests/test_package_lock.py`;
   `@pytest.mark.supervised` runs a deployment with `server.unrestricted_worker_token = false`, all
   Workers under the tool's credentials, and skips without an E-10 server binary). Where
@@ -152,15 +162,20 @@ polls the committed answer.
     - Sub-providers inherit the policy, propagation follows the log, acknowledgements.
     - The Configurator's decisions (unit).
     - The lock and the compatible upgrade.
-  - With E-10:
+  - With E-10 ("killed": the tool in its own process, SIGKILL at the step, then run again):
     - Boot with one credential per locked version.
-    - A switch under load with a supervisor crash at each of nine points. The Configurator's
-      Worker is replaced mid-switch. Concurrent `prepare` is refused. No old commit after the
-      fence. The old token is refused whatever its lock file says. Every executor is served by
-      the new version.
-    - A switch with no executors. Withdraw → uninstall → a direct spawn waits, listed
-      `unhostable`. Re-install from the retained artifacts serves it, with nothing lost.
-    - A restore during `activating`: new credentials only, every old token refused. Purge is
-      refused outside the boundary and removes only the unretained wheel inside it.
-    - Purge is refused with the unrestricted token.
-    - Disaster recovery.
+    - A switch under load, killed at each of nine points. The Configurator's Worker is replaced
+      mid-switch. Concurrent `prepare` is refused. The old Worker runs on until the hand-off: the
+      Engine accepts nothing from it once the disable is answered.
+    - The switch of `entelia/core` itself, killed at each point.
+    - A switch while the Sandbox's Worker is inside a nonrepeatable run, that Worker running on
+      afterwards: its result is refused, the call is `uncertain`, the command ran once.
+    - A switch with no executors. Withdraw → uninstall, killed at each step → a direct spawn waits,
+      listed `unhostable`. Installed again from the retained artifacts, it is served, nothing lost.
+    - An uninstall the plan still needs is refused and fences nothing.
+    - A restore during `activating`; a restore across a finished upgrade, killed after the Engine's
+      restore and while issuing: new credentials only, every old token refused.
+    - Purge: refused outside the boundary and with the unrestricted token; keeps what a backup
+      needs; undone when a credential is added meanwhile; killed with the wheels set aside.
+    - `recover`; and disaster recovery from a real backup of the store, after which the credential
+      disabled since the backup stays refused.
