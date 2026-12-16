@@ -638,8 +638,8 @@ def deployment(request, start_server, tmp_path: Path):
               namespace=namespace)
     if dep.envs is not None:
         dep.export_lock()
-    if supervised:  # the Session Provider binds its alias at its first activation, on its own Worker
-        until(lambda: any(e["alias"] == "sessions" for e in dep.server.admin().exposure()["exposure"]), 60, "sessions bound")
+    # the Session Provider binds its alias at its first activation: until then no session can be asked for
+    until(lambda: any(e["alias"] == "sessions" for e in dep.server.admin().exposure()["exposure"]), 60, "sessions bound")
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
