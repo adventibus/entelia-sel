@@ -115,10 +115,14 @@ Physical access stays apart from logical authority:
 
 ### 5.2 Open
 
-- **The Agent does not cancel a started run when its turn is stopped.** Cancellation is the
-  model's tool (`sandbox__cancel`), not yet part of the Agent's Stop.
-- **Waiter liveness** is by pid; a pid reused after a host restart could be read as running.
-  The run's start time should be recorded with the pid.
+Done since 2026-12-14 (checked 2026-12-16):
+- a stopped turn cancels its started runs: `start` declares `on_stop: {op: cancel, field: run}`,
+  and the Agent's Stop calls it (`test_agent.py` gate item 11, `test_conversations.py`);
+- a waiter is identified by its pid together with the host's boot and its start time
+  (`runtimes.py`, `process_identity`), so a reused pid is never read as running.
+
+Still open:
+
 - **Disposal at session end.** No session end exists yet. Deployment tests remove their own
   runtimes.
 - **The `pod` driver.**

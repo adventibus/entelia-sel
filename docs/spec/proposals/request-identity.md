@@ -1,6 +1,6 @@
 # Proposal: one request identity, `(session, seq)` (SEL-02)
 
-**Status:** revision 5, 2026-12-16. Nothing here is built yet.
+**Status:** revision 5, 2026-12-16. **Built** and merged into `develop` (PR #1, `ca551de`); see `docs/spec/user-api.md`.
 - The identity `(SessionIdentity, Sequence)` was approved on 2026-12-16, under six conditions.
 - The lane construction was approved in principle on 2026-12-16, under eight required revisions.
   Revision 3 made them; §10 maps each one to where it is handled.
