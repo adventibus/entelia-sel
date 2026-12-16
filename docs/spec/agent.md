@@ -214,7 +214,9 @@ operations (C9).
   `message_chars` is refused `too_long`; more than `inbox` waiting messages are refused `busy`;
   `uncertain` keeps at most `uncertain` entries, each by its effect digest (a repeat is declined
   whatever the tool name or call key) with the request clipped for the report; at the limit no
-  tool is invoked (`uncertainty_limit`). The effect digest is of `(service, request)`, or, for an
+  tool is invoked (`uncertainty_limit`). The effect digest is the same however the effect is written: a
+  property at its schema's `default` counts as left out, at any depth, and equal numbers are equal
+  (programs.md §19). It is of `(service, request)`, or, for an
   operation whose description declares an `effect_group`, of `(service, group, input)`: the
   operations of one group are one effect for the same input (the Sandbox's `run` and `start`, group
   `command`: one command, whether run or started). Found by the reference deployment: a model told

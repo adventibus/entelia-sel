@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any
 
-from entelia_std import bounds
+from entelia_std import bounds, decimals
 from entelia_std import protocol as P
 from entelia_std import stream
 
@@ -68,6 +68,8 @@ ASKED = 10 << 10  # bytes of a question's field: the question says it again, and
 
 def shorter(v: Any, n: int) -> Any:
     """``v`` with each text of more than ``n`` characters cut, saying how many are left out."""
+    if decimals.is_number(v):
+        return v
     if isinstance(v, dict):
         return {k: shorter(x, n) for k, x in v.items()}
     if isinstance(v, list):
@@ -82,7 +84,7 @@ def readable(v: Any) -> Any:
         out = shorter(v, n)
         if bounds.size(out) <= ASKED:
             return out
-    text = json.dumps(v, sort_keys=True, ensure_ascii=False)
+    text = decimals.dumps(v, sort_keys=True, ensure_ascii=False)
     return f"{bounds.cut(text, ASKED // 2)}… ({len(text)} characters in all)"
 
 
@@ -117,7 +119,7 @@ def plan_question(steps: list[dict]) -> str:
 
 
 def call_question(tool: str, inp: Any) -> str:
-    text = json.dumps(inp, sort_keys=True, ensure_ascii=False)
+    text = decimals.dumps(inp, sort_keys=True, ensure_ascii=False)
     return f"Allow {tool} with {text if len(text) <= 600 else shorter(text, 600)}? Answer yes or no."
 
 
@@ -287,7 +289,7 @@ def front_matter(text: str) -> dict | None:
 
 def clip(content: Any, n: int) -> Any:
     """A result as the window holds it: at most ``n`` characters of its JSON text."""
-    text = json.dumps(content, sort_keys=True)
+    text = decimals.dumps(content, sort_keys=True)
     return content if len(text) <= n else {"truncated": text[:n], "chars": len(text)}
 
 
@@ -328,10 +330,10 @@ def transcript_text(summary: str, events: list[dict]) -> str:
         if e["kind"] in ("user", "answer"):
             parts.append(f"{'User' if e['kind'] == 'user' else 'Assistant'}: {e['text']}")
         elif e["kind"] == "assistant":
-            calls = "; ".join(f"{c['name']}({json.dumps(c['input'], sort_keys=True)})" for c in e.get("calls", []))
+            calls = "; ".join(f"{c['name']}({decimals.dumps(c['input'], sort_keys=True)})" for c in e.get("calls", []))
             parts.append(f"Assistant: {e.get('text', '')} [calls: {calls}]")
         else:
-            parts.append(f"Result {e['cid']}: {json.dumps(e['content'], sort_keys=True)}")
+            parts.append(f"Result {e['cid']}: {decimals.dumps(e['content'], sort_keys=True)}")
     return "\n\n".join(parts)
 
 
@@ -391,7 +393,7 @@ def answer(out: Any) -> dict:
     calls = r.get("calls") or []
     if calls:
         if not all(isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str)
-                   and isinstance(c.get("input"), dict) for c in calls):
+                   and decimals.is_object(c.get("input")) for c in calls):
             return {"end": "the model gave an invalid call"}
         return {"calls": calls, "text": r.get("text", "") if isinstance(r.get("text"), str) else ""}
     if r.get("stop") == "max_tokens":
@@ -404,19 +406,34 @@ UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is n
 
 
 def canonical(inp: Any, input_schema: Any) -> Any:
-    """The input as one effect: a property given its schema's declared ``default`` is the same
-    call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``)."""
-    props = input_schema.get("properties") if isinstance(input_schema, dict) else None
-    if not isinstance(inp, dict) or not isinstance(props, dict):
-        return inp
-    return {k: v for k, v in inp.items()
-            if not (isinstance(props.get(k), dict) and "default" in props[k] and props[k]["default"] == v)}
+    """The input as one effect, at any depth: a property given its schema's declared ``default`` is
+    the same call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``), and equal
+    numbers are the same (``0.5``, ``5e-1``)."""
+    return _without_defaults(decimals.normal(inp), decimals.normal(input_schema))
+
+
+def _without_defaults(v: Any, sch: Any) -> Any:
+    if not isinstance(sch, dict):
+        return v
+    if isinstance(v, list):
+        return [_without_defaults(x, sch.get("items")) for x in v]
+    props = sch.get("properties")
+    if not decimals.is_object(v) or not isinstance(props, dict):
+        return v
+    out = {}
+    for k, x in v.items():
+        own = props.get(k) if isinstance(props.get(k), dict) else {}
+        x = _without_defaults(x, own)
+        if "default" not in own or _without_defaults(own["default"], own) != x:
+            out[k] = x
+    return out
 
 
 def effect_digest(service: str, req: dict, group: str | None = None) -> str:
     """What makes two calls one effect (decision 1): the service and the request, or, for
     operations whose description declares one ``effect_group``, the service, the group and the
     input whichever of them is called (the Sandbox's ``run`` and ``start``: one command)."""
+    req = decimals.normal(req)
     key = {"effect_group": group, **{k: v for k, v in req.items() if k != "op"}} if group else req
     return digest(json.dumps([service, key], sort_keys=True))
 
@@ -430,7 +447,7 @@ def archived(home: str, event: dict, prev: str) -> tuple[str, str, str]:
     ``<home>/transcript/<seq:08d>-<digest>.json``. The digest names the content and, through
     ``prev``, everything archived before it in this execution (a hash chain)."""
     body = {k: v for k, v in event.items() if k != "arch"}
-    text = json.dumps({**body, "prev": prev}, sort_keys=True)
+    text = decimals.dumps({**body, "prev": prev}, sort_keys=True)
     d = digest(text)
     return f"{home.rstrip('/')}/transcript/{event['seq']:08d}-{d}.json", text, d
 
@@ -444,7 +461,7 @@ def transcript(files: dict[str, str], head: str | None = None) -> list[dict]:
     for name, text in files.items():
         m = re.fullmatch(r"(\d{8})-([0-9a-f]{16})\.json", name.rsplit("/", 1)[-1])
         if m and digest(text) == m.group(2):
-            by[m.group(2)] = json.loads(text)
+            by[m.group(2)] = decimals.loads(text)
     if head is None:
         tips = [d for d in by if not any(e["prev"] == d for e in by.values())]
         top = max((by[d]["seq"] for d in tips), default=None)

@@ -39,8 +39,8 @@ from entelia import codec
 from entelia.program import ChannelEvent
 from entelia.wire import Payload
 
+from . import decimals, runtime
 from . import protocol as P
-from . import runtime
 
 MAX_REQUEST_BYTES = 16 << 20  # the Engine's default and maximum
 ENVELOPE = 64 << 10  # of a commit: the JSON around its payloads (names, step fields)
@@ -86,8 +86,8 @@ def size(value: Any) -> int:
 
 
 def representable(value: Any) -> bool:
-    """``value`` is in the data model (no fraction, no lone surrogate): only such a value can be
-    committed."""
+    """``value`` is in the data model (no lone surrogate, no Python float: a number from outside is
+    carried by ``decimals``): only such a value can be committed."""
     try:
         codec.encode(value)
     except codec.EncodingError:
@@ -111,17 +111,19 @@ def cut(text: str, limit: int) -> str:
 
 
 def fit(out: dict, limit: int, ran: bool) -> dict:
-    """A service's answer within ``limit``. One that is too large, or outside the data model
-    (which could never be committed), is refused, or, if the operation had
-    an effect (``ran``), cut: the caller must learn that it happened."""
-    text = json.dumps(out, sort_keys=True)
+    """A service's answer within ``limit``, its own floats carried exactly (``decimals.admit``). One
+    that is too large, or outside the data model (which could never be committed), is refused, or,
+    if the operation had an effect (``ran``), cut: the caller must learn that it happened."""
+    if not representable(out):
+        out = decimals.admit(out)
     n = size(out) if representable(out) else None
     if n is not None and n <= limit:
         return out
+    text = decimals.dumps(out, sort_keys=True) if n is not None else json.dumps(out, sort_keys=True)
     if ran and P.outcome(out) == "ok":
         return P.ok({"truncated": text[:limit // 2], "bytes": len(text)})
     return P.refused(f"result_too_large: {n} bytes, at most {limit}" if n is not None else
-                     "result_not_representable: a fraction, or text that is not Unicode")
+                     "result_not_representable: NaN, an infinity, or text that is not Unicode")
 
 
 def transition(s: int) -> int:

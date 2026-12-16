@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import json
 import queue
 import subprocess
 import threading
 import time
 from typing import Any
+
+from entelia_std import decimals
 
 from .backend import Uncertain
 
@@ -153,7 +154,7 @@ class StdioClient:
 
     @staticmethod
     def _send(proc: subprocess.Popen, message: dict) -> None:
-        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.write(decimals.dumps(message) + "\n")
         proc.stdin.flush()
 
     def _call(self, proc: subprocess.Popen, id_: int, method: str, params: dict, deadline: float) -> dict:
@@ -170,9 +171,9 @@ class StdioClient:
             if not line:
                 return {"error": {"message": "the server closed", "lost": True}}
             try:
-                m = json.loads(line)
+                m = decimals.loads(line, constants=True)
             except ValueError:
                 continue
-            if isinstance(m, dict) and m.get("id") == id_:
+            if isinstance(m, dict) and decimals.normal(m.get("id")) == id_:
                 return m
         return {"error": {"message": "no response", "lost": True}}

@@ -76,6 +76,7 @@ class AgentContract(Contract):
         self.turn(c, x0, x1, answered)
         self.replies(c, x0, x1, answered)
         self.asks(c, x1)
+        self.sent(c, x0, x1)
 
     # ---- A1 ---------------------------------------------------------------------------------------
 
@@ -164,6 +165,20 @@ class AgentContract(Contract):
         finals = [model_text(out) for k, out in answered if k["purpose"] == "reasoning.infer"
                   and isinstance(ok(out), dict) and not ok(out).get("calls")]
         return Ends([f for f in finals if f] or None)
+
+    # ---- what a tool is sent ------------------------------------------------------------------------
+
+    def sent(self, c: Commit, x0: dict, x1: dict) -> None:
+        """An MCP tool gets the input the Model gave in the call this invocation is for, as it is."""
+        made = {(end(k["via"]), k["key"]): k for k in x1.get("calls") or [] if k.get("purpose") == "tool.invoke"}
+        given = {k["id"]: k["input"] for e in x1.get("events") or [] if e["kind"] == "assistant" for k in e.get("calls") or []}
+        for e, m in c.writes:
+            inv = (x0.get("invocations") or {}).get(made.get((e, m.get("key")), {}).get("inv"))
+            if m["p"] != "call" or m["req"].get("op") != "invoke" or inv is None or inv["cid"] not in given:
+                continue
+            self.met["an MCP call sent"] += 1
+            if m["req"].get("input") != given[inv["cid"]]:
+                self.fail("sent", c, f"{m['req'].get('operation')} is sent another input than call {inv['cid']} has")
 
     # ---- what the user is asked -----------------------------------------------------------------------
 

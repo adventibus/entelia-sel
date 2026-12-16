@@ -578,9 +578,54 @@ shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a de
 | `std.ui` | a question above `prompt()` is refused `too_long`; notices are written a commit's worth at a time |
 | `std.agent` | its limits have ceilings (agent.md §2); nothing new is asked while its state is above half of `state()`; a tool result is kept up to `answer()`; its answer is cut to half of `answer()`, with `truncated: {chars, kept}`, and is whole in the transcript |
 
-A value outside the codec's data model (a fraction, a lone surrogate) can never be committed either: a
+A value outside the codec's data model (a lone surrogate, `NaN`) can never be committed either: a
 service's answer with one is refused `result_not_representable`, or cut to text if it took effect.
+Fractions are carried as §19 says.
 
 Checked by `conformance` (`bounds`: `commit`, `state`, `reserved`, `content`, `result`) on every
 history, and by `test_commit_bounds.py` and `test_session_bounds.py`, which give each program more than
 it can hold and measure each commit.
+
+## 19. Numbers
+
+The codec has integers from −2^64 to 2^64 − 1 and no fractions, and it does not change. Every other
+JSON number is carried in SEL's data as an object of one entry, **the number's own text**
+(`entelia_std.decimals`):
+
+| JSON | in the data | written out |
+|---|---|---|
+| `3`, `18446744073709551615` | the integer | the same |
+| `0.5`, `0.50`, `5e-1` | `{"$number": "0.5"}`, `{"$number": "0.50"}`, `{"$number": "5e-1"}` | `0.5`, `0.50`, `5e-1` |
+| `1.0`, `1e2`, `-0` | `{"$number": "1.0"}`, … (no integer literal) | `1.0`, `1e2`, `-0` |
+| `1e400`, `18446744073709551616` | the same way | as they came |
+| `NaN`, `Infinity` | refused | never |
+| `{"$number": "0.5"}` (an object) | `{"$$number": "0.5"}` | `{"$number": "0.5"}` |
+
+- **Nothing is rounded.** No float is made on the way. A number has at most 256 characters.
+- **It cannot be forged.** In every object read from outside, a key `$number`, `$$number`, … gets one
+  more `$`, whatever else the object holds, and loses it when written. So a model, a server or a user
+  that sends such an object gets it back unchanged, and it is never taken for a number; adding or
+  removing other keys in between makes none either.
+- **The boundaries.** `loads` reads: a model's answer, an MCP server's message, the body of a User API
+  request, an exposed program's input, a user's settings file, an archived transcript. `dumps` writes:
+  a model's request, an MCP call, a User API answer or stream event, an approval's question, a
+  transcript. Between them data is only moved and compared. A carried number is a `dict` in Python:
+  code that takes "an object" from outside asks `is_object`.
+- **Equal numbers are one value** (`normal`): `0.5`, `0.50` and `5e-1`; `1`, `1.0` and `10e-1`; `0` and
+  `-0`. This is used for the digest of an effect (agent.md §5.6) and of a request (R3), never for what
+  is sent. A digest without such numbers is what it was.
+- **An integer parameter of a standard service** takes an integer: `4096.0` for `offset` is
+  `bad_request`. An MCP server decides for itself.
+- **`NaN` in an MCP answer** is kept out: a text beside it is still the answer; else the call that ran
+  is answered cut to text, as any answer outside the data model.
+- **A package of one's own.** A Tool's `invoke` gets the data and returns data. `decimals.plain(req)` gives
+  Python numbers (it may round), `decimals.dumps(req)` exact JSON; JSON from outside is read with
+  `decimals.loads`. A finite `float` in the answer is carried without more ado. An initialization
+  parameter that may be a fraction has the schema `decimals.SCHEMA`.
+- **A definition** (YAML) writes `temperature: 0.2` as it is. `std.model` has the option `temperature`; the
+  Chat Completions adapter sends it, and the Claude adapter refuses the inference (`backend_error`), since
+  the API takes none with adaptive thinking. No setting of `std.agent` is a fraction: its limits are
+  counts.
+
+Checked on every history by `values/number` (an object with the key is a number) and `agent/sent` (an MCP
+tool is sent the input the Model gave); `tests/test_decimals.py`.

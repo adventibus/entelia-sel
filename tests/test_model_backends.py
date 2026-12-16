@@ -302,9 +302,9 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
 
     class Client:
         def __init__(self, exc):
-            def create(**kw):
+            def post(*a, **kw):
                 raise exc
-            self.beta = type("B", (), {"messages": type("M", (), {"create": staticmethod(create)})()})()
+            self.post = post
     request = httpx.Request("POST", "https://api.example/v1/messages")
     for exc, raised in ((anthropic.APIConnectionError(request=request), runtime.Transient),
                         (anthropic.InternalServerError("x", response=httpx.Response(529, request=request), body=None),

@@ -922,6 +922,25 @@ def _(m: Mutation) -> None:
     m.state(c.actor, c.i, lambda x: [k.update(purpose="tool.approve") for k in x.get("calls", []) if k["req"] == req], until=c.i + 1)
 
 
+def sent_to_mcp(c: Commit) -> Any:
+    """A call of an MCP tool, written by its Agent: ``(end, message)``."""
+    return wrote("std.agent", test=lambda v: is_call(v, "invoke"))(c)
+
+
+@case("an MCP tool sent another input than the Model gave", SESSION, "agent/sent")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(sent_to_mcp)
+    changed = {**v["req"]["input"], "factor": {"$number": "0.5"}}
+    m.everywhere(lambda x: {**x, "input": changed} if isinstance(x, dict) and x.get("op") == "invoke" else x)
+
+
+@case("a value carried as a number that is none", SESSION, "values/number")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(sent_to_mcp)
+    given = v["req"]["input"]
+    m.everywhere(lambda x: {"factor": {"$number": "a half"}} if x == given else x)
+
+
 @case("an answer cut that had room", SESSION, "agent/A2")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))

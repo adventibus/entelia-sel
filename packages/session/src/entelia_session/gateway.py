@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 import httpx
-from entelia_std import authz, bounds
+from entelia_std import authz, bounds, decimals
 from entelia_std import protocol as P
 from entelia_std.protocol import state_of
 
@@ -124,7 +124,7 @@ class Gateway:
         """Stores an input for ``alias``. With ``generation`` it is fenced (Engine E-09): refused
         (409) in the transaction that would store it if the generation has changed, and never taken
         after a restore (request-identity.md §5)."""
-        raw = base64.b64encode(json.dumps(body).encode()).decode()
+        raw = base64.b64encode(decimals.dumps(body).encode()).decode()
         r = self.http.post(f"/v1/external/{alias}/inputs",
                            json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
                            headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
@@ -370,7 +370,7 @@ class Gateway:
                 and not self.policy.allow(principal, "delegate-to:" + body["to"]):
             return 403, {"error": "forbidden"}  # U refuses it regardless
         value = {k: v for k, v in body.items() if k not in ("assertion", "generation")}
-        if not bounds.representable(value):  # a fraction, or text that is not Unicode: never committed
+        if not bounds.representable(value):  # text that is not Unicode, or nested too deep: never committed
             return 400, {"error": "bad_request"}
         if bounds.size(value) > most(op, self.cfg):
             return 413, {"error": "too_large", "max_bytes": most(op, self.cfg)}
@@ -586,7 +586,7 @@ class Gateway:
             timeout = float(gateway.cfg.get("request_timeout_s", 30))
 
             def _reply(self, status: int, out: dict, **headers: str) -> None:
-                raw = json.dumps(out).encode()
+                raw = decimals.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -613,7 +613,7 @@ class Gateway:
                     self.close_connection = True
                     return self._reply(413, {"error": "too_large", "max_body_bytes": gateway.max_body})
                 try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = decimals.loads(self.rfile.read(n) or b"{}")
                 except (ValueError, RecursionError):
                     body = None
                 auth = self.headers.get("Authorization", "")
@@ -621,14 +621,14 @@ class Gateway:
                 m = re.fullmatch(r"/v1/sessions/([a-z0-9]+)/stream(?:\?(.*))?", self.path)
                 if method == "GET" and m:
                     return self._stream(bearer, m.group(1), parse_qs(m.group(2) or ""))
-                if not isinstance(body, dict):
+                if not decimals.is_object(body):
                     status, out = 400, {"error": "bad_body"}
                 else:
                     try:
                         status, out = gateway.route(method, self.path, bearer, body)
                     except httpx.HTTPError as e:
                         status, out = 502, {"error": str(e)}
-                raw = json.dumps(out).encode()
+                raw = decimals.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -651,7 +651,7 @@ class Gateway:
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                raw = "".join(f"id: {e['id']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+                raw = "".join(f"id: {e['id']}\ndata: {decimals.dumps(e)}\n\n" for e in events).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))

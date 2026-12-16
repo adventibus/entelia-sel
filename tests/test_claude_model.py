@@ -2,7 +2,7 @@
 reads the result; the Claude backend only converts it to and from a Messages request. A fake client
 stands in for the API (no credential, nothing billed)."""
 
-from types import SimpleNamespace as NS
+import json
 
 from entelia_agent import AgentState, harness
 from entelia_model.claude import ClaudeBackend
@@ -11,11 +11,10 @@ from entelia_model.claude import ClaudeBackend
 class Fake:
     def __init__(self, response):
         self.response, self.requests = response, []
-        self.beta = NS(messages=NS(create=self.create))
 
-    def create(self, **request):
-        self.requests.append(request)
-        return self.response
+    def post(self, path, content, cast_to, options):
+        self.requests.append(json.loads(content))
+        return json.dumps(self.response)
 
 
 OPS = {"read": {"description": "Read a file.", "input_schema": {"type": "object"}}}
@@ -39,9 +38,9 @@ def test_the_harness_request_is_neutral_and_its_own():
 
 
 def test_the_backend_converts_only():
-    fake = Fake(NS(stop_reason="tool_use", content=[
-        NS(type="thinking", thinking=""),
-        NS(type="tool_use", id="toolu_2", name="sandbox__run", input={"argv": ["wc"]})]))
+    fake = Fake({"stop_reason": "tool_use", "content": [
+        {"type": "thinking", "thinking": ""},
+        {"type": "tool_use", "id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}]})
     out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in harness.request(STATE).items()
                                                                   if k != "op"})
     assert out == {"text": "", "calls": [{"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}],

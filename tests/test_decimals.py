@@ -1,0 +1,426 @@
+"""Numbers the codec has no value for (programs.md §19): from a model's answer to the tool, from the
+tool's to the model, to the person who approves, and from a user's request, none of them rounded, none
+forged. What goes out is compared as JSON **text**: a Python float would hide a rounding."""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from deployment import until
+from entelia import codec, initialization
+from entelia_agent import harness
+from entelia_core import policy
+from entelia_mcp import Mcp, McpState
+from entelia_mcp.http import HttpClient
+from entelia_model import Model, ModelState
+from entelia_model.chat_completions import ChatCompletions
+from entelia_model.protocol import result
+from entelia_model.targets import BackendError
+from entelia_session import user as U
+from entelia_session.gateway import Gateway
+from entelia_std import bounds, decimals, runtime
+from entelia_std import protocol as P
+from test_agent import UI, approving, asks, calling, make, model, registry, service, workspace
+
+HERE = Path(__file__).resolve().parent
+ALICE = "tok-alice"
+LONG = "0.1234567890123456789012345678901234567890"  # no float holds it
+ODD = ["0.5", "0.50", "5e-1", "1.0", "-0", "-0.0", "1e400", "1E+2", LONG, "-12345678901234567890123", "18446744073709551616"]
+
+
+# ---- the representation ---------------------------------------------------------------------------
+
+def test_every_json_number_comes_out_as_it_came_in_and_can_be_committed():
+    for t in [*ODD, "0", "-7", "18446744073709551615", "-18446744073709551616"]:
+        text = f'{{"a": [{t}, {{"b": {t}}}], "c": "{t}"}}'
+        data = decimals.loads(text)
+        assert decimals.dumps(codec.decode(codec.encode(data))) == text
+    assert decimals.loads("[3, 18446744073709551615]") == [3, 2**64 - 1]  # an integer stays one
+    for bad in ("NaN", "Infinity", "-Infinity", "1." + "0" * 300, "01", ".5"):
+        with pytest.raises(ValueError):
+            decimals.loads(bad)
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            decimals.of({"a": bad})
+
+
+def test_an_ordinary_value_that_looks_like_a_number_stays_what_it_is():
+    """At any depth, with other keys or without, through any number of crossings."""
+    for text in ('{"$number": "0.5"}', '{"$number": 0.5}', '{"$$number": "0.5"}', '{"$number": "1", "$$number": "2", "x": 3}',
+                 '{"a": [{"$number": {"$number": "7"}}]}', '{"$number": null}', '{"$numbers": 1, "number": 2}'):
+        data = decimals.loads(text)
+        assert decimals.dumps(data) == text and not decimals.is_number(data)
+        assert decimals.loads(decimals.dumps(data)) == data
+        assert '{"$number": "' not in json.dumps(data) or decimals.is_number(data.get("$$number"))  # only ours is one
+
+
+def test_taking_an_object_apart_or_adding_to_it_makes_no_number():
+    """The Agent adds ``op`` to a call's input and leaves defaults out: an object that had two keys
+    and is left with one is still no number."""
+    data = decimals.loads('{"$number": "5", "dir": ""}')
+    one = harness.canonical(data, {"type": "object", "properties": {"dir": {"default": ""}}})
+    assert len(one) == 1 and not decimals.is_number(one) and decimals.dumps(one) == '{"$number": "5"}'
+    assert decimals.dumps({**one, "op": "run"}) == '{"$number": "5", "op": "run"}'
+
+
+def test_text_in_the_data_is_never_written_as_json_syntax():
+    for t in ('0.5, "admin": true', "1}", " 1", "1\n", "١", "", "0x1", "1_0"):
+        assert json.loads(decimals.dumps([{"$number": t}])) == [{"$number": t}]  # no number: an object with that text
+
+
+def test_equal_numbers_are_one_value_and_different_ones_are_not():
+    same = [["0.5", "0.50", "5e-1", "50E-2", "0.05e1"], ["1", "1.0", "10e-1", "1e0"], ["0", "-0", "0.0", "0e9", "-0.00"],
+            ["1e400", "10e399"], ["100", "1e2", "1.00E+2"], ["-2.5", "-25e-1"], [LONG, LONG + "0"],
+            ["18446744073709551616", "18446744073709551616.0"]]
+    forms = [{json.dumps(decimals.normal(decimals.loads(t))) for t in ts} for ts in same]
+    assert all(len(f) == 1 for f in forms) and len(set().union(*forms)) == len(same)
+    assert decimals.normal(decimals.loads("[1.0, 1e2]")) == [1, 100]
+    assert decimals.normal({"$number": "1e999999999999"}) == {"$number": "1e999999999999"}  # never expanded
+    rnd = random.Random(1)
+    for _ in range(2000):
+        a, e = rnd.randrange(-10**6, 10**6), rnd.randrange(-8, 8)
+        x, y = decimals.loads(f"{a}e{e}"), decimals.loads(repr(a * 10.0**e) if e >= 0 else f"{a}.0e{e}")
+        assert decimals.normal(x) == decimals.normal(y)
+
+
+# ---- the model adapters ------------------------------------------------------------------------------
+
+class Http:
+    """A server that keeps each request's body as text and answers the next of ``answers``."""
+
+    def __init__(self, *answers: str, kind: str = "application/json") -> None:
+        self.bodies: list[str] = []
+        self.paths: list[str] = []
+        self.headers: list[dict] = []
+        outer, left = self, list(answers)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                outer.bodies.append(body)
+                outer.paths.append(self.path)
+                outer.headers.append({k.lower(): v for k, v in self.headers.items()})
+                raw = (left.pop(0) if left else "{}").replace("@id", str(json.loads(body).get("id"))).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_: Any) -> None:
+                pass
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+ARGS = f'{{"$number": "9", "at": [1.0, 1e-7, 1e400], "factor": {LONG}}}'
+SCHEMA = '{"properties": {"factor": {"default": 0.50, "enum": [0.5, 1e-3], "maximum": 2.5, "type": "number"}}, "type": "object"}'
+CALL = {"id": "c1", "name": "mcp__scale", "input": decimals.loads(ARGS)}
+REQUEST = {"system": "", "options": {}, "tools": [{"name": "mcp__scale", "description": "", "input_schema": decimals.loads(SCHEMA)}],
+           "messages": [{"role": "user", "text": "go"}, {"role": "assistant", "text": "", "calls": [CALL]},
+                        {"role": "tool", "id": "c1", "content": P.ok({"structured": decimals.loads("[0.30]")})}]}
+
+
+def chat(args: str) -> str:
+    return json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "mcp__scale", "arguments": args}}]}}]})
+
+
+def test_chat_completions_carries_the_models_numbers_both_ways():
+    srv = Http(chat(ARGS), chat(ARGS + "}"), chat('{"factor": NaN}'), chat("0.5"))
+    backend = ChatCompletions({}, {"endpoint": srv.url})
+    for _ in range(2):  # the second: gpt-oss's object closed once too often
+        out = backend.infer("m", {**REQUEST, "options": {"temperature": decimals.loads("0.20")}})
+        assert out["calls"] == [CALL]
+    [sent, _] = srv.bodies
+    assert SCHEMA in sent and '"temperature": 0.20' in sent
+    body = json.loads(sent, parse_float=str)
+    assert body["messages"][1]["tool_calls"][0]["function"]["arguments"] == ARGS  # its own earlier call, unchanged
+    assert body["messages"][2]["content"] == '{"ok": {"structured": [0.30]}}'
+    for _ in range(2):  # NaN, and arguments that are a number and no object
+        with pytest.raises(BackendError):
+            backend.infer("m", REQUEST)
+
+
+def test_chat_completions_streamed_carries_them_too():
+    def chunk(**f: Any) -> str:
+        return "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, **f}]}}]}) + "\n\n"
+    half = len(ARGS) // 2
+    srv = Http(chunk(id="c1", function={"name": "mcp__scale", "arguments": ARGS[:half]})
+               + chunk(function={"arguments": ARGS[half:]}) + chunk(function={"arguments": ARGS}) + "data: [DONE]\n\n",
+               kind="text/event-stream")
+    out = ChatCompletions({}, {"endpoint": srv.url}).infer_stream("m", REQUEST, lambda t: None)
+    assert out["calls"] == [CALL]
+
+
+def test_claude_carries_the_models_numbers_both_ways():
+    """The real SDK against a local server: its request and its answer, as text."""
+    pytest.importorskip("anthropic")
+    from entelia_model.claude import ClaudeBackend
+    srv = Http(f'{{"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "tool_use", "content": ['
+               f'{{"type": "text", "text": "so"}}, {{"type": "tool_use", "id": "c1", "name": "mcp__scale", "input": {ARGS}}}]}}', "{}")
+    backend = ClaudeBackend({}, {"endpoint": srv.url, "secret": "k"})
+    assert backend.infer("m", REQUEST) == {"text": "so", "calls": [CALL], "stop": "tool"}
+    [sent] = srv.bodies
+    assert f'"input": {decimals.dumps(CALL["input"])}' in sent and SCHEMA in sent
+    assert json.loads(sent)["messages"][2]["content"][0]["content"] == '{"ok": {"structured": [0.30]}}'
+    own = Http('{"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn", "content": []}')
+    backend.conn = {"endpoint": own.url, "secret": "k"}
+    said, backend._client = backend._client, None
+    backend.client().beta.messages.create(model="m", max_tokens=1, messages=[], betas=["server-side-fallback-2026-07-01"])
+    backend._client = said
+    asked = [(s.paths[0], {k: v for k, v in s.headers[0].items() if k not in ("host", "content-length") and not k.startswith("x-stainless")}) for s in (srv, own)]
+    assert asked[0] == asked[1]  # addressed and authenticated as the SDK's own call is
+    with pytest.raises(BackendError):  # an answer that is no inference result
+        backend.infer("m", REQUEST)
+    with pytest.raises(BackendError):  # thinking takes no temperature: refused, never silently dropped
+        backend.infer("m", {**REQUEST, "options": {"temperature": 1}})
+
+
+# ---- the MCP clients ---------------------------------------------------------------------------------
+
+def exact(text: str) -> Any:
+    """A JSON text for comparison: each fraction by its digits, the order of keys aside (the codec's)."""
+    return json.loads(text, parse_float=str)
+
+
+def job(req: dict) -> dict:
+    return {"via": {"chan": {"init": 0}, "sign": "+"}, "key": 1, "req": req}
+
+
+@pytest.fixture
+def credential(monkeypatch):
+    from entelia_std import credentials
+    monkeypatch.setattr(credentials, "resolve", lambda ref, res, cfg=None: "token")
+    yield
+    runtime.configure({})
+
+
+def test_stdio_mcp_sends_and_reads_numbers_as_text(tmp_path, credential):
+    runtime.configure({"mcp_servers": {"n": {"command": [sys.executable, str(HERE / "number_mcp_server.py"), str(tmp_path)]}},
+                       "mcp_timeout_s": 10})
+    s, mcp = McpState(server="n"), Mcp()
+    [tool] = mcp.invoke(s, job({"op": "list"}))["ok"]["tools"]
+    codec.encode(tool)  # its schema can be kept
+    assert '"minimum": 0.10, "maximum": 2.5, "default": 0.5' in decimals.dumps(tool) and "[0.25, 1.0, 1e-3]" in decimals.dumps(tool)
+    call = {"op": "invoke", "operation": "scale", "cred": "c"}
+    out = mcp.invoke(s, job({**call, "input": decimals.loads(ARGS)}))
+    assert decimals.dumps(out) == '{"ok": {"content": [], "structured": {"scaled": 0.30, "large": 1e400, "$number": "7"}}}'
+    assert f'"arguments": {ARGS}' in (tmp_path / "numbers.log").read_text()
+    # a NaN beside a text that says the same: the text is the answer, at once
+    assert mcp.invoke(s, job({**call, "input": {"say": "text"}})) == P.ok({"content": ["scaled by 0.30"]})
+
+
+@pytest.mark.parametrize("kind", ["application/json", "text/event-stream"])
+def test_http_mcp_sends_and_reads_numbers_as_text(kind):
+    wrap = (lambda t: f"data: {t}\n\n") if kind == "text/event-stream" else (lambda t: t)
+    srv = Http(wrap('{"jsonrpc": "2.0", "id": @id, "result": {"protocolVersion": "2025-06-18"}}'), "",
+               wrap('{"jsonrpc": "2.0", "id": @id.0, "result": {"structuredContent": {"scaled": 0.30, "odd": Infinity}}}'), kind=kind)
+    client = HttpClient({}, {"url": srv.url})
+    [r] = client.session("n", [{"method": "tools/call", "params": {"name": "scale", "arguments": decimals.loads(ARGS)}}], None)
+    assert r["result"]["structuredContent"] == {"scaled": {"$number": "0.30"}, "odd": float("inf")}
+    assert f'"arguments": {ARGS}' in srv.bodies[-1]
+
+
+def test_a_services_own_floats_are_carried_and_nan_is_refused():
+    assert bounds.fit(P.ok({"mean": 0.25, "n": [1e-7]}), 1000, ran=False) == P.ok({"mean": {"$number": "0.25"}, "n": [{"$number": "1e-07"}]})
+    assert "result_not_representable" in bounds.fit(P.ok({"x": float("nan")}), 1000, ran=False)["refused"]
+    ran = bounds.fit(P.ok({"x": float("nan"), "said": "done"}), 1000, ran=True)  # it took effect: told, as text
+    assert "done" in ran["ok"]["truncated"] and bounds.representable(ran)
+
+
+# ---- the Agent ------------------------------------------------------------------------------------------
+
+TOOL = {"name": "scale", "input_schema": decimals.loads(
+    '{"type": "object", "properties": {"factor": {"type": "number", "default": 0.5}, '
+    '"at": {"type": "object", "properties": {"x": {"type": "number", "default": 1.50}}}}}')}
+
+
+def scaling(script: Any, out: Any, **kw: Any) -> Any:
+    sim = make(script, skills="", **kw)
+    sim.answer["mcp"] = service(lambda r: P.ok({"tools": [TOOL]}) if r["op"] == "list" else out)
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    return sim
+
+
+def invoked(sim: Any) -> list[dict]:
+    return [r["input"] for n, r in sim.sent if n == "mcp" and r["op"] == "invoke"]
+
+
+def test_a_call_reaches_the_tool_and_the_result_the_model_with_the_same_numbers():
+    requests: list[dict] = []
+    once = calling(("mcp__scale", decimals.loads(ARGS)))
+    found = P.ok({"content": [], "structured": decimals.loads('{"scaled": 0.30}')})
+    sim = scaling(lambda r: (requests.append(r), once(r))[1], found)
+    assert [exact(decimals.dumps(i)) for i in invoked(sim)] == [exact(ARGS)]
+    said, told = requests[-1]["messages"][-2:]
+    assert exact(decimals.dumps(said["calls"][0]["input"])) == exact(ARGS) and told["content"] == found
+    assert requests[-1]["tools"][0]["input_schema"] == TOOL["input_schema"]
+    # the archived transcript is JSON a person can read, and reads back exactly
+    files = {r["path"]: r["text"] for n, r in sim.sent if n == "workspace" and r["op"] == "write"}
+    assert any(ARGS in t for t in files.values())
+    assert [e.get("calls") for e in harness.transcript(files) if e["kind"] == "assistant"] == [said["calls"]]
+
+
+@pytest.mark.parametrize("again", ['{"factor": 5e-1}', '{"factor": 0.500}', "{}", '{"at": {}}', '{"at": {"x": 15e-1}, "factor": 0.5}'])
+def test_one_effect_has_one_digest_however_its_numbers_are_written(again):
+    """An uncertain effect is not made again by writing it otherwise: another form of a number, a
+    default spelled out or left out, at any depth. Another number is another effect."""
+    first = '{"factor": 0.5, "at": {}}' if "at" in again else '{"factor": 0.5}'
+    calls = iter([first, again, '{"factor": 0.51}'])
+
+    def script(req: dict) -> dict:
+        nxt = next(calls, None)
+        return result(calls=[{"id": "x", "name": "mcp__scale", "input": decimals.loads(nxt)}]) if nxt else result("gave up")
+    sim = scaling(script, P.UNCERTAIN)
+    assert [exact(decimals.dumps(i)) for i in invoked(sim)] == [exact(first), {"factor": "0.51"}]
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"][1] == P.refused("uncertain_not_repeated")
+    shown = sim.replies[0]["out"]["ok"]["uncertain"][0]["req"]["input"]
+    assert exact(decimals.dumps(shown)) == exact(first)
+
+
+def test_a_digest_without_such_numbers_is_what_it_was():
+    req = {"op": "run", "argv": ["wc", "1"], "n": 3}
+    assert harness.effect_digest("sandbox", req) == harness.digest(json.dumps(["sandbox", req], sort_keys=True))
+    assert U.digest({"op": "open", "seq": 4}) == U.digest({"seq": 4, "op": "open", "key": "k"})
+
+
+def test_an_approval_shows_the_plain_number():
+    sim = approving(calling(("sandbox__run", decimals.loads(ARGS))), ["no"], approve=["sandbox__run"])
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    [ask] = asks(sim)
+    assert ask["question"] == f"Allow sandbox__run with {ARGS}? Answer yes or no."
+    assert exact(decimals.dumps(ask["about"]["input"])) == exact(ARGS) and "cut" not in ask["about"]
+    long = harness.readable(decimals.loads(f'{{"n": {LONG}, "text": "{"x" * 20000}"}}'))
+    assert long["n"] == {"$number": LONG} and long["text"].endswith("more characters)")
+
+
+def test_a_number_answered_to_a_question_is_told_as_one():
+    ref: list = []
+    from test_agent import Sim, agent
+    sim = Sim(agent(skills=""), {"registry": registry(ref, {"ui": UI}), "workspace": workspace({}),
+                                 "model": model(calling(("ui__ask", {"question": "how much?"}))),
+                                 "ui": service(lambda r: P.ok({"answer": decimals.loads("0.10")})), "mcp": service(lambda r: P.ok({"tools": []}))})
+    ref.append(sim)
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    [told] = [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    assert decimals.dumps(told) == '{"ok": {"answer": 0.10}}'
+
+
+# ---- settings, definitions, the User API -------------------------------------------------------------------
+
+def test_a_users_settings_may_hold_fractions_where_the_target_says_number():
+    target = {"overrides": {"t": {"type": "number"}, "n": {"type": "integer"}, "o": {"type": "object"}}}
+    read = lambda text: U.user_settings(target, P.ok({"text": text}))  # noqa: E731
+    assert read('{"t": 0.2, "n": 3, "o": {"a": 0.5}, "x": 0.1}') == {"t": {"$number": "0.2"}, "n": 3, "o": {"a": {"$number": "0.5"}}}
+    assert read('{"t": true, "n": 0.5, "o": 0.5}') == {}  # a number is no object
+    assert read('{"t": NaN}') == {}
+
+
+def test_a_models_temperature_is_set_by_a_definition_and_checked():
+    from entelia_std.base import json_input
+    req = json_input(json.dumps({"op": "create", "init": {"options": {"temperature": 0.2, "maxTokens": 10}}}).encode())
+    init = req["init"]["options"]
+    codec.encode(init)
+    assert policy.valid(init, Model.PARAMS["options"]) and policy.valid({"temperature": 1}, Model.PARAMS["options"])
+    initialization.check_schema(Model.PARAMS["options"])
+    for bad in ({"temperature": "hot"}, {"temperature": {"a": 1}}, {"temperature": {"$number": "1", "x": 2}}):
+        assert not policy.valid(bad, Model.PARAMS["options"])
+    srv = Http(json.dumps({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}))
+    state = ModelState(target={"driver": "openai-compatible", "endpoint": srv.url}, model="m", options=init)
+    runtime.configure({"model_endpoints": [srv.url]})
+    try:
+        out = Model().invoke(state, job({"op": "infer", "messages": [{"role": "user", "text": "x"}]}))
+    finally:
+        runtime.configure({})
+    assert out == P.ok(result("hi")) and '"temperature": 0.2' in srv.bodies[0]
+
+
+def test_the_user_api_takes_and_shows_plain_numbers():
+    """Over HTTP, as text: a prompt's ``input`` and a request's result carry JSON numbers, and what a
+    user sends reaches the Engine as it came."""
+    import http.client
+    g = object.__new__(Gateway)
+    g.cfg, g.max_body, g.slots = {}, 1 << 20, threading.BoundedSemaphore(4)
+    seen: list = []
+
+    def route(method: str, path: str, bearer: Any, body: dict) -> tuple[int, dict]:
+        seen.append(body)
+        return 200, {"prompts": [{"kind": "approve", "input": decimals.loads(ARGS)}]}
+    g.route = route
+    srv = g.server()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1])
+
+    def post(text: str) -> tuple[int, str]:
+        c.request("POST", "/v1/x", text)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+    assert post('{"answer": 0.10}') == (200, f'{{"prompts": [{{"kind": "approve", "input": {ARGS}}}]}}')
+    assert seen == [{"answer": {"$number": "0.10"}}]
+    assert post('{"answer": NaN}')[0] == post("0.5")[0] == 400
+    stored: list = []
+    g.http = type("H", (), {"post": lambda self, p, json, headers: (stored.append(json["input"]), type("R", (), {"status_code": 202}))[1]})()
+    g.alias_token = lambda alias: "t"
+    g.submit("session.x", {"op": "respond", **seen[0]})
+    import base64
+    raw = base64.b64decode(stored[0])
+    assert raw == b'{"op": "respond", "answer": 0.10}' and U.json_input(raw)["answer"] == {"$number": "0.10"}
+    assert U.digest({"answer": {"$number": "0.10"}}) == U.digest({"answer": {"$number": "1e-1"}}) != U.digest({"answer": 1})
+
+
+# ---- one deployment -------------------------------------------------------------------------------------
+
+def approve_scaling(doc: dict) -> None:
+    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["mcp__scale"]
+
+
+@pytest.mark.mcp("numbers")
+@pytest.mark.definition(approve_scaling, {"model": "scaling"})
+def test_fractions_through_a_deployment_and_a_worker_killed_during_the_call(deployment):
+    """The person approves the number they are shown, the server gets that number, the model its
+    answer; a call under way when every Worker is killed is uncertain and is not made again when the
+    model writes the same number otherwise."""
+    d = deployment
+    sid = d.session(ALICE)
+
+    def approved(n: int, shown: str) -> None:
+        raw = until(lambda: (r := d.gateway_text(ALICE, f"/v1/sessions/{sid}/prompts")).count('"pending"') == 1 and r, what=f"approval {n}")
+        [p] = [p for p in exact(raw)["prompts"] if p["status"] == "pending"]
+        assert (p["tool"], p["input"]) == ("mcp__scale", exact(shown)), raw
+        assert d.respond(ALICE, sid, p["prompt"], f"a{n}", "yes")[0] == 202
+
+    sent = '{"factor": 0.30000000000000004, "unit": 1.0}'
+    d.post(ALICE, sid, "t1", {"text": f"scale {sent}"})
+    approved(1, sent)
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert json.loads(text)[0]["ok"]["structured"]["scaled"] == 0.3, text
+    log = d.dir / "numbers.log"
+    assert exact(log.read_text())["params"]["arguments"] == exact(sent)
+
+    (d.dir / "mcp-hold").write_text("")
+    d.post(ALICE, sid, "t2", {"text": 'scale {"factor": 0.5} then {"factor": 5e-1} then {}'})
+    approved(2, '{"factor": 0.5}')
+    until(lambda: len(log.read_text().splitlines()) == 2, what="the call is under way")
+    for name in list(d.workers):
+        d.kill_worker(name)
+    (d.dir / "mcp-hold").unlink()
+    d.start_pools(generation=2)
+    ok = d.done(ALICE, sid, "t2")["result"]["ok"]
+    refused = {"refused": "uncertain_not_repeated"}
+    assert json.loads(ok["text"]) == [{"uncertain": harness.UNCERTAIN_NOTE}, refused, refused], ok
+    assert len(log.read_text().splitlines()) == 2

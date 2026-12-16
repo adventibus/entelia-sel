@@ -89,7 +89,8 @@ Consequences, each a construction test (§8):
   - `low ≤ seq < to`;
   - R9's limits hold.
 - Otherwise nothing is recorded except the `refused` count.
-- Same `seq` with an equal request: a retry; nothing is written.
+- Same `seq` with an equal request: a retry; nothing is written. Numbers are equal by value (`0.5`,
+  `5e-1`: programs.md §19).
 - Same `seq` with a different request: a conflict; the entry is unchanged and the `seq` is marked.
 - "Equal" compares every field except `assertion`, `key` and `generation`.
 
@@ -185,7 +186,7 @@ lowers the Engine's `server.max_request_bytes` gives its Workers and its gateway
   questions are kept as R5 of interaction-lifecycle.md says, but no more than half the headroom of
   them, always the last one.
 - **A refusal is visible.** The gateway answers before it accepts: `413 too_large`,
-  `429 quota`, `400 bad_request` for a value no commit can hold (a fraction, a lone surrogate). When
+  `429 quota`, `400 bad_request` for a value no commit can hold (a lone surrogate, `NaN`). When
   only `U` can see it, the status of the request is `{status: "refused", reason: "quota"}`: nothing
   was done, and the same `seq` may be sent again when there is room, or released like a number never
   used. A request `U` can never hold is recorded, without its content, as its own answer

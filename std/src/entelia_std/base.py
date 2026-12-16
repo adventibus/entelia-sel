@@ -31,7 +31,7 @@ from entelia import initial as initial_predicate
 from entelia.errors import ProgramError
 from entelia.program import NOT_DECODED
 
-from . import bounds
+from . import bounds, decimals
 from . import protocol as P
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
@@ -65,7 +65,7 @@ class StdState(State):
 def json_input(body: bytes) -> dict | None:
     """An exposed program's external input: a JSON map with a text ``"op"``."""
     try:
-        v = json.loads(body)
+        v = decimals.loads(body)
     except (ValueError, RecursionError):  # not JSON, or nested without end
         return None
     return v if isinstance(v, dict) and isinstance(v.get("op"), str) else None

@@ -31,12 +31,13 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import json
 import threading
 import time
 from typing import Any
 
 import httpx
+
+from entelia_std import decimals
 
 from .backend import Uncertain
 from .client import PROTOCOL
@@ -49,7 +50,7 @@ def _sse_messages(text: str) -> list[dict]:
             data.append(line[5:].lstrip(" "))
         elif line == "" and data:
             try:
-                out.append(json.loads("\n".join(data)))
+                out.append(decimals.loads("\n".join(data), constants=True))
             except ValueError:
                 pass
             data = []
@@ -59,10 +60,10 @@ def _sse_messages(text: str) -> list[dict]:
 def _answer(r: httpx.Response, id_: int) -> dict | None:
     kind = r.headers.get("content-type", "")
     try:
-        messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [r.json()]
+        messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [decimals.loads(r.content, constants=True)]
     except ValueError:
         return None
-    return next((m for m in messages if isinstance(m, dict) and m.get("id") == id_), None)
+    return next((m for m in messages if isinstance(m, dict) and decimals.normal(m.get("id")) == id_), None)
 
 
 class _Session:
@@ -80,7 +81,7 @@ class _Session:
 
     def post(self, message: dict, sent_matters: bool) -> tuple[httpx.Response | None, dict | None]:
         try:
-            r = self.http.post(self.url, json=message, headers=self.headers)
+            r = self.http.post(self.url, content=decimals.dumps(message).encode(), headers=self.headers)
         except httpx.ConnectError as e:  # nothing reached the server
             return None, {"error": {"message": f"cannot connect: {type(e).__name__}"}}
         except httpx.HTTPError as e:

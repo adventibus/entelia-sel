@@ -93,4 +93,6 @@ class Mcp(ToolService):
             return P.refused("unauthorized")
         if "error" in r or r.get("result", {}).get("isError"):
             return P.refused("tool_error")
-        return P.ok({"content": [c.get("text") for c in r["result"].get("content", [])]})
+        texts = [c.get("text") for c in r["result"].get("content", [])]
+        structured = r["result"].get("structuredContent")  # shown if the server did not say it in text too
+        return P.ok({"content": texts, **({"structured": structured} if structured is not None and not any(texts) else {})})

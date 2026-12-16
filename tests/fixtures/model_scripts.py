@@ -174,3 +174,18 @@ def delegating(request: dict) -> dict:
 
 
 SCRIPTS["delegating"] = delegating
+
+
+def scaling(request: dict) -> dict:
+    """Calls the MCP tool ``scale`` with what the message says after ``scale `` (JSON texts, one call
+    after another), then answers with the results as it was shown them."""
+    given = [json.loads(x) for x in task_of(request).removeprefix("scale ").split(" then ")]
+    done = [out for m in request["messages"][::-1] if m["role"] == "tool" for out in [m["content"]]]
+    turn = len(request["messages"]) - 1 - max(i for i, m in enumerate(request["messages"]) if m["role"] == "user")
+    made = turn // 2
+    if made < len(given):
+        return use("mcp__scale", given[made], request)
+    return result(json.dumps(done[:made][::-1], sort_keys=True))
+
+
+SCRIPTS["scaling"] = scaling

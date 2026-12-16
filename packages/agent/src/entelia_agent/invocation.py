@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
+from entelia_std import decimals
 from entelia_std import protocol as P
 from entelia_std.fragments import Caller
 
@@ -153,7 +154,8 @@ class Invocation(Fragment):
         v = s.invocations.get(call["inv"])
         if v is None or v["st"] != "approve":  # stopped meanwhile: the answer is recorded only
             return
-        said = str(((m.out.get("ok") or {}) if P.outcome(m.out) == "ok" else {}).get("answer", "")).strip()
+        said = ((m.out.get("ok") or {}) if P.outcome(m.out) == "ok" else {}).get("answer", "")
+        said = (said if isinstance(said, str) else decimals.dumps(said)).strip()
         yes = P.outcome(m.out) == "ok" and said.lower().rstrip(".!") in harness.APPROVED
         if "plan" in v:
             del s.invocations[call["inv"]]

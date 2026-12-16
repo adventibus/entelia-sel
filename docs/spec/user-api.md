@@ -83,6 +83,11 @@ spawn channel, never reused, so a restore never writes over an older transcript 
 `entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
 `U`'s settled request records are not a history: a release drops them (SEL7.3 I0).
 
+**Numbers.** Bodies and answers carry any JSON number, fractions and large ones too, digit for digit
+(programs.md §19): the `answer` of a `respond` may be `0.1`. Fields that count (`seq`, `at`, `below`,
+`offset`, `length`) are integers, written without a fraction or exponent. `NaN` and the infinities are
+no JSON: `400 bad_body`.
+
 **Settings.** `<home>/settings.json` in the principal's workspace, written with `file`. When `U`
 dispatches a task or opens a conversation, it reads the file through its workspace end. It keeps
 only the fields the target's `overrides` names, with their JSON types (the standard definition:
@@ -143,6 +148,9 @@ revision 2, approved 2026-12-16):
   | `authorize` | `service`, `url` (`http:` or `https:`) | the Agent, for a service that needs the user's consent |
 
   `question` says the same in words, for a client that only shows text.
+
+  Numbers in `input` are plain JSON numbers, digit for digit as the Model wrote them (`0.5`, `1e-7`,
+  `0.30000000000000004`). `JSON.parse` rounds one of more than 17 digits; `question` has its text.
 - `conversation` is the conversation the asker works for, the same id as in `open`'s answer and a
   `task`'s `conversation`; `null` if the asker names none.
 - The User Interaction service resolves a prompt; `U` keeps a mirror of what it has read from the
