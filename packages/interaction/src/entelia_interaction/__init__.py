@@ -7,8 +7,8 @@ from typing import Any
 from entelia import ABSENT, OWN, Endpoint, handle, transition
 from entelia_std import protocol as P
 from entelia_std.base import Standard
-from entelia_std.fragments import Answers, Invalid, Returned, Server, Stoppable
-from entelia_std.tool import KEYED, Tool, ToolState, answer, call_of, first
+from entelia_std.fragments import Answers, Invalid, Server, Stoppable
+from entelia_std.tool import KEYED, ReturnedEnds, Tool, ToolState, answer, call_of, first
 
 
 class InteractionState(ToolState):
@@ -28,10 +28,15 @@ def unread(g: Any, e: Endpoint) -> bool:
     return bool(len(g.view.endpoints[e])) if e in g.view.endpoints else False
 
 
+def asker_gone(g: Any, e: dict) -> bool:
+    """The asker gave its end back (C6.5): nobody waits for the answer, or can read one."""
+    return P.ep(e["via"]).dual in g.view.endpoints
+
+
 def withdrawing(g: Any) -> dict | None:
-    """R4, I-13: an ``intent`` whose asker withdrew it (``Withdraw``), its ι still held here with
-    nothing unread on it (a response already written is read first, and resolves it instead)."""
-    return next((e for e in g.state.record if e["st"] == "intent" and e.get("withdraw") and not e.get("withdrawn")
+    """R4, I-13: an ``intent`` whose asker withdrew it (``Withdraw``) or is gone, its ι still held here
+    with nothing unread on it (a response already written is read first, and resolves it instead)."""
+    return next((e for e in g.state.record if e["st"] == "intent" and (e.get("withdraw") or asker_gone(g, e))
                  and g.owns(P.ep(e["iota"])) and not unread(g, P.ep(e["iota"]))
                  and not any(n["iota"] == e["iota"] for n in g.state.notices)), None)
 
@@ -75,8 +80,9 @@ class UserInteraction(Standard):
     ``ask`` takes ``work accepted → ABSENT`` and ``record ABSENT → intent`` (ι made, the prompt
     written); ``take_response`` takes ``intent → done`` through ι, queueing the asker's answer and
     the ``Resolved`` notice for ι (R2), written by ``send_answers`` and ``send_notices``. A
-    ``Withdraw`` from the asker gives ι back to the User executor (R4) and answers the call
-    ``uncertain`` (T3: its intent stays, never removed). Nothing is invoked: H_NR is vacuous. A
+    ``Withdraw`` from the asker, or its end come back, gives ι back to the User executor (R4) and
+    settles the call as ``uncertain`` (T3: Formal's intent, never removed). ``ReturnedEnds`` closes
+    an ended asker's channel, its told results with it. Nothing is invoked: H_NR is vacuous. A
     repeated ``ask`` is answered ``uncertain`` while open."""
 
     type = "std.ui"
@@ -85,7 +91,7 @@ class UserInteraction(Standard):
     keyed = KEYED
     # Stoppable: at the session's end its User executor stops it; an unanswered question is no
     # effect, so it does not hold the ending; a queued notice does (I-12)
-    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), Returned(("record", "ids", "notices")),
+    fragments = (Server(set(OPS)), OWN, Tool(None, OPS), ReturnedEnds(("ids", "notices")),
                  Stoppable("parent", ("notices",)), Invalid)
 
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "intent")]},
@@ -152,16 +158,17 @@ class UserInteraction(Standard):
     def stray_withdraw(self, c: Any, m: P.Withdraw) -> None:
         """For a call not recorded here (released, or never asked): nothing to do."""
 
-    @transition(when=lambda g: withdrawing(g) is not None)
+    @transition(moves={"record": [("intent", "uncertain")]}, when=lambda g: withdrawing(g) is not None)
     def withdraw(self, tx: Any) -> None:
         """R4: ι goes back to the User executor through ι itself, which then holds both ends with
-        nothing unread and withdraws the prompt; the asker is answered ``uncertain`` (T3: the
-        intent is in the view, and stays)."""
+        nothing unread and withdraws the prompt; an asker still there is answered ``uncertain``
+        (T3: the intent is in the view). The entry stays, and no longer holds its channel open."""
         e = withdrawing(tx)
         iota = P.ep(e["iota"])
         tx.xfer(iota, iota)
-        e["withdrawn"] = True
-        answer(tx, call_of(e), P.UNCERTAIN)
+        e["st"] = "uncertain"
+        if not asker_gone(tx, e):
+            answer(tx, call_of(e), P.UNCERTAIN)
 
     @transition(when=lambda g: closed_id(g) is not None)
     def forget_id(self, tx: Any) -> None:
