@@ -77,6 +77,9 @@
   "session": {
    "type": "string"
   },
+  "settled": {
+   "type": "integer"
+  },
   "spawned": {
    "type": "array"
   },
@@ -106,6 +109,7 @@
   "requests": {},
   "scoped": {},
   "session": "",
+  "settled": 0,
   "spawned": [],
   "target": {
    "type": "std.agent"

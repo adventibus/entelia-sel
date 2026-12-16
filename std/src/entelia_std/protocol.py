@@ -95,11 +95,21 @@ class Moved(StdMessage, tag="moved"):
 
 class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     question: str
+    responders: Any = None  # SEL-03 R7: the asker's restriction (the users it accepts an answer from); None: none
 
 
 class Respond(StdMessage, tag="respond"):  # SEL10: the answer through ι
     answer: Any = None
     principal: Any = None
+
+
+class Withdraw(StdMessage, tag="withdraw"):  # SEL-03 R4: the asker no longer waits for its call κ (no reply)
+    key: Any = None
+
+
+class Resolved(StdMessage, tag="resolved"):  # SEL10, SEL-03 R2: the service's resolution of ι, written on ι once
+    answer: Any = None
+    by: Any = None
 
 
 # ---- calls and answers (SEL3, C3.4) ---------------------------------------------------------------

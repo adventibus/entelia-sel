@@ -88,6 +88,26 @@ def needs_credential(g: Any) -> str | None:
                      and held(g, "auth") is not None and held(g, v["service"]) is not None)
 
 
+ASKS = ("tool.approve", "tool.authorize")  # the calls that ask the user (the Interaction service's ``ask``)
+
+
+def _abandoned(s: Any, c: dict) -> bool:
+    if c["purpose"] in ASKS:  # the Agent's own question: its invocation was stopped (stop_turn)
+        return c.get("inv") not in s.invocations
+    inv = s.invocations.get(c.get("inv")) if c["purpose"] == "tool.invoke" else None
+    if inv is None or inv["service"] != "ui" or inv["req"].get("op") != "ask":
+        return False
+    t = s.turn  # the Model's question (``ui__ask``): its turn is over, nothing will read the answer
+    return t is None or t["seq"] != inv["turn"] or bool(t.get("stopped"))
+
+
+def abandoned_ask(g: Any) -> dict | None:
+    """I-13: a question to the user still outstanding that nobody waits for any more (its turn
+    stopped, or the Agent closes): the service is told it is withdrawn, once."""
+    s = g.state
+    return next((c for c in s.calls if not c.get("withdrawn") and _abandoned(s, c) and g.owns(P.ep(c["via"]))), None)
+
+
 class Invocation(Fragment):
     writes = ("invocations", "events", "next_seq", "creds", "uncertain", "plan_ok", "started", "next_inv", *CALLS)
 
@@ -106,6 +126,14 @@ class Invocation(Fragment):
         v["asked"] = True
         q = harness.plan_question(v["plan"]) if "plan" in v else harness.call_question(v["tool"], v["input"])
         Caller.send(tx, held(tx, "ui"), {"op": "ask", "question": q}, "tool.approve", inv=i)
+
+    @transition(when=lambda g: abandoned_ask(g) is not None)
+    def withdraw_ask(self, tx: Any) -> None:
+        """interaction-lifecycle.md R4: the prompt is withdrawn at the service, which answers the
+        ask ``uncertain`` (its intent stays); the answer is then recorded only, like any late one."""
+        c = abandoned_ask(tx)
+        c["withdrawn"] = True
+        tx.send(P.ep(c["via"]), P.Withdraw(key=c["key"]))
 
     @handle(P.Reply, when=Caller.replies("tool.approve"),
             moves={"invocations": [("approve", "pending"), ("approve", ABSENT)], "events": EV})

@@ -42,6 +42,11 @@ from .session import prompt_id
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
+def visible_prompt(p: dict, principal: str) -> bool:
+    """R7: shown to a user both restrictions admit, U's own (``allowed``) and the asker's
+    (``responders``, None: none)."""
+    return principal in p.get("allowed", ()) and (p.get("responders") is None or principal in p["responders"])
+
 class Gateway:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
@@ -349,11 +354,12 @@ class Gateway:
         if principal != x["principal"] and not (self.delegated(x, principal, "respond")
                                                 and self.allowed(principal, "respond")):
             return 200, {"prompts": [], **meta}
-        # Obs: the principal and the delegates allowed to respond (A ⊆ Obs); what they see is the
-        # committed record: the question, its status and, once resolved, the resolution (SEL10)
+        # R6, R7 (interaction-lifecycle.md): ``U``'s committed mirror, each prompt to the users who
+        # may answer it: allowed by U's policy when U took it, and by the asker's restriction. ``pending`` is "not resolved as of U's last read";
+        # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
         prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
                     **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}
-                   for p in x["prompts"]]
+                   for p in x["prompts"] if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
 
     # ---- HTTP ------------------------------------------------------------------------------------
