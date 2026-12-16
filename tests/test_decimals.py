@@ -342,8 +342,8 @@ def test_a_stdio_mcp_answer_nested_too_deep(tmp_path, credential):
         out = mcp.invoke(s, job({"op": "list"}))
         assert bounds.fit(out, 5000, ran=True) == out
         kept = n == bounds.DEPTH - 4
-        assert [t["name"] for t in out["ok"]["tools"]] == (["scale", "deep"] if kept else ["scale"])
-        assert out["ok"].get("left_out", {}) == ({} if kept else {"deep": f"nested more than {bounds.DEPTH} levels"})
+        assert [t["name"] for t in out["ok"]["tools"]] == (["scale", f"deep-{n}"] if kept else ["scale"])
+        assert out["ok"].get("left_out", {}) == ({} if kept else {f"deep-{n}": f"nested more than {bounds.DEPTH} levels"})
 
 
 @pytest.mark.parametrize("kind", ["application/json", "text/event-stream"])
@@ -594,11 +594,10 @@ def test_values_nested_too_deep_through_a_deployment(deployment):
     assert "uncertain" in say(sid, f'scale {{"nested": {FAR}}}')  # it ran, and what it said cannot be read
     assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')
 
-    for n in (bounds.DEPTH - 4, *DEEP):
-        (d.dir / "mcp-schema").write_text(str(n))
-        sid = d.session(ALICE)
-        names, told = json.loads(say(sid, "tools"))
-        kept = n == bounds.DEPTH - 4
-        assert "mcp__scale" in names and ("mcp__deep" in names) == kept
-        assert (f"mcp: deep (nested more than {bounds.DEPTH} levels)" in told) != kept
-        assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')
+    (d.dir / "mcp-schema").write_text(" ".join(str(n) for n in (bounds.DEPTH - 4, *DEEP)))  # in one listing
+    sid = d.session(ALICE)
+    names, told = json.loads(say(sid, "tools"))
+    assert [n for n in names if n.startswith("mcp__")] == [f"mcp__deep-{bounds.DEPTH - 4}", "mcp__scale"]
+    for n in DEEP:
+        assert f"deep-{n} (nested more than {bounds.DEPTH} levels)" in told
+    assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')

@@ -3,7 +3,7 @@ as text: what it was sent, and what it answers, is never turned into a float.
 
 Usage: ``number_mcp_server.py <dir>``. Every ``tools/call`` is appended to ``<dir>/numbers.log`` as it came.
 A call waits while ``<dir>/mcp-hold`` exists. A call with ``nested: n`` is answered with ``n`` lists in each
-other; while ``<dir>/mcp-schema`` holds a number, one more tool is listed, with a schema nested so deep."""
+other; while ``<dir>/mcp-schema`` holds numbers, a tool ``deep-<n>`` is listed for each, with a schema nested so deep."""
 
 import json
 import os
@@ -35,8 +35,8 @@ for line in sys.stdin:
         result = TOOLS
         if os.path.exists(path := os.path.join(DIR, "mcp-schema")):
             with open(path) as f:
-                schema = nested_schema(int(f.read()))
-            result = TOOLS[:-2] + f', {{"name": "deep", "description": "Deep.", "inputSchema": {schema}}}]}}'
+                more = [f', {{"name": "deep-{n}", "description": "Deep.", "inputSchema": {nested_schema(int(n))}}}' for n in f.read().split()]
+            result = TOOLS[:-2] + "".join(more) + "]}"
     else:
         with open(os.path.join(DIR, "numbers.log"), "a") as f:
             f.write(line)
