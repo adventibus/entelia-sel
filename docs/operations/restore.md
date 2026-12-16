@@ -110,9 +110,11 @@ E reconcile; E effects; E unfence --by alice
 
 - The file replaced is kept beside the new one.
 - Every intent open now is blocked: it will be `uncertain`, and is never invoked.
-- What was done after the backup is in no ledger. The gap is recorded and shown by `check` and `effects`. **A call of
-  the gap can be repeated if the Engine is later restored to before it:** for that, do not restore to a point before
-  the recovery, or settle those calls by hand first.
+- What was done after the backup is in no ledger. The gap is recorded, and `effects` shows it, with the
+  calls the Tools' states still name (`unknown_in_gaps`). Every effect of that time is `unknown`.
+- **If the Engine too goes back to before the end of the gap, a call made in the gap can come again and
+  be made again, and nothing notices.** Nothing can: both records of it are lost. Keep the present
+  ledger whenever it exists; and after losing both, check the outside services before `unfence`.
 - Stop the Workers first. The ledger stays fenced until you unfence it.
 
 ## 6. Pruning

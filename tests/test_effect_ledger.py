@@ -341,6 +341,10 @@ def test_recovery_from_a_gap_is_decided_and_accounted(effect_ledger, tmp_path):
     assert out["open_intents_blocked"] == [late.call_id] and out["gap"]["by"] == "op"
     now = held(effect_ledger)
     assert refused(now.usable) == "fenced" and now.meta()["seq"] > s.ledger_seq
+    lost = {**job(9), "st": "done", "out": {"ok": 1}, "x": 7, "n": 9, "call_id": "made-after-the-backup"}
+    said = effects_admin.report(now, FakeEngine(states=lambda p: tool_at(s.ledger_id, s.ledger_seq, [open_, lost], ns=ledger.ns)))
+    assert [(e["call_id"], e["effect"]) for e in said["unknown_in_gaps"]] == [("made-after-the-backup", "unknown")]
+    assert late.call_id in [e["call_id"] for e in said["effects"]] and said["gaps"] == [out["gap"]]
     effects_admin.unfence(now, "op")
     with pytest.raises(NeverAgain):
         call(2, s=s).reserve()

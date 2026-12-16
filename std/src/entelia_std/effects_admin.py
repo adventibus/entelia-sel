@@ -220,9 +220,13 @@ def view(row: dict, p: dict | None, bodies: bool = False) -> dict:
 
 def report(held: Ledger, engine: Engine, all_: bool = False, bodies: bool = False) -> dict:
     rows = [(r, provenance(r, engine)) for r in held.rows()]
-    meta = held.meta()
+    meta, known = held.meta(), {r["call_id"] for r, _ in rows}
+    # after a recovery: calls the Tools' states name that no ledger has any more (C-b)
+    lost = [{"call_id": e["call_id"], "tool": name, "op": e["req"]["op"], "key": e["key"], "effect": "unknown"}
+            for name, s in (tools_of(now_of(engine)).items() if meta["gaps"] else ())
+            for e in s.get("record", []) if e.get("call_id") and e["call_id"] not in known]
     return {"ledger_id": meta["ledger_id"], "generation": engine.point()["generation"], "fence": meta["fence"],
-            "gaps": meta["gaps"], "effects": [view(r, p, bodies) for r, p in rows if all_ or notable(r, p)]}
+            "gaps": meta["gaps"], "unknown_in_gaps": lost, "effects": [view(r, p, bodies) for r, p in rows if all_ or notable(r, p)]}
 
 
 def reconcile(held: Ledger, engine: Engine) -> dict:
