@@ -15,8 +15,9 @@ from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std import scope as S
 from entelia_std.base import job_id
-from entelia_std.fragments import Caller, Invalid, Returned, Server, idle_for_ending
-from entelia_std.tool import Tool, ToolService, ToolState, first
+from entelia_std.fragments import Caller, Invalid, Server, idle_for_ending
+from entelia_std.tool import (ReturnedEnds, Tool, ToolService, ToolState, complete_local, first, intend_local,
+                              local_intent)
 
 from .attachment import NotAttachable
 from .backend import SandboxBackend
@@ -101,9 +102,10 @@ class Sandbox(ToolService):
     OPS = {"run": "invoke", "start": "invoke", "poll": "invoke", "cancel": "invoke", "dispose": "invoke",
            "bind": "local", "status": "local"}
     PREPARE = ("run", "start", "poll", "cancel", "dispose")
-    # Returned: a channel whose other end came back (the session's closer end, its registry's
-    # entry at the session's end) is closed; the record stays (T0)
-    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Returned(("record",)), Invalid)
+    # ReturnedEnds: a channel whose other end came back (the session's closer end, its registry's
+    # entry at the session's end) is closed, its results with it (T0″). ``runtime`` names observed
+    # runs by their ends (``seen``, ``last_lost``): history, which holds no channel open.
+    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, ReturnedEnds(("runtime",)), Invalid)
 
     # ---- its own ending (F.4): once nobody can reach it -------------------------------------------
     # At its session's end the session disposes it, then every end that led to it comes back and is
@@ -120,31 +122,31 @@ class Sandbox(ToolService):
     def end(self, tx: Any) -> None:
         tx.terminate()
 
-    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
-                when=lambda g: first(g, "accepted", {"bind"}) is not None)
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "intent")]},
+                when=lambda g: first(g, "accepted", {"bind", "status"}) is not None)
+    def intend_own(self, tx: Any) -> None:
+        """``bind`` and ``status``: the intent first, like every operation of this Tool (T2)."""
+        intend_local(tx, first(tx, "accepted", {"bind", "status"}))
+
+    @transition(moves={"record": [("intent", "done")]}, when=lambda g: local_intent(g, "bind") is not None)
     def bind(self, tx: Any) -> None:
-        job = first(tx, "accepted", {"bind"})
-        tx.state.work.remove(job)
-        job, s = {k: job[k] for k in ("via", "key", "req")}, tx.state
+        job, s = local_intent(tx, "bind"), tx.state
         ws = job["req"].get("ws")
         if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
-            return self.answer(tx, job, P.refused("not_bindable"))
+            return complete_local(tx, job, P.refused("not_bindable"))
         s.ws = P.ep(ws)
         # the runtime's identity, committed before any external effect: every Worker serving this
         # executor reaches the same runtime by it (sandbox-runtime-lifecycle.md §2)
         seed = json.dumps([runtime.executor() or "local", job["via"], job["key"]], sort_keys=True, default=str)
         s.runtime = {"id": "sbx-" + hashlib.sha256(seed.encode()).hexdigest()[:20], "status": "bound"}
-        self.done(tx, job, P.ok())
+        complete_local(tx, job, P.ok())
 
-    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
-                when=lambda g: first(g, "accepted", {"status"}) is not None)
+    @transition(moves={"record": [("intent", "done")]}, when=lambda g: local_intent(g, "status") is not None)
     def status(self, tx: Any) -> None:
         """The committed observation: the driver, the runtime and the runs in progress."""
-        job = first(tx, "accepted", {"status"})
-        tx.state.work.remove(job)
-        job, s = {k: job[k] for k in ("via", "key", "req")}, tx.state
+        job, s = local_intent(tx, "status"), tx.state
         running = [e["key"] for e in s.record if e["st"] == "intent" and e["req"].get("op") == "run"]
-        self.done(tx, job, P.ok({"driver": s.driver, "runtime": s.runtime, "running": running}))
+        complete_local(tx, job, P.ok({"driver": s.driver, "runtime": s.runtime, "running": running}))
 
     @transition(moves={"work": [("accepted", "ready"), ("accepted", ABSENT)]},
                 when=lambda g: first(g, "accepted", {"dispose"}) is not None)
