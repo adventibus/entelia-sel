@@ -3,12 +3,13 @@ identity); the Worker's configuration says how it is reached, by transport (``ba
 
 from __future__ import annotations
 
-from entelia_std import credentials
+from entelia_std import credentials, effects
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from .backend import McpClient, Unresolvable
 
@@ -57,14 +58,43 @@ class McpState(ToolState):
 class Mcp(ToolService):
     """An MCP server's tools as Tool operations (SEL15): ``list`` from ``tools/list``; ``invoke``
     maps one-to-one to ``tools/call`` with the secret a credential reference resolves to, under the
-    server's configured effect class (``effect``); the call's idempotency key travels in ``_meta``
-    whatever the class."""
+    server's configured effect class (``effect``). The call's identity, its ``call_id``, travels in
+    ``_meta.idempotencyKey`` for every class but ``read``, which has none."""
 
     type = "std.mcp"
     State = McpState
     EFFECT = CONFIGURED  # the server's class, from the state; listing takes the same class
     OPS = {"list": "invoke", "invoke": "invoke"}
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}}  # fixed: no rule writes it
+
+    # Its effects (external-effects.md). MCP has no operation that tells what became of a call, so there
+    # is no ``reconcile``. ``dedup_ttl_ms`` and ``effect_deadline_ms`` are the server's own guarantees,
+    # stated by the operator who knows them (``mcp_servers.<server>``); not stated, there is none.
+
+    @staticmethod
+    def _server(s: McpState) -> dict:
+        return (runtime.config().get("mcp_servers") or {}).get(s.server) or {}
+
+    @staticmethod
+    def client_wait_ms(s: McpState) -> int:
+        return int(float(runtime.config().get("mcp_timeout_s", 30)) * 1000)
+
+    def effect_deadline_ms(self, s: McpState) -> int | None:
+        return self._server(s).get("effect_deadline_ms")
+
+    def dedup_ttl_ms(self, s: McpState) -> int | None:
+        return self._server(s).get("dedup_ttl_ms")
+
+    def target(self, s: McpState, job: dict) -> dict:
+        """The server, where it is, and the account used there: the credential the call carries, or
+        the name of the connection's own secret. Never a secret, so never a URL's user or query."""
+        conf = self._server(s)
+        url = urlsplit(str(conf.get("url") or ""))
+        where = f"{url.scheme}://{url.hostname}{f':{url.port}' if url.port else ''}{url.path}" if url.hostname else None
+        return {"server": s.server, "url": where, "account": conf.get("account") or conf.get("secret")}
+
+    def identified(self, req: dict) -> dict:
+        return {k: v for k, v in req.items() if k != "cred"}
 
     def reachable(self, s: McpState, job: dict) -> None:
         connect(s.server, runtime.config())  # Unresolvable: no intent, no answer
@@ -88,7 +118,7 @@ class Mcp(ToolService):
             return P.refused("bad_credential")
         [r] = client.session(s.server, [{"method": "tools/call", "params": {
             "name": req.get("operation"), "arguments": req.get("input", {}),
-            "_meta": {"idempotencyKey": self.idempotency_key(job)}}}], secret)
+            **({"_meta": {"idempotencyKey": call_id}} if (call_id := effects.current_call_id()) else {})}}], secret)
         if r.get("error", {}).get("message") == "unauthorized":
             return P.refused("unauthorized")
         if "error" in r or r.get("result", {}).get("isError"):

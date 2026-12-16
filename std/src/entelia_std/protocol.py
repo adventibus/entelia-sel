@@ -3,7 +3,8 @@
 Every message is one deterministic-CBOR map with a text field ``"p"``. Requests travel in the
 envelope ``call(κ, q)``; the answer ``reply(κ, q, out)`` carries the request it answers, so Core's
 ``ans`` (C3.4) is a function of the reply alone and SEL3's keyed association holds per key.
-``out`` is ``{"ok": r}``, ``{"refused": why}`` or ``{"uncertain": None}``: only ``ok`` is grounded.
+``out`` is ``{"ok": r}``, ``{"refused": why}`` or ``{"uncertain": None | {"call_id"}}``: only ``ok`` is
+grounded.
 """
 
 from __future__ import annotations
@@ -169,6 +170,17 @@ def refused(why: str) -> dict:
 
 
 UNCERTAIN = {"uncertain": None}
+
+
+def uncertain(call_id: str | None) -> dict:
+    """``uncertain``, naming the external call whose effect is not known (external-effects.md X1, X4)."""
+    return {"uncertain": {"call_id": call_id}} if call_id else UNCERTAIN
+
+
+def uncertain_call(out: dict) -> str | None:
+    """The ``call_id`` an ``uncertain`` answer names."""
+    v = out.get("uncertain")
+    return v["call_id"] if isinstance(v, dict) and isinstance(v.get("call_id"), str) else None
 
 
 def outcome(out: dict) -> str:

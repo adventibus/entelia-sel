@@ -38,6 +38,17 @@ class Workspace(ToolService):
     KEPT = ("scopes",)  # a scope stays while its end comes back and the channel closes
     BINDINGS = ("scopes",)  # then it is forgotten: nothing can arrive through a closed end
 
+    # Its effects (external-effects.md): every operation may be repeated, so none is ever uncertain and
+    # nothing is declared about when one can no longer complete. Contents stay out of the ledger.
+    retain_results = False
+
+    def target(self, s: WorkspaceState, job: dict) -> dict:
+        scope = self.scope(s, job["via"])
+        return {"driver": s.driver, "resource": s.resource, "prefix": scope[1] if scope else None}
+
+    def shown(self, req: dict) -> dict:
+        return {k: v for k, v in req.items() if k not in ("text", "data")}
+
     @staticmethod
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:
         return next((k for k in s.scopes if k[0] == via), None)

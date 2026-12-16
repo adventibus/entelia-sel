@@ -38,6 +38,7 @@ from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
 from entelia_session.client import SessionClient  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
+from entelia_std import effects, effects_admin  # noqa: E402
 from entelia_std.protocol import state_of  # noqa: E402
 
 DEFINITIONS = HERE.parent / "definitions"
@@ -45,7 +46,7 @@ DEFINITIONS = HERE.parent / "definitions"
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave", "tok-erin": "erin"}
 SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close", "session:refresh", "session:file",
-           "session:end", "session:reserve", "session:release", "session:lane_close"]  # the lanes: request-identity.md R7
+           "session:resolve", "session:end", "session:reserve", "session:release", "session:lane_close"]  # the lanes: request-identity.md R7
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
               "use:acme", "use:docs", "use:agents", "credential:mcp", *SESSION, "session:delegate"],  # docs: test_extensibility
@@ -306,14 +307,15 @@ class Deployment:
         return self.client(token, sid).conversation(key)
 
 
-def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0) -> dict:
+def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0,
+              namespace: str | None = None) -> dict:
     """The Admin User's bootstrap calls (``standard.bootstrap``), each stage awaited; the answers."""
     admin = {"Authorization": f"Bearer {admin_token}"}
 
     def results():
         return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
 
-    for stage in bootstrap(plan, lock):
+    for stage in bootstrap(plan, lock, namespace):
         for c in stage:
             raw = base64.b64encode(json.dumps(c).encode()).decode()
             httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
@@ -459,6 +461,11 @@ def deployment(request, start_server, tmp_path: Path):
     # scale runs (F.4, tests/test_scale.py) measure, without the oracle's recorder in the way
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200},
                           oracle=request.node.get_closest_marker("scale") is None)
+    # what the operator makes before any Worker starts: the system's namespace, and its effect ledger
+    namespace, ledger = effects.new_namespace(), d / "effects" / "tools.sqlite"
+    effects_admin.init(ledger, namespace, effects_admin.now_of(
+        effects_admin.Engine(server.direct_url, server.token("admin.token"))))
+    effect_ledger = {"effect_ledger": str(ledger), "system_namespace": namespace}
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
@@ -473,6 +480,7 @@ def deployment(request, start_server, tmp_path: Path):
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes"),
+        **effect_ledger, "health_dir": str(d / "health"),
         "stream_url": f"http://127.0.0.1:{gateway_port}",  # streamed output (entelia_std.stream)
         **(m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {})}))
     identity: dict = {"users_file": str(d / "users.json")}
@@ -485,7 +493,7 @@ def deployment(request, start_server, tmp_path: Path):
                              "principal_claim": "preferred_username"}}
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), **identity,
-                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store})
+                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store, **effect_ledger})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server(port=gateway_port)
     threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -539,7 +547,8 @@ def deployment(request, start_server, tmp_path: Path):
         else:
             os.environ["ENTELIA_CATALOG"] = known
     configure(server, dep.admin_token, plan,
-              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None)
+              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None,
+              namespace=namespace)
     if dep.envs is not None:
         dep.export_lock()
     yield dep

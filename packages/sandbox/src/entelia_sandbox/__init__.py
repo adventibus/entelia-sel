@@ -16,7 +16,7 @@ from entelia_std import runtime
 from entelia_std import scope as S
 from entelia_std.base import job_id
 from entelia_std.fragments import Caller, Invalid, Returned, Server, idle_for_ending
-from entelia_std.tool import Tool, ToolService, ToolState, first
+from entelia_std.tool import EFFECT_OPS, Tool, ToolService, ToolState, first
 
 from .attachment import NotAttachable
 from .backend import SandboxBackend
@@ -103,7 +103,23 @@ class Sandbox(ToolService):
     PREPARE = ("run", "start", "poll", "cancel", "dispose")
     # Returned: a channel whose other end came back (the session's closer end, its registry's
     # entry at the session's end) is closed; the record stays (T0)
-    fragments = (Server(set(OPS)), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Returned(("record",)), Invalid)
+    fragments = (Server({*OPS, *EFFECT_OPS}), OWN, Tool(EFFECT, OPS, PREPARE), Caller, Returned(("record",)), Invalid)
+
+    # ---- what it declares of its effects (external-effects.md) -----------------------------------------
+
+    @staticmethod
+    def client_wait_ms(s: SandboxState) -> int:
+        return int(float(runtime.config().get("sandbox_timeout_s", 30)) * 1000)
+
+    # No deadline and no check by a service: a command is not bounded by anything but its process. What
+    # can be proven is that nothing of it runs any more.
+
+    def target(self, s: SandboxState, job: dict) -> dict:
+        return {"driver": s.driver, "runtime": s.runtime["id"]}
+
+    def gone(self, s: SandboxState, row: dict) -> bool | None:
+        ended = getattr(resolve(s.driver), "ended", None)
+        return ended(s.runtime["id"], row["call_id"]) if ended is not None else None
 
     # ---- its own ending (F.4): once nobody can reach it -------------------------------------------
     # At its session's end the session disposes it, then every end that led to it comes back and is

@@ -7,7 +7,7 @@ programs:
   - {type: std.registry, entrypoint: "entelia_core.registry:Registry", init: init/std.registry.json, provides: [registry/v1]}
   - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider", init: init/std.provider.json, provides: [provider/v1]}
   - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser", init: init/std.admin.json, provides: [admin/v1]}
-  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, provides: [configurator/v1]}
+  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, state: {version: 2, accepts: [1, 2]}, provides: [configurator/v1]}
 provides: []  # per program above
 requires: []
 permissions: []  # requested, not granted

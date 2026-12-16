@@ -12,9 +12,12 @@ serves those).
 
 - ``read`` / ``idempotent``: invoked in the commit that reads the call, recorded ``done`` with the
   reply in that commit (a recomputed commit may invoke again: harmless for these classes);
-- ``deduplicated``: invoked in the reading commit with an idempotency key fixed by the call
-  (``idempotency_key``: the service type, the reading end, κ); that the external service honours it
-  is its hypothesis ``H_F_T``, not checked here;
+- ``deduplicated``: invoked in the reading commit with the call's ``call_id`` as its idempotency key
+  (``effects.current_call_id()``); that the external service honours it, and for how long
+  (``dedup_ttl_ms``), is its hypothesis ``H_F_T``, not checked here;
+- every class but ``read``: before it is invoked, the call is reserved in the pool's effect ledger
+  (``effects``; docs/spec/proposals/external-effects.md), which no restore takes back. A call
+  reserved before is invoked again only as its class allows (C-f);
 - ``nonrepeatable``: the intent is recorded by a transition (never at intake, which shares the
   transition's commit), with the identity ``x`` of the right it is committed under. H_NR, on this
   Worker:
@@ -50,22 +53,22 @@ OPS, PREPARE), Invalid)`` and the two keyed machines, declared for it; third-par
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any
 
 from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
 
+from . import effects, runtime
 from . import protocol as P
-from . import runtime
 from .base import Standard, StdState, job_id
 from .fragments import Forgets, Invalid, Returned, Server
 
 
 class ToolState(StdState):
-    omit_defaults = (*StdState.omit_defaults, "record", "low")  # the record is the Tool's, never a parameter
-    record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, …}
+    omit_defaults = (*StdState.omit_defaults, "record", "low", "ledger_id", "ledger_seq")  # the Tool's, never parameters
+    record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, n, call_id, …}
     low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′)
+    ledger_id: str = ""  # the effect ledger this executor is bound to, from its first external effect on (X2)
+    ledger_seq: int = 0  # the highest reservation it has committed: a ledger that ends below it is a stale copy
 
 
 def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
@@ -114,6 +117,11 @@ def first(g: Any, status: str, ops: Any = None, again: bool = False) -> dict | N
                  and (recorded(g.state, j) is not None) == again), None)
 
 
+def recorded_call(g: Any) -> dict | None:
+    """A call in ``work`` that the record has already."""
+    return first(g, "ready", again=True) or first(g, "accepted", again=True) or first(g, "effect", again=True)
+
+
 def done(tx: Any, job: dict, out: dict) -> None:
     """Records ``job`` done with ``out`` and answers it, in one commit."""
     tx.state.record.append(entry(job, "done", out))
@@ -135,8 +143,11 @@ def issue_end(tx: Any, job: dict, table: list, value: list) -> None:
     done(tx, job, P.ok({"ep": P.ref(f.dual)}))
 
 
-def idempotency_key(type_: str, job: dict) -> str:
-    return hashlib.sha256(json.dumps([type_, job["via"], job["key"]], sort_keys=True).encode()).hexdigest()
+EFFECT_OPS = ("check_effect", "record_resolution")  # what the holder of an uncertain call asks its Tool (X4)
+
+
+def bind(s: Any, ledger_id: str, seq: int = 0) -> None:
+    s.ledger_id, s.ledger_seq = ledger_id, max(s.ledger_seq, seq)
 
 
 def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ()) -> type:  # noqa: N802
@@ -152,10 +163,12 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
         return g.state.effect if effect == CONFIGURED else effect
 
     invoking = effect is not None and effect != "nonrepeatable"  # invoke_now may apply
-    nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend / invoke_intent may apply
+    nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend may apply
+    intents = effect in ("deduplicated", "nonrepeatable", CONFIGURED)  # a record entry may be an intent
+    reserves = effect not in ("read", None)  # its effects may be in the ledger
 
     class Tool(Fragment):
-        writes = ("work", "record", "low", "answers")
+        writes = ("work", "record", "low", "answers", "ledger_id", "ledger_seq")
 
         @handle(P.Call, when=lambda c, m: P.is_call(m) and released(c.state, P.ref(c.via), m.key))
         def released_call(self, c: Any, m: P.Call) -> None:
@@ -192,31 +205,67 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
             status = "ready" if known[op] == "invoke" and op not in prepare else "accepted"
             c.state.work.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "status": status})
 
-        @transition(moves={"work": [("ready", ABSENT), ("accepted", ABSENT)]},
-                    when=lambda g: (first(g, "ready", again=True) or first(g, "accepted", again=True)) is not None)
+        @transition(moves={"work": [(st, ABSENT) for st in ("ready", "accepted", *(("effect",) if reserves else ()))]},
+                    when=lambda g: recorded_call(g) is not None)
         def repeat(self, tx: Any) -> None:
             """A call recorded before: its answer (``uncertain`` while open), ``conflict`` for
             another request under the same key."""
-            job = first(tx, "ready", again=True) or first(tx, "accepted", again=True)
+            job = recorded_call(tx)
             tx.state.work.remove(job)
             e = recorded(tx.state, job)
             if e["req"] != job["req"]:
                 answer(tx, job, P.refused("conflict"))
             else:
-                answer(tx, job, e["out"] if e["st"] == "done" else P.UNCERTAIN)
+                answer(tx, job, e["out"] if e["st"] == "done" else P.uncertain(e.get("call_id")))
+
+        if reserves:
+            @handle(P.Call, moves={"work": [(ABSENT, "effect")]},
+                    when=lambda c, m: P.is_call(m) and m.req["op"] in EFFECT_OPS
+                    and not released(c.state, P.ref(c.via), m.key)
+                    and all(job_id(j) != job_id({"via": P.ref(c.via), "key": m.key}) for j in c.state.work))
+            def take_effect_call(self, c: Any, m: P.Call) -> None:
+                c.state.work.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "status": "effect"})
+
+            @transition(moves={"work": [("effect", ABSENT)], "record": [(ABSENT, "done")]},
+                        when=lambda g: first(g, "effect") is not None)
+            def serve_effect_call(self, tx: Any) -> None:
+                """About an effect, not one: the ledger is asked or told, and nothing outside is
+                changed. While the ledger cannot be used it is not answered, so the caller's
+                outbox is not acknowledged (C-c)."""
+                job = first(tx, "effect")
+                with effects.reported():
+                    out = effects.serve(self, tx.state, call_of(job))
+                tx.state.work.remove(job)
+                if P.outcome(out) == "ok":
+                    done(tx, call_of(job), out)
+                else:
+                    answer(tx, job, out)
 
         if invoking:
-            @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "done")]},
+            @transition(moves={"work": [("ready", ABSENT)],
+                               "record": [(ABSENT, "done"), *([(ABSENT, "intent")] if intents else [])]},
                         when=lambda g: class_of(g) != "nonrepeatable" and first(g, "ready") is not None)
             def invoke_now(self, tx: Any) -> None:
                 """Invoked in the commit that reads it (a recomputation may invoke again: harmless
-                for this class), recorded done and answered."""
+                for this class), recorded done and answered. A ``deduplicated`` call reserved before
+                and past its ``dedup_ttl_ms`` is not sent again: it becomes an intent of no right,
+                which the next commit answers ``uncertain`` (T3)."""
                 job = first(tx, "ready")
                 getattr(self, "reachable", lambda s, j: None)(tx.state, job)
                 tx.state.work.remove(job)
-                key = [type(self).__name__, job["via"], job["key"]]
+                key, call, commit = [type(self).__name__, job["via"], job["key"]], None, list(runtime.current_commit())
                 try:
-                    out = self.invoke(tx.state, job)
+                    if class_of(tx) == "read":
+                        out = self.invoke(tx.state, job)
+                    else:
+                        with effects.reported():
+                            call = effects.Call(self, tx.state, job, class_of(tx), commit)
+                            bind(tx.state, call.ledger_id)
+                            bind(tx.state, call.ledger_id, call.reserve())
+                        out = call.run(lambda: self.invoke(tx.state, job), commit)
+                except effects.NeverAgain:
+                    tx.state.record.append({**entry(call_of(job), "intent", None), "call_id": call.call_id})
+                    return
                 except runtime.NotHere:
                     raise  # no answer: another Worker serves it
                 except Exception as e:  # noqa: BLE001 — told apart below
@@ -226,6 +275,8 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                     if runtime.failed_again(key, e):
                         raise  # a defect, perhaps: tried again a bounded number of times
                     out = P.refused("program_error")
+                    if call is not None:
+                        call.told("done", commit)
                 runtime.succeeded(key)
                 done(tx, call_of(job), out)
 
@@ -240,30 +291,54 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 runtime.activation_live()
                 job = first(tx, "ready")
                 getattr(self, "reachable", lambda s, j: None)(tx.state, job)  # unresolvable: no intent, no answer
+                x, n = runtime.current_commit()
+                with effects.reported():  # not usable, or fenced: no intent, no answer
+                    call = effects.Call(self, tx.state, job, "nonrepeatable", [x, n])
+                    call.unfenced()
+                    bind(tx.state, call.ledger_id)
                 tx.state.work.remove(job)
                 extra = {k: v for k, v in job.items() if k not in ("via", "key", "req", "status")}
-                tx.state.record.append({**entry(job, "intent", None, runtime.current_right()), **extra})
+                tx.state.record.append({**entry(job, "intent", None, x), "n": n, "call_id": call.call_id, **extra})
 
+        if intents:
             @transition(moves={"record": [("intent", "done"), ("intent", "uncertain")]},
                         when=lambda g: any(e["st"] == "intent" for e in g.state.record))
             def invoke_intent(self, tx: Any) -> None:
-                """The oldest open intent: invoked under the right that recorded it, else
-                ``uncertain``."""
+                """The oldest open intent: reserved in the ledger, then invoked, under the right that
+                recorded it; else ``uncertain``. A ledger that cannot be used leaves it open."""
                 e = next(e for e in tx.state.record if e["st"] == "intent")
-                job = call_of(e)
-                right = runtime.current_right()
-                if right is None or e["x"] != right:  # H_NR 4: not the introducing activation
-                    e["st"] = "uncertain"
-                    return answer(tx, job, P.UNCERTAIN)
-                runtime.activation_live()  # H_NR 3: no invocation once the activation has ended
-                try:
-                    out = runtime.once(right, [e["via"], e["key"]], lambda: self.invoke(tx.state, dict(e)))
-                except runtime.InvocationFailed:  # it started: its effect is unknown, never repeated
-                    e["st"] = "uncertain"
-                    return answer(tx, job, P.UNCERTAIN)
-                e["st"], e["out"] = "done", out
-                answer(tx, job, out)
+                job, key = call_of(e), [e["via"], e["key"]]
+                right, n = now = list(runtime.current_commit())
+                mine = right is not None and e["x"] == right  # H_NR 4: else not the introducing activation
+                with effects.reported():
+                    call = effects.Call(self, tx.state, e, class_of(tx), [e["x"], e.get("n")],
+                                        runtime.committed_generation(right, e.get("n")) if mine else None)
+                    e["call_id"] = call.call_id
+                    bind(tx.state, call.ledger_id)
+                    started = mine and runtime.started(right, key)
+                    if mine and not started:
+                        runtime.activation_live()  # H_NR 3: no invocation once the activation has ended
+                        try:
+                            bind(tx.state, call.ledger_id, call.reserve())
+                            started = True
+                        except effects.NeverAgain:  # reserved in a history a restore removed (D2)
+                            pass
+                    if not started:
+                        call.unsettled(now)
+                if started:
+                    try:
+                        out = runtime.once(right, key, lambda: call.run(lambda: self.invoke(tx.state, dict(e)), now))
+                    except runtime.InvocationFailed:  # it started: its effect is unknown, never repeated
+                        out = None
+                    if out is not None and P.outcome(out) != "uncertain":
+                        call.told("done", now)
+                        e["st"], e["out"] = "done", out
+                        return answer(tx, job, out)
+                    call.told("uncertain", now)
+                e["st"] = "uncertain"
+                answer(tx, job, P.uncertain(call.call_id))
 
+    Tool.reserves = reserves
     Tool.effect, Tool.ops = effect, known
     return Tool
 
@@ -275,16 +350,43 @@ class ToolService(Standard):
     rules."""
 
     State = ToolState
-    EFFECT: str = "read"
+    EFFECT: str = "nonrepeatable"  # a Tool that does not say is taken as the most demanding
     OPS: dict[str, str] = {}
     PREPARE: tuple[str, ...] = ()
     KEPT: tuple[str, ...] = ()  # further lists whose entries may name a closed caller's end (kept as they are)
     BINDINGS: tuple[str, ...] = ()  # lists of [end, …] bindings, forgotten once their channel is closed
     uses_env = False
 
+    # What the Tool declares about its external effects (external-effects.md X1, C-a, C-g): a value, or
+    # a method of the state. None: the backend guarantees nothing, and nothing is then assumed.
+    client_wait_ms: Any = None  # how long this Worker waits for an answer: never evidence of anything
+    effect_deadline_ms: Any = None  # after it the BACKEND guarantees that the operation cannot complete any more
+    dedup_ttl_ms: Any = None  # how long the BACKEND recognizes an idempotency key (``deduplicated``)
+    retain_results: Any = True  # False: the ledger keeps digests of results, never bodies
+    # ``reconcile(state, call_id, row)`` → happened | not_happened | unknown: an authoritative check by
+    # the service itself, where it has one
+    reconcile: Any = None
+    # ``gone(state, row)`` → whether everything the invocation ran on this host is proven ended
+    # (by identity), for effects of local processes; None: it cannot be told
+    gone: Any = None
+
+    def target(self, s: Any, job: dict) -> Any:
+        """The identity of what the call acts on (X1): never a secret."""
+        return {"tool": self.type}
+
+    def identified(self, req: dict) -> dict:
+        """The request as the call's identity has it (X1). A credential reference is left out: the same
+        call sent again with a renewed one is the same call; whose it is, ``target`` says."""
+        return req
+
+    def shown(self, req: dict) -> Any:
+        """What the ledger keeps of a request for the operator to read (its digest is always kept)."""
+        return self.identified(req)
+
     def __init_subclass__(cls, **kw: Any) -> None:
         if "fragments" not in cls.__dict__:
-            cls.fragments = (Server(set(cls.OPS)), OWN, Tool(cls.EFFECT, cls.OPS, cls.PREPARE),
+            tool = Tool(cls.EFFECT, cls.OPS, cls.PREPARE)
+            cls.fragments = (Server({*cls.OPS, *(EFFECT_OPS if tool.reserves else ())}), OWN, tool,
                              Returned(("record", *cls.KEPT)),
                              *((Forgets(cls.BINDINGS),) if cls.BINDINGS else ()), Invalid)
         if "keyed" not in cls.__dict__:
@@ -295,9 +397,6 @@ class ToolService(Standard):
     done = staticmethod(done)
     answer = staticmethod(answer)
     issue_end = staticmethod(issue_end)
-
-    def idempotency_key(self, job: dict) -> str:
-        return idempotency_key(self.type, job)
 
     def invoke(self, s: Any, job: dict) -> dict:
         raise NotImplementedError

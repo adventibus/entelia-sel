@@ -36,6 +36,13 @@ class Auth(ToolService):
     EFFECT = "idempotent"
     OPS = {"session": "local", "derive": "local", "acquireCredential": "invoke"}
 
+    # Its effects (external-effects.md): a reference issued and never handed out is unguessable and
+    # expires, so acquiring again is harmless. The ledger keeps no answer: it holds the reference.
+    retain_results = False
+
+    def target(self, s: AuthState, job: dict) -> dict:
+        return {"domain": s.domain, "principal": self.principal(s, job["via"])}
+
     def reachable(self, s: AuthState, job: dict) -> None:
         credentials.domain(s.domain)  # UnknownDomain: no intent, no answer, never another domain
 

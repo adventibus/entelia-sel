@@ -34,6 +34,11 @@ as ``blocked``. A sent step that is never answered keeps the run open: ``status`
 
 ``status`` (read) answers the run's phase and every step's status.
 
+**The system's namespace** (proposals/external-effects.md X1): ``run`` carries ``namespace``, a random
+id made at bootstrap. It is committed here once and never changed; every Worker's configuration
+names it (``system_namespace``), and it is part of the identity of every external call.
+``namespace`` (read) answers it, and sets it in a system bootstrapped before there was one.
+
 **The package lock** (proposals/package-lifecycle.md §1; ``entelia_std.lock``). ``run`` may carry
 ``lock``: one entry per package, ``{name, version, digest, types, ops}``. It is committed with the
 run, and Workers given its export host only those packages. ``lock`` (read) answers it.
@@ -68,6 +73,7 @@ from entelia_std.base import Standard, StdState
 from entelia_std.fragments import Answers, Caller, Invalid, Server
 
 class ConfiguratorState(StdState):
+    omit_defaults = (*StdState.omit_defaults, "namespace")
     phase: str = "idle"  # idle, running, failing (draining sent steps), done, failed
     plan: list = []
     steps: dict = {}  # id → {"st": waiting | sent | done | failed, "out": answer}
@@ -75,6 +81,7 @@ class ConfiguratorState(StdState):
     run: dict | None = None  # the run call, until it is answered
     failed: str | None = None  # the id of the step that failed the run
     lock: dict = {}  # package → its lock entry (entelia_std.lock)
+    namespace: str = ""  # the system's namespace, made at its bootstrap, fixed (external-effects.md X1)
     changes: list = []  # {op, package, out}: every upgrade and uninstall asked, in order
 
 
@@ -137,7 +144,7 @@ def is_op(op: str) -> Any:
     return lambda c, m: P.is_call(m) and m.req["op"] == op
 
 
-OPS = {"run", "status", "lock", "upgrade", "uninstall", "withdraw", "allow"}
+OPS = {"run", "status", "lock", "namespace", "upgrade", "uninstall", "withdraw", "allow"}
 
 
 def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
@@ -204,6 +211,8 @@ class Configurator(Standard):
         s.steps = {st["id"]: {"st": "waiting", "out": None} for st in s.plan}
         s.run = {"via": P.ref(c.via), "key": m.key, "req": m.req}
         s.lock = m.req.get("lock") if isinstance(m.req.get("lock"), dict) else {}
+        if not s.namespace and isinstance(m.req.get("namespace"), str):
+            s.namespace = m.req["namespace"]
 
     @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
     def refuse_run(self, c: Any, m: P.Call) -> None:
@@ -212,6 +221,14 @@ class Configurator(Standard):
     @handle(P.Call, when=is_op("lock"))
     def read_lock(self, c: Any, m: P.Call) -> None:
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": c.state.lock}))
+
+    @handle(P.Call, when=is_op("namespace"))
+    def name_system(self, c: Any, m: P.Call) -> None:
+        """Answers the namespace. A system bootstrapped without one is given ``set``, once."""
+        s, new = c.state, m.req.get("set")
+        if not s.namespace and isinstance(new, str) and new:
+            s.namespace = new
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"namespace": s.namespace}))
 
     @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in ("upgrade", "uninstall", "withdraw", "allow")))
     def change_lock(self, c: Any, m: P.Call) -> None:

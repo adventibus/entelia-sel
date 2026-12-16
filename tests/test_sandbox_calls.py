@@ -18,12 +18,12 @@ def replies(commit) -> list[bytes]:
     return [m for st in commit.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
 
 
-def test_one_intent_per_call_when_the_call_is_read_twice():
+def test_one_intent_per_call_when_the_call_is_read_twice(effect_ledger):
     """SEL4 T0: the same call(κ, q) read again after its intent is recorded is answered from the
     record (``uncertain`` while open); a second intent is never recorded. While the first is in
     ``work``, the second stays unread (the keyed machine allows one entry per end and key)."""
     job = {"via": VIA.to_json(), "key": 7, "req": {"op": "run", "argv": ["true"]}}
-    s = SandboxState(ws=WS, work=[{**job, "status": "ready", "attached": {"resource": "x"}}])
+    s = SandboxState(ws=WS, runtime={"id": "sbx-1", "status": "bound"}, work=[{**job, "status": "ready", "attached": {"resource": "x"}}])
     s = run(s).states[-1]
     assert [e["st"] for e in s.record] == ["intent"] and s.work == []
     s.work = [{**job, "status": "accepted"}]  # read again
@@ -76,7 +76,7 @@ def test_an_empty_dir_is_no_directory_given(monkeypatch):
     assert seen == ["", "", ""]
 
 
-def test_the_runtime_identity_is_committed_at_bind_and_disposal_stops_runs():
+def test_the_runtime_identity_is_committed_at_bind_and_disposal_stops_runs(effect_ledger):
     """sandbox-runtime-lifecycle.md: the runtime id is in the committed state from bind on (no
     external effect yet); status answers from it; after dispose, runs are refused ``disposed``."""
     call = lambda key, req: {"via": VIA.to_json(), "key": key, "req": req, "status": "accepted"}  # noqa: E731

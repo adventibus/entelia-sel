@@ -34,13 +34,21 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from entelia_std import effects
 from entelia_std import runtime as activation
+from entelia_std.process import process_identity
 
 from . import bounded
 from .attachment import NotAttachable, filesystem_source, materialize, refresh, write_back
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+CALL = "ENTELIA_CALL"  # in the environment of everything an invocation starts: its call_id, to find it again
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
+
+
+def env() -> dict[str, str]:
+    call_id = effects.current_call_id()
+    return {**ENV, **({CALL: call_id} if call_id else {})}
 
 
 def _out(code: int, stdout: str, stderr: str) -> dict:
@@ -72,7 +80,7 @@ class LocalRuntime:
         activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
         command, cwd = self.command(work, argv, rel)
         try:  # the output read as it comes, its tail kept (finding #10)
-            code, out, err = bounded.run(command, self.timeout_s, cwd=cwd, env=ENV, start_new_session=True,
+            code, out, err = bounded.run(command, self.timeout_s, cwd=cwd, env=env(), start_new_session=True,
                                          on_timeout=_end_group, after=_end_group)  # nothing outlives it
         except OSError as e:
             return _out(-1, "", str(e))
@@ -193,7 +201,7 @@ class LocalRuntime:
         limit = str(float(self.cfg.get("sandbox_async_timeout_s", 3600)))
         activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
         p = subprocess.Popen([sys.executable, "-m", "entelia_sandbox.waiter", str(d), limit, "--", *command], cwd=cwd,
-                             env={**ENV, "PYTHONPATH": os.pathsep.join(sys.path)}, start_new_session=True,
+                             env={**env(), "PYTHONPATH": os.pathsep.join(sys.path)}, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # the run's identity: its waiter's pid, with the host's boot and the process's start, so that
         # a pid reused by another process (after a restart, or a long pause) is never taken for it
@@ -282,6 +290,11 @@ class LocalRuntime:
     def stop(self, rid: str) -> None:
         """The driver's removal of a runtime's processes."""
 
+    def ended(self, rid: str, call_id: str) -> bool | None:
+        """Whether every process of the call is proven ended. Here it never is: without isolation a
+        command can leave a process behind that nothing connects to it."""
+        return None
+
 
 class BwrapRuntime(LocalRuntime):
     """Every namespace unshared (no network, no host processes), system directories read-only,
@@ -298,6 +311,27 @@ class BwrapRuntime(LocalRuntime):
             if Path(f"/{link}").is_symlink():
                 args += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
         return args + ["--setenv", "PATH", "/usr/bin:/bin", "--"] + argv, None
+
+
+    def ended(self, rid: str, call_id: str) -> bool | None:
+        """Every process of a command is in the pid namespace of its own ``bwrap``, whose environment
+        names the call: with no such ``bwrap`` left, the namespace and everything in it is gone."""
+        mark = f"{CALL}={call_id}".encode()
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                if mark in (p / "environ").read_bytes().split(b"\0"):
+                    return False
+            except PermissionError:
+                try:
+                    if (p / "comm").read_text().strip() == "bwrap":
+                        return None  # one we may not look at
+                except OSError:
+                    continue
+            except OSError:
+                continue  # it ended meanwhile
+        return True
 
 
 class ContainerRuntime(LocalRuntime):
@@ -376,6 +410,15 @@ class ContainerRuntime(LocalRuntime):
     def stop(self, rid: str) -> None:
         self._cli("rm", "-f", self.name(rid))
 
+    def ended(self, rid: str, call_id: str) -> bool | None:
+        """A stopped or removed container runs nothing. In a running one, a command may go on
+        after its client."""
+        try:
+            got = self._cli("ps", "-q", "--filter", f"name=^{self.name(rid)}$")
+        except NotAttachable:
+            return None
+        return True if got.returncode == 0 and not got.stdout.strip() else None
+
     def launch_command(self, rid: str, run: str, argv: list[str], rel: str) -> tuple[list[str], str | None]:
         # its own process group inside the container, its leader's pid in the container's /tmp (not
         # in /work: that is written back), so a cancel can reach it there
@@ -400,25 +443,6 @@ def _end_group(p: Any) -> None:
         os.killpg(p.pid, signal.SIGKILL)
     except OSError:  # nothing left of it
         pass
-
-
-def process_identity(pid: int) -> str | None:
-    """What makes the process ``pid`` this one and no later one: the host's boot and the process's
-    start time. None if there is no such process. Linux reads /proc; elsewhere ``ps``."""
-    try:
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return f"{boot}:{stat.rsplit(')', 1)[1].split()[19]}"  # field 22: after the comm field
-    except FileNotFoundError:
-        if Path("/proc/self/stat").exists():
-            return None  # Linux, and no such process
-    except (OSError, IndexError):
-        return None
-    try:
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return f"ps:{r.stdout.strip()}" if r.returncode == 0 and r.stdout.strip() else None
 
 
 DRIVERS = {

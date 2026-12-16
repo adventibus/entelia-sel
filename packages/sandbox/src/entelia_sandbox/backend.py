@@ -34,6 +34,11 @@ class SandboxBackend(Protocol):
         """True if ``run`` was running and is stopped now."""
         ...
 
+    def ended(self, rid: str, call_id: str) -> bool | None:
+        """Whether every process the call started is proven ended (by identity); None: not provable.
+        Its processes carry ``ENTELIA_CALL=<call_id>`` in their environment."""
+        ...
+
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         """One-shot, nothing kept: ``{exit, stdout, stderr}``."""
         ...

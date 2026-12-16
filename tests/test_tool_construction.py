@@ -56,7 +56,7 @@ def test_interaction_refuses_without_a_parent_and_records_nothing():
     assert [m.out for m in written(commits, A)] == [P.refused("bad_request")] and s.record == []
 
 
-def test_workspace_scopes_narrow_only(monkeypatch):
+def test_workspace_scopes_narrow_only(monkeypatch, effect_ledger):
     ws = Workspace()
     s0 = WorkspaceState(resource="r", scopes=[[A.to_json(), "/users/alice", "r"]])
     s, commits = settle(ws, s0, a=calls((1, {"op": "narrow", "prefix": "/users/alice/docs", "mode": "r"}),
@@ -78,7 +78,7 @@ def test_a_used_key_with_another_request_is_a_conflict():
     assert [m.out for m in written(commits, A)] == [P.refused("conflict")] and len(s.scopes) == 2
 
 
-def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
+def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch, effect_ledger):
     """H_NR 4: an intent recorded under one right and found under another (a Worker replaced) is
     answered ``uncertain``, never invoked."""
     from entelia_sandbox import Sandbox, SandboxState
@@ -87,12 +87,12 @@ def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
     monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: invoked.append(job) or P.ok())
     sb = Sandbox()
     job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
-    s = SandboxState(ws=B, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
+    s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
     view = lambda s: View(sb.typed_state(s), {A: Payload([]), B: Payload([])})  # noqa: E731
 
     class Activation:
         def __init__(self, right: int, left: float = 3000) -> None:
-            self.right, self.ended, self.lease_ms, self.lease_left_ms = right, False, 3000, left
+            self.executor, self.right, self.ended, self.lease_ms, self.lease_left_ms = "tool", right, False, 3000, left
 
     from entelia_std import runtime
     monkeypatch.setattr(runtime, "current", lambda: Activation(7))
@@ -103,10 +103,10 @@ def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch):
     c = translate(sb, view(s), x=8, n=1, trace=True)
     s = c.states[-1]
     assert [e["st"] for e in s.record] == ["uncertain"] and invoked == []
-    assert [m.out for m in written([c], A)] == [P.UNCERTAIN]
+    assert [m.out for m in written([c], A)] == [P.uncertain(s.record[0]["call_id"])]
 
 
-def test_no_invocation_without_enough_lease_left(monkeypatch):
+def test_no_invocation_without_enough_lease_left(monkeypatch, effect_ledger):
     """H_NR's supported path: an intent is invoked under its own right only while at least the
     margin of the lease is surely left at the Engine; otherwise the computation stops, nothing is
     invoked, and nothing is committed (a later right answers the intent ``uncertain``)."""
@@ -120,11 +120,11 @@ def test_no_invocation_without_enough_lease_left(monkeypatch):
     monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: invoked.append(job) or P.ok())
     sb = Sandbox()
     job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
-    s = SandboxState(ws=B, work=[], record=[{**job, "st": "intent", "x": 7}])
+    s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[], record=[{**job, "st": "intent", "x": 7}])
     view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
 
     class Activation:
-        right, ended, lease_ms = 7, False, 3000
+        executor, right, ended, lease_ms = "tool", 7, False, 3000
 
         def __init__(self, left: float) -> None:
             self.lease_left_ms = left
@@ -149,11 +149,11 @@ def test_no_intent_without_enough_lease_left(monkeypatch):
 
     sb = Sandbox()
     job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
-    s = SandboxState(ws=B, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
+    s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
     view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
 
     class Activation:
-        right, ended, lease_ms, lease_left_ms = 7, False, 3000, 500
+        executor, right, ended, lease_ms, lease_left_ms = "tool", 7, False, 3000, 500
 
     monkeypatch.setattr(runtime, "current", lambda: Activation())
     with pytest.raises(ActivationOver):
