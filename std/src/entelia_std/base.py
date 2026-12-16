@@ -63,12 +63,13 @@ class StdState(State):
 
 
 def json_input(body: bytes) -> dict | None:
-    """An exposed program's external input: a JSON map with a text ``"op"``."""
+    """An exposed program's external input: a JSON map with a text ``"op"``, nested no deeper than a
+    state can hold it."""
     try:
         v = decimals.loads(body)
-    except (ValueError, RecursionError):  # not JSON, or nested without end
+    except ValueError:  # not JSON, or nested without end
         return None
-    return v if isinstance(v, dict) and isinstance(v.get("op"), str) else None
+    return v if isinstance(v, dict) and isinstance(v.get("op"), str) and not decimals.deeper(v, bounds.DEPTH) else None
 
 
 class Standard(Program[StdState]):

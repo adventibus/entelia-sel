@@ -26,13 +26,17 @@ bound                   share of payload    default  holds
 ``prompt()``            1/360               34 KiB   a question, with its fields
 ======================  ==================  =======  ===================================================
 
+The codec also limits how deep a state or a message is nested (``codec.MAX_DEPTH``, 100), and SEL puts a
+value from outside inside others: a model's tool input is nine levels down in the state of an Agent that
+is asking the next inference. So such a value (a service's answer, a request, a setting) has at most
+``DEPTH`` levels of its own, which leaves 36 for what is put around it.
+
 ``Bounded`` is every standard program's schedule: it takes as many messages and inputs in a commit as
 fit, at least one, and a transition only if it fits beside them. It leaves a call unread while the
 state has no room for it and its answer: the caller waits, and nothing is lost."""
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from entelia import codec
@@ -45,6 +49,7 @@ from . import protocol as P
 MAX_REQUEST_BYTES = 16 << 20  # the Engine's default and maximum
 ENVELOPE = 64 << 10  # of a commit: the JSON around its payloads (names, step fields)
 STEP = 512  # of a commit, for each step beyond those the envelope covers
+DEPTH = 64  # containers in each other in a value from outside; the codec allows 100 of a state or a message
 SMALL = 1 << 10  # an answer that carries no data: ok, or a refusal
 
 
@@ -86,8 +91,10 @@ def size(value: Any) -> int:
 
 
 def representable(value: Any) -> bool:
-    """``value`` is in the data model (no lone surrogate, no Python float: a number from outside is
-    carried by ``decimals``): only such a value can be committed."""
+    """``value``, from outside, can be committed, wherever SEL puts it: it is in the data model (no
+    lone surrogate, no Python float: a number is carried by ``decimals``), and at most ``DEPTH`` deep."""
+    if decimals.deeper(value, DEPTH):
+        return False
     try:
         codec.encode(value)
     except codec.EncodingError:
@@ -112,16 +119,19 @@ def cut(text: str, limit: int) -> str:
 
 def fit(out: dict, limit: int, ran: bool) -> dict:
     """A service's answer within ``limit``, its own floats carried exactly (``decimals.admit``). One
-    that is too large, or outside the data model (which could never be committed), is refused, or,
-    if the operation had an effect (``ran``), cut: the caller must learn that it happened."""
-    if not representable(out):
+    that is too large, nested too deep, or outside the data model (neither could ever be committed), is
+    refused, or, if the operation had an effect (``ran``), cut: the caller must learn that it happened."""
+    deep = decimals.deeper(out, DEPTH)
+    if not deep and not representable(out):
         out = decimals.admit(out)
     n = size(out) if representable(out) else None
     if n is not None and n <= limit:
         return out
-    text = decimals.dumps(out, sort_keys=True) if n is not None else json.dumps(out, sort_keys=True)
     if ran and P.outcome(out) == "ok":
+        text = decimals.dumps(out, sort_keys=True, constants=True)
         return P.ok({"truncated": text[:limit // 2], "bytes": len(text)})
+    if deep:
+        return P.refused(f"result_too_deep: more than {DEPTH} levels")
     return P.refused(f"result_too_large: {n} bytes, at most {limit}" if n is not None else
                      "result_not_representable: NaN, an infinity, or text that is not Unicode")
 

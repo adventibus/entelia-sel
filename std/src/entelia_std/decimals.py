@@ -16,7 +16,10 @@ that looks like one arrives unchanged.
 **The boundaries.** ``loads`` reads JSON from outside (a model's answer, an MCP server's, a user's
 request, an exposed program's input); ``dumps`` writes it (a model's request, a tool's input, what a user
 is shown). ``of`` and ``plain`` do the same for Python values, at code that has no JSON text. In
-between, data is only moved and compared: by value, with ``normal``."""
+between, data is only moved and compared: by value, with ``normal``.
+
+A text nested more than ``NESTED`` deep is read by none of them: ``ValueError``, as for any other text
+that is no JSON. What may be *kept* is nested much less (``bounds.DEPTH``)."""
 
 from __future__ import annotations
 
@@ -29,8 +32,12 @@ from entelia.codec import INT_MAX, INT_MIN
 
 KEY = "$number"
 MAX_CHARS = 256  # of a number's text: a longer one is refused (ValueError)
+NESTED = 1000  # containers in each other in a JSON text from outside; a deeper one is refused (ValueError)
 NUMBER = re.compile(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?")
 LIKE = re.compile(r"\$+number")  # the keys that are escaped
+# in the text ``json.dumps`` writes of data; a quote that is part of a string has a ``\`` before it there
+CARRIED = re.compile(r'\{"\$number": "(' + re.sub(r"\((?!\?)", "(?:", NUMBER.pattern) + r')"\}')
+ESCAPED = re.compile(r'(?<!\\)"\$(\$+number": )')
 
 # An integer or a number carried by its text: for an initialization schema (the SDK's checker sees
 # the data, and its ``number`` is an integer there).
@@ -71,13 +78,38 @@ def _escaped(k: str) -> str:
     return "$" + k if LIKE.fullmatch(k) else k
 
 
-def _unescaped(k: str) -> str:
-    return k[1:] if k != KEY and LIKE.fullmatch(k) else k
+def deeper(v: Any, n: int) -> bool:
+    """``v`` has more than ``n`` containers in each other."""
+    level = [v]
+    for _ in range(n + 1):
+        level = [x for x in level if isinstance(x, (dict, list, tuple))]
+        if not level:
+            return False
+        level = [y for x in level for y in (x.values() if isinstance(x, dict) else x)]
+    return True
+
+
+class TooDeep(ValueError):
+    def __init__(self) -> None:
+        super().__init__(f"nested more than {NESTED} levels")
+
+
+class _Decoder(json.JSONDecoder):
+    """``decode`` and ``raw_decode`` of a text from outside (the first calls the second)."""
+
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        try:
+            v, end = super().raw_decode(s, idx)
+        except RecursionError:
+            raise TooDeep from None
+        if deeper(v, NESTED):
+            raise TooDeep
+        return v, end
 
 
 def _decoder(constant: Any) -> json.JSONDecoder:
-    return json.JSONDecoder(parse_float=_number, parse_int=_integer, parse_constant=constant,
-                            object_pairs_hook=lambda pairs: {_escaped(k): v for k, v in pairs})
+    return _Decoder(parse_float=_number, parse_int=_integer, parse_constant=constant,
+                    object_pairs_hook=lambda pairs: {_escaped(k): v for k, v in pairs})
 
 
 decoder, _with_constants = _decoder(_refused), _decoder(float)
@@ -90,24 +122,13 @@ def loads(text: str | bytes, constants: bool = False) -> Any:
     return (_with_constants if constants else decoder).decode(text if isinstance(text, str) else text.decode())
 
 
-def dumps(v: Any, sort_keys: bool = False, ensure_ascii: bool = True) -> str:
-    """The JSON text of data: numbers as they came, everything else as ``json.dumps`` writes it."""
-    text = json.dumps(v, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=False)
+def dumps(v: Any, sort_keys: bool = False, ensure_ascii: bool = True, constants: bool = False) -> str:
+    """The JSON text of data: numbers as they came, everything else as ``json.dumps`` writes it (its
+    keys sorted as the data has them). ``NaN`` and the infinities are ``ValueError``, unless ``constants``."""
+    text = json.dumps(v, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=constants)
     if KEY + '"' not in text:  # nothing carried and nothing escaped
         return text
-
-    def write(x: Any) -> str:
-        if is_number(x):
-            return x[KEY]
-        if isinstance(x, dict):
-            items = [(_unescaped(str(k)), w) for k, w in x.items()]
-            if sort_keys:
-                items.sort(key=lambda kv: kv[0])
-            return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=ensure_ascii)}: {write(w)}" for k, w in items) + "}"
-        if isinstance(x, (list, tuple)):
-            return "[" + ", ".join(map(write, x)) + "]"
-        return json.dumps(x, ensure_ascii=ensure_ascii, allow_nan=False)
-    return write(v)
+    return ESCAPED.sub(r'"\1', CARRIED.sub(lambda m: m[1] if len(m[1]) <= MAX_CHARS else m[0], text))
 
 
 # ---- Python values --------------------------------------------------------------------------------

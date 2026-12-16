@@ -582,6 +582,20 @@ A value outside the codec's data model (a lone surrogate, `NaN`) can never be co
 service's answer with one is refused `result_not_representable`, or cut to text if it took effect.
 Fractions are carried as §19 says.
 
+**Nesting.** The codec allows 100 containers in each other in a state or a message, and SEL puts a value
+from outside inside others: a model's tool input is nine levels down in the state of an Agent that asks
+the next inference. So a value from outside has at most 64 levels (`DEPTH`), and 36 are left for what is
+put around it. A JSON text of more than 1000 levels is not read at all (`decimals.NESTED`).
+
+| Nested more than 64 levels | What is said |
+|---|---|
+| a model's answer, with a tool input in it | refused `result_too_deep`; the turn ends with it |
+| an MCP tool's result | it ran: cut to text (`{truncated, bytes}`); of a `read` server: refused `result_too_deep` |
+| an MCP tool's schema | the tool is left out of the listing and named in `left_out`; the Agent tells the model |
+| a User API request | 400 `bad_request` |
+| a field of a user's settings | ignored, as any field that is not of its type |
+| **more than 1000** | a model's answer: `backend_error`; an MCP result: `uncertain` (it ran, and its answer cannot be read), at once; a User API request: 400 `bad_body` |
+
 Checked by `conformance` (`bounds`: `commit`, `state`, `reserved`, `content`, `result`) on every
 history, and by `test_commit_bounds.py` and `test_session_bounds.py`, which give each program more than
 it can hold and measure each commit.

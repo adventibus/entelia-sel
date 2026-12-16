@@ -237,6 +237,131 @@ def test_a_services_own_floats_are_carried_and_nan_is_refused():
     assert "done" in ran["ok"]["truncated"] and bounds.representable(ran)
 
 
+# ---- nesting -------------------------------------------------------------------------------------------
+
+FAR = 100_000  # deeper than Python's JSON reader goes
+DEEP = [codec.MAX_DEPTH - 1, codec.MAX_DEPTH, codec.MAX_DEPTH + 1, 900]
+
+
+def lists(n: int) -> str:
+    return "[" * n + "]" * n
+
+
+@pytest.mark.parametrize("text", ["[" * FAR, lists(FAR), '{"a":' * FAR, lists(decimals.NESTED + 1)])
+def test_json_nested_without_end_is_no_json_for_us(text):
+    """``ValueError``, never ``RecursionError``: whoever reads an outside text handles the one."""
+    for read in (decimals.loads, lambda t: decimals.loads(t, constants=True), lambda t: decimals.decoder.raw_decode(t)):
+        with pytest.raises(ValueError):
+            read(text)
+
+
+def test_what_is_read_can_be_written_at_any_depth():
+    n = decimals.NESTED - 2  # the object, and the number in it, are two more
+    text = "[" * n + '{"$$number": 0.50}' + "]" * n
+    assert decimals.dumps(decimals.loads(text)) == text
+    assert decimals.dumps({'x"$$number': {'{"$number": "1"}': ['"$$number": ', '{"$number": "5"}', "{", "$$number"]}}) \
+        == json.dumps({'x"$$number': {'{"$number": "1"}': ['"$$number": ', '{"$number": "5"}', "{", "$$number"]}})
+
+
+@pytest.mark.parametrize("answer", ["[" * FAR, lists(FAR), f'{{"choices": {lists(FAR)}}}', "[]", '{"choices": [5]}', "5",
+                                    chat("[" * FAR), chat(f'{{"x": {lists(FAR)}}}'), chat(f'{{"x": {lists(900)}')])
+def test_chat_completions_refuses_an_answer_it_cannot_read(answer):
+    with pytest.raises(BackendError):
+        ChatCompletions({}, {"endpoint": Http(answer).url}).infer("m", REQUEST)
+
+
+@pytest.mark.parametrize("chunk", ["[" * FAR, f'{{"choices": {lists(FAR)}}}', "[]", "5", '{"choices": [5]}', '{"choices": [{"delta": {"tool_calls": [5]}}]}',
+                                   '{"choices": [{"delta": {"tool_calls": [{"index": 0.5, "function": {"arguments": "{}"}}]}}]}',
+                                   '{"choices": [{"delta": {"tool_calls": [{"id": "c", "function": {"name": "n", "arguments": "@deep"}}]}}]}'])
+def test_chat_completions_refuses_a_stream_it_cannot_read(chunk):
+    srv = Http(f"data: {chunk.replace('@deep', '[' * FAR)}\n\ndata: [DONE]\n\n", kind="text/event-stream")
+    with pytest.raises(BackendError):
+        ChatCompletions({}, {"endpoint": srv.url}).infer_stream("m", REQUEST, lambda t: None)
+
+
+@pytest.mark.parametrize("answer", ["[" * FAR, lists(FAR), f'{{"content": [{{"type": "tool_use", "id": "c", "name": "n", "input": {{"x": {lists(FAR)}}}}}]}}'])
+def test_claude_refuses_an_answer_it_cannot_read(answer):
+    pytest.importorskip("anthropic")
+    from entelia_model.claude import ClaudeBackend
+    with pytest.raises(BackendError):
+        ClaudeBackend({}, {"endpoint": Http(answer).url, "secret": "k"}).infer("m", REQUEST)
+
+
+def wrapped(x: Any) -> list[Any]:
+    """The deepest places SEL puts a value of a service's answer in: a state (``{type, state}``) that
+    holds a call with the whole conversation in it."""
+    call = {"id": "c", "name": "n", "input": x}
+    infer = {"op": "infer", "messages": [{"role": "assistant", "calls": [call]}], "tools": [{"input_schema": x}]}
+    return [{"type": "t", "state": {"calls": [{"req": infer}]}}, {"type": "t", "state": {"events": [{"calls": [call]}]}}]
+
+
+def test_a_value_within_the_bound_can_be_committed_wherever_it_is_put():
+    at = decimals.loads("[" * (bounds.DEPTH - 1) + "0.5" + "]" * (bounds.DEPTH - 1))
+    assert bounds.representable(at) and not bounds.representable([at])
+    for v in wrapped(at):
+        codec.encode(v)
+        codec.encode([[[[[[[[v]]]]]]]])  # with room to spare
+
+
+@pytest.mark.parametrize("n", [bounds.DEPTH - 1, *DEEP])
+def test_an_answer_nested_too_deep_is_refused_or_cut(n):
+    """Its ``ok`` is one level more. One that took effect is told, as text."""
+    out = P.ok(decimals.loads(lists(n)))
+    if n < bounds.DEPTH:
+        assert bounds.fit(out, 5000, ran=True) == bounds.fit(out, 5000, ran=False) == out
+        return
+    assert bounds.fit(out, 5000, ran=False) == P.refused(f"result_too_deep: more than {bounds.DEPTH} levels")
+    ran = bounds.fit(out, 5000, ran=True)
+    assert ran["ok"]["truncated"].startswith('{"ok": [[[[') and bounds.representable(ran)
+    odd = bounds.fit(P.ok([out, {"at": decimals.loads("[0.50]")}, float("nan")]), 9000, ran=True)
+    assert '{"at": [0.50]}' in odd["ok"]["truncated"]  # plain numbers in the text too
+
+
+@pytest.mark.parametrize("n", [*DEEP, FAR])
+def test_an_exposed_programs_input_nested_too_deep_is_no_input(n):
+    from entelia_std.base import json_input
+    assert json_input(f'{{"op": "x", "v": {lists(n)}}}'.encode()) is None
+    assert json_input(f'{{"op": "x", "v": {lists(bounds.DEPTH - 1)}}}'.encode()) is not None
+    assert U.user_settings({"overrides": {"v": {"type": "array"}}}, P.ok({"text": f'{{"v": {lists(n)}}}'})) == {}
+
+
+def test_a_stdio_mcp_answer_nested_too_deep(tmp_path, credential):
+    """Told at once, not after the timeout; a tool whose schema cannot be kept is left out by name."""
+    from entelia_mcp.backend import Uncertain
+    runtime.configure({"mcp_servers": {"d": {"command": [sys.executable, str(HERE / "number_mcp_server.py"), str(tmp_path)]}},
+                       "mcp_timeout_s": 60})
+    s, mcp = McpState(server="d"), Mcp()
+    call = {"op": "invoke", "operation": "scale", "cred": "c"}
+    for n in (3, *DEEP):
+        out = bounds.fit(mcp.invoke(s, job({**call, "input": {"nested": n}})), 5000, ran=True)
+        assert bounds.representable(out) and ("truncated" in out["ok"]) == (n > 3)
+    with pytest.raises(Uncertain):  # it ran, and its answer cannot be read
+        mcp.invoke(s, job({**call, "input": {"nested": FAR}}))
+    for n in (bounds.DEPTH - 4, bounds.DEPTH - 3, *DEEP):
+        (tmp_path / "mcp-schema").write_text(str(n))
+        out = mcp.invoke(s, job({"op": "list"}))
+        assert bounds.fit(out, 5000, ran=True) == out
+        kept = n == bounds.DEPTH - 4
+        assert [t["name"] for t in out["ok"]["tools"]] == (["scale", "deep"] if kept else ["scale"])
+        assert out["ok"].get("left_out", {}) == ({} if kept else {"deep": f"nested more than {bounds.DEPTH} levels"})
+
+
+@pytest.mark.parametrize("kind", ["application/json", "text/event-stream"])
+def test_an_http_mcp_answer_nested_too_deep(kind):
+    from entelia_mcp.backend import Uncertain
+    wrap = (lambda t: f"data: {t}\n\n") if kind == "text/event-stream" else (lambda t: t)
+    opened = wrap('{"jsonrpc": "2.0", "id": @id, "result": {"protocolVersion": "2025-06-18"}}')
+    ask = [{"method": "tools/call", "params": {"name": "scale", "arguments": {}}}]
+    for n in DEEP:
+        srv = Http(opened, "", wrap(f'{{"jsonrpc": "2.0", "id": @id, "result": {{"structuredContent": {lists(n)}}}}}'), kind=kind)
+        [r] = HttpClient({}, {"url": srv.url}).session("n", ask, None)
+        assert json.dumps(r["result"]["structuredContent"]) == lists(n)
+    for bad in (lists(FAR), "[" * FAR, f'{{"id": {lists(900)}}}', f'{{"id": @id, "result": {lists(FAR)}}}'):
+        srv = Http(opened, "", wrap(bad), kind=kind)
+        with pytest.raises(Uncertain):
+            HttpClient({}, {"url": srv.url}).session("n", ask, None)
+
+
 # ---- the Agent ------------------------------------------------------------------------------------------
 
 TOOL = {"name": "scale", "input_schema": decimals.loads(
@@ -293,6 +418,22 @@ def test_a_digest_without_such_numbers_is_what_it_was():
     req = {"op": "run", "argv": ["wc", "1"], "n": 3}
     assert harness.effect_digest("sandbox", req) == harness.digest(json.dumps(["sandbox", req], sort_keys=True))
     assert U.digest({"op": "open", "seq": 4}) == U.digest({"seq": 4, "op": "open", "key": "k"})
+
+
+@pytest.mark.parametrize("out, said", [
+    (P.ok({"tools": [TOOL], "left_out": {"deep": "nested more than 64 levels", "a\nb": "not representable"}}),
+     "- mcp: a tool (not representable), deep (nested more than 64 levels)"),
+    (P.refused("server_error"), "- mcp: server_error"), (P.UNCERTAIN, "- mcp: uncertain"),
+    (P.ok({"truncated": "[", "bytes": 9}), "- mcp: too large"), (P.ok({"tools": [TOOL]}), None)])
+def test_tools_that_could_not_be_listed_are_said_to_the_model(out, said):
+    requests: list[dict] = []
+    sim = make(lambda r: (requests.append(r), result("ok"))[1], skills="")
+    sim.answer["mcp"] = service(lambda r: out)
+    sim.settle()
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    told = requests[-1]["system"].partition("Tools that could not be had (say so if the task needs one):\n")[2]
+    assert told == (said or "")
 
 
 def test_an_approval_shows_the_plain_number():
@@ -424,3 +565,40 @@ def test_fractions_through_a_deployment_and_a_worker_killed_during_the_call(depl
     refused = {"refused": "uncertain_not_repeated"}
     assert json.loads(ok["text"]) == [{"uncertain": harness.UNCERTAIN_NOTE}, refused, refused], ok
     assert len(log.read_text().splitlines()) == 2
+
+
+@pytest.mark.mcp("numbers")
+@pytest.mark.definition(lambda doc: None, {"model": "scaling"})
+def test_values_nested_too_deep_through_a_deployment(deployment):
+    """A tool's input from the model, an answer and a schema from the MCP server, at each depth around
+    the codec's limit: the turn ends saying so, or the call is told cut, and the conversation goes on.
+    (The fixture checks that no commit failed and that the histories conform.)"""
+    d = deployment
+    sid = d.session(ALICE)
+    n_turn = iter(range(1, 1000))
+
+    def say(sid: str, text: str) -> str:
+        key = f"t{next(n_turn)}"
+        d.post(ALICE, sid, key, {"text": text})
+        return d.done(ALICE, sid, key)["result"]["ok"]["text"]
+
+    log = d.dir / "numbers.log"
+    for n in (bounds.DEPTH - 3, *DEEP):  # the model's answer has four levels around the input
+        assert say(sid, f"deep {n}") == f"the model failed: refused (result_too_deep: more than {bounds.DEPTH} levels)"
+        assert not log.exists()
+    assert '"scaled"' in say(sid, f"deep {bounds.DEPTH - 4}") and len(log.read_text().splitlines()) == 1
+
+    for n in (bounds.DEPTH - 1, *DEEP):  # the answer has two
+        assert "truncated" in json.loads(say(sid, f'scale {{"nested": {n}}}'))[0]["ok"]
+    assert json.loads(say(sid, f'scale {{"nested": {bounds.DEPTH - 2}}}')) == [P.ok({"content": [], "structured": json.loads(lists(bounds.DEPTH - 2))})]
+    assert "uncertain" in say(sid, f'scale {{"nested": {FAR}}}')  # it ran, and what it said cannot be read
+    assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')
+
+    for n in (bounds.DEPTH - 4, *DEEP):
+        (d.dir / "mcp-schema").write_text(str(n))
+        sid = d.session(ALICE)
+        names, told = json.loads(say(sid, "tools"))
+        kept = n == bounds.DEPTH - 4
+        assert "mcp__scale" in names and ("mcp__deep" in names) == kept
+        assert (f"mcp: deep (nested more than {bounds.DEPTH} levels)" in told) != kept
+        assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')

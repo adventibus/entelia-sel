@@ -5,7 +5,6 @@ Worker's (``targets.connection``); the model and options are the executor's."""
 from __future__ import annotations
 
 import http.client
-import json
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -15,6 +14,8 @@ from entelia_std import decimals, runtime
 
 from .targets import BackendError
 
+# what reading an answer of another shape raises, or one that is no JSON or nested without end
+UNREADABLE = (KeyError, IndexError, TypeError, AttributeError, ValueError)
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
 
@@ -93,7 +94,7 @@ class ChatCompletions:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
-            chunk = json.loads(line[5:])
+            chunk = decimals.loads(line[5:], constants=True)
             if isinstance(chunk.get("error"), dict):  # an error sent in the stream (after a 200)
                 raise BackendError(f"the backend failed in the stream: {str(chunk['error'].get('message'))[:300]}")
             choice = (chunk.get("choices") or [{}])[0]
@@ -136,8 +137,8 @@ class ChatCompletions:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
                 try:
-                    answer = json.loads(r.read()) if on_delta is None else self._assembled(r, on_delta)
-                except ValueError as e:
+                    answer = decimals.loads(r.read(), constants=True) if on_delta is None else self._assembled(r, on_delta)
+                except UNREADABLE as e:
                     raise BackendError(f"the response is not an inference result: {e}") from None
         except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
             if e.code in runtime.TRANSIENT_STATUS:
@@ -158,6 +159,6 @@ class ChatCompletions:
             text = msg.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError("not a text")
-        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
+        except UNREADABLE as e:
             raise BackendError(f"the response is not an inference result: {e}") from None
         return result(text, calls, STOPS.get(choice.get("finish_reason")))

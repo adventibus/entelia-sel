@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import json
 import queue
 import subprocess
 import threading
@@ -25,6 +26,12 @@ from .backend import Uncertain
 
 PROTOCOL = "2025-06-18"
 BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+
+def answers(m: Any, id_: int) -> bool:
+    """``m`` is the message that answers request ``id_`` (``1.0`` is ``1``)."""
+    v = m.get("id") if isinstance(m, dict) else None
+    return (decimals.normal(v) if decimals.is_number(v) else v) == id_
 
 
 class _Process:
@@ -172,8 +179,10 @@ class StdioClient:
                 return {"error": {"message": "the server closed", "lost": True}}
             try:
                 m = decimals.loads(line, constants=True)
-            except ValueError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if isinstance(m, dict) and decimals.normal(m.get("id")) == id_:
+            except ValueError as e:  # a message, but none we can read: perhaps the answer
+                return {"error": {"message": f"an unreadable message: {e}", "lost": True}}
+            if answers(m, id_):
                 return m
         return {"error": {"message": "no response", "lost": True}}

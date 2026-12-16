@@ -614,7 +614,7 @@ class Gateway:
                     return self._reply(413, {"error": "too_large", "max_body_bytes": gateway.max_body})
                 try:
                     body = decimals.loads(self.rfile.read(n) or b"{}")
-                except (ValueError, RecursionError):
+                except ValueError:
                     body = None
                 auth = self.headers.get("Authorization", "")
                 bearer = auth[7:] if auth.startswith("Bearer ") else None

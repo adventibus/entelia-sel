@@ -40,7 +40,7 @@ import httpx
 from entelia_std import decimals
 
 from .backend import Uncertain
-from .client import PROTOCOL
+from .client import PROTOCOL, answers
 
 
 def _sse_messages(text: str) -> list[dict]:
@@ -63,7 +63,7 @@ def _answer(r: httpx.Response, id_: int) -> dict | None:
         messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [decimals.loads(r.content, constants=True)]
     except ValueError:
         return None
-    return next((m for m in messages if isinstance(m, dict) and decimals.normal(m.get("id")) == id_), None)
+    return next((m for m in messages if answers(m, id_)), None)
 
 
 class _Session:

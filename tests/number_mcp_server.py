@@ -2,7 +2,8 @@
 as text: what it was sent, and what it answers, is never turned into a float.
 
 Usage: ``number_mcp_server.py <dir>``. Every ``tools/call`` is appended to ``<dir>/numbers.log`` as it came.
-A call waits while ``<dir>/mcp-hold`` exists."""
+A call waits while ``<dir>/mcp-hold`` exists. A call with ``nested: n`` is answered with ``n`` lists in each
+other; while ``<dir>/mcp-schema`` holds a number, one more tool is listed, with a schema nested so deep."""
 
 import json
 import os
@@ -17,6 +18,13 @@ TOOLS = """{"tools": [{"name": "scale", "description": "Scales.", "inputSchema":
 TEXT = '{"content": [{"type": "text", "text": "scaled by 0.30"}], "structuredContent": {"scaled": 0.30, "odd": NaN}}'
 STRUCTURED = '{"content": [], "structuredContent": {"scaled": 0.30, "large": 1e400, "$number": "7"}}'
 
+
+
+def nested_schema(n: int) -> str:
+    """A schema ``n`` containers deep: its own object, ``properties``, then lists under a ``default``."""
+    return '{"type": "object", "properties": {"x": {"default": ' + "[" * (n - 3) + "]" * (n - 3) + "}}}"
+
+
 for line in sys.stdin:
     m = json.loads(line, parse_float=str)
     if "id" not in m:
@@ -25,10 +33,17 @@ for line in sys.stdin:
         result = '{"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "numbers", "version": "0"}}'
     elif m["method"] == "tools/list":
         result = TOOLS
+        if os.path.exists(path := os.path.join(DIR, "mcp-schema")):
+            with open(path) as f:
+                schema = nested_schema(int(f.read()))
+            result = TOOLS[:-2] + f', {{"name": "deep", "description": "Deep.", "inputSchema": {schema}}}]}}'
     else:
         with open(os.path.join(DIR, "numbers.log"), "a") as f:
             f.write(line)
         while os.path.exists(os.path.join(DIR, "mcp-hold")):
             time.sleep(0.05)
-        result = TEXT if m["params"]["arguments"].get("say") == "text" else STRUCTURED
+        asked = m["params"]["arguments"]
+        n = asked.get("nested", 0)
+        result = f'{{"content": [], "structuredContent": {"[" * n + "]" * n}}}' if n else \
+            TEXT if asked.get("say") == "text" else STRUCTURED
     print(f'{{"jsonrpc": "2.0", "id": {m["id"]}, "result": {result}}}', flush=True)

@@ -346,7 +346,7 @@ def user_settings(target: dict, out: Any) -> dict:
         return {}
     try:
         doc = decimals.loads(text)
-    except (ValueError, RecursionError):
+    except ValueError:
         return {}
     allowed = target.get("overrides") or {}
     return {k: v for k, v in doc.items() if k in allowed and is_json_type(v, allowed[k].get("type")) and bounds.representable(v)} \

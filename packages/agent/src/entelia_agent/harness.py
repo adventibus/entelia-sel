@@ -266,6 +266,12 @@ def catalog(s: Any) -> dict[str, dict]:
     return out
 
 
+def unlisted(s: Any) -> list[str]:
+    """The MCP services whose tools, or some of them, could not be listed, with why."""
+    return [f"- {step.removeprefix('mcp:')}: {b['why']}" for step, b in sorted(s.boot.items())
+            if step.startswith("mcp:") and b.get("why")]
+
+
 def schema(v: Any) -> dict:
     return v if isinstance(v, dict) and v.get("type") == "object" else {"type": "object"}
 
@@ -375,6 +381,8 @@ def request(s: Any) -> dict:
         if more:
             lines.append(f"- … and {more} more: find them with {SKILL_SEARCH}")
         system += "\n\nSkills (load one with skill__load before following it):\n" + "\n".join(lines)
+    if lines := unlisted(s):
+        system += "\n\nTools that could not be had (say so if the task needs one):\n" + "\n".join(lines)
     return {"op": "infer", "system": system, "messages": messages,
             "tools": [{"name": k, "description": t["description"], "input_schema": t["input_schema"]}
                       for k, t in sorted(tools.items())]}

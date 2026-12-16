@@ -60,7 +60,7 @@ the SEL fields (`ctr`, `calls`, `work`, `member`, `answers`, `strays`), and per 
 | Subgraph | Fields |
 |---|---|
 | Environment | `member` (SEL5.4), `ready` steps: which required ends are held |
-| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
+| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`; `why`: the tools of `mcp:<svc>` that could not be listed, said in the Model's instructions), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
 | Conversation | `inbox` `[{id, via, key, req, st}]` (keyed), `turn` `{msg, seq, calls, stopped, end}` or none, `closing`, `closer` |
 | Context | `events` `[{seq, kind, …, arch}]` (keyed by `seq`, the recent window), `next_seq`, `summary`, `summary_through`, `archived_through`, `compact_failed` |
 | Reasoning | the outstanding inference is a `calls` entry of purpose `reasoning.infer` |
