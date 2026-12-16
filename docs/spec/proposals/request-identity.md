@@ -1,11 +1,15 @@
 # Proposal: one request identity, `(session, seq)` (SEL-02)
 
-**Status:** revision 4, 2026-12-16. Nothing here is built yet.
+**Status:** revision 5, 2026-12-16. Nothing here is built yet.
 - The identity `(SessionIdentity, Sequence)` was approved on 2026-12-16, under six conditions.
 - The lane construction was approved in principle on 2026-12-16, under eight required revisions.
   Revision 3 made them; §10 maps each one to where it is handled.
 - Revision 3 was approved in principle on 2026-12-16, with four corrections before SEL-02 is built
   and one for SEL-04. Revision 4 makes them (§11).
+- Revision 4's lane construction and R0–R8, R10 were approved on 2026-12-16. Revision 5 corrects R9
+  (§12): every control request is its own request, control entries count toward the session's
+  limits with a headroom that work cannot use, and the fixtures follow the control-lane limit and
+  explicit delegation.
 - Checked against Formal 0.1.2, `entelia-formal` `v0.1.2` (`a2ff65c`; same Lean as `6ff47db` but two doc comments) (SEL7.3 I0–I4, SEL-16,
   `ResultsGrounded`; `UserExecutor.RecordMonotone`, `retired`, `acknowledged`, `acknowledges`).
 - It needs Engine E-09, generation-fenced inputs (§5). E-09 is generic and knows nothing of SEL.
@@ -140,42 +144,58 @@ ops, scopes (`session:lane_close`, `session:close`), API routes and checker rule
 - I4 also wants the entry present at the end of the commit that adds the delegation, and it is:
   the entry is `accepted`, so no release in that commit can remove it (R4).
 
-**R9. Limits.** They bound new work only. Each is checked at intake; a refusal counts and changes
-nothing else.
+**R9. Limits.** Each is checked at intake. A refusal counts and changes nothing else.
 
-| Limit | Default | Scope |
+| Limit | Default | Applies to |
 |---|---|---|
-| open work lanes per owner | 16 | owner |
-| work lanes per session, open or closed and not yet dropped | 64 | session |
-| work entries per session | 4 096 | session |
-| work entry bytes per session (request and result) | 64 MiB | session |
+| open work lanes per owner | 16 | work reserves |
+| work lanes per session, open or closed and not yet dropped | 64 | work reserves |
+| open control lanes per owner; closed ones not yet dropped | 1; 4 | control reserves |
+| entries per session, work and control | 4 096 | all requests; work stops at 4 096 − 256 |
+| entry bytes per session (request and result), work and control | 64 MiB | all requests; work stops at 64 MiB − 1 MiB |
 | one request body | 1 MiB | gateway (as today) |
 
-The defaults are provisional (kept on 2026-12-16), to be set by the F.6 measurements.
+The defaults are provisional (kept on 2026-12-16), to be set by the F.6 measurements. They are
+deployment settings (`session_limits` in the runtime configuration), so that tests use small ones.
 
-**What a limit never blocks.** Reaching a limit must not stop the user from approving, stopping,
-ending or reclaiming, and must not touch anything already accepted:
-- **Reclamation needs no lane and no quota.** `release` and `lane_close` name an existing lane;
-  the transitions that drop finished lanes (R5) and end the session run whatever the counts. None of
-  them is counted.
-- **Control requests** — `respond` (an approval or a prompt's answer), `stop`, `close`
-  (a conversation) and `end` — are numbered requests like any other, but go through a **control
-  lane**: `reserve {lane, at, kind: control}`. Each owner may hold one open control lane, beyond the
-  work-lane limits; it takes only control requests, and none of them counts toward the work limits.
-  Control entries are bounded without a quota: a control request whose target (the prompt, the
-  conversation, the session) already has a control entry not yet released is answered as that
-  entry (a retry), so the control entries are at most the session's prompts and conversations,
-  plus one. A lost control lane is closed (`lane_close`) and replaced; closed control lanes count
-  only toward a cap of 4 per owner, which a release of their settled entries frees.
+**Every request is its own request.** A control request (`respond`, `stop`, `close {conversation}`,
+`end`) is a numbered request like any other: its `seq` is its identity, R2–R4 decide retries and
+conflicts by `seq` alone, and Allow and the delegations authorize it by its own operation. Two
+control requests with different `seq`s are two requests, whatever their targets. Each makes its
+own entry, and its result says what it did: for example `already_stopped`, `already_answered`, or
+`unknown_prompt` for a prompt that does not exist (any longer, e.g. after a restore). No request is
+ever answered as another one.
+
+**No target bypasses a limit.** A control entry counts toward the session's entries and bytes like
+a work entry, whether its target exists or not. What keeps control possible is headroom, not
+exemption: work requests are refused at 256 entries and 1 MiB below the session's limits, so that
+room is left for control requests only. A control request that names a nonexistent or arbitrary
+target, like any other, can use that room up. Then it is freed by releasing settled entries, and a
+release is never refused for a limit.
+
+**What a limit never blocks:**
+- **Reclamation.** `release` and `lane_close` name an existing lane, and the transitions that drop
+  finished lanes (R5) run whatever the counts. None of them is counted or refused for a limit.
+  Control entries settle by the SEL executors' own commits, with no external effect, so a full
+  session can always free room by releasing.
+- **Getting a lane for control.** Each owner may hold one open control lane, which takes only
+  control requests, beyond the work-lane limits. A lost control lane is closed (`lane_close`) and
+  replaced; closed control lanes count only toward a cap of 4 per owner, which a release of their
+  settled entries frees (R5 then drops them).
+- **Ending.** `end` is admitted whatever the counts, once per session: an `end` after an admitted
+  one is answered by R2–R4 if it is the same `seq`, and refused (`already_ending`) otherwise.
 - **Accepted requests keep their responsibilities.** A refusal never removes, changes or releases
   an entry, a conflict mark or a lane. An entry taken before a limit was reached settles as usual.
-- Once `end` is admitted, reserve (of either kind) and every request except control requests are
-  refused. `release` and `lane_close` remain, so that the session can drain and end
-  (`session_over`).
+
+**During termination.** Once `end` is admitted, work-lane reserves and new work are refused, and
+so are `stop` and `close {conversation}`: the `end` transition closes every open conversation
+itself (`close_on_end`), so they have nothing left to do. Control-lane reserves, `respond`,
+`release` and `lane_close` remain, so that pending prompts can still be answered and the session
+can drain and end (`session_over`).
 
 The assumption under "never blocks": control requests settle by commits of SEL executors (the
 Agent, Interaction, `U` itself), with no external effect, so they settle whenever those executors'
-Workers run. A control lane cannot be exhausted by work, and work cannot be exhausted by control.
+Workers run. Work cannot exhaust control: its own limits stop it below the session's limits.
 
 **R10. Lane close: fencing a lane without taking it over.**
 - `lane_close {lane}` sets `open := false`.
@@ -390,6 +410,9 @@ The three classes live in separate files and are counted separately.
 | **Construction acceptance** | `tests/test_request_identity.py` | revision 3 built correctly: lanes, R1–R10, the gateway, restore and E-09, restart | `LANES` until built, then none |
 | **Contract conformance** | `tests/test_contract_regressions.py` | Formal contract violations found by the implementation **and** by the checker, independently: SEL-01 (T0) and SEL-02/ACK (I0, `ResultsGrounded`) | defect markers |
 
+- **Fixtures follow the rules they are not testing.** An owner never holds two open control lanes
+  at once; a user other than the principal acts in the session only through a delegation the
+  principal granted in an earlier commit (R7, R8), naming the scopes used.
 - **Fixtures.** Each test's Allow grants exactly what its case needs: a test of a refusal for
   authorization has a fixture that would admit the same input from an authorized principal, so the
   refusal is shown to come from authorization and not from a missing scope elsewhere.
@@ -407,7 +430,7 @@ The three classes live in separate files and are counted separately.
 | Identity | retry; conflict; the same `key` on two numbers is two requests; 100 retries make one entry; numeric order past 9 |
 | Reserve | repeated → the same lane; stale `at` → refused; a delayed reserve after its lane was finished and dropped makes no lane; another's id |
 | Lanes | an unknown lane, another's lane, a number outside the lane; a closed lane refuses a late request; the limits of R9, per owner and per session, including bytes |
-| Limits never block control or reclamation | at every work limit: an approval, a Stop, a conversation close and `end` go through the control lane; release, `lane_close` and the drop of finished lanes still run; entries accepted before the limit settle and keep their results; a control request for a target that already has one is a retry |
+| Limits never block control or reclamation | at every work limit: an approval, a Stop, a conversation close and `end` go through the control lane; release, `lane_close` and the drop of finished lanes still run; entries accepted before the limit settle and keep their results; two control requests for one target under two `seq`s are two entries, each with its own result; control requests for nonexistent targets count and are stopped at the session limit, and a release frees room; `end` passes at every limit; after `end`, a control lane can still be reserved |
 | Names | `lane_close` fences the lane and closes no conversation; `close {conversation}` closes the conversation and fences no lane |
 | Release | by a stranger; by a delegate on another's lane; by a delegate without the `release` scope; past `to`; over an entry not `done` in the view; a reply and its release in one commit (refused); repeated; one lane's release leaves the same user's other lane alone |
 | Recovery | 16 lost lanes: `lane_close` and release free the limit without using any lane |
@@ -466,3 +489,12 @@ correspondence. It is not a refinement proof: the checker and the tests stand in
 | limits never prevent approvals, Stop, session end or reclamation; accepted requests keep their responsibilities | R9 (control lanes, what a limit never blocks) |
 | test authorization fixtures; checker tests identify the intended violation | §7 tags, §8 fixtures and tags |
 | SEL-04: external-effect identity across restore | §5: a surviving channel with a rolled-back key counter can reuse a channel/key pair; no cross-generation deduplication claimed; live restore stays restricted |
+
+## 12. The corrections of revision 4's approval (2026-12-16)
+
+| Correction | Where |
+|---|---|
+| no request treated as a retry of another because their targets match; operation, payload, authorization and identity stay per request | R9 "Every request is its own request" |
+| nonexistent or arbitrary control targets do not bypass the limits; control and recovery stay possible during termination | R9 "No target bypasses a limit", "What a limit never blocks", "During termination" |
+| the fixture with a second open control lane; the fixtures where bob acts in alice's session without her delegation | §8 fixture rules; `tests/test_request_identity.py` |
+

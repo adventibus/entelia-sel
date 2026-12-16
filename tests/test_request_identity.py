@@ -23,15 +23,17 @@ LANES = pytest.mark.xfail(strict=True, reason="construction: lanes are not built
 LANE, OTHER, CTRL = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "c" * 32
 WORK = ["session:task", "session:reserve", "session:release", "session:lane_close"]
 CONTROL = ["session:respond", "session:stop", "session:close", "session:end"]
+DELEGATING = ["session:delegate", "delegate-to:bob"]
 
 
 @pytest.fixture
 def worker(tmp_path):
-    """alice is the principal; bob, a user of the same deployment, holds the same scopes, so a refusal
-    of bob's input comes from ownership (R4, R10), not from Allow."""
+    """alice is the principal; bob, a user of the same deployment, is allowed the same actions. He
+    acts in alice's session only through a delegation she grants in an earlier commit (R7, R8), so a
+    refusal of a delegated bob's input comes from ownership (R4, R10), not from authorization."""
     (tmp_path / "key").write_text("k")
     runtime.configure({"assertion_key_file": str(tmp_path / "key"),
-                       "policy": {"allow": {"alice": WORK + CONTROL, "bob": WORK + CONTROL}}})
+                       "policy": {"allow": {"alice": WORK + CONTROL + DELEGATING, "bob": WORK + CONTROL}}})
     yield
     runtime.configure({})
 
@@ -69,6 +71,13 @@ def release(below: int, lane: str = LANE, who: str = "alice") -> bytes:
 
 def session() -> SessionState:
     return SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
+
+
+def delegated(s: SessionState, seq: int = 0, scope=("reserve", "release", "lane_close", "task")) -> SessionState:
+    """alice delegates ``scope`` to bob with request ``seq`` on her work lane; bob may use it from
+    the next commit on (R8: a delegation authorizes nothing in the commit that adds it)."""
+    s, _ = settle_user(UserSession(), s, [ask(seq, "d", op="delegate", to="bob", scope=list(scope))])
+    return s
 
 
 def with_lanes() -> SessionState:
@@ -152,8 +161,9 @@ def test_a_release_is_recorded_as_the_acknowledgement_of_who_released(worker):
 
 
 def test_a_release_by_someone_else_retires_nothing(worker):
-    """Guard (R4): bob holds the release scope but owns no lane of alice's and is not the principal."""
-    s, _ = settle_user(UserSession(), with_lanes(), [answer(1024)])
+    """Guard (R4, R7): bob, delegated the release scope, owns no lane of alice's and is not the
+    principal."""
+    s, _ = settle_user(UserSession(), delegated(with_lanes(), scope=("release",)), [answer(1024)])
     s, _ = settle_user(UserSession(), s, [release(1025, lane=CTRL, who="bob")])
     assert len(by_seq(s, 1024)) == 1
 
@@ -169,8 +179,11 @@ def test_a_retired_request_is_never_admitted_again(worker):
 
 @LANES
 def test_one_lanes_release_leaves_the_same_users_other_lane_alone(worker):
-    s, _ = settle_user(UserSession(), with_lanes(), [reserve(OTHER, at=2048, kind="control")])
-    s, _ = settle_user(UserSession(), s, [answer(1024), ask(2048, "b", lane=OTHER, op="respond", prompt="p")])
+    """alice answers on her control lane, closes it (one open control lane per owner, R9), reserves
+    another and answers there; releasing the first lane removes only its entry."""
+    s, _ = settle_user(UserSession(), with_lanes(), [answer(1024), lane_close(CTRL)])
+    s, _ = settle_user(UserSession(), s, [reserve(OTHER, at=2048, kind="control")])
+    s, _ = settle_user(UserSession(), s, [ask(2048, "b", lane=OTHER, op="respond", prompt="p")])
     s, _ = settle_user(UserSession(), s, [release(1025, lane=CTRL)])
     assert by_seq(s, 1024) == [] and len(by_seq(s, 2048)) == 1 and lane_of(s, OTHER).get("low") == 2048
 
@@ -186,7 +199,7 @@ def test_a_release_past_the_lane_or_over_an_unsettled_entry_changes_nothing(work
 
 @LANES
 def test_a_repeated_reserve_returns_the_same_lane_and_another_users_id_is_refused(worker):
-    s, _ = settle_user(UserSession(), session(), [reserve()])
+    s = delegated(settle_user(UserSession(), session(), [reserve()])[0])
     s, _ = settle_user(UserSession(), s, [reserve(), reserve(who="bob", at=1024)])
     assert lane_of(s).get("owner") == "alice" and lane_of(s).get("to", 0) - lane_of(s).get("from", 0) == 1024
     assert len(lanes(s)) == 1 and next_seq(s) == 1024
@@ -194,7 +207,7 @@ def test_a_repeated_reserve_returns_the_same_lane_and_another_users_id_is_refuse
 
 @LANES
 def test_a_number_outside_the_requesters_lane_is_refused(worker):
-    s, _ = settle_user(UserSession(), with_lanes(), [reserve(OTHER, who="bob", at=2048)])
+    s, _ = settle_user(UserSession(), delegated(with_lanes()), [reserve(OTHER, who="bob", at=2048)])
     s, _ = settle_user(UserSession(), s, [ask(5000, "far"), ask(2048, "bobs", who="alice")])
     assert by_seq(s, 5000) == [] and by_seq(s, 2048) == [] and lane_of(s, OTHER).get("from") == 2048
 
@@ -288,12 +301,57 @@ def test_at_the_work_lane_limit_control_and_reclamation_still_go_through(worker)
 
 
 @LANES
-def test_a_control_request_for_a_target_with_an_entry_is_a_retry(worker):
-    """R9: control entries are bounded by their targets: a second Stop of one conversation, under a
-    new seq, makes no second entry."""
+def test_two_control_requests_for_one_target_are_two_requests(worker):
+    """R9: a second Stop of one conversation under a new seq is its own request, with its own entry
+    and result; neither is answered as the other."""
     s, _ = settle_user(UserSession(), with_lanes(), [ask(1024, "s1", lane=CTRL, op="stop", conversation="c"),
                                                     ask(1025, "s2", lane=CTRL, op="stop", conversation="c")])
-    assert len(by_seq(s, 1024)) == 1 and by_seq(s, 1025) == []
+    first, second = by_seq(s, 1024), by_seq(s, 1025)
+    assert len(first) == 1 and len(second) == 1 and first[0] is not second[0]
+    assert first[0].get("key") == "s1" and second[0].get("key") == "s2"
+
+
+@LANES
+def test_bob_acts_in_alices_session_only_through_her_delegation(worker):
+    """R7: bob's reserve in alice's session is refused until she delegates it; after, it is granted."""
+    s, _ = settle_user(UserSession(), with_lanes(), [reserve(OTHER, who="bob", at=2048)])
+    assert lane_of(s, OTHER) == {}
+    s, _ = settle_user(UserSession(), delegated(s), [reserve(OTHER, who="bob", at=2048)])
+    assert lane_of(s, OTHER).get("owner") == "bob"
+
+
+@LANES
+def test_control_counts_toward_the_session_limit_with_headroom_work_cannot_use(worker):
+    """R9 with ``entries = 8``: work stops at 6, control requests (here to prompts that do not exist)
+    count and stop at 8, ``end`` passes at the limit, and a release frees room for control again.
+    Nothing accepted is removed by a refusal."""
+    runtime.configure({**runtime.config(), "session_limits": {"entries": 8, "control_headroom": 2}})
+    s = with_lanes()
+    s, _ = settle_user(UserSession(), s, [ask(n, f"t{n}", text="work") for n in range(7)])
+    assert [n for n in range(7) if by_seq(s, n)] == list(range(6)), "work stops 2 below the limit"
+    s, _ = settle_user(UserSession(), s, [answer(1024 + n, f"a{n}", prompt=f"none{n}") for n in range(3)])
+    assert [n for n in range(3) if by_seq(s, 1024 + n)] == [0, 1], "control stops at the limit"
+    s, _ = settle_user(UserSession(), s, [ask(1027, "e", lane=CTRL, op="end")])
+    assert len(by_seq(s, 1027)) == 1 and s.ending, "end passes at the limit"
+    s, _ = settle_user(UserSession(), s, [release(1026, lane=CTRL)])
+    s, _ = settle_user(UserSession(), s, [answer(1028, "again", prompt="none3")])
+    assert by_seq(s, 1024) == [] and len(by_seq(s, 1028)) == 1, "a release made room"
+    assert all(len(by_seq(s, n)) == 1 for n in range(6)), "accepted work is kept"
+
+
+@LANES
+def test_after_end_a_control_lane_can_still_be_reserved_and_prompts_answered(worker):
+    """R9 termination: after ``end``, a lost control lane is replaced and a prompt answered; a work
+    lane and new work are refused."""
+    s, _ = settle_user(UserSession(), with_lanes(), [ask(1024, "e", lane=CTRL, op="end")])
+    s, _ = settle_user(UserSession(), s, [lane_close(CTRL)])
+    s, _ = settle_user(UserSession(), s, [reserve(OTHER, at=next_seq(s), kind="control"),
+                                         reserve("e" * 32, at=next_seq(s))])
+    assert lane_of(s, OTHER).get("kind") == "control" and lane_of(s, "e" * 32) == {}
+    base = lane_of(s, OTHER)["from"]
+    s, _ = settle_user(UserSession(), s, [ask(base, "r", lane=OTHER, op="respond", prompt="p"),
+                                         ask(0, "late", text="work")])
+    assert len(by_seq(s, base)) == 1 and by_seq(s, 0) == []
 
 
 @LANES
