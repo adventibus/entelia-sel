@@ -54,6 +54,8 @@ is a User executor of that session and principal before using it (§3).
 | Operation | Meaning |
 |---|---|
 | `POST /v1/sessions` with `Authorization: Bearer <user credential>` → `202 {session}` | authenticates with the IdP adapter; mints a `sessions` assertion; submits `createSession` to the `sessions` alias; writes the token file of alias `session.<id>` |
+| `GET /v1/me` → `{principal, home}` | who the credential names, and their folder in the Workspace |
+| `GET /v1/sessions` → `{sessions: [{session, ready, ended}]}` | the caller's own sessions that still exist, from the Session Provider's record; not those delegated to the caller |
 | `GET /v1/sessions/{id}` → `{ready, ended}` | ready once `U` is exposed and its data shows the session accepted; `ended` (and not ready) once its `end` is admitted. `U` stays, to answer a repeated `end` and refuse new work (`409 ended`), until every request is released (the last release ends the session). Then `U` ends itself and every executor made for the session (its registry, UI, subagent provider and Sandbox), within the scheduler's idle offer interval, and this answers `404`. What the session wrote to the user's workspace stays |
 | `GET /v1/sessions/{id}/lanes`, `PUT …/lanes/{lane}`, `POST …/lanes/{lane}/close` | the caller's lanes: number ranges reserved for one client (below) |
 | `POST /v1/sessions/{id}/requests` `{lane, seq, generation, op, key?, …}` → `202 {seq}` | submits `{op, lane, seq, key?, assertion, …}` to `session.<id>`, fenced by `generation`; a request is identified by its `seq` (I2); `key` is the client's own label, compared by nothing |
