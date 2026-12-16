@@ -290,6 +290,22 @@ stopped by the close. A cancel of a run already ended is a no-op.
 - The approval is the user's decision, recorded with the conversation (the question and the
   answer are Interaction's records). It is not an authentication of the user beyond the session's.
 
+### 5.6a Resolution of an uncertain effect (external-effects.md X4, C-a, C-c)
+
+`resolve {call_id, disposition, evidence, note, by, under}` on the user's end, for an effect in
+`uncertain`. `resolutions[call_id]`: `ABSENT → asked → checking → decided → recording → acked`, or from
+`asked` or `checking` back to `ABSENT` with a refusal.
+- `checking`: the Tool is asked (`check_effect`) whether the evidence allows it.
+- `decided`: **the decision**, committed with its answer, its `resolution_id` (from the `resolve`
+  call's own identity, so the same on every retry) and a statement in the transcript.
+- `recording`: the outbox to the Tool's ledger (`record_resolution`). It is answered once the ledger
+  has it; a Tool Worker that died in between serves the same call again.
+- `acked`: only now does the effect leave `uncertain`, and the same call may be made again, as a new one.
+  A Tool that refuses the record leaves it `refused`, and the call blocked.
+
+A resolution the ledger has from a history that a restore removed is adopted, and the request
+refused `already_resolved`. The Agent ends only once no resolution is under way.
+
 ### 5.7 Delegation (B5)
 
 - **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's tool names,

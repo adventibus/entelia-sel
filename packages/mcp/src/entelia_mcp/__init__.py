@@ -86,12 +86,12 @@ class Mcp(ToolService):
         return self._server(s).get("dedup_ttl_ms")
 
     def target(self, s: McpState, job: dict) -> dict:
-        """The server, where it is, and the account used there: the credential the call carries, or
-        the name of the connection's own secret. Never a secret, so never a URL's user or query."""
+        """The server, where it is, and the account used there: as the connection states it
+        (``account``), else the name of its own secret, else the resource the call's credential is for. Never a secret, so never a URL's user or query."""
         conf = self._server(s)
         url = urlsplit(str(conf.get("url") or ""))
         where = f"{url.scheme}://{url.hostname}{f':{url.port}' if url.port else ''}{url.path}" if url.hostname else None
-        return {"server": s.server, "url": where, "account": conf.get("account") or conf.get("secret")}
+        return {"server": s.server, "url": where, "account": conf.get("account") or conf.get("secret") or s.resource}
 
     def identified(self, req: dict) -> dict:
         return {k: v for k, v in req.items() if k != "cred"}

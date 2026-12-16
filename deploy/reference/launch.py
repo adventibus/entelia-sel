@@ -206,6 +206,16 @@ class Reference:
               "the MCP server")
         return {"tools": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
 
+    def effects(self, engine: str) -> dict:
+        """The system's namespace and its Tools' effect ledger, made once, here, with the system: the
+        two settings every Worker and the gateway get. A ledger lost later is never made again by a
+        start (docs/operations/restore.md)."""
+        from entelia_std import effects, effects_admin
+        namespace, ledger = effects.new_namespace(), self.dir / "effects" / "tools.sqlite"
+        admin = (self.dir / "engine" / "admin.token").read_text().strip()
+        effects_admin.init(ledger, namespace, effects_admin.now_of(effects_admin.Engine(engine, admin)))
+        return {"effect_ledger": str(ledger), "system_namespace": namespace}
+
     def worker_config(self, secrets_file: Path, s3: dict, mcp: dict, issuer: str) -> Path:
         cfg = {
             "assertion_key_file": str(self.dir / "assertion.key"), "policy": self.c.get("policy", POLICY),
@@ -214,6 +224,7 @@ class Reference:
             **s3, "mcp_servers": mcp, "sandbox_root": str(self.dir / "sandboxes"),
             "stream_url": f"http://127.0.0.1:{self.ports['gateway']}",
             "package_lock": str(self.dir / "lock.json"),
+            **self.ledger, "health_dir": str(self.dir / "health"),
             **(self.c.get("worker") or {})}
         f = self.dir / "worker.json"
         f.write_text(json.dumps(cfg))
@@ -223,7 +234,7 @@ class Reference:
         cfg = {"engine": f"http://127.0.0.1:{self.ports['engine']}", "alias_dir": str(self.dir / "engine" / "aliases"),
                "policy": self.c.get("policy", POLICY), "assertion_key_file": str(self.dir / "assertion.key"),
                "oidc": {"issuer": issuer, "audience": "entelia-gateway", "principal_claim": "preferred_username"},
-               "vault_dir": str(self.dir / "vault"), "resource_secrets_file": str(secrets_file)}
+               "vault_dir": str(self.dir / "vault"), "resource_secrets_file": str(secrets_file), **self.ledger}
         (self.dir / "gateway.json").write_text(json.dumps(cfg))
         py = self.artifacts / "envs" / "control" / "bin" / "python"
         self.spawn("gateway", [str(py), "-m", "entelia_session.gateway", str(self.dir / "gateway.json"),
@@ -294,7 +305,7 @@ class Reference:
             data = httpx.get(f"{engine}/v1/external/admin/data", headers=h).json()["data"]
             from entelia_std.protocol import state_of
             return state_of(data)[1]["results"]
-        for stage in bootstrap(plan, lock):
+        for stage in bootstrap(plan, lock, self.ledger["system_namespace"]):
             for c in stage:
                 raw = base64.b64encode(json.dumps(c).encode()).decode()
                 until(lambda: httpx.post(f"{engine}/v1/external/admin/inputs", json={"input": raw}, headers=h).status_code < 300,
@@ -323,6 +334,7 @@ class Reference:
             s3 = {"storage": {"users": str(self.dir / "ws")}}
         issuer = self.keycloak()
         engine = self.engine()
+        self.ledger = self.effects(engine)
         mcp = self.mcp(secrets_file)
         cfg = self.worker_config(secrets_file, s3, mcp, issuer)
         gateway = self.gateway(secrets_file, issuer)
@@ -357,7 +369,7 @@ class Reference:
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui", "use:agents",
               "use:docs", "credential:mcp", "session:task", "session:respond", "session:open", "session:message",
-              "session:stop", "session:close", "session:refresh", "session:end", "session:file", "session:delegate",
+              "session:stop", "session:close", "session:refresh", "session:end", "session:file", "session:delegate", "session:resolve",
               "session:reserve", "session:release", "session:lane_close"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", "session:task", "session:respond", "session:open",
             "session:message", "session:close", "session:end", "session:file", "session:reserve", "session:release",

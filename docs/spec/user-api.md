@@ -61,6 +61,8 @@ is a User executor of that session and principal before using it (§3).
 | `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, own?, observation?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal). `result` and `observation` are two things: see "Request records" below |
 | `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts the authenticated user may observe (below), from `U`'s mirror: `pending`, `resolved` with the service's resolution, or `withdrawn` |
 | `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane: `accepted`, `dispatched` (its `Respond` written on ι), then `done` with the service's reply to it: the resolution `{answer, by}`. A response that was not dispatched gets no result; once the prompt is settled it shows an `observation`. `done` at once, as `U`'s own answer, with `refused("not_authorized")` from a user `U`'s policy does not allow, `refused("not_responder")` from a user the question excludes, `refused("unknown_prompt")` for a prompt `U` does not hold |
+| `GET /v1/sessions/{id}/effects` → `{unresolved, effects_abandoned, generation, journal_length}` | external effects whose outcome is not known (below); the principal, and a delegate granted `resolve` |
+| `POST /v1/sessions/{id}/effects/{call_id}` `{lane, seq, generation, disposition, evidence?, note?}` → `202 {seq}` | a `resolve` request to `U` on a control lane: what the user says became of the effect (below) |
 
 **Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
 encoding?, text?, data?, exclusive?}` is the session principal's own (not delegable). `U` sends
@@ -97,7 +99,7 @@ revision 5: the contract in full, with every answer code).
 - A client reserves a **lane**, 1,024 consecutive numbers of the session, with `PUT …/lanes/{id}`
   `{at: next_seq, generation, kind}`; `id` is 32 random hex digits of its own. A `work` lane takes
   work (`task`, `open`, `message`, `refresh`, `file`, `delegate`); a `control` lane takes
-  `respond`, `stop`, `close` and `end`. Each owner has at most one open control lane, so approving,
+  `respond`, `stop`, `close`, `end` and `resolve`. Each owner has at most one open control lane, so approving,
   stopping and ending never wait for room among work.
 - Every request names its lane and a `seq` in it. The same `seq` with the same request is a retry
   and changes nothing; with another request it is a conflict (`conflict: true`; the first result
@@ -145,6 +147,43 @@ revision 2, approved 2026-12-16):
   unreleased, and among the last `session_limits.settled_prompts` settled prompts of the session
   (default 64); then it is dropped and its channel closed. A pending prompt is never dropped.
 
+**Uncertain effects** ([`proposals/external-effects.md`](proposals/external-effects.md), SEL-04). A
+tool call may have acted outside and its answer be lost: its effect is `uncertain`. The system never
+repeats it, and does not make the same call again, until a person says what became of it.
+
+- A `message` or `task` result lists its uncertain calls: `ok {text, uncertain: [{tool, req,
+  call_id}]}`.
+- `GET …/effects`:
+  - `unresolved`: `[{call_id, conversation, tool, req, resolvable}]`, as of `U`'s last read, the last
+    256. `req` is the request, shortened. `resolvable: false`: its Agent has ended (a one-shot `task`, or a
+    closed conversation) and no request can settle it here.
+  - `effects_abandoned`: `[{call_id, op, intent, effect}]`, or `null` if this gateway cannot tell.
+    After a restore, what the session's removed history had done outside. `intent` is `rolled_back`
+    (abandoned) or `unknown`; `effect` is `finished`, `failed`, `running`, `unknown` or `none`. It
+    is a report: nothing is undone and nothing is repeated.
+- `POST …/effects/{call_id}`, or `POST …/requests` with `{op: "resolve", call_id, …}`:
+  - `disposition`: `happened` or `not_happened`. `evidence` and `note`: text of at most 1,024
+    characters each, kept in the records and shown to the Model: no secrets.
+  - It is numbered, retried and released like every request. Its result:
+
+| Result | Meaning |
+|---|---|
+| `ok {resolution}` | decided, once. `resolution` is `{resolution_id, call_id, disposition, by, under, at, evidence, note, basis, retry}`; `under` is `principal` or `delegation`; `retry` is `new_call_allowed` (`not_happened`) or `none`. The Model is told what the person said, as a statement. A new call is the Model's own, under a new `call_id` |
+| `refused("may_still_complete")` | `not_happened` cannot be accepted: nothing shows that the call can no longer complete. The effect stays uncertain; ask again later, or say `happened` |
+| `refused("evidence_required")` | `not_happened` is possible: the processes of the call are gone. Say in `evidence` what was looked at |
+| `refused("contradicted")` | the service itself says otherwise |
+| `refused("already_resolved")` | it has a resolution; the first stands |
+| `refused("unknown_effect")` | no such unresolved effect (already settled, or never) |
+| `refused("closed")` | its conversation has ended |
+| `refused("no_service")` | the conversation no longer holds the tool |
+| `refused("unknown_call")` | the tool's ledger has no such call made by this conversation |
+| `refused("bad_request")` | malformed |
+
+  - While the tool's ledger cannot be used the request stays `dispatched`: the answer comes when it can.
+  - `basis` says on what it was accepted: `statement`, `reconciled`, `never_started`, `deadline` or
+    `process_gone`.
+- `resolve` is granted as `session:resolve`, and may be delegated. After `end` it is refused (`409 ended`).
+
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means an answer was committed by `U` (`own: true`: its own, no reply to a dispatch); `retired` means the `seq` was released; `unknown` means
 nothing is committed for the `seq` in that lane (yet, or after a restore). No status promises that a reply will come (no liveness). Every status is
@@ -173,6 +212,7 @@ never a task result: the request was dispatched to nobody, and stays so.
 | `task` | the call to the Agent made for it | the Agent's reply | `bad_request`, `bad_target` |
 | `open` | — (`U` makes the Agent itself) | — | `ok {conversation}`, `bad_target` |
 | `message`, `stop`, `close`, `refresh` | the call to the conversation's Agent | the Agent's reply | `unknown_conversation`, `closed`; `message`: `bad_request`; `stop`: `already_stopped` |
+| `resolve` | the call to the conversation's Agent | the Agent's reply | `unknown_effect`, `closed`, `bad_request` |
 | `file` | the call to the session's Workspace | the Workspace's reply | `bad_request`, `no_files` |
 | `respond` | `Respond` on ι | `Resolved`, or `NotAdmitted` (`refused`), naming it | `unknown_prompt`, `not_authorized`, `not_responder` |
 | `delegate` | — | — | `ok`, `denied`, `bad_request` |

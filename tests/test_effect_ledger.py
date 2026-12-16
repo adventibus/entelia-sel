@@ -451,3 +451,50 @@ def test_a_process_is_known_by_its_identity():
     assert process.gone(owner) in (True, False)  # dying
     p.wait()
     assert process.gone(owner) is True
+
+
+def test_ef10_a_hundred_thousand_calls_with_forget_stay_bounded(effect_ledger, monkeypatch):
+    """EF-10: 100 000 calls in ten rounds, each a day on, the Engine's horizon following and an audit
+    period of two days: the settled rows go, the 20 unresolved ones stay, the file stays bounded.
+    (Syncing to disk is off: durability is the crash tests' subject.)"""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    real = effects.connect
+
+    def fast(path):
+        db = real(path)
+        db.execute("PRAGMA synchronous=OFF")
+        return db
+    monkeypatch.setattr(effects, "connect", fast)
+    clock = [effects.now_ms()]
+    for module in (effects, effects_admin):
+        monkeypatch.setattr(module, "now_ms", lambda: clock[0])
+    ledger = held(effect_ledger)
+    s, day, per_round = state(ledger.usable()), 86_400_000, 10_000
+    sizes, unsure = [], set()
+
+    class Follows(FakeEngine):
+        def outcome(self, x, n):
+            return {"status": "applied" if n > self.horizon else "beyond_retention", "record": n, "generation": 1}
+    for r in range(10):
+        with ledger._write() as t:  # one round in one transaction, through the ledger's own rows and chain
+            for k in range(per_round):
+                n = r * per_round + k + 1
+                c = effects.Call.__new__(effects.Call)
+                what = "uncertain" if k in (0, 1) else "done"
+                c.__dict__.update(identity={"v": 1, "ns": ledger.ns, "tool": "local", "end": END, "key": n, "op": "add",
+                                            "target": {}, "req": {"op": "add"}}, call_id=sha256([n]), class_="nonrepeatable",
+                                  retain=True, limits={}, shown={"op": "add"}, generation=1, x=1, n=n)
+                row = {**c.new_row(), "state": "finished", "results": [[what, 1, n]], "body": '{"ok":"' + "x" * 200 + '"}',
+                       "attempts": [{"n": 1, "at": clock[0], "owner": {}, "x": 1, "commit_n": n, "outcome": "finished", "ended": clock[0]}]}
+                t.put("reserve", row)
+                if what == "uncertain":
+                    unsure.add(c.call_id)
+        clock[0] += day
+        last = (r + 1) * per_round
+        engine = Follows(horizon=last, length=last, states=lambda p, low=last + 1: tool_at(s.ledger_id, 0, low=[[END, low]]))
+        effects_admin.prune(ledger, engine, audit_days=1.5)
+        sizes.append(ledger.path.stat().st_size)
+    rows = list(ledger.rows())
+    assert unsure <= {r["call_id"] for r in rows} and len(unsure) == 20
+    assert len(rows) <= 2 * per_round + 20 and max(sizes[3:]) < 1.1 * sizes[2], sizes
+    assert effects.problem(effects.connect(ledger.path)) is None

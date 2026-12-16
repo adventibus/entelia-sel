@@ -40,6 +40,8 @@ The table covers every SEL statement and contract. Contracts outside production 
 | SEL4 T3, uncertain only when uncertain | `Tool.UncertainJustified` | `Tool` | allowed: `reply(κ, uncertain)` only while `rec = intent`; forbidden: `uncertain` for a key that has no intent | $H_{\mathrm{NR}}$ | `tool.py` `invoke_intent`, `repeat` | none | `test_tool_construction.py::test_a_replaced_worker_never_invokes_an_earlier_intent` | gap |
 | SEL4 $H_{\mathrm{NR}}$ (Worker side) | hypothesis, no Lean statement | the Worker runtime | allowed: invoke only in the activation that introduced the intent, at most once, never after the activation ended | external | `std/.../runtime.py` (`once`, `activation_live`) | — | `test_tool_contract.py` | ok (hypothesis, tested) |
 
+| **SEL4 $H_{\mathrm{NR}}$, $H_{\mathcal F_T}$ across a restore** (external-effects.md, SEL-04) | hypotheses, no Lean statement: Formal's record goes back with the state, the world does not | the Tool runtime and the pool's effect ledger | allowed: an external invocation after its durable reservation, further attempts by class; `not_happened` on evidence of the backend; forbidden: any invocation without a usable ledger; a second attempt of a non-repeatable `call_id`; a resolution no Agent committed; `abandoned` from a missing record | one host, one ledger per pool; the ledger and its head file are not both put back to one earlier moment (a disk snapshot) without the operator's `recover`; a backend keeps the `effect_deadline_ms` and `dedup_ttl_ms` stated for it | `std/.../effects.py`, `effects_admin.py`, `tool.py`; Agent `resolution.py` | `effects.ledger` (the five rules, each mutation detected) | `test_effect_ledger.py`, `test_effect_tools.py`, `test_effect_resolution.py`, `test_external_effects.py`, `test_checks.py` | ok (hypothesis, tested and checked); no proof |
+
 ## 2. Environment, registry, provisioning (SEL5, SEL6)
 
 | Contract | Lean | Component | Code | Checker | Status |
@@ -95,8 +97,8 @@ The table covers every SEL statement and contract. Contracts outside production 
 - $H_{\mathrm{scope}}$ and $H_W$: the Workspace backend enforces the scopes.
 - $H_{\mathrm{auth}}$: the Auth backend answers soundly.
 - Formal 0.1.2 limitation: a released key's unsettled `intent` is kept. Reclaiming it needs a
-  contract that is not in 0.1.2. Production keeps such intents until an operator resolves them
-  (SEL-04).
+  contract that is not in 0.1.2. Production keeps such intents; an operator's resolution (SEL-04,
+  implemented) settles the effect, and does not remove the entry.
 
 ## 7. Summary at the pin
 

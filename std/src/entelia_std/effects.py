@@ -420,6 +420,8 @@ class Ledger:
         the result and the commit that records it. Repeated with the same values it changes nothing."""
         with self._write(seal=False) as t:
             row = t.row(call_id)
+            if row is None:
+                raise Unusable("ledger_incomplete", f"it has no reservation of {call_id}, which was invoked")
             before = jcs(row)
             if outcome is not None and row["attempts"][-1]["outcome"] is None:
                 row["attempts"][-1].update(outcome=outcome, ended=now_ms())

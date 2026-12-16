@@ -260,7 +260,7 @@ until then.
 
 ## 5. Tool [F: SEL4, SEL15]
 
-`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`. An
+`record` entries `{via, key, req, st, out, x, n, call_id}` (`x`, `n`: the intent's commit) with `st ∈ {intent, done, uncertain}`. An
 `intent` or `uncertain` entry is never removed; a `done` one goes once its key is released and
 nothing queued still tells its result (T0, `Announced`); replies only from the record (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
 `EFFECT`, the most demanding of its operations', and every invocation runs under it. `OPS` names each
@@ -278,8 +278,10 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
 
 - **read / idempotent:** invoked in the commit that reads the call; `done` and the reply in that
   commit.
-- **deduplicated:** as idempotent, with the idempotency key `sha256([type, via, key])`, fixed by the
-  call; MCP `tools/call` carries it in `_meta.idempotencyKey`.
+- **deduplicated:** as idempotent, with the call's `call_id` (below) as its idempotency key; MCP
+  `tools/call` carries it in `_meta.idempotencyKey`. A call reserved before is sent again only within
+  the service's declared `dedup_ttl_ms`; past it, or with none declared, it is recorded as an intent
+  and answered `uncertain`.
 - **non-repeatable** ($H_{\mathrm{NR}}$): a transition records `intent` with the right `x` it runs
   under; a later commit's computation under the same `x` invokes at most once and records `done`.
   `runtime.once` marks the start **before** the invocation runs: a computation again under `x`
@@ -289,9 +291,59 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
   `uncertain` and never invoked. **Not enforced:** the check before the call narrows, but does not
   close, the window between the Engine revoking `x` and the Worker starting the call; H_NR item 3 is
   a trusted Worker assumption with that race (sel-target.md §12, conformance statuses).
+- A Tool that declares no class is `nonrepeatable`.
 - **local operations:** scope and bind make a new end across the caller's (`dup`), record its scope
   or principal before any message can arrive on it, and reply with it, in one commit; `ask` is
   User Interaction (§9).
+
+### 5.1 The effect ledger [I: part of $H_{\mathrm{NR}}$ and $H_{\mathcal F_T}$]
+
+[`proposals/external-effects.md`](proposals/external-effects.md), revision 2 with its §6. A restore
+takes back a Tool's record, never what the Tool did outside. So every invocation of a class other than `read` is first
+**reserved** in a SQLite file outside the Engine's store (`entelia_std.effects`), one per Tool pool, on one
+host. Exactly-once execution and external rollback are not claimed.
+
+- **Identity.** `call_id = sha256(JCS({v, ns, tool, end, key, op, target, req}))`: the system's
+  namespace (made at bootstrap, committed in the Configurator), the executor, the caller's end and
+  key, the Tool's `target(state, call)` and the request. A credential reference is not part of `req`
+  (`identified`): a call sent again with a renewed one is the same call. An `uncertain` answer is
+  `{"uncertain": {"call_id": …}}`.
+- **Reservation.** One durable write transaction checks the fence and inserts; the invocation starts only
+  after it. A `nonrepeatable` call has at most one attempt, ever. A restored state that comes to a
+  call already reserved answers it `uncertain`.
+- **Fail closed.** With no ledger configured, or one that is missing, foreign, damaged, older than what the
+  Tool committed (`ledger_id`, `ledger_seq`) or not ending where its head file `<ledger>.head` says, nothing is
+  invoked or answered and an intent stays open. The Worker's health report says `ledger_unavailable`,
+  `ledger_incomplete` or `fenced`. No ledger is ever made or repaired by a Worker.
+- **What a Tool declares** (a value, or a method of its state; none is assumed):
+
+| | Meaning | Workspace | Auth | Sandbox | MCP |
+|---|---|---|---|---|---|
+| `target` | what the call acts on; never a secret | driver, resource, scope prefix | domain, principal | driver, runtime id | server, URL without user and query, account |
+| `client_wait_ms` | how long the Worker waits; evidence of nothing | — | — | `sandbox_timeout_s` | `mcp_timeout_s` |
+| `effect_deadline_ms` | after it the **backend** guarantees the call cannot complete | — | — | — | `mcp_servers.<s>.effect_deadline_ms`, if the operator states it |
+| `dedup_ttl_ms` | how long the **backend** recognizes a key | — | — | — | `mcp_servers.<s>.dedup_ttl_ms`, if stated |
+| `reconcile` | an authoritative check by the service | — | — | — | — (MCP has none) |
+| `gone` | whether every local process of the call is proven ended | — | — | `bwrap`: yes; `container`: only once it is stopped; `process`: never | — |
+| `retain_results` | bodies kept in the ledger (64 KiB), else digests | no | no | yes | yes |
+
+  Model is `read`: nothing is recorded.
+- **Two operations more,** for the end that made a call: `check_effect {call_id, disposition, evidence}`
+  says whether a resolution is allowed, `record_resolution {call_id, resolution}` records the Agent's
+  committed one, once per `resolution_id`. Neither invokes anything.
+- **Cost.** Reads of the Workspace and polls of the Sandbox take their Tool's one class, so they are
+  recorded too: several synced writes for each.
+
+**Settings.** The first two must be in the configuration of every Worker that hosts a Tool of a class other than `read`:
+
+| Key | Meaning |
+|---|---|
+| `effect_ledger` | the ledger file's absolute path: the same file for every Worker of the pool, on a local file system |
+| `system_namespace` | the system's namespace, as given to `bootstrap(plan, lock, namespace)` |
+| `health_dir` | optional: each Worker writes `<worker>.json` there, `{worker, ok, effects: null \| {why, detail}}` |
+
+The gateway takes the same first two, optionally: with them it can tell a user the effects a
+restore abandoned. The operator's side is [`../operations/restore.md`](../operations/restore.md).
 
 ## 6. Configured provisioning [F: SEL6]
 
@@ -469,6 +521,7 @@ oracle), end-to-end scenarios ([`milestone-2.md`](../plans/milestone-2.md)), and
 | Checker | What it checks | Not checked (why) |
 |---|---|---|
 | `tool_records` | T0–T2: only a `done` entry of a released key is removed, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
+| `effects.ledger` | a pool's effect ledger against the history, the services' logs and the Engine's commit outcomes: no invocation without a reservation, none repeated beyond its class, every resolution an Agent's, asked for by a user allowed to, `abandoned` only where the Engine says `rolled_back` | after a restore: who asked for a resolution of the part removed; after a pruning: the reservations removed |
 | `ingress` | I0–I2, I4 on `U`'s record: an entry is removed only by a release of its lane, once settled; request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
 | `interaction` | SEL10 and SEL7.3 `ResultsGrounded`, `Announced`, `Observed`, through `U`'s mirror and the Interaction service ([`proposals/interaction-lifecycle.md`](proposals/interaction-lifecycle.md) §6) | who the gateway shows a prompt to (`Visible`): no commit records it; tested at the gateway |
 | `table_granted` | `TableGranted`: `R`'s names are exactly those `u₀` is allowed; each entry an end `R` owns leading to a service of that name, `ui` to the session's own | — |
