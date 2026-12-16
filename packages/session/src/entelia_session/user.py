@@ -71,10 +71,11 @@ def is_count(x: Any) -> bool:
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
-def resolution(prompt: dict) -> dict:
-    """A resolved prompt's recorded resolution: the answer and its responder, as the service
-    resolved it (R1)."""
-    return P.ok({"answer": prompt["answer"], "by": prompt["by"]})
+def own(out: dict) -> dict:
+    """``U``'s own answer to a request it dispatches to nobody: a refusal, or a decision that is its
+    own (a delegation, a conversation opened, the session ended). Marked so, and kept apart from a
+    task result, which only a reply read for a dispatched request gives (``ResultsGrounded``)."""
+    return {"status": "done", "out": out, "own": True}
 
 
 SETTLED_PROMPTS = 64  # R5: the settled prompts kept for the prompt list (``session_limits.settled_prompts``)
@@ -96,17 +97,49 @@ def prompt_of(s: Any, pid: Any) -> dict | None:
     return next((p for p in s.prompts if prompt_id(p["iota"]) == pid), None)
 
 
-def responses(s: Any, pid: str, *statuses: str) -> list[dict]:
-    return [r for r in s.requests.values() if r["op"] == "respond" and r.get("prompt") == pid
-            and r["status"] in statuses]
-
-
-def settle(s: Any, p: dict, status: str, out: dict, **resolved: Any) -> None:
-    """R3, R4: the prompt settles, and every response waiting for it is done with ``out``."""
+def settle(s: Any, p: dict, status: str, **resolved: Any) -> None:
+    """R3, R4: the prompt settles. No response gets anything from it: what one without a result sees
+    of its question is an observation (``observation``)."""
     s.settled += 1
     p.update(status=status, settled=s.settled, **resolved)
-    for r in responses(s, prompt_id(p["iota"]), "accepted", "dispatched"):
+
+
+def observation(prompts: list, r: dict) -> dict | None:
+    """What a response with no result sees of its question, once it is settled: ``already_resolved``
+    with the service's ``resolution``, or ``withdrawn``. Not a result: nothing was answered to the
+    response (``ResultsGrounded``), and its entry stays as it is (I0)."""
+    if r["op"] != "respond" or r["status"] == "done":
+        return None
+    p = next((p for p in prompts if prompt_id(p["iota"]) == r.get("prompt")), None)
+    if p is None or p["status"] == "pending":
+        return None
+    if p["status"] == "withdrawn":
+        return {"status": "withdrawn"}
+    return {"status": "already_resolved", "resolution": {"answer": p["answer"], "by": p["by"]}}
+
+
+def settled_for_release(prompts: list, r: dict) -> bool:
+    """Nothing more will happen to the request: done, or a response to a settled question."""
+    return r["status"] == "done" or observation(prompts, r) is not None
+
+
+def running(s: Any) -> bool:
+    """A request is still being carried out (a dispatched response to a withdrawn question is not:
+    nobody will reply to it)."""
+    return any(r["status"] in ("deriving", "ready", "dispatched") and not settled_for_release(s.prompts, r)
+               for r in s.requests.values())
+
+
+def answered(s: Any, seq: Any, prompt: dict, out: dict) -> None:
+    """``reply μ = (κ, r)``: the result of the dispatched response the message names."""
+    r = s.requests.get(str(seq))
+    if r is not None and r["op"] == "respond" and r["status"] == "dispatched" and r["prompt"] == prompt_id(prompt["iota"]):
         r.update(status="done", out=out)
+
+
+def told_on(c: Any, m: Any) -> dict | None:
+    """The prompt whose ι the message names and came on (``+``/``-``: ``U``'s end of it)."""
+    return next((p for p in c.state.prompts if p["iota"] == P.ref(c.via)), None) if P.names_channel(c.via, m) else None
 
 
 def dispatchable(g: Any) -> str | None:
@@ -170,8 +203,10 @@ class SessionState(StdState):
     lanes: dict = {}  # lane id → {owner, kind, from, low, to, by, open, over} (R2, R4, R5, R10)
     fresh: list = []  # what this commit's intake made, not yet in its view (R0; lanes.py)
     # SEL10 mirror (interaction-lifecycle.md R1–R7): {iota, question, status: pending|resolved|withdrawn,
-    # allowed: whom U's own policy admits, fixed when the prompt was taken, responders: the asker's
-    # restriction (None: none), sent: the seq whose Respond was written (R3), answer?, by? (as the service resolved it), settled?: its settling number (R5)}
+    # allowed: whom U's own policy admits, fixed when the prompt was taken; responders, observers: the
+    # question's own restrictions (None: none, and as responders); sent: the seq whose Respond is
+    # written and not refused (R3); answer?, by?: as the service resolved it; settled?: its settling
+    # number (R5)}
     prompts: list = []
     settled: int = 0  # prompts settled so far (R5: the last ``settled_prompts`` of them are kept)
     refused: int = 0
@@ -202,7 +237,8 @@ def first_where(requests: dict, test: Any) -> str | None:
     return min((k for k, r in requests.items() if test(r)), key=int, default=None)
 
 
-REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"), ("done", ABSENT)]}  # done → ABSENT: a release
+REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"),
+                              ("done", ABSENT), ("accepted", ABSENT), ("dispatched", ABSENT)]}  # → ABSENT: a release
 STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
 AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
@@ -265,7 +301,8 @@ class UserSession(Standard):
     """**Construction** (construction-review.md R3): the ingress record is a keyed machine per
     client key, over ``requests[key].status``: ``ABSENT → accepted | done`` at intake (I0–I2), a task
     ``accepted → deriving | ready → dispatched → done``, a response ``accepted → dispatched →
-    done`` (or ``accepted → done`` from the resolution or a withdrawal), and ``ready → done`` when
+    done``, done only by the service's reply naming it (one never dispatched stays ``accepted``, one
+    nobody replied to ``dispatched``, until its lane is released), and ``ready → done`` when
     the target refuses its initialization (``bad_target``). Prompts are a keyed machine by their
     channel ι, mirroring the service (interaction-lifecycle.md R1–R5): ``ABSENT → pending →
     resolved | withdrawn → ABSENT``. A task waits for ``R`` (its
@@ -297,7 +334,8 @@ class UserSession(Standard):
             taken = u is not None and (
                 L.reserve(s, u, value.get("lane"), value.get("at"), value.get("kind", "work")) if op == "reserve"
                 else L.lane_close(s, u, value.get("lane")) if op == "lane_close"
-                else L.release(s, u, value.get("lane"), value.get("below"), busy))
+                else L.release(s, u, value.get("lane"), value.get("below"), busy,
+                               lambda r: settled_for_release(s.prompts, r)))
             if not taken:
                 s.refused += 1
             return
@@ -324,7 +362,7 @@ class UserSession(Standard):
             s.refused += 1  # R9: nothing accepted is touched
             return
         self.intake(s, k, value, u, entry, retry if cleanup else [])
-        if s.requests[k]["status"] == "done":  # settled in this commit: not done in its view (R4)
+        if settled_for_release(s.prompts, s.requests[k]):  # in this commit: not so in its view (R4)
             s.fresh.append(L.seq_mark(seq))
 
     @staticmethod
@@ -342,13 +380,13 @@ class UserSession(Standard):
         elif op == "open":
             s.requests[k] = {**entry, "status": "accepted"}
         elif op in RELAYED and conv is None:
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("unknown_conversation")}
+            s.requests[k] = {**entry, **own(P.refused("unknown_conversation"))}
         elif op == "stop" and conv["status"] != "open":
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("already_stopped")}
+            s.requests[k] = {**entry, **own(P.refused("already_stopped"))}
         elif op in RELAYED and conv["status"] != "open":
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("closed")}
+            s.requests[k] = {**entry, **own(P.refused("closed"))}
         elif op == "message" and not isinstance(value.get("text"), str):
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("bad_request")}
+            s.requests[k] = {**entry, **own(P.refused("bad_request"))}
         elif op in RELAYED:
             s.requests[k] = {**entry, "conversation": value["conversation"], "status": "accepted",
                              **({"text": value["text"]} if op == "message" else {})}
@@ -358,21 +396,18 @@ class UserSession(Standard):
             s.ending = True
             s.requests[k] = {**entry, "status": "accepted"}
         elif op == "respond" and prompt is None:  # not in the record (e.g. dropped by a restore)
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
+            s.requests[k] = {**entry, **own(P.refused("unknown_prompt"))}
         elif op == "respond" and u not in prompt["allowed"]:  # R7, U's own policy: not allowed to answer it
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("not_authorized")}
-        elif op == "respond" and prompt["responders"] is not None and u not in prompt["responders"]:
-            # R7, the asker's restriction, carried with the prompt: a response must pass both
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("not_responder")}
-        elif op == "respond" and prompt["status"] == "resolved":  # R3: the service's one resolution
-            s.requests[k] = {**entry, "prompt": value["prompt"], "status": "done", "out": resolution(prompt)}
-        elif op == "respond" and prompt["status"] == "withdrawn":  # R4
-            s.requests[k] = {**entry, "prompt": value["prompt"], "status": "done", "out": P.refused("withdrawn")}
-        elif op == "respond":  # R2: accepted; written on ι by ``dispatch_response``, done from ``Resolved``
+            s.requests[k] = {**entry, **own(P.refused("not_authorized"))}
+        elif op == "respond" and not P.may_respond(prompt, u):
+            # R7, the question's own restriction: a response must pass both (the service checks it again)
+            s.requests[k] = {**entry, **own(P.refused("not_responder"))}
+        elif op == "respond":  # R2, R3: accepted, whatever became of the question; written on ι by
+            # ``dispatch_response`` if the question is pending, done only by the service's reply
             s.requests[k] = {**entry, "prompt": value["prompt"], "answer": value.get("answer"), "status": "accepted"}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and not authz.allow(u, "delegate-to:" + value["to"]):  # e.g. outside u's tenants
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("denied")}
+            s.requests[k] = {**entry, **own(P.refused("denied"))}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and isinstance(value.get("scope"), list) and value["scope"] \
                 and all(q in DELEGABLE for q in value["scope"]):
@@ -380,9 +415,9 @@ class UserSession(Standard):
             # authorizes from the next commit on (R8)
             s.delegations.append([value["to"], sorted(set(value["scope"]))])
             s.fresh.append(L.delegation_mark(len(s.delegations) - 1))
-            s.requests[k] = {**entry, "status": "done", "out": P.ok()}
+            s.requests[k] = {**entry, **own(P.ok())}
         else:
-            s.requests[k] = {**entry, "status": "done", "out": P.refused("bad_request")}
+            s.requests[k] = {**entry, **own(P.refused("bad_request"))}
 
     @transition(when=lambda g: bool(g.state.fresh))
     def settle_intake(self, tx: Any) -> None:
@@ -409,18 +444,37 @@ class UserSession(Standard):
         principal and the users holding a ``respond`` delegation in this commit's view (a later
         delegation does not widen it). ``responders``: the asker's restriction, carried by the
         prompt (None: none)."""
-        only = m.responders if isinstance(m.responders, list) and all(isinstance(u, str) for u in m.responders) else None
+        only = {f: us if P.is_users(us) else [] for f, us in (("responders", m.responders), ("observers", m.observers))}
         c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "status": "pending",
-                                "allowed": allowed_responders(c.state), "responders": only, "sent": None})
+                                "allowed": allowed_responders(c.state), **only, "sent": None})
 
-    @handle(P.Resolved, moves={"prompts": [("pending", "resolved")],
-                               "requests": [("accepted", "done"), ("dispatched", "done")]},
-            when=lambda c, m: any(p["iota"] == P.ref(c.via) and p["status"] == "pending" for p in c.state.prompts))
+    @handle(P.Resolved, moves={"prompts": [("pending", "resolved")], "requests": [("dispatched", "done")]},
+            when=lambda c, m: told_on(c, m) is not None)
     def take_resolved(self, c: Any, m: P.Resolved) -> None:
-        """R1, R3: the service's resolution, read on ι: the prompt is resolved so, and every
-        response to it is done with it."""
-        p = next(p for p in c.state.prompts if p["iota"] == P.ref(c.via))
-        settle(c.state, p, "resolved", P.ok({"answer": m.answer, "by": m.by}), answer=m.answer, by=m.by)
+        """R1, R3: the service's resolution, read on the ι it names: the prompt is resolved so, and
+        the dispatched response it replies to is done with it. No other response is."""
+        p = told_on(c, m)
+        if p["status"] == "pending":
+            settle(c.state, p, "resolved", answer=m.answer, by=m.by)
+        answered(c.state, m.request, p, P.ok({"answer": m.answer, "by": m.by}))
+
+    @handle(P.NotAdmitted, moves={"requests": [("dispatched", "done")]}, when=lambda c, m: told_on(c, m) is not None)
+    def not_admitted(self, c: Any, m: P.NotAdmitted) -> None:
+        """The service refused the dispatched response: that is its result, and the question, still
+        pending, may be answered by another."""
+        p = told_on(c, m)
+        answered(c.state, m.request, p, P.refused(m.why))
+        if p["sent"] == m.request:
+            p["sent"] = None
+
+    @handle(P.Resolved, when=lambda c, m: told_on(c, m) is None)
+    def stray_resolved(self, c: Any, m: P.Resolved) -> None:
+        """On no prompt's ι, or naming another than the one it came on: refused."""
+        c.state.strays += 1
+
+    @handle(P.NotAdmitted, when=lambda c, m: told_on(c, m) is None)
+    def stray_not_admitted(self, c: Any, m: P.NotAdmitted) -> None:
+        c.state.strays += 1
 
     @handle(P.Respond, when=lambda c, m: any(p["iota"] == P.ref(c.via.dual) for p in c.state.prompts))
     def own_response_back(self, c: Any, m: P.Respond) -> None:
@@ -450,14 +504,14 @@ class UserSession(Standard):
         p = prompt_of(tx.state, r["prompt"])
         p["sent"] = int(key)
         r["status"] = "dispatched"
-        tx.send(P.ep(p["iota"]), P.Respond(answer=r["answer"], principal=r["by"]))
+        tx.send(P.ep(p["iota"]), P.Respond(iota=p["iota"]["chan"], request=int(key), answer=r["answer"],
+                                              principal=r["by"]))
 
-    @transition(moves={"prompts": [("pending", "withdrawn")], "requests": [("accepted", "done"), ("dispatched", "done")]},
-                when=lambda g: withdrawable(g) is not None)
+    @transition(moves={"prompts": [("pending", "withdrawn")]}, when=lambda g: withdrawable(g) is not None)
     def withdraw_prompt(self, tx: Any) -> None:
         """R4: the asker is gone (the service returned its end of ι, nothing unread on it): the
-        prompt is withdrawn and every response waiting for it refused."""
-        settle(tx.state, withdrawable(tx), "withdrawn", P.refused("withdrawn"))
+        prompt is withdrawn. No response to it has a result; each observes the withdrawal."""
+        settle(tx.state, withdrawable(tx), "withdrawn")
 
     @transition(moves={"prompts": [("resolved", ABSENT), ("withdrawn", ABSENT)]}, when=lambda g: droppable(g) is not None)
     def drop_prompt(self, tx: Any) -> None:
@@ -481,7 +535,7 @@ class UserSession(Standard):
         r = s.requests[key]
         name = file_store(s)
         if name is None or not tx.owns(s.scoped[name]):
-            r.update(status="done", out=P.refused("no_files"))
+            r.update(own(P.refused("no_files")))
             return
         r["status"] = "dispatched"
         Caller.send(tx, s.scoped[name], r["file"], "file", request=key)  # kept: what was asked
@@ -543,7 +597,7 @@ class UserSession(Standard):
             packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),
                                               "tools": {n: PROBE for n in tools}})
         except (InitError, packages.PackageError):
-            r.update(status="done", out=P.refused("bad_target"))  # the derived ends stay held, in r
+            r.update(own(P.refused("bad_target")))  # the derived ends stay held, in r
             return
         r.pop("ends", None)
         f = tx.dup(tx.state.r)
@@ -564,7 +618,7 @@ class UserSession(Standard):
         tx.state.spawned.append(P.ref(q_a))
         if r["op"] == "open":  # a conversation: open until closed; its messages are relayed
             tx.state.conversations[conv] = {"status": "open", "end": P.ref(q_a)}
-            r.update(status="done", out=P.ok({"conversation": conv}), conversation=conv)
+            r.update(own(P.ok({"conversation": conv})), conversation=conv)
             return
         r.update(status="dispatched", conversation=conv)
         Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
@@ -593,7 +647,7 @@ class UserSession(Standard):
         conv = s.conversations[r["conversation"]]
         end = P.ep(conv["end"])
         if conv["status"] != "open" or not tx.owns(end):
-            r.update(status="done", out=P.refused("closed"))
+            r.update(own(P.refused("closed")))
             return
         if r["op"] == "close":
             conv["status"] = "closing"
@@ -628,7 +682,7 @@ class UserSession(Standard):
 
     @transition(when=lambda g: first(g, "accepted", "end") is not None
                 and all(v["status"] == "closed" for v in g.state.conversations.values())
-                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values())
+                and not running(g.state)
                 and any(c["st"] == "held" for c in g.state.closers.values()))
     def close_provisioned(self, tx: Any) -> None:
         """At the session's end, once nothing of it runs: each provisioned service's configured end
@@ -651,14 +705,14 @@ class UserSession(Standard):
     @transition(moves={"requests": [("accepted", "done")]},
                 when=lambda g: first(g, "accepted", "end") is not None
                 and all(v["status"] == "closed" for v in g.state.conversations.values())
-                and not any(r["status"] in ("deriving", "ready", "dispatched") for r in g.state.requests.values())
+                and not running(g.state)
                 and all(c["st"] in SETTLED for c in g.state.closers.values()))
     def ended(self, tx: Any) -> None:
         """The session is ended either way; its answer says whether every cleanup was observed
         done. One refused or uncertain is ``cleanup_required``, with its answer: never ok alone."""
         left = {n: c["out"] for n, c in sorted(tx.state.closers.items()) if c["st"] != "settled"}
         tx.state.requests[first(tx, "accepted", "end")].update(
-            status="done", out=P.ok({"cleanup_required": left} if left else {}))
+            own(P.ok({"cleanup_required": left} if left else {})))
 
     @transition(when=lambda g: any(reclaimable(g, e) for e in g.state.spawned))
     def reclaim(self, tx: Any) -> None:

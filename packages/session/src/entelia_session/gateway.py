@@ -33,19 +33,38 @@ from urllib.parse import parse_qs, unquote
 
 import httpx
 from entelia_std import authz
+from entelia_std import protocol as P
 from entelia_std.protocol import state_of
 
 from . import lanes as L
 from .oidc import Oidc
-from .session import prompt_id
+from .user import observation, prompt_id, settled_for_release
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def visible_prompt(p: dict, principal: str) -> bool:
-    """R7: shown to a user both restrictions admit, U's own (``allowed``) and the asker's
-    (``responders``, None: none)."""
-    return principal in p.get("allowed", ()) and (p.get("responders") is None or principal in p["responders"])
+    """``Visible`` (R7): shown to a user U's own policy admits (``allowed``) and the question does
+    (``mayObserve``: its ``observers``, by default its responders)."""
+    return principal in p["allowed"] and P.may_observe(p, principal)
+
+
+def request_view(x: dict, seq: str, principal: str) -> dict:
+    """What ``principal`` is shown of request ``seq``: its ``status``; its ``result`` once done (``own``:
+    U's own answer, not a task result); and, apart from it, for a response with no result, its
+    ``observation`` of a settled question. A resolution is shown only to the question's observers,
+    and to the responder who gave it."""
+    r = x["requests"][seq]
+    p = next((p for p in x["prompts"] if r["op"] == "respond" and prompt_id(p["iota"]) == r.get("prompt")), None)
+    may = p is None or visible_prompt(p, principal)
+    seen = observation(x["prompts"], r)
+    if seen is not None and not may:
+        seen = {"status": seen["status"]}
+    return {"status": r["status"],
+            **({"result": r["out"]} if r["status"] == "done" and (may or r["by"] == principal) else {}),
+            **({"own": True} if r.get("own") else {}),
+            **({"observation": seen} if seen is not None else {})}
+
 
 class Gateway:
     def __init__(self, cfg: dict[str, Any]) -> None:
@@ -266,7 +285,8 @@ class Gateway:
             return 400, {"error": "bad_request"}
         if below <= ln["low"]:
             return 200, {"lane": lane_id, "low": ln["low"]}
-        if any(r.get("lane") == lane_id and r["seq"] < below and r["status"] != "done" for r in x["requests"].values()):
+        if any(r.get("lane") == lane_id and r["seq"] < below and not settled_for_release(x["prompts"], r)
+               for r in x["requests"].values()):
             return 409, {"error": "unsettled"}
         if not self.allowed(principal, "release") or not self.acts(x, principal, "release"):
             return 403, {"error": "forbidden"}
@@ -337,7 +357,7 @@ class Gateway:
         if ln is None or seq is None or not visible or not ln["from"] <= seq < ln["to"]:
             return 200, {"status": "unknown", **meta}
         if r is not None and r.get("lane") == lane_id:
-            status = {"status": r["status"], **({"result": r["out"]} if r["status"] == "done" else {}),
+            status = {**request_view(x, seq_text, principal),
                       **({"conversation": r["conversation"]} if "conversation" in r else {}),
                       **({"conflict": True} if seq_text in x["conflicts"] else {})}
         elif seq < ln["low"]:
@@ -355,7 +375,7 @@ class Gateway:
                                                 and self.allowed(principal, "respond")):
             return 200, {"prompts": [], **meta}
         # R6, R7 (interaction-lifecycle.md): ``U``'s committed mirror, each prompt to the users who
-        # may answer it: allowed by U's policy when U took it, and by the asker's restriction. ``pending`` is "not resolved as of U's last read";
+        # may observe it: allowed by U's policy when U took it, and by the question. ``pending`` is "not resolved as of U's last read";
         # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
         prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
                     **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}

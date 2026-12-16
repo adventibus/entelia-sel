@@ -44,7 +44,7 @@ from .user import (  # noqa: F401
     is_count,
     prompt_id,
     reclaimable,
-    resolution,
+    observation,
     settings_path,
     user_settings,
 )
