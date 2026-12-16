@@ -254,7 +254,8 @@ class Invocation(Fragment):
         inv = s.invocations[i]
         inv["st"] = "sent"
         cred = {"cred": s.creds[inv["service"]]} if inv["mcp"] and inv["service"] in s.creds else {}
-        req = {**inv["req"], **cred, **origin(s)}
+        asks = harness.kind_of(s, inv["service"]) == "interaction"  # a question is no effect: the ledger has none
+        req = {**inv["req"], **cred, **({} if asks else origin(s))}
         Caller.send(tx, held(tx, inv["service"]), req, "tool.invoke", inv=i)
 
     @handle(P.Reply, when=Caller.replies("tool.invoke"),
