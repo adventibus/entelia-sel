@@ -511,7 +511,8 @@ def deployment(request, start_server, tmp_path: Path):
         has_e10(request)
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200,
                                  **({"server.unrestricted_worker_token": False} if supervised else {})},
-                          oracle=request.node.get_closest_marker("scale") is None)
+                          oracle=request.node.get_closest_marker("scale") is None
+                          and request.node.get_closest_marker("store_replaced") is None)
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
@@ -610,6 +611,8 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
+    if supervised:  # the harness settles lost commits with the worker.token file: accepted from here only
+        dep.supervisor.engine.add_credential("harness", server.token("worker.token"), None)
     for proc in [*([mcp_proc] if mcp_proc is not None else []), *procs]:
         proc.kill()
         proc.wait()

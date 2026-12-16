@@ -58,7 +58,8 @@ artifacts a restore to that point needs), refusals included.
   → fencing`` (the entry becomes ``to``), ``fencing → activating`` (``evidence``: the ``from``
   credentials the Engine shows disabled) and ``activating → active`` (the switch ends). Advancing
   to the phase already reached answers it again (the supervisor is idempotent per phase).
-  ``abandon {package, id}`` ends a switch still ``prepared``. ``upgrade`` (no fencing: for a
+  ``abandon {package, id}`` ends a switch still ``prepared``. A withdrawal, made before the switch
+  or during it, stays on the new version. ``upgrade`` (no fencing: for a
   deployment without per-version credentials) is refused while a switch is in progress.
 - **Uninstall** (C4) ``uninstall {package, disabled}`` ends hosting: only once the package is
   withdrawn, its withdrawal acknowledged by every managed provider, no switch in progress, no plan
@@ -194,6 +195,19 @@ def _policy(s: ConfiguratorState, op: str, types: list[str]) -> int:
     return pol["version"]
 
 
+def _keep_withdrawn(s: ConfiguratorState, locked: dict, new: dict) -> dict:
+    """``new`` replacing ``locked``, with its withdrawal: a new version, or an installation again,
+    never allows provisioning by itself. A type the new version adds is withdrawn too (a new policy
+    version, which the providers must acknowledge)."""
+    gone = set(s.policy["withdrawn"])
+    again = locked.get("version") is None and gone & set(new["types"])  # installed again, withdrawn before
+    if not locked.get("withdrawn") and not again:
+        return new
+    added = sorted(set(new["types"]) - gone)
+    at = _policy(s, "withdraw", added) if added else locked.get("withdrawn_at", s.policy["version"])
+    return {**new, "withdrawn": True, "withdrawn_at": at}
+
+
 def _hosted(entry: dict) -> dict:
     """An entry without its switch: what is hosted."""
     return {k: v for k, v in entry.items() if k != "switch"}
@@ -228,11 +242,11 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
             return P.refused("not_acknowledged")  # a provider may still provision it
         if sw is not None:
             return P.refused("switch_in_progress")
-        if not isinstance(req.get("disabled"), list):
-            return P.refused("not_disabled")  # the supervisor disables its credentials first
         types = set(locked["types"])
         if any(t in json.dumps(st.get("req", {})) for st in s.plan for t in types):
-            return P.refused("in_plan")
+            return P.refused("in_plan")  # the system's own configuration needs it
+        if not isinstance(req.get("disabled"), list):  # last: every other premise holds
+            return P.refused("not_disabled")  # the supervisor disables its credentials, then asks again
         s.lock = {k: v for k, v in s.lock.items() if k != name}
         s.uninstalled = {**s.uninstalled, name: {**_hosted(locked), "disabled": req["disabled"]}}
         return P.ok({"uninstalled": name, "types": sorted(types)})
@@ -244,11 +258,7 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
     why, new = _compatible(locked, req)
     if why is not None:
         return why
-    if locked.get("withdrawn"):  # an upgrade does not allow provisioning again
-        new = {**new, "withdrawn": True, "withdrawn_at": locked.get("withdrawn_at", 0)}
-        added = sorted(set(new["types"]) - set(locked["types"]))
-        if added:
-            new["withdrawn_at"] = _policy(s, "withdraw", added)
+    new = _keep_withdrawn(s, locked, new)
     s.lock = {**s.lock, name: new}
     return P.ok({"upgraded": name, "version": new["version"]})
 
@@ -260,13 +270,9 @@ def _prepare(s: ConfiguratorState, req: dict, name: Any, locked: dict | None) ->
         return P.refused("stale_generation")  # another change since the supervisor read the lock
     if locked is not None and locked.get("switch") is not None:
         return P.refused("switch_in_progress")
-    if locked is not None and locked.get("withdrawn"):
-        return P.refused("withdrawn")  # allow it first: a switch hosts what may be provisioned
     why, new = _compatible(locked if locked is not None else s.uninstalled.get(name), req)
     if why is not None:
         return why
-    if locked is None and set(new["types"]) & set(s.policy["withdrawn"]):  # installed again: still withdrawn
-        new = {**new, "withdrawn": True, "withdrawn_at": s.policy["version"]}
     sw = {"id": s.generation + 1, "phase": "prepared", "to": new,
           "from": None if locked is None else {"version": locked["version"], "digest": locked.get("digest")}}
     if locked is None:  # installed (again): hosted from fencing on
@@ -297,7 +303,7 @@ def _advance(s: ConfiguratorState, req: dict, name: str, locked: dict) -> dict:
     if to != at + 1:
         return P.refused("not_next")
     if phase == "fencing":
-        entry = {**sw["to"], "switch": {**sw, "phase": "fencing"}}
+        entry = {**_keep_withdrawn(s, locked, sw["to"]), "switch": {**sw, "phase": "fencing"}}
     elif phase == "activating":
         if not isinstance(req.get("evidence"), dict):
             return P.refused("no_evidence")  # the Engine's confirmation that from's credentials are disabled

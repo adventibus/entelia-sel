@@ -231,7 +231,11 @@ class Supervisor:
             elif manifest is not None and (sw["to"]["version"], sw["to"]["digest"]) != (
                     str(manifest["metadata"]["version"]), digest):
                 raise ToolError(f"{package}: switch {sw['id']} to {sw['to']['version']} is in progress")
-            return self.drive(package, sw["id"])
+            out = self.drive(package, sw["id"])
+            pol = self.configurator()["policy"]
+            if pol["complete"] < pol["version"]:  # a withdrawn package's new version added types
+                out["policy"] = self.sync_policy()
+            return out
 
     def prepared(self, package: str, manifest: dict, digest: str) -> None:
         """The new version's artifacts are in the store: its wheel with this digest and its catalog
@@ -331,29 +335,51 @@ class Supervisor:
 
     # ---- uninstall and unhostable (C4) ---------------------------------------------------------
 
-    def uninstall(self, package: str) -> dict:
+    def uninstall(self, package: str, dry_run: bool = False) -> dict:
+        """Ends hosting (C4). The Configurator is asked first without the ``disabled`` list: it
+        refuses for any premise that does not hold, and nothing is fenced for an uninstall that
+        cannot be made. Then the package's credentials are disabled and it is asked again. With
+        ``dry_run``: the executors that would wait, nothing changed but the providers' policy."""
         with self.exclusive():
             self.engine.credentials()  # E-10 is required: the supervisor must fence it
-            st = self.configurator()
-            entry = (st or {}).get("lock", {}).get(package)
+            st = self.configurator() or {"lock": {}, "uninstalled": {}}
+            entry = st["lock"].get(package)
+            if entry is None and package in st["uninstalled"]:  # an earlier run ended here: finish it
+                disabled = self.fence(package)
+                self.withdraw_handoff(package)
+                return {"uninstalled": package, "types": sorted(st["uninstalled"][package]["types"]),
+                        "disabled": disabled, "unhostable": self.unhostable()}
             if entry is None:
                 raise ToolError(f"{package} is not in the system's lock")
             if not entry.get("withdrawn"):
                 raise ToolError(f"{package} is not withdrawn: withdraw it first")
             self.sync_policy()  # every managed provider acknowledged its withdrawal
+            self.point("uninstall:synced")
+            asked = self.call({"op": "uninstall", "package": package})
+            if asked != {"refused": "not_disabled"}:
+                raise ToolError(f"uninstall {package}: {asked}")
+            if dry_run:
+                return {"would_uninstall": package, "unhostable": self.unhostable(without=package)}
             disabled = self.fence(package)
             self.point("uninstall:fenced")
             out = self.call({"op": "uninstall", "package": package, "disabled": disabled})
-            if "ok" not in out:
+            if "ok" not in out:  # the lock changed meanwhile: it still hosts the package, so it is served
+                now = self.configurator()["lock"].get(package)
+                if now is not None and now.get("version") is not None and not now.get("switch"):
+                    self.issue(package, now["version"], now.get("digest"), list(now["types"]))
                 raise ToolError(f"uninstall {package}: {out}")
+            self.point("uninstall:committed")
             self.withdraw_handoff(package)
             return {**out["ok"], "disabled": disabled, "unhostable": self.unhostable()}
 
-    def unhostable(self) -> list[dict]:
+    def unhostable(self, without: str | None = None) -> list[dict]:
         """Executors of types no locked package hosts (uninstalled, or never installed here), with
         what they are doing: their requests read and not answered, their outstanding calls. They
-        wait, with their states committed."""
+        wait, with their states committed. ``without``: as if that package were uninstalled."""
         st = self.configurator() or {"lock": {}, "uninstalled": {}}
+        if without in st["lock"]:
+            st = {**st, "lock": {n: e for n, e in st["lock"].items() if n != without},
+                  "uninstalled": {**st["uninstalled"], without: st["lock"][without]}}
         hosted = set()
         for e in st["lock"].values():
             hosted |= set(e.get("types") or {})
@@ -411,13 +437,19 @@ class Supervisor:
                     raise ToolError("a restore needs --expected-generation")
                 restored = self.engine.restore(prefix, expected_generation)
                 self.log(f"restored to {prefix}: {restored}")
+                self.point("restored")
             return {"quiesced": q["disabled"], "restored": restored, **self.resume(lock_file)}
 
     def recover(self, lock_file: Path | None = None) -> dict:
         """Disaster recovery (the store replaced by a backup, its credential table with it): the
         E-10 recovery bootstrap disables every credential the backup holds, whatever its state, so
         no token handed out before can act again; the old tokens kept here are deleted. Then as
-        after a restore, with new credentials only."""
+        after a restore, with new credentials only.
+
+        A credential disabled after the backup is enabled in it, so an Engine serving the replaced
+        store accepts old tokens until this runs. The procedure therefore runs ``entelia-server
+        credentials disable-all`` on the store before the Engine serves it, then this command (which
+        repeats it: nothing is left enabled)."""
         with self.exclusive():
             done = self.engine.disable_all()
             for f in (self.home / "tokens").glob("*.token"):
@@ -462,94 +494,107 @@ class Supervisor:
 
     # ---- purge (C4) ----------------------------------------------------------------------------
 
-    def retained(self, keep_locks: list[Path]) -> tuple[set[tuple[str, str]], set[str]]:
-        """``(package, digest)`` pairs whose artifacts are retained, and the types of current
-        executors that no known entry names (every package providing one is retained)."""
-        keep: set[tuple[str, str]] = set()
+    def retained(self, keep: list[Path]) -> tuple[set[tuple[str, str]], set[str]]:
+        """``(package, digest)`` pairs whose artifacts are retained, and the types of executors that no
+        known entry names (every wheel providing one is retained). Retained for: the current lock;
+        every lock a restore can bring back (the one at the horizon, and each change after it); the
+        executors that wait now, and at the horizon, for an uninstalled package; the backups
+        (``keep``: files of ``references``, or plain locks)."""
+        pairs: set[tuple[str, str]] = set()
+        loose: set[str] = set()
 
-        def entries(lock: dict) -> None:
-            for n, e in lock.items():
-                if isinstance(e, dict) and e.get("digest"):
-                    keep.add((n, e["digest"]))
-                if isinstance(e, dict) and e.get("switch"):
-                    keep.add((n, e["switch"]["to"]["digest"]))
+        def point(st: dict, executors: list[Any]) -> None:
+            """What the system at one restorable point needs."""
+            pairs.update(references_of(st["lock"]))
+            hosted = {t for e in st["lock"].values() for t in (e.get("types") or {})}
+            for t in {x for x in executors if x is not None} - hosted:
+                u = next(((n, u["digest"]) for n, u in (st.get("uninstalled") or {}).items()
+                          if t in (u.get("types") or {}) and u.get("digest")), None)
+                if u is not None:
+                    pairs.add(u)
+                else:
+                    loose.add(t)
 
-        st = self.configurator() or {"lock": {}, "uninstalled": {}, "changes": []}
-        entries(st["lock"])
-        # locks committed at or after the horizon: a restore can bring any of them back
-        horizon = self.engine.horizon()
-        snap = self.engine.snapshot(horizon)
-        base = 0
-        for e in (snap.get("executors") or {}).values():
+        empty = {"lock": {}, "uninstalled": {}, "changes": []}
+        now = self.configurator() or empty
+        point(now, [e["type"] for e in self.engine.executors()])
+        then, types = empty, []
+        for e in (self.engine.snapshot(self.engine.horizon()).get("executors") or {}).values():
             s = state_of(e["data"])
-            if s and s[0] == "std.configurator":
-                entries(s[1]["lock"])
-                base = len(s[1].get("changes") or [])
-        for ch in (st.get("changes") or [])[base:]:
-            for e in ch.get("entry") or []:
-                if e.get("digest"):
-                    keep.add((ch["package"], e["digest"]))
-        for f in keep_locks:  # retained backups
-            entries(json.loads(Path(f).read_text()))
-        # current executors: their package's version is retained
-        hosted = {t for e in st["lock"].values() for t in (e.get("types") or {})}
-        loose = set()
-        for e in self.engine.executors():
-            t = e["type"]
-            if t is None or t in hosted:
-                continue
-            u = next(((n, u) for n, u in st.get("uninstalled", {}).items() if t in (u.get("types") or {})), None)
-            if u is not None and u[1].get("digest"):
-                keep.add((u[0], u[1]["digest"]))
+            if s:
+                types.append(s[0])
+                if s[0] == "std.configurator":
+                    then = s[1]
+        point(then, types)
+        for ch in (now.get("changes") or [])[len(then.get("changes") or []):]:
+            pairs.update((ch["package"], e["digest"]) for e in ch.get("entry") or [] if e.get("digest"))
+        for f in keep:
+            doc = json.loads(Path(f).read_text())
+            if isinstance(doc.get("references"), list):  # what ``references`` wrote beside a backup
+                pairs.update((n, d) for n, d in doc["references"])
+                loose.update(doc.get("types") or [])
             else:
-                loose.add(t)
-        return keep, loose
+                pairs.update(references_of(doc))
+        return pairs, loose
 
-    def purge(self, keep_locks: list[Path], dry_run: bool = False) -> dict:
+    def references(self) -> dict:
+        """The artifacts this system and its restorable points need, to keep beside a backup of the
+        store: a later purge is given it (``--keep``), since a purge cannot see the backups."""
+        pairs, types = self.retained([])
+        return {"references": sorted(map(list, pairs)), "types": sorted(types)}
+
+    def unstage(self) -> list[str]:
+        """The wheels a purge set aside and did not finish with, put back (a killed run)."""
+        staged = Path(self.cfg.artifacts) / ".purging"
+        back = sorted(staged.glob("*.whl")) if staged.exists() else []
+        for w in back:
+            w.replace(Path(self.cfg.artifacts) / "wheels" / w.name)
+        return [w.name for w in back]
+
+    def purge(self, keep: list[Path], dry_run: bool = False) -> dict:
         """Deletes the package wheels nothing retains, only inside a verified quiesced boundary:
         checked before, the wheels set aside, checked again (no credential added or enabled, no
-        executor of a new type), then deleted; otherwise put back."""
+        executor of a new type), then deleted; otherwise put back. The answer shows the executors
+        that wait for an uninstalled package (theirs are retained)."""
         if self.cfg.artifacts is None:
             raise ToolError("purge needs --artifacts")
         with self.exclusive():
+            self.unstage()
             problems = self.boundary_problems()
-            if problems:
+            if problems and not dry_run:
                 raise ToolError("purge only inside a quiesced boundary: " + "; ".join(problems))
-            names = sorted(c["name"] for c in self.credential_list())
-            types = sorted({e["type"] or "" for e in self.engine.executors()})
-            keep, loose = self.retained(keep_locks)
-            wheels = Path(self.cfg.artifacts) / "wheels"
+
+            def seen() -> tuple[list[str], set[str]]:
+                return sorted(c["name"] for c in self.credential_list()), {e["type"] or "" for e in self.engine.executors()}
+            names, types = seen()
+            pairs, loose = self.retained(keep)
             gone = []
-            for whl in sorted(wheels.glob("*.whl")):
+            for whl in sorted((Path(self.cfg.artifacts) / "wheels").glob("*.whl")):
                 ident = wheel_identity(whl)
                 if ident is None:
                     continue  # the SDK, entelia-std, third-party: not a Worker Package
                 name, digest, provided = ident
-                if (name, digest) in keep or provided & loose:
-                    continue
-                gone.append(whl)
+                if (name, digest) not in pairs and not provided & loose:
+                    gone.append(whl)
+            waiting = self.unhostable()
             if dry_run:
-                return {"purged": [], "would_purge": [w.name for w in gone]}
+                return {"purged": [], "would_purge": [w.name for w in gone], "unhostable": waiting, "problems": problems}
             staged = Path(self.cfg.artifacts) / ".purging"
             staged.mkdir(exist_ok=True)
             for w in gone:
                 w.replace(staged / w.name)
             self.point("purge:staged")
             again = self.boundary_problems()
-            names2 = sorted(c["name"] for c in self.credential_list())
-            types2 = sorted({e["type"] or "" for e in self.engine.executors()})
-            if again or names2 != names or not set(types2) <= set(types):
-                for w in gone:
-                    (staged / w.name).replace(w)
-                raise ToolError("the boundary did not hold during the purge; nothing deleted: "
-                                + "; ".join(again + ([f"credentials changed: {sorted(set(names2) ^ set(names))}"]
-                                                     if names2 != names else [])
-                                            + ([f"new executor types {sorted(set(types2) - set(types))}"]
-                                               if not set(types2) <= set(types) else [])))
-            for w in gone:
-                (staged / w.name).unlink()
-            shutil.rmtree(staged, ignore_errors=True)
-            return {"purged": [w.name for w in gone]}
+            names2, types2 = seen()
+            if names2 != names:
+                again.append(f"credentials changed: {sorted(set(names2) ^ set(names))}")
+            if types2 - types:
+                again.append(f"new executor types {sorted(types2 - types)}")
+            if again:
+                self.unstage()
+                raise ToolError("the boundary did not hold during the purge; nothing deleted: " + "; ".join(again))
+            shutil.rmtree(staged)
+            return {"purged": [w.name for w in gone], "unhostable": waiting}
 
     # ---- status --------------------------------------------------------------------------------
 
@@ -580,6 +625,16 @@ class Supervisor:
             out["credentials"] = str(e)
         out["unhostable"] = len(self.unhostable())
         return out
+
+
+def references_of(lock: dict) -> set[tuple[str, str]]:
+    """The ``(package, digest)`` pairs a lock names, a switch's new version included."""
+    out = set()
+    for n, e in lock.items():
+        for x in (e, (e.get("switch") or {}).get("to") or {}):
+            if x.get("digest"):
+                out.add((n, x["digest"]))
+    return out
 
 
 def wheel_identity(whl: Path) -> tuple[str, str, set[str]] | None:

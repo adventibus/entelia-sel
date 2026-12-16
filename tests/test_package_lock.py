@@ -143,9 +143,9 @@ def test_withdraw_allow_and_uninstall_are_separate_decisions():
     assert lock_change(s, gone) == {"refused": "not_acknowledged"}  # a provider may still provision it
     assert lock_change(s, {"op": "acknowledged", "version": 2, "providers": []}) == {"refused": "bad_request"}
     assert lock_change(s, {"op": "acknowledged", "version": 1, "providers": ["sandbox"]}) == {"ok": {"complete": 1}}
-    assert lock_change(s, {**gone, "disabled": None}) == {"refused": "not_disabled"}
+    assert lock_change(s, {**gone, "disabled": None}) == {"refused": "not_disabled"}  # every other premise holds
     s.plan = [{"id": "create:docs", "to": "root", "req": {"op": "create", "type": "acme.pdf"}}]
-    assert lock_change(s, gone) == {"refused": "in_plan"}
+    assert lock_change(s, gone) == lock_change(s, {**gone, "disabled": None}) == {"refused": "in_plan"}
     s.plan = []
     assert lock_change(s, gone) == {"ok": {"uninstalled": "acme/pdf", "types": ["acme.pdf"]}}
     assert "acme/pdf" not in s.lock and s.uninstalled["acme/pdf"]["disabled"] == gone["disabled"]
@@ -153,6 +153,47 @@ def test_withdraw_allow_and_uninstall_are_separate_decisions():
     assert lock_change(s, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf", "policy": 2}}
     assert s.lock["acme/pdf"]["withdrawn"] is False and s.policy["withdrawn"] == []
     assert lock_change(s, {"op": "withdraw", "package": "nope"}) == {"refused": "not_locked"}
+
+
+def test_a_switch_keeps_a_withdrawal_made_before_it_or_during_it():
+    """C2 with C3: a new version never allows provisioning again by itself. A withdrawal made before
+    the switch, or while it is ``prepared``, is on the entry the switch makes current; a type the
+    version adds is withdrawn with it, as a policy version the providers must acknowledge; a
+    package installed again after a withdrawn uninstall is withdrawn still."""
+    from entelia_core.configurator import ConfiguratorState, lock_change
+    from entelia_std import lock as L
+
+    def manifest(version: str, *types: str) -> dict:
+        return {"metadata": {"name": "acme/pdf", "version": version},
+                "programs": [{"type": t, "description": {"operations": {}}} for t in types]}
+
+    def switched(s: ConfiguratorState, m: dict, during=None) -> dict:
+        sw = lock_change(s, {"op": "prepare", "package": "acme/pdf", "manifest": m, "digest": "d2",
+                             "generation": s.generation})["ok"]["switch"]
+        if during:
+            during()
+        for phase in ("fencing", "activating", "active"):
+            out = lock_change(s, {"op": "advance", "package": "acme/pdf", "id": sw["id"], "phase": phase, "evidence": {}})
+            assert "ok" in out, out
+        return s.lock["acme/pdf"]
+    v1, v2 = manifest("0.1.0", "acme.pdf"), manifest("0.2.0", "acme.pdf", "acme.new")
+    withdraw = {"op": "withdraw", "package": "acme/pdf"}
+
+    for when in ("before", "during"):
+        s = ConfiguratorState(lock={"acme/pdf": L.entry(v1, "d1")}, plan=[])
+        if when == "before":
+            lock_change(s, withdraw)
+        e = switched(s, v2, None if when == "before" else lambda: lock_change(s, withdraw))
+        assert (e["version"], e["withdrawn"], e["withdrawn_at"]) == ("0.2.0", True, 2), (when, e)
+        assert s.policy["withdrawn"] == ["acme.new", "acme.pdf"] and s.policy["version"] == 2
+        assert lock_change(s, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "not_acknowledged"}
+    lock_change(s, {"op": "acknowledged", "version": 2, "providers": ["p"]})
+    assert "ok" in lock_change(s, {"op": "uninstall", "package": "acme/pdf", "disabled": []})
+    e = switched(s, v2)  # installed again
+    assert e["withdrawn"] is True and s.policy["version"] == 2
+    assert "ok" in lock_change(s, {"op": "allow", "package": "acme/pdf"}) and s.policy["withdrawn"] == []
+    s = ConfiguratorState(lock={"acme/pdf": L.entry(v1, "d1")}, plan=[])
+    assert not switched(s, v2).get("withdrawn") and s.policy["version"] == 0  # nothing withdrawn: nothing added
 
 
 def test_a_provider_refuses_a_withdrawn_type_from_its_committed_policy(tmp_path):

@@ -12,6 +12,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -202,8 +205,46 @@ def test_supervised_system_boots_with_one_credential_per_locked_version(deployme
     assert sid
 
 
+KILLED = """
+import json, os, signal, sys
+from pathlib import Path
+from entelia_packages import Config, Supervisor
+a = json.load(sys.stdin)
+sup = Supervisor(Config(**{**a["cfg"], "home": Path(a["cfg"]["home"]), "artifacts": Path(a["cfg"]["artifacts"])}),
+                 log=lambda m: None)
+sup.point = lambda name: os.kill(os.getpid(), signal.SIGKILL) if name == a["at"] else None
+getattr(sup, a["method"])(*a["args"], **a["kw"])
+"""
+
+
+def killed(d, at: str, method: str, *args, **kw) -> None:
+    """The tool in a process of its own, killed (SIGKILL) at the point ``at``. The deployment then
+    follows the hand-off files as they stand."""
+    import dataclasses
+    cfg = {k: str(v) if isinstance(v, Path) else v for k, v in dataclasses.asdict(d.supervisor.cfg).items()}
+    p = subprocess.run([sys.executable, "-c", KILLED], input=json.dumps(
+        {"cfg": cfg, "at": at, "method": method, "args": args, "kw": kw}), capture_output=True, text=True, timeout=180)
+    assert p.returncode == -signal.SIGKILL, (at, p.returncode, p.stdout, p.stderr)
+    follow(d)
+
+
+def follow(d) -> None:
+    """The deployment's side of the hand-offs: each file's Worker runs; a package without one has none."""
+    files = [json.loads(f.read_text()) for f in (d.dir / "packages" / "handoff").glob("*.json")]
+    for h in files:
+        d.handoff(h)
+    for name in set(d.handed) - {f"pkg:{h['package']}" for h in files}:
+        d.kill_worker(name)
+        d.handed.pop(name)
+
+
+def token_of(d, credential: str) -> str:
+    return (d.dir / "packages" / "tokens" / f"{credential}.token").read_text()
+
+
 def recorded(d) -> list[tuple[float, str, dict, int, Any]]:
-    """The Engine requests the recorder saw: ``(time ms, path, body, status, answer)``."""
+    """The Engine requests the recorder saw: ``(time ms sent, path, body, status, answer)``; a
+    disable's time is its answer's."""
     sends, rows = {}, []
     with open(d.server.dir / "recorded.jsonl") as f:
         for line in f:
@@ -212,9 +253,46 @@ def recorded(d) -> list[tuple[float, str, dict, int, Any]]:
                 sends[e["id"]] = e
             elif "status" in e and e["id"] in sends:
                 s = sends.pop(e["id"])
-                rows.append((s["t"], s["send"]["path"], s["send"].get("body") or {}, e["status"], e["answer"]))
+                path = s["send"]["path"]
+                rows.append((e["t"] if path.endswith("/disable") else s["t"], path, s["send"].get("body") or {},
+                             e["status"], e["answer"]))
     return rows
 
+
+def after_the_fence(d, old: str) -> tuple[list, list]:
+    """What the Engine answered Workers of the credential ``old`` once its disable was answered:
+    the requests it accepted, and the ones it refused."""
+    rows = recorded(d)
+    [at] = [r[0] for r in rows if r[1] == f"/v1/admin/worker-credentials/{old}/disable" and r[3] == 200][:1]
+    mine = [r for r in rows if str(r[2].get("worker", "")).startswith(old) and r[0] > at]
+    return [r for r in mine if r[3] < 300], [r for r in mine if r[3] == 403]
+
+
+def bump(d, tmp: Path, package: str) -> tuple[Path, dict, str]:
+    """A standard package's next version, 0.2.0, its code unchanged: built as a wheel, installed in
+    a copy of its environment (``d.version_envs``); its wheel, manifest and digest."""
+    import yaml
+    from entelia_packages import wheel_manifest
+    short = package.split("/")[1]
+    src = tmp / f"{short}-src"
+    shutil.copytree(HERE.parent / "packages" / short, src, ignore=shutil.ignore_patterns("*.egg-info", "build", "__pycache__"))
+    py = src / "pyproject.toml"
+    assert 'version = "0.1.0"' in py.read_text()
+    py.write_text(py.read_text().replace('version = "0.1.0"', 'version = "0.2.0"', 1))
+    mf = src / "src" / f"entelia_{short}" / "entelia.yaml"
+    m = yaml.safe_load(mf.read_text())
+    m["metadata"]["version"] = "0.2.0"
+    mf.write_text(yaml.safe_dump(m))
+    subprocess.run(["uv", "build", "--wheel", "--quiet", "--out-dir", str(tmp / "built"), str(src)], check=True)
+    [whl] = (tmp / "built").glob(f"entelia_{short}-0.2.0-*.whl")
+    pool = next(env for env, pkgs in d.pools.items() if package in pkgs)
+    env = tmp / f"{short}-envs" / pool
+    shutil.copytree(d.envs / pool, env, symlinks=True)
+    subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(env / "bin" / "python"), "--no-deps", "--offline",
+                    str(whl)], check=True)
+    d.version_envs[(package, "0.2.0")] = env.parent
+    manifest, digest = wheel_manifest(whl)
+    return whl, manifest, digest
 
 def store_with(tmp: Path, *wheels: Path) -> Path:
     """An artifact store of the tests' own: the built wheels and ``wheels`` (never the shared one)."""
@@ -248,14 +326,14 @@ PHASE_POINTS = ["prepared", "fencing", "fenced", "issue:written", "issue:added",
 @pytest.mark.artifacts
 @pytest.mark.supervised
 @pytest.mark.definition(add_docs, {"model": "pdf"})
-def test_a_switch_survives_a_crash_at_each_phase_and_fences_the_old_version(deployment, tmp_path):
-    """C2 under load: the supervisor crashes at every point of the switch and is run again; each
+def test_a_switch_survives_a_kill_at_each_step_and_fences_the_old_version(deployment, tmp_path):
+    """C2 under load: the tool is killed (SIGKILL) at every point of the switch and run again; each
     time it continues from the committed phase. The Configurator's own Worker is replaced
     mid-switch. A concurrent switch is refused by the generation check. After ``fencing`` the old
     credential commits nothing (the Engine refuses it; a Worker with a stale lock file is refused
     alike); the new one is issued only after the fence is confirmed; every task is served, by the
     new version from the fence on."""
-    from entelia_packages import Crash, ToolError
+    from entelia_packages import ToolError
     d, sup = deployment, deployment.supervisor
     (d.dir / "ws" / "users" / "alice" / "report.pdf").write_bytes(document(["one page"]))
     sid = d.session(ALICE)
@@ -281,9 +359,7 @@ def test_a_switch_survives_a_crash_at_each_phase_and_fences_the_old_version(depl
     t.start()
 
     gen = lock_of(d)["generation"]
-    sup.crash_at = {"prepared"}
-    with pytest.raises(Crash):
-        sup.switch("acme/pdf", manifest, digest)
+    killed(d, "prepared", "switch", "acme/pdf", manifest, digest)
     # concurrent switches: a supervisor that read the old generation is refused, and so is a second switch
     got = d.admin("stale", "bootstrap:lookup", {"op": "prepare", "package": "acme/pdf", "manifest": manifest,
                                                  "digest": digest, "generation": gen})
@@ -294,9 +370,7 @@ def test_a_switch_survives_a_crash_at_each_phase_and_fences_the_old_version(depl
     assert enabled(d, "acme/pdf") == [old]  # prepared: nothing issued
 
     for point in PHASE_POINTS[1:]:
-        sup.crash_at = {point}
-        with pytest.raises(Crash):
-            sup.switch("acme/pdf")  # no version given: the switch in progress, from its committed phase
+        killed(d, point, "switch", "acme/pdf")  # no version given: the switch in progress, from its committed phase
         phase = (lock_of(d)["lock"]["acme/pdf"].get("switch") or {}).get("phase", "active")
         if point == "fencing":
             assert phase == "fencing" and enabled(d, "acme/pdf") == [old]  # committed; not yet disabled
@@ -309,7 +383,7 @@ def test_a_switch_survives_a_crash_at_each_phase_and_fences_the_old_version(depl
             assert worker_call(d, old_token, f"{old}/stale") == 403  # whatever its lock file says
         if point in ("fenced", "issue:written"):
             assert enabled(d, "acme/pdf") == []  # issued only after the fence
-    sup.crash_at = set()  # the last crash came after the active commit: the switch is complete
+    # the last kill came after the active commit: the switch is complete
     with pytest.raises(ToolError, match="no switch in progress"):
         sup.switch("acme/pdf")  # nothing left to continue
 
@@ -324,12 +398,10 @@ def test_a_switch_survives_a_crash_at_each_phase_and_fences_the_old_version(depl
     assert not errors and load and all(x == "docs__text: 1 pages: one page" for x in load), (errors, load[-3:])
 
     fenced_at = listed[old]["disabled_ms"]
+    accepted, refused = after_the_fence(d, old)
+    assert not accepted, accepted[:3]
+    assert refused  # the Engine's refusals of the old Worker, which still ran
     rows = recorded(d)
-    old_commits = [r for r in rows if r[1] == "/v1/engine/commit" and str(r[2].get("worker", "")).startswith(old)
-                   and r[0] > fenced_at + 50 and r[3] == 200]
-    assert not old_commits, old_commits[:3]
-    refused = [r for r in rows if str(r[2].get("worker", "")).startswith(old) and r[3] == 403]
-    assert refused  # the Engine's refusals of the old credential, counted
     docs = {e for e, t_, _, _ in d.states() if t_ == "acme.pdf"}
     served = {r[4]["executor"]: r[2]["worker"] for r in rows if r[1] == "/v1/engine/acquire" and r[3] == 200
               and r[0] > fenced_at and isinstance(r[4], dict) and r[4].get("executor") in docs}
@@ -383,6 +455,11 @@ def test_uninstall_ends_hosting_only_and_a_direct_spawn_waits_unhostable(deploym
     data = base64.b64encode(pdf(["kept"])).decode()
     assert "ok" in d.admin("x1", "l1", {"op": "text", "data": data})  # served before the uninstall
 
+    ahead = sup.uninstall("acme/pdf", dry_run=True)["unhostable"]  # shown before: what would wait
+    assert [x["type"] for x in ahead] == ["acme.pdf"] and enabled(d, "acme/pdf") == [v2]
+    for point in ("uninstall:synced", "uninstall:fenced", "uninstall:committed"):  # killed at each step, run again
+        killed(d, point, "uninstall", "acme/pdf")
+        assert (enabled(d, "acme/pdf") == [v2]) == (point == "uninstall:synced")
     out = sup.uninstall("acme/pdf")
     assert out["uninstalled"] == "acme/pdf" and v2 in out["disabled"]
     assert enabled(d, "acme/pdf") == [] and "pkg:acme/pdf" not in d.workers
@@ -408,7 +485,7 @@ def test_uninstall_ends_hosting_only_and_a_direct_spawn_waits_unhostable(deploym
     assert again != v2 and lock_of(d)["lock"]["acme/pdf"]["withdrawn"] is True
     for key in ("x2", "x3"):
         got = until(lambda: answer(d, key), 60, f"{key} answered")
-        assert got == {"ok": {"text": ["kept"]}} or "ok" in got, got
+        assert got["ok"]["text"] == ["kept"], got
     assert sup.unhostable() == []
     assert sup.withdraw("acme/pdf", "allow")["allowed"] == "acme/pdf"
 
@@ -428,7 +505,6 @@ def test_a_restore_racing_a_switch_runs_only_the_restored_versions_and_purge_nee
     retains (the version only the abandoned history named), and the system then resumes with new
     credentials again."""
     from entelia_packages import ToolError
-    from entelia_packages import Crash
     d, sup = deployment, deployment.supervisor
     out2, whl, manifest, digest = acme_v2(tmp_path)
     sup.cfg.artifacts = store_with(tmp_path, whl)
@@ -436,10 +512,7 @@ def test_a_restore_racing_a_switch_runs_only_the_restored_versions_and_purge_nee
     _, before, gen = admin_state(d)
     tokens = {n: (d.dir / "packages" / "tokens" / f"{n}.token").read_text()
               for c in d.supervisor.engine.credentials()["credentials"] for n in [c["name"]]}
-    sup.crash_at = {"activating"}
-    with pytest.raises(Crash):
-        sup.switch("acme/pdf", manifest, digest)
-    sup.crash_at = set()
+    killed(d, "activating", "switch", "acme/pdf", manifest, digest)
     assert lock_of(d)["lock"]["acme/pdf"]["switch"]["phase"] == "activating"
     [v2] = enabled(d, "acme/pdf")
     tokens[v2] = (d.dir / "packages" / "tokens" / f"{v2}.token").read_text()
@@ -459,8 +532,26 @@ def test_a_restore_racing_a_switch_runs_only_the_restored_versions_and_purge_nee
         sup.purge([])
     q = sup.quiesce()
     assert not q["problems"] and sorted(q["disabled"]) == sorted(on)
+    wheels = Path(sup.cfg.artifacts) / "wheels"
+    # a backup taken on the abandoned history needs 0.2.0: kept, by its references file or its lock
+    for n, doc in enumerate(({"references": [["acme/pdf", digest]]}, {"acme/pdf": {"digest": digest}})):
+        (tmp_path / f"backup-{n}.json").write_text(json.dumps(doc))
+        assert sup.purge([tmp_path / f"backup-{n}.json"])["purged"] == []
+    assert sup.purge([], dry_run=True)["would_purge"] == [whl.name] and (wheels / whl.name).exists()
+    # a credential added during the purge (by anyone with the Engine's admin token): nothing is deleted
+    sup.point = lambda name: name == "purge:staged" and sup.engine.add_credential("intruder", "t" * 40, None)
+    with pytest.raises(ToolError, match="the boundary did not hold"):
+        sup.purge([])
+    assert (wheels / whl.name).exists()
+    del sup.point
+    with pytest.raises(ToolError, match="quiesced"):
+        sup.purge([])  # it is enabled
+    sup.engine.disable_credential("intruder")
+    killed(d, "purge:staged", "purge", [])  # killed with the wheel set aside: the next run starts over
+    assert not (wheels / whl.name).exists()
     gone = sup.purge([])["purged"]
     assert gone == [whl.name], gone  # 0.2.0: named only by the history the restore abandoned
+    assert not (wheels / whl.name).exists() and not (wheels.parent / ".purging").exists()
     assert sup.restore_check(lock_of(d)["lock"]) == []  # every restorable lock's wheels kept
     resumed = sup.restore_reconcile()["issued"]
     assert len(resumed) == len(on) and not set(resumed) & set(on)
@@ -470,20 +561,181 @@ def test_a_restore_racing_a_switch_runs_only_the_restored_versions_and_purge_nee
 
 @pytest.mark.artifacts
 @pytest.mark.supervised
-def test_disaster_recovery_disables_every_credential_then_issues_new_ones(deployment):
-    """C5, the disaster-recovery command (E10-10): the recovery bootstrap disables every credential
-    the store holds, the old tokens are deleted, and the system resumes under new credentials only;
-    every old token is refused."""
+@pytest.mark.definition(add_docs, {"model": "pdf"})
+def test_a_restore_across_a_finished_upgrade_killed_halfway_serves_the_restored_version(deployment, tmp_path):
+    """C5: an upgrade completed and used, then a restore to before it. The tool is killed right after
+    the Engine's restore and again while it issues the new credentials; nothing executes meanwhile
+    but what it has issued, and run again it completes. The session's document service is then
+    served by 0.1.0 again, under a new credential; 0.2.0's Worker, still running, is refused."""
+    d, sup = deployment, deployment.supervisor
+    (d.dir / "ws" / "users" / "alice" / "report.pdf").write_bytes(document(["one page"]))
+    sid = d.session(ALICE)
+    assert read_pdf(d, sid, "t1") == "docs__text: 1 pages: one page"
+    out2, whl, manifest, digest = acme_v2(tmp_path)
+    sup.cfg.artifacts = store_with(tmp_path, whl)
+    d.version_envs[("acme/pdf", "0.2.0")] = out2 / "envs"
+    [v1] = enabled(d, "acme/pdf")
+    v1_token = token_of(d, v1)
+    _, before, gen = admin_state(d)
+    assert sup.switch("acme/pdf", manifest, digest)["phase"] == "active"
+    assert read_pdf(d, sid, "t2") == "docs__text: 1 pages: one page"
+    [v2] = enabled(d, "acme/pdf")
+    v2_token = token_of(d, v2)
+    d.workers["old:acme"] = d.workers.pop("pkg:acme/pdf")  # its machine does not follow the hand-offs
+    d.handed.pop("pkg:acme/pdf")
+
+    killed(d, "restored", "restore_reconcile", prefix=before, expected_generation=gen)
+    assert all_enabled(d) == [] and lock_of(d)["lock"]["acme/pdf"]["version"] == "0.1.0"
+    killed(d, "issue:added", "restore_reconcile")
+    assert len(all_enabled(d)) == 1  # the first credential of the restored lock, no other
+    got = sup.restore_reconcile()
+    assert sorted(got["issued"]) == sorted(all_enabled(d))
+    [again] = enabled(d, "acme/pdf")
+    assert "@0.1.0@" in again and again != v1
+    assert worker_call(d, v1_token, f"{v1}/old") == worker_call(d, v2_token, f"{v2}/old") == 403
+    assert read_pdf(d, sid, "t3") == "docs__text: 1 pages: one page"
+    assert d.workers["old:acme"].poll() is None  # it runs still, and did nothing since
+    accepted, refused = after_the_fence(d, v2)
+    assert not accepted and refused, accepted[:3]
+    docs = {e for e, t_, _, _ in d.states() if t_ == "acme.pdf"}
+    by = [r[2]["worker"] for r in recorded(d) if r[1] == "/v1/engine/acquire" and r[3] == 200
+          and isinstance(r[4], dict) and r[4].get("executor") in docs]
+    assert by[-1].startswith(again), by[-3:]
+
+
+@pytest.mark.artifacts
+@pytest.mark.supervised
+def test_an_effect_cut_off_by_the_cut_over_is_uncertain_and_the_old_worker_commits_nothing(deployment, tmp_path):
+    """C2: the Sandbox package is switched while its Worker is inside a nonrepeatable run, and that
+    old Worker keeps running through the cut-over and after it (a machine that does not follow the
+    hand-offs). Its result is refused, the new version answers the call ``uncertain``, and the
+    command ran once."""
+    from test_e2e import answer as respond
+    d, sup = deployment, deployment.supervisor
+    whl, manifest, digest = bump(d, tmp_path, "entelia/sandbox")
+    sup.cfg.artifacts = store_with(tmp_path, whl)
+    [old] = enabled(d, "entelia/sandbox")
+    hold, log = d.dir / "hold", d.dir / "sandbox.log"
+    hold.write_text("")
+    sid = d.session(ALICE)
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
+    until(lambda: log.exists() and log.read_text().strip(), what="the run started")
+    d.workers["old:sandbox"] = d.workers.pop("pkg:entelia/sandbox")
+    d.handed.pop("pkg:entelia/sandbox")
+    assert sup.switch("entelia/sandbox", manifest, digest)["phase"] == "active"
+    hold.unlink()  # the old Worker's run ends now: it tries to commit its result
+    respond(d, ALICE, sid, "r1", "no")
+    ok = d.done(ALICE, sid, "t1")["result"]["ok"]
+    assert [(u["tool"], u["req"]["op"]) for u in ok["uncertain"]] == [("sandbox", "run")], ok
+    assert len(log.read_text().splitlines()) == 1  # started once, never again
+    assert d.workers["old:sandbox"].poll() is None
+    accepted, refused = after_the_fence(d, old)
+    assert not accepted and refused, accepted[:3]
+
+
+@pytest.mark.artifacts
+@pytest.mark.supervised
+def test_the_configurators_own_package_switches_though_killed_at_each_step(deployment, tmp_path):
+    """C2 for ``entelia/core``: its Worker runs the Configurator that commits the phases. The tool is
+    killed at every point and run again; from the fence to the hand-off no Worker hosts the
+    Configurator, and the switch completes on its new one."""
+    d, sup = deployment, deployment.supervisor
+    whl, manifest, digest = bump(d, tmp_path, "entelia/core")
+    sup.cfg.artifacts = store_with(tmp_path, whl)
+    [old] = enabled(d, "entelia/core")
+    killed(d, PHASE_POINTS[0], "switch", "entelia/core", manifest, digest)
+    for point in PHASE_POINTS[1:]:
+        killed(d, point, "switch", "entelia/core")
+    entry = lock_of(d)["lock"]["entelia/core"]
+    assert entry["version"] == "0.2.0" and "switch" not in entry
+    [new] = enabled(d, "entelia/core")
+    assert "@0.2.0@" in new and after_the_fence(d, old)[0] == []
+    assert d.session(ALICE)  # served by the new version
+
+
+@pytest.mark.artifacts
+@pytest.mark.supervised
+@pytest.mark.definition(add_docs, {"model": "pdf"})
+def test_an_uninstall_the_system_still_needs_is_refused_and_fences_nothing(deployment):
+    """C4: a package the system's own plan creates an executor of, or one still provisioned, is not
+    uninstalled; the refusal comes before anything is disabled, so it goes on serving."""
+    from entelia_packages import ToolError
+    d, sup = deployment, deployment.supervisor
+    (d.dir / "ws" / "users" / "alice" / "report.pdf").write_bytes(document(["one page"]))
+    sid = d.session(ALICE)
+    before = sorted(all_enabled(d))
+    with pytest.raises(ToolError, match="not withdrawn"):
+        sup.uninstall("acme/pdf")
+    sup.withdraw("acme/pdf")
+    for pkg in ("acme/pdf", "entelia/core"):
+        if pkg != "acme/pdf":
+            sup.withdraw(pkg)
+        with pytest.raises(ToolError, match="in_plan"):
+            sup.uninstall(pkg)
+    assert sorted(all_enabled(d)) == before and "acme/pdf" in lock_of(d)["lock"]
+    assert read_pdf(d, sid, "t1") == "docs__text: 1 pages: one page"
+
+
+@pytest.mark.artifacts
+@pytest.mark.supervised
+def test_the_recovery_command_disables_every_credential_then_issues_new_ones(deployment):
+    """C5, ``recover`` (E10-10): every credential the store holds is disabled, the old tokens
+    deleted, and the system resumes under new credentials only; every old token is refused."""
     d, sup = deployment, deployment.supervisor
     assert d.session(ALICE)
     before = all_enabled(d)
-    held = {n: (d.dir / "packages" / "tokens" / f"{n}.token").read_text() for n in before}
+    held = {n: token_of(d, n) for n in before}
     done = sup.recover()
     assert set(before) <= set(done["disabled"]) and len(done["issued"]) == len(before)
     assert not set(done["issued"]) & set(before) and sorted(all_enabled(d)) == sorted(done["issued"])
     assert all(worker_call(d, tok, f"{n}/old") == 403 for n, tok in held.items())
     assert not any((d.dir / "packages" / "tokens" / f"{n}.token").exists() for n in before)
     assert d.session(ALICE)
+
+
+@pytest.mark.artifacts
+@pytest.mark.supervised
+@pytest.mark.store_replaced
+def test_disaster_recovery_after_the_store_returns_to_a_backup_revives_no_old_token(deployment, tmp_path):
+    """C5, disaster recovery for real: a backup of the store, then an upgrade (0.1.0's credential
+    disabled), then the store replaced by the backup, whose table holds that credential enabled.
+    ``entelia-server credentials disable-all`` runs on it before the Engine serves; then
+    ``recover``. No token from before acts again, those disabled after the backup included, and
+    the backup's versions are served."""
+    d, sup = deployment, deployment.supervisor
+    out2, whl, manifest, digest = acme_v2(tmp_path)
+    sup.cfg.artifacts = store_with(tmp_path, whl)
+    d.version_envs[("acme/pdf", "0.2.0")] = out2 / "envs"
+    assert d.session(ALICE)
+    held = {n: token_of(d, n) for n in all_enabled(d)}
+    [v1] = enabled(d, "acme/pdf")
+
+    def server(*args: str) -> str:
+        p = subprocess.run([str(d.server.bin), *args, "--config", "server.toml"], cwd=d.server.dir, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        return p.stdout
+    backup = tmp_path / "backup.db"
+    server("backup", str(backup))
+    assert sup.switch("acme/pdf", manifest, digest)["phase"] == "active"
+    held |= {n: token_of(d, n) for n in enabled(d, "acme/pdf")}
+    assert worker_call(d, held[v1], f"{v1}/old") == 403
+
+    d.server.stop()
+    for f in d.server.dir.glob("state.db*"):
+        f.unlink()
+    shutil.copy(backup, d.server.dir / "state.db")
+    listed = server("credentials", "list")
+    assert v1 in listed
+    server("credentials", "disable-all")
+    d.server.start()
+    assert all_enabled(d) == []  # nothing acted between: every Worker of before is refused already
+    known = {c["name"] for c in sup.engine.credentials()["credentials"]}
+    done = sup.recover()
+    assert all(worker_call(d, tok, f"{n}/old") in (401, 403) for n, tok in held.items())
+    assert v1 in known and worker_call(d, held[v1], f"{v1}/old") == 403
+    assert not set(done["issued"]) & set(held) and sorted(all_enabled(d)) == sorted(done["issued"])
+    assert lock_of(d)["lock"]["acme/pdf"]["version"] == "0.1.0"
+    assert d.session("tok-bob")
 
 
 def test_the_unrestricted_token_keeps_the_boundary_open(deployment, request):

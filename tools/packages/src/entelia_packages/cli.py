@@ -4,11 +4,12 @@
     entelia-packages [options] status
     entelia-packages [options] withdraw <package>
     entelia-packages [options] allow <package>
-    entelia-packages [options] uninstall <package>
+    entelia-packages [options] uninstall <package> [--dry-run]
     entelia-packages [options] unhostable
     entelia-packages [options] switch <package> [--wheel <wheel>] [--abandon]
     entelia-packages [options] quiesce
-    entelia-packages [options] purge [--keep-lock <lock.json>]… [--dry-run]
+    entelia-packages [options] references
+    entelia-packages [options] purge (--keep <references.json>… | --no-backups) [--dry-run]
     entelia-packages [options] restore-reconcile [--prefix N --expected-generation G] [--lock <lock.json>]
     entelia-packages [options] recover [--lock <lock.json>]
     entelia-packages [options] check-lock <lock.json>
@@ -24,18 +25,25 @@ toward the Configurator, ``bootstrap:lookup``), ``--on-handoff CMD`` (run after 
   through the Admin User's administrative ends, in version order; complete once each acknowledged.
 - ``uninstall``: needs the withdrawal complete; disables the package's credentials (E-10), then the
   Configurator ends hosting. Deletes nothing, ends no executor; prints the ``unhostable`` report.
+  Refused, with nothing disabled, while the system's plan needs the package. ``--dry-run`` shows the
+  executors that would wait.
 - ``switch``: with ``--wheel``, prepares a switch to that wheel (in ``--artifacts``) and drives it
   ``prepared → fencing → activating → active``; without, continues the switch in progress from its
   committed phase. ``--abandon`` ends a switch still ``prepared``.
 - ``quiesce``: every package credential disabled, the hand-offs withdrawn, the boundary checked
   (no credential enabled, the unrestricted ``worker_token_file`` token not accepted).
 - ``purge``: inside a quiesced boundary only: deletes the package wheels no current lock, no lock
-  at or after the horizon, no retained backup's lock (``--keep-lock``) and no current executor needs.
+  at or after the horizon, no retained backup and no waiting executor needs. A purge cannot see the
+  backups: give what each needs (``--keep``, the file ``references`` wrote when it was taken, or its
+  lock), or say there is none (``--no-backups``).
+- ``references``: the artifacts the system and its restorable points need, as JSON: keep it beside
+  each backup of the store.
 - ``restore-reconcile``: quiesce, restore (with ``--prefix``), check the artifacts, then new
   credentials for the restored lock's versions, unfinished switches continued, the policy synced.
   Without a Configurator yet (a new system), ``--lock`` names the lock to start from.
-- ``recover``: disaster recovery, after the store was replaced by a backup: the E-10 recovery
-  bootstrap disables every credential the backup knows, then as ``restore-reconcile``.
+- ``recover``: disaster recovery, after the store was replaced by a backup. First, before the Engine
+  serves that store: ``entelia-server credentials disable-all`` (a credential disabled after the
+  backup is enabled in it). Then this: every credential disabled, new ones as ``restore-reconcile``.
 - ``check-lock``: the restore check alone: every package of the lock is in ``--artifacts`` with its
   digest.
 """
@@ -72,14 +80,20 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     sub.add_parser("status")
     sub.add_parser("unhostable")
     sub.add_parser("quiesce")
-    for cmd in ("withdraw", "allow", "uninstall"):
+    sub.add_parser("references")
+    for cmd in ("withdraw", "allow"):
         sub.add_parser(cmd).add_argument("package")
+    u = sub.add_parser("uninstall")
+    u.add_argument("package")
+    u.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("switch")
     s.add_argument("package")
     s.add_argument("--wheel", type=Path)
     s.add_argument("--abandon", action="store_true")
     p = sub.add_parser("purge")
-    p.add_argument("--keep-lock", type=Path, action="append", default=[])
+    k = p.add_mutually_exclusive_group(required=True)
+    k.add_argument("--keep", type=Path, action="append", default=[])
+    k.add_argument("--no-backups", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     r = sub.add_parser("restore-reconcile")
     r.add_argument("--prefix", type=int)
@@ -130,7 +144,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd in ("withdraw", "allow"):
             out = sup.withdraw(args.package, args.cmd)
         elif args.cmd == "uninstall":
-            out = sup.uninstall(args.package)
+            out = sup.uninstall(args.package, args.dry_run)
+        elif args.cmd == "references":
+            out = sup.references()
         elif args.cmd == "unhostable":
             out = sup.unhostable()
         elif args.cmd == "switch":
@@ -147,7 +163,7 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(out, indent=1))
                 sys.exit(1)
         elif args.cmd == "purge":
-            out = sup.purge(args.keep_lock, args.dry_run)
+            out = sup.purge(args.keep, args.dry_run)
         elif args.cmd == "restore-reconcile":
             out = sup.restore_reconcile(args.prefix, args.expected_generation, args.lock)
         else:
