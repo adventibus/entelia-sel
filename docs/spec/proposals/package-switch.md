@@ -1,6 +1,12 @@
-# Package version switch, withdrawal and uninstall (package lifecycle P0), revision 1
+# Package version switch, withdrawal and uninstall (package lifecycle P0), revision 2
 
-Status: **proposal, for approval**. Production plan §8.3, P0 "Package lifecycle: safe version
+Status: **revision 2, for approval.** On 2026-12-16 the user approved C1, C3 and C6 in principle,
+and E-10's development on a separate branch. Revision 2 revises C2, C4 and C5 as the user required:
+- a recoverable switch lifecycle;
+- no uninstall race through a direct or delayed spawn;
+- no execution under the wrong version during restore reconciliation.
+
+It also defines every E-10 operation. Production plan §8.3, P0 "Package lifecycle: safe version
 switch, uninstall, restore", and the findings recorded in §8.2. It revises §1 of
 `package-lifecycle.md` (approved 2026-12-14).
 
@@ -29,25 +35,27 @@ server runs. The Engine still knows nothing of packages, versions or SEL. No For
 - The deployment's supervisor (the platform tool, §2 C6) keeps the set of enabled credentials
   equal to the versions in the committed lock.
 
-**C2. The version switch.**
-1. **Upgrade.** The Configurator commits the new lock, refused unless compatible
-   (`lock.incompatible`, unchanged). This is the decision.
-2. **Cut-over.** The supervisor reads the committed lock and **disables the old version's
-   credential** (E-10). In one Engine transaction:
-   - the credential stops being accepted;
-   - every right held by its Workers is revoked (the existing revoke).
-3. **Start.** The supervisor starts Workers of the new version under the new credential. Their
-   executors move over as after any Worker's loss (C2): the states are committed and nothing is
-   lost.
+**C2. The version switch: a recoverable lifecycle (revision 2).**
 
-**What this bounds:**
-- After step 2, the Engine refuses every acquire and commit of the old code (`403`; the rights
-  are revoked, so `stale_right`). This is enforced by access control, not by polling (P1, P2).
-- Between steps 1 and 2, old code may still commit. The upgrade's compatibility rule makes those
-  states and pending operations readable by the new code, which is the existing guarantee.
-- An old-version effect cut off by step 2 is `uncertain`, reported, and never repeated
-  automatically (H_NR; decision 1).
-- The Worker's own lock poll stays, as a faster exit. It is no longer what makes the switch safe.
+Each switch is a record in the Configurator's committed lock entry: `switch: {from, to, phase}`.
+The supervisor is idempotent per phase: after a crash it reads the committed phase and the
+Engine's credential list (E-10), and continues from there. The phases:
+
+| Phase | Entered when (committed by the Configurator, at the supervisor's call) | What the supervisor does in it |
+|---|---|---|
+| `prepared` | the new version's wheels are installed, its digest verified against the manifest, its catalog entry written; the upgrade passes `lock.incompatible` | adds the new credential (E-10); starts no Worker |
+| `fencing` | the lock's hosted version becomes `to` | disables `from`'s credential (E-10): every right under it is revoked in the same transaction, and no later acquire or commit is accepted |
+| `activating` | the Engine confirms the disable (its list shows `disabled`) | starts `to`'s Workers under the new credential |
+| `active` | a Worker of `to` has acquired and committed | `switch` is cleared; the old version's artifacts are kept (C4) |
+
+- A switch is complete only at `active`. Reading the lock alone never means "switched".
+- Old code may commit between the upgrade's commit and `fencing`'s disable. The compatibility
+  rule makes those states and pending operations readable by the new code. That window is
+  bounded by the supervisor's next step, not by a poll.
+- An old effect cut off by the disable is `uncertain`, never repeated (SEL-04).
+- A switch is abandoned only before `fencing`: the new credential is disabled and the lock entry
+  kept. From `fencing` on, it can only go forward, or be undone by another switch back to the
+  old version, which is a new switch with a new credential (C5).
 
 **C3. Withdrawal is committed state.**
 - `withdraw` and `allow` stay Configurator operations.
@@ -59,31 +67,61 @@ server runs. The Engine still knows nothing of packages, versions or SEL. No For
   its generation.
 - `runtime.withdrawn` and its file read are removed.
 
-**C4. Uninstall.**
-`uninstall {package}` is committed only when all of these hold:
-- the package is withdrawn;
-- every Provider acknowledged that withdrawal (C3);
-- the supervisor has **disabled the package's credential** (E-10), so no Worker can run its
-  types;
-- the executor count is read **after** both, from the Engine's admin view, and is zero.
+**C4. Uninstall (revision 2): hosting stops; removing artifacts is separate.**
 
-The count is still the caller's reading, but its premises close every creation path:
-- no Provider provisions the types (C3, committed);
-- an executor of the types spawned by some other program could only exist without a Worker able
-  to run it, and is seen by the count, which then refuses the uninstall;
-- a delayed provisioning request reaches a Provider that refuses it.
+Revision 1 counted executors and then uninstalled. That cannot exclude a direct spawn of the type
+by another executor holding a legitimate capability, after the count. A Worker credential
+controls who *runs* a type, not who *creates* one. The Engine is not given a type registry or a
+package-aware scheduler. Instead:
 
-The Configurator records the journal length of the count, and refuses an uninstall whose count is
-older than its last acknowledgement.
+1. **`uninstall {package}`** ends hosting. It is committed when:
+   - the package is withdrawn;
+   - every Provider acknowledged the withdrawal (C3);
+   - the supervisor has disabled the package's credential.
 
-**C5. Restore.** Before Workers resume on a restored generation, the supervisor:
-- runs `restore_problems` (every locked wheel available, with its digest; unchanged);
-- **reconciles the credentials to the restored lock**: it enables the restored versions'
-  credentials and disables every other one (E-10);
-- starts Workers for the restored versions.
+   It removes the package from the lock, and **deletes no artifact**.
+2. **An executor of an uninstalled type** may still exist, or be spawned later by a direct or
+   delayed path. It waits, with its state committed, and nothing is lost. The supervisor's
+   `unhostable` report lists it, from the Engine's executor view by type. To host it again, the
+   operator re-installs the version, from the retained artifacts (step 3), as a new switch with
+   a new credential.
+3. **Artifacts are retained** while any of these names their `(package, version, digest)`:
+   - the current lock;
+   - a lock committed at or after the Engine's horizon, which a restore could bring back;
+   - the lock of a retained backup;
+   - an executor of their types in the current history.
 
-The withdrawn state comes back with the Providers' restored states (C3). Restoring to before an
-uninstall needs the package's artifacts, which the retention rule keeps (PKG-12, PKG-13).
+   Retained artifacts are content-addressed and kept in the artifact store (`out/wheels`, the
+   lifecycle tool's store).
+4. **Purge** deletes artifacts no longer retained. It runs only **inside a quiesced boundary**:
+   - every Worker credential of the system is disabled first (E-10), so no commit, and so no
+     spawn, can happen;
+   - the executor count by type is read;
+   - the purge removes only what step 3 no longer retains;
+   - new credentials are then added and the Workers restarted.
+
+   The quiesced boundary uses only E-10, with no package semantics in the Engine. Outside it,
+   nothing is ever deleted.
+
+**C5. Restore (revision 2): no execution under the wrong version, no revived credential.**
+
+1. **Quiesce** before the restore: disable every package credential of the system (E-10). Rights
+   are revoked, so no Worker of any version can acquire or commit. The Engine restore also ends
+   every right.
+2. **Restore**, with `expected_generation`, inside the SEL-04 procedure when external effects are
+   possible (its X5 steps 1–3 come first).
+3. **Check:**
+   - `restore_problems`: every locked wheel is available with its digest;
+   - the withdrawn types come back with the Providers' restored states (C3).
+4. **New credentials.** For each version the restored lock names, the supervisor adds a **new**
+   credential (a new name with a new epoch suffix, and a new token) and starts its Workers. A
+   disabled credential is never enabled again: E-10 has no enable operation. A Worker still
+   holding an old token can never act again.
+5. An unfinished switch in the restored lock (`switch.phase`) is continued from its phase (C2),
+   with new credentials.
+
+Between steps 1 and 4 nothing executes. Execution resumes only under the restored lock's
+versions.
 
 **C6. Where it runs.**
 - The supervisor's lock reading and credential reconciliation belong to a platform tool:
@@ -92,34 +130,49 @@ uninstall needs the package's artifacts, which the retention rule keeps (PKG-12,
 - SEL keeps its logical policy: the Configurator's lock, compatibility and withdrawal, and the
   Provider's refusal.
 
-## 3. Engine change E-10 (generic)
+## 3. Engine change E-10 (generic; revision 2)
 
-- `POST /v1/admin/worker-credentials` `{name, token_sha256, classes?}`: add a scoped credential.
-- `POST /v1/admin/worker-credentials/{name}/disable`: disable it. In one store transaction it
-  revokes every right held by Workers acting under it, then refuses the credential. Repeating the
-  call changes nothing.
-- The credentials live in the store, so they are the same for every Engine on it, and are kept
-  across restarts. `worker_credentials_file` stays as the initial set.
-- A restore does not change credentials: they are access control, outside the logical model
-  (architecture.md §3.11). C5 reconciles them explicitly.
+Worker credentials held in the store, as access control on the API. No package, version or SEL
+notion.
 
-This is access control on the API, with no package or SEL concept. Engine `develop` is frozen, so
-E-10 waits for the tag decision, on a branch.
+| Operation | Meaning |
+|---|---|
+| `POST /v1/admin/worker-credentials` `{name, token_sha256, classes?}` | adds an **enabled** credential. A name is used once, ever: adding a name that exists, enabled or disabled, is `409 exists`. A repeated identical request answers the existing one |
+| `POST /v1/admin/worker-credentials/{name}/disable` | **permanent.** In one store transaction it marks the credential disabled and revokes every right acquired under it. Repeating it changes nothing |
+| `GET /v1/admin/worker-credentials` | every credential: name, classes, `enabled` or `disabled` (with the time), and the rights it holds |
+
+- **No enable, no reissue.** Re-hosting uses a new credential (C2, C5).
+- **Provenance.** Every right records the credential it was acquired under. Acquire, commit,
+  release, renew and input reads check, in their own store transaction, that this credential is
+  enabled; a disabled one gets `403 forbidden` (refused: nothing happened).
+- **Every Engine** on the store reads the same table, in the same transactions. It is kept across
+  restarts.
+- **A restore never changes the table.** Credentials are access control, outside the logical
+  model (architecture.md §3.11), so a restore revives nothing.
+- `worker_credentials_file` stays as the initial set, loaded once into the table. The global
+  `worker_token_file` token is unchanged.
+- Updated with it: SDK (the Admin client), OpenAPI, the CLI, the Console's Admin view, and the
+  conformance checker (no commit under a disabled credential's right).
+
+Branch `feature/e10-credentials` in the Engine repository. Engine `develop` stays frozen until the
+user decides the tag question.
 
 ## 4. Tests
 
 | Test | Passes when |
 |---|---|
-| switch under load | executors of the package busy throughout; after the cut-over, no commit by the old credential (Engine refusals counted); every executor served by the new version; oracle conforming |
-| stale machine | one old Worker with a stale lock file: refused at the cut-over, whatever its file says |
-| switch during an effect | the old Worker cut off inside a non-repeatable call: `uncertain`, reported, never repeated |
-| switch racing a restore | a restore to before the upgrade during the cut-over: after C5, only the restored version's Workers run; nothing stale commits |
+| switch under load | executors busy throughout; after `fencing`, no commit by the old credential (the Engine's refusals counted); every executor served by `to`; oracle conforming |
+| supervisor crash at each phase | restarted, it continues from the committed phase; no state where neither version can run is left behind; no old commit after `fencing` |
+| stale machine | an old Worker with a stale lock file is refused at `fencing`, whatever its file says |
+| switch during an effect | the old Worker cut off inside a `nonrepeatable` call: `uncertain`, never repeated |
+| switch racing a restore | a restore to before the upgrade during `activating`: after C5, only the restored versions run, under new credentials; the old tokens stay refused |
 | withdrawal is committed | a Provider whose Worker has no lock file refuses a withdrawn type; restored to before the withdrawal, it provisions it again |
-| delayed provisioning | a `prov` request sent before the withdrawal, delivered after it: refused |
-| uninstall race | an executor provisioned between the count and the uninstall is impossible (C4 premises); a stale count is refused |
-| restore after uninstall | restored to before it: the artifacts are present, the credential re-enabled, executors resume |
+| delayed provisioning | a `prov` request sent before the withdrawal and delivered after it: refused |
+| direct spawn after uninstall | another executor spawns the type after `uninstall`: it waits, is listed `unhostable`, and is hosted again from the retained artifacts; no state lost |
+| purge | outside a quiesced boundary: refused; inside it: removes only unretained artifacts; a restore point above the horizon still restores |
+| E-10 | disable atomic with revoke (a commit racing it either lands before or is refused); three Engines see one table; kept across restart; a restore changes nothing; a name never reused |
 
 ## 5. Decisions asked
 
-- Approve C1–C6.
-- Approve the Engine change E-10, to be made on a branch while Engine `develop` stays frozen.
+- Approve the revised C2, C4 and C5. C1, C3 and C6 were approved in principle on 2026-12-16.
+- Approve E-10 as specified in §3. Its development on a separate branch is already approved.
