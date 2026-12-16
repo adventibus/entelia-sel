@@ -6,11 +6,20 @@
   "ends": {},
   "env": null,
   "failed": null,
+  "generation": 0,
   "lock": {},
   "phase": "idle",
   "plan": [],
+  "policy": {
+   "acked": [],
+   "complete": 0,
+   "log": [],
+   "version": 0,
+   "withdrawn": []
+  },
   "run": null,
-  "steps": {}
+  "steps": {},
+  "uninstalled": {}
  },
  "type": "std.configurator"
 }

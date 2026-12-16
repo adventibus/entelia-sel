@@ -17,7 +17,8 @@ handlers and transitions and uses these for what every program does alike.
   (``Answers.reply``). A call whose operation is not in ``ops`` is refused ``unknown_op``. Calls of the
   program's own operations are the program's to admit, refuse or defer.
 - ``Environment`` (C6.1, SEL5.4): ``env(d)`` accepted from ``Pending(h)`` when read through ``h``
-  with ``d`` owned; then the member notice through ``d`` (``member``: ``due → sent``). Any other
+  with ``d`` owned; then, in a later commit, the member notice through ``d`` (``member``: ``taken →
+  due → sent``): a notice goes only through the environment of the commit's view. Any other
   ``env`` is not admitted and stays unread. A program that waits for it says so with ``settled``.
 - ``Invalid``: a message no standard message decodes, or a call or reply of the wrong shape, is
   read and counted. Every well-formed message that no rule admits stays in its channel: there is
@@ -158,13 +159,19 @@ class Environment(Fragment):
     @staticmethod
     def settled(g: Any) -> bool:
         """No member notice due: the program's own transitions may go."""
-        return g.state.member != "due"
+        return g.state.member not in ("taken", "due")
 
     @handle(P.Env, when=lambda c, m: P.env_kind(c.state.env) == "pending" and c.state.env["pending"] == P.ref(c.via)
             and c.owns(P.ep(m.ep)))
     def take_env(self, c: Any, m: Any) -> None:
         c.state.env = P.endpoint_env(m.ep)
-        c.state.member = "due"
+        c.state.member = "taken"
+
+    @transition(when=lambda g: g.state.member == "taken")
+    def env_committed(self, tx: Any) -> None:
+        """The environment accepted in this commit is in the view of the next one, which may write
+        the notice through it (``MemberNotices``)."""
+        tx.state.member = "due"
 
     @transition(when=lambda g: g.state.member == "due")
     def notify_member(self, tx: Any) -> None:
@@ -233,8 +240,8 @@ def returned_channel(g: Any, kept: tuple[str, ...]) -> Endpoint | None:
 
 def Returned(kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per program
     """Closes returned channels (``returned_channel``). It removes nothing: the entries of ``kept``
-    (a Tool's record, SEL4 T0: never removed; a Workspace scope, an Auth binding) stay as they are,
-    naming a channel that no longer exists and whose identity is never reused."""
+    stay as they are, naming a channel that no longer exists and whose identity is never reused. A
+    Tool's record goes with the channel as T0″ allows: ``tool.ReturnedEnds``."""
     fields = tuple(kept)
 
     class Returned(Fragment):

@@ -20,6 +20,7 @@ import pytest
 from entelia.program import translate
 from entelia.wire import Close, Dup, Endpoint, Init, Payload, Read, Term, View, Write, Xfer
 from entelia_conformance import checks
+from entelia_conformance.contracts import checked
 from entelia_interaction import InteractionState, UserInteraction
 from entelia_session.session import SessionState, UserSession
 from entelia_std import authz, runtime
@@ -48,6 +49,17 @@ def req(op: str, who: str = "alice", **x) -> bytes:
 
 
 # ---- the world -----------------------------------------------------------------------------------
+
+def allowed(u: str, q: str) -> bool:
+    return q in ALLOW.get(u, ())
+
+
+def contracts(h: list, records: list) -> list[str]:
+    """What SEL3–SEL13's checkers report of the programs. The asker is no program: these tests make
+    it break the caller's discipline (it releases calls it read no answer to), whatever the service
+    then has to keep. Its own commits are therefore not judged."""
+    return [p for p in checked(h, records, allowed)[0] if not p.split("] ", 1)[1].split(": ")[0].endswith(" asker")]
+
 
 class World:
     """``U`` and ``UI`` joined by ``UI.parent``, and the asker's channel to ``UI``. Commits are
@@ -124,11 +136,12 @@ class World:
         return c
 
     def apply(self, name: str, c) -> None:
-        before = dict(self.own)
+        before, realized = dict(self.own), []
         if name == "U":
             taken = set(c.inputs)
             self.inputs = [b for i, b in enumerate(self.inputs) if i not in taken]
         for st in c.steps:
+            realized.append(self.realized(st))
             if isinstance(st, Write):
                 if st.ep.dual in self.own:
                     self.inc[st.ep.dual] = self.inc[st.ep.dual] + st.value
@@ -152,9 +165,19 @@ class World:
         touched = {st.ep.dual for st in c.steps if isinstance(st, Write)} | {st.ep for st in c.steps if isinstance(st, Xfer)}
         self.dirty |= {name} | {o for e, o in self.own.items() if e in touched or before.get(e) != o}
         if self.keep_history:
-            self.records.append({"actor": name, "steps": [s.to_json() for s in c.steps]})
+            self.records.append({"actor": name, "steps": realized})
             self.history.append(self.snapshot())
             self.save()
+
+    def realized(self, st) -> dict:
+        """The step as the Engine's journal has it: a read names the end its message was written
+        through, and an end given away names who received it."""
+        out = st.to_json()
+        if isinstance(st, Read):
+            out["ep"] = P.ref(st.ep.dual)
+        elif isinstance(st, Xfer):
+            out["target"] = self.own[st.via.dual]
+        return out
 
     def save(self) -> None:
         if self.keep_history:
@@ -197,9 +220,8 @@ class World:
         return s
 
     def violations(self, settled: int = checks.SETTLED_PROMPTS) -> list[str]:
-        allow = lambda u, q: q in ALLOW.get(u, ())  # noqa: E731
         return checks.interaction(self.history, self.records, settled) + checks.tool_records(self.history) \
-            + checks.ingress(self.history, allow)
+            + checks.ingress(self.history, allowed) + contracts(self.history, self.records)
 
     # -- reading --
     @property
@@ -619,9 +641,74 @@ def test_i12_a_release_of_the_call_loses_no_resolution():
 
 def test_i12_the_askers_end_returned_loses_no_resolution():
     w = resolved_not_delivered()
-    w.own[w.asker] = "UI"  # the asker ended and gave its end back (C6.5)
-    w.dirty.add("UI")
+    asker_ended(w)
     delivered(w)
+    assert w.ui.record == [] and w.asker not in w.own  # told, then gone with its channel (T0″)
+
+
+def asker_ended(w: World) -> None:
+    """The asker read what it was answered and gave its end back (C6.5), in a commit of its own."""
+    read = [{"op": "read", "ep": P.ref(w.asker.dual), "rest": [], "value": w.inc[w.asker].to_json()}]
+    w.inc[w.asker] = Payload()
+    w.own[w.asker] = "UI"
+    w.dirty.add("UI")
+    w.records.append({"actor": "asker", "steps": read + [{"op": "xfer", "ep": P.ref(w.asker), "via": P.ref(w.asker), "target": "UI"}]})
+    w.history.append(w.snapshot())
+    w.save()
+
+
+def test_an_ended_askers_channel_takes_its_told_results_and_no_other():
+    """T0″: the asker ended without releasing. Its channel is closed, its told results with it; the ι of
+    the prompt stays U's to see. The question it withdrew stays recorded and holds nothing open:
+    the service still ends with its session."""
+    w = asked()
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    w.put(w.asker, P.Withdraw(key=w.ask("again?")))
+    w.settle()
+    asker_ended(w)
+    w.settle()
+    assert w.asker not in w.own and [(e["key"], e["st"]) for e in w.ui.record] == [(2, "uncertain")]
+    assert w.ui.low == [] and [p["status"] for p in w.u.prompts] == ["resolved", "withdrawn"]
+    w.put(w.ui.parent.dual, P.Stop())
+    w.settle()
+    assert w.ui.closing == "ended" and w.violations() == []
+
+
+def test_an_asker_that_ends_without_withdrawing_leaves_no_prompt_pending():
+    """Nobody waits for the answer: as if withdrawn (R4), with no reply into a channel without a reader."""
+    w = asked()
+    asker_ended(w)
+    w.settle()
+    assert w.prompt()["status"] == "withdrawn" and w.asker not in w.own and w.written(P.Reply) == []
+    w.put(w.ui.parent.dual, P.Stop())
+    w.settle()
+    assert w.ui.closing == "ended" and w.violations() == []
+
+
+def test_the_record_stays_bounded_over_askers_that_release_nothing():
+    """Each asker asks, is answered and ends, releasing nothing: its told results go with its channel
+    (T0″), their identities with ι, which U gives up with its prompt (R5). With T0's release alone
+    the record would hold one entry for each call ever answered."""
+    from entelia_session.session import prompt_id
+    runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 2}})
+    w = world()
+    w.keep_history = False
+    for n in range(100):
+        w.asker = Endpoint(Init(10 + n), "-")
+        for e, o in ((w.asker, "asker"), (w.asker.dual, "UI")):
+            w.own[e], w.inc[e] = o, Payload()
+        w.ask(f"q{n}")
+        w.settle()
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="yes"))
+        w.settle()
+        assert [e["st"] for e in w.ui.record] == ["done"], n
+        w.inc[w.asker], w.own[w.asker] = Payload(), "UI"  # it read its answer, and ended
+        w.dirty.add("UI")
+        w.submit(req("release", lane=CTRL, below=1025 + n))
+        w.settle()
+        assert w.ui.record == [] and w.ui.low == [] and w.asker not in w.own, n
+        assert len(w.ui.ids) <= 2 and len(w.u.prompts) <= 2 and len(w.own) <= 4 + 2 * 2, n
 
 
 def test_i13_the_asker_withdraws_its_prompt():
@@ -631,8 +718,8 @@ def test_i13_the_asker_withdraws_its_prompt():
     w.put(w.asker, P.Withdraw(key=key))
     w.settle("UI")
     w.settle()
-    assert [r.out for r in w.replies()] == [P.UNCERTAIN]  # T3: the intent is kept
-    assert w.ui.record[0]["st"] == "intent"
+    assert [r.out for r in w.replies()] == [P.UNCERTAIN]  # T3
+    assert w.ui.record[0]["st"] == "uncertain"  # T0: kept (Formal's intent), its outcome settled
     assert w.prompt()["status"] == "withdrawn"
     assert w.by_seq(1024)["status"] == "dispatched" and w.by_seq(1024)["out"] is None
     assert w.seen(1024) == {"status": "dispatched", "observation": {"status": "withdrawn"}}
@@ -1172,6 +1259,83 @@ def test_i11_announced_and_admitted_on_programs_that_break_them(monkeypatch):
         w.put(P.ep(iota), P.Respond(iota=iota["chan"], request=7, answer="yes", principal="alice"))
         w.settle("UI")
     assert "admitted" in _tags(checks.interaction(w.history, w.records))
+
+
+# T0″ at User Interaction: ``interaction`` and ``tool-contract`` on one history, the asker ended.
+
+def _run_ended() -> World:
+    """One question answered, one withdrawn; the asker ended, its channel closed."""
+    w = asked()
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    w.put(w.asker, P.Withdraw(key=w.ask("again?")))
+    w.settle()
+    asker_ended(w)
+    w.settle()
+    assert w.asker not in w.own and w.violations() == []
+    return w
+
+
+def _both(h: list, rec: list) -> set[str]:
+    """The rules either checker reports: ``<checker>/<rule>``."""
+    return {p.split("]")[0].removeprefix("[") for p in checks.interaction(h, rec) + contracts(h, rec)}
+
+
+def _closing(w: World) -> int:
+    """The commit that closes the asker's channel."""
+    return next(i for i, r in enumerate(w.records, 1) if any(
+        st["op"] == "close" and checks.key(st["chan"]) == checks.key(w.asker.chan.to_json()) for st in r["steps"]))
+
+
+def test_i11_ended_the_withdrawn_question_removed_with_its_channel():
+    """T0: a closed end ends no responsibility for an open question."""
+    w = _run_ended()
+    h, rec = copy.deepcopy(w.history), copy.deepcopy(w.records)
+    for s in h[_closing(w):]:
+        _ui_of(s)["record"] = []
+    assert _both(h, rec) == {"tool-contract/intent-removed"}
+
+
+def test_i11_ended_the_result_removed_with_the_channel_still_open():
+    """The end come back is no ground by itself: only the close is (``ClosedBy``)."""
+    w = _run_ended()
+    h, rec, i = copy.deepcopy(w.history), copy.deepcopy(w.records), _closing(w)
+    for s in h[i - 1:]:  # removed by the commit before the close
+        _ui_of(s)["record"] = [e for e in _ui_of(s)["record"] if e["st"] != "done"]
+    rec[i - 2]["actor"] = "UI"
+    assert _both(h, rec) == {"interaction/reclaim", "tool-contract/entry-removed"}
+
+
+def test_i11_ended_an_entry_for_a_closed_channel():
+    w = _run_ended()
+    h, rec = copy.deepcopy(w.history), copy.deepcopy(w.records)
+    back = next(e for s in h for e in _ui_of(s)["record"] if e["st"] == "done")
+    h.append(copy.deepcopy(h[-1]))
+    _ui_of(h[-1])["record"].append(back)
+    rec.append({"actor": "UI", "steps": []})
+    assert "tool-contract/new-entry" in _both(h, rec)
+
+
+@pytest.mark.parametrize("waits", [True, False])
+def test_i11_ended_a_tool_closes_only_what_it_told(monkeypatch, waits):
+    """The rule's reason, against a running program. ``ReturnedEnds`` comes first here, so that only
+    its guard (``untold``), not the order of the fragments, keeps the close behind the telling.
+    Without the guard the results go while ``Resolved`` is queued: U is told a result recorded nowhere."""
+    from entelia_std import tool
+
+    class ClosesFirst(UserInteraction):
+        fragments = (tool.ReturnedEnds(("ids", "notices")),
+                     *(f for f in UserInteraction.fragments if getattr(f, "__name__", "") != "ReturnedEnds"))
+
+    w = resolved_not_delivered()
+    w.prog["UI"] = ClosesFirst()
+    asker_ended(w)
+    if not waits:
+        monkeypatch.setattr(tool, "untold", lambda s, e: False)
+    w.settle()
+    assert w.ui.record == [] and w.asker not in w.own
+    got = _both(w.history, w.records)
+    assert got == set() if waits else "interaction/announced" in got, got
 
 
 def test_i11_announced_a_result_told_to_the_asker_that_is_not_recorded():

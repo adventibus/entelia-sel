@@ -80,12 +80,15 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     _, broken = version_2(tmp_path / "broken", artifacts, lambda m: m["programs"][0]["description"]["operations"].pop("text"))
     got = upgrade(d, "u1", broken, artifacts)
     assert got == {"refused": "incompatible: operation text of acme.pdf removed"}, got
-    # uninstall: refused until provisioning is withdrawn, then while the plan creates its type (F.2 #8)
+    # uninstall: refused until provisioning is withdrawn, then until every provider acknowledged the
+    # withdrawal, then while the plan creates its type (package-switch.md C3, C4)
     lookup = "bootstrap:lookup"
-    assert d.admin("x0", lookup, {"op": "uninstall", "package": "acme/pdf", "executors": 0}) == {"refused": "not_withdrawn"}
-    assert d.admin("w1", lookup, {"op": "withdraw", "package": "acme/pdf"}) == {"ok": {"withdrawn": "acme/pdf"}}
-    assert d.admin("x1", lookup, {"op": "uninstall", "package": "acme/pdf", "executors": 0}) == {"refused": "in_plan"}
-    assert d.admin("a1", lookup, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf"}}
+    assert d.admin("x0", lookup, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "not_withdrawn"}
+    assert d.admin("w1", lookup, {"op": "withdraw", "package": "acme/pdf"}) == {"ok": {"withdrawn": "acme/pdf", "policy": 1}}
+    assert d.admin("x1", lookup, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "not_acknowledged"}
+    assert d.admin("k1", lookup, {"op": "acknowledged", "version": 1, "providers": ["sandbox"]}) == {"ok": {"complete": 1}}
+    assert d.admin("x2", lookup, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "in_plan"}
+    assert d.admin("a1", lookup, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf", "policy": 2}}
 
     # compatible: a new operation, states of version 1 still read (accepts [1, 2])
     def widen(m):
@@ -107,97 +110,124 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     assert d.workers["acme-pdf-2"].poll() is None  # 0.2.0 is locked: it runs
     assert read_pdf(d, sid, "t2") == "docs__text: 1 pages: one page"  # the same executor, served by 0.2.0
     [c] = [x for _, t, x, _ in d.states() if t == "std.configurator"]
-    # the restore check: this lock needs acme/pdf 0.2.0, present among the new artifacts only
-    check = [sys.executable, str(REPO / "scripts" / "artifacts.py"), "check-lock"]
-    p = subprocess.run([*check, str(artifacts), str(d.dir / "lock.json")], capture_output=True, text=True)
-    assert p.returncode != 0 and "acme/pdf 0.2.0: no wheel" in p.stderr, p.stderr
-    assert subprocess.run([*check, str(out2), str(d.dir / "lock.json")], capture_output=True, text=True).returncode == 0
-    assert [ch["out"] for ch in c["changes"]] == [got_ for got_ in (
-        {"refused": "incompatible: operation text of acme.pdf removed"}, {"refused": "not_withdrawn"},
-        {"ok": {"withdrawn": "acme/pdf"}}, {"refused": "in_plan"}, {"ok": {"allowed": "acme/pdf"}},
-        {"ok": {"upgraded": "acme/pdf", "version": "0.2.0"}})]
-
-    # the operator's tool counts the executors itself, from the Engine (F.2 #8): the docs service
-    # the plan made is one, so the uninstall is refused in_use whatever anyone would have claimed
-    tool = [sys.executable, str(REPO / "scripts" / "packages.py")]
-    admin = tmp_path / "admin.token"
-    admin.write_text(d.admin_token)
-    engine, engine_admin = d.server.direct_url, str(d.server.dir / "admin.token")
+    # the restore check (entelia-packages check-lock): this lock needs acme/pdf 0.2.0, present among the new artifacts only
+    check = [str(Path(sys.executable).parent / "entelia-packages"), "check-lock"]
     lock_file = tmp_path / "lock.json"
     lock_file.write_text(json.dumps(d.export_lock()))
-    count = subprocess.run([*tool, "executors", engine, engine_admin, "acme/pdf", "--lock", str(lock_file)],
-                           check=True, capture_output=True, text=True).stdout
-    assert int(count) >= 1, count
-    subprocess.run([*tool, "withdraw", engine, str(admin), "acme/pdf"], check=True, capture_output=True)
-    p = subprocess.run([*tool, "uninstall", engine, str(admin), engine_admin, "acme/pdf"], capture_output=True, text=True)
-    got = json.loads(p.stdout)
-    assert p.returncode == 1 and got["executors"] == int(count) and got["answer"] == {"refused": "in_use"}, (p.stdout, p.stderr)
-    assert d.export_lock()["acme/pdf"]["withdrawn"] is True  # still locked, still served by its executor
-    subprocess.run([*tool, "allow", engine, str(admin), "acme/pdf"], check=True, capture_output=True)
+    p = subprocess.run([*check[:1], "--artifacts", str(artifacts), *check[1:], str(lock_file)], capture_output=True, text=True)
+    assert p.returncode != 0 and "acme/pdf 0.2.0: no wheel" in p.stderr, p.stderr
+    p = subprocess.run([*check[:1], "--artifacts", str(out2), *check[1:], str(lock_file)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert [ch["out"] for ch in c["changes"] if ch["op"] != "run"] == [
+        {"refused": "incompatible: operation text of acme.pdf removed"}, {"refused": "not_withdrawn"},
+        {"ok": {"withdrawn": "acme/pdf", "policy": 1}}, {"refused": "not_acknowledged"}, {"ok": {"complete": 1}},
+        {"refused": "in_plan"}, {"ok": {"allowed": "acme/pdf", "policy": 2}},
+        {"ok": {"upgraded": "acme/pdf", "version": "0.2.0"}}]
 
 
 def test_withdraw_allow_and_uninstall_are_separate_decisions():
-    """Directive F.2 #8, the Configurator's decisions: withdrawal changes provisioning only; an
-    uninstall needs the withdrawal first, no executor and no plan step; an upgrade keeps a
-    withdrawal; allow undoes it."""
+    """Directive F.2 #8 and package-switch.md C3/C4, the Configurator's decisions: withdrawal changes
+    provisioning only, as a new policy version; an uninstall needs the withdrawal, every managed
+    provider's acknowledgement of it, the supervisor's disabled credentials and no plan step; an
+    upgrade keeps a withdrawal; allow undoes it. Nothing is ever deleted: the entry moves to
+    ``uninstalled``."""
     from entelia_core.configurator import ConfiguratorState, lock_change
     entry = {"name": "acme/pdf", "version": "0.1.0", "digest": "d", "types": {"acme.pdf": 1}, "ops": {}}
     s = ConfiguratorState(lock={"acme/pdf": entry}, plan=[])
-    assert lock_change(s, {"op": "uninstall", "package": "acme/pdf", "executors": 0}) == ({"refused": "not_withdrawn"}, entry)
-    out, withdrawn = lock_change(s, {"op": "withdraw", "package": "acme/pdf"})
-    assert out == {"ok": {"withdrawn": "acme/pdf"}} and withdrawn == {**entry, "withdrawn": True}
-    s.lock = {"acme/pdf": withdrawn}
-    assert lock_change(s, {"op": "uninstall", "package": "acme/pdf", "executors": 1})[0] == {"refused": "in_use"}
-    assert lock_change(s, {"op": "uninstall", "package": "acme/pdf", "executors": 0}) == ({"ok": {"uninstalled": "acme/pdf"}}, None)
-    assert lock_change(s, {"op": "allow", "package": "acme/pdf"}) == ({"ok": {"allowed": "acme/pdf"}}, {**entry, "withdrawn": False})
-    assert lock_change(s, {"op": "withdraw", "package": "nope"})[0] == {"refused": "not_locked"}
+    gone = {"op": "uninstall", "package": "acme/pdf", "disabled": ["pkg-acme-pdf-0.1.0-d-x"]}
+    assert lock_change(s, gone) == {"refused": "not_withdrawn"}
+    assert lock_change(s, {"op": "withdraw", "package": "acme/pdf"}) == {"ok": {"withdrawn": "acme/pdf", "policy": 1}}
+    assert s.lock["acme/pdf"] == {**entry, "withdrawn": True, "withdrawn_at": 1}
+    assert s.policy["withdrawn"] == ["acme.pdf"] and s.policy["log"] == [[1, "withdraw", ["acme.pdf"]]]
+    assert lock_change(s, {"op": "withdraw", "package": "acme/pdf"})["ok"]["policy"] == 1  # no new version
+    assert lock_change(s, gone) == {"refused": "not_acknowledged"}  # a provider may still provision it
+    assert lock_change(s, {"op": "acknowledged", "version": 2, "providers": []}) == {"refused": "bad_request"}
+    assert lock_change(s, {"op": "acknowledged", "version": 1, "providers": ["sandbox"]}) == {"ok": {"complete": 1}}
+    assert lock_change(s, {**gone, "disabled": None}) == {"refused": "not_disabled"}  # every other premise holds
+    s.plan = [{"id": "create:docs", "to": "root", "req": {"op": "create", "type": "acme.pdf"}}]
+    assert lock_change(s, gone) == lock_change(s, {**gone, "disabled": None}) == {"refused": "in_plan"}
+    s.plan = []
+    assert lock_change(s, gone) == {"ok": {"uninstalled": "acme/pdf", "types": ["acme.pdf"]}}
+    assert "acme/pdf" not in s.lock and s.uninstalled["acme/pdf"]["disabled"] == gone["disabled"]
+    s.lock = {"acme/pdf": {**entry, "withdrawn": True, "withdrawn_at": 1}}
+    assert lock_change(s, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf", "policy": 2}}
+    assert s.lock["acme/pdf"]["withdrawn"] is False and s.policy["withdrawn"] == []
+    assert lock_change(s, {"op": "withdraw", "package": "nope"}) == {"refused": "not_locked"}
 
 
-def test_a_provider_refuses_a_withdrawn_type_and_provisions_it_again_when_allowed(tmp_path):
-    """Directive F.2 #8: a provider reads the lock its Worker follows; a withdrawn package's
-    types are refused ``withdrawn`` (existing executors are not touched: nothing here ends them)."""
+def test_a_switch_keeps_a_withdrawal_made_before_it_or_during_it():
+    """C2 with C3: a new version never allows provisioning again by itself. A withdrawal made before
+    the switch, or while it is ``prepared``, is on the entry the switch makes current; a type the
+    version adds is withdrawn with it, as a policy version the providers must acknowledge; a
+    package installed again after a withdrawn uninstall is withdrawn still."""
+    from entelia_core.configurator import ConfiguratorState, lock_change
+    from entelia_std import lock as L
+
+    def manifest(version: str, *types: str) -> dict:
+        return {"metadata": {"name": "acme/pdf", "version": version},
+                "programs": [{"type": t, "description": {"operations": {}}} for t in types]}
+
+    def switched(s: ConfiguratorState, m: dict, during=None) -> dict:
+        sw = lock_change(s, {"op": "prepare", "package": "acme/pdf", "manifest": m, "digest": "d2",
+                             "generation": s.generation})["ok"]["switch"]
+        if during:
+            during()
+        for phase in ("fencing", "activating", "active"):
+            out = lock_change(s, {"op": "advance", "package": "acme/pdf", "id": sw["id"], "phase": phase, "evidence": {}})
+            assert "ok" in out, out
+        return s.lock["acme/pdf"]
+    v1, v2 = manifest("0.1.0", "acme.pdf"), manifest("0.2.0", "acme.pdf", "acme.new")
+    withdraw = {"op": "withdraw", "package": "acme/pdf"}
+
+    for when in ("before", "during"):
+        s = ConfiguratorState(lock={"acme/pdf": L.entry(v1, "d1")}, plan=[])
+        if when == "before":
+            lock_change(s, withdraw)
+        e = switched(s, v2, None if when == "before" else lambda: lock_change(s, withdraw))
+        assert (e["version"], e["withdrawn"], e["withdrawn_at"]) == ("0.2.0", True, 2), (when, e)
+        assert s.policy["withdrawn"] == ["acme.new", "acme.pdf"] and s.policy["version"] == 2
+        assert lock_change(s, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "not_acknowledged"}
+    lock_change(s, {"op": "acknowledged", "version": 2, "providers": ["p"]})
+    assert "ok" in lock_change(s, {"op": "uninstall", "package": "acme/pdf", "disabled": []})
+    e = switched(s, v2)  # installed again
+    assert e["withdrawn"] is True and s.policy["version"] == 2
+    assert "ok" in lock_change(s, {"op": "allow", "package": "acme/pdf"}) and s.policy["withdrawn"] == []
+    s = ConfiguratorState(lock={"acme/pdf": L.entry(v1, "d1")}, plan=[])
+    assert not switched(s, v2).get("withdrawn") and s.policy["version"] == 0  # nothing withdrawn: nothing added
+
+
+def test_a_provider_refuses_a_withdrawn_type_from_its_committed_policy(tmp_path):
+    """C3: a provider refuses a withdrawn type from its own committed state, whatever any file
+    says (a Worker with no lock file, or a stale one, changes nothing). Only its administrative end
+    changes the policy, one version at a time; a repeat is acknowledged unchanged."""
     from types import SimpleNamespace
 
-    from entelia_core.provider import ConfiguredProvider, ProviderState
+    from entelia import Endpoint
+    from entelia_core.provider import ConfiguredProvider, ProviderState, policy_change
     from entelia_std import runtime
-    lock = tmp_path / "lock.json"
-    entry = {"name": "entelia/sandbox", "version": "0.1.0", "types": {"std.sandbox": 1}}
-    lock.write_text(json.dumps({"entelia/sandbox": {**entry, "withdrawn": True}}))
+    admin = Endpoint(7, "+")
+    s = ProviderState(policies={"std.sandbox": {"init": {}, "overrides": {}}}, admin=admin)
+    c = SimpleNamespace(state=s)
+    req = {"op": "prov", "type": "std.sandbox", "def": {}}
+    lock = tmp_path / "lock.json"  # a lock file saying the opposite: never read
+    lock.write_text(json.dumps({"entelia/sandbox": {"types": {"std.sandbox": 1}, "withdrawn": False}}))
     saved = runtime.config()
     runtime.configure({**saved, "package_lock": str(lock)})
     try:
-        c = SimpleNamespace(state=ProviderState(policies={"std.sandbox": {"init": {}, "overrides": {}}}))
-        req = {"op": "prov", "type": "std.sandbox", "def": {}}
+        assert ConfiguredProvider.refusal(c, req) is None
+        w = {"op": "withdraw", "types": ["std.sandbox"], "version": 1}
+        assert policy_change(s, w, admin=False) == ({"refused": "not_admin"}, False)
+        assert s.withdrawn == [] and s.policy_version == 0
+        assert policy_change(s, {**w, "version": 2}, admin=True) == ({"refused": "version_gap"}, False)
+        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, True)
         assert ConfiguredProvider.refusal(c, req) == "withdrawn"
-        time.sleep(0.01)
-        lock.write_text(json.dumps({"entelia/sandbox": {**entry, "withdrawn": False}}))
-        import os
-        os.utime(lock, ns=(time.time_ns(), time.time_ns()))
-        assert ConfiguredProvider.refusal(c, req) != "withdrawn"
+        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, False)
+        lock.unlink()  # no file at all: still refused
+        assert ConfiguredProvider.refusal(c, req) == "withdrawn"
+        a = {"op": "allow", "types": ["std.sandbox"], "version": 2}
+        assert policy_change(s, a, admin=True)[0] == {"ok": {"version": 2, "withdrawn": []}}
+        assert ConfiguredProvider.refusal(c, req) is None
+        assert policy_change(s, {"op": "policy"}, admin=True)[0] == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
+        assert s.policy_log == [[1, "withdraw", ["std.sandbox"]], [2, "allow", ["std.sandbox"]]]
     finally:
         runtime.configure(saved)
-
-
-@pytest.mark.artifacts
-def test_prune_deletes_only_wheels_no_kept_lock_names(tmp_path):
-    """Directive F.2 #8: deleting an artifact is apart from uninstalling. A wheel named by the
-    current lock or a retained backup's lock is kept; the SDK and entelia-std are never pruned;
-    without a lock nothing is deleted."""
-    import os
-    artifacts = Path(os.environ["ENTELIA_ARTIFACTS"])
-    out = tmp_path / "a"
-    shutil.copytree(artifacts / "wheels", out / "wheels")
-    lock = json.loads((artifacts / "lock.json").read_text())
-    script = [sys.executable, str(REPO / "scripts" / "artifacts.py"), "prune", str(out)]
-    assert subprocess.run(script, capture_output=True).returncode != 0  # no lock given: refused
-    current, backup = tmp_path / "current.json", tmp_path / "backup.json"
-    current.write_text(json.dumps({k: v for k, v in lock.items() if k != "acme/pdf"}))
-    backup.write_text(json.dumps({"acme/pdf": lock["acme/pdf"]}))
-    before = sorted(p.name for p in (out / "wheels").iterdir())
-    subprocess.run([*script, str(current), str(backup)], check=True)
-    assert sorted(p.name for p in (out / "wheels").iterdir()) == before  # every one named by a kept lock
-    got = subprocess.run([*script, str(current)], check=True, capture_output=True, text=True).stdout
-    left = sorted(p.name for p in (out / "wheels").iterdir())
-    assert [line.split()[1] for line in got.splitlines()] == sorted(set(before) - set(left))
-    assert not any(n.startswith("acme_pdf") for n in left) and any(n.startswith("acme_pdf") for n in before)
-    assert any(n.startswith("entelia-") or n.startswith("entelia_std") for n in left)

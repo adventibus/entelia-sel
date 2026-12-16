@@ -14,10 +14,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+import retained
 from deployment import until
 from entelia import Idle, Program, State, handle, transition
 from entelia.worker import Worker
-from entelia_conformance import checks
 from entelia_core.bootstrap import bootstrap, init_ref, m0
 from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
@@ -41,15 +41,6 @@ def states(server) -> list[tuple[str, str, dict]]:
 
 def of(server, type_: str) -> list[dict]:
     return [x for _, t, x in states(server) if t == type_]
-
-
-def history(server):
-    headers = {"Authorization": f"Bearer {server.token('admin.token')}"}
-
-    def get(i):
-        return httpx.get(f"{server.direct_url}/v1/admin/snapshot", params={"prefix": i}, headers=headers).json()
-
-    return checks.history(get, get(0)["journal_length"])
 
 
 class Workers:
@@ -120,7 +111,7 @@ def returned(server, out: dict) -> None:
     administrator owns them."""
     [conf] = of(server, "std.configurator")
     assert conf["ends"] == {} and "ep" in out["ok"]
-    owners = history(server)[-1]
+    owners = retained.history(server)[-1]
     admin = next(e for e, t, _ in states(server) if t == "std.admin")
     for r in [out["ok"]["ep"], *out["ok"]["left"].values()]:
         assert owners.owner(r) == admin
@@ -156,7 +147,7 @@ def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path)
     assert len(of(server, "std.model")) == 1  # created once
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
-    assert checks.all_checks(history(server), lambda p, a: False) == []
+    assert retained.violations(server) == []
 
 
 def test_engine_restart_during_configuration(start_server, tmp_path):
@@ -181,7 +172,7 @@ def test_engine_restart_during_configuration(start_server, tmp_path):
     assert len(of(server, "std.model")) == 1
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
-    assert checks.all_checks(history(server), lambda p, a: False) == []
+    assert retained.violations(server) == []
 
 
 def test_a_failed_plan_drains_its_sent_steps(start_server, tmp_path):
@@ -286,7 +277,7 @@ def test_a_repeated_call_acts_once(repeated):
     [provider] = of(server, "std.provider")
     assert provider["made"] == 1 and len(provider["record"]) == 1
     # the end the answers name was transferred once: the repeater owns it, nobody holds a second
-    last = history(server)[-1]
+    last = retained.history(server)[-1]
     assert last.owner(oks[0]["ok"]["ep"]) == next(e for e, t, _ in states(server) if t == "test.repeater")
     # the registry: one child, one entry; the repeat gets the recorded answer
     assert create == [{"ok": {}}, {"ok": {}}]

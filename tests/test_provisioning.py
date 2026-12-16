@@ -13,8 +13,8 @@ import sys
 
 import httpx
 import pytest
+import retained
 from deployment import until
-from entelia_conformance import checks
 from entelia_core.admin import AdminUser
 from entelia_core.bootstrap import init_ref
 from entelia_core.provider import ConfiguredProvider
@@ -72,16 +72,7 @@ def system(start_server, tmp_path):
         w.wait(timeout=20)
     logs = "".join((tmp_path / f"w{i}.log").read_text() for i in range(2))
     assert "Traceback" not in logs, logs[-4000:]
-    assert checks.all_checks(history(server), lambda p, a: False) == []
-
-
-def history(server):
-    headers = {"Authorization": f"Bearer {server.token('admin.token')}"}
-
-    def get(i):
-        return httpx.get(f"{server.direct_url}/v1/admin/snapshot", params={"prefix": i}, headers=headers).json()
-
-    return checks.history(get, get(0)["journal_length"])
+    assert retained.violations(server) == []
 
 
 def test_provision_deliver_member_migrate_and_list(system, tmp_path):
@@ -100,7 +91,7 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
                      ["results"].get(key), 60, key)
 
     def now():
-        return history(system)[-1]
+        return retained.history(system)[-1]
 
     # SEL6, Ok: a type the provider does not offer is refused
     call("p0", "provider", {"op": "prov", "type": "std.sandbox", "def": {}})

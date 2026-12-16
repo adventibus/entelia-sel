@@ -14,8 +14,8 @@ import sys
 
 import httpx
 import pytest
+import retained
 from deployment import until
-from entelia_conformance import checks
 from entelia_core.admin import AdminUser
 from entelia_core.bootstrap import init_ref
 from entelia_core.registry import Registry
@@ -61,12 +61,7 @@ def system(start_server, tmp_path):
         w.wait(timeout=20)
     logs = "".join((tmp_path / f"w{i}.log").read_text() for i in range(2))
     assert "Traceback" not in logs, logs[-4000:]
-    headers = {"Authorization": f"Bearer {server.token('admin.token')}"}
-
-    def get(i):
-        return httpx.get(f"{server.direct_url}/v1/admin/snapshot", params={"prefix": i}, headers=headers).json()
-
-    assert checks.all_checks(checks.history(get, get(0)["journal_length"]), lambda p, a: False) == []
+    assert retained.violations(server) == []
 
 
 def test_resolve_forwarding_and_admin_ends(system):

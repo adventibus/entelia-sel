@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
+import retained
 import yaml
 
 HERE = Path(__file__).resolve().parent
@@ -219,6 +220,7 @@ class Deployment:
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
+        retained.keep(retained.reader(self.server)[0], records[:len(h) - 1], policy=POLICY)
         taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
         return checks.all_checks(h, policy.allow, records, taken)  # records past J≤len(h)-1 are never read
 
@@ -304,6 +306,61 @@ class Deployment:
     def conversation(self, token: str, sid: str, key: str) -> str:
         """The id of the conversation the request labelled ``key`` opened (or ran in)."""
         return self.client(token, sid).conversation(key)
+
+
+def has_e10(request) -> None:
+    """Skips the test unless the server binary has the Worker credential API (E-10:
+    ``/v1/admin/worker-credentials``, the ``credentials`` command)."""
+    out = subprocess.run([str(request.getfixturevalue("server_bin"))], capture_output=True, text=True)  # its usage
+    usage = out.stdout + out.stderr
+    if "credentials list" not in usage:
+        pytest.skip("E-10: this entelia-server has no Worker credential API (/v1/admin/worker-credentials); "
+                    "set ENTELIA_SERVER_BIN to a server built from feature/e10-credentials")
+
+
+def supervise(dep: "Deployment") -> None:
+    """The package supervisor of an artifacts deployment (``entelia_packages``): its home in the
+    deployment's directory; each hand-off starts that package's Worker under the handed credential
+    (``--packages <package>`` from the environment that has it), replacing the one of another
+    credential; a withdrawn hand-off stops it."""
+    from entelia_packages import Config, Supervisor
+    (dep.dir / "engine-admin.token").write_text(dep.server.token("admin.token"))
+
+    def env_of(package: str) -> str:
+        return next(env for env, pkgs in dep.pools.items() if package in pkgs)
+
+    def handed(h: dict) -> None:
+        name = f"pkg:{h['package']}"
+        running = dep.handed.get(name)
+        if running == h["credential"] and name in dep.workers and dep.workers[name].poll() is None:
+            return
+        if name in dep.workers:
+            dep.kill_worker(name)
+        pool = env_of(h["package"])
+        envs = dep.version_envs.get((h["package"], h["version"]), dep.envs)  # a new version's own environment
+        path = dep.dir / f"worker-{h['credential']}.log"
+        dep.logs.append(path)
+        # the credential fences the Worker: no lock file (package-switch.md P2)
+        dep.workers[name] = subprocess.Popen(
+            [str(envs / pool / "bin" / "python"), "-m", "entelia.worker_cli", "--packages", h["package"], dep.server.url,
+             h["token_file"], str(dep.cfg), f"{h['worker']}/1"], stdout=open(path, "ab"), stderr=subprocess.STDOUT,
+            env=dep.worker_env(pool))
+        dep.handed[name] = h["credential"]
+
+    def withdrawn(h: dict) -> None:
+        name = f"pkg:{h['package']}"
+        if name in dep.workers:
+            dep.kill_worker(name)
+        dep.handed.pop(name, None)
+
+    dep.handed = {}
+    dep.handoff = handed
+    dep.version_envs = {}  # (package, version) → the envs directory of a version built apart
+    # through the recorder: its disables revoke rights, which the oracle must see
+    dep.supervisor = Supervisor(Config(engine=dep.server.url, engine_admin_token=dep.server.token("admin.token"),
+                                       admin_token=dep.admin_token, home=dep.dir / "packages",
+                                       artifacts=dep.envs.parent if dep.envs is not None else None),
+                                on_handoff=handed, on_withdrawn=withdrawn, log=lambda m: None)
 
 
 def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0) -> dict:
@@ -457,8 +514,13 @@ def deployment(request, start_server, tmp_path: Path):
         secret_store = {"backends": {"credentials": "entelia_std.credentials:BaoVault"}, "bao": bao.config()}
         scanned += [bao.secret_id(), bao.root]
     # scale runs (F.4, tests/test_scale.py) measure, without the oracle's recorder in the way
-    server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200},
-                          oracle=request.node.get_closest_marker("scale") is None)
+    supervised = request.node.get_closest_marker("supervised") is not None
+    if supervised:  # every Worker under a per-version credential the package supervisor issues (E-10)
+        has_e10(request)
+    server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200,
+                                 **({"server.unrestricted_worker_token": False} if supervised else {})},
+                          oracle=request.node.get_closest_marker("scale") is None
+                          and request.node.get_closest_marker("store_replaced") is None)
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
@@ -513,11 +575,20 @@ def deployment(request, start_server, tmp_path: Path):
         # the operator's lock, from the artifacts; the Workers read its export (until bootstrap
         # commits it, the export is the operator's file)
         shutil.copy(Path(built) / "lock.json", d / "lock.json")
+    if (m := request.node.get_closest_marker("pools")) is not None:  # another layout of the same packages
+        dep.pools = dict(m.args[0])
     dep.dex = dep_dex  # the OIDC issuer, under @pytest.mark.identity("oidc")
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code
     shutil.copytree(HERE / "thirdparty" / "acme_echo", catalog, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
-    dep.start_pools()
+    if supervised:  # the supervisor issues a credential per locked version; each hand-off starts its Worker
+        # No unrestricted token is accepted; the harness still reads a worker.token file at the end
+        # (to settle commits whose answer was lost): one the server never accepts.
+        (server.dir / "worker.token").write_text("not-accepted-" + secrets.token_hex(16))
+        supervise(dep)
+        dep.supervisor.resume(lock_file=d / "lock.json")
+    else:
+        dep.start_pools()
     # the operator starts the configurator on the standard definition, from M0 = {u, Root}
     # a test may change the definition as an operator would (``@pytest.mark.definition(change, params)``)
     marker = request.node.get_closest_marker("definition")
@@ -542,10 +613,14 @@ def deployment(request, start_server, tmp_path: Path):
               json.loads((d / "lock.json").read_text()) if dep.envs is not None else None)
     if dep.envs is not None:
         dep.export_lock()
+    if supervised:  # the Session Provider binds its alias at its first activation, on its own Worker
+        until(lambda: any(e["alias"] == "sessions" for e in dep.server.admin().exposure()["exposure"]), 60, "sessions bound")
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
+    if supervised:  # the harness settles lost commits with the worker.token file: accepted from here only
+        dep.supervisor.engine.add_credential("harness", server.token("worker.token"), None)
     for proc in [*([mcp_proc] if mcp_proc is not None else []), *procs]:
         proc.kill()
         proc.wait()

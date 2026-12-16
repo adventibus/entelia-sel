@@ -72,9 +72,10 @@ class Gateway:
         self.http = httpx.Client(base_url=cfg["engine"], timeout=30)
         self.alias_dir = Path(cfg["alias_dir"])
         self.identity = authz.LocalIdentity(cfg)  # the assertions it issues
-        self.policy = authz.LocalPolicy(cfg)
+        self.policy = authz.policy(cfg)  # the backend the deployment binds, the same as the Workers'
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
+        self.gone: tuple[int, set[str]] = (-1, set())  # generation, its sessions known to have ended
         self.oidc = Oidc(cfg["oidc"]) if cfg.get("oidc") else None
         self.streams: dict[str, list[dict]] = {}  # session → its last deltas, in memory only (never stored)
         self.stream_seq: dict[str, int] = {}  # session → the next delta's sequence number (never reused)
@@ -181,6 +182,48 @@ class Gateway:
         assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
         return (202, {"session": sid}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+
+    def get_me(self, principal: str) -> tuple[int, dict]:
+        """Who the credential names, and their folder in the Workspace (the standard definition's
+        scope for a principal)."""
+        return 200, {"principal": principal, "home": f"/users/{principal}/.entelia"}
+
+    def list_sessions(self, principal: str) -> tuple[int, dict]:
+        """The caller's own sessions that still exist, from the Session Provider's record. A
+        session delegated to the caller is not listed: its principal names it to them. A session
+        found gone is not read again in the same generation (a restore can bring it back)."""
+        got = self.data("sessions")
+        if got is None or got[1] is None:
+            return 503, {"error": "unavailable"}
+        meta, (t, x) = got
+        if t != "std.sessions" or not isinstance(x, dict):
+            return 503, {"error": "unavailable"}
+        if self.gone[0] != meta["generation"]:
+            self.gone = (meta["generation"], set())
+        gone, out = self.gone[1], []
+        for sid, v in sorted(x.get("sessions", {}).items()):
+            if v.get("principal") != principal or v.get("status") in ("denied", "failed") or sid in gone:
+                continue
+            if v["status"] != "created":  # still being made
+                out.append({"session": sid, "ready": False, "ended": False})
+                continue
+            live = self.session_state(sid, principal)
+            if live is not None:
+                ended = bool(live[1].get("ending"))
+                out.append({"session": sid, "ready": not ended, "ended": ended})
+            elif self.ended(sid):
+                gone.add(sid)
+            else:  # made, and not exposed yet
+                out.append({"session": sid, "ready": False, "ended": False})
+        return 200, {"sessions": out, **meta}
+
+    def ended(self, sid: str) -> bool:
+        """The session's User executor existed and has ended (410); not "not exposed yet" (404)."""
+        alias = f"session.{sid}"
+        r = self.http.get(f"/v1/external/{alias}/data", headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
+        if r.status_code in (404, 410):
+            self.forget_alias(alias)
+        return r.status_code == 410
 
     def get_session(self, principal: str, sid: str) -> tuple[int, dict]:
         got = self.session_state(sid, principal)
@@ -498,12 +541,16 @@ class Gateway:
         principal = self.principal(bearer)
         if principal is None:
             return 401, {"error": "unauthorized"}
+        if method == "GET" and path == "/v1/me":
+            return self.get_me(principal)
         parts = [p for p in path.split("/") if p]
         if parts[:2] != ["v1", "sessions"]:
             return 404, {"error": "not_found"}
         rest = parts[2:]
         if method == "POST" and rest == []:
             return self.create_session(principal)
+        if method == "GET" and rest == []:
+            return self.list_sessions(principal)
         if method == "GET" and len(rest) == 1:
             return self.get_session(principal, rest[0])
         if method == "POST" and len(rest) == 2 and rest[1] == "requests":

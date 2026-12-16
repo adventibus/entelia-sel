@@ -532,3 +532,19 @@ def test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_n
     assert len(log.read_text().splitlines()) == 1  # the replacement never started it
     assert not (d.dir / "ws" / "users" / "alice" / "partitioned.txt").exists()
     assert not list((d.dir / "sandboxes").rglob("work/partitioned.txt"))  # it never ran at all
+
+
+@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def test_a_conversation_past_its_window_goes_on_from_the_models_summary(deployment):
+    """SEL13 A1 in a deployment: past the context window the oldest rounds go, in the commit that reads
+    the Model's answer to the summary request, and only that answer takes their place (``agent/A1``
+    checks every commit of it)."""
+    d = deployment
+    sid = d.session(ALICE)
+    post(d, sid, "s", op="file", action="write", path="/users/alice/.entelia/settings.json",
+         text=json.dumps({"limits": {"context_chars": 400, "keep_chars": 100}}))
+    d.open(ALICE, sid, "c1")
+    for i in range(6):
+        assert "text" in post(d, sid, f"m{i}", op="message", conversation="c1", text=f"message {i}: " + "word " * 20)["ok"]
+    [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
+    assert a["summary"] and min(e["seq"] for e in a["events"]) > a["summary_through"] >= 0, a

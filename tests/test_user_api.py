@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 
 import pytest
 from fixtures.pdf import document
@@ -332,3 +333,25 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
     d.open(ALICE, sid2, "c1")
     assert post2("m1", op="message", conversation="c1", text="sh cat kept.txt notes/kept.md")["ok"]["text"] == \
         "from-the-sandbox\nfrom the api"
+
+
+def test_a_user_finds_who_they_are_and_their_own_sessions(deployment):
+    """``GET /v1/me`` and ``GET /v1/sessions``: an application started on another device finds the
+    caller's sessions without remembering them; never another user's, nor one that has gone."""
+    d = deployment
+    get = lambda token, path: d.call("GET", path, token)  # noqa: E731
+    assert get(ALICE, "/v1/me") == (200, {"principal": "alice", "home": "/users/alice/.entelia"})
+    assert get("wrong", "/v1/me")[0] == get("wrong", "/v1/sessions")[0] == 401
+    a1, a2, b = d.session(ALICE), d.session(ALICE), d.session(BOB)
+    listed = lambda token: {s["session"]: (s["ready"], s["ended"])  # noqa: E731
+                            for s in get(token, "/v1/sessions")[1]["sessions"]}
+    assert listed(ALICE) == {a1: (True, False), a2: (True, False)}
+    assert listed(BOB) == {b: (True, False)}
+    assert d.post(ALICE, a1, "end", {"op": "end"})[0] == 202
+    d.done(ALICE, a1, "end")
+    assert listed(ALICE) == {a1: (False, True), a2: (True, False)}  # it still answers, and takes no new work
+    d.release(ALICE, a1)
+    deadline = time.monotonic() + 200  # an idle executor is offered every 60 s, and the end takes a few commits
+    while a1 in listed(ALICE) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert listed(ALICE) == {a2: (True, False)}

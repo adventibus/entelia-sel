@@ -1,7 +1,7 @@
 # Production Core and SEL programs
 
 **Status:** the implementation specification of the standard packages and `entelia-sel` as built (PR #47, packages: M2-A), for maintainer
-approval. Formal baseline `entelia-formal` `v0.1.1` (`157f1ae`): `core.md` C3–C7, C9, C11 and
+approval. Formal baseline `entelia-formal` `v0.1.2` (`1912d7b`): `core.md` C3–C7, C9, C11 and
 `sel.md` SEL1–SEL19. Review and decisions D1–D10: [`integration-review.md`](integration-review.md).
 Security obligations: [`security.md`](security.md). User-facing integration:
 [`user-api.md`](user-api.md). What the Phase 0 design had and this implementation does not: §16.
@@ -220,7 +220,8 @@ their fields.
   refused `conflict`. The record is not `D`, `Δ`, `Mgmt` or `M`: SEL5.2's effect obligation is
   unaffected.
 - **`unregister(n)`** removes `D(n)` and `Δ(n)`; the end stays owned (`retired`). **`members`**
-  answers `M`.
+  answers the `M` of the commit's view, so it waits for a commit that changes no member
+  (`members_committed`). **`create`** refuses to `move` a member end (only a migration moves one).
 - **Lookup** is a `dup` across `D(n)` and the `xfer` of the new end over the request's end, with the
   reply in the same commit (R-5). A registry knows nothing of the services it lists: scoped access is
   made by the service and passed on by its holder (SEL11, SEL18 item 9), never through a lookup.
@@ -229,9 +230,9 @@ their fields.
 
 ### 3.2 Environments (C6.1)
 
-`Std` accepts `env(d)` on its handover end when its RegistryRef is `Pending(h)`, records
-`Endpoint(d)` and writes its `member` notice in that commit. A pending child does nothing else
-until then.
+`Std` accepts `env(d)` on its handover end when its RegistryRef is `Pending(h)` and records
+`Endpoint(d)`. It writes its `member` notice in a later commit, whose view has that environment
+(`MemberNotices`). It does nothing else until then.
 
 ### 3.3 Administrator `u` and bootstrap (C7, C11.1)
 
@@ -244,15 +245,20 @@ until then.
 
 ## 4. Standard registry protocols [F: SEL5, SEL8]
 
+- **In the commit that reads it.** SEL5.2 and SEL5.3 tie a grant, a forward and an upstream answer
+  passed on to the read of their request. One transition (`relay`, first in order) serves all that a
+  commit read of them.
 - **Admin ends** (SEL5.2): `grantAdmin` dups across the request's end and records the registry's
   new end in `admins`.
 - **Descriptions and listing** (SEL8): `list` replies with every `(n, Δ(n))` of the committed table
   matching the filter — sound and complete. Listing grants nothing.
 - **Resolution** (SEL5.3): local first; otherwise, with `budget > 0` and an owned `Endpoint(d)`
   environment, one forward `resolve(n, budget−1)` through `d`, matched by key; the upstream end is
-  passed down by `xfer`. `Fwd = ⊥` is `budget = 0`.
+  passed down by `xfer`. `Fwd = ⊥` is `budget = 0`. A name registered while its forward is out is
+  answered from the table if the upstream has none.
 - **Member records** (SEL5.4): added on reading `member` through `d̄`, or by Attach; removed on
-  `leave`, on Detach, or when the registry no longer owns `d̄`.
+  `leave`, on Detach, or when the registry no longer owns `d̄`. A registry that stops gives an end
+  back only in a commit whose view has no member.
 - **Member migration** (SEL5.5): `migrateOut(ep, to)` → `offer(μ, ē)` (μ allocated in that commit)
   → `consent` by the target under `mig` → Detach + Transfer (accepted requests and forwards
   answered, every record of `ē` removed, `moved`) → Attach. Offers through ends outside `mig` are
@@ -260,9 +266,12 @@ until then.
 
 ## 5. Tool [F: SEL4, SEL15]
 
-`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`. An
-`intent` or `uncertain` entry is never removed; a `done` one goes once its key is released and
-nothing queued still tells its result (T0, `Announced`); replies only from the record (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
+`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}` (T0). A `done`
+entry goes when its caller releases the key, or with its end's closed channel (`ReturnedEnds`: the
+end's results and bound go in the commit that closes it; T0″): in both cases only once nothing queued
+still tells its result (`Announced`). An `intent` or `uncertain` entry never
+goes, and a channel with an open intent is not closed before its outcome. Replies only from the record
+(T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
 `EFFECT`, the most demanding of its operations', and every invocation runs under it. `OPS` names each
 operation `invoke` (an invocation of `F_T`) or `local` (a change of the service's own state that
 invokes nothing — narrowing, binding, asking a person — served by the subclass). Classes [I, D8]:
@@ -273,7 +282,7 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
 | Workspace | idempotent (writes, deletes; reads take the same class) | `narrow`, `derive` |
 | Auth | idempotent | `session`, `derive` |
 | MCP | `configured`: the executor's `effect` (initialization parameter, default `nonrepeatable`; the definition's `mcp_effect`); `list` takes the same class | — |
-| Sandbox | nonrepeatable | `bind` |
+| Sandbox | nonrepeatable | `bind`, `status` |
 | User Interaction | nonrepeatable (vacuous: it invokes nothing) | `ask` |
 
 - **read / idempotent:** invoked in the commit that reads the call; `done` and the reply in that
@@ -289,8 +298,9 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
   `uncertain` and never invoked. **Not enforced:** the check before the call narrows, but does not
   close, the window between the Engine revoking `x` and the Worker starting the call; H_NR item 3 is
   a trusted Worker assumption with that race (sel-target.md §12, conformance statuses).
-- **local operations:** scope and bind make a new end across the caller's (`dup`), record its scope
-  or principal before any message can arrive on it, and reply with it, in one commit; `ask` is
+- **local operations:** of a non-repeatable Tool they enter as intents too, and complete in a later
+  commit (T2: one class per Tool). Scope and Auth's bind make a new end across the caller's (`dup`),
+  record its scope or principal before any message can arrive on it, and reply with it, in one commit; `ask` is
   User Interaction (§9).
 
 ## 6. Configured provisioning [F: SEL6]
@@ -381,7 +391,8 @@ naming ι, by a user the recorded question admits, resolves the pending intent o
 `{"answer", "by"}`, reply to the asker, `Resolved` on ι). Any other response changes nothing: for a
 resolved ι it is told the resolution if its user is admitted; from a user the question excludes it
 is answered `NotAdmitted`; through any other end, or naming another channel, it is counted as stray.
-A question nobody answers is ended by an answer or with the service
+A question is ended by an answer, by its asker (`Withdraw`, or its end come back: settled
+`uncertain`, ι given back to `U`) or with the service
 ([`user-api.md`](user-api.md) §3). The delegated path is `U`'s: the response it sends was
 committed by `U` under BoundAuthorized (§7.2).
 
@@ -468,8 +479,9 @@ oracle), end-to-end scenarios ([`milestone-2.md`](../plans/milestone-2.md)), and
 
 | Checker | What it checks | Not checked (why) |
 |---|---|---|
-| `tool_records` | T0–T2: only a `done` entry of a released key is removed, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
-| `ingress` | I0–I2, I4 on `U`'s record: an entry is removed only by a release of its lane, once settled; request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
+| `tool_records` | T0–T2: an entry goes only released or with its closed channel and never unsettled, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
+| `contracts` (`tool-contract`, `caller`, `workspace`, `registry`, `auth`, `sandbox`, `agent`, `session`) | the contracts of SEL3–SEL13 commit by commit, from the Lean statements ([`conformance.md`](../verification/conformance.md) §1.0) | SEL10 (`interaction`); external hypotheses |
+| `ingress` | I0–I2, I4 on `U`'s record: an entry goes only retired by a recorded acknowledgement, request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
 | `interaction` | SEL10 and SEL7.3 `ResultsGrounded`, `Announced`, `Observed`, through `U`'s mirror and the Interaction service ([`proposals/interaction-lifecycle.md`](proposals/interaction-lifecycle.md) §6) | who the gateway shows a prompt to (`Visible`): no commit records it; tested at the gateway |
 | `table_granted` | `TableGranted`: `R`'s names are exactly those `u₀` is allowed; each entry an end `R` owns leading to a service of that name, `ui` to the session's own | — |
 | `member_records` | SEL-12: every recorded member has the registry as its parent | — |
@@ -500,7 +512,7 @@ declared edges, a control field where one exists, and the fragments it lists. `P
 prints the declaration; the SDK refuses, at commit time, a change outside it. Shared fragments:
 `Caller` (keyed calls, replies matched by end, key and echoed request; a stray reply counted),
 `Server(ops)` (an unknown operation refused; answers decided by a handler written by
-`send_answers`), `Environment` (C6.1 `env`, then the member notice), `Invalid` (malformed
+`send_answers`), `Environment` (C6.1 `env`, then, in a later commit, the member notice), `Invalid` (malformed
 messages counted), `Tool(effect, ops)` (§5: intake, `repeat`, and the class's invocation edges).
 No program has a blanket drop: a well-formed message no rule admits stays unread (C9 P-3).
 
@@ -512,17 +524,17 @@ type's descriptor (sdk.md §7.5).
 | Program | Keyed machines (edges) and control | Observations (handlers) | Transitions | Invariants | Rest | External hypotheses |
 |---|---|---|---|---|---|---|
 | Configurator `std.configurator` | control `phase`: `idle → running → done`, `running → failing → failed`; `steps`: `ABSENT → waiting → sent → done \| failed`, `waiting → done \| failed` | `start`, `refuse_run`, `status`, `step_done`, `step_failed`, `another_failed` | `send_step`, `block`, `finish`, `finish_failed` | `sent_steps_are_outstanding` (declared; `INIT = ()`) | rests | — |
-| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `accepted → forwarded → given \| failed → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `repeat`, `query`, `forward`, `change`, `offer`, `give`, `send_consent`, `detach`, `forget_lost_members` | `forwards_outstanding` (reads `work`, `calls`) | rests | — |
+| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `ABSENT → asked → forwarded → answered → ABSENT`; `ABSENT → granting → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `relay`, `repeat`, `query`, `members_committed`, `change`, `offer`, `send_consent`, `detach`, `forget_lost_members`, `give_back`, `end` | `forwards_outstanding` (reads `work`, `calls`) | rests | — |
 | Provider `std.provider` | `work[(end, key)]`: `ABSENT → accepted → ABSENT` | `take_prov` (Ok at intake) | `repeat`, `provision` | — | rests | the policy (`policies`) is configuration |
 | Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `keys_answered_once` (reads `pending`, `results`; `INIT = (ends)`) | released (K4) | the operator's alias credential |
 | Session Provider `std.sessions` | `sessions[sid]`: `ABSENT → pending \| denied`, `pending → asking → created \| failed` | `take_input` (external; `A(u,c,Λ)` recorded), `end_came`, `bound`, `call_failed`, `late_reply` | `ask`, `bind`, `create_session` | `pending_exactly_in_progress` (declared; no descriptor: `configured`) | released | assertion verification (VerifiedAuth), the policy |
 | User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved \| withdrawn → ABSENT` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
 | Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |
-| Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `bind`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
+| Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `intend_own`, `bind`, `status`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
 | Model `std.model` | Tool `read` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | the target resolved by the Worker, no fallback |
 | MCP `std.mcp` | Tool `configured` (`effect`, fixed) | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` (classes below `nonrepeatable`), `Tool.intend`, `Tool.invoke_intent` (`nonrepeatable`) | — | rests | $H_{\mathrm{MCP}}$, and for `deduplicated` that the server honours the idempotency key |
 | Auth `std.auth` | Tool `idempotent`; a binding's principal fixed | `Tool.take_call` | `bind_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | the vault (H_cred) |
-| Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
+| Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done \| uncertain` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
 | Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `decline` (an action answered `uncertain` before: not repeated), `give_up` (also past `MAX_TOOL_CALLS`), `finish` (lists the uncertain calls), `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
 
 Construction tests at `translate` level, one file per group: `test_configurator_construction.py`;
