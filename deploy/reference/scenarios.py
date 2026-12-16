@@ -525,7 +525,7 @@ def s11_update_restart_restore(c: Client, ctx: dict) -> str:
     assert r.status_code == 200, r.text
     restored = r.json()
     assert _export_lock(c, ref.dir)["acme/pdf"]["version"] == "0.1.0"
-    check = subprocess.run([sys.executable, str(SEL / "scripts" / "artifacts.py"), "check-lock", str(ref.artifacts),
+    check = subprocess.run([sys.executable, "-m", "entelia_packages", "--artifacts", str(ref.artifacts), "check-lock",
                             str(ref.dir / "lock.json")], capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
     new = ref.procs["worker-acme-pdf"]

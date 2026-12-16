@@ -265,6 +265,8 @@ def _prepare(s: ConfiguratorState, req: dict, name: Any, locked: dict | None) ->
     why, new = _compatible(locked if locked is not None else s.uninstalled.get(name), req)
     if why is not None:
         return why
+    if locked is None and set(new["types"]) & set(s.policy["withdrawn"]):  # installed again: still withdrawn
+        new = {**new, "withdrawn": True, "withdrawn_at": s.policy["version"]}
     sw = {"id": s.generation + 1, "phase": "prepared", "to": new,
           "from": None if locked is None else {"version": locked["version"], "digest": locked.get("digest")}}
     if locked is None:  # installed (again): hosted from fencing on
@@ -337,6 +339,8 @@ class Configurator(Standard):
         s.steps = {st["id"]: {"st": "waiting", "out": None} for st in s.plan}
         s.run = {"via": P.ref(c.via), "key": m.key, "req": m.req}
         s.lock = m.req.get("lock") if isinstance(m.req.get("lock"), dict) else {}
+        s.changes = [{"op": "run", "package": n, "out": P.ok(), "entry": [{"version": e.get("version"), "digest": e.get("digest")}]}
+                     for n, e in sorted(s.lock.items()) if isinstance(e, dict)]  # the run's lock, for retention (C4)
 
     @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
     def refuse_run(self, c: Any, m: P.Call) -> None:

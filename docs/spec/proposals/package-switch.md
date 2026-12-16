@@ -1,7 +1,11 @@
 # Package version switch, withdrawal and uninstall (package lifecycle P0), revision 2
 
-Status: **revision 2, for approval.** On 2026-12-16 the user approved C1, C3 and C6 in principle,
-and E-10's development on a separate branch. Revision 2 revises C2, C4 and C5 as the user required:
+Status: **revision 2; C3 (Option A), C2, C4, C5 and C6 implemented on branch
+`feature/package-lifecycle` (2026-12-16), against E-10 at Engine 557509b.** On 2026-12-16 the user
+approved C1, C3 and C6 in principle, and E-10's development on a separate branch, then decided C3
+(Option A, built first), C2, C4, C5 and C6 as binding (production.md §8.5, §8.6). What was built
+and how each is tested: `package-lifecycle.md` §5. Revision 2 revised C2, C4 and C5 as the user
+required:
 - a recoverable switch lifecycle;
 - no uninstall race through a direct or delayed spawn;
 - no execution under the wrong version during restore reconciliation.
@@ -159,10 +163,15 @@ notion.
 | Operation | Meaning |
 |---|---|
 | `POST /v1/admin/worker-credentials` `{name, token_sha256, classes?}` | adds an **enabled** credential. A name is used once, ever: adding a name that exists, enabled or disabled, is `409 exists`. A repeated identical request answers the existing one |
+| `POST /v1/admin/worker-credentials/disable-all` | the disaster-recovery bootstrap (E10-10): every credential disabled, every right under one revoked, in one transaction |
 | `POST /v1/admin/worker-credentials/{name}/disable` | **permanent.** In one store transaction it marks the credential disabled and revokes every right acquired under it. Repeating it changes nothing |
-| `GET /v1/admin/worker-credentials` | every credential: name, classes, `enabled` or `disabled` (with the time), and the rights it holds |
+| `GET /v1/admin/worker-credentials` | every credential: name, classes, `enabled` or `disabled` (with the time), and the rights it holds; `unrestricted_token` and `quiesced` (E10-08) |
 
 - **No enable, no reissue.** Re-hosting uses a new credential (C2, C5).
+- **A name or a token digest is used once, ever.** Adding a credential whose name or
+  `token_sha256` equals that of any existing credential, enabled or disabled and whatever its
+  name, is `409 exists`; the same request repeated answers the existing one. The digest of the
+  unrestricted token cannot be added either.
 - **Provenance.** Every right records the credential it was acquired under. Acquire, commit,
   release, renew and input reads check, in their own store transaction, that this credential is
   enabled; a disabled one gets `403 forbidden` (refused: nothing happened).
@@ -174,6 +183,33 @@ notion.
   `worker_token_file` token is unchanged.
 - Updated with it: SDK (the Admin client), OpenAPI, the CLI, the Console's Admin view, and the
   conformance checker (no commit under a disabled credential's right).
+
+**Acceptance criteria** (production.md §8.6; worded as in the Engine's `api.md` §2.1, built in
+`feature/e10-credentials` at 557509b):
+- **E10-01:** a disable marks the credential disabled and revokes every right acquired under it in
+  one transaction.
+- **E10-02:** a commit, acquire or renewal racing a disable lands before it (its right is then
+  revoked by the disable) or is refused; never after it and applied.
+- **E10-03:** every Engine on the store applies the same table.
+- **E10-04:** a disabled credential stays disabled across restarts.
+- **E10-05:** a restore never changes the table and never revives a credential or a right.
+- **E10-06:** no credential, and not the unrestricted token, can use a right acquired under
+  another (`403 forbidden {reason: "other_credential"}`).
+- **E10-07:** adding a credential whose name or `token_sha256` equals that of any existing
+  credential, enabled or disabled and whatever its name, is `409 exists`; the same request
+  repeated answers the existing one.
+- **E10-08:** the `worker_token_file` token is accepted for every Worker name and class, under no
+  credential of the table, so no disable stops it. A deployment that must be able to stop every
+  Worker sets `server.unrestricted_worker_token = false`; the server then neither reads nor
+  creates the file. It cannot be added as a credential (`409 exists`), and the listing states
+  whether this server accepts it (`unrestricted_token`) and is `quiesced` only when every
+  credential is disabled and it does not.
+- **E10-09:** a store from before E-10 is upgraded with no credential and every held right the
+  unrestricted token's.
+- **E10-10:** after the store is replaced by an older backup, the recovery step
+  `POST /v1/admin/worker-credentials/disable-all` disables every credential (old tokens, including
+  any disabled after the backup, are refused from then on); fresh credentials are then added under
+  new names and tokens.
 
 Branch `feature/e10-credentials` in the Engine repository. Engine `develop` stays frozen until the
 user decides the tag question.
