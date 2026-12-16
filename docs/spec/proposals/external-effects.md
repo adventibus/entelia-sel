@@ -1,6 +1,6 @@
 # External effects across restore (SEL-04), revision 2
 
-Status: **revision 2, for approval before implementation.** On 2026-12-16 the user approved the
+Status: **revision 2, approved for implementation on 2026-12-16 with the conditions of §6** (production.md §8.6). On 2026-12-16 the user approved the
 direction of revision 1's X1–X6. That includes two choices:
 - `uncertain`, never a result reused from an abandoned history;
 - `nonrepeatable` Tool pools on a single host in the first release.
@@ -209,3 +209,89 @@ A Tool whose class is unknown is `nonrepeatable`.
 - Approve X1–X7 and the class table of §3.
 - The defaults: a 64 KiB result body, `ledger_audit_days` 90, `call_deadline_ms` declared by each
   Tool (no default: without it, `not_happened` needs proof that the process is gone).
+
+## 6. Conditions of the approval (2026-12-16), part of this specification
+
+**C-a. Remote effects (amends X4).**
+- A dead Worker, an expired client timeout or a ledger row `failed` is no proof that a remote
+  effect cannot still complete.
+- `not_happened` permits a new call only with backend evidence:
+  - **remote:** an authoritative check by the service (`Tool.reconcile(call_id, row)` → `happened
+    | not_happened | unknown`, declared per Tool; without it, `not_happened` is refused);
+  - **local process effects:** the whole process tree is gone (by identity) and the external
+    resource it changed has been checked.
+- Each Tool declares two limits, kept apart: `client_wait_ms`, how long the Worker waits, and
+  `effect_deadline_ms`, after which the backend guarantees the operation can no longer complete.
+  Only the second, and only when the backend guarantees it, counts as evidence.
+
+**C-b. Ledger completeness (amends X2 and X7).**
+- The committed `ledger_seq` cannot detect a reservation that was made, invoked and lost before
+  its commit when the ledger is put back to the watermark, nor a loss caused by a rollback. So
+  the ledger keeps a **completeness proof**:
+  - a hash chain over all rows;
+  - its head and `seq` written to a second file (`<ledger>.head`), synced after each reservation;
+  - at each backup, a **recovery range** recorded with the Engine backup: the Engine journal
+    length and the ledger `seq` and head.
+- **A backup set** is taken only with effects fenced (X5 step 1). Its ledger then covers every
+  reservation the store's history can name.
+- **Fail closed:** a Worker invokes only when the ledger's chain verifies and its head equals the
+  head file, or a recorded recovery range. Otherwise completeness is unproven and every
+  `nonrepeatable` or `deduplicated` invocation is refused (`ledger_incomplete`).
+- **Recovery from an unproven gap** is an operator decision, recorded with its author. It must
+  account for:
+  - the current open intents, made `uncertain`;
+  - effects that a restore may have removed: everything after the recovery range is reported
+    `unknown`.
+
+  A new empty ledger never restores safety by itself.
+
+**C-c. One authoritative resolution (amends X4).**
+- The **Agent's commit** is the decision point. The resolution carries a `resolution_id` (from
+  the call, so identical on every retry) and is committed first.
+- An outbox entry in the Agent's state then delivers it to the ledger, through the Tool's
+  `record_resolution` operation, idempotent per `resolution_id`.
+- After a failure, the outbox resends until it is acknowledged. The ledger never decides one by
+  itself.
+- Until the ledger acknowledges, the call stays blocked: no new call for that identity.
+
+**C-d. Separate provenance (amends X3).**
+
+The `effects` report gives three things separately:
+- the **intent** (`applied` / `rolled_back` / unknown), from the intent commit;
+- the **effect**, from the ledger's attempts;
+- the **result**: the commit that recorded `done` or `uncertain` (`applied` / `rolled_back` /
+  none).
+
+An intent that remains while its result commit was rolled back is reported as such.
+
+**C-e. Retention (amends X7).** A call identity is kept while it can become executable again:
+through a supported restore point (above the horizon, or a retained backup's range), or through a
+live executor's retry path (an open intent, a channel whose key counter can still produce it).
+90 days alone never removes one.
+
+**C-f. Classes in the ledger (amends §3).** Two tables:
+- `reservations`, `UNIQUE(call_id)`: one per identity;
+- `attempts`, one row per invocation: `call_id`, n, time, owner, outcome.
+
+| Class | Reservations and attempts |
+|---|---|
+| `nonrepeatable` | at most one attempt per identity |
+| `deduplicated` | further attempts only within the verified service contract and its `dedup_ttl_ms` |
+| `idempotent` | further attempts allowed, every one recorded |
+| `read` | nothing recorded: no external change |
+
+**C-g. Confidentiality.**
+- Retained result bodies are restricted operational data.
+- A package may set `retain_results: false`, which keeps digests only.
+- Bodies are removed with their row, and never logged.
+
+**Added tests:**
+- C-a: a remote call still running after the Worker dies: `not_happened` refused without
+  reconcile evidence;
+- C-b: the reserved-invoked-lost reservation, then a ledger restored to the watermark: detected,
+  invocations refused;
+- C-c: a crash between the Agent's commit and the ledger's update: resent, applied once;
+- C-d: an intent kept while its result commit is rolled back: reported as such;
+- C-e: a 91-day-old identity still reachable by a retained restore point: kept;
+- C-f: idempotent attempts all recorded; a `nonrepeatable` second attempt impossible;
+- C-g: `retain_results: false` stores no body.
