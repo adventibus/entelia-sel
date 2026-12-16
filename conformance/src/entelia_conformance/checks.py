@@ -32,6 +32,8 @@ from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
+# what a caller asks or tells a Tool about an earlier effect: nothing outside changes (external-effects.md X4)
+ABOUT_EFFECTS = {"check_effect", "record_resolution"}
 ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "reading": 2, "dispatched": 3, "done": 4}  # reading: ready, its settings being read
 
 
@@ -184,14 +186,15 @@ def tool_records(h: list[Snapshot]) -> list[str]:
             for k, n in now.items():
                 if k not in old and _below(n, low):
                     fail("created-below", f"J≤{i} {cre}: entry {k} created below its end's low")
-                nr = (t, n["req"].get("op")) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
+                op = n["req"].get("op")
+                nr = (t, op) in NONREPEATABLE or after.get("effect") == "nonrepeatable" and op not in ABOUT_EFFECTS
                 if k not in old and nr and n["st"] != "intent":
                     fail("nonrepeatable-start", f"J≤{i} {cre}: non-repeatable {k} entered as {n['st']}, not as an intent")
     return bad
 
 
 LANE = 1024  # the numbers one granted lane holds (R2)
-CONTROL = {"respond", "stop", "close", "end"}  # control requests (R9); every other op is work
+CONTROL = {"respond", "stop", "close", "end", "resolve"}  # control requests (R9); every other op is work
 LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass small ones)
     "open_work_lanes": 16,       # open work lanes per owner
     "work_lanes": 64,            # work lanes per session, open or closed, not yet dropped
@@ -250,7 +253,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
       are all work leaves at most ``entries − entries_headroom``; one with no new ``end`` at most
       ``entries``; the same for ``bytes`` when no result is new in the commit (results may exceed it:
       accepted requests keep their responsibilities); after an ``end`` entry was recorded, no new
-      work lane, work entry, ``stop`` or ``close``, and no second ``end`` under another ``seq``.
+      work lane, work entry, ``stop``, ``close`` or ``resolve``, and no second ``end`` under another ``seq``.
       Evidence, at each input's place: the entry counts per request (work below the headroom,
       control below the limit, ``end`` always); a release or ``lane_close`` admissible by R4/R10 is
       applied (no limit refuses it); a control request admissible by R3/R7/R9 is taken whenever the
@@ -549,7 +552,7 @@ def _ingress_commit(s: Snapshot, i: int, cre: str, b: dict, a: dict, allow: Call
             if L1[n]["kind"] == "work":
                 fail("reserve", f"work lane {n} granted after end")
         for k in new_entries:
-            if _kind(R1[k].get("op")) == "work" or R1[k].get("op") in ("stop", "close"):
+            if _kind(R1[k].get("op")) == "work" or R1[k].get("op") in ("stop", "close", "resolve"):
                 fail("reserve", f"{R1[k].get('op')} {k} taken after end")
 
     if inputs is not None:
@@ -637,7 +640,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
         k = str(q)
         if (k in R0 and k not in gone) or k in pending:
             continue  # a retry or a conflict: nothing new
-        if ended and (_kind(op) == "work" or op in ("stop", "close") or op == "end"):
+        if ended and (_kind(op) == "work" or op in ("stop", "close", "resolve") or op == "end"):
             if k in R1 and k not in R0:
                 fail("reserve", f"{op} {k} taken after end")
             continue
@@ -696,10 +699,16 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     if r["op"] == "file":  # the User API's files: one call, exactly the admitted one, through the
         # session's own scoped Workspace end (so the Workspace's scope bounds it)
         ends = [e for n, e in sorted(x["scoped"].items()) if (x["descs"].get(n) or {}).get("kind") == "workspace"]
-        if len(calls) != 1 or calls[0]["req"] != r.get("file") or calls[0]["via"] not in ends[:1]:
+        sent = {**(r.get("file") or {}), "origin": x["session"]}  # said to the ledger (external-effects.md X3)
+        if len(calls) != 1 or calls[0]["req"] != sent or calls[0]["via"] not in ends[:1]:
             return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted file request to the session's workspace"]
         return []
     wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
+    if r["op"] == "resolve":  # external-effects.md X4: who decides, as the assertion said, and under what
+        given = r.get("resolve") or {}
+        if not set(given) <= {"call_id", "disposition", "evidence", "note"}:
+            return [f"J≤{i} {cre}: resolve {k} carries more than its request"]
+        wanted = {**wanted, **given, "by": r["by"], "under": "principal" if r["by"] == x["principal"] else "delegation"}
     if len(calls) != 1 or calls[0]["req"] != wanted:
         return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
     if r["op"] != "task":  # a relayed request: to its own conversation's Agent
@@ -1195,6 +1204,7 @@ OWN_ANSWERS = {  # what U may answer to a request it dispatched to nobody, by op
     "close": {"unknown_conversation", "closed"},
     "refresh": {"unknown_conversation", "closed"},
     "file": {"no_files", "bad_request"},
+    "resolve": {"unknown_effect", "closed", "bad_request"},
     "end": {"bad_request"},
 }
 

@@ -644,7 +644,7 @@ def serve(tool: Any, s: Any, job: dict) -> dict:
     if row is None or row["identity"]["end"] != job["via"] or row["identity"]["tool"] != (runtime.executor() or "local"):
         return P.refused("unknown_call")
     if req["op"] == "check_effect":
-        return P.ok(check(tool, s, row, req.get("disposition"), req.get("evidence")))
+        return P.ok({**check(tool, s, row, req.get("disposition"), req.get("evidence")), "at": now_ms()})
     given = req.get("resolution")
     if not isinstance(given, dict) or not isinstance(given.get("resolution_id"), str) \
             or given.get("disposition") not in DISPOSITIONS:

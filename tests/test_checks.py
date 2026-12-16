@@ -3,6 +3,7 @@ injected fault."""
 
 import copy
 
+import pytest
 from entelia_conformance import checks
 
 
@@ -142,17 +143,19 @@ def test_a_file_request_is_one_call_through_the_sessions_workspace():
     req = {"op": "read", "path": "/users/alice/a.txt"}
     acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "file", "file": req}
     ws, other = ref(5, "+"), ref(6, "+")
-    u0 = {**user({"0": acc}), "scoped": {"auth": other, "workspace": ws},
+    u0 = {**user({"0": acc}), "session": "a", "scoped": {"auth": other, "workspace": ws},
           "descs": {"workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}}}
     ALLOW["alice"].append("session:file")
     try:
         def check(call):
             disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
             return checks.ingress([snap({"u": ("std.session", u0)}), snap({"u": ("std.session", disp)})], allow)
-        good = {"key": 0, "req": req, "via": ws, "request": 0}
+        sent = {**req, "origin": "a"}  # with the session the ledger is told (external-effects.md X3)
+        good = {"key": 0, "req": sent, "via": ws, "request": 0}
         assert check(good) == []
         assert any("accepted file request" in v for v in check({**good, "req": {**req, "path": "/users/bob/a.txt"}}))
         assert any("accepted file request" in v for v in check({**good, "via": other}))
+        assert any("accepted file request" in v for v in check({**good, "req": {**sent, "origin": "b"}}))
     finally:
         ALLOW["alice"].remove("session:file")
 
@@ -387,3 +390,106 @@ def test_evidence_covers_only_the_sessions_whose_every_input_has_a_known_fate():
     assert taken.aliases == {"session.a", "session.b"}
     assert [x["op"] for x in taken(5)] == ["task", "reserve"]  # input-id order; the assertion dropped
     assert all("assertion" not in x for x in taken(5)) and taken(6) == []
+
+
+# ---- external effects (external-effects.md §4 "checker"): each mutation found, by its tag ------------------
+
+
+def effects_world() -> tuple[dict, list, dict]:
+    """A ledger dump, a history and the commits' outcomes that agree: one nonrepeatable call that
+    ended uncertain and was resolved by the principal, one done, one of an abandoned history."""
+    from entelia_conformance import effects as ledger_checks
+    end = ref(5, "+")
+
+    def row(key, argv, st, intents, **more):
+        req = {"op": "run", "argv": argv}
+        i = {"v": 1, "ns": "n", "tool": "t", "end": end, "key": key, "op": "run", "target": {"runtime": "r"}}
+        cid = ledger_checks.digest({**i, "req": req})
+        return {"call_id": cid, "identity": i, "req": {"digest": ledger_checks.digest(req)}, "class": "nonrepeatable",
+                "state": "finished", "intents": intents, "attempts": [{"at": 1}], "limits": {}, "resolution": None,
+                "provenance": None, **more}, {"via": end, "key": key, "req": req, "st": st, "call_id": cid}
+    unsure, e1 = row(1, ["rm"], "uncertain", [[7, 1]])
+    fine, e2 = row(2, ["ls"], "done", [[7, 2]])
+    gone, _ = row(3, ["cp"], "done", [[6, 1]], provenance={"intent": "rolled_back"})
+    unsure["resolution"] = {"resolution_id": "x", "call_id": unsure["call_id"], "disposition": "not_happened", "by": "alice",
+                            "basis": "process_gone"}
+    asked = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "resolve",
+             "resolve": {"call_id": unsure["call_id"], "disposition": "not_happened"}}
+    agent = {"resolutions": [{"call_id": unsure["call_id"], "st": "acked", "resolution": dict(unsure["resolution"])}]}
+    h = [snap({"t": ("std.sandbox", {"record": [e1, e2]}), "a": ("std.agent", agent), "u": ("std.session", user({"1024": asked}))})]
+    return {"rows": {r["call_id"]: r for r in (unsure, fine, gone)}, "pruned": False}, h, \
+        {(7, 1): "applied", (7, 2): "applied", (6, 1): "rolled_back"}
+
+
+def effects_found(dump, h, outcomes, executed=()) -> set[str]:
+    from entelia_conformance import effects as ledger_checks
+    may = lambda u, a: u == "alice" and a == "session:resolve" or allow(u, a)  # noqa: E731
+    return {v.split("]")[0][len("[effects/"):] for v in ledger_checks.ledger(
+        dump, h, may, executed, lambda x, n: outcomes.get((x, n), "not_applied"))}
+
+
+def test_the_effect_rules_hold_on_a_sound_ledger():
+    dump, h, outcomes = effects_world()
+    assert effects_found(dump, h, outcomes, list(dump["rows"])) == set()
+
+
+def effects_mutations() -> list:
+    def rows(d):
+        return list(d["rows"].values())
+
+    def no_reservation(d, h, o):
+        del d["rows"][rows(d)[1]["call_id"]]
+
+    def executed_unreserved(d, h, o):
+        return ["not-a-call"]
+
+    def reserved_never_attempted(d, h, o):
+        rows(d)[1]["attempts"] = []
+
+    def second_attempt(d, h, o):
+        rows(d)[1]["attempts"].append({"at": 2})
+
+    def second_execution(d, h, o):
+        return [rows(d)[1]["call_id"]] * 2
+
+    def late_resend(d, h, o):
+        rows(d)[1].update({"class": "deduplicated", "limits": {"dedup_ttl_ms": 5}, "attempts": [{"at": 1}, {"at": 9}]})
+
+    def not_the_agents(d, h, o):
+        rows(d)[0]["resolution"]["disposition"] = "happened"
+
+    def nobody_asked(d, h, o):
+        h[0].of("std.session")["u"]["requests"].clear()
+
+    def asked_by_a_stranger(d, h, o):
+        h[0].of("std.session")["u"]["requests"]["1024"]["by"] = "bob"
+
+    def decided_by_the_ledger(d, h, o):
+        h[0].of("std.agent")["a"]["resolutions"].clear()
+
+    def without_evidence(d, h, o):
+        for x in (rows(d)[0], h[0].of("std.agent")["a"]["resolutions"][0]):
+            x["resolution"]["basis"] = "client_timeout"
+
+    def abandoned_from_a_missing_record(d, h, o):  # released long ago, its intent in the history
+        rows(d)[1]["provenance"] = {"intent": "rolled_back"}
+        h[0].of("std.sandbox")["t"]["record"].pop()
+
+    def abandoned_beyond_retention(d, h, o):
+        o[6, 1] = "beyond_retention"
+
+    def another_request(d, h, o):
+        h[0].of("std.sandbox")["t"]["record"][1]["call_id"] = rows(d)[0]["call_id"]
+    return [(f, tag) for tag, fs in {
+        "unreserved": (no_reservation, executed_unreserved, reserved_never_attempted),
+        "repeated": (second_attempt, second_execution, late_resend),
+        "unauthorized-resolution": (not_the_agents, nobody_asked, asked_by_a_stranger, decided_by_the_ledger, without_evidence),
+        "unfounded-abandoned": (abandoned_from_a_missing_record, abandoned_beyond_retention),
+        "identity": (another_request,)}.items() for f in fs]
+
+
+@pytest.mark.parametrize("mutate, tag", effects_mutations(), ids=lambda x: getattr(x, "__name__", x))
+def test_each_mutation_of_the_ledger_is_found_by_its_rule(mutate, tag):
+    dump, h, outcomes = effects_world()
+    executed = mutate(dump, h, outcomes) or ()
+    assert effects_found(dump, h, outcomes, executed) == {tag}

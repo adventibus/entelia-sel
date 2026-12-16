@@ -87,6 +87,7 @@ class Deployment:
     clients: dict = field(default_factory=dict)  # (token, session) → SessionClient
     submitted: list = field(default_factory=list)  # every input sent to a session's U: {alias, id, by, body}
     gateway: Any = None
+    forgotten: bool = False  # the test checked the history itself, then had the Engine forget it
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
@@ -221,7 +222,20 @@ class Deployment:
         h = self.history()
         records = self.records()
         taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
-        return checks.all_checks(h, policy.allow, records, taken)  # records past J≤len(h)-1 are never read
+        return checks.all_checks(h, policy.allow, records, taken) + self.effect_violations(h, policy.allow)
+
+    def effect_violations(self, h: Any, allow: Any) -> list[str]:
+        """The effect ledger against the history, the services' logs and the Engine's outcomes."""
+        from entelia_conformance import effects as checker
+        cfg = json.loads(self.cfg.read_text())
+        engine = effects_admin.Engine(self.server.direct_url, self.server.token("admin.token"), self.server.token("worker.token"))
+        executed = []
+        for log, field_ in (("sandbox.log", "call_id"), ("mcp-started.log", "key"), ("mcp.log", "key")):
+            path = self.dir / log
+            if path.exists() and not (log == "mcp.log" and (self.dir / "mcp-started.log").exists()):
+                executed += [v for line in path.read_text().splitlines() if (v := json.loads(line).get(field_))]
+        return checker.ledger(checker.dump(cfg["effect_ledger"]), h, allow, executed,
+                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 1)
 
     # ---- the input evidence of request-identity.md §7 -----------------------------------------------
 
@@ -564,7 +578,7 @@ def deployment(request, start_server, tmp_path: Path):
                                capture_output=True, text=True, check=False)
         for c in found.stdout.split():
             subprocess.run(["docker", "rm", "-f", c], capture_output=True, check=False)
-    problems += [f"contract: {v}" for v in dep.contract_violations()]
+    problems += [f"contract: {v}" for v in ([] if dep.forgotten else dep.contract_violations())]
     # production.md C5: no configured secret anywhere in the history, the states or the logs
     configured = [v for v in json.loads((d / "secrets.json").read_text()).values() if isinstance(v, str)]
     problems += [f"secret leaked into {w}" for w in secret_leaks(dep, configured + scanned)]

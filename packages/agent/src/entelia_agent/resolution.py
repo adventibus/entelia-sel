@@ -14,7 +14,6 @@ call, with a new key and a new ``call_id``."""
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
@@ -57,6 +56,10 @@ def refusal(s: Any, req: dict) -> str | None:
     if uncertain_of(s, req.get("call_id")) is None:
         return "unknown_effect"
     return "closed" if s.closing is not None else None
+
+
+def settled(s: Any, r: dict) -> None:
+    s.uncertain = [u for u in s.uncertain if u.get("call_id") != r["call_id"]]
 
 
 def being_decided(s: Any, call_id: Any) -> bool:
@@ -103,7 +106,7 @@ class Resolution(Fragment):
             # decided in a history a restore removed: that decision stands, and this one is refused
             r.pop("job")
             r.update(st="acked", resolution=got["resolution"])
-            self.settled(s, r)
+            settled(s, r)
             return Answers.queue(c, j["via"], j["key"], req, P.refused("already_resolved"))
         if not got.get("allowed"):
             s.resolutions.remove(r)
@@ -111,7 +114,7 @@ class Resolution(Fragment):
         r.pop("job")
         r.update(st="decided", resolution={
             "resolution_id": sha256([r["call_id"], j["via"], j["key"]]), "call_id": r["call_id"],
-            "disposition": req["disposition"], "by": req["by"], "under": req.get("under"), "at": int(time.time() * 1000),
+            "disposition": req["disposition"], "by": req["by"], "under": req.get("under"), "at": got["at"],
             "evidence": req.get("evidence"), "note": req.get("note"), "basis": got["basis"],
             "retry": RETRY[req["disposition"]]})
         append(s, "user", resolves=r["call_id"],
@@ -136,8 +139,4 @@ class Resolution(Fragment):
             r.update(st="refused", why=m.out.get("refused"))
             return
         r["st"] = "acked"
-        self.settled(s, r)
-
-    @staticmethod
-    def settled(s: Any, r: dict) -> None:
-        s.uncertain = [u for u in s.uncertain if u.get("call_id") != r["call_id"]]
+        settled(s, r)

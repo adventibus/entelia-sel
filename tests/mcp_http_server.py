@@ -4,6 +4,8 @@
 - a ``tools/call`` must carry ``Authorization: Bearer <the "mcp" secret of the secrets file>``,
   else 401 with a ``WWW-Authenticate`` header;
 - every call is logged with its idempotency key to ``mcp.log`` beside the secrets file;
+- while the file ``mcp-hold`` is beside the secrets file, a call that has arrived (listed in
+  ``mcp-started.log``) goes on and completes only once the file is gone, its client there or not;
 - ``--drop-after-call`` closes the connection after a ``tools/call`` has run, before answering, to
   exercise an uncertain call;
 - ``--oauth`` makes it an OAuth-protected resource with its own authorization server (RFC 9728,
@@ -15,6 +17,7 @@
 Usage: ``mcp_http_server.py <secrets.json> <port> [--json] [--drop-after-call] [--oauth [--expires s]]``.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -156,6 +159,10 @@ async def app(scope, receive, send):
             with open(LOG, "a") as f:
                 f.write(line)
             raise ConnectionResetError("dropped after the call ran")
+        with open(os.path.join(os.path.dirname(SECRETS), "mcp-started.log"), "a") as f:
+            f.write(line)
+        while os.path.exists(os.path.join(os.path.dirname(SECRETS), "mcp-hold")):
+            await asyncio.sleep(0.05)
         inner_send = send
 
         async def send(event):  # logged when the MCP server took the call (a 404 session: not run)
