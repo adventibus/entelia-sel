@@ -99,8 +99,12 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
     assert post(d, sid, "m2", op="message", conversation="c1", text="sh echo once > made.txt")["ok"]["text"] \
         == "not run: {'refused': 'uncertain_not_repeated'}"
     assert resolve(d, sid, "r1", u["call_id"], "not_happened") == {"refused": "evidence_required"}
-    said = resolve(d, sid, "r2", u["call_id"], "not_happened", "made.txt is not there")["ok"]["resolution"]
-    assert (said["by"], said["under"], said["basis"]) == ("alice", "principal", "process_gone")
+    # a delegate granted it may say so, and is named
+    assert "ok" in post(d, sid, "d1", op="delegate", to="bob", scope=["resolve", "reserve"])
+    assert d.call("GET", f"/v1/sessions/{sid}/effects", BOB)[1]["unresolved"] == [seen]
+    assert d.client(BOB, sid).resolve("b2", u["call_id"], "not_happened", "made.txt is not there")[0] == 202
+    said = d.done(BOB, sid, "b2")["result"]["ok"]["resolution"]
+    assert (said["by"], said["under"], said["basis"]) == ("bob", "delegation", "process_gone")
     until(lambda: ledger(d).row(u["call_id"])["resolution"] == said, what="the ledger has it")
     assert resolve(d, sid, "r3", u["call_id"], "happened") in ({"refused": "already_resolved"}, {"refused": "unknown_effect"})
     assert listed(d, sid)["unresolved"] == []
