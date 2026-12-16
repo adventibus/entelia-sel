@@ -5,12 +5,26 @@ Set ``ENTELIA_SERVER_BIN`` and ``ENTELIA_ORACLE_BIN`` (README)."""
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 pytest_plugins = ["entelia.testing"]
 
 from deployment import deployment  # noqa: E402, F401
 from fixtures.minio import minio  # noqa: E402, F401
+
+
+@pytest.fixture
+def effect_ledger(tmp_path):
+    """An effect ledger for a Tool run without a Worker, named by the default configuration: the two
+    settings, for a test that configures more. Without it such a Tool refuses to invoke."""
+    from entelia_std import effects, effects_admin, runtime
+    settings = {"effect_ledger": str(tmp_path / "effects.sqlite"), "system_namespace": effects.new_namespace()}
+    effects_admin.create(Path(settings["effect_ledger"]), settings["system_namespace"])
+    runtime.configure({**runtime.config(), **settings})
+    yield settings
+    runtime.configure({k: v for k, v in runtime.config().items() if k not in settings})
 
 
 def pytest_runtest_setup(item):

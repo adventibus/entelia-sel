@@ -31,6 +31,7 @@ from typing import Any, Sequence
 
 from entelia.client import ExposureClient
 from entelia.codec import decode_typed
+from entelia.errors import EnteliaError
 from entelia.worker import ActivationOver, Backoff, Worker, current
 
 log = logging.getLogger("entelia_std")
@@ -46,6 +47,30 @@ def current_right() -> int | None:
     """The identity ``x`` of the right the calling activation runs under (the SDK's context)."""
     ctx = current()
     return ctx.right if ctx is not None else None
+
+
+def current_commit() -> tuple[int | None, int | None]:
+    """``(x, n)``: the commit the calling computation is for."""
+    ctx = current()
+    return (ctx.right, getattr(ctx, "n", None)) if ctx is not None else (None, None)
+
+
+_client: contextvars.ContextVar[Any] = contextvars.ContextVar("entelia_std_client", default=None)
+
+
+def committed_generation(x: int | None, n: int | None) -> int | None:
+    """The generation the applied commit ``(x, n)`` was made in. A restore that removed it has ended
+    this activation (``ActivationOver``). None if the Engine does not say now."""
+    client = _client.get()
+    if client is None or x is None or n is None:
+        return None
+    try:
+        o = client.outcome(x, n)
+    except EnteliaError:
+        return None
+    if o.status == "rolled_back":
+        raise ActivationOver("a restore removed the commit this invocation was intended by")
+    return o.generation
 
 
 def executor() -> str | None:
@@ -203,6 +228,28 @@ def failed_again(key: Any, error: BaseException) -> bool:
     return False
 
 
+_health: dict[str, dict] = {}  # worker → its last report
+
+
+def report_health(worker: str, cfg: dict[str, Any], part: str, trouble: dict | None) -> None:
+    """The Worker's health report: for each ``part`` the trouble it has, or None. Logged when it
+    changes, and written to ``<health_dir>/<worker>.json`` if the configuration names a directory."""
+    with _lock:
+        report = _health.setdefault(worker, {})
+        if part in report and report[part] == trouble:
+            return
+        report[part] = trouble
+        text = json.dumps({"worker": worker, "ok": not any(report.values()), **report})
+    if trouble:
+        log.error("%s: %s", part, trouble)
+    if cfg.get("health_dir"):
+        d = Path(cfg["health_dir"])
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f".{worker}.part"
+        tmp.write_text(text)
+        tmp.replace(d / f"{worker}.json")
+
+
 _STARTED = object()
 
 
@@ -225,6 +272,12 @@ def activation_live() -> None:
     left = ctx.lease_left_ms
     if left < margin:
         raise ActivationOver(f"{left:.0f} ms of the lease surely left, under {margin:.0f}: no invocation")
+
+
+def started(x: int | None, key: Any) -> bool:
+    """Whether ``once(x, key, …)`` was entered on this Worker under the right ``x``."""
+    with _lock:
+        return (x, json.dumps(key, sort_keys=True)) in _invoked
 
 
 def once(x: int, key: Any, invoke: Any) -> Any:
@@ -275,6 +328,7 @@ class StdWorker(Worker):
 
     def on_activation(self, program: Any, data: Any) -> None:
         _worker_config.set(self.cfg)
+        _client.set(self.client)
         alias_of = getattr(program, "alias_of", None)
         decoded = decode_typed(data)
         alias = alias_of(decoded[1]) if alias_of is not None and decoded else None
@@ -288,6 +342,7 @@ class StdWorker(Worker):
     def on_activation_end(self) -> None:
         _forget(current().right)
         _worker_config.set(None)
+        _client.set(None)
 
 
 def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] | None = None,
@@ -301,7 +356,11 @@ def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] 
     kw.setdefault("error_retry_ms", 300)
     if (cfg or {}).get("package_lock"):  # the system's lock (proposals/package-lifecycle.md §1)
         _hold_to_lock(cfg["package_lock"], programs, float(cfg.get("package_lock_check_s", 2.0)))
-    return StdWorker(engine, programs, cfg, token=token, **kw)
+    worker = StdWorker(engine, programs, cfg, token=token, **kw)
+    if any(getattr(f, "reserves", False) for p in programs for f in getattr(p, "fragments", ())):  # said at once, not at the first call
+        from . import effects
+        effects.check_configured(worker.worker_id, worker.cfg)
+    return worker
 
 
 def _hold_to_lock(path: str, programs: Sequence[Any], every_s: float) -> None:
