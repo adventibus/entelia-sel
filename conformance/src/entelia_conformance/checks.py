@@ -13,6 +13,7 @@ replace the Engine oracle, which checks the history against the DEM.
   is allowed, each an end leading to a service of that name (``ui``: the session's own);
 - ``member_records`` (SEL5.4, SEL-12): every member a registry records has it as its parent;
 - ``acyclic`` (SEL-A, optional): the parent relation has no cycle;
+- ``interaction`` (SEL10 through ``U``'s mirror, SEL-03 revision 2 §6), with the journal's records;
 - ``confinement`` (SEL21, SEL-21 on this configuration): no channel joins members of sessions of two
   different principals; every Workspace scope and every Auth binding reachable from a session is
   its principal's.
@@ -687,6 +688,8 @@ def _tagged(tag: str, problems: list[str]) -> list[str]:
 def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[str]:
     """I1 and effect correspondence: the dispatch is the call for ``k`` carrying the accepted
     request, to an Agent whose environment is an end to this session's registry ``R``."""
+    if r["op"] == "respond":  # SEL-03: a response is dispatched as its one Respond on ι, not a call
+        return []  # checked by ``interaction`` (rule ``respond``)
     calls = [c for c in x["calls"] if str(c.get("request")) == str(k)]  # a call names its request's seq
     if r["op"] == "file":  # the User API's files: one call, exactly the admitted one, through the
         # session's own scoped Workspace end (so the Workspace's scope bounds it)
@@ -1154,5 +1157,224 @@ def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: li
     out = tool_records(h) + ingress(h, allow, taken) + table_granted(h, allow) + confinement(h) + member_records(h) \
         + acyclic(h) + declared_contracts(h) + registered_members(h)
     if records is not None:
-        out += session_flows(h, records)
+        out += session_flows(h, records) + interaction(h, records)
     return out
+
+
+# ---- SEL-03: the interaction lifecycle (interaction-lifecycle.md revision 2, §6) --------------------
+#
+# Written from the proposal's rules, not from the implementation, and named by rule tags only
+# (``[interaction/<rule>]``: mirror, respond, withdrawn, responder, service, reclaim), not by Formal
+# clause names: the Formal side is a proposal pending the user's decision. The properties checked
+# over one retained history (a restore replaces the journal after its point: I-14) include that a
+# resolution, once mirrored, never changes, and that what was removed stays removed. An identity
+# is checked unique over the whole retained history, not only while it is retained.
+
+SETTLED_PROMPTS = 64
+
+
+def _chan(x: Any) -> str | None:
+    """The channel key of an end, as states and steps write it."""
+    if isinstance(x, dict) and "chan" in x:
+        return key(x["chan"])
+    return None
+
+
+def _messages(value: Any) -> list:
+    from entelia.wire import Payload
+    from entelia_std import protocol as P
+    out = []
+    for m, n in Payload.from_json(value).items():
+        for cls in (P.Respond, P.Resolved, P.Prompt, P.Withdraw, P.Release):
+            v = cls.from_bytes(m)
+            if type(v) is cls:
+                out += [v] * n
+                break
+    return out
+
+
+def _chan_of_prompt(pid: Any) -> str | None:
+    """The channel key of a prompt's User API id: its channel's name, parts joined by ``.``
+    (user-api.md: a prompt is named by its channel ι)."""
+    return pid.replace(".", ":") if isinstance(pid, str) else None
+
+
+def _outcome(out: Any) -> str | None:
+    return next(iter(out)) if isinstance(out, dict) and len(out) == 1 else None
+
+
+def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts: int = SETTLED_PROMPTS) -> list[str]:
+    """SEL10 through ``U``'s mirror and the Interaction service, commit by commit (``records[i-1]``
+    takes ``h[i-1]`` to ``h[i]``)."""
+    from entelia_std import protocol as P
+    bad: list[str] = []
+
+    def fail(tag: str, i: int, cre: str, why: str) -> None:
+        bad.append(f"[interaction/{tag}] J≤{i} {cre}: {why}")
+
+    responds: dict[str, int] = {}  # ι → Respond messages written on it
+    resolveds: dict[str, list] = {}  # ι → [(i, answer, by)] Resolved written on it
+    resolved_by_service: dict[str, tuple] = {}  # ι → (i, answer, by, service)
+    settled_at: dict[tuple, int] = {}  # (U, prompt) → the commit that settled it
+    dropped: set = set()  # (U, prompt)
+    removed_ids: set = set()  # (service, ι)
+    owner_of: dict = {}  # ι → (service, the call's via, key): the one call it ever identified
+
+    def pid(p: dict) -> str:
+        return _chan(p["iota"]) or ""
+
+    for i in range(1, min(len(h), len(records) + 1)):
+        a, b, rec = h[i - 1], h[i], records[i - 1]
+        actor, steps = rec.get("actor"), rec.get("steps") or []
+        reads = [(_chan(st["ep"]), m) for st in steps if st["op"] == "read" for m in _messages(st["value"])]
+        writes = [(_chan(st["ep"]), m) for st in steps if st["op"] == "write" for m in _messages(st["value"])]
+        for ck, m in writes:
+            if isinstance(m, P.Respond):
+                responds[ck] = responds.get(ck, 0) + 1
+                if responds[ck] > 1:
+                    fail("respond", i, actor, f"a second Respond written on ι {ck}")
+            if isinstance(m, P.Resolved):
+                resolveds.setdefault(ck, []).append((i, m.answer, m.by))
+                if len(resolveds[ck]) > 1:
+                    fail("service", i, actor, f"a second Resolved written on ι {ck}")
+                got = resolved_by_service.get(ck)
+                if got is None or (got[1], got[2]) != (m.answer, m.by):
+                    fail("service", i, actor, f"Resolved on ι {ck} is not the service's committed resolution")
+
+        # -- U: the mirror, its responses, its reclamation ---------------------------------------
+        for cre, x1 in b.of("std.session").items():
+            x0 = a.states[cre][1] if a.states.get(cre, ("",))[0] == "std.session" else None
+            P0 = {pid(p): p for p in (x0 or {}).get("prompts", [])}
+            P1 = {pid(p): p for p in x1.get("prompts", [])}
+            R0 = (x0 or {}).get("requests", {})
+            R1 = x1.get("requests", {})
+            view_allowed = sorted({x0["principal"], *(d for d, sc in x0.get("delegations", []) if "respond" in sc)}) if x0 else None
+            for k, p in P1.items():
+                q = P0.get(k)
+                if q is None:
+                    if (cre, k) in dropped:
+                        fail("reclaim", i, cre, f"prompt {k} recorded again after it was dropped")
+                    if p["status"] != "pending":
+                        fail("mirror", i, cre, f"prompt {k} taken as {p['status']}, not pending")
+                    # U's own policy: the principal and the respond delegates of the commit's view
+                    if view_allowed is not None and sorted(p.get("allowed") or []) != view_allowed:
+                        fail("responder", i, cre, f"prompt {k}: allowed {p.get('allowed')} is not the view's principal and respond delegates {view_allowed}")
+                    # the asker's restriction: exactly what the prompt read on ι carried
+                    carried = [m.responders for ck, m in reads if ck == k and isinstance(m, P.Prompt)]
+                    if actor == cre and carried and p.get("responders") != (sorted(set(carried[0])) if isinstance(carried[0], list) else None):
+                        fail("responder", i, cre, f"prompt {k}: responders {p.get('responders')} is not the asker's {carried[0]}")
+                    continue
+                if (p.get("allowed"), p.get("responders")) != (q.get("allowed"), q.get("responders")):
+                    fail("responder", i, cre, f"prompt {k}: its responders changed")
+                if q["status"] == "resolved" and (p["status"] != "resolved" or (p.get("answer"), p.get("by")) != (q.get("answer"), q.get("by"))):
+                    fail("mirror", i, cre, f"prompt {k}: a resolution changed ({q['status']} → {p['status']})")
+                elif q["status"] == "withdrawn" and p["status"] != "withdrawn":
+                    fail("mirror", i, cre, f"prompt {k}: withdrawn, then {p['status']}")
+                elif q["status"] == "pending" and p["status"] == "resolved":
+                    settled_at[(cre, k)] = i
+                    if actor != cre or not any(ck == k and isinstance(m, P.Resolved) and (m.answer, m.by) == (p.get("answer"), p.get("by"))
+                                               for ck, m in reads):
+                        fail("mirror", i, cre, f"prompt {k} resolved without reading that resolution on ι")
+                elif q["status"] == "pending" and p["status"] == "withdrawn":
+                    settled_at[(cre, k)] = i
+                    ch = b.channels.get(k)
+                    if ch is None or ch["+"]["owner"] != cre or ch["-"]["owner"] != cre \
+                            or ch["+"].get("h") or ch["-"].get("h"):
+                        fail("mirror", i, cre, f"prompt {k} withdrawn without ι whole in U, nothing unread")
+                    if any(t <= i for t, _, _ in resolveds.get(k, [])):
+                        fail("mirror", i, cre, f"prompt {k} withdrawn although its resolution was written on ι")
+                    for rk, r in R1.items():
+                        if r.get("op") == "respond" and _chan_of_prompt(r.get("prompt")) == k and r.get("status") in ("accepted", "dispatched"):
+                            fail("withdrawn", i, cre, f"response {rk} to withdrawn prompt {k} left {r['status']}")
+                        elif r.get("op") == "respond" and _chan_of_prompt(r.get("prompt")) == k and (R0.get(rk) or {}).get("status") in ("accepted", "dispatched") \
+                                and r.get("out") != P.refused("withdrawn"):
+                            fail("withdrawn", i, cre, f"response {rk} to withdrawn prompt {k} answered {r.get('out')}")
+                if p["status"] == "resolved" and q["status"] == "pending":
+                    for rk, r in R1.items():
+                        if r.get("op") == "respond" and _chan_of_prompt(r.get("prompt")) == k and r.get("status") in ("accepted", "dispatched"):
+                            fail("respond", i, cre, f"response {rk} to resolved prompt {k} left {r['status']}")
+            for k, q in P0.items():
+                if k in P1:
+                    continue
+                dropped.add((cre, k))
+                if q["status"] == "pending":
+                    fail("reclaim", i, cre, f"pending prompt {k} dropped")
+                    continue
+                # R5: no response left in the commit's result names it (a release in the same commit
+                # removes the responses first: the prompt goes with them, not before)
+                if any(r.get("op") == "respond" and _chan_of_prompt(r.get("prompt")) == k for r in R1.values()):
+                    fail("reclaim", i, cre, f"prompt {k} dropped while an unreleased response names it")
+                t = settled_at.get((cre, k))
+                if t is not None:
+                    later = sum(1 for (c2, k2), t2 in settled_at.items() if c2 == cre and k2 != k and t2 >= t)
+                    if later < settled_prompts:
+                        fail("reclaim", i, cre, f"prompt {k} dropped among the last {settled_prompts} settled")
+            for rk, r in R1.items():
+                if r.get("op") != "respond" or "prompt" not in r:
+                    continue
+                pk = _chan_of_prompt(r["prompt"])
+                r0, p = R0.get(rk), P1.get(pk)
+                if p is not None and r.get("by") not in (p.get("allowed") or []):
+                    fail("responder", i, cre, f"response {rk} by {r.get('by')}, not allowed by U's policy for prompt {r['prompt']}")
+                if p is not None and p.get("responders") is not None and r.get("by") not in p["responders"]:
+                    fail("responder", i, cre, f"response {rk} by {r.get('by')}, outside the asker's responders for prompt {r['prompt']}")
+                newly_done = r.get("status") == "done" and (r0 is None or r0.get("status") != "done")
+                if newly_done and _outcome(r.get("out")) == "ok":
+                    if p is None or p["status"] != "resolved" or r["out"] != P.ok({"answer": p.get("answer"), "by": p.get("by")}):
+                        fail("respond", i, cre, f"response {rk} done with {r.get('out')}, not the service's resolution")
+                if newly_done and r.get("out") == P.refused("withdrawn") and (p is None or p["status"] != "withdrawn"):
+                    fail("withdrawn", i, cre, f"response {rk} refused withdrawn for a prompt not withdrawn")
+                if r.get("status") == "dispatched" and (r0 is None or r0.get("status") != "dispatched"):
+                    q = P0.get(pk)
+                    mine = [m for ck, m in writes if ck == pk and isinstance(m, P.Respond)]
+                    if actor != cre or len(mine) != 1 or (mine[0].answer, mine[0].principal) != (r.get("answer"), r.get("by")):
+                        fail("respond", i, cre, f"response {rk} dispatched without its one Respond on ι")
+                    if q is not None and q["status"] != "pending":
+                        fail("respond", i, cre, f"response {rk} written for prompt {r['prompt']}, {q['status']} in the view")
+            if actor == cre:
+                for ck, m in writes:
+                    if isinstance(m, P.Respond) and ck in P0 and P0[ck]["status"] != "pending":
+                        fail("respond", i, cre, f"Respond written on ι {ck}, {P0[ck]['status']} in the view")
+
+        # -- the service: resolution from a Respond read on ι, its delivery, its identities -------
+        for cre, y1 in b.of("std.ui").items():
+            y0 = a.states[cre][1] if a.states.get(cre, ("",))[0] == "std.ui" else None
+            E0 = {_k(e): e for e in (y0 or {}).get("record", [])}
+            for kk, e in ((_k(e), e) for e in y1.get("record", [])):
+                e0 = E0.get(kk)
+                if e.get("iota") is None or e.get("st") != "done" or e0 is None or e0.get("st") != "intent":
+                    continue
+                ck, out = _chan(e["iota"]), (e.get("out") or {}).get("ok") or {}
+                resolved_by_service[ck] = (i, out.get("answer"), out.get("by"), cre)
+                if actor != cre or not any(c == ck and isinstance(m, P.Respond) and (m.answer, m.principal) == (out.get("answer"), out.get("by"))
+                                           for c, m in reads):
+                    fail("service", i, cre, f"call {kk} resolved without reading that response on its ι {ck}")
+            for e in y1.get("record", []):  # one identity, one call, over the whole retained history
+                ck = _chan(e.get("iota"))
+                if ck is not None and owner_of.setdefault(ck, (cre, _k(e))) != (cre, _k(e)):
+                    fail("service", i, cre, f"the identity {ck} names a second call {_k(e)}")
+            # an entry (and with it its identity) goes only by T0: a release read on the call's
+            # channel, or that channel closed; closing ι is no ground
+            E1 = {_k(e) for e in y1.get("record", [])}
+            for kk, e in E0.items():
+                via = _chan(e.get("via"))
+                if kk in E1 or via not in b.channels or actor != cre:
+                    continue
+                if not any(ck == via and isinstance(m, P.Release) for ck, m in reads):
+                    fail("reclaim", i, cre, f"call {kk} removed with no release read and its channel open")
+            ids0 = {_chan(x) for x in (y0 or {}).get("ids", [])}
+            ids1 = {_chan(x) for x in y1.get("ids", [])}
+            for ck in ids0 - ids1:
+                removed_ids.add((cre, ck))
+                if any(_chan(e.get("iota")) == ck for e in y1.get("record", [])):
+                    fail("reclaim", i, cre, f"the identity {ck} removed while its call's entry is kept")
+            for ck in ids1 - ids0:
+                if (cre, ck) in removed_ids:
+                    fail("reclaim", i, cre, f"the removed identity {ck} recorded again")
+        for ck, (t, _, _, svc) in resolved_by_service.items():
+            if resolveds.get(ck):
+                continue
+            y = b.states.get(svc)
+            if y is None or y[0] != "std.ui" or not any(_chan(n.get("iota")) == ck for n in y[1].get("notices", [])):
+                fail("service", i, svc, f"the resolution of ι {ck} (J≤{t}) neither written nor kept to write")
+    return bad
