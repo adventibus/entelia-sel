@@ -175,7 +175,7 @@ def test_a_restore_never_repeats_what_ran(deployment, point):
     count = d.dir / "ws" / "users" / "alice" / "count.txt"
     assert count.read_text() == "once\n" and len(runs(d)) == 1
     [call_id] = [r["call_id"] for r in ledger(d).rows() if r["identity"]["op"] == "run"]
-    intent = prefix_where(d, lambda rec: any(e["st"] == "intent" for e in rec))
+    intent = prefix_where(d, lambda rec: any(e["st"] == "intent" and e["req"]["op"] == "run" for e in rec))
     told = restored(d, intent - 1 if point == "before_intent" else intent)
     shown = {e["call_id"]: e for e in command(d, "effects")["effects"]}
     if point == "before_intent":

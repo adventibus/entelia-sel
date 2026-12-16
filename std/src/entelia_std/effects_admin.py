@@ -84,10 +84,11 @@ def tools_of(snapshot: dict) -> dict[str, dict]:
 
 
 def open_intents(tools: dict[str, dict]) -> list[tuple[str, dict]]:
-    """Intents of external effects not yet settled (Interaction's questions have no ``call_id``, and
-    no ledger)."""
+    """Intents of external effects not yet settled: those with a ``call_id``, or, from before there
+    was a ledger, with the right ``x`` they were committed under. The intent of a ``local`` operation
+    (a question to a person, a binding) has neither: it invokes nothing."""
     return [(name, e) for name, s in tools.items() for e in s.get("record", [])
-            if e["st"] == "intent" and (e.get("call_id") or s.get("ledger_id"))]
+            if e["st"] == "intent" and (e.get("call_id") or e.get("x") is not None)]
 
 
 def namespace_of(snapshot: dict) -> str:

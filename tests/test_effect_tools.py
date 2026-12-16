@@ -33,17 +33,19 @@ def ledger(effect_ledger) -> Ledger:
 
 @pytest.fixture
 def served(monkeypatch):
-    """Runs a program from a state and a call until it rests, under a right: the state and answers."""
+    """Runs a program from a state and a call (or ``read``) until it rests, under a right: the state and
+    the answers. ``returned``: the caller gave its end back, until the program closes the channel."""
     monkeypatch.setattr(runtime, "_invoked", {})  # a Worker process of its own
-    def run(program, s, *call, right: int):
-        outs, chan = [], P.Call(*call).payload() if call else Payload([])
+    def run(program, s, *call, right: int, read=None, returned=False):
+        outs, chan = [], read or (P.Call(*call).payload() if call else Payload([]))
         for n in range(1, 20):
             monkeypatch.setattr(runtime, "current", lambda n=n: Activation(right, n))
-            owned = {A: chan, **({s.ws: Payload([])} if getattr(s, "ws", None) else {})}
+            owned = {A: chan, **({s.ws: Payload([])} if getattr(s, "ws", None) else {}), **({A.dual: Payload([])} if returned else {})}
             c = translate(program, View(program.typed_state(s), owned), x=right, n=n, trace=True)
             if c.kind != "step":
                 return s, outs
             s, chan = c.states[-1], Payload([])
+            returned = returned and not any(type(st).__name__ == "Close" for st in c.steps)
             outs += [P.Reply.from_bytes(m).out for st in c.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
         raise AssertionError("no rest")
     return run
@@ -168,3 +170,81 @@ def test_without_a_ledger_every_class_that_needs_one_is_refused(cls, served, mon
     with pytest.raises(effects.Unusable) as e:
         served(cls(), s, *((1, req) if req else ()), right=1)
     assert e.value.why == "ledger_unavailable" and isinstance(e.value, runtime.NotHere)
+
+
+# ---- the record's releases (SEL4 T0′, T0″) and the ledger, together -----------------------------------------
+
+
+def ids(s) -> list:
+    return [(e["key"], e["st"]) for e in s.record]
+
+
+@pytest.mark.parametrize("how", ["release", "returned"])
+def test_a_result_that_left_the_record_is_still_reserved(how, server, served, ledger):
+    """The record gives a result up once its key is released or its channel closed. The ledger does not:
+    the state from before the call, restored, comes to it again and does not make it."""
+    before = McpState(server="tools")
+    s, outs = served(Mcp(), before, 1, mcp_call(n=1), right=1)
+    assert "ok" in outs[0] and ids(s) == [(1, "done")]
+    bound = (s.ledger_id, s.ledger_seq)
+    s, _ = served(Mcp(), s, right=1, **({"read": P.Release(2).payload()} if how == "release" else {"returned": True}))
+    assert s.record == [] and (s.low == [[A.to_json(), 2]] if how == "release" else s.low == [])
+    assert (s.ledger_id, s.ledger_seq) == bound and bound[0] and bound[1]  # the binding is not the record's
+    after, outs = served(Mcp(), before, 1, mcp_call(n=1), right=2)
+    assert len(server[1]) == 1 and P.outcome(outs[0]) == "uncertain" and ids(after) == [(1, "uncertain")]
+
+
+@pytest.mark.parametrize("how", ["release", "returned"])
+def test_an_uncertain_effect_outlives_its_key_and_its_channel(how, server, served, ledger):
+    """T0: neither ends the responsibility for it, whatever the ledger says of it meanwhile: the entry
+    stays, also once a resolution is recorded, and so does its row."""
+    s0 = McpState(server="tools")
+    served(Mcp(), s0, 1, mcp_call(n=1), right=1)
+    s, [out] = served(Mcp(), s0, 1, mcp_call(n=1), right=2)
+    call_id, there = P.uncertain_call(out), [(1, "uncertain")]
+    if how == "release":
+        s, _ = served(Mcp(), s, right=2, read=P.Release(2).payload())
+        assert ids(s) == there
+        said = {"op": "record_resolution", "call_id": call_id, "resolution": {
+            "resolution_id": "r", "disposition": "happened", "by": "alice", "basis": "statement", "at": 1}}
+        s, [out] = served(Mcp(), s, 2, said, right=2)  # the released key's effect is still resolved by its holder
+        assert out == P.ok({"recorded": "r"}) and ledger.row(call_id)["resolution"]["resolution_id"] == "r"
+        s, _ = served(Mcp(), s, right=2, read=P.Release(3).payload())
+        assert ids(s) == there  # the answer about it went with its key; the effect's entry did not
+    s, _ = served(Mcp(), s, right=2, returned=True)
+    assert ids(s) == there and s.low == [] and ledger.row(call_id) is not None
+
+
+def test_while_the_ledger_cannot_be_used_nothing_is_released_unanswered(server, served, ledger):
+    """Fenced between the intent and the invocation: the intent stays open, so its key's release
+    removes nothing and its returned channel is not closed. Then it is settled, told and gone."""
+    from entelia_std import effects_admin
+    intent = effects.Call(Mcp(), McpState(server="tools"), {"via": A.to_json(), "key": 1, "req": mcp_call(n=1)}, "nonrepeatable", [1, 0])
+    s = McpState(server="tools", low=[[A.to_json(), 2]], record=[
+        {"via": A.to_json(), "key": 1, "req": mcp_call(n=1), "st": "intent", "out": None, "x": 1, "n": 0, "call_id": intent.call_id}])
+    effects_admin.fence(ledger, "op", "backup")
+    for more in ({}, {"returned": True}):
+        with pytest.raises(effects.Unusable, match="fenced"):
+            served(Mcp(), s, right=1, **more)
+    assert server[1] == []
+    effects_admin.unfence(ledger, "op")
+    s, outs = served(Mcp(), s, right=1, returned=True)
+    assert "ok" in outs[0] and len(server[1]) == 1 and s.record == [] and s.low == []
+
+
+def test_what_is_asked_about_an_effect_of_a_nonrepeatable_tool_is_an_intent_first(server, served, ledger, monkeypatch):
+    """T2 has no exception: every result of a non-repeatable Tool comes from an intent of the view."""
+    commits = []
+    real = translate
+
+    def traced(*a, **kw):
+        c = real(*a, **kw)
+        commits.append([[(e["key"], e["st"]) for e in s.record] for s in c.states[-1:]] if c.kind == "step" else [])
+        return c
+    s, _ = served(Mcp(), McpState(server="tools"), 1, mcp_call(n=1), right=1)
+    [row] = ledger.rows()
+    monkeypatch.setitem(globals(), "translate", traced)
+    _, [out] = served(Mcp(), s, 2, {"op": "check_effect", "call_id": row["call_id"], "disposition": "happened"}, right=1)
+    assert out["ok"]["why"] == "not_uncertain"
+    seen = [st for c in commits for rec in c for k, st in rec if k == 2]
+    assert seen[0] == "intent" and seen[-1] == "done"

@@ -32,8 +32,6 @@ from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
-# what a caller asks or tells a Tool about an earlier effect: nothing outside changes (external-effects.md X4)
-ABOUT_EFFECTS = {"check_effect", "record_resolution"}
 ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "reading": 2, "dispatched": 3, "done": 4}  # reading: ready, its settings being read
 
 
@@ -136,9 +134,9 @@ def _below(e: dict, low: dict) -> bool:
 
 
 def tool_records(h: list[Snapshot]) -> list[str]:
-    """SEL4 T0′ (tool-record-release.md) and T0: ``low`` per caller end never decreases and rises
+    """SEL4 T0 on the states alone (``tools.ToolContract`` has T0–T3 with the journal): ``low`` per caller end never decreases and rises
     only by reading a ``release`` of exactly the new bound through that end; a ``done`` entry goes
-    only below its end's ``low``; an ``intent`` or ``uncertain`` entry never goes (T0: a release ends
+    only below its end's ``low``, or with its closed channel (T0″), as ``low`` then does; an ``intent`` or ``uncertain`` entry never goes (T0: a release ends
     no responsibility for an unsettled invocation); no entry is created below ``low``; a ``done`` or
     ``uncertain`` entry never changes, nor any entry's request; a non-repeatable entry starts as an
     intent. Each violation is tagged ``[tool/<rule>]``."""
@@ -147,7 +145,9 @@ def tool_records(h: list[Snapshot]) -> list[str]:
     def fail(tag: str, text: str) -> None:
         bad.append(f"[tool/{tag}] {text}")
 
+    known: set[str] = set(h[0].channels) if len(h) else set()  # every channel the history has had
     for i in range(1, len(h)):
+        known |= set(h[i].channels)
         for cre, (t, after) in h[i].states.items():
             if t not in TOOLS:
                 continue
@@ -168,17 +168,22 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                     ref = json.loads(v)
                     if not (releases(h[i - 1], ref, b) > releases(h[i], ref, b)):
                         fail("low-unread", f"J≤{i} {cre}: low of {v} raised to {b} without reading release({b})")
-            if any(v not in low for v in low0):
+            def closed(v: str) -> bool:  # a channel of the history leaves the state only by a close
+                ch = key(json.loads(v)["chan"])
+                return ch in known and ch not in h[i].channels
+
+            if any(v not in low and not closed(v) for v in low0):
                 fail("low-removed", f"J≤{i} {cre}: a low removed")
             if before and before[1].get("effect") != after.get("effect"):
                 fail("effect-changed", f"J≤{i} {cre}: its effect class changed")  # SEL4: one class, fixed
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
-                    if not _below(e, low):
+                    gone = closed(json.dumps(e["via"], sort_keys=True))
+                    if not _below(e, low) and not gone:
                         fail("entry-removed", f"J≤{i} {cre}: entry {k} removed")
                     elif e["st"] != "done":
-                        fail("unsettled-removed", f"J≤{i} {cre}: an {e['st']} entry {k} removed by a release (T0)")
+                        fail("unsettled-removed", f"J≤{i} {cre}: an {e['st']} entry {k} removed by a release or a close (T0)")
                 elif e["st"] in ("done", "uncertain") and n != e:
                     fail("entry-changed", f"J≤{i} {cre}: a {e['st']} entry {k} changed")
                 elif e["req"] != n["req"]:
@@ -187,7 +192,7 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                 if k not in old and _below(n, low):
                     fail("created-below", f"J≤{i} {cre}: entry {k} created below its end's low")
                 op = n["req"].get("op")
-                nr = (t, op) in NONREPEATABLE or after.get("effect") == "nonrepeatable" and op not in ABOUT_EFFECTS
+                nr = (t, op) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
                 if k not in old and nr and n["st"] != "intent":
                     fail("nonrepeatable-start", f"J≤{i} {cre}: non-repeatable {k} entered as {n['st']}, not as an intent")
     return bad
@@ -1167,6 +1172,9 @@ def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: li
     """Every checker; ``taken``, the input evidence when the history comes with it (``evidence``)."""
     out = tool_records(h) + ingress(h, allow, taken) + table_granted(h, allow) + confinement(h) + member_records(h) \
         + acyclic(h) + declared_contracts(h) + registered_members(h)
+    if records is not None:  # SEL3–SEL13 commit by commit, from the Lean statements
+        from .contracts import contract_violations
+        out += contract_violations(h, records, allow)
     if records is not None:
         out += session_flows(h, records) + interaction(h, records)
     return out

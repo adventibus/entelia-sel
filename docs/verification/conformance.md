@@ -96,6 +96,14 @@ honouring the idempotency key.
 
 ## 2. H_NR: non-repeatable effects
 
+**Across a restore** (SEL-04, `programs.md` §5.1): every external invocation is reserved in a ledger
+that no restore takes back, under an identity fixed by the call. Checked after every end-to-end test
+by `entelia_conformance.effects`, on the ledger, the retained history, the services' logs and the Engine's commit
+outcomes: `unreserved`, `identity`, `repeated`, `unauthorized-resolution`, `unfounded-abandoned`, each with a
+mutation it detects (`test_checks.py`). The Agent's side is `agent/A1/resolution`: what it
+commits as decided is what a user's request said, and the Tool allowed it. Not checked: that a backend keeps the deadline or the
+deduplication time stated for it.
+
 User approval is authorization; it does not enforce H_NR. The Engine is not changed to simplify
 external effects. What holds, and under which conditions:
 

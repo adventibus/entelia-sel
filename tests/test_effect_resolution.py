@@ -194,24 +194,29 @@ def test_only_the_end_that_made_a_call_checks_or_resolves_it(effect_ledger, monk
     call_id = P.uncertain_call(told)
     row = ledger.row(call_id)
     assert row["never_started"] and row["results"][-1][0] == "uncertain"
+    def asked(s, **call):
+        s, outs = step(s, **call)  # its intent first (T2), with no answer yet
+        assert outs == [] and s.record[-1]["st"] == "intent" and s.record[-1]["x"] is None
+        return step(s)
+
     check = {"op": "check_effect", "call_id": call_id, "disposition": "not_happened", "evidence": None}
-    s, [out] = step(s, b=(1, check))
+    s, [out] = asked(s, b=(1, check))
     assert out == P.refused("unknown_call")
-    s, [out] = step(s, a=(2, check))
+    s, [out] = asked(s, a=(2, check))
     assert out["ok"].pop("at") and out == P.ok({"allowed": True, "basis": "never_started"})
     kept = {"resolution_id": "r1", "disposition": "not_happened", "by": "alice"}
     record = {"op": "record_resolution", "call_id": call_id, "resolution": kept}
-    s, [out] = step(s, b=(2, record))
+    s, [out] = asked(s, b=(2, record))
     assert out == P.refused("unknown_call") and ledger.row(call_id)["resolution"] is None
     effects_admin.fence(ledger, "op", "test")
     with pytest.raises(effects.Unusable):
-        step(s, a=(3, record))
+        asked(s, a=(3, record))
     effects_admin.unfence(ledger, "op")
     lost = s
     for before in (s, lost):  # delivered, and delivered again by a Worker that lost the first commit
-        s, [out] = step(before, a=(3, record))
+        s, [out] = asked(before, a=(3, record))
         assert out == P.ok({"recorded": "r1"})
-    s, [out] = step(s, a=(4, {**record, "resolution": {**kept, "resolution_id": "r2", "disposition": "happened"}}))
+    s, [out] = asked(s, a=(4, {**record, "resolution": {**kept, "resolution_id": "r2", "disposition": "happened"}}))
     assert out == P.refused("already_resolved") and ledger.row(call_id)["resolution"] == kept
     db = effects.connect(effect_ledger["effect_ledger"])
     assert [k for (k,) in db.execute("SELECT kind FROM log WHERE call_id = ?", (call_id,))].count("resolved") == 1

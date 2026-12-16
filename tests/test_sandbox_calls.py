@@ -14,6 +14,13 @@ def run(state: SandboxState, owned=(VIA, WS, OTHER)):
     return translate(p, View(p.typed_state(state), {e: Payload([]) for e in owned}), x=5, n=1)
 
 
+def after(state: SandboxState):
+    """``bind`` and ``status``: the intent in one commit, the result in the next (T2)."""
+    s = run(state).states[-1]
+    assert [e["st"] for e in s.record][-1:] == ["intent"]
+    return run(s)
+
+
 def replies(commit) -> list[bytes]:
     return [m for st in commit.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
 
@@ -38,10 +45,10 @@ def test_bound_once_and_unbound_refuses_to_run():
     bind = lambda key, end: call(key, {"op": "bind", "ws": end.to_json()})  # noqa: E731
     s = run(SandboxState(work=[call(1, {"op": "run", "argv": ["true"]})]))
     assert any(b"unbound" in m for m in replies(s)), s.steps
-    s = run(SandboxState(work=[bind(2, WS)])).states[-1]
+    s = after(SandboxState(work=[bind(2, WS)])).states[-1]
     assert s.ws == WS
     s.work = [bind(3, OTHER)]  # a second bind, through any end
-    c = run(s)
+    c = after(s)
     assert any(b"not_bindable" in m for m in replies(c)) and c.states[-1].ws == WS
 
 
@@ -80,13 +87,13 @@ def test_the_runtime_identity_is_committed_at_bind_and_disposal_stops_runs(effec
     """sandbox-runtime-lifecycle.md: the runtime id is in the committed state from bind on (no
     external effect yet); status answers from it; after dispose, runs are refused ``disposed``."""
     call = lambda key, req: {"via": VIA.to_json(), "key": key, "req": req, "status": "accepted"}  # noqa: E731
-    s = run(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
+    s = after(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
     rid = s.runtime["id"]
     assert s.runtime == {"id": rid, "status": "bound"} and rid.startswith("sbx-")
-    again = run(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
+    again = after(SandboxState(driver="process", work=[call(1, {"op": "bind", "ws": WS.to_json()})])).states[-1]
     assert again.runtime["id"] == rid  # recomputed: the same identity
     s.work = [call(2, {"op": "status"})]
-    c = run(s)
+    c = after(s)
     assert any(rid.encode() in m and b"running" in m for m in replies(c)), c.steps
     s = c.states[-1]
     s.work = [call(3, {"op": "dispose"})]

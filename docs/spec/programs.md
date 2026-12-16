@@ -330,7 +330,12 @@ host. Exactly-once execution and external rollback are not claimed.
   Model is `read`: nothing is recorded.
 - **Two operations more,** for the end that made a call: `check_effect {call_id, disposition, evidence}`
   says whether a resolution is allowed, `record_resolution {call_id, resolution}` records the Agent's
-  committed one, once per `resolution_id`. Neither invokes anything.
+  committed one, once per `resolution_id`. Neither invokes anything. T2 holds for them too: at a
+  `nonrepeatable` Tool they go through an intent, like its `local` operations.
+- **With the record's releases (T0′, T0″).** A `done` entry goes with its released key or its closed channel; its row
+  stays, so a restored state that comes to the call again does not make it. An `uncertain` entry stays, resolved or not.
+  While the ledger cannot be used an intent stays open, so its channel is not closed and nothing is
+  released unanswered.
 - **Cost.** Reads of the Workspace and polls of the Sandbox take their Tool's one class, so they are
   recorded too: several synced writes for each.
 

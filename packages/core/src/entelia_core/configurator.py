@@ -20,7 +20,10 @@ done; nothing is undone.
 A **plan** is a list of steps ``{"id", "to", "req", "give"?, "after"?}``: a call ``req`` through
 the end named ``to`` — ``root``, or the id of an earlier step whose answer gave an end — after the
 steps ``after``; ``give`` names an end transferred with the call, whose reference the request
-carries as ``ep``. A step ``{"id", "deliver": true, "to", "registry"}`` delivers an environment
+carries as ``ep``. A step with ``"pair": true`` whose answer gives an end ``e`` whose dual this
+configurator also holds (a ``lookup`` of its own registry entry) keeps both: ``e`` under the step's
+id and its dual under ``<id>:peer`` — a channel whose two ends the plan can give to two holders
+(a provider's administrative end, C3). A step ``{"id", "deliver": true, "to", "registry"}`` delivers an environment
 (C6.1 E3) to the child behind the handover end ``to``: a new end across ``registry``, transferred
 over ``to`` with ``env(d)``.
 
@@ -39,18 +42,35 @@ id made at bootstrap. It is committed here once and never changed; every Worker'
 names it (``system_namespace``), and it is part of the identity of every external call.
 ``namespace`` (read) answers it, and sets it in a system bootstrapped before there was one.
 
-**The package lock** (proposals/package-lifecycle.md §1; ``entelia_std.lock``). ``run`` may carry
-``lock``: one entry per package, ``{name, version, digest, types, ops}``. It is committed with the
-run, and Workers given its export host only those packages. ``lock`` (read) answers it.
-``upgrade {package, manifest, digest}`` replaces a package's entry only if the new manifest is
-compatible (``lock.incompatible``: every type kept and its locked state version accepted, every
-operation kept and its input schema not narrowed). ``withdraw {package}`` marks the entry withdrawn:
-providers refuse new executors of its types (``withdrawn``), existing ones keep serving; ``allow``
-undoes it (directive F.2 #8). ``uninstall {package, executors}`` removes an entry only once it is
-withdrawn, no step of the plan names one of its types, and the caller found no executor of them
-(``executors``: the count the operator read from the Engine after the withdrawal, when no new one
-can appear; recorded as given). Every change is recorded in
-``changes``, refusals included.
+**The package lock** (proposals/package-lifecycle.md §1, package-switch.md C2–C5;
+``entelia_std.lock``). ``run`` may carry ``lock``: one entry per package, ``{name, version, digest,
+types, ops}``. It is committed with the run. ``lock`` (read) answers it with its ``generation`` (a
+number every change of the lock, the policy or a switch increases), the withdrawal ``policy`` and
+the ``uninstalled`` entries. Every change is recorded in ``changes`` with the entry it sets (the
+artifacts a restore to that point needs), refusals included.
+
+- **Withdrawal policy** (C3). ``withdraw {package}`` and ``allow {package}`` change the system's
+  withdrawn types, as a new policy ``version`` (``policy.log``: ``[version, op, types]``). The
+  platform tool hands each change to every managed provider through the Admin User's
+  administrative ends, in version order, and reports the providers' acknowledgements with
+  ``acknowledged {version, providers}``: the withdrawal is complete (``policy.complete``) when every
+  managed provider acknowledged it. Existing executors keep serving.
+- **Version switch** (C2), one per package at a time, recorded in its entry as ``switch: {id, from,
+  to, phase}``. ``prepare {package, manifest, digest, generation}`` starts it, only at the
+  ``generation`` the supervisor read and with no switch of the package in progress, and only if the
+  new manifest is compatible (``lock.incompatible``, against the locked entry or, for a package
+  installed again, its last entry). ``advance {package, id, phase, evidence?}`` moves it ``prepared
+  → fencing`` (the entry becomes ``to``), ``fencing → activating`` (``evidence``: the ``from``
+  credentials the Engine shows disabled) and ``activating → active`` (the switch ends). Advancing
+  to the phase already reached answers it again (the supervisor is idempotent per phase).
+  ``abandon {package, id}`` ends a switch still ``prepared``. A withdrawal, made before the switch
+  or during it, stays on the new version. ``upgrade`` (no fencing: for a
+  deployment without per-version credentials) is refused while a switch is in progress.
+- **Uninstall** (C4) ``uninstall {package, disabled}`` ends hosting: only once the package is
+  withdrawn, its withdrawal acknowledged by every managed provider, no switch in progress, no plan
+  step names its types, and the supervisor reports its credentials ``disabled``. The entry moves
+  to ``uninstalled`` (the ``unhostable`` report and a later install read it). Nothing is deleted
+  and no executor is ended.
 
 **Construction** (construction-review.md R3; sdk.md §7.5): the control is ``phase``, with the
 graph ``idle → running → done`` and ``running → failing → failed``. Each step is a keyed machine
@@ -80,9 +100,12 @@ class ConfiguratorState(StdState):
     ends: dict[str, Endpoint] = {}  # by name: "root", and the ends answers gave, by step id
     run: dict | None = None  # the run call, until it is answered
     failed: str | None = None  # the id of the step that failed the run
-    lock: dict = {}  # package → its lock entry (entelia_std.lock)
+    lock: dict = {}  # package → its lock entry (entelia_std.lock), with ``switch`` while one is in progress
+    changes: list = []  # {op, package, out, entry?}: every change of the lock asked, in order
+    generation: int = 0  # increased by every change of the lock, the policy or a switch
+    policy: dict = {"version": 0, "withdrawn": [], "log": [], "complete": 0, "acked": []}
+    uninstalled: dict = {}  # package → its last entry
     namespace: str = ""  # the system's namespace, made at its bootstrap, fixed (external-effects.md X1)
-    changes: list = []  # {op, package, out}: every upgrade and uninstall asked, in order
 
 
 def plan_error(plan: Any) -> bool:
@@ -97,7 +120,7 @@ def plan_error(plan: Any) -> bool:
             if not isinstance(st.get("registry"), str):
                 return True
         elif not isinstance(st.get("req"), dict) or not isinstance(st["req"].get("op"), str) \
-                or not isinstance(st.get("give", ""), str):
+                or not isinstance(st.get("give", ""), str) or not isinstance(st.get("pair", False), bool):
             return True
         ids.add(st["id"])
     return not all(a in ids for st in plan for a in st.get("after", []))
@@ -144,42 +167,160 @@ def is_op(op: str) -> Any:
     return lambda c, m: P.is_call(m) and m.req["op"] == op
 
 
-OPS = {"run", "status", "lock", "namespace", "upgrade", "uninstall", "withdraw", "allow"}
+LOCK_OPS = ("upgrade", "uninstall", "withdraw", "allow", "acknowledged", "prepare", "advance", "abandon")
+OPS = {"run", "status", "lock", "namespace", *LOCK_OPS}
+PHASES = ("prepared", "fencing", "activating", "active")
 
 
-def lock_change(s: ConfiguratorState, req: dict) -> tuple[dict, dict | None]:
-    """The answer to an ``upgrade`` or ``uninstall``, and the lock entry it sets (None: removed;
-    the answer refused: nothing changes)."""
+def _compatible(locked: dict | None, req: dict) -> tuple[dict | None, dict | None]:
+    """``(refusal, new entry)`` for ``req``'s manifest and digest over ``locked`` (None: nothing to
+    keep compatible with)."""
     from entelia_std import lock as L
-    name = req.get("package")
-    locked = s.lock.get(name) if isinstance(name, str) else None
-    if locked is None:
-        return P.refused("not_locked"), locked
-    if req["op"] in ("withdraw", "allow"):  # F.2 #8: provisioning only; nothing is ended or removed
-        return P.ok({"withdrawn" if req["op"] == "withdraw" else "allowed": name}), \
-            {**locked, "withdrawn": req["op"] == "withdraw"}
-    if req["op"] == "uninstall":
-        if not locked.get("withdrawn"):  # withdrawn first: no new executor while the count is read
-            return P.refused("not_withdrawn"), locked
-        if req.get("executors") != 0:
-            return P.refused("in_use"), locked
-        types = set(locked["types"])
-        if any(t in json.dumps(st.get("req", {})) for st in s.plan for t in types):
-            return P.refused("in_plan"), locked
-        return P.ok({"uninstalled": name}), None
     manifest, digest = req.get("manifest"), req.get("digest")
     if not isinstance(manifest, dict) or not isinstance(digest, str):
-        return P.refused("bad_request"), locked
+        return P.refused("bad_request"), None
     try:
-        why = L.incompatible(locked, manifest)
+        why = L.incompatible(locked, manifest) if locked is not None else None
         new = L.entry(manifest, digest)
     except (KeyError, TypeError, AttributeError):
-        return P.refused("bad_manifest"), locked
+        return P.refused("bad_manifest"), None
+    if new["name"] != req.get("package"):
+        return P.refused("incompatible: another package"), None
     if why is not None:
-        return P.refused(f"incompatible: {why}"), locked
-    if locked.get("withdrawn"):  # an upgrade does not allow provisioning again
-        new = {**new, "withdrawn": True}
-    return P.ok({"upgraded": name, "version": new["version"]}), new
+        return P.refused(f"incompatible: {why}"), None
+    return None, new
+
+
+def _policy(s: ConfiguratorState, op: str, types: list[str]) -> int:
+    """A new policy version: ``types`` withdrawn or allowed."""
+    pol = dict(s.policy)
+    now = set(pol["withdrawn"])
+    pol["withdrawn"] = sorted(now | set(types) if op == "withdraw" else now - set(types))
+    pol["version"] += 1
+    pol["log"] = [*pol["log"], [pol["version"], op, sorted(types)]]
+    s.policy = pol
+    return pol["version"]
+
+
+def _keep_withdrawn(s: ConfiguratorState, locked: dict, new: dict) -> dict:
+    """``new`` replacing ``locked``, with its withdrawal: a new version, or an installation again,
+    never allows provisioning by itself. A type the new version adds is withdrawn too (a new policy
+    version, which the providers must acknowledge)."""
+    gone = set(s.policy["withdrawn"])
+    again = locked.get("version") is None and gone & set(new["types"])  # installed again, withdrawn before
+    if not locked.get("withdrawn") and not again:
+        return new
+    added = sorted(set(new["types"]) - gone)
+    at = _policy(s, "withdraw", added) if added else locked.get("withdrawn_at", s.policy["version"])
+    return {**new, "withdrawn": True, "withdrawn_at": at}
+
+
+def _hosted(entry: dict) -> dict:
+    """An entry without its switch: what is hosted."""
+    return {k: v for k, v in entry.items() if k != "switch"}
+
+
+def lock_change(s: ConfiguratorState, req: dict) -> dict:
+    """Decides a change of the lock, the policy or a switch, and makes it in ``s``: its answer
+    (refused: nothing changed)."""
+    op, name = req["op"], req.get("package")
+    locked = s.lock.get(name) if isinstance(name, str) else None
+    if op == "acknowledged":
+        v, providers = req.get("version"), req.get("providers")
+        if not isinstance(v, int) or isinstance(v, bool) or not isinstance(providers, list) or not 0 <= v <= s.policy["version"]:
+            return P.refused("bad_request")
+        s.policy = {**s.policy, "complete": max(s.policy["complete"], v), "acked": [v, sorted(map(str, providers))]}
+        return P.ok({"complete": s.policy["complete"]})
+    if op == "prepare":
+        return _prepare(s, req, name, locked)
+    if locked is None:
+        return P.refused("not_locked")
+    sw = locked.get("switch")
+    if op in ("withdraw", "allow"):  # provisioning only; nothing is ended or removed
+        if bool(locked.get("withdrawn")) == (op == "withdraw"):  # already so: no new version
+            return P.ok({"withdrawn" if op == "withdraw" else "allowed": name, "policy": s.policy["version"]})
+        v = _policy(s, op, list(locked["types"]))
+        s.lock = {**s.lock, name: {**locked, "withdrawn": op == "withdraw", "withdrawn_at": v}}
+        return P.ok({"withdrawn" if op == "withdraw" else "allowed": name, "policy": v})
+    if op == "uninstall":
+        if not locked.get("withdrawn"):
+            return P.refused("not_withdrawn")
+        if s.policy["complete"] < locked.get("withdrawn_at", s.policy["version"] + 1):
+            return P.refused("not_acknowledged")  # a provider may still provision it
+        if sw is not None:
+            return P.refused("switch_in_progress")
+        types = set(locked["types"])
+        if any(t in json.dumps(st.get("req", {})) for st in s.plan for t in types):
+            return P.refused("in_plan")  # the system's own configuration needs it
+        if not isinstance(req.get("disabled"), list):  # last: every other premise holds
+            return P.refused("not_disabled")  # the supervisor disables its credentials, then asks again
+        s.lock = {k: v for k, v in s.lock.items() if k != name}
+        s.uninstalled = {**s.uninstalled, name: {**_hosted(locked), "disabled": req["disabled"]}}
+        return P.ok({"uninstalled": name, "types": sorted(types)})
+    if op in ("advance", "abandon"):
+        return _advance(s, req, name, locked)
+    # upgrade: no fencing (a deployment without per-version credentials)
+    if sw is not None:
+        return P.refused("switch_in_progress")
+    why, new = _compatible(locked, req)
+    if why is not None:
+        return why
+    new = _keep_withdrawn(s, locked, new)
+    s.lock = {**s.lock, name: new}
+    return P.ok({"upgraded": name, "version": new["version"]})
+
+
+def _prepare(s: ConfiguratorState, req: dict, name: Any, locked: dict | None) -> dict:
+    if not isinstance(name, str):
+        return P.refused("bad_request")
+    if req.get("generation") != s.generation:
+        return P.refused("stale_generation")  # another change since the supervisor read the lock
+    if locked is not None and locked.get("switch") is not None:
+        return P.refused("switch_in_progress")
+    why, new = _compatible(locked if locked is not None else s.uninstalled.get(name), req)
+    if why is not None:
+        return why
+    sw = {"id": s.generation + 1, "phase": "prepared", "to": new,
+          "from": None if locked is None else {"version": locked["version"], "digest": locked.get("digest")}}
+    if locked is None:  # installed (again): hosted from fencing on
+        s.lock = {**s.lock, name: {"name": name, "version": None, "digest": None, "types": {}, "ops": {}, "switch": sw}}
+    else:
+        s.lock = {**s.lock, name: {**locked, "switch": sw}}
+    return P.ok({"switch": sw})
+
+
+def _advance(s: ConfiguratorState, req: dict, name: str, locked: dict) -> dict:
+    sw = locked.get("switch")
+    if sw is None or req.get("id") != sw["id"]:
+        return P.refused("no_such_switch")
+    if req["op"] == "abandon":
+        if sw["phase"] != "prepared":
+            return P.refused("fenced")  # from fencing on it only goes forward
+        if sw["from"] is None:
+            s.lock = {k: v for k, v in s.lock.items() if k != name}
+        else:
+            s.lock = {**s.lock, name: _hosted(locked)}
+        return P.ok({"abandoned": sw["id"]})
+    phase = req.get("phase")
+    if phase not in PHASES[1:]:
+        return P.refused("bad_request")
+    at, to = PHASES.index(sw["phase"]), PHASES.index(phase)
+    if to <= at:  # reached already: answered again, nothing changes
+        return P.ok({"switch": sw})
+    if to != at + 1:
+        return P.refused("not_next")
+    if phase == "fencing":
+        entry = {**_keep_withdrawn(s, locked, sw["to"]), "switch": {**sw, "phase": "fencing"}}
+    elif phase == "activating":
+        if not isinstance(req.get("evidence"), dict):
+            return P.refused("no_evidence")  # the Engine's confirmation that from's credentials are disabled
+        entry = {**locked, "switch": {**sw, "phase": "activating", "evidence": req["evidence"]}}
+    else:
+        entry = _hosted(locked)
+    s.lock = {**s.lock, name: entry}
+    return P.ok({"switch": entry.get("switch") or {**sw, "phase": "active"}})
+
+
 STEP_EDGES = {"steps": [("waiting", "sent"), ("waiting", "done")]}
 
 
@@ -213,6 +354,8 @@ class Configurator(Standard):
         s.lock = m.req.get("lock") if isinstance(m.req.get("lock"), dict) else {}
         if not s.namespace and isinstance(m.req.get("namespace"), str):
             s.namespace = m.req["namespace"]
+        s.changes = [{"op": "run", "package": n, "out": P.ok(), "entry": [{"version": e.get("version"), "digest": e.get("digest")}]}
+                     for n, e in sorted(s.lock.items()) if isinstance(e, dict)]  # the run's lock, for retention (C4)
 
     @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
     def refuse_run(self, c: Any, m: P.Call) -> None:
@@ -220,7 +363,9 @@ class Configurator(Standard):
 
     @handle(P.Call, when=is_op("lock"))
     def read_lock(self, c: Any, m: P.Call) -> None:
-        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": c.state.lock}))
+        s = c.state
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": s.lock, "generation": s.generation, "policy": s.policy,
+                                                           "uninstalled": s.uninstalled}))
 
     @handle(P.Call, when=is_op("namespace"))
     def name_system(self, c: Any, m: P.Call) -> None:
@@ -230,17 +375,22 @@ class Configurator(Standard):
             s.namespace = new
         Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"namespace": s.namespace}))
 
-    @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in ("upgrade", "uninstall", "withdraw", "allow")))
+    @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in LOCK_OPS))
     def change_lock(self, c: Any, m: P.Call) -> None:
-        """An upgrade or uninstall, decided and committed in this step (never undone)."""
+        """A change of the lock, the policy or a switch, decided and committed in this step."""
         s = c.state
-        out, entry = lock_change(s, m.req)
-        if P.outcome(out) == "ok":
-            if entry is None:
-                s.lock = {k: v for k, v in s.lock.items() if k != m.req["package"]}
-            else:
-                s.lock = {**s.lock, m.req["package"]: entry}
-        s.changes = [*s.changes, {"op": m.req["op"], "package": m.req.get("package"), "out": out}]
+        before = (s.lock, s.policy)
+        out = lock_change(s, m.req)
+        name = m.req.get("package")
+        change = {"op": m.req["op"], "package": name, "out": out}
+        if P.outcome(out) == "ok" and (s.lock, s.policy) != before:
+            s.generation += 1
+            entry = s.lock.get(name) if isinstance(name, str) else None
+            if entry is not None:  # what a restore to this point hosts or switches to (retention, C4)
+                change["entry"] = [{k: entry[k] for k in ("version", "digest")},
+                                   *([{k: entry["switch"]["to"][k] for k in ("version", "digest")}]
+                                     if entry.get("switch") else [])]
+        s.changes = [*s.changes, change]
         Answers.queue(c, P.ref(c.via), m.key, m.req, out)
 
     @handle(P.Call, when=is_op("status"))
@@ -256,6 +406,9 @@ class Configurator(Standard):
         end = P.ep(P.ok_end(m.out))
         if end is not None and c.owns(end):
             s.ends[sid] = end
+            step = next(st for st in s.plan if st["id"] == sid)
+            if step.get("pair") and c.owns(end.dual):  # a channel to itself: both ends kept (C3)
+                s.ends[f"{sid}:peer"] = end.dual
 
     @handle(P.Reply, source="running", target="failing", moves={"steps": [("sent", "failed")]},
             when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) != "ok"))

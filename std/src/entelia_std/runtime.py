@@ -79,27 +79,6 @@ def executor() -> str | None:
     return ctx.executor if ctx is not None else None
 
 
-_withdrawn_cache: tuple[Any, frozenset[str]] = (None, frozenset())  # ((path, mtime), types): replaced whole
-
-
-def withdrawn(type_: str) -> bool:
-    """``type_``'s package is withdrawn in the lock this Worker follows (``package_lock``; F.2 #8).
-    The file is read again when it changes. Without a lock, nothing is withdrawn."""
-    path = config().get("package_lock")
-    if not path:
-        return False
-    global _withdrawn_cache
-    from . import lock as L
-    try:
-        key = (path, Path(path).stat().st_mtime_ns)
-        cached = _withdrawn_cache  # one read: the key and its types always belong together
-        if cached[0] != key:
-            cached = _withdrawn_cache = (key, frozenset(L.withdrawn_types(json.loads(Path(path).read_text()))))
-    except (OSError, ValueError):
-        return True  # an unreadable lock provisions nothing new (as a Worker refuses to start on one)
-    return type_ in cached[1]
-
-
 def config() -> dict[str, Any]:
     """The configuration of the Worker the calling activation runs on, else the default."""
     cfg = _worker_config.get()

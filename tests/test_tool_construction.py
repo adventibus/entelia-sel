@@ -215,3 +215,63 @@ def test_a_poison_request_is_answered_after_bounded_attempts_and_the_next_call_i
     assert runtime.transient(urllib.error.HTTPError("u", 503, "x", {}, None))
     assert not runtime.transient(urllib.error.HTTPError("u", 400, "x", {}, None))
     assert not runtime.transient(ValueError("not a pdf"))
+
+
+def returned(program, s, ends):
+    """The commits once the far end of ``A``'s channel has come back, with nothing unread."""
+    commits = []
+    while True:
+        c = translate(program, View(program.typed_state(s), {e: Payload([]) for e in ends}), x=7, n=1, trace=True)
+        if c.kind != "step":
+            return s, commits
+        commits.append(c)
+        s = c.states[-1]
+        closed = {x.chan for x in c.steps if type(x).__name__ == "Close"}
+        ends = [e for e in ends if e.chan not in closed]
+
+
+def test_a_closed_end_takes_its_results_and_its_bound_with_it():
+    """SEL4 T0″: the commit that closes a returned channel drops the ``done`` entries and the bound
+    of its end; another end's stay, and so does an ``uncertain`` entry."""
+    ws = Workspace()
+    entry = lambda e, k, st: {"via": e.to_json(), "key": k, "req": {"op": "stat", "path": "/u"}, "st": st,  # noqa: E731
+                              "out": P.ok() if st == "done" else None, "x": None}
+    s0 = WorkspaceState(resource="r", record=[entry(A, 9, "done"), entry(A, 10, "uncertain"), entry(B, 9, "done")],
+                        low=[[A.to_json(), 8], [B.to_json(), 8]])
+    s, commits = returned(ws, s0, [A, A.dual, B])
+    assert [type(x).__name__ for x in commits[0].steps].count("Close") == 1
+    assert [(e["via"], e["key"], e["st"]) for e in commits[0].states[-1].record] == \
+        [(A.to_json(), 10, "uncertain"), (B.to_json(), 9, "done")]
+    assert s.low == [[B.to_json(), 8]]
+
+
+def test_a_channel_with_an_open_intent_is_not_closed():
+    """T0: an intent is never removed; its channel waits for its outcome."""
+    from entelia_std.tool import ToolService, ToolState
+
+    class Slow(ToolService):
+        type = "test.slow"
+        EFFECT = "nonrepeatable"
+        OPS = {"wait": "local"}
+    intent = {"via": A.to_json(), "key": 1, "req": {"op": "wait"}, "st": "intent", "out": None, "x": None}
+    s, commits = returned(Slow(), ToolState(record=[intent]), [A, A.dual])
+    assert commits == [] and s.record == [intent]
+
+
+def test_an_invocation_that_cannot_tell_its_effect_is_uncertain_not_done(monkeypatch, effect_ledger):
+    """T3, T0: an invocation answered ``uncertain`` leaves its entry unsettled: it is no result, so a
+    release never removes it."""
+    from entelia_sandbox import Sandbox, SandboxState
+    from entelia_std import runtime
+
+    class Activation:
+        executor, right, n, ended, lease_ms, lease_left_ms = "sandbox", 7, 1, False, 3000, 3000
+    monkeypatch.setattr(runtime, "_invoked", {})
+    monkeypatch.setattr(runtime, "current", lambda: Activation())
+    monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: P.UNCERTAIN)
+    job = {"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}}
+    s, commits = settle(Sandbox(), SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, record=[{**job, "st": "intent", "out": None, "x": 7}]))
+    assert [m.out for m in written(commits, A)] == [P.uncertain(s.record[0]["call_id"])]
+    assert [(e["st"], e["out"]) for e in s.record] == [("uncertain", None)]
+    s, _ = settle(Sandbox(), s, a=P.Release(2).payload())
+    assert [e["st"] for e in s.record] == ["uncertain"]

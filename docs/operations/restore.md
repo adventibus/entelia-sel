@@ -47,7 +47,7 @@ E unfence --by alice
 ```
 
 `backup` writes the copy and its recovery range, `<copy>.range.json` (the Engine's journal length
-and horizon, the ledger's `seq` and head). Keep the three files together. While a set is kept, no row that
+and horizon, the ledger's `seq` and head). Keep the three files together, with what `entelia-packages … references` prints. While a set is kept, no row that
 a restore from it could need is pruned. Once it is deleted: `E drop-backup <range id> --by alice`.
 
 ## 3. Restoring the Engine to an earlier point
@@ -59,8 +59,15 @@ a restore from it could need is pruned. Once it is deleted: `E drop-backup <rang
 | 3. Check the ledger, and back it up | `E check`, then `E backup --by alice --to before-restore.sqlite` |
 | 4. Restore, at the generation you read | `POST /v1/admin/restore {"prefix": 1200, "expected_generation": g}` |
 | 5. Reconcile: each call's place in the history there is now | `E reconcile`, then `E effects` |
-| 6. Packages and credentials: the lock of the restored state against what is installed (`scripts/artifacts.py check-lock`), and the Workers it names | — |
+| 6. Packages and credentials: the Workers of the versions the restored state names | below |
 | 7. Let effects start again | `E unfence --by alice` |
+
+**With per-version Worker credentials** (`entelia-packages`,
+[`../spec/proposals/package-switch.md`](../spec/proposals/package-switch.md) C5), steps 4 and 6 are one command, between steps 3
+and 5: `entelia-packages … restore-reconcile --prefix 1200 --expected-generation g`. It disables every
+Worker credential, restores, checks the artifacts and issues new credentials. The Workers it starts do
+not invoke anything: effects are still fenced. Without them, check the restored lock with
+`entelia-packages … check-lock <lock.json>` and start the Workers it names.
 
 `effects` gives three things for each call, each on its own evidence:
 
@@ -75,7 +82,8 @@ After step 5 the gateway shows the users their sessions' abandoned effects
 it: the call is answered `uncertain`, and its user says what became of it.
 
 A restore from a backup file is the same, with the store's file put in place at step 4 while the Engine
-is stopped. **The ledger is not put back with it:** the present one, ahead of the store, is the safe one.
+is stopped (and then `entelia-server credentials disable-all` and `entelia-packages … recover`, where
+those credentials are used). **The ledger is not put back with it:** the present one, ahead of the store, is the safe one.
 
 ## 4. Settling an uncertain effect
 

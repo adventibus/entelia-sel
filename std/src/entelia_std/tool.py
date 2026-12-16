@@ -27,7 +27,11 @@ serves those).
      recomputation finds the mark, with the result, or with the failure;
   3. never once the activation has ended (``runtime.activation_live``): the computation stops;
   4. an intent found under another right is answered ``uncertain`` and stays so (T3), and so is
-     an invocation that failed: the effect may or may not have happened, and is never repeated.
+     an invocation that failed, or whose own answer is ``uncertain``: the effect may or may not have
+     happened, and is never repeated.
+
+  A ``local`` operation of such a Tool is introduced the same way (T2: one class per Tool), with no
+  invocation: ``intend_local``, then ``complete_local`` in a later commit, by the program's rules.
 
 A repeated call with the same key gets the recorded answer (or ``uncertain`` while an intent of an
 earlier right is open); a different request under a used key is refused ``conflict``.
@@ -60,13 +64,13 @@ from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
 from . import effects, runtime
 from . import protocol as P
 from .base import Standard, StdState, job_id
-from .fragments import Forgets, Invalid, Returned, Server
+from .fragments import Forgets, Invalid, Server, returned_channel
 
 
 class ToolState(StdState):
     omit_defaults = (*StdState.omit_defaults, "record", "low", "ledger_id", "ledger_seq")  # the Tool's, never parameters
     record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, n, call_id, …}
-    low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′)
+    low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′); gone with its channel (T0″)
     ledger_id: str = ""  # the effect ledger this executor is bound to, from its first external effect on (X2)
     ledger_seq: int = 0  # the highest reservation it has committed: a ledger that ends below it is a stale copy
 
@@ -150,6 +154,47 @@ def bind(s: Any, ledger_id: str, seq: int = 0) -> None:
     s.ledger_id, s.ledger_seq = ledger_id, max(s.ledger_seq, seq)
 
 
+def intend_local(tx: Any, job: dict) -> None:
+    """The intent of a ``local`` operation of a non-repeatable Tool (T2: such a Tool's result is
+    introduced only from an intent of the commit's view). Nothing is invoked, so it holds no right:
+    the program's own rule completes it in a later commit (``complete_local``)."""
+    tx.state.work.remove(job)
+    tx.state.record.append(entry(job, "intent", None))
+
+
+def local_intent(g: Any, op: str) -> dict | None:
+    """The oldest open intent of the ``local`` operation ``op``."""
+    return next((e for e in g.state.record if e["st"] == "intent" and e["req"]["op"] == op), None)
+
+
+def complete_local(tx: Any, e: dict, out: dict) -> None:
+    e["st"], e["out"] = "done", out
+    answer(tx, call_of(e), out)
+
+
+def ReturnedEnds(kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per program
+    """``Returned`` for a Tool (SEL4 T0″): a returned channel is closed and, in that commit, the
+    record gives up what only that channel could ask for: its ``done`` entries and its release
+    bound. No message can arrive through a closed end and its name is never reused, so nothing
+    can repeat those calls. An ``uncertain`` entry stays (T0: a closed end ends no responsibility for
+    an invocation whose effect is unknown), and a channel with an open intent is not closed."""
+    fields = ("record", *kept)
+
+    class ReturnedEnds(Fragment):
+        writes = ("record", "low")
+
+        @transition(moves={"record": [("done", ABSENT)]}, when=lambda g: returned_channel(g, fields) is not None)
+        def close_returned(self, tx: Any) -> None:
+            e = returned_channel(tx, fields)
+            s, pair = tx.state, (P.ref(e), P.ref(e.dual))
+            tx.close(e)
+            s.record = [r for r in s.record if not (r["st"] == "done" and r["via"] in pair)]
+            s.low = [b for b in s.low if b[0] not in pair]
+
+    return ReturnedEnds
+
+
+
 def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ()) -> type:  # noqa: N802
     """The Tool fragment for a program of effect class ``effect`` whose operations are ``ops``
     (op → ``invoke`` | ``local``). The program implements ``invoke(state, call)`` → ``out`` for
@@ -161,6 +206,10 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
     def class_of(g: Any) -> str | None:
         """The executor's class: the program's, or, ``configured``, its ``effect`` field."""
         return g.state.effect if effect == CONFIGURED else effect
+
+    def open_intent(g: Any) -> dict | None:
+        """The oldest intent of an invocation (a ``local`` operation's is its program's)."""
+        return next((e for e in g.state.record if e["st"] == "intent" and known.get(e["req"]["op"]) == "invoke"), None)
 
     invoking = effect is not None and effect != "nonrepeatable"  # invoke_now may apply
     nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend may apply
@@ -226,20 +275,33 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
             def take_effect_call(self, c: Any, m: P.Call) -> None:
                 c.state.work.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "status": "effect"})
 
+        # About an effect, not one: the ledger is asked or told, and nothing outside is changed. While
+        # the ledger cannot be used the call is not answered, so the caller's outbox is not
+        # acknowledged (C-c). T2 holds for these too: a non-repeatable Tool's results come only from an
+        # intent of the commit's view, so its calls go through one, with no right (``intend_local``).
+        if reserves and invoking:
             @transition(moves={"work": [("effect", ABSENT)], "record": [(ABSENT, "done")]},
-                        when=lambda g: first(g, "effect") is not None)
+                        when=lambda g: class_of(g) != "nonrepeatable" and first(g, "effect") is not None)
             def serve_effect_call(self, tx: Any) -> None:
-                """About an effect, not one: the ledger is asked or told, and nothing outside is
-                changed. While the ledger cannot be used it is not answered, so the caller's
-                outbox is not acknowledged (C-c)."""
                 job = first(tx, "effect")
                 with effects.reported():
                     out = effects.serve(self, tx.state, call_of(job))
                 tx.state.work.remove(job)
-                if P.outcome(out) == "ok":
-                    done(tx, call_of(job), out)
-                else:
-                    answer(tx, job, out)
+                done(tx, call_of(job), out)
+
+        if nonrepeatable:
+            @transition(moves={"work": [("effect", ABSENT)], "record": [(ABSENT, "intent")]},
+                        when=lambda g: class_of(g) == "nonrepeatable" and first(g, "effect") is not None)
+            def intend_effect_call(self, tx: Any) -> None:
+                intend_local(tx, first(tx, "effect"))
+
+            @transition(moves={"record": [("intent", "done")]},
+                        when=lambda g: any(local_intent(g, op) is not None for op in EFFECT_OPS))
+            def complete_effect_call(self, tx: Any) -> None:
+                e = next(e for op in EFFECT_OPS if (e := local_intent(tx, op)) is not None)
+                with effects.reported():
+                    out = effects.serve(self, tx.state, call_of(e))
+                complete_local(tx, e, out)
 
         if invoking:
             @transition(moves={"work": [("ready", ABSENT)],
@@ -302,11 +364,11 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
 
         if intents:
             @transition(moves={"record": [("intent", "done"), ("intent", "uncertain")]},
-                        when=lambda g: any(e["st"] == "intent" for e in g.state.record))
+                        when=lambda g: open_intent(g) is not None)
             def invoke_intent(self, tx: Any) -> None:
                 """The oldest open intent: reserved in the ledger, then invoked, under the right that
                 recorded it; else ``uncertain``. A ledger that cannot be used leaves it open."""
-                e = next(e for e in tx.state.record if e["st"] == "intent")
+                e = open_intent(tx)
                 job, key = call_of(e), [e["via"], e["key"]]
                 right, n = now = list(runtime.current_commit())
                 mine = right is not None and e["x"] == right  # H_NR 4: else not the introducing activation
@@ -387,7 +449,7 @@ class ToolService(Standard):
         if "fragments" not in cls.__dict__:
             tool = Tool(cls.EFFECT, cls.OPS, cls.PREPARE)
             cls.fragments = (Server({*cls.OPS, *(EFFECT_OPS if tool.reserves else ())}), OWN, tool,
-                             Returned(("record", *cls.KEPT)),
+                             ReturnedEnds(cls.KEPT),
                              *((Forgets(cls.BINDINGS),) if cls.BINDINGS else ()), Invalid)
         if "keyed" not in cls.__dict__:
             cls.keyed = KEYED
