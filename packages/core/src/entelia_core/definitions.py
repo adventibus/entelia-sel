@@ -20,6 +20,15 @@ Each service becomes a step ``create`` on Root (``create:<name>``): ``init`` as 
 ``description``. A service runs after every service its ``"$grant:"`` placeholders name. Parameter
 values are checked against their schemas (``entelia_core.policy``) before anything is sent.
 
+**A provider's administrative end** (proposals/package-switch.md C3, Option A). Each ``std.provider``
+service gets an end ``admin`` at creation, whose dual the Admin User keeps. Three steps make it:
+``admin:<name>``, a ``lookup`` of the configurator's own Root entry with ``pair`` (the configurator
+then holds both ends of a new channel); ``register:<name>.admin``, the peer end registered in Root
+as ``<name>.admin``; and the provider's ``create`` with ``init.admin = "$grant:<name>.admin"`` and
+that entry in ``move`` (the entry's own end moves to the provider and leaves the table). The other
+end stays with the configurator under ``admin:<name>`` and is given back with the run's ``left``
+ends: the Admin User keeps it as ``<run key>:admin:<name>`` (``bootstrap:run:admin:<name>``).
+
 ``diagnose(plan)`` reads the installed packages' manifests (never their code) for the program
 types the plan names — the services' types, every ``type`` in their inits (what they create:
 ``std.sandbox``, ``std.agent``, …) and the bootstrap's — and reports types not known here and
@@ -40,6 +49,17 @@ from entelia import packages
 from . import policy
 
 BOOTSTRAP_TYPES = ["std.admin", "std.registry", "std.configurator"]
+CONFIGURATOR = "configurator"  # the configurator's Root entry (entelia_core.bootstrap)
+PROVIDER = "std.provider"
+
+
+def admin_steps(name: str, configurator: str = CONFIGURATOR) -> tuple[list[dict], str]:
+    """The steps that make provider ``name``'s administrative end, and the Root entry its create
+    moves into the provider (C3)."""
+    entry = f"{name}.admin"
+    return [{"id": f"admin:{name}", "to": "root", "req": {"op": "lookup", "name": configurator}, "pair": True},
+            {"id": f"register:{entry}", "to": "root", "req": {"op": "register", "name": entry},
+             "give": f"admin:{name}:peer", "after": [f"admin:{name}"]}], entry
 SCHEMAS = ("descriptions", "overrides", "operations")  # JSON Schemas and descriptions: their "type" is not a program's
 
 
@@ -148,10 +168,21 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
         move = list(svc.get("move") or [])
         if not set(move) <= set(needs):
             raise DefinitionError(f"service {name!r} moves what it is not granted: {move}")
+        after = [f"create:{n}" for n in needs]
+        if svc["type"] == PROVIDER:  # its administrative end (C3)
+            if "admin" in init:
+                raise DefinitionError(f"service {name!r}: a provider's admin end is made by the plan")
+            steps, entry = admin_steps(name)
+            if entry in services:
+                raise DefinitionError(f"service {entry!r}: the name of {name!r}'s administrative entry")
+            plan += steps
+            init = {**init, "admin": f"$grant:{entry}"}
+            move = [*move, entry]
+            after.append(steps[-1]["id"])
         req = {"op": "create", "name": name, "type": svc["type"], "init": init, "move": move}
         if "description" in svc:
             req["desc"] = described(svc["type"], svc["description"])
-        plan.append({"id": f"create:{name}", "to": "root", "req": req, "after": [f"create:{n}" for n in needs]})
+        plan.append({"id": f"create:{name}", "to": "root", "req": req, "after": after})
         done.add(name)
         pending.remove(name)
     return plan
@@ -173,6 +204,8 @@ def types(plan: list[dict]) -> list[str]:
                 walk(x)
 
     for step in plan:
+        if step.get("req", {}).get("op") != "create":
+            continue
         found.append(step["req"]["type"])
         walk(step["req"]["init"])
     return sorted(set(found))

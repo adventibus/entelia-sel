@@ -4,18 +4,23 @@ text of a PDF document, page by page, read with PDFium (``pypdfium2``, a native 
 
 ``invoke`` answers every request it can decide, bad input included (``refused``). An exception is
 "no answer now": the Worker retries the same request, and the executor's other callers wait
-behind it. Raise only for what passes (a backend not reachable), never for the input."""
+behind it. Raise only for what passes (a backend not reachable), never for the input.
+
+PDFium is not thread-safe, and a Worker runs several activations at once: every use of it is
+serialized (``PDFIUM``); two documents read at the same time corrupt its heap otherwise."""
 
 from __future__ import annotations
 
 import base64
 import binascii
+import threading
 
 import pypdfium2 as pdfium
 from entelia_std import protocol as P
 from entelia_std.tool import ToolService, ToolState
 
 MAX_BYTES = 20 * 1024 * 1024
+PDFIUM = threading.Lock()  # one PDFium call at a time in this process
 
 
 class Pdf(ToolService):
@@ -30,13 +35,17 @@ class Pdf(ToolService):
             return P.refused("bad_request")
         try:
             raw = base64.b64decode(data, validate=True)
-            doc = pdfium.PdfDocument(raw)
-        except (binascii.Error, ValueError, pdfium.PdfiumError):
+        except (binascii.Error, ValueError):
             return P.refused("not_a_pdf")
-        try:  # a document that opens can still have pages that do not load: answered, never raised
-            pages = [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
-        except pdfium.PdfiumError:
-            return P.refused("not_a_pdf")
-        finally:
-            doc.close()
+        with PDFIUM:
+            try:
+                doc = pdfium.PdfDocument(raw)
+            except (ValueError, pdfium.PdfiumError):
+                return P.refused("not_a_pdf")
+            try:  # a document that opens can still have pages that do not load: answered, never raised
+                pages = [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
+            except pdfium.PdfiumError:
+                return P.refused("not_a_pdf")
+            finally:
+                doc.close()
         return P.ok({"pages": len(pages), "text": [p.replace("\r\n", "\n").strip() for p in pages]})

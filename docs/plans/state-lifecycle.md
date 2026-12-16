@@ -45,7 +45,14 @@ Notes:
 Planned 2026-12-14, built 2026-12-15. Each operation is apart from the others, has its own guard,
 and is recorded.
 
-**As built.** `withdraw {package}` and `allow {package}` are Configurator operations: they mark
+**Superseded 2026-12-16** by `docs/spec/proposals/package-switch.md` revision 2, built as described
+in `package-lifecycle.md` §5. The withdrawal is now each Provider's committed policy, received
+through its admin end and acknowledged (no lock file read). Uninstall disables the package's
+credentials and deletes nothing; it counts no executors, since an executor that waits is listed
+`unhostable`. Deleting artifacts is `entelia-packages purge`, inside a quiesced boundary. The text
+below records the 2026-12-15 state.
+
+**As built (2026-12-15).** `withdraw {package}` and `allow {package}` are Configurator operations: they mark
 the lock entry `withdrawn` (recorded in `changes`). A provider reads the lock its Worker follows
 (`package_lock`, the exported lock) and refuses `prov` of a withdrawn package's types `withdrawn`.
 An unreadable lock refuses every type. An upgrade keeps the mark. `uninstall` is refused
