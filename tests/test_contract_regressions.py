@@ -10,12 +10,9 @@ A checker test never uses the implementation to build its history, so a misreadi
 
 SEL-01 is fixed (a release keeps ``intent`` and ``uncertain`` entries; ``tool_records`` reports
 their removal as ``[tool/unsettled-removed]``); its tests are ordinary tests now. Tests of a defect
-that is still present are ``xfail(strict=True)`` (``SEL02``, ``ACK``);
-construction tests live in ``test_request_identity.py`` and the baseline evidence in
-``test_baseline_regressions.py`` (request-identity.md revision 3 §8): they must fail today, and they
-fail the suite once the defect is fixed, until their marker is removed. ``pytest --runxfail`` runs
-them as ordinary tests, which is how the defects are shown. Unmarked tests are guards: behaviour
-that is right today and must stay right through the fix.
+SEL-02 is fixed too (request-identity.md revision 5): requests are identified by ``(session,
+seq)`` in lanes, and a release is the recorded acknowledgement of who released; the construction
+tests are in ``test_request_identity.py``.
 """
 
 from __future__ import annotations
@@ -32,8 +29,6 @@ from entelia_std import protocol as P
 
 from test_core_construction import calls, written
 
-SEL02 = pytest.mark.xfail(strict=True, reason="SEL-02: request identity is the key, not (session, seq)")
-ACK = pytest.mark.xfail(strict=True, reason="SEL-02: I0 retirement is not grounded in a recorded acknowledgement")
 
 
 # ---- shared: driving one program to quiescence --------------------------------------------------

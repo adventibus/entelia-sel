@@ -41,7 +41,7 @@ def direct(d, principal, sid, body):
 def placed(d, token, sid, key, body):
     """``body`` numbered in the lane of ``token``'s client (reserved as needed), for ``direct``."""
     c = d.client(token, sid)
-    lane = c.lane("control" if body.get("op") in c.CONTROL else "work")
+    lane = c.lane(c.kind(body))
     c.sent[key] = (lane[0], lane[1])
     lane[1] += 1
     return {**body, "key": key, "lane": c.sent[key][0], "seq": c.sent[key][1]}
@@ -118,7 +118,7 @@ def test_session_task_with_every_service(deployment):
     # a one-shot task's Agent ended after answering (production.md B: owning nothing, by term);
     # its transcript is in Alice's workspace, one file per event
     assert not any(t == "std.agent" for _, t, _, _ in d.states()), "an Agent outlived its task"
-    events = transcript(d, "alice", "t1")
+    events = transcript(d, "alice", d.conversation(ALICE, sid, "t1"))
     assert [e["kind"] for e in events][0] == "user" and events[-1]["kind"] == "answer"
 
     # H_cred: no secret in the journal, the committed data, or the inbox
@@ -221,7 +221,7 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     assert len(runs) == 1, runs  # started once, never again
     from entelia_agent.harness import UNCERTAIN_NOTE
     told = {"uncertain": UNCERTAIN_NOTE}  # the model is told to ask the user
-    outs = [e["content"] for e in transcript(d, "alice", "t1") if e["kind"] == "result"
+    outs = [e["content"] for e in transcript(d, "alice", d.conversation(ALICE, sid, "t1")) if e["kind"] == "result"
             and e["content"] in (told, {"refused": "uncertain_not_repeated"})]
     assert outs == [told, {"refused": "uncertain_not_repeated"}], outs
 

@@ -5,8 +5,8 @@ Phase 1 evidence (``c8377f4``), with the same inputs.
 The fixed construction refuses every request without a lane, so a baseline test must not require
 that a request be taken. Each test asserts an invariant that today's code breaks and that the
 fixed code keeps. Examples: "at most one entry per seq", or "nothing retired without a recorded
-acknowledgement". Every defect test is ``xfail(strict=True)``, and its marker goes in the commit
-that fixes the defect. Unmarked tests are guards: they hold today and must keep holding.
+acknowledgement". The defects are fixed (request-identity.md revision 5), so these tests now
+guard against their return, on the inputs of the old API.
 """
 
 from __future__ import annotations
@@ -20,8 +20,6 @@ from entelia_std import authz, runtime
 
 from test_contract_regressions import _snap, settle_user
 
-SEL02 = pytest.mark.xfail(strict=True, reason="SEL-02: request identity is the key, not (session, seq)")
-ACK = pytest.mark.xfail(strict=True, reason="SEL-02: I0 retirement is not grounded in a recorded acknowledgement")
 
 
 @pytest.fixture
@@ -57,31 +55,26 @@ def acknowledged(s: SessionState) -> bool:
 
 # ---- User executor -----------------------------------------------------------------------------
 
-@SEL02
 def test_an_unsequenced_request_is_never_recorded(worker):
     s, _ = settle_user(UserSession(), session(), [req("task", "k1", text="hi")])
     assert s.requests == {}
 
 
-@SEL02
 def test_one_seq_never_holds_two_entries(worker):
     s, _ = settle_user(UserSession(), session(), [req("task", "a", seq=3, text="hi"), req("task", "b", seq=3, text="hi")])
     assert len(by_seq(s, 3)) <= 1
 
 
-@SEL02
 def test_one_seq_with_other_content_never_holds_two_entries(worker):
     s, _ = settle_user(UserSession(), session(), [req("task", "a", seq=3, text="hi"), req("task", "b", seq=3, text="bye")])
     assert len(by_seq(s, 3)) <= 1
 
 
-@SEL02
 def test_a_hundred_clients_retrying_one_request_make_at_most_one_entry(worker):
     s, _ = settle_user(UserSession(), session(), [req("task", f"c{i}", seq=5, text="hi") for i in range(100)])
     assert len(s.requests) <= 1
 
 
-@ACK
 def test_nothing_is_retired_without_a_recorded_acknowledgement(worker):
     """Formal I0: a key is retired only in a commit that records the acknowledgement."""
     s, _ = settle_user(UserSession(), session(), [req("respond", "k0", seq=0, prompt="p"),
@@ -121,7 +114,6 @@ def _gateway(submitted: list, watermark: int = 0):
     return g
 
 
-@SEL02
 def test_the_gateway_submits_no_unsequenced_request():
     submitted: list = []
     status, _ = _gateway(submitted).post_request("alice", "cccccccc", {"op": "task", "key": "k1", "text": "hi"})

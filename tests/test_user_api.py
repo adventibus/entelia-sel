@@ -62,10 +62,10 @@ def test_a_conversations_history_is_its_archived_transcript_read_through_the_api
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1 = d.open(ALICE, sid, "c1")
     said = [post(f"m{i}", op="message", conversation="c1", text=t)["ok"]["text"] for i, t in enumerate(["hello", "again"])]
     assert post("x", op="close", conversation="c1") is not None
-    home = f"/users/alice/.entelia/conversations/{sid}/c1/transcript"
+    home = f"/users/alice/.entelia/conversations/{sid}/{c1}/transcript"
     names = file(d, ALICE, sid, "h0", action="list", path=home)["ok"]["names"]
     files = {n: file(d, ALICE, sid, f"h{i + 1}", action="read", path=f"{home}/{n}")["ok"]["text"] for i, n in enumerate(names)}
     events = transcript(files)
@@ -74,15 +74,16 @@ def test_a_conversations_history_is_its_archived_transcript_read_through_the_api
     assert users == ["hello", "again"] and answers == said, events
     assert all("prev" in json.loads(t) for t in files.values())  # the hash chain
 
-    # another session of the same principal, the same key c1: its own history, both whole (found by
-    # the reference deployment: one directory per key let two chains mix)
+    # another session of the same principal, the same label c1: its own conversation and history,
+    # both whole (found by the reference deployment: one directory per key let two chains mix)
     sid2 = d.session(ALICE)
     post2 = lambda key, **b: (d.post(ALICE, sid2, key, {**b}),  # noqa: E731
                               d.done(ALICE, sid2, key)["result"])[1]
-    assert post2("c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1b = d.open(ALICE, sid2, "c1")
+    assert c1b != c1
     post2("m0", op="message", conversation="c1", text="other")
-    for session, want in ((sid, ["hello", "again"]), (sid2, ["other"])):
-        root = f"/users/alice/.entelia/conversations/{session}/c1/transcript"
+    for session, conv, want in ((sid, c1, ["hello", "again"]), (sid2, c1b, ["other"])):
+        root = f"/users/alice/.entelia/conversations/{session}/{conv}/transcript"
         names = file(d, ALICE, sid2, f"l-{session}", action="list", path=root)["ok"]["names"]
         got = transcript({n: file(d, ALICE, sid2, f"r-{session}-{i}", action="read", path=f"{root}/{n}")["ok"]["text"]
                           for i, n in enumerate(names)})
@@ -100,16 +101,17 @@ def test_a_users_settings_set_only_what_the_target_allows(deployment):
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    assert post("c0", op="open") == {"ok": {"conversation": "c0"}}
+    c0 = d.open(ALICE, sid, "c0")
     settings = {"limits": {"turn_tool_calls": 0}, "home": "/users/bob", "model_source": {"name": "other"}}
     assert "ok" in file(d, ALICE, sid, "s1", action="write", path="/users/alice/.entelia/settings.json", text=json.dumps(settings))
-    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1 = d.open(ALICE, sid, "c1")
     out = post("m1", op="message", conversation="c1", text="sh echo hi")["ok"]["text"]
     assert "0 tool calls" in out, out  # the user's limit: no tool call in a turn
     [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
-    assert u["requests"]["c0"]["settings"] == {} and u["requests"]["c1"]["settings"] == {"limits": {"turn_tool_calls": 0}}
+    by_key = {r.get("key"): r for r in u["requests"].values()}
+    assert by_key["c0"]["settings"] == {} and by_key["c1"]["settings"] == {"limits": {"turn_tool_calls": 0}}
     homes = sorted(x["home"] for _, t, x, _ in d.states() if t == "std.agent")
-    assert homes == [f"/users/alice/.entelia/conversations/{sid}/c0", f"/users/alice/.entelia/conversations/{sid}/c1"]
+    assert homes == sorted(f"/users/alice/.entelia/conversations/{sid}/{c}" for c in (c0, c1))
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
@@ -126,7 +128,7 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    d.open(ALICE, sid, "c1")
     answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
     r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0&wait=5", headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200 and r.headers["content-type"] == "text/event-stream"
@@ -310,23 +312,23 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
         return lambda key, **b: (d.post(ALICE, s, key, {**b}),
                                  d.done(ALICE, s, key)["result"])[1]
     post = poster(sid)
-    assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1 = d.open(ALICE, sid, "c1")
     assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] == ""
     assert file(d, ALICE, sid, "w1", action="write", path="/users/alice/notes/kept.md", text="from the api")["ok"] is not None
     assert post("e1", op="end") == {"ok": {}}
     status, got = d.call("GET", f"/v1/sessions/{sid}", ALICE)
     assert status == 200 and got["ended"] is True and got["ready"] is False, got  # over: no new work
-    assert post("m2", op="message", conversation="c1", text="sh true") == {"refused": "ended"}
+    assert d.post(ALICE, sid, "m2", {"op": "message", "conversation": "c1", "text": "sh true"}) == (409, {"error": "ended"})
 
     sid2 = d.session(ALICE)
     assert file(d, ALICE, sid2, "r1", action="read", path="/users/alice/kept.txt")["ok"]["text"] == "from-the-sandbox\n"
     assert file(d, ALICE, sid2, "r2", action="read", path="/users/alice/notes/kept.md")["ok"]["text"] == "from the api"
-    root = f"/users/alice/.entelia/conversations/{sid}/c1/transcript"
+    root = f"/users/alice/.entelia/conversations/{sid}/{c1}/transcript"
     names = file(d, ALICE, sid2, "l1", action="list", path=root)["ok"]["names"]
     events = transcript({n: file(d, ALICE, sid2, f"t{i}", action="read", path=f"{root}/{n}")["ok"]["text"]
                          for i, n in enumerate(names)})
     assert [e["text"] for e in events if e["kind"] == "user"] == ["sh echo from-the-sandbox > kept.txt"], events
     post2 = poster(sid2)
-    assert post2("c1", op="open") == {"ok": {"conversation": "c1"}}
+    d.open(ALICE, sid2, "c1")
     assert post2("m1", op="message", conversation="c1", text="sh cat kept.txt notes/kept.md")["ok"]["text"] == \
         "from-the-sandbox\nfrom the api"

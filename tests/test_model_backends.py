@@ -198,8 +198,8 @@ def test_an_agent_provisions_its_own_model(deployment):
     sid = d.session(ALICE)
     assert d.post(ALICE, sid, "c1", {"op": "open"})[0] == 202
     d.done(ALICE, sid, "c1")
-    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,  # a turn: the Agent stays
-                          {"key": "t1", "op": "message", "conversation": "c1", "text": "say this back"})
+    status, body = d.post(ALICE, sid, "t1",  # a turn: the Agent stays
+                          {"op": "message", "conversation": "c1", "text": "say this back"})
     assert status == 202, body
     assert "say this back" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     used = [s for s in models(d).values() if s["record"]]

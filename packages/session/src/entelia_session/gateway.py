@@ -300,7 +300,22 @@ class Gateway:
                 and not self.policy.allow(principal, "delegate-to:" + body["to"]):
             return 403, {"error": "forbidden"}  # U refuses it regardless
         value = {k: v for k, v in body.items() if k not in ("assertion", "generation")}
+        if not self.room(x, value):
+            return 429, {"error": "quota"}  # R9: nothing submitted; a release frees room
         return self.send(principal, sid, value, meta, {"seq": seq})
+
+    def room(self, x: dict, value: dict) -> bool:
+        """R9, answered early from the session's committed state (``U`` decides when it takes the
+        input): work stops the headroom below the limits, control may use the rest, the session's
+        first ``end`` always passes. ``session_limits`` is the same deployment setting the Workers
+        read."""
+        if value["op"] == "end" and not x.get("ending"):
+            return True
+        lim, requests = self.limits(), x["requests"].values()
+        entries, size = len(requests) + 1, sum(L.entry_bytes(r) for r in requests) + L.entry_bytes(value)
+        if L.kind_of(value["op"]) == "work":
+            return entries <= lim["entries"] - lim["control_headroom"] and size <= lim["bytes"] - lim["bytes_headroom"]
+        return entries <= lim["entries"] and size <= lim["bytes"]
 
     def get_request(self, principal: str, sid: str, lane_id: str, seq_text: str) -> tuple[int, dict]:
         """A request's status, named by its lane (a restore can hand the same numbers to another

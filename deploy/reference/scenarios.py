@@ -22,6 +22,7 @@ import httpx
 SEL = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SEL / "tests"))
 from fixtures.pdf import document  # noqa: E402
+from entelia_session.client import SessionClient  # noqa: E402
 
 PLAN = "Plan: ship the standard library\n- protocol\n- sessions\n- packages\n"
 SKILL = "---\nname: haiku\ndescription: Answer in the form of a haiku.\n---\nWrite exactly three lines.\n"
@@ -32,6 +33,7 @@ class Client:
         self.d = deployment
         self.http = httpx.Client(timeout=120)
         self.tokens: dict[str, str] = {}
+        self.sessions: dict[tuple[str, str], SessionClient] = {}  # (user, session) → its lane client
 
     def token(self, user: str) -> str:
         if user not in self.tokens:
@@ -67,30 +69,48 @@ class Client:
         self.until(lambda: self.call(user, "GET", f"/v1/sessions/{sid}")[1].get("ready"), 120, "the session ready")
         return sid
 
+    def of(self, user: str, sid: str) -> SessionClient:
+        """The user's numbered requests in the session (proposals/request-identity.md §4)."""
+        if (user, sid) not in self.sessions:
+            self.sessions[user, sid] = SessionClient(
+                lambda method, path, body: self.call(user, method, f"/v1/sessions/{sid}{path}", body))
+        return self.sessions[user, sid]
+
+    def post(self, user: str, sid: str, key: str, **body) -> tuple[int, dict]:
+        return self.of(user, sid).post(key, body)
+
+    def status(self, user: str, sid: str, key: str) -> dict:
+        return self.of(user, sid).status(key)
+
     def request(self, user: str, sid: str, key: str, timeout: float = 300, **body) -> dict:
-        status, out = self.call(user, "POST", f"/v1/sessions/{sid}/requests", {"key": key, **body})
+        status, out = self.post(user, sid, key, **body)
         assert status == 202, (status, out)
 
         def done():
-            r = self.call(user, "GET", f"/v1/sessions/{sid}/requests/{key}")[1]
+            r = self.status(user, sid, key)
             return r if r.get("status") == "done" else None
         return self.until(done, timeout, f"request {key}")["result"]
+
+    def open(self, user: str, sid: str, key: str) -> str:
+        """Opens a conversation (labelled ``key`` here); its id is the one ``U`` gave it."""
+        out = self.request(user, sid, key, op="open")
+        conv = self.of(user, sid).conversation(key)
+        assert out == {"ok": {"conversation": conv}}, out
+        return conv
 
     def answer_prompts(self, user: str, sid: str, answer: str = "yes") -> None:
         for p in self.call(user, "GET", f"/v1/sessions/{sid}/prompts")[1].get("prompts", []):
             if p["status"] == "pending":
-                self.call(user, "POST", f"/v1/sessions/{sid}/prompts/{p['prompt']}", {"key": "a-" + p["prompt"][-12:],
-                                                                                      "answer": answer})
+                self.of(user, sid).respond(f"a-{p['prompt'][-12:]}-{time.monotonic_ns()}", p["prompt"], answer)
 
     def say(self, user: str, sid: str, conv: str, key: str, text: str, timeout: float = 300) -> dict:
         """A message; prompts (approvals) answered yes while it runs."""
-        status, out = self.call(user, "POST", f"/v1/sessions/{sid}/requests",
-                                {"key": key, "op": "message", "conversation": conv, "text": text})
+        status, out = self.post(user, sid, key, op="message", conversation=conv, text=text)
         assert status == 202, (status, out)
 
         def done():
             self.answer_prompts(user, sid)
-            r = self.call(user, "GET", f"/v1/sessions/{sid}/requests/{key}")[1]
+            r = self.status(user, sid, key)
             return r if r.get("status") == "done" else None
         return self.until(done, timeout, f"message {key}")["result"]
 
@@ -99,6 +119,7 @@ class Client:
 
     def transcript(self, user: str, sid: str, conv: str) -> list[dict]:
         from entelia_agent.harness import transcript
+        conv = self.of(user, sid).conversations.get(conv, conv)  # a label of this client, or an id
         home = f"/users/{user}/.entelia/conversations/{sid}/{conv}/transcript"
         names = self.file(user, sid, f"ls-{conv}-{time.monotonic_ns()}", action="list", path=home)["ok"]["names"]
         files = {n: self.file(user, sid, f"rd-{conv}-{i}-{time.monotonic_ns()}", action="read", path=f"{home}/{n}")["ok"]["text"]
@@ -134,7 +155,7 @@ def s2_session_by_real_authentication(c: Client, ctx: dict) -> str:
 def s3_workspace_and_model(c: Client, ctx: dict) -> str:
     sid = ctx["sid"]
     assert "ok" in c.file("alice", sid, "up-plan", action="write", path="/users/alice/notes/plan.md", text=PLAN)
-    assert c.request("alice", sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    c.open("alice", sid, "c1")
     out = c.say("alice", sid, "c1", "m1", "Read the file /users/alice/notes/plan.md and tell me its first line.")
     assert "ok" in out, out
     called = c.tools_called("alice", sid, "c1")
@@ -195,7 +216,7 @@ def s7_subagent(c: Client, ctx: dict) -> str:
     sid = ctx["sid"]
     for attempt in range(1, 4):  # the model may answer without delegating: a fresh conversation each time
         conv = f"c7-{attempt}-{time.monotonic_ns()}"
-        assert c.request("alice", sid, conv, op="open") == {"ok": {"conversation": conv}}
+        c.open("alice", sid, conv)
         out = c.say("alice", sid, conv, f"m5-{attempt}", "Call agent__delegate with the task 'read "
                     "/users/alice/notes/plan.md and count its lines', the prefix /users/alice/notes and the tools "
                     "[\"workspace__read\"]. Then tell me the number the subagent found, as a digit.", timeout=600)
@@ -231,13 +252,12 @@ def s8_s9_killed_during_execution(c: Client, ctx: dict) -> str:
     from launch import Reference
     ref = Reference(Path(c.d["config"]))
     sid = ctx["sid"]
-    assert c.request("alice", sid, "c8", op="open") == {"ok": {"conversation": "c8"}}  # named by its key
+    c.open("alice", sid, "c8")
     marker = f"sleep {17 + int(time.time()) % 7}.5"
     key = f"m8-{time.monotonic_ns()}"
-    status, out = c.call("alice", "POST", f"/v1/sessions/{sid}/requests", {
-        "key": key, "op": "message", "conversation": "c8",
-        "text": f"Run this command in the sandbox, once, with argv exactly "
-                f"[\"/bin/sh\", \"-c\", \"{marker} && echo finished\"]. Then tell me its output."})
+    status, out = c.post("alice", sid, key, op="message", conversation="c8",
+                         text=f"Run this command in the sandbox, once, with argv exactly "
+                              f"[\"/bin/sh\", \"-c\", \"{marker} && echo finished\"]. Then tell me its output.")
     assert status == 202, (status, out)
     seen: set[int] = set()
     stop = threading.Event()
@@ -258,7 +278,7 @@ def s8_s9_killed_during_execution(c: Client, ctx: dict) -> str:
 
     def done():
         c.answer_prompts("alice", sid)
-        r = c.call("alice", "GET", f"/v1/sessions/{sid}/requests/{key}")[1]
+        r = c.status("alice", sid, key)
         return r if r.get("status") == "done" else None
     result = c.until(done, 900, "the message after the kills")["result"]
     time.sleep(3)
@@ -325,7 +345,7 @@ def s10_long_conversation_bounded(c: Client, ctx: dict) -> str:
     settings = {"limits": {"context_chars": 4000, "keep_chars": 1500}}
     assert "ok" in c.file("alice", sid, f"set-{time.monotonic_ns()}", action="write",
                           path="/users/alice/.entelia/settings.json", text=json.dumps(settings))
-    assert c.request("alice", sid, "c10", op="open") == {"ok": {"conversation": "c10"}}
+    c.open("alice", sid, "c10")
     before = _agent_sizes(c)
     length = _engine(c, "/v1/admin/journal?limit=1")["journal_length"]
     filler = "Some context for this turn, kept short but not empty. " * 5
@@ -439,7 +459,7 @@ def s11_update_restart_restore(c: Client, ctx: dict) -> str:
         served = False
         for attempt in range(1, 4):
             conv = f"c11-{stage}-{time.monotonic_ns()}"
-            assert c.request("alice", sid, conv, op="open") == {"ok": {"conversation": conv}}
+            c.open("alice", sid, conv)
             out = c.say("alice", sid, conv, f"p-{stage}-{time.monotonic_ns()}",
                         "Call workspace__read with path /users/alice/report.pdf and encoding base64, then call "
                         "docs__text with that data, and reply with the exact text of page 2 only.")
@@ -545,15 +565,13 @@ def s12_isolation_and_no_secret_anywhere(c: Client, ctx: dict) -> str:
     import subprocess
     sid = ctx["sid"]
     assert c.call("bob", "GET", f"/v1/sessions/{sid}")[0] == 404
-    assert c.call("bob", "POST", f"/v1/sessions/{sid}/requests",
-                  {"key": "x1", "op": "file", "action": "read", "path": "/users/alice/notes/plan.md"})[0] == 404
+    assert c.post("bob", sid, "x1", op="file", action="read", path="/users/alice/notes/plan.md")[0] == 404
     bobs = c.session("bob")
     got = c.file("bob", bobs, f"x2-{time.monotonic_ns()}", action="read", path="/users/alice/notes/plan.md")
     assert "refused" in got and str(got["refused"]).startswith("out_of_scope"), got
     assert c.call("erin", "GET", f"/v1/sessions/{sid}")[0] == 404
     assert c.call("erin", "POST", "/v1/sessions")[0] == 403  # no grant from her tenant here: refused at once
-    assert c.call("alice", "POST", f"/v1/sessions/{sid}/requests",
-                  {"key": f"g-{time.monotonic_ns()}", "op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
+    assert c.post("alice", sid, f"g-{time.monotonic_ns()}", op="delegate", to="erin", scope=["respond"])[0] == 403
 
     d = Path(c.d["admin_token_file"]).parent
     secrets = {f"secret {k}": v for k, v in json.loads((d / "secrets.json").read_text()).items() if len(v) >= 12}
@@ -602,14 +620,14 @@ def s13_backup_under_load_and_recovery(c: Client, ctx: dict) -> str:
     sid = ctx["sid"]
     engine = ref.dir / "engine"
     binary = ref.how["engine"]["argv"][0]
-    assert c.request("alice", sid, "c13", op="open") == {"ok": {"conversation": "c13"}}
+    c.open("alice", sid, "c13")
     key = f"m13-{time.monotonic_ns()}"
-    assert c.call("alice", "POST", f"/v1/sessions/{sid}/requests", {"key": key, "op": "message", "conversation": "c13",
-                  "text": "Read /users/alice/notes/plan.md and tell me how many lines it has."})[0] == 202
+    assert c.post("alice", sid, key, op="message", conversation="c13",
+                  text="Read /users/alice/notes/plan.md and tell me how many lines it has.")[0] == 202
     out = subprocess.run([binary, "backup", str(ref.dir / "backup-load.db"), "--config", "server.toml"], cwd=engine,
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0 and "(verified)" in out.stdout, out.stderr
-    c.until(lambda: c.call("alice", "GET", f"/v1/sessions/{sid}/requests/{key}")[1].get("status") == "done", 300,
+    c.until(lambda: c.status("alice", sid, key).get("status") == "done", 300,
             "the message under the backup")
 
     users = [n for n in ref.procs if n.startswith("worker-") or n == "gateway"] + \
@@ -682,7 +700,7 @@ def s14_concurrent_sessions_measured(c: Client, ctx: dict) -> str:
         cl.tokens = dict(c.tokens)
         t = time.monotonic()
         sid = cl.session(u)
-        assert cl.request(u, sid, "c14", op="open") == {"ok": {"conversation": "c14"}}
+        cl.open(u, sid, "c14")
         out = cl.say(u, sid, "c14", "m14", f"Call workspace__read with path /users/{u}/notes/plan.md and tell me "
                      "its first line.", timeout=600)
         assert "ok" in out and "Plan" in out["ok"]["text"], (u, out)

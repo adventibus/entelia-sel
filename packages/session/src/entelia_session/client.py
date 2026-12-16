@@ -1,0 +1,169 @@
+"""A client of the User API (docs/spec/user-api.md §3; proposals/request-identity.md §4, revision 5).
+
+One user's numbered requests in one session. The client reserves a work lane and a control lane
+on first use, and again when one is full or gone. It numbers its requests in them, sends the
+generation it read with every mutating call, and remembers each request by a label of its own
+(sent as the request's ``key``, which nothing compares). It never sends a request again on its own:
+after a generation change an ``unknown`` or ``retired`` is an unknown outcome, for the caller to
+decide.
+
+The transport is a function ``call(method, path, body) -> (status, answer)`` for paths under
+``/v1/sessions/{id}``, so the same client serves tests, the reference scenarios and applications.
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+from typing import Any, Callable
+
+CONTROL = ("respond", "stop", "close", "end")  # the requests a control lane takes (R9)
+
+Call = Callable[[str, str, "dict | None"], "tuple[int, dict]"]
+
+
+class Refused(Exception):
+    """The gateway refused to give a lane: ``(status, answer)``, e.g. 404 for a session the user
+    cannot see, 403 without ``session:reserve``, 429 at the lane limit."""
+
+    def __init__(self, status: int, answer: dict) -> None:
+        super().__init__(status, answer)
+        self.status, self.answer = status, answer
+
+
+class SessionClient:
+    def __init__(self, call: Call, poll_s: float = 0.2, lane_timeout_s: float = 60.0) -> None:
+        self.call, self.poll_s, self.lane_timeout_s = call, poll_s, lane_timeout_s
+        self.lanes: dict[str, list] = {}  # kind → [lane id, next seq, to]
+        self.sent: dict[str, tuple[str, int]] = {}  # label → (lane, seq)
+        self.conversations: dict[str, str] = {}  # label → the conversation id U gave
+
+    # ---- lanes (R2, R4, R10) -------------------------------------------------------------------
+
+    def view(self) -> tuple[int, dict]:
+        """``GET …/lanes``: ``next_seq``, the caller's lanes, the generation and journal length."""
+        return self.call("GET", "/lanes", None)
+
+    def generation(self) -> int | None:
+        return self.view()[1].get("generation")
+
+    def lane(self, kind: str) -> list:
+        """The open lane of ``kind``, reserved when there is none or it is full. One reserve is
+        repeated with the same id and ``at`` until it is granted; a ``409`` (another reserve took
+        the number, or a restore) starts again with a new id at the new ``next_seq``."""
+        held = self.lanes.get(kind)
+        if held is not None and held[1] < held[2]:
+            return held
+        deadline, asked = time.monotonic() + self.lane_timeout_s, {}
+        while True:
+            if not asked:
+                status, view = self.view()
+                if status != 200:
+                    raise Refused(status, view)
+                asked = {"lane": secrets.token_hex(16),
+                         "body": {"at": view["next_seq"], "generation": view["generation"], "kind": kind}}
+            status, out = self.call("PUT", f"/lanes/{asked['lane']}", asked["body"])
+            if status == 200:
+                self.lanes[kind] = [out["lane"], out["next"], out["to"]]
+                return self.lanes[kind]
+            if status == 409:
+                asked = {}
+            elif status != 202:
+                raise Refused(status, out)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no {kind} lane granted")
+            time.sleep(self.poll_s)
+
+    def close_lane(self, kind: str) -> tuple[int, dict]:
+        """``lane_close`` on the client's lane of ``kind`` (a lost client's lane is closed by the
+        user's choice, not by this client): no request is taken in it any more."""
+        held = self.lanes.pop(kind, None)
+        if held is None:
+            return 200, {}
+        return self.call("POST", f"/lanes/{held[0]}/close", {"generation": self.generation()})
+
+    # ---- requests (R3) -----------------------------------------------------------------------------
+
+    def post(self, label: str, body: dict) -> tuple[int, dict]:
+        """A new request labelled ``label``: ``(status, answer)`` of the gateway. If its lane is gone
+        (``409 lane``, e.g. removed by a restore), it goes into a new lane: a new request, never a
+        resend of one whose outcome is unknown."""
+        try:
+            status, out = self._send(label, body)
+            if (status, out) == (409, {"error": "lane"}):
+                self.lanes.pop(self.kind(body), None)
+                status, out = self._send(label, body)
+        except Refused as e:
+            return e.status, e.answer
+        return status, out
+
+    @staticmethod
+    def kind(body: dict) -> str:
+        return "control" if body.get("op", "task") in CONTROL else "work"
+
+    def _send(self, label: str, body: dict) -> tuple[int, dict]:
+        lane = self.lane(self.kind(body))
+        seq = lane[1]
+        lane[1] += 1
+        self.sent[label] = (lane[0], seq)
+        conv = body.get("conversation")
+        return self.raw({**body, "op": body.get("op", "task"), "key": label, "lane": lane[0], "seq": seq,
+                         **({"conversation": self.conversations.get(conv, conv)} if conv is not None else {})})
+
+    def raw(self, value: dict) -> tuple[int, dict]:
+        """A request exactly as given (its own lane and seq: a retry, or a test of a refusal), with
+        the generation read now."""
+        value = {**value, "generation": self.generation()}
+        if value.get("op") == "respond":
+            prompt = value.pop("prompt")
+            return self.call("POST", f"/prompts/{prompt}", value)
+        return self.call("POST", "/requests", value)
+
+    def respond(self, label: str, prompt: str, answer: Any) -> tuple[int, dict]:
+        """``respond`` to a prompt: a control request."""
+        return self.post(label, {"op": "respond", "prompt": prompt, "answer": answer})
+
+    def status(self, label: str) -> dict:
+        """The request's status; ``unknown`` (with the generation and journal length read now) for
+        a label never sent."""
+        if label not in self.sent:
+            view = self.view()[1]
+            return {"status": "unknown", **{k: view[k] for k in ("generation", "journal_length") if k in view}}
+        lane, seq = self.sent[label]
+        out = self.call("GET", f"/lanes/{lane}/requests/{seq}", None)[1]
+        result = out.get("result")
+        conv = out.get("conversation") or (isinstance(result, dict) and isinstance(result.get("ok"), dict)
+                                           and result["ok"].get("conversation"))
+        if conv:
+            self.conversations[label] = conv
+        return out
+
+    def conversation(self, label: str) -> str:
+        """The id of the conversation the request labelled ``label`` opened (or ran in)."""
+        if label not in self.conversations:
+            self.status(label)
+        return self.conversations[label]
+
+    def placed(self, label: str) -> tuple[str, int]:
+        return self.sent[label]
+
+    def low(self, label: str) -> int | None:
+        """``low`` of the lane holding the request labelled ``label`` (None: no such lane now)."""
+        lane = self.sent[label][0]
+        return next((ln["low"] for ln in self.view()[1].get("lanes", []) if ln["lane"] == lane), None)
+
+    # ---- release (R4) ------------------------------------------------------------------------------
+
+    def release(self, label: str | None = None) -> tuple[int, dict]:
+        """Releases the client's lanes up to and including ``label``'s request (only its lane), or
+        through each lane's last request. Call it once the results are read."""
+        if label is not None:
+            targets = [(self.sent[label][0], self.sent[label][1] + 1)]
+        else:
+            targets = [(lane, nxt) for lane, nxt, _ in self.lanes.values()]
+        answers = []
+        for lane, below in targets:
+            answers.append(self.call("POST", "/requests", {"op": "release", "lane": lane, "below": below,
+                                                           "generation": self.generation()}))
+        bad = [a for a in answers if a[0] not in (200, 202)]
+        return bad[0] if bad else (answers[0] if answers else (200, {}))

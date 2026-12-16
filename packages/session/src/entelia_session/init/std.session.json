@@ -37,6 +37,15 @@
   "ending": {
    "type": "boolean"
   },
+  "fresh": {
+   "type": "array"
+  },
+  "lanes": {
+   "type": "object"
+  },
+  "next_seq": {
+   "type": "integer"
+  },
   "principal": {
    "type": "string"
   },
@@ -73,9 +82,6 @@
   },
   "target": {
    "type": "object"
-  },
-  "watermark": {
-   "type": "integer"
   }
  },
  "public": {},
@@ -90,6 +96,9 @@
   "descs": {},
   "ending": false,
   "env": null,
+  "fresh": [],
+  "lanes": {},
+  "next_seq": 0,
   "principal": "",
   "prompts": [],
   "r": null,
@@ -100,8 +109,7 @@
   "spawned": [],
   "target": {
    "type": "std.agent"
-  },
-  "watermark": 0
+  }
  },
  "type": "std.session"
 }

@@ -14,6 +14,7 @@ from entelia_std import authz, runtime
 from entelia_std import protocol as P
 
 from test_core_construction import written
+from test_request_identity import CTRL, ask, reserve
 
 G1, G2, E1, E2 = (Endpoint(Init(i), "+") for i in range(4))
 NAMES = {"g1": G1, "g2": G2, "e1": E1, "e2": E2}
@@ -25,7 +26,8 @@ SERVICES = [{"name": "files", "kind": "scoped", "grant": "g1", "call": {"op": "d
 def worker(tmp_path):
     (tmp_path / "key").write_text("k")
     runtime.configure({"assertion_key_file": str(tmp_path / "key"),
-                       "policy": {"allow": {"alice": ["createSession", "use:files", "use:auth", "session:task", "session:respond"]}}})
+                       "policy": {"allow": {"alice": ["createSession", "use:files", "use:auth", "session:task", "session:respond",
+                                                       "session:reserve"]}}})
     yield
     runtime.configure({})
 
@@ -77,73 +79,51 @@ def test_replies_in_any_order_then_a_refusal_fails_only_its_session(worker):
     assert s.sessions["cccccccc"]["status"] == "asking"
 
 
+def lanes_granted(us, s0):
+    """alice's work lane ``[0, 1024)`` and control lane ``[1024, 2048)``, in a commit of their own."""
+    s, _ = settle(us, s0, [reserve(), reserve(CTRL, at=1024, kind="control")])
+    return s
+
+
 def test_ingress_record_conflict_and_bad_requests(worker):
     us = UserSession()
-    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
-    mint = lambda: authz.identity().mint("alice", "session.cccccccc")  # noqa: E731
-    task = lambda key, text: json.dumps({"op": "task", "key": key, "text": text, "assertion": mint()}).encode()  # noqa: E731
-    s, _ = settle(us, s0, [task("k1", "hello"), task("k1", "hello"), task("k1", "other"),
-                           json.dumps({"op": "respond", "key": "k2", "prompt": "nope", "assertion": mint()}).encode()])
-    assert s.requests["k1"]["status"] == "accepted"  # waits for R: nothing else does
-    assert s.conflicts == ["k1"]
-    assert s.requests["k2"] == {**s.requests["k2"], "status": "done", "out": P.refused("unknown_prompt")}
+    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
+    s, _ = settle(us, s, [ask(0, "k1", text="hello"), ask(0, "k1", text="hello"), ask(0, "k1", text="other"),
+                          ask(1024, "k2", lane=CTRL, op="respond", prompt="nope")])
+    assert s.requests["0"]["status"] == "accepted"  # waits for R: nothing else does
+    assert s.conflicts == ["0"]
+    assert s.requests["1024"] == {**s.requests["1024"], "status": "done", "out": P.refused("unknown_prompt")}
 
 
 def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker):
     """Directive F.2 (review): ending a session is not reported ok when a cleanup was refused or
     is uncertain. Every closer's answer is kept: settled, refused (sent again at a later ``end``)
-    or uncertain (reported, never repeated automatically)."""
-    runtime.configure({**runtime.config(), "policy": {"allow": {"alice": ["session:end"]}}})
+    or uncertain (reported, never repeated automatically). A later ``end`` with nothing refused to
+    ask again is refused and recorded nowhere (R9: once per session)."""
+    runtime.configure({**runtime.config(), "policy": {"allow": {"alice": ["session:end", "session:reserve"]}}})
     us = UserSession()
     closers = {"sandbox": {"end": P.ref(E1), "call": {"op": "dispose"}, "st": "held"},
                "vm": {"end": P.ref(E2), "call": {"op": "dispose"}, "st": "held"}}
     s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc", closers=closers)
-    end = lambda key: json.dumps({"op": "end", "key": key,  # noqa: E731
-                                  "assertion": authz.identity().mint("alice", "session.cccccccc")}).encode()
-    s, commits = settle(us, s0, [end("e1")], e1=Payload([]), e2=Payload([]))
+    s, _ = settle(us, s0, [reserve(CTRL, kind="control")], e1=Payload([]), e2=Payload([]))
+    end = lambda seq: ask(seq, f"e{seq}", lane=CTRL, op="end")  # noqa: E731
+    s, commits = settle(us, s, [end(0)], e1=Payload([]), e2=Payload([]))
     [d1], [d2] = written(commits, E1, P.Call), written(commits, E2, P.Call)
     assert d1.req == d2.req == {"op": "dispose"}
     s, _ = settle(us, s, e1=P.Reply(d1.key, d1.req, P.refused("store_unavailable")).payload(), e2=Payload([]))
-    assert s.requests["e1"]["status"] == "accepted"  # not answered while a cleanup is outstanding
+    assert s.requests["0"]["status"] == "accepted"  # not answered while a cleanup is outstanding
     s, _ = settle(us, s, e2=P.Reply(d2.key, d2.req, P.UNCERTAIN).payload(), e1=Payload([]))
-    assert s.requests["e1"]["out"] == P.ok({"cleanup_required": {"sandbox": P.refused("store_unavailable"),
-                                                                 "vm": P.UNCERTAIN}})
+    assert s.requests["0"]["out"] == P.ok({"cleanup_required": {"sandbox": P.refused("store_unavailable"),
+                                                                "vm": P.UNCERTAIN}})
     assert {n: c["st"] for n, c in s.closers.items()} == {"sandbox": "refused", "vm": "uncertain"}
-    s, commits = settle(us, s, [end("e2")], e1=Payload([]), e2=Payload([]))  # asked again: the refused one only
+    s, commits = settle(us, s, [end(1)], e1=Payload([]), e2=Payload([]))  # asked again: the refused one only
     assert len(written(commits, E1, P.Call)) == 1 and written(commits, E2, P.Call) == []
     [again] = written(commits, E1, P.Call)
     s, _ = settle(us, s, e1=P.Reply(again.key, again.req, P.ok({"disposed": True})).payload(), e2=Payload([]))
-    assert s.requests["e2"]["out"] == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
-    s, _ = settle(us, s, [end("e3")], e1=Payload([]), e2=Payload([]))
-    assert s.requests["e3"]["out"] == P.refused("ended")  # nothing refused is left to ask again
-
-
-def test_a_release_drops_settled_entries_below_the_watermark_and_a_released_request_is_never_taken_again(worker):
-    """I0′ (proposals/ingress-record-release.md §2, approved 2026-12-14): the principal's release
-    raises ``low`` and removes the settled entries below it; it is lowered to the first entry not
-    yet settled; a request below ``low`` is refused without being recorded; requests without
-    ``seq`` are never released; nobody but the principal releases."""
-    us = UserSession()
-    s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
-
-    def req(op, key=None, who="alice", **x):
-        return json.dumps({"op": op, **({"key": key} if key else {}), **x,
-                           "assertion": authz.identity().mint(who, "session.cccccccc")}).encode()
-
-    s, _ = settle(us, s0, [req("respond", "k0", seq=0, prompt="p"), req("respond", "k1", seq=1, prompt="p"),
-                           req("task", "k2", seq=2, text="hi"), req("respond", "k3", seq=3, prompt="p"),
-                           req("respond", "old", prompt="p"), req("respond", "bad", seq=-1, prompt="p")])
-    assert s.requests["bad"]["out"] == P.refused("bad_request")  # a seq that is no count
-    s, _ = settle(us, s, [req("release", who="bob", below=4)])
-    assert set(s.requests) == {"k0", "k1", "k2", "k3", "old", "bad"} and s.watermark == 0  # not the principal's
-    s, _ = settle(us, s, [req("release", below=4)])
-    assert s.watermark == 2  # k2 is not settled: it and everything above it stay
-    assert set(s.requests) == {"k2", "k3", "old", "bad"}
+    assert s.requests["1"]["out"] == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
     refused = s.refused
-    s, _ = settle(us, s, [req("respond", "k0", seq=0, prompt="p"), req("respond", "new", seq=1, prompt="p")])
-    assert set(s.requests) == {"k2", "k3", "old", "bad"} and s.refused == refused + 2  # never taken again
-    s, _ = settle(us, s, [req("release", below=1)])
-    assert s.watermark == 2  # never falls
+    s, _ = settle(us, s, [end(2)], e1=Payload([]), e2=Payload([]))
+    assert "2" not in s.requests and s.refused == refused + 1  # nothing refused is left to ask again
 
 
 def test_u_reads_a_callers_release_on_an_end_it_serves(worker):

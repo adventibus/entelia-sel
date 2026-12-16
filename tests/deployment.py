@@ -36,6 +36,7 @@ THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: its code only in its 
 from fixtures import fake_inference  # noqa: E402
 from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
+from entelia_session.client import SessionClient  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
 from entelia_std.protocol import state_of  # noqa: E402
 
@@ -82,7 +83,7 @@ class Deployment:
     inference: dict = field(default_factory=dict)  # the fake inference servers' requests, by service
     pools: dict = field(default_factory=lambda: dict(POOLS))  # pool → the packages its Workers host
     envs: Path | None = None  # @pytest.mark.artifacts: one environment per package (scripts/artifacts.py)
-    clients: dict = field(default_factory=dict)  # (token, session) → UserClient
+    clients: dict = field(default_factory=dict)  # (token, session) → SessionClient
     taken: Any = None  # the input evidence of request-identity.md §7 (``checks.evidence``), once recorded
 
     def worker_env(self, pool: str) -> dict:
@@ -240,8 +241,11 @@ class Deployment:
     # call, and remembers each request by the test's own label (``key``). A conversation is named
     # by its opening request's label in tests; the client sends the id the answer gave.
 
-    def client(self, token: str, sid: str) -> UserClient:
-        return self.clients.setdefault((token, sid), UserClient(self, token, sid))
+    def client(self, token: str, sid: str) -> SessionClient:
+        if (token, sid) not in self.clients:
+            self.clients[token, sid] = SessionClient(
+                lambda method, path, body: self.call(method, f"/v1/sessions/{sid}{path}", token, body), poll_s=0.05)
+        return self.clients[token, sid]
 
     def post(self, token: str, sid: str, key: str, body: dict) -> tuple[int, dict]:
         """A numbered request labelled ``key``: ``(status, answer)`` of the gateway."""
@@ -262,113 +266,18 @@ class Deployment:
         """Releases the user's lanes up to and including ``key`` (all their requests if None)."""
         return self.client(token, sid).release(key)
 
+    def open(self, token: str, sid: str, key: str) -> str:
+        """Opens a conversation (the request labelled ``key``): the id ``U`` named it by."""
+        status, out = self.post(token, sid, key, {"op": "open"})
+        assert status == 202, out
+        result = self.done(token, sid, key)["result"]
+        conv = self.conversation(token, sid, key)
+        assert result == {"ok": {"conversation": conv}}, result
+        return conv
+
     def conversation(self, token: str, sid: str, key: str) -> str:
         """The id of the conversation the request labelled ``key`` opened (or ran in)."""
         return self.client(token, sid).conversation(key)
-
-
-class UserClient:
-    """One user's numbered requests in one session (request-identity.md §4): a work lane and a
-    control lane, reserved on first use and again when full; every call fenced by the generation."""
-
-    CONTROL = ("respond", "stop", "close", "end")
-
-    def __init__(self, dep: Any, token: str, sid: str) -> None:
-        self.dep, self.token, self.sid = dep, token, sid
-        self.lanes: dict[str, list] = {}  # kind → [lane id, next seq, to]
-        self.sent: dict[str, tuple[str, int]] = {}  # label → (lane, seq)
-        self.conversations: dict[str, str] = {}  # label → conversation id
-
-    def call(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-        return self.dep.call(method, f"/v1/sessions/{self.sid}{path}", self.token, body)
-
-    def generation(self) -> int | None:
-        return self.call("GET", "/lanes")[1].get("generation")
-
-    def lane(self, kind: str) -> list | tuple[int, dict]:
-        """The open lane of ``kind``, reserved when there is none or it is full; or the gateway's
-        refusal ``(status, answer)`` (e.g. 404 for a session the user cannot see)."""
-        held = self.lanes.get(kind)
-        if held is not None and held[1] < held[2]:
-            return held
-        lane, refusal = secrets.token_hex(16), []
-
-        def granted() -> Any:
-            status, view = self.call("GET", "/lanes")
-            if status != 200:
-                refusal.append((status, view))
-                return True
-            body = {"at": view["next_seq"], "generation": view["generation"], "kind": kind}
-            status, out = self.call("PUT", f"/lanes/{lane}", body)
-            if status == 200:
-                return out
-            if status not in (202, 409):  # 409: another reserve took the number first; ask again
-                refusal.append((status, out))
-                return True
-            return None
-        out = until(granted, 60, f"a {kind} lane")
-        if refusal:
-            return refusal[0]
-        self.lanes[kind] = [out["lane"], out["next"], out["to"]]
-        return self.lanes[kind]
-
-    def post(self, key: str, body: dict) -> tuple[int, dict]:
-        op = body.get("op", "task")
-        lane = self.lane("control" if op in self.CONTROL else "work")
-        if isinstance(lane, tuple):
-            return lane
-        seq = lane[1]
-        lane[1] += 1
-        self.sent[key] = (lane[0], seq)
-        conv = body.get("conversation")
-        return self.raw({**body, "op": op, "key": key, "lane": lane[0], "seq": seq,
-                         **({"conversation": self.conversations.get(conv, conv)} if conv is not None else {})})
-
-    def raw(self, value: dict) -> tuple[int, dict]:
-        """A request as given (its own lane and seq), with the generation read now."""
-        value = {**value, "generation": self.generation()}
-        if value.get("op") == "respond":
-            prompt = value.pop("prompt")
-            return self.call("POST", f"/prompts/{prompt}", value)
-        return self.call("POST", "/requests", value)
-
-    def status(self, key: str) -> dict:
-        if key not in self.sent:
-            return {"status": "unknown"}
-        lane, seq = self.sent[key]
-        out = self.call("GET", f"/lanes/{lane}/requests/{seq}")[1]
-        result = out.get("result")
-        conv = out.get("conversation") or (isinstance(result, dict) and isinstance(result.get("ok"), dict)
-                                           and result["ok"].get("conversation"))
-        if conv:
-            self.conversations[key] = conv
-        return out
-
-    def low(self, key: str) -> int | None:
-        """``low`` of the lane holding the request labelled ``key`` (None: no such lane now)."""
-        lane = self.sent[key][0]
-        return next((ln["low"] for ln in self.call("GET", "/lanes")[1].get("lanes", []) if ln["lane"] == lane), None)
-
-    def placed(self, key: str) -> tuple[str, int]:
-        """``(lane, seq)`` of the request labelled ``key``."""
-        return self.sent[key]
-
-    def conversation(self, key: str) -> str:
-        if key not in self.conversations:
-            self.status(key)
-        return self.conversations[key]
-
-    def release(self, key: str | None = None) -> tuple[int, dict]:
-        """Every lane released up to ``key``'s seq (inclusive), or through its last request."""
-        answers = []
-        for lane, nxt, _ in list(self.lanes.values()):
-            below = nxt if key is None else (self.sent[key][1] + 1 if self.sent[key][0] == lane else None)
-            if below is None:
-                continue
-            answers.append(self.call("POST", "/requests", {"op": "release", "lane": lane, "below": below,
-                                                         "generation": self.generation()}))
-        bad = [a for a in answers if a[0] not in (200, 202)]
-        return bad[0] if bad else (answers[0] if answers else (200, {}))
 
 
 def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0) -> dict:
