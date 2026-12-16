@@ -178,7 +178,11 @@ def is_call(m: Call) -> bool:
 
 
 def is_reply(m: Reply) -> bool:
-    return is_key(m.key) and len(m.out) == 1 and next(iter(m.out)) in ("ok", "refused", "uncertain")
+    return is_key(m.key) and is_answer(m.out)
+
+
+def is_answer(out: Any) -> bool:
+    return isinstance(out, dict) and len(out) == 1 and next(iter(out)) in ("ok", "refused", "uncertain")
 
 
 def ok(result: Any = None) -> dict:

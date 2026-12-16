@@ -27,7 +27,7 @@ from .user import (  # noqa: F401
     DELEGABLE,
     FILE_ACTIONS,
     FILE_FIELDS,
-    JSON_TYPES,
+    is_json_type,
     PROBE,
     RELAYED,
     REQUEST_EDGES,

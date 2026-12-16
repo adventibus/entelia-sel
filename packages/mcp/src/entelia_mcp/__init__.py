@@ -3,7 +3,7 @@ identity); the Worker's configuration says how it is reached, by transport (``ba
 
 from __future__ import annotations
 
-from entelia_std import credentials, effects
+from entelia_std import bounds, credentials, decimals, effects
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
@@ -43,6 +43,20 @@ def trusted(server: str, cfg: dict[str, Any]) -> dict[str, Any]:
         return credentials.domain(name, cfg)
     except credentials.UnknownDomain:
         raise Unresolvable(f"this Worker has no trust domain {name!r}") from None
+
+
+def listing(tools: list[dict]) -> dict:
+    """The answer to ``list``. A tool no state can hold (its schema is nested too deep, or has a
+    ``NaN``) is left out and named, with why, in ``left_out``: the server's others can be used."""
+    kept, left_out = [], {}
+    for t in tools:
+        if decimals.deeper(P.ok({"tools": [t]}), bounds.DEPTH):
+            left_out[str(t["name"])[:64]] = f"nested more than {bounds.DEPTH} levels"
+        elif not bounds.representable(t):
+            left_out[str(t["name"])[:64]] = "not representable"
+        else:
+            kept.append(t)
+    return P.ok({"tools": kept, **({"left_out": left_out} if left_out else {})})
 
 
 class McpState(ToolState):
@@ -106,10 +120,10 @@ class Mcp(ToolService):
             [r] = client.session(s.server, [{"method": "tools/list", "params": {}}], own)
             if "error" in r:
                 return P.refused("unauthorized" if r["error"].get("message") == "unauthorized" else "server_error")
-            return P.ok({"tools": [{"name": t.get("name"), "description": t.get("description", ""),
-                                    "input_schema": t.get("inputSchema", {"type": "object"}),
-                                    **({"output_schema": t["outputSchema"]} if "outputSchema" in t else {})}
-                                   for t in r.get("result", {}).get("tools", [])]})
+            return listing([{"name": t.get("name"), "description": t.get("description", ""),
+                             "input_schema": t.get("inputSchema", {"type": "object"}),
+                             **({"output_schema": t["outputSchema"]} if "outputSchema" in t else {})}
+                            for t in r.get("result", {}).get("tools", [])])
         try:
             secret = credentials.resolve(req.get("cred"), s.resource, trusted(s.server, runtime.config()))
         except credentials.StoreUnavailable:  # before anything was sent: a refusal, not an uncertainty
@@ -123,4 +137,6 @@ class Mcp(ToolService):
             return P.refused("unauthorized")
         if "error" in r or r.get("result", {}).get("isError"):
             return P.refused("tool_error")
-        return P.ok({"content": [c.get("text") for c in r["result"].get("content", [])]})
+        texts = [c.get("text") for c in r["result"].get("content", [])]
+        structured = r["result"].get("structuredContent")  # shown if the server did not say it in text too
+        return P.ok({"content": texts, **({"structured": structured} if structured is not None and not any(texts) else {})})

@@ -10,8 +10,8 @@ import logging
 
 from typing import Any, Protocol
 
+from entelia_std import decimals, runtime
 from entelia_std import protocol as P
-from entelia_std import runtime
 from entelia_std.tool import ToolService, ToolState
 
 from . import targets
@@ -42,7 +42,7 @@ def poster(stream: Any) -> Any:
 class ModelState(ToolState):
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
-    options: dict = {}  # e.g. maxTokens
+    options: dict = {}  # maxTokens, temperature (a backend without one refuses it)
 
 
 class Model(ToolService):
@@ -54,7 +54,8 @@ class Model(ToolService):
     OPS = {"infer": "invoke"}
     PARAMS = {"model": {"type": "string", "maxLength": 64}, "target": targets.TARGET_SCHEMA,
               "options": {"type": "object", "additionalProperties": False,
-                          "properties": {"maxTokens": {"type": "integer", "minimum": 1, "maximum": 200000}}}}
+                          "properties": {"maxTokens": {"type": "integer", "minimum": 1, "maximum": 200000},
+                                         "temperature": decimals.SCHEMA}}}
 
     def invoke(self, s: ModelState, job: dict) -> dict:
         req = job["req"]

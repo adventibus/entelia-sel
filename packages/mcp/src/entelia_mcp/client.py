@@ -20,10 +20,18 @@ import threading
 import time
 from typing import Any
 
+from entelia_std import decimals
+
 from .backend import Uncertain
 
 PROTOCOL = "2025-06-18"
 BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+
+def answers(m: Any, id_: int) -> bool:
+    """``m`` is the message that answers request ``id_`` (``1.0`` is ``1``)."""
+    v = m.get("id") if isinstance(m, dict) else None
+    return (decimals.normal(v) if decimals.is_number(v) else v) == id_
 
 
 class _Process:
@@ -153,7 +161,7 @@ class StdioClient:
 
     @staticmethod
     def _send(proc: subprocess.Popen, message: dict) -> None:
-        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.write(decimals.dumps(message) + "\n")
         proc.stdin.flush()
 
     def _call(self, proc: subprocess.Popen, id_: int, method: str, params: dict, deadline: float) -> dict:
@@ -170,9 +178,11 @@ class StdioClient:
             if not line:
                 return {"error": {"message": "the server closed", "lost": True}}
             try:
-                m = json.loads(line)
-            except ValueError:
+                m = decimals.loads(line, constants=True)
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if isinstance(m, dict) and m.get("id") == id_:
+            except ValueError as e:  # a message, but none we can read: perhaps the answer
+                return {"error": {"message": f"an unreadable message: {e}", "lost": True}}
+            if answers(m, id_):
                 return m
         return {"error": {"message": "no response", "lost": True}}

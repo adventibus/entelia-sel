@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import bounds, process, runtime
+from . import bounds, decimals, process, runtime
 from . import protocol as P
 from .jcs import jcs, sha256
 
@@ -84,17 +84,21 @@ def now_ms() -> int:
 
 
 def identity(*, ns: str, tool: str, end: Any, key: Any, op: str, target: Any, req: dict) -> dict:
-    return {"v": 1, "ns": ns, "tool": tool, "end": end, "key": key, "op": op, "target": target, "req": req}
+    """The identity is by value (programs.md §19): a number written otherwise (``0.5``, ``5e-1``) makes no
+    other call, so it can never be a way around "not repeated"."""
+    return decimals.normal({"v": 1, "ns": ns, "tool": tool, "end": end, "key": key, "op": op, "target": target, "req": req})
 
 
 def bounded(value: Any, keep: bool = True) -> dict:
     """``{digest, size}``, with ``body`` if it may be kept and is small enough. Whatever a service
-    answered can be recorded: a value with no canonical form (NaN, a driver's own type) is taken as its
-    text, and one that is not Unicode is kept by its digest alone."""
+    answered can be recorded, its numbers as they came: a value with no canonical form (NaN, a driver's
+    own type), or nested too deep to be carried, is taken as its text, and one that is not Unicode is
+    kept by its digest alone."""
     try:
+        value = {"text": bounds.as_text(value)} if decimals.deeper(value, bounds.DEPTH) else decimals.admit(value)
         text = jcs(value)
     except (TypeError, ValueError):
-        value = {"not_json": repr(value)}
+        value = {"text": bounds.as_text(value)}
         text = jcs(value)
     size = len(text.encode("utf-8", "surrogatepass"))
     return {"digest": sha256(value), "size": size,
@@ -624,6 +628,8 @@ class Call:
         token = _invoking.set(self.call_id)
         try:
             out = f()
+            if not P.is_answer(out):
+                raise TypeError(f"{self.identity['op']}: what was returned is no answer")
         except BaseException:
             self._end("failed", None, None)
             raise

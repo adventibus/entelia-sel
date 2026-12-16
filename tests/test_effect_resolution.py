@@ -143,6 +143,15 @@ def test_happened_is_a_statement_never_the_tools_answer(unsure):
     assert before[-1]["content"] == {"uncertain": harness.UNCERTAIN_NOTE}
 
 
+def test_the_models_note_has_plain_numbers(unsure):
+    sim, tool = unsure
+    sim.s.uncertain[0]["req"] = {"op": "run", "factor": {"$number": "0.50"}}
+    tool.check = {"allowed": True, "basis": "statement", "result": {"ok": {"scaled": {"$number": "1e400"}}}}
+    assert "ok" in ask(sim, 3, disposition="happened")
+    [note] = [e["text"] for e in sim.s.events if e.get("resolves")]
+    assert '"factor": 0.50' in note and '{"ok": {"scaled": 1e400}}' in note and "$number" not in note
+
+
 def test_the_agents_worker_lost_after_every_commit(unsure):
     """Every commit built twice, and the Agent known only from its committed data after each: one
     resolution, told with one ``resolution_id``."""

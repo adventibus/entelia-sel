@@ -10,7 +10,8 @@ Each violation is tagged ``[effects/<rule>]``:
   no row of that very request; a ``done`` one needs an attempt. From the services' logs: an
   execution whose ``call_id`` has no row, or no attempt;
 - ``identity``: a row's ``call_id`` is not the hash of its identity and the entry's request, or two
-  rows have one identity;
+  rows have one identity, or a row is of the entry's call with its numbers written otherwise (equal
+  numbers are one value: programs.md §19);
 - ``repeated``: a ``nonrepeatable`` call with a second attempt, or executed twice by its service; a
   ``deduplicated`` one attempted past its ``dedup_ttl_ms``; more executions than attempts; attempts
   after an ``uncertain`` was told;
@@ -58,7 +59,32 @@ def canonical(v: Any) -> str:
     return json.dumps(int(v) if isinstance(v, float) else v, ensure_ascii=False)
 
 
+def by_value(v: Any) -> Any:
+    """``v`` with equal numbers in one form (programs.md §19): an integer the codec holds, or
+    ``{"$number": "<digits>e<power>"}``, its digits without zeros at either end."""
+    if isinstance(v, list):
+        return [by_value(x) for x in v]
+    if not isinstance(v, dict):
+        return v
+    if list(v) != ["$number"]:
+        return {k: by_value(x) for k, x in v.items()}
+    digits, _, power = v["$number"].lower().partition("e")
+    whole, _, fraction = digits.partition(".")
+    n, e = int(whole + fraction), int(power or 0) - len(fraction)
+    while n and n % 10 == 0:
+        n, e = n // 10, e + 1
+    if n == 0:
+        return 0
+    if 0 <= e <= 20 and -(2**64) <= n * 10**e < 2**64:
+        return n * 10**e
+    return {"$number": f"{n}e{e}"}
+
+
 def digest(v: Any) -> str:
+    return hashlib.sha256(canonical(by_value(v)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def as_written(v: Any) -> str:
     return hashlib.sha256(canonical(v).encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -128,6 +154,9 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                     continue
                 seen.add(mark)
                 r = by_request.get((_where(cre, e["via"], e["key"]), digest(req)))
+                if r is None and any((_where(cre, e["via"], e["key"]), as_written(x)) in by_request for x in (e["req"], req)):
+                    fail("identity", f"J≤{j} {cre}: {e['key']} is reserved by how its numbers are written, not by value")
+                    continue
                 if r is None or e["st"] == "done" and not r["attempts"]:
                     if not d["pruned"] and _where(cre, e["via"], e["key"]) not in lost.values():
                         fail("unreserved", f"J≤{j} {cre}: {e['req']['op']} {e['key']} {e['st']}, never reserved")

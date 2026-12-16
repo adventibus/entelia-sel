@@ -21,13 +21,14 @@ from .registry import RegistryContract
 from .sandbox import SandboxContract
 from .session import SessionContract
 from .tools import ToolContract
+from .values import ValuesContract
 from .workspace import WorkspaceContract
 
 
 def checked(h: Sequence[Snapshot], records: Sequence[dict], allow: Callable[[str, str], bool]) -> tuple[list[str], Counter]:
     """``(violations, situations)`` of every contract."""
     contracts = [ToolContract(), CallerDiscipline(), WorkspaceContract(), RegistryContract(), AuthContract(allow),
-                 SandboxContract(), AgentContract(), SessionContract(), BoundsContract()]
+                 SandboxContract(), AgentContract(), SessionContract(), BoundsContract(), ValuesContract()]
     for c in commits(h, records):
         for k in contracts:
             k.step(c)

@@ -30,6 +30,10 @@ def engine(d) -> effects_admin.Engine:
 
 
 def command(d, *args: str) -> dict:
+    return json.loads(command_text(d, *args))
+
+
+def command_text(d, *args: str) -> str:
     """``entelia-effects`` as the operator runs it, on this deployment."""
     import subprocess
     import sys
@@ -37,7 +41,7 @@ def command(d, *args: str) -> dict:
                         "--engine", d.server.direct_url, "--admin-token", str(d.server.dir / "admin.token"),
                         "--worker-token", str(d.server.dir / "worker.token")], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
-    return json.loads(r.stdout)
+    return r.stdout
 
 
 def tools_worker(d) -> tuple[str, str]:
@@ -144,6 +148,33 @@ def test_cc_the_decision_survives_every_worker_and_reaches_the_ledger_once(deplo
     db = effects.connect(held.path)
     assert db.execute("SELECT count(*) FROM log WHERE kind = 'resolved'").fetchone() == (1,)
     assert len(runs(d)) == 1
+
+
+@pytest.mark.mcp("numbers")
+@pytest.mark.definition(lambda doc: None, {"model": "scaling"})
+def test_an_uncertain_call_with_a_fraction_is_shown_with_plain_numbers_and_resolved(deployment):
+    """The user and the operator read the number as it was sent; the Model asking again does not make the
+    call again; once resolved it may."""
+    d = deployment
+    sid = d.session(ALICE)
+    opened(d, sid, "c1")
+    log = d.dir / "numbers.log"
+    (d.dir / "mcp-hold").write_text("")
+    d.post(ALICE, sid, "m1", {"op": "message", "conversation": "c1", "text": 'scale {"factor": 0.25} then {"factor": 0.25}'})
+    until(lambda: log.exists(), what="the call is under way")
+    for name in list(d.workers):
+        d.kill_worker(name)
+    (d.dir / "mcp-hold").unlink()
+    d.start_pools(generation=2)
+    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["uncertain"]
+    assert len(log.read_text().splitlines()) == 1
+    for text in (d.gateway_text(ALICE, f"/v1/sessions/{sid}/effects"), command_text(d, "effects")):
+        assert '"factor": 0.25' in text and "$number" not in text and u["call_id"] in text, text
+    said = resolve(d, sid, "r1", u["call_id"], "happened")["ok"]["resolution"]
+    until(lambda: ledger(d).row(u["call_id"])["resolution"] == said, what="the ledger has it")
+    assert listed(d, sid)["unresolved"] == []
+    assert "ok" in post(d, sid, "m2", op="message", conversation="c1", text='scale {"factor": 0.25}')
+    assert len(log.read_text().splitlines()) == 2
 
 
 def prefix_where(d, what) -> int:

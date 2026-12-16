@@ -402,7 +402,7 @@ def effects_world() -> tuple[dict, list, dict]:
     end = ref(5, "+")
 
     def row(key, argv, st, intents, **more):
-        req = {"op": "run", "argv": argv}
+        req = {"op": "run", "argv": argv, "factor": {"$number": "0.50"}}
         i = {"v": 1, "ns": "n", "tool": "t", "end": end, "key": key, "op": "run", "target": {"runtime": "r"}}
         cid = ledger_checks.digest({**i, "req": req})
         return {"call_id": cid, "identity": i, "req": {"digest": ledger_checks.digest(req)}, "class": "nonrepeatable",
@@ -431,6 +431,20 @@ def effects_found(dump, h, outcomes, executed=()) -> set[str]:
 def test_the_effect_rules_hold_on_a_sound_ledger():
     dump, h, outcomes = effects_world()
     assert effects_found(dump, h, outcomes, list(dump["rows"])) == set()
+
+
+def test_the_ledgers_calls_are_compared_by_value():
+    """The checker's own reading of equal numbers: each is the call of ``0.50``, and no other is."""
+    for text, same in (("0.5", True), ("5e-1", True), ("500E-3", True), ("0.05e+1", True), ("0.51", False), ("-0.5", False), ("5", False)):
+        dump, h, outcomes = effects_world()
+        h[0].of("std.sandbox")["t"]["record"][1]["req"]["factor"] = {"$number": text}
+        assert effects_found(dump, h, outcomes) == (set() if same else {"unreserved"}), text
+    from entelia_conformance.effects import by_value
+    from entelia_std import decimals
+    for text in ("0", "-0", "0.0e7", "1.0", "10e-1", "-1.50e1", "18446744073709551615.0", "18446744073709551616", "-18446744073709551616.0",
+                 "1e20", "1e19", "2e19", "1e400", "-0.000120", "123456789012345678901234567890.5"):
+        assert by_value({"a": [{"$number": text}]}) == decimals.normal({"a": [{"$number": text}]}), text
+    assert by_value({"$$number": "0.50"}) == {"$$number": "0.50"}
 
 
 def effects_mutations() -> list:
@@ -480,12 +494,20 @@ def effects_mutations() -> list:
 
     def another_request(d, h, o):
         h[0].of("std.sandbox")["t"]["record"][1]["call_id"] = rows(d)[0]["call_id"]
+
+    def identified_by_how_it_is_written(d, h, o):  # 0.50 and 5e-1 would be two calls
+        from entelia_conformance.effects import as_written
+        r, e = rows(d)[1], h[0].of("std.sandbox")["t"]["record"][1]
+        del d["rows"][r["call_id"]]
+        e["call_id"] = r["call_id"] = as_written({**r["identity"], "req": e["req"]})
+        r["req"]["digest"] = as_written(e["req"])
+        d["rows"][r["call_id"]] = r
     return [(f, tag) for tag, fs in {
         "unreserved": (no_reservation, executed_unreserved, reserved_never_attempted),
         "repeated": (second_attempt, second_execution, late_resend),
         "unauthorized-resolution": (not_the_agents, nobody_asked, asked_by_a_stranger, decided_by_the_ledger, without_evidence),
         "unfounded-abandoned": (abandoned_from_a_missing_record, abandoned_beyond_retention),
-        "identity": (another_request,)}.items() for f in fs]
+        "identity": (another_request, identified_by_how_it_is_written)}.items() for f in fs]
 
 
 @pytest.mark.parametrize("mutate, tag", effects_mutations(), ids=lambda x: getattr(x, "__name__", x))

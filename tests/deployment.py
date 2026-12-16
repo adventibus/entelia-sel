@@ -39,7 +39,7 @@ from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
 from entelia_session.client import SessionClient  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
-from entelia_std import effects, effects_admin  # noqa: E402
+from entelia_std import decimals, effects, effects_admin  # noqa: E402
 from entelia_std.protocol import state_of  # noqa: E402
 
 DEFINITIONS = HERE.parent / "definitions"
@@ -267,6 +267,10 @@ class Deployment:
         r = _CLIENT.request(method, self.gateway_url + path, json=body or {}, timeout=60,
                             headers={"Authorization": f"Bearer {token}"})
         return r.status_code, r.json()
+
+    def gateway_text(self, token: str, path: str) -> str:
+        """A GET's answer as the text it is (a number as it is written)."""
+        return _CLIENT.get(self.gateway_url + path, headers={"Authorization": f"Bearer {token}"}).text
 
     def session(self, token: str) -> str:
         status, body = self.call("POST", "/v1/sessions", token)
@@ -502,6 +506,8 @@ def deployment(request, start_server, tmp_path: Path):
     mcp_tools: dict = {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
     mcp_proc, oauth, procs, dep_dex = None, {}, [], None
     gateway_port = _free_port()  # known before the Workers' configuration: the OAuth redirect names it
+    if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] == "numbers":
+        mcp_tools = {"command": [sys.executable, str(HERE / "number_mcp_server.py"), str(d)]}
     if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] in ("http", "oauth"):
         import socket
         with socket.socket() as sock:
@@ -585,7 +591,7 @@ def deployment(request, start_server, tmp_path: Path):
 
     def submit(alias: str, body: dict, generation: int | None = None) -> int:
         """The gateway's submit, recording each input to a ``U`` for the checker (§7 evidence)."""
-        raw = base64.b64encode(json.dumps(body).encode()).decode()
+        raw = base64.b64encode(decimals.dumps(body).encode()).decode()
         r = gw.http.post(f"/v1/external/{alias}/inputs",
                          json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
                          headers={"Authorization": f"Bearer {gw.alias_token(alias)}"})

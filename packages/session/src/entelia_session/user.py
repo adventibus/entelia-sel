@@ -31,7 +31,7 @@ from entelia import (
     transition,
 )
 from entelia.initialization import InitError
-from entelia_std import authz, bounds, runtime, stream
+from entelia_std import authz, bounds, decimals, runtime, stream
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
 from entelia_std.fragments import Caller, Environment, Invalid, Server
@@ -39,11 +39,11 @@ from entelia_std.fragments import Caller, Environment, Invalid, Server
 from . import lanes as L
 
 
-UNCOMPARED = ("assertion", "key", "generation")  # R3: "equal" compares every other field
+UNCOMPARED = ("assertion", "key", "generation")  # R3: "equal" compares every other field (numbers by value)
 
 
 def digest(req: dict) -> str:
-    return hashlib.sha256(json.dumps({k: v for k, v in req.items() if k not in UNCOMPARED},
+    return hashlib.sha256(json.dumps(decimals.normal({k: v for k, v in req.items() if k not in UNCOMPARED}),
                                      sort_keys=True).encode()).hexdigest()
 
 
@@ -358,7 +358,15 @@ def note_uncertain(s: Any, r: dict, room: int, out: Any) -> None:
 
 
 SETTINGS_MAX = 4096  # characters of a user's settings file
-JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}
+
+
+def is_json_type(v: Any, type_: Any) -> bool:
+    """``v`` is of the JSON type a target's ``overrides`` name."""
+    if type_ == "object":
+        return decimals.is_object(v)
+    if type_ in ("integer", "number"):
+        return isinstance(v, int) and not isinstance(v, bool) or type_ == "number" and decimals.is_number(v)
+    return isinstance(v, {"array": list, "string": str, "boolean": bool}.get(type_, ()))
 
 
 def user_settings(target: dict, out: Any) -> dict:
@@ -369,12 +377,11 @@ def user_settings(target: dict, out: Any) -> dict:
     if not isinstance(text, str) or len(text) > SETTINGS_MAX:
         return {}
     try:
-        doc = json.loads(text)
+        doc = decimals.loads(text)
     except ValueError:
         return {}
     allowed = target.get("overrides") or {}
-    return {k: v for k, v in doc.items() if k in allowed and isinstance(v, JSON_TYPES.get(allowed[k].get("type"), ()))
-            and not (allowed[k].get("type") in ("integer", "number") and isinstance(v, bool)) and bounds.representable(v)} \
+    return {k: v for k, v in doc.items() if k in allowed and is_json_type(v, allowed[k].get("type")) and bounds.representable(v)} \
         if isinstance(doc, dict) else {}
 
 
