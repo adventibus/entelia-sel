@@ -160,19 +160,16 @@ def _finds(rule: str, problems: list[str]) -> bool:
     return any(p.startswith(f"[ingress/{rule}]") for p in problems)
 
 
-@ACK
 def test_the_checker_finds_a_retirement_without_a_recorded_acknowledgement():
     assert _finds("entry-removed", _ingress(_user({"k0": _r(0), "k1": _r(1)}), _user({}, watermark=2)))
 
 
-@SEL02
 def test_the_checker_finds_two_entries_for_one_seq():
     before = _user({"a": _r(3, status="accepted")})
     after = _user({"a": _r(3, status="accepted"), "b": {**_r(3, status="accepted"), "digest": "other"}})
     assert _finds("placement", _ingress(before, after))
 
 
-@SEL02
 def test_the_checker_finds_an_unsequenced_entry():
     assert _finds("placement", _ingress(_user({}), _user({"k": _r(None, status="accepted")})))
 

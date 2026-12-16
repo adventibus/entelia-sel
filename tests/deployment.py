@@ -82,6 +82,7 @@ class Deployment:
     inference: dict = field(default_factory=dict)  # the fake inference servers' requests, by service
     pools: dict = field(default_factory=lambda: dict(POOLS))  # pool → the packages its Workers host
     envs: Path | None = None  # @pytest.mark.artifacts: one environment per package (scripts/artifacts.py)
+    taken: Any = None  # the input evidence of request-identity.md §7 (``checks.evidence``), once recorded
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
@@ -215,7 +216,7 @@ class Deployment:
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
-        return checks.all_checks(h, policy.allow, records)  # records past J≤len(h)-1 are never read
+        return checks.all_checks(h, policy.allow, records, self.taken)  # records past J≤len(h)-1 are never read
 
     # ---- the user's side: the gateway -----------------------------------------------------------
 
