@@ -75,17 +75,22 @@ class World:
         self.save()
 
     # -- what the asker and the user do (outside the programs) --
-    def ask(self, question: str = "ok?", responders: list | None = None) -> int:
+    def ask(self, question: str = "ok?", responders: list | None = None, observers: list | None = None) -> int:
         k = self.next_key
         self.next_key += 1
-        only = {} if responders is None else {"responders": responders}
+        only = {k: v for k, v in (("responders", responders), ("observers", observers)) if v is not None}
         self.put(self.asker, P.Call(k, {"op": "ask", "question": question, **only}))
         return k
 
     def put(self, end: Endpoint, m: P.StdMessage) -> None:
-        """``m`` written on ``end`` (held outside the programs): incoming at its dual."""
+        """``m`` written on ``end`` (held outside the programs) in a commit of its writer's: incoming
+        at its dual."""
         self.inc[end.dual] = self.inc[end.dual] + m.payload()
         self.dirty.add(self.own[end.dual])
+        if self.keep_history:
+            self.records.append({"actor": self.own[end], "steps": [{"op": "write", "ep": P.ref(end), "value": m.payload().to_json()}]})
+            self.history.append(self.snapshot())
+            self.save()
 
     def submit(self, *bodies: bytes) -> None:
         self.inputs += bodies
@@ -192,7 +197,9 @@ class World:
         return s
 
     def violations(self, settled: int = checks.SETTLED_PROMPTS) -> list[str]:
-        return checks.interaction(self.history, self.records, settled)
+        allow = lambda u, q: q in ALLOW.get(u, ())  # noqa: E731
+        return checks.interaction(self.history, self.records, settled) + checks.tool_records(self.history) \
+            + checks.ingress(self.history, allow)
 
     # -- reading --
     @property
@@ -221,6 +228,11 @@ class World:
 
     def by_seq(self, seq: int) -> dict:
         return self.u.requests[str(seq)]
+
+    def seen(self, seq: int, who: str = "alice") -> dict:
+        """What the User API shows ``who`` of request ``seq`` (``status``, ``result``, ``observation``)."""
+        from entelia_session.gateway import request_view
+        return request_view(self.snapshot().states["U"][1], str(seq), who)
 
 
 def world(*delegate: str) -> World:
@@ -298,19 +310,38 @@ def test_i03_approve_and_refuse_at_once_have_one_resolution():
     w.settle()
     assert len(w.written(P.Respond)) == 1  # the first in U's input order
     one = P.ok({"answer": "yes", "by": "alice"})
-    assert w.by_seq(1024)["out"] == one and w.by_seq(2048)["out"] == one
+    assert w.by_seq(1024)["status"] == "done" and w.by_seq(1024)["out"] == one
+    # bob's was never dispatched: it has no result, and stays accepted (I0); what it sees is apart
+    assert w.by_seq(2048)["status"] == "accepted" and w.by_seq(2048)["out"] is None
+    assert w.seen(2048, "bob") == {"status": "accepted", "observation": {
+        "status": "already_resolved", "resolution": {"answer": "yes", "by": "alice"}}}
+    assert w.seen(1024) == {"status": "done", "result": one}
     assert [r.out for r in w.replies()] == [one]
     assert w.violations() == []
 
 
-def test_i03_a_later_response_is_answered_with_the_resolution_at_intake():
+def test_i03_a_later_response_is_never_dispatched_and_observes_the_resolution():
     w = asked()
     w.submit(req("respond", lane=CTRL, seq=1024, key="a", prompt=pid_of(w), answer="yes"))
     w.settle()
     w.submit(req("respond", lane=CTRL, seq=1025, key="b", prompt=pid_of(w), answer="no"))
     w.settle()
-    assert w.by_seq(1025)["out"] == P.ok({"answer": "yes", "by": "alice"}) and len(w.written(P.Respond)) == 1
+    assert w.by_seq(1025)["status"] == "accepted" and w.by_seq(1025)["out"] is None
+    assert w.seen(1025)["observation"] == {"status": "already_resolved", "resolution": {"answer": "yes", "by": "alice"}}
+    assert len(w.written(P.Respond)) == 1
     assert w.violations() == []
+    w.submit(req("release", lane=CTRL, below=1026))  # I0: the acknowledgement retires an accepted entry
+    w.settle()
+    assert not {"1024", "1025"} & set(w.u.requests) and w.violations() == []
+
+
+def test_a_response_to_a_pending_prompt_is_not_released():
+    w = asked()
+    w.submit(req("respond", lane=CTRL, seq=1024, key="a", prompt=pid_of(w), answer="yes"))
+    w.settle("U")
+    w.submit(req("release", lane=CTRL, below=1025))
+    w.settle("U")
+    assert w.by_seq(1024)["status"] == "dispatched" and w.u.refused >= 1 and w.violations() == []
 
 
 def test_i04_an_unauthorized_response_changes_nothing_and_writes_nothing():
@@ -389,19 +420,30 @@ def test_i06_the_service_ending_withdraws_its_pending_prompt():
     assert w.prompt()["status"] == "withdrawn"
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
-    assert w.by_seq(1024)["out"] == P.refused("withdrawn") and w.written(P.Respond) == []
+    assert w.by_seq(1024)["status"] == "accepted" and w.by_seq(1024)["out"] is None
+    assert w.seen(1024) == {"status": "accepted", "observation": {"status": "withdrawn"}}
+    assert w.written(P.Respond) == []
     assert w.violations() == []
 
 
-def test_i06_a_dispatched_response_is_refused_when_the_prompt_is_withdrawn():
+def test_i06_a_dispatched_response_has_no_result_when_the_prompt_is_withdrawn():
     """The service gave ι back before reading the response U had written: U reads its own
-    ``Respond`` back, withdraws the prompt and refuses the response; nothing was resolved."""
+    ``Respond`` back and withdraws the prompt. The response was dispatched and nobody replied to it:
+    it stays ``dispatched`` with no result, and observes the withdrawal."""
     w = asked()
-    w.put(w.ui.parent.dual, P.Stop())
-    w.settle("UI")  # ended: its end of ι is U's now
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle("U")
-    assert w.by_seq(1024)["out"] == P.refused("withdrawn") and w.prompt()["status"] == "withdrawn"
+    iota = P.ep(w.prompt()["iota"])
+    w.own[iota.dual] = "U"  # the service handed its end over, the Respond unread on it
+    w.dirty.add("U")
+    w.history[-1] = w.snapshot()
+    w.settle("U")
+    assert w.prompt()["status"] == "withdrawn"
+    assert w.by_seq(1024)["status"] == "dispatched" and w.by_seq(1024)["out"] is None
+    assert w.seen(1024) == {"status": "dispatched", "observation": {"status": "withdrawn"}}
+    w.submit(req("release", lane=CTRL, below=1025))
+    w.settle("U")
+    assert "1024" not in w.u.requests
     assert w.violations() == []
 
 
@@ -591,7 +633,9 @@ def test_i13_the_asker_withdraws_its_prompt():
     w.settle()
     assert [r.out for r in w.replies()] == [P.UNCERTAIN]  # T3: the intent is kept
     assert w.ui.record[0]["st"] == "intent"
-    assert w.prompt()["status"] == "withdrawn" and w.by_seq(1024)["out"] == P.refused("withdrawn")
+    assert w.prompt()["status"] == "withdrawn"
+    assert w.by_seq(1024)["status"] == "dispatched" and w.by_seq(1024)["out"] is None
+    assert w.seen(1024) == {"status": "dispatched", "observation": {"status": "withdrawn"}}
     assert w.violations() == []
 
 
@@ -648,6 +692,121 @@ def test_i14_closing_iota_removes_no_entry_and_no_identity():
     assert w.violations(settled=1) == []
 
 
+# ---- what a message is about (SEL10 ``response μ``, SEL7.3 ``reply μ``) -----------------------------
+
+def test_a_response_and_its_resolution_name_the_question_and_the_request():
+    w = asked()
+    iota = w.prompt()["iota"]["chan"]
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    assert [(m.iota, m.request, m.principal, m.answer) for m in w.written(P.Respond)] == [(iota, 1024, "alice", "yes")]
+    assert [(m.iota, m.request, m.by, m.answer) for m in w.written(P.Resolved)] == [(iota, 1024, "alice", "yes")]
+
+
+def test_the_service_refuses_a_response_naming_another_question():
+    w = asked()
+    w.ask("other?")
+    w.settle()
+    one, two = (p["iota"] for p in w.u.prompts)
+    before = copy.deepcopy(w.ui.record)
+    w.put(P.ep(one), P.Respond(iota=two["chan"], request=1, answer="yes", principal="alice"))
+    w.settle("UI")
+    assert w.ui.record == before and w.ui.notices == [] and w.written(P.Resolved) == [] and w.ui.strays == 1
+
+
+def test_u_refuses_a_resolution_naming_another_question():
+    w = asked()
+    w.ask("other?")
+    w.settle()
+    one, two = (p["iota"] for p in w.u.prompts)
+    w.put(P.ep(one).dual, P.Resolved(iota=two["chan"], request=1, answer="yes", by="alice"))
+    w.settle("U")
+    assert [p["status"] for p in w.u.prompts] == ["pending", "pending"] and w.u.strays == 1
+
+
+# ---- announced before removed (Announced; T0 allows the removal, it does not hurry it) --------------
+
+BESIDE = {  # what may share the release's commit, each taking that commit's transition
+    "nothing": lambda w: None,
+    "an unknown op": lambda w: w.put(w.asker, P.Call(90, {"op": "nope"})),
+    "a released key": lambda w: w.put(w.asker, P.Call(1, {"op": "ask", "question": "again?"})),
+    "a new ask": lambda w: w.put(w.asker, P.Call(91, {"op": "ask", "question": "new?"})),
+}
+
+
+@pytest.mark.parametrize("beside", BESIDE)
+def test_a_released_result_is_announced_before_it_is_removed(beside):
+    w = resolved_not_delivered()
+    w.put(w.asker, P.Release(10))
+    BESIDE[beside](w)
+    w.settle()
+    assert [(m.answer, m.by) for m in w.written(P.Resolved)] == [("yes", "alice")]
+    told = next(i for i, r in enumerate(w.records) if any(isinstance(m, P.Resolved) for _, m in checks.written(r)))
+    iota = w.u.prompts[0]["iota"]["chan"]
+    held = [e for s in w.history[told:told + 2] for e in s.states["UI"][1]["record"]
+            if e["iota"]["chan"] == iota and e["st"] == "done"]
+    assert held, "the resolution was told when neither the view nor the final state recorded it"
+    assert all(e["st"] == "intent" for e in w.ui.record)  # the release was honoured, not ignored
+    assert w.violations() == []
+
+
+def test_a_release_read_before_the_response_still_removes_the_result():
+    """The asker releases its key while the question is pending (T0 keeps the intent); once it is
+    resolved and told, the result is below ``low`` and goes."""
+    w = asked()
+    w.put(w.asker, P.Release(10))
+    w.settle()
+    assert [e["st"] for e in w.ui.record] == ["intent"]
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    assert w.ui.record == [] and [r.out for r in w.replies()] == [P.ok({"answer": "yes", "by": "alice"})]
+    assert w.prompt()["status"] == "resolved" and w.violations() == []
+
+
+# ---- the question says who may answer and who may observe (mayRespond, mayObserve) ------------------
+
+def test_the_service_itself_refuses_a_responder_the_question_excludes():
+    w = world("bob")
+    w.ask(responders=["bob"])
+    w.settle()
+    iota = w.prompt()["iota"]
+    before = copy.deepcopy(w.ui.record)
+    w.put(P.ep(iota), P.Respond(iota=iota["chan"], request=7, answer="yes", principal="alice"))  # past U's check
+    w.settle("UI")
+    assert w.ui.record == before and w.replies() == [] and w.written(P.Resolved) == []
+    [no] = w.written(P.NotAdmitted)
+    assert (no.iota, no.request, no.why) == (iota["chan"], 7, "not_responder")  # and nothing more
+    w.settle()
+    w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    assert w.by_seq(2048)["out"] == P.ok({"answer": "yes", "by": "bob"})  # the question still open to bob
+
+
+def test_a_question_is_shown_only_to_its_observers():
+    from entelia_session.gateway import visible_prompt
+    w = world("bob")
+    w.ask(responders=["alice", "bob"], observers=["bob"])
+    w.settle()
+    p = w.prompt()
+    assert visible_prompt(p, "bob") and not visible_prompt(p, "alice") and not visible_prompt(p, "carol")
+    w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="secret"))
+    w.settle()
+    w.submit(req("respond", lane=CTRL, seq=1024, key="a", prompt=pid_of(w), answer="mine"))
+    w.settle()
+    assert w.seen(1024) == {"status": "accepted", "observation": {"status": "already_resolved"}}  # no resolution
+    assert "secret" not in json.dumps(w.seen(2048, "alice"))  # the principal sees the status, not the answer
+    assert w.seen(2048, "bob")["result"] == P.ok({"answer": "secret", "by": "bob"})
+    assert w.violations() == []
+
+
+def test_the_observers_default_to_the_responders_rule():
+    from entelia_session.gateway import visible_prompt
+    w = world("bob")
+    w.ask(responders=["bob"])
+    w.settle()
+    assert visible_prompt(w.prompt(), "bob") and not visible_prompt(w.prompt(), "alice")
+
+
 # ---- I-11: the checker's mutations ------------------------------------------------------------------
 #
 # Each starts from a run the checker passes and changes one thing the proposal forbids; the
@@ -691,9 +850,40 @@ def _status(s) -> str | None:
 
 
 def _mutated(w: World, change) -> list[str]:
+    """What the checker reports of ``w``'s history after ``change``. Not vacuous: the checker passes
+    the history as it was, and ``change`` changed it."""
+    assert checks.interaction(w.history, w.records) == []
     h, rec = copy.deepcopy(w.history), copy.deepcopy(w.records)
     change(h, rec)
+    assert [x.states for x in h] != [x.states for x in w.history] or rec != w.records, "the mutation changed nothing"
     return checks.interaction(h, rec)
+
+
+def _edit(rec, op: str, cls, fn) -> int:
+    """Every ``cls`` message the ``op`` steps of one commit's record carry becomes ``fn(m)`` (None: it
+    goes); the number changed. Payloads are decoded, never searched as text."""
+    n = 0
+    for st in rec["steps"]:
+        if st["op"] != op:
+            continue
+        out = Payload()
+        for raw, k in Payload.from_json(st["value"]).items():
+            m = cls.from_bytes(raw)
+            hit = type(m) is cls
+            new = fn(m) if hit else None
+            n += k if hit else 0
+            for _ in range(k):
+                out = out + (new.payload() if hit and new is not None else Payload() if hit else Payload({raw: 1}))
+        st["value"] = out.to_json()
+    return n
+
+
+def _edit_all(recs, op: str, cls, fn) -> None:
+    assert sum(_edit(r, op, cls, fn) for r in recs), f"no {cls.__name__} to change"
+
+
+def _with(m, **x):
+    return type(m)(**{**{f: getattr(m, f) for f in type(m).__annotations__}, **x})
 
 
 def _tags(problems: list[str]) -> set[str]:
@@ -739,17 +929,7 @@ def test_i11_respond_done_with_another_answer():
     def change(h, rec):
         for s in h[i:]:
             _u_of(s)["requests"]["2048"]["out"] = P.ok({"answer": "other", "by": "bob"})
-    assert _tags(_mutated(w, change)) == {"respond"}
-
-
-def test_i11_withdrawn_a_response_left_dispatched():
-    w = _run_withdrawn()
-    i = _where(w, lambda s: _status(s) == "withdrawn")
-
-    def change(h, rec):
-        for s in h[i:]:
-            _u_of(s)["requests"]["1024"].update(status="dispatched", out=None)
-    assert _tags(_mutated(w, change)) == {"withdrawn"}
+    assert _tags(_mutated(w, change)) == {"result"}
 
 
 def test_i11_withdrawn_a_response_answered_ok():
@@ -758,8 +938,8 @@ def test_i11_withdrawn_a_response_answered_ok():
 
     def change(h, rec):
         for s in h[i:]:
-            _u_of(s)["requests"]["1024"]["out"] = P.ok({"answer": "yes", "by": "alice"})
-    assert "withdrawn" in _tags(_mutated(w, change))
+            _u_of(s)["requests"]["1024"].update(status="done", out=P.refused("withdrawn"))
+    assert _tags(_mutated(w, change)) == {"result", "withdrawn"}
 
 
 def test_i11_responder_a_response_by_someone_outside_a():
@@ -793,18 +973,13 @@ def test_i11_service_a_resolution_dropped_before_delivery():
         while j < len(h) and _ui_of(h[j]).get("notices"):
             _ui_of(h[j])["notices"] = []
             j += 1
-        for r in rec[j - 1:]:
-            r["steps"] = [st for st in r["steps"] if not (st["op"] == "write" and "resolved" in json.dumps(st))]
+        _edit_all(rec, "write", P.Resolved, lambda m: None)
     assert "service" in _tags(_mutated(w, change))
 
 
-def test_i11_service_resolved_without_reading_a_response():
+def test_i11_admitted_resolved_without_reading_a_response():
     w = _run_resolved()
-    i = _where(w, lambda s: _ui_of(s)["record"] and _ui_of(s)["record"][0]["st"] == "done")
-
-    def change(h, rec):
-        rec[i - 1]["steps"] = [st for st in rec[i - 1]["steps"] if st["op"] != "read" or "init" in json.dumps(st["ep"])]
-    assert "service" in _tags(_mutated(w, change))
+    assert "admitted" in _tags(_mutated(w, lambda h, rec: _edit_all(rec, "read", P.Respond, lambda m: None)))
 
 
 def test_i11_reclaim_a_pending_prompt_dropped():
@@ -846,11 +1021,259 @@ def test_i11_reclaim_a_removed_identity_recorded_again():
     assert w.violations(settled=1) == []
     gone = _ui_of(w.history[_where(w, lambda s: len(_ui_of(s)["ids"]) == 2)])["ids"][0]
 
-    h, rec = copy.deepcopy(w.history), copy.deepcopy(w.records)
+    h, rec = copy.deepcopy(w.history), copy.deepcopy(w.records)  # (it passed above, at this limit)
     h.append(copy.deepcopy(h[-1]))
+    assert gone not in _ui_of(h[-1])["ids"]
     _ui_of(h[-1])["ids"].append(gone)
     rec.append({"actor": "UI", "steps": []})
     assert _tags(checks.interaction(h, rec, 1)) == {"reclaim"}
+
+
+# What a message is about, what a result is, and who the service admits (Formal v0.1.2).
+
+OTHER = {"init": 77}
+
+
+@pytest.mark.parametrize("cls", [P.Respond, P.Resolved])
+def test_i11_message_naming_another_question(cls):
+    w = _run_resolved()
+    assert "message" in _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", cls, lambda m: _with(m, iota=OTHER))))
+
+
+def test_i11_mirror_a_resolution_read_that_names_another_question():
+    w = _run_resolved()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "read", P.Resolved, lambda m: _with(m, iota=OTHER))))
+    assert got == {"mirror", "result"}
+
+
+def test_i11_result_a_reply_to_another_request():
+    w = _run_resolved()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "read", P.Resolved, lambda m: _with(m, request=7))))
+    assert got == {"result"}
+
+
+def _run_two_responses() -> World:
+    """alice's response resolves; bob's was accepted in the same commit and never dispatched."""
+    w = asked("bob")
+    w.submit(req("respond", lane=CTRL, seq=1024, key="a", prompt=pid_of(w), answer="yes"),
+             req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="no"))
+    w.settle()
+    assert w.violations() == []
+    return w
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_i11_result_an_undispatched_response_given_the_resolution(own):
+    """What U did before Formal v0.1.2: bob's response done with alice's answer; and the same
+    passed off as U's own answer."""
+    w = _run_two_responses()
+    i = _where(w, lambda s: _status(s) == "resolved")
+
+    def change(h, rec):
+        for s in h[i:]:
+            _u_of(s)["requests"]["2048"].update(status="done", out=P.ok({"answer": "yes", "by": "alice"}), own=own)
+    assert _tags(_mutated(w, change)) == {"result"}
+
+
+def test_i11_result_an_answer_of_us_own_not_marked():
+    w = world("bob")
+    i = _where(w, lambda s: "0" in _u_of(s)["requests"])
+    assert _u_of(w.history[i])["requests"]["0"]["own"] is True  # the delegation: U's own decision
+
+    def change(h, rec):
+        for s in h[i:]:
+            del _u_of(s)["requests"]["0"]["own"]
+    assert _tags(_mutated(w, change)) == {"result"}
+
+
+def test_i11_result_a_refusal_u_has_no_say_in():
+    w = world("bob")
+    i = _where(w, lambda s: "0" in _u_of(s)["requests"])
+
+    def change(h, rec):
+        for s in h[i:]:
+            _u_of(s)["requests"]["0"]["out"] = P.refused("the agent said no")
+    assert _tags(_mutated(w, change)) == {"result"}
+
+
+def _relayed() -> tuple[list, list]:
+    """A message relayed to a conversation's Agent and answered, as U commits it (states and records
+    made by hand: the world has no Agent): request 0 accepted, dispatched as call 5, done."""
+    end, call = Endpoint(Init(9), "+"), {"key": 5, "req": {"op": "message", "text": "x"}, "purpose": "conv", "request": "0"}
+    out = P.ok({"text": "hello"})
+    base = {"principal": "alice", "requests": {}, "calls": [], "prompts": []}
+    r = {"op": "message", "by": "alice", "seq": 0, "text": "x"}
+    states = [base, {**base, "requests": {"0": {**r, "status": "accepted", "out": None}}},
+              {**base, "requests": {"0": {**r, "status": "dispatched", "out": None}}, "calls": [{"via": P.ref(end), **call}]},
+              {**base, "requests": {"0": {**r, "status": "done", "out": out}}}]
+    h = []
+    for x in states:
+        s = checks.Snapshot({"executors": {}, "channels": {}})
+        s.states, s.channels = {"U": ("std.session", copy.deepcopy(x))}, {}
+        h.append(s)
+    reply = P.Reply(5, call["req"], out).payload().to_json()
+    records = [{"actor": "U", "steps": []}, {"actor": "U", "steps": []},
+               {"actor": "U", "steps": [{"op": "read", "ep": P.ref(end), "value": reply}]}]
+    return h, records
+
+
+@pytest.mark.parametrize("change", ["no reply", "another call's reply", "another result", "never dispatched"])
+def test_i11_result_of_another_operation(change):
+    h, rec = _relayed()
+    assert checks.interaction(h, rec) == []
+    if change == "no reply":
+        assert _edit(rec[2], "read", P.Reply, lambda m: None) == 1
+    elif change == "another call's reply":
+        assert _edit(rec[2], "read", P.Reply, lambda m: _with(m, key=6)) == 1
+    elif change == "another result":
+        h[3].states["U"][1]["requests"]["0"]["out"] = P.ok({"text": "other"})
+    else:
+        h[2] = copy.deepcopy(h[1])
+    assert _tags(checks.interaction(h, rec)) == {"result"}
+
+
+def test_i11_announced_the_result_removed_before_it_is_told():
+    """What the Tool did before: a release took the ``done`` entry while its notice was queued."""
+    w = resolved_not_delivered()
+    w.put(w.asker, P.Release(10))
+    w.put(w.asker, P.Call(90, {"op": "nope"}))
+    w.settle()
+    i = _where(w, lambda s: _ui_of(s).get("low"))  # the release read: from here T0 lets the entry go
+    j = next(n for n, r in enumerate(w.records) if any(isinstance(m, P.Resolved) for _, m in checks.written(r)))
+    iota = w.prompt()["iota"]["chan"]
+
+    def change(h, rec):
+        # as if the release had been read, and the entry removed, in the commit before the telling
+        steps = [st for st in rec[i - 1]["steps"] if st["op"] == "read"]
+        if i > j:
+            rec[j - 1]["steps"] += steps
+        for s in h[j:]:
+            _ui_of(s)["record"] = [e for e in _ui_of(s)["record"] if e["iota"]["chan"] != iota]
+    assert "announced" in _tags(_mutated(w, change))
+
+
+def test_i11_announced_and_admitted_on_programs_that_break_them(monkeypatch):
+    """The same rules against running programs: a Tool that removes a released result at once, and a
+    service that leaves ``mayRespond`` to ``U``."""
+    from entelia_std import tool
+    with monkeypatch.context() as broken:
+        broken.setattr(tool, "untold", lambda s, e: False)
+        w = resolved_not_delivered()
+        w.put(w.asker, P.Release(10))
+        w.put(w.asker, P.Call(90, {"op": "nope"}))
+        w.settle()
+        assert "announced" in _tags(checks.interaction(w.history, w.records))
+    w = world("bob")
+    w.ask(responders=["bob"])
+    w.settle()
+    iota = w.prompt()["iota"]
+    with monkeypatch.context() as broken:
+        broken.setattr(P, "may_respond", lambda q, u: True)
+        w.put(P.ep(iota), P.Respond(iota=iota["chan"], request=7, answer="yes", principal="alice"))
+        w.settle("UI")
+    assert "admitted" in _tags(checks.interaction(w.history, w.records))
+
+
+def test_i11_announced_a_result_told_to_the_asker_that_is_not_recorded():
+    w = _run_resolved()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", P.Reply, lambda m: _with(m, out=P.ok({"answer": "x", "by": "bob"})))))
+    assert got == {"announced"}
+
+
+def test_i11_announced_a_prompt_that_is_not_the_question():
+    w = asked()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", P.Prompt, lambda m: _with(m, question="other?"))))
+    assert got == {"announced"}
+
+
+def test_i11_mirror_a_question_recorded_that_was_not_read():
+    w = asked()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "read", P.Prompt, lambda m: None)))
+    assert got == {"mirror"}
+
+
+def test_i11_responder_the_questions_observers_not_recorded():
+    w = world("bob")
+    w.ask(observers=["bob"])
+    w.settle()
+    i = _where(w, lambda s: _status(s) is not None)
+
+    def change(h, rec):
+        for s in h[i:]:
+            _u_of(s)["prompts"][0]["observers"] = None
+    assert _tags(_mutated(w, change)) == {"responder"}
+
+
+def test_i11_admitted_a_responder_the_question_excludes():
+    """The service resolved for alice a question that admits only bob, however the response came."""
+    w = world("bob")
+    w.ask(responders=["bob"])
+    w.settle()
+    w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="ok"))
+    w.settle()
+    i = _where(w, lambda s: _ui_of(s)["record"] and _ui_of(s)["record"][0]["st"] == "done")
+
+    def change(h, rec):
+        _edit_all(rec, "read", P.Respond, lambda m: _with(m, principal="alice"))
+        for s in h[i:]:
+            for e in _ui_of(s)["record"]:
+                e["out"]["ok"]["by"] = "alice"
+    assert "admitted" in _tags(_mutated(w, change))
+
+
+def test_i11_admitted_the_resolution_told_to_a_response_that_was_not():
+    w = _run_resolved()
+    got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", P.Resolved, lambda m: _with(m, request=9))))
+    assert got == {"admitted"}
+
+
+def test_i11_identity_not_allocated_with_its_intent():
+    w = asked()
+
+    def change(h, rec):
+        [r] = [r for r in rec if any(st["op"] == "dup" for st in r["steps"]) and r["actor"] == "UI"]
+        r["steps"] = [st for st in r["steps"] if st["op"] != "dup"]
+    assert _tags(_mutated(w, change)) == {"identity"}
+
+
+def test_i11_identity_an_intent_without_one():
+    w = asked()
+    i = _where(w, lambda s: _ui_of(s)["record"])
+
+    def change(h, rec):
+        for s in h[i:]:
+            del _ui_of(s)["record"][0]["iota"]
+    assert "identity" in _tags(_mutated(w, change))
+
+
+@pytest.mark.parametrize("what", ["identity", "responder"])
+def test_i11_identity_changed_while_its_entry_is_kept(what):
+    w = _run_resolved()
+
+    def change(h, rec):
+        h.append(copy.deepcopy(h[-1]))
+        e = _ui_of(h[-1])["record"][0]
+        if what == "identity":
+            e["iota"] = {"chan": OTHER, "sign": "+"}
+        else:
+            e["out"]["ok"]["by"] = "alice"
+        rec.append({"actor": "UI", "steps": []})
+    assert "identity" in _tags(_mutated(w, change))
+
+
+def test_i11_ingress_a_response_released_while_its_question_is_pending():
+    """I0 with this User executor's rule: an acknowledgement retires a response without a result only
+    once its question is settled. The same removal after the settling passes."""
+    w = _run_two_responses()
+    w.submit(req("release", who="bob", lane=BOBS[:-1] + "0", below=2049))
+    w.settle()
+    assert "2048" not in w.u.requests and w.violations() == []
+    i = _where(w, lambda s: any(ln["low"] == 2049 for ln in _u_of(s)["lanes"].values()))
+    h = copy.deepcopy(w.history)
+    assert _status(h[i - 1]) == "resolved"
+    _u_of(h[i - 1])["prompts"][0]["status"] = "pending"
+    bad = checks.ingress(h, lambda u, q: q in ALLOW.get(u, ()))
+    assert any("[ingress/entry-removed]" in b and "2048" in b for b in bad)
 
 
 # ---- the same rules in a deployment (gateway, Workers, journal): the fixture's teardown runs the
@@ -887,7 +1310,8 @@ def test_i13_a_stopped_turn_withdraws_the_models_question(deployment):
     d.done(ALICE, sid, "s1")
     _until_status(d, sid, pid, "withdrawn")
     d.respond(ALICE, sid, pid, "late", "yes")
-    assert d.done(ALICE, sid, "late")["result"] == {"refused": "withdrawn"}
+    late = d.observed(ALICE, sid, "late")
+    assert late["status"] == "accepted" and late["observation"] == {"status": "withdrawn"} and "result" not in late
     assert d.post(ALICE, sid, "c1", {"op": "close", "conversation": conv})[0] == 202
     assert "ok" in d.done(ALICE, sid, "c1")["result"]
 
@@ -937,7 +1361,9 @@ def test_i14_a_delegates_answer_records_the_delegate(deployment):
     out = {"ok": {"answer": "from bob", "by": "bob"}}
     assert d.done(BOB, sid, "b1")["result"] == out
     d.respond(ALICE, sid, pid, "a1", "from alice")
-    assert d.done(ALICE, sid, "a1")["result"] == out  # the one resolution
+    late = d.observed(ALICE, sid, "a1")  # never dispatched: no result, the one resolution observed
+    assert late["status"] == "accepted" and "result" not in late
+    assert late["observation"] == {"status": "already_resolved", "resolution": out["ok"]}
     p = _until_status(d, sid, pid, "resolved")
     assert (p["answer"], p["by"]) == ("from bob", "bob")
 
@@ -975,7 +1401,7 @@ def test_i11_responder_outside_the_askers_restriction():
     assert _tags(_mutated(w, change)) == {"responder"}
 
 
-def test_i11_service_one_identity_names_two_calls_over_the_history():
+def test_i11_identity_one_identity_names_two_calls_over_the_history():
     """Uniqueness over the whole retained history: an ι that identified a call, later released,
     named again by another call."""
     w = _run_resolved()
@@ -990,7 +1416,7 @@ def test_i11_service_one_identity_names_two_calls_over_the_history():
                  "st": "intent", "out": None, "x": None, "iota": iota}
         _ui_of(h[-1])["record"] = [entry]
         rec.append({"actor": "UI", "steps": []})
-    assert "service" in _tags(_mutated(w, change))
+    assert _tags(_mutated(w, change)) == {"identity"}
 
 
 def test_i11_reclaim_a_done_entry_removed_because_its_iota_closed():
