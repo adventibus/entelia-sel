@@ -345,7 +345,7 @@ host. Exactly-once execution and external rollback are not claimed.
 |---|---|
 | `effect_ledger` | the ledger file's absolute path: the same file for every Worker of the pool, on a local file system |
 | `system_namespace` | the system's namespace, as given to `bootstrap(plan, lock, namespace)` |
-| `health_dir` | optional: each Worker writes `<worker>.json` there, `{worker, ok, effects: null \| {why, detail}}` |
+| `health_dir` | optional: each Worker writes `<worker>.json` there (a `/` of its name as `_`), `{worker, ok, effects: null \| {why, detail}}` |
 
 The gateway takes the same first two, optionally: with them it can tell a user the effects a
 restore abandoned. The operator's side is [`../operations/restore.md`](../operations/restore.md).

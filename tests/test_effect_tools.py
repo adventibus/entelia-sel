@@ -248,3 +248,10 @@ def test_what_is_asked_about_an_effect_of_a_nonrepeatable_tool_is_an_intent_firs
     assert out["ok"]["why"] == "not_uncertain"
     seen = [st for c in commits for rec in c for k, st in rec if k == 2]
     assert seen[0] == "intent" and seen[-1] == "done"
+
+
+def test_a_health_report_of_a_worker_whose_name_has_a_slash(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "_health", {})
+    runtime.report_health("tools-v2/1", {"health_dir": str(tmp_path / "health")}, "effects", {"why": "fenced"})
+    said = json.loads((tmp_path / "health" / "tools-v2_1.json").read_text())
+    assert said == {"worker": "tools-v2/1", "ok": False, "effects": {"why": "fenced"}}

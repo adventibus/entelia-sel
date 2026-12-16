@@ -212,7 +212,8 @@ _health: dict[str, dict] = {}  # worker → its last report
 
 def report_health(worker: str, cfg: dict[str, Any], part: str, trouble: dict | None) -> None:
     """The Worker's health report: for each ``part`` the trouble it has, or None. Logged when it
-    changes, and written to ``<health_dir>/<worker>.json`` if the configuration names a directory."""
+    changes, and written to ``<health_dir>/<worker>.json`` if the configuration names a directory (a
+    ``/`` of the name, as a per-version credential's Workers have, is a ``_`` there)."""
     with _lock:
         report = _health.setdefault(worker, {})
         if part in report and report[part] == trouble:
@@ -224,9 +225,10 @@ def report_health(worker: str, cfg: dict[str, Any], part: str, trouble: dict | N
     if cfg.get("health_dir"):
         d = Path(cfg["health_dir"])
         d.mkdir(parents=True, exist_ok=True)
-        tmp = d / f".{worker}.part"
+        name = worker.replace("/", "_")
+        tmp = d / f".{name}.part"
         tmp.write_text(text)
-        tmp.replace(d / f"{worker}.json")
+        tmp.replace(d / f"{name}.json")
 
 
 _STARTED = object()
