@@ -32,7 +32,7 @@ The table covers every SEL statement and contract. Contracts outside production 
 |---|---|---|---|---|---|---|---|---|
 | SEL3 keyed call, caller discipline (one request per key on a channel) | `Call.Protocol`, `KeyedGrounded`; SEL-4 `call_correspondence` | every caller (Agent, Session `Caller`, Core) | allowed: a reply matched to a call by key; forbidden: one key with two requests on one channel | — | `std/src/entelia_std/fragments.py` (`Caller`), `protocol.py` | none | `test_agent.py`, `test_core_construction.py` | gap |
 | SEL3 release (`Call.Release`) | `Call.Release`; `Tool.ReleaseBound`, `releaseBound_monotone`, `releaseBound_grounded` | the caller writes it; the Tool reads it | allowed: `release(b)` after the caller's keys below `b` are settled and read; the bound only rises, and only by a release it reads; forbidden: a bound that falls, or rises with no release read | — | `protocol.py` (`Release`), Agent `shared.py` | `tool_records` (bound) | `test_checks.py::test_tool_records_enforce_the_release_rule_exactly`, `test_agent.py::test_the_agent_releases_settled_keys…` | ok |
-| **SEL4 T0, record retention** | `Tool.RecordMonotone`, `Tool.Blocked`, `blocked_forward`, `removed_next`; SEL-3 `tool_record_correctness` | `std/.../tool.py` `Tool` fragment (every Tool) | allowed: `intent(q) → done(q,r)`; `done` removed when its key is released or its end's channel is closed; forbidden: **removing `intent`** (SEL's `intent` and `uncertain`) by release or close; a new entry for a released key; a new entry after the end's channel closed; a changed request | $H_{\mathcal F_T}$, $H_{\mathrm{NR}}$ | `tool.py` `take_release` (~152–163), `released_call`, `take_call` | `tool_records` | `test_contract_regressions.py` SEL-01 tests | **defect SEL-01**: `take_release` removes `intent` and `uncertain`, and `tool_records` accepts that removal. The same misreading is in both |
+| **SEL4 T0, record retention** | `Tool.RecordMonotone`, `Tool.Blocked`, `blocked_forward`, `removed_next`; SEL-3 `tool_record_correctness` | `std/.../tool.py` `Tool` fragment (every Tool) | allowed: `intent(q) → done(q,r)`; `done` removed when its key is released or its end's channel is closed; forbidden: **removing `intent`** (SEL's `intent` and `uncertain`) by release or close; a new entry for a released key; a new entry after the end's channel closed; a changed request | $H_{\mathcal F_T}$, $H_{\mathrm{NR}}$ | `tool.py` `take_release` (~152–163), `released_call`, `take_call` | `tool_records` | `test_contract_regressions.py` SEL-01 tests (5, unmarked) | **SEL-01 fixed** (2026-12-16): `take_release` removes only `done` (its declared moves allow only `done → ABSENT`); `tool_records` reports an `intent` or `uncertain` removed by a release as `[tool/unsettled-removed]`. A `done` entry that settles below the bound after the release stays until a later release or the T0″ reclamation |
 | SEL4 T0″, closed ends | `Tool.ClosesChannel`, `Tool.ClosedBy`, `close_realized_actual`, `closed_not_held_run`; SEL-3 item 7 | `Tool` fragment | allowed: drop a closed end's `done` entries and its bound; forbidden: drop its `intent`s; any new entry for that end | — | not implemented (`Forgets` forgets bindings, not records) | none | none | gap: the T0″ reclamation is not built (F.6, L-02) |
 | SEL4 T1, grounded replies | `Tool.RepliesGrounded`, `Tool.RecordedResult` | `Tool` | allowed: `reply(κ, ok(r))` only with `rec = done(q,r)` at the end of the commit, and repeated only with the same `r`; forbidden: anything else | — | `tool.py` `done`, `answer`, `repeat` | none | `test_tool_construction.py` | gap |
 | SEL4 T2, result introduction | `Tool.ResultIntroduced` | `Tool` | allowed: `done` only from no entry (the repeatable classes) or from `intent(q)` (the non-repeatable class), with $(s,q,s',r)\in\mathcal F_T$; forbidden: replacing a `done` | $H_{\mathcal F_T}$ | `tool.py` invocation edges | `tool_records` (entered as intent; done never changes) | `test_checks.py::test_tool_records` | ok, as far as committed data shows |
@@ -99,11 +99,11 @@ The table covers every SEL statement and contract. Contracts outside production 
 
 ## 7. Summary at the pin
 
-- **Defects:** two, both covered by failing tests.
-  - SEL-01: T0, implementation and checker.
-  - SEL-02: I0 and I2, implementation, checker and gateway. Its construction is
-    `docs/spec/proposals/request-identity.md`, revision 2; the SEL-02 tests are rewritten to it
-    first (its §8).
+- **Defects:** two found; one fixed.
+  - SEL-01: T0, implementation and checker — **fixed** 2026-12-16; its tests are guards now.
+  - SEL-02: I0 and I2, implementation, checker and gateway, covered by failing tests. Its
+    construction is `docs/spec/proposals/request-identity.md`, revision 5 (R0–R8 and R10
+    approved; R9 corrected in revision 5).
 - **Gaps:** contracts with no committed-history checker. They are the G2 C-04 work list: T1, T3,
   T0″, SEL-11 (a)–(e), SEL-13, I3, egress, SEL8–SEL12, and SEL13 A1–A3.
 - **Unbuilt:** T0″ reclamation.

@@ -5,9 +5,11 @@ tests use revision-3 states of ``docs/spec/proposals/request-identity.md``, with
 Each defect is tested twice, independently: once on the implementation (the program alone, through
 ``translate``), once on its conformance checker (a hand-made history with the forbidden transition).
 A checker test never uses the implementation to build its history, so a misreading shared by both
-(the T0 case: ``intent → ABSENT`` allowed by the Tool and by ``tool_records``) fails both.
+(the T0 case: ``intent → ABSENT``, once allowed by the Tool and by ``tool_records``) fails both.
 
-Tests of a defect that is still present are ``xfail(strict=True)`` (``SEL01``, ``SEL02``, ``ACK``);
+SEL-01 is fixed (a release keeps ``intent`` and ``uncertain`` entries; ``tool_records`` reports
+their removal as ``[tool/unsettled-removed]``); its tests are ordinary tests now. Tests of a defect
+that is still present are ``xfail(strict=True)`` (``SEL02``, ``ACK``);
 construction tests live in ``test_request_identity.py`` and the baseline evidence in
 ``test_baseline_regressions.py`` (request-identity.md revision 3 §8): they must fail today, and they
 fail the suite once the defect is fixed, until their marker is removed. ``pytest --runxfail`` runs
@@ -29,7 +31,6 @@ from entelia_std import protocol as P
 
 from test_core_construction import calls, written
 
-SEL01 = pytest.mark.xfail(strict=True, reason="SEL-01: T0 lets a release remove an unsettled intent/uncertain entry")
 SEL02 = pytest.mark.xfail(strict=True, reason="SEL-02: request identity is the key, not (session, seq)")
 ACK = pytest.mark.xfail(strict=True, reason="SEL-02: I0 retirement is not grounded in a recorded acknowledgement")
 
@@ -74,7 +75,6 @@ def asked() -> InteractionState:
 
 # ---- SEL-01, implementation: T0 never removes an unsettled entry --------------------------------
 
-@SEL01
 def test_a_release_keeps_an_intent_entry():
     """Formal T0 (``306f678`` spec/sel.md SEL4): "an entry intent(q) is kept or becomes done(q,r) for
     the same q, and is never removed: neither a release nor a close ends the responsibility for an
@@ -83,7 +83,6 @@ def test_a_release_keeps_an_intent_entry():
     assert [(e["key"], e["st"]) for e in s.record] == [(1, "intent")]
 
 
-@SEL01
 def test_a_release_keeps_an_uncertain_entry():
     """``uncertain`` is SEL's record of an intent whose invocation may or may not have happened
     (T3): unresolved under T0, not a settled result, so a release does not remove it."""
@@ -93,7 +92,6 @@ def test_a_release_keeps_an_uncertain_entry():
     assert [(e["key"], e["st"]) for e in s.record] == [(1, "uncertain")]
 
 
-@SEL01
 def test_a_released_key_with_an_open_intent_is_answered_from_the_record_and_never_recorded_again():
     """SEL-3 item 6: after the release, a duplicate call with the key starts nothing new; the open
     intent stays the one responsibility for it."""
@@ -139,14 +137,12 @@ def _release_history(st: str) -> list[checks.Snapshot]:
     return [before, after]
 
 
-@SEL01
 def test_the_checker_finds_an_intent_removed_by_a_release():
-    assert any("removed" in v for v in checks.tool_records(_release_history("intent")))
+    assert _finds("tool/unsettled-removed", checks.tool_records(_release_history("intent")))
 
 
-@SEL01
 def test_the_checker_finds_an_uncertain_entry_removed_by_a_release():
-    assert any("removed" in v for v in checks.tool_records(_release_history("uncertain")))
+    assert _finds("tool/unsettled-removed", checks.tool_records(_release_history("uncertain")))
 
 
 def test_the_checker_accepts_a_done_entry_removed_by_a_release():
@@ -194,9 +190,10 @@ def _ingress(*states: dict, taken: dict | None = None) -> list[str]:
 
 
 def _finds(rule: str, problems: list[str]) -> bool:
-    """The checker reported a violation of ``rule`` (request-identity.md §7 tag), not merely
-    something."""
-    return any(p.startswith(f"[ingress/{rule}]") for p in problems)
+    """The checker reported a violation of ``rule`` (an ``ingress`` tag of request-identity.md §7,
+    or a full ``tool/<rule>`` tag), not merely something."""
+    tag = rule if "/" in rule else f"ingress/{rule}"
+    return any(p.startswith(f"[{tag}]") for p in problems)
 
 
 def _released(below: int, by: str = "alice") -> dict:

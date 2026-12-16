@@ -29,7 +29,7 @@ def test_tool_records():
     assert any("not as an intent" in v for v in checks.tool_records([a, b]))
     c = snap({"s": ("std.sandbox", {"record": [{**DONE, "out": {"ok": {"other": 1}}}]})})
     assert any("changed" in v for v in checks.tool_records([b, c]))
-    assert any("removed" in v for v in checks.tool_records([b, a]))
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([b, a]))
 
 
 def test_tool_records_enforce_the_release_rule_exactly():
@@ -49,9 +49,9 @@ def test_tool_records_enforce_the_release_rule_exactly():
     unread = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 2]]})}, buffered)
     assert any("without reading release(2)" in v for v in checks.tool_records([a, unread]))
     no_release = snap({"w": ("std.workspace", {"record": [e(0), e(1), e(2)]})}, empty)
-    assert any("removed" in v for v in checks.tool_records([no_release, snap({"w": ("std.workspace", {"record": [e(2)]})}, empty)]))
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([no_release, snap({"w": ("std.workspace", {"record": [e(2)]})}, empty)]))
     above = snap({"w": ("std.workspace", {"record": [e(0)], "low": [[via, 2]]})}, empty)
-    assert any("entry" in v and "removed" in v for v in checks.tool_records([a, above]))  # entry 2 is not below 2
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([a, above]))  # entry 2 is not below 2
     fell = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 1]]})}, empty)
     assert any("decreased" in v for v in checks.tool_records([b, fell]))
     new_below = snap({"w": ("std.workspace", {"record": [e(2), e(1)], "low": [[via, 2]]})}, empty)

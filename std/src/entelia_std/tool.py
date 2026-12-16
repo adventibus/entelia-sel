@@ -149,18 +149,22 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
             """T0′: a key the caller released is never executed nor recorded."""
             c.state.answers.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "out": P.refused("released")})
 
-        @handle(P.Release, moves={"record": [("done", ABSENT), ("uncertain", ABSENT), ("intent", ABSENT)]},
+        @handle(P.Release, moves={"record": [("done", ABSENT)]},
                 when=lambda c, m: P.is_release(m) and not any(
                     j["via"] == P.ref(c.via) and released(c.state, j["via"], j["key"]) or
                     j["via"] == P.ref(c.via) and isinstance(j["key"], int) and j["key"] < m.below
                     for j in c.state.work))
         def take_release(self, c: Any, m: P.Release) -> None:
-            """T0′: ``low`` rises to ``max(low, b)`` for this end only, and the entries below it
-            go. Read only once no call of this end below ``b`` is still being served."""
+            """T0′: ``low`` rises to ``max(low, b)`` for this end only, and the ``done`` entries
+            below it go. An ``intent`` or ``uncertain`` entry stays (T0: a release ends no
+            responsibility for an unsettled invocation); a call with its key is answered
+            ``released`` and starts nothing. Read only once no call of this end below ``b`` is
+            still being served."""
             s, via = c.state, P.ref(c.via)
             b = max(low_of(s, via), m.below)
             s.low = [[v, x] for v, x in s.low if v != via] + [[via, b]]
-            s.record = [e for e in s.record if not (e["via"] == via and released(s, via, e["key"]))]
+            s.record = [e for e in s.record
+                        if not (e["via"] == via and e["st"] == "done" and released(s, via, e["key"]))]
 
         @handle(P.Call, moves={"work": [(ABSENT, "ready"), (ABSENT, "accepted")]},
                 when=lambda c, m: P.is_call(m) and m.req["op"] in known and not released(c.state, P.ref(c.via), m.key)
