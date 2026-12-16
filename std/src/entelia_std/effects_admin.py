@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import effects, process
+from . import decimals, effects, process
 from .effects import Ledger, _Txn, chain_head, connect, head_path, now_ms, read_head, row_digest, write_head
 from .jcs import jcs, sha256
 from .protocol import state_of
@@ -411,7 +411,7 @@ def recover(path: Path, source: Path | None, engine: Engine, by: str, reason: st
 def _blocked(call_id: str, tool: str, e: dict, ns: str) -> dict:
     return {"call_id": call_id, "seq": 0, "class": "nonrepeatable", "state": "reserved", "reserved_at": now_ms(), "gap": True,
             "identity": {"v": 1, "ns": ns, "tool": tool, "end": e["via"], "key": e["key"], "op": e["req"]["op"], "target": None},
-            "req": {"digest": sha256(e["req"])}, "origin": e["req"].get("origin"), "limits": {}, "retain": False,
+            "req": {"digest": sha256(decimals.normal(e["req"]))}, "origin": e["req"].get("origin"), "limits": {}, "retain": False,
             "generation": None, "intents": [[e.get("x"), e.get("n")]], "results": [], "result": None, "body": None,
             "attempts": [], "resolution": None, "provenance": None}
 
@@ -584,7 +584,7 @@ def main(argv: list[str] | None = None) -> None:
                 out = prune(opened(path), engine(), args.audit_days)
     except effects.Unusable as e:
         out, code = {"usable": False, "why": e.why, "detail": str(e)}, 2
-    print(json.dumps(out, indent=1))
+    print(decimals.dumps(out, indent=1))
     sys.exit(code)
 
 

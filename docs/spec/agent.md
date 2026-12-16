@@ -60,7 +60,7 @@ the SEL fields (`ctr`, `calls`, `work`, `member`, `answers`, `strays`), and per 
 | Subgraph | Fields |
 |---|---|
 | Environment | `member` (SEL5.4), `ready` steps: which required ends are held |
-| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
+| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`; `why`: the tools of `mcp:<svc>` that could not be listed, said in the Model's instructions), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
 | Conversation | `inbox` `[{id, via, key, req, st}]` (keyed), `turn` `{msg, seq, calls, stopped, end}` or none, `closing`, `closer` |
 | Context | `events` `[{seq, kind, …, arch}]` (keyed by `seq`, the recent window), `next_seq`, `summary`, `summary_through`, `archived_through`, `compact_failed` |
 | Reasoning | the outstanding inference is a `calls` entry of purpose `reasoning.infer` |
@@ -214,7 +214,9 @@ operations (C9).
   `message_chars` is refused `too_long`; more than `inbox` waiting messages are refused `busy`;
   `uncertain` keeps at most `uncertain` entries, each by its effect digest (a repeat is declined
   whatever the tool name or call key) with the request clipped for the report; at the limit no
-  tool is invoked (`uncertainty_limit`). The effect digest is of `(service, request)`, or, for an
+  tool is invoked (`uncertainty_limit`). The effect digest is the same however the effect is written: a
+  property at its schema's `default` counts as left out, at any depth, and equal numbers are equal
+  (programs.md §19). It is of `(service, request)`, or, for an
   operation whose description declares an `effect_group`, of `(service, group, input)`: the
   operations of one group are one effect for the same input (the Sandbox's `run` and `start`, group
   `command`: one command, whether run or started). Found by the reference deployment: a model told

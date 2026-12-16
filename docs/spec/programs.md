@@ -330,6 +330,14 @@ host. Exactly-once execution and external rollback are not claimed.
   key, the Tool's `target(state, call)` and the request. A credential reference is not part of `req`
   (`identified`): a call sent again with a renewed one is the same call. An `uncertain` answer is
   `{"uncertain": {"call_id": …}}`.
+- **By value.** `call_id` and the request's digest are taken over the request with each number in the one
+  form of its value (§19): `0.5`, `0.50` and `5e-1` are one request, so writing a number otherwise is no
+  way around "not repeated". The row keeps the request as it was written.
+- **A number written otherwise, under the same end and key,** is a conflict, not the same call, and
+  nothing is invoked. A caller sends again exactly what it recorded (§2.2), and the Tool's record names one
+  request (T1), so the Tool answers `refused("conflict")`. If a restore took that record away, the ledger
+  still has the call: a `nonrepeatable` one is `uncertain`; a `deduplicated` or `idempotent` one may be sent
+  again under the same `call_id`, as any repetition of it.
 - **Reservation.** One durable write transaction checks the fence and inserts; the invocation starts only
   after it. A `nonrepeatable` call has at most one attempt, ever. A restored state that comes to a
   call already reserved answers it `uncertain`.
@@ -698,8 +706,23 @@ shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a de
 | `std.ui` | a question above `prompt()` is refused `too_long`; notices are written a commit's worth at a time |
 | `std.agent` | its limits have ceilings (agent.md §2); nothing new is asked while its state is above half of `state()`; a tool result is kept up to `answer()`; its answer is cut to half of `answer()`, with `truncated: {chars, kept}`, and is whole in the transcript |
 
-A value outside the codec's data model (a fraction, a lone surrogate) can never be committed either: a
+A value outside the codec's data model (a lone surrogate, `NaN`) can never be committed either: a
 service's answer with one is refused `result_not_representable`, or cut to text if it took effect.
+Fractions are carried as §19 says.
+
+**Nesting.** The codec allows 100 containers in each other in a state or a message, and SEL puts a value
+from outside inside others: a model's tool input is nine levels down in the state of an Agent that asks
+the next inference. So a value from outside has at most 64 levels (`DEPTH`), and 36 are left for what is
+put around it. A JSON text of more than 1000 levels is not read at all (`decimals.NESTED`).
+
+| Nested more than 64 levels | What is said |
+|---|---|
+| a model's answer, with a tool input in it | refused `result_too_deep`; the turn ends with it |
+| an MCP tool's result | it ran: cut to text (`{truncated, bytes}`); of a `read` server: refused `result_too_deep` |
+| an MCP tool's schema | the tool is left out of the listing and named in `left_out`; the Agent tells the model |
+| a User API request | 400 `bad_request` |
+| a field of a user's settings | ignored, as any field that is not of its type |
+| **more than 1000** | a model's answer: `backend_error`; an MCP result: `uncertain` (it ran, and its answer cannot be read), at once; a User API request: 400 `bad_body` |
 
 **The outcome of an external operation has its room before the operation starts.** A Tool reads a call
 only if its state has room for the call, its answer and the answers of every call it is still serving,
@@ -718,7 +741,7 @@ is never told as if nothing had run, and it is never `uncertain`, because the To
 
 | Where | What is recorded |
 |---|---|
-| effect ledger | the row is `finished`, with the digest and the size of the **whole** answer; its body only up to 64 KiB and only if the Tool retains bodies. Its result is `done`. As for every finished call of the class `nonrepeatable`, no later delivery invokes it again, also after a restore. An answer with no canonical form is recorded too, as its text |
+| effect ledger | the row is `finished`, with the digest and the size of the **whole** answer; its body only up to 64 KiB and only if the Tool retains bodies. Its result is `done`. As for every finished call of the class `nonrepeatable`, no later delivery invokes it again, also after a restore. An answer with no canonical form (`NaN`, a key that is no text, a value of a driver's own), or nested more than 64 levels, is recorded too, as `{text}`, its numbers as they came. Nothing that `invoke` returns keeps the end of an invocation from being recorded; what is no answer at all (not one of `ok`, `refused`, `uncertain`) is an invocation that `failed`, its effect unknown |
 | the Tool's record and its reply | an `ok` is cut: `ok {truncated, bytes}`. An `uncertain` stays `uncertain`, a refusal stays a refusal, with its reason cut |
 | class `read` (`std.model`) | refused `result_too_large`: nothing was changed, and nothing is in the ledger |
 | `U` | the answer of an Agent or a service above the room of the request is not kept: `U` says `result_too_large`. The request was dispatched, so whatever ran has run; each Tool call is in the ledger with its own outcome, found by `entelia-effects effects --all` under the session as `origin`. The effects the answer called uncertain are listed (`GET …/effects`) and can be resolved |
@@ -734,3 +757,49 @@ is never told as if nothing had run, and it is never `uncertain`, because the To
 Checked by `conformance` (`bounds`: `commit`, `state`, `reserved`, `outcome`, `content`, `result`) on every
 history, and by `test_commit_bounds.py`, `test_session_bounds.py` and `test_effect_bounds.py`, which give each program more than
 it can hold and measure each commit.
+
+## 19. Numbers
+
+The codec has integers from −2^64 to 2^64 − 1 and no fractions, and it does not change. Every other
+JSON number is carried in SEL's data as an object of one entry, **the number's own text**
+(`entelia_std.decimals`):
+
+| JSON | in the data | written out |
+|---|---|---|
+| `3`, `18446744073709551615` | the integer | the same |
+| `0.5`, `0.50`, `5e-1` | `{"$number": "0.5"}`, `{"$number": "0.50"}`, `{"$number": "5e-1"}` | `0.5`, `0.50`, `5e-1` |
+| `1.0`, `1e2`, `-0` | `{"$number": "1.0"}`, … (no integer literal) | `1.0`, `1e2`, `-0` |
+| `1e400`, `18446744073709551616` | the same way | as they came |
+| `NaN`, `Infinity` | refused | never |
+| `{"$number": "0.5"}` (an object) | `{"$$number": "0.5"}` | `{"$number": "0.5"}` |
+
+- **Nothing is rounded.** No float is made on the way. A number has at most 256 characters.
+- **It cannot be forged.** In every object read from outside, a key `$number`, `$$number`, … gets one
+  more `$`, whatever else the object holds, and loses it when written. So a model, a server or a user
+  that sends such an object gets it back unchanged, and it is never taken for a number; adding or
+  removing other keys in between makes none either.
+- **The boundaries.** `loads` reads: a model's answer, an MCP server's message, the body of a User API
+  request, an exposed program's input, a user's settings file, an archived transcript. `dumps` writes:
+  a model's request, an MCP call, a User API answer or stream event, an approval's question, a
+  transcript, what `entelia-effects` prints. Between them data is only moved and compared. A carried number is a `dict` in Python:
+  code that takes "an object" from outside asks `is_object`.
+- **Equal numbers are one value** (`normal`): `0.5`, `0.50` and `5e-1`; `1`, `1.0` and `10e-1`; `0` and
+  `-0`. The form is the integer if the codec has it, else `{"$number": "<digits>e<power>"}` with no zero
+  at either end of the digits (`5e-1`). This is used for the digest of an effect (agent.md §5.6), of a
+  request (R3) and of a call in the effect ledger (§5.1), never for what is sent. A digest without such numbers is what it was.
+- **An integer parameter of a standard service** takes an integer: `4096.0` for `offset` is
+  `bad_request`. An MCP server decides for itself.
+- **`NaN` in an MCP answer** is kept out: a text beside it is still the answer; else the call that ran
+  is answered cut to text, as any answer outside the data model.
+- **A package of one's own.** A Tool's `invoke` gets the data and returns data. `decimals.plain(req)` gives
+  Python numbers (it may round), `decimals.dumps(req)` exact JSON; JSON from outside is read with
+  `decimals.loads`. A finite `float` in the answer is carried without more ado. An initialization
+  parameter that may be a fraction has the schema `decimals.SCHEMA`.
+- **A definition** (YAML) writes `temperature: 0.2` as it is. `std.model` has the option `temperature`; the
+  Chat Completions adapter sends it, and the Claude adapter refuses the inference (`backend_error`), since
+  the API takes none with adaptive thinking. No setting of `std.agent` is a fraction: its limits are
+  counts.
+
+Checked on every history by `effects/identity` (the ledger's calls, by value), `values/number` (an
+object with the key is a number) and `agent/sent` (an MCP tool is sent the input the Model gave);
+`tests/test_decimals.py`, `test_effect_tools.py`.

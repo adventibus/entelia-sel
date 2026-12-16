@@ -288,7 +288,8 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = (),
                     when=lambda g: recorded_call(g) is not None)
         def repeat(self, tx: Any) -> None:
             """A call recorded before: its answer (``uncertain`` while open), ``conflict`` for
-            another request under the same key."""
+            another request under the same key. A number written otherwise is another request here: a
+            caller sends what it recorded (programs.md §5.1). Neither is invoked."""
             job = recorded_call(tx)
             tx.state.work.remove(job)
             e = recorded(tx.state, job)

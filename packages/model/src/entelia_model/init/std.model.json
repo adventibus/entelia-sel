@@ -22,6 +22,26 @@
      "maximum": 200000,
      "minimum": 1,
      "type": "integer"
+    },
+    "temperature": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "additionalProperties": false,
+       "properties": {
+        "$number": {
+         "maxLength": 256,
+         "type": "string"
+        }
+       },
+       "required": [
+        "$number"
+       ],
+       "type": "object"
+      }
+     ]
     }
    },
    "type": "object"

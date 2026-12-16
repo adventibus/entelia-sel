@@ -40,6 +40,7 @@ def wanted(s: Any) -> list[tuple[str, str]]:
     return [(n, k) for n, k in out if k not in s.tools and k not in s.missing and k not in asked]
 
 
+WHY = 1000  # characters kept of why tools could not be listed
 FRONT_MATTER = 4096  # bytes of a SKILL.md read for its front matter
 
 
@@ -138,12 +139,13 @@ class Discovery(Fragment):
                 when=lambda g: any(f"mcp:{n}" not in g.state.boot and (n in g.state.missing or held(g, n) is not None)
                                    for n in harness.mcp_services(g.state)))
     def discover_tools(self, tx: Any) -> None:
-        """An MCP server's tools, from its own listing (SEL15)."""
+        """An MCP server's tools, from its own listing (SEL15). What could not be had is said in the
+        Model's instructions (``harness.unlisted``)."""
         s = tx.state
         n = next(n for n in harness.mcp_services(s) if f"mcp:{n}" not in s.boot
                  and (n in s.missing or held(tx, n) is not None))
         if n in s.missing:
-            s.boot[f"mcp:{n}"] = {"st": "failed"}
+            s.boot[f"mcp:{n}"] = {"st": "failed", "why": f"no service: {s.missing[n]}"[:WHY]}
             return
         s.boot[f"mcp:{n}"] = {"st": "asked"}
         Caller.send(tx, held(tx, n), {"op": "list"}, "disc.mcp", svc=n)
@@ -156,8 +158,12 @@ class Discovery(Fragment):
         if isinstance(tools, list) and bounds.size(s.mcp) + bounds.size(tools) <= 2 * bounds.result():
             s.mcp[call["svc"]] = tools
             step["st"] = "done"
+            if isinstance(left := m.out["ok"].get("left_out"), dict) and left:
+                step["why"] = ", ".join(f"{k if harness.NAME.match(k) else 'a tool'} ({v})" for k, v in sorted(left.items()))[:WHY]
         else:
             step["st"] = "failed"
+            step["why"] = "too large" if isinstance(tools, list) or P.outcome(m.out) == "ok" \
+                else str(m.out.get("refused") or P.outcome(m.out))[:WHY]
 
     @transition(moves={"boot": [(ABSENT, "asked"), (ABSENT, "failed")]},
                 when=lambda g: bool(g.state.skills) and "skills" not in g.state.boot and env_ready(g))

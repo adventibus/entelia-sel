@@ -78,13 +78,14 @@ A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functio
 `checks.all_checks` runs `contracts.checked` on every deployment history: the retained states and the
 journal's realized steps, commit by commit (`commits.py`: the view, the final state, what was read,
 written, transferred, allocated and closed). Each module (`tools`, `callers`, `workspace`, `registry`,
-`auth`, `sandbox`, `agent`, `session`, and `bounds`, the size of a commit: programs.md §18) states how it reads the implementation's data as Formal's
+`auth`, `sandbox`, `agent`, `session`, `bounds`, the size of a commit: programs.md §18, and `values`, how numbers are
+carried: §19) states how it reads the implementation's data as Formal's
 relation, and uses nothing else of the implementation.
 
 - **Each rule fails on what it forbids.** `tests/test_contract_mutations.py` takes a history that a real
   deployment committed (`tests/histories`), makes one forbidden change, asserts that the history
-  changed and that exactly the named rule reports it: 107 mutations, at least one for each of the
-  67 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
+  changed and that exactly the named rule reports it: 109 mutations, at least one for each of the
+  69 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
   case names both.
 - **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
   full suite (70 histories, 14,435 commits):

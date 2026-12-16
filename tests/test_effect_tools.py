@@ -111,6 +111,32 @@ def test_d2_a_nonrepeatable_call_that_ran_is_not_run_by_a_restored_state(server,
     assert len(row["attempts"]) == 1 and [c[0] for c in row["intents"]] == [1] and row["results"][-1][0] == "uncertain"
 
 
+def number(text: str) -> dict:
+    return {"$number": text}
+
+
+@pytest.mark.parametrize("again", ["5e-1", "0.50"])
+@pytest.mark.parametrize("effect", ["nonrepeatable", "deduplicated"])
+def test_a_number_written_otherwise_is_never_a_second_call(server, served, ledger, effect, again):
+    """programs.md §5.1: under the same end and key, ``conflict`` while the Tool has its record; from a
+    restored state, the call the ledger has. A number of another value is another call (D1)."""
+    s = McpState(server="tools", effect=effect)
+    after, outs = served(Mcp(), s, 1, mcp_call(n=number("0.5")), right=1)
+    assert "ok" in outs[0] and len(server[1]) == 1
+    _, outs = served(Mcp(), after, 1, mcp_call(n=number(again)), right=2)
+    assert outs == [P.refused("conflict")] and len(server[1]) == 1
+    _, outs = served(Mcp(), s, 1, mcp_call(n=number(again)), right=3)  # the state as restored
+    [row] = ledger.rows()
+    assert row["req"] == {"digest": effects.sha256({"op": "invoke", "operation": "add", "input": {"n": number("5e-1")}}),
+                          "shown": {"op": "invoke", "operation": "add", "input": {"n": number("0.5")}}}
+    if effect == "nonrepeatable":
+        assert outs == [P.uncertain(row["call_id"])] and len(server[1]) == 1
+    else:  # sent again within its ttl, under the same key: the service knows it
+        assert "ok" in outs[0] and server[1] == [row["call_id"]] * 2
+    served(Mcp(), s, 1, mcp_call(n=number("0.51")), right=4)
+    assert len(list(ledger.rows())) == 2
+
+
 def test_nothing_secret_reaches_the_ledger(server, served, ledger):
     """C-g and the identity: no credential, no secret of the URL, no text of a user's file."""
     conf, _ = server

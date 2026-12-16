@@ -29,6 +29,11 @@ bound                   share of payload    default  holds
 One size does not follow from the limit: ``RESOLUTION``, the decision about an uncertain effect
 (external-effects.md X4), whose texts have limits of their own.
 
+The codec also limits how deep a state or a message is nested (``codec.MAX_DEPTH``, 100), and SEL puts a
+value from outside inside others: a model's tool input is nine levels down in the state of an Agent that
+is asking the next inference. So such a value (a service's answer, a request, a setting) has at most
+``DEPTH`` levels of its own, which leaves 36 for what is put around it.
+
 ``Bounded`` is every standard program's schedule: it takes as many messages and inputs in a commit as
 fit, at least one, and a transition only if it fits beside them. It leaves a call unread while the
 state has no room for it, its answer and those of the calls already being served
@@ -37,21 +42,22 @@ outcome, whatever it is, can be committed."""
 
 from __future__ import annotations
 
-import json
+from functools import partial
 from typing import Any
 
 from entelia import codec
 from entelia.program import ChannelEvent
 from entelia.wire import Payload
 
+from . import decimals, runtime
 from . import protocol as P
-from . import runtime
 
 MAX_REQUEST_BYTES = 16 << 20  # the Engine's default and maximum
 ENVELOPE = 64 << 10  # of a commit: the JSON around its payloads (names, step fields)
 STEP = 512  # of a commit, for each step beyond those the envelope covers
 SMALL = 1 << 10  # an answer that carries no data: ok, or a refusal; what a record keeps beside a call and its answer
 RESOLUTION = 16 << 10  # a resolution: its evidence and its note (1024 characters each), who decided, and on what basis
+DEPTH = 64  # containers in each other in a value from outside; the codec allows 100 of a state or a message
 
 
 def payload(cfg: dict | None = None) -> int:
@@ -92,8 +98,10 @@ def size(value: Any) -> int:
 
 
 def representable(value: Any) -> bool:
-    """``value`` is in the data model (no fraction, no lone surrogate): only such a value can be
-    committed."""
+    """``value``, from outside, can be committed, wherever SEL puts it: it is in the data model (no
+    lone surrogate, no Python float: a number is carried by ``decimals``), and at most ``DEPTH`` deep."""
+    if decimals.deeper(value, DEPTH):
+        return False
     try:
         codec.encode(value)
     except codec.EncodingError:
@@ -116,22 +124,39 @@ def cut(text: str, limit: int) -> str:
     return text if len(raw) <= limit else raw[:limit].decode(errors="ignore")
 
 
+def as_text(value: Any) -> str:
+    """``value`` as text, whatever it is, in ASCII: what can be told of an answer no commit can hold. It
+    is JSON with each number as it came, if it can be written so."""
+    for write in (partial(decimals.dumps, sort_keys=True, constants=True, default=ascii), ascii):
+        try:
+            return write(value)
+        except Exception:  # noqa: BLE001, S112 — nested without end, or a driver's type that cannot be written
+            continue
+    return f"a {ascii(type(value).__name__)} that cannot be written"
+
+
 def fit(out: dict, limit: int, ran: bool) -> dict:
-    """A service's answer within ``limit``. One that is too large, or outside the data model
-    (which could never be committed), is refused, or, if the operation may have had an effect
-    (``ran``), cut, and still says what it said: ``ok``, ``uncertain`` or refused."""
-    text = json.dumps(out, sort_keys=True, default=repr)
+    """A service's answer within ``limit``, its own floats carried exactly (``decimals.admit``). One
+    that is too large, nested too deep, or outside the data model (neither could ever be committed), is
+    refused, or, if the operation may have had an effect (``ran``), cut, and still says what it said:
+    ``ok``, ``uncertain`` or refused. Nothing a service answers makes this fail."""
+    deep = decimals.deeper(out, DEPTH)
+    if not deep and not representable(out):
+        out = decimals.admit(out)
     n = size(out) if representable(out) else None
     if n is not None and n <= limit:
         return out
     if ran and P.outcome(out) == "ok":
+        text = as_text(out)
         return P.ok({"truncated": text[:limit // 2], "bytes": len(text)})
     if ran and P.outcome(out) == "uncertain":
         return P.UNCERTAIN
     if ran and P.outcome(out) == "refused":
-        return P.refused(text[:SMALL // 2])
+        return P.refused(as_text(out)[:SMALL // 2])
+    if deep:
+        return P.refused(f"result_too_deep: more than {DEPTH} levels")
     return P.refused(f"result_too_large: {n} bytes, at most {limit}" if n is not None else
-                     "result_not_representable: a fraction, or text that is not Unicode")
+                     "result_not_representable: NaN, an infinity, or text that is not Unicode")
 
 
 def transition(s: int) -> int:

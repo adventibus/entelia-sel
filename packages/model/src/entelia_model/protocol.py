@@ -8,11 +8,16 @@ Request ``infer``: ``system`` (text), ``messages``, ``tools``:
 
 Result: ``{"text", "calls": [call…], "stop"}`` with ``stop`` one of ``end`` (an answer),
 ``tool`` (calls to make), ``refusal``, ``max_tokens``. The Model knows nothing of who asks or what
-the tools do: what a call means is the caller's."""
+the tools do: what a call means is the caller's.
+
+Numbers are carried as ``entelia_std.decimals`` says, in the request and in the result: a backend
+writes the one with ``dumps`` and reads the other with ``loads``."""
 
 from __future__ import annotations
 
 from typing import Any
+
+from entelia_std import decimals
 
 STOPS = ("end", "tool", "refusal", "max_tokens")
 
@@ -39,7 +44,7 @@ def request_error(req: dict) -> str | None:
 
 def is_call(c: Any) -> bool:
     return isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str) \
-        and isinstance(c.get("input"), dict)
+        and decimals.is_object(c.get("input"))
 
 
 def result(text: str = "", calls: list[dict] | None = None, stop: str | None = None) -> dict:

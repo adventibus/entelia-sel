@@ -43,6 +43,8 @@ def jcs(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(jcs(v) for v in value) + "]"
     if isinstance(value, dict):
+        if not all(isinstance(k, str) for k in value):
+            raise TypeError("JCS: a key that is no text")
         keys = sorted(value, key=lambda k: k.encode("utf-16-be", "surrogatepass"))
         return "{" + ",".join(f"{jcs(k)}:{jcs(value[k])}" for k in keys) + "}"
     raise TypeError(f"JCS: not a JSON value: {type(value).__name__}")

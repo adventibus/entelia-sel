@@ -113,16 +113,76 @@ def test_a_result_above_its_bound_is_recorded_whole_by_digest_and_told_cut(tool,
         assert ran == {1: 1} and P.outcome(again.replies(0)[1]) == "uncertain"
 
 
-@pytest.mark.parametrize("odd", [{"v": 0.5}, {"v": float("nan")}, {"v": "\ud800"}, {"v": {1, 2}}], ids=["fraction", "nan", "surrogate", "set"])
-def test_a_result_that_no_commit_can_hold_is_recorded_all_the_same(tool, odd, monkeypatch):
+def nested(n: int) -> list:
+    v: list = []
+    for _ in range(n - 1):
+        v = [v]
+    return v
+
+
+def endless() -> list:
+    v: list = []
+    v += [v, v]
+    return v
+
+
+class Unwritable:
+    def __repr__(self) -> str:
+        raise RuntimeError("no text")
+
+
+ODD = {"nan": {"v": float("nan")}, "surrogate": {"v": "\ud800"}, "set": {"v": {1, 2}}, "a key": {1: 2}, "unwritable": Unwritable(),
+       "65 deep": nested(bounds.DEPTH), "1000 deep": nested(1000), "100000 deep": nested(100_000), "endless": endless(),
+       "a large integer": 10 ** 5000}
+
+
+@pytest.mark.parametrize("effect", ["nonrepeatable", "idempotent"])
+@pytest.mark.parametrize("odd", ODD.values(), ids=ODD)
+def test_a_result_that_no_commit_can_hold_is_recorded_all_the_same(tool, odd, effect, monkeypatch):
     bench, says, ran, ledger = tool
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: ran.update([1]) or P.ok(odd))
-    b = bench("nonrepeatable")
+    b = bench(effect)
     b.put(0, P.Call(1, invoke(1)))
     b.settle()
     assert P.outcome(b.replies(0)[1]) == "ok" and "truncated" in b.replies(0)[1]["ok"]
     [row] = ledger.rows()
     assert row["state"] == "finished" and [r[0] for r in row["results"]] == ["done"] and ran == {1: 1}
+
+
+@pytest.mark.parametrize("odd", ODD.values(), ids=ODD)
+def test_what_a_call_said_is_told_and_recorded_whatever_it_said_it_with(tool, odd, monkeypatch):
+    """``uncertain`` and a refusal too; and what is no answer at all is an invocation that failed."""
+    bench, says, ran, ledger = tool
+    said = iter([{"uncertain": odd}, {"refused": odd}, odd])
+    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: next(said))
+    b = bench("nonrepeatable")
+    for key in (1, 2, 3):
+        b.put(0, P.Call(key, invoke(key)))
+    b.settle()
+    rows = {r["identity"]["key"]: r for r in ledger.rows()}
+    assert b.replies(0)[1] == P.uncertain(rows[1]["call_id"]) and P.outcome(b.replies(0)[2]) == "refused"
+    assert b.replies(0)[3] == P.uncertain(rows[3]["call_id"])
+    assert [(rows[k]["state"], rows[k]["results"][-1][0]) for k in (1, 2, 3)] \
+        == [("finished", "uncertain"), ("finished", "done"), ("failed", "uncertain")]
+
+
+def test_a_results_numbers_are_kept_as_they_came(tool, monkeypatch):
+    """By the ledger too, so what an operator or a ``happened`` shows is what the service said."""
+    bench, _, _, ledger = tool
+    came = {"at": {"$number": "0.50"}, "large": {"$number": "1e400"}, "own": 0.1}
+    carried = {**came, "own": {"$number": "0.1"}}
+    said = iter([P.ok(came), {"uncertain": came}])
+    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: next(said))
+    b = bench("nonrepeatable")
+    for key in (1, 2):
+        b.put(0, P.Call(key, invoke(key)))
+    b.settle()
+    done, unsure = sorted(ledger.rows(), key=lambda r: r["identity"]["key"])
+    assert b.replies(0)[1] == json.loads(done["body"]) == P.ok(carried)
+    assert done["result"]["digest"] == effects.sha256(P.ok(carried))
+    b.put(0, P.Call(3, {"op": "check_effect", "call_id": unsure["call_id"], "disposition": "happened"}))
+    b.settle()
+    assert b.replies(0)[3]["ok"]["result"] == {"uncertain": carried}
 
 
 def test_what_the_tool_says_survives_the_cut():
