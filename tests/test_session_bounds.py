@@ -12,6 +12,7 @@ from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_interaction import UserInteraction  # noqa: F401 — the service of the world
 from entelia_session import lanes as L
+from entelia_session.user import prompt_id
 from entelia_std import bounds, runtime
 from entelia_std import protocol as P
 from test_interaction_lifecycle import ALLOW, CTRL, LANE, World, req
@@ -155,6 +156,9 @@ def many_small(w: Full) -> None:
 
 
 def questions(w: Full) -> None:
+    """In a session of less than half the default room, so that the session is full of them before the
+    service is, which keeps room for an answer to each it has asked."""
+    runtime.configure({**runtime.config(), "session_limits": {"bytes": 1_200_000}})
     for _ in range(120):
         w.ask("q" * (30 << 10))
     w.settle(limit=1000)
@@ -176,7 +180,7 @@ def test_a_full_session_still_responds_stops_releases_and_ends(way):
     w = full()
     w.ask("ok?")
     w.settle()
-    asked = checks.key(w.prompt()["iota"]["chan"])
+    asked = prompt_id(w.prompt()["iota"])
     way(w)
     work = range(w.next[LANE])
     assert all(w.told(s)["status"] in ("accepted", "dispatched", "done", "refused") for s in work), "nothing silent"
@@ -184,7 +188,7 @@ def test_a_full_session_still_responds_stops_releases_and_ends(way):
     r = w.send("respond", CTRL, prompt=asked, answer="yes")
     stop = w.send("stop", CTRL, conversation="c1")
     w.settle(limit=1000)
-    assert w.told(r)["status"] == "done", w.told(r)
+    assert w.told(r)["status"] == "done" and P.outcome(w.told(r)["result"]) == "ok", w.told(r)
     assert w.told(stop)["status"] in ("dispatched", "done")
     w.finish()
     assert all(x["status"] == "done" for x in w.u.requests.values())
@@ -216,6 +220,33 @@ def test_a_refusal_for_room_is_told_and_the_same_number_is_taken_later():
     w.finish()
     assert w.told(refused[0])["status"] == "done" and w.told(refused[-1])["status"] == "refused"
     assert w.violations() == []
+
+
+def test_questions_that_the_service_has_no_room_for_wait_and_are_shown_later():
+    """The service asks only what it has room for with its answer; the others stay unread with it, and
+    are shown as the earlier ones are answered, each with a long answer. None is lost. With an Engine
+    limit of 2 MiB: every bound follows it."""
+    runtime.configure({**runtime.config(), "max_request_bytes": 2 << 20})
+    w = full()
+    first = w.next_key
+    for _ in range(80):
+        w.ask("q" * (bounds.prompt() - bounds.SMALL))
+    w.settle(limit=1000)
+    assert 30 <= len(w.u.prompts) < 80
+    assert bounds.held(w.view("UI")) + len(w.ui.served()) * bounds.prompt() <= bounds.state()
+    answered = 0
+    while pending := [p for p in w.u.prompts if p["status"] == "pending"]:
+        for p in pending:
+            n = w.send("respond", CTRL, prompt=prompt_id(p["iota"]), answer="a" * (bounds.prompt() // 2 - bounds.SMALL))
+            w.settle(limit=1000)
+            assert P.outcome(w.told(n)["result"]) == "ok", w.told(n)
+            assert bounds.held(w.view("UI")) <= bounds.state()
+            w.history, w.records = w.history[-1:], []  # not judged here, and large
+            answered += 1
+        w.put(w.asker, P.Release(first + answered))  # the asker has read them
+        w.submit(req("release", lane=CTRL, below=w.next[CTRL]))
+        w.settle(limit=1000)
+    assert answered == 80 and w.largest <= 2 << 20
 
 
 def test_a_file_is_held_once_and_not_after_it_is_dispatched():
