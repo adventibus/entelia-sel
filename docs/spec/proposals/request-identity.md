@@ -4,7 +4,7 @@
 - The identity `(SessionIdentity, Sequence)` was approved on 2026-12-16, under six conditions.
 - The lane construction was approved in principle on 2026-12-16, under eight required revisions.
   Revision 3 makes them; §10 maps each one to where it is handled.
-- Checked against Formal 0.1.2 at `entelia-formal` `6ff47db` (SEL7.3 I0–I4, SEL-16,
+- Checked against Formal 0.1.2, `entelia-formal` `v0.1.2` (`a2ff65c`; same Lean as `6ff47db` but two doc comments) (SEL7.3 I0–I4, SEL-16,
   `ResultsGrounded`; `UserExecutor.RecordMonotone`, `retired`, `acknowledged`, `acknowledges`).
 - It needs Engine E-09, generation-fenced inputs (§5). E-09 is generic and knows nothing of SEL.
 - It replaces the identity part of [`ingress-record-release.md`](ingress-record-release.md).
@@ -352,7 +352,7 @@ The three classes live in separate files and are counted separately.
 
 ## 9. Formal correspondence
 
-| Formal (`6ff47db`) | Here |
+| Formal (`v0.1.2`) | Here |
 |---|---|
 | key κ | `seq` |
 | `record`: `accepted`, `dispatched` | the entry; later states refine them |

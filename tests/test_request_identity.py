@@ -111,7 +111,7 @@ def test_the_same_key_on_two_numbers_is_two_requests(worker):
 
 @LANES
 def test_a_release_is_recorded_as_the_acknowledgement_of_who_released(worker):
-    """Formal I0 (``6ff47db`` SEL7.3): "a key becomes retired only in a commit that records an
+    """Formal I0 (``v0.1.2`` SEL7.3): "a key becomes retired only in a commit that records an
     acknowledgement input not recorded in its view … authorized for the principal". R4: the lane
     records it (``low``, ``by``); the release makes no entry."""
     s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "k0", op="respond", prompt="p"),

@@ -1,7 +1,8 @@
 # Production contract table (F-03)
 
-**Pinned to:** `entelia-formal` `6ff47db` (branch `feature/distributed-realization`, Formal 0.1.2
-draft, not released): `spec/sel.md` and `lean/Entelia/SEL/`. Directive F.7 G0, item F-03.
+**Pinned to:** `entelia-formal` `v0.1.2` (`a2ff65c`, released 2026-12-16): `spec/sel.md` and
+`lean/Entelia/SEL/`. Moved from `6ff47db` on 2026-12-16: between the two, the Lean changes only two
+doc comments (`Witness/UserExecutor.lean`, `Runs/Routing.lean`), so no row changes. Directive F.7 G0, item F-03.
 Written 2026-12-16. Update this table when the pin moves, and only then.
 
 ## How to read the table
@@ -27,7 +28,7 @@ The table covers every SEL statement and contract. Contracts outside production 
 
 ## 1. Calls and Tools (SEL3, SEL4)
 
-| Contract | Lean (6ff47db) | Component | Allowed / forbidden | Hypotheses | Code | Checker | Tests | Status |
+| Contract | Lean (v0.1.2) | Component | Allowed / forbidden | Hypotheses | Code | Checker | Tests | Status |
 |---|---|---|---|---|---|---|---|---|
 | SEL3 keyed call, caller discipline (one request per key on a channel) | `Call.Protocol`, `KeyedGrounded`; SEL-4 `call_correspondence` | every caller (Agent, Session `Caller`, Core) | allowed: a reply matched to a call by key; forbidden: one key with two requests on one channel | — | `std/src/entelia_std/fragments.py` (`Caller`), `protocol.py` | none | `test_agent.py`, `test_core_construction.py` | gap |
 | SEL3 release (`Call.Release`) | `Call.Release`; `Tool.ReleaseBound`, `releaseBound_monotone`, `releaseBound_grounded` | the caller writes it; the Tool reads it | allowed: `release(b)` after the caller's keys below `b` are settled and read; the bound only rises, and only by a release it reads; forbidden: a bound that falls, or rises with no release read | — | `protocol.py` (`Release`), Agent `shared.py` | `tool_records` (bound) | `test_checks.py::test_tool_records_enforce_the_release_rule_exactly`, `test_agent.py::test_the_agent_releases_settled_keys…` | ok |
@@ -51,7 +52,7 @@ The table covers every SEL statement and contract. Contracts outside production 
 
 ## 3. Session and the User executor (SEL7.3)
 
-| Contract | Lean (6ff47db) | Component | Allowed / forbidden | Hypotheses | Code | Checker | Tests | Status |
+| Contract | Lean (v0.1.2) | Component | Allowed / forbidden | Hypotheses | Code | Checker | Tests | Status |
 |---|---|---|---|---|---|---|---|---|
 | Principal binding, SEL-2 for U | `BoundAuthorized`, `authorized_of_boundAuthorized` | User executor, gateway | allowed: inputs whose assertion verifies for the principal or a covering delegation; forbidden: anything else committed | VerifiedAuth (assertion keys) | `user.py` `take_input`, `admitted` | `ingress` (Allow, delegation) | `test_session_construction.py`, `test_oidc.py` | ok |
 | **I0, retention and retirement** | `UserExecutor` (`retired`, `acknowledged`, `acknowledges`), `RecordMonotone`, `retired_never_dispatched`; SEL-16 (i). `RetireBound` (one bound for all keys) does not apply to the lane construction | User executor | allowed: `Accepted → Dispatched` for the same request; removing an entry with its key retired; forbidden: retirement except in a commit that **records** an authorized acknowledgement input that is new to the view; a new entry for a retired key; a dispatch of a retired key | acknowledgement authenticity: External Authorization | `user.py` `release` (~67–82), `take_input` (~216–228) | `ingress` | `test_contract_regressions.py` SEL-02 and acknowledgement tests | **defect SEL-02**: (a) the release is not recorded, so retirement is not grounded, and `ingress` does not ask for grounding; (b) the identity is `key` while retirement goes by `seq`, so one `seq` can hold two entries and unsequenced entries are never retired; `ingress` checks neither |

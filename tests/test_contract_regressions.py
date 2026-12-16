@@ -1,5 +1,5 @@
 """Regression tests (directive F.7, G3 SEL-01 and SEL-02), against Formal 0.1.2 at
-``entelia-formal`` ``6ff47db`` (contract table: ``docs/plans/contract-table.md``). The SEL-02 checker
+``entelia-formal`` ``v0.1.2`` (contract table: ``docs/plans/contract-table.md``). The SEL-02 checker
 tests use revision-3 states of ``docs/spec/proposals/request-identity.md``, with input evidence (§7).
 
 Each defect is tested twice, independently: once on the implementation (the program alone, through
@@ -247,7 +247,7 @@ def test_the_checker_finds_an_entry_released_before_its_reply_was_consumed():
 
 
 def test_the_checker_finds_a_late_result_for_a_retired_seq():
-    """Guard, §7 rule 9 (ResultsGrounded at 6ff47db): a retired seq takes no new result."""
+    """Guard, §7 rule 9 (ResultsGrounded, v0.1.2): a retired seq takes no new result."""
     h = [_user({}, _lane(2, "alice"), watermark=2), _user({"1": _r(1)}, _lane(2, "alice"), watermark=2)]
     assert _ingress(*h)
 
