@@ -45,6 +45,11 @@ The file and `<ledger>.head` belong on a local disk of the one host the pool run
 network file system. **Never make a missing ledger again in a start script.** A Worker without it refuses to
 invoke, and that is the protection.
 
+**In containers** run the command inside the Tools' Worker container (it has the file, and sees that Worker's
+processes). Give that container a fixed hostname. Whether a process of an earlier container has ended cannot be proven from a new
+one: a call such a container was killed in stays in `drain`'s `running`, and its effect can be settled as `happened`
+only, unless its service has a check. Stop the container gracefully, after `drain`, where you can.
+
 ## 2. A backup set
 
 The store first, the ledger after it, effects fenced over both:
