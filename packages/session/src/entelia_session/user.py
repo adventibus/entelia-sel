@@ -170,8 +170,8 @@ class SessionState(StdState):
     lanes: dict = {}  # lane id → {owner, kind, from, low, to, by, open, over} (R2, R4, R5, R10)
     fresh: list = []  # what this commit's intake made, not yet in its view (R0; lanes.py)
     # SEL10 mirror (interaction-lifecycle.md R1–R7): {iota, question, status: pending|resolved|withdrawn,
-    # A: the responders and observers fixed when the prompt was taken, sent: the seq whose Respond
-    # was written (R3), answer?, by? (as the service resolved it), settled?: its settling number (R5)}
+    # allowed: whom U's own policy admits, fixed when the prompt was taken, responders: the asker's
+    # restriction (None: none), sent: the seq whose Respond was written (R3), answer?, by? (as the service resolved it), settled?: its settling number (R5)}
     prompts: list = []
     settled: int = 0  # prompts settled so far (R5: the last ``settled_prompts`` of them are kept)
     refused: int = 0

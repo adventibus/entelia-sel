@@ -626,6 +626,28 @@ def test_i14_settled_prompts_are_kept_then_reclaimed_with_their_channel():
     assert w.violations(settled=1) == []
 
 
+def test_i14_closing_iota_removes_no_entry_and_no_identity():
+    """U drops its prompts (its lane released) and their ι close, while the asker released nothing:
+    every ``done`` entry and its identity stay, until T0's release."""
+    runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 1}})
+    w = world()
+    from entelia_session.session import prompt_id
+    for n in range(3):
+        w.ask(f"q{n}")
+        w.settle()
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="y"))
+        w.settle()
+    w.submit(req("release", lane=CTRL, below=1027))
+    w.settle()
+    assert len(w.u.prompts) == 1 and sum(e in w.own for e in w.ui.ids) == 1  # two ι are closed
+    assert [e["st"] for e in w.ui.record] == ["done"] * 3 and len(w.ui.ids) == 3
+    assert w.violations(settled=1) == []
+    w.put(w.asker, P.Release(10))
+    w.settle()
+    assert w.ui.record == [] and len(w.ui.ids) == 1
+    assert w.violations(settled=1) == []
+
+
 # ---- I-11: the checker's mutations ------------------------------------------------------------------
 #
 # Each starts from a run the checker passes and changes one thing the proposal forbids; the

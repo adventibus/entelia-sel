@@ -2,11 +2,10 @@
 
 Status: **approved 2026-12-16** (production.md §8.5 in entelia-app, f3e7807): R1–R8, the
 direction of the §5 Formal changes, `settled_prompts` configurable with default 64, and the added
-acceptance criteria I-12…I-14. Implemented on `feature/interaction-lifecycle`. The Lean change is
-**pending in entelia-formal**: §5's text is superseded by the Formal proposal there, pending the
-user's decision; the implementation and the checker (§6) follow the rules, by tag, not §5's clause
-names. Defect SEL-03 (G3, P0). Formal: SEL10
-(`lean/Entelia/SEL/UserInteraction.lean`, `v0.1.2`, read-only here), SEL7.3 (U's ingress record),
+acceptance criteria I-12…I-14. Implemented on `feature/interaction-lifecycle`. The
+Formal contract is the final `v0.1.2` (entelia-formal `1912d7b`): SEL10 and SEL7.3. It supersedes
+§5's text; the implementation and the checker (§6) are held to it. Defect SEL-03 (G3, P0). Formal: SEL10
+(`lean/Entelia/SEL/UserInteraction.lean`, read-only here), SEL7.3 (U's ingress record),
 SEL-02 (`request-identity.md` revision 5).
 
 Revision 2 answers the review of revision 1 (2026-12-16):
@@ -107,11 +106,12 @@ When it is dropped, ι is closed:
 - otherwise `U` returns its end through ι (`xfer ῑ ι`) in the dropping commit, so that the
   service holds both ends and closes ι.
 
-The service:
-- removes ι from `ids` when it closes ι;
-- removes the `done` entry with it, if the entry has not already gone by T0 release.
+The service *(amended after the Formal review, see §5)*:
+- closes ι, which removes no record entry: a `done` entry, its identity and its responders stay
+  until T0 removes the entry (its release, or the call's own channel closing);
+- removes ι from `ids` once ι is closed **and** no record entry names it.
 
-An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
+An unsettled entry (`intent`) and its identity are never removed by a release.
 
 **R6. Observation.**
 - The gateway lists prompts from `U`'s committed data: `pending`, `resolved(u, r)` or
@@ -128,15 +128,18 @@ An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
     message (`Prompt(question, responders)`); none means no restriction. Outside it: `refused("not_responder")`;
   - **`U`'s own policy** (`allowed`), below. Outside it: `refused("not_authorized")`.
 - The standard composition realizes `U`'s policy from `U`'s session binding:
-  - `U` records, in the commit that takes the prompt, `A = Obs = {u₀} ∪ {u | (u, σ) ∈ Del, respond ∈ σ}`
+  - `U` records, in the commit that takes the prompt, `allowed = {u₀} ∪ {u | (u, σ) ∈ Del, respond ∈ σ}`
     for that prompt, as of that commit's view.
-  - A `respond` is admitted only from `u ∈ A` of the prompt, with `Allow(u, session:respond)`.
-  - Its result, and the prompt in the list, are visible only to `u ∈ Obs`.
-- A delegation added later does not widen an existing prompt's `A`. Delegations only grow (I4),
+  - A `respond` is admitted only from `u ∈ allowed` (and within `responders`), with
+    `Allow(u, session:respond)`.
+  - The prompt is listed only to users both restrictions admit.
+- A delegation added later does not widen an existing prompt's `allowed`. Delegations only grow (I4),
   so a fixed snapshot is the exact set.
-- The service is not told `A`. It accepts a response only through ι, which only `U` writes
-  (F2), and `U` admits only `u ∈ A`. This is SEL10's delegated path
+- The service is not told `allowed`. It accepts a response only through ι, which only `U` writes
+  (F2), and `U` admits only users both restrictions allow. This is SEL10's delegated path
   (`DelegatedResponseGrounding`).
+- **Required by Formal v0.1.2, not done yet at this commit:** the question is plain data and the
+  service itself decides from it who may answer and who may observe (`mayRespond`, `mayObserve`).
 
 **R8. Restore (A6).**
 - A response input is fenced by its generation (SEL-02, E-09). A `respond` submitted before a
@@ -170,10 +173,10 @@ An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
 
 ## 5. Formal changes asked (SEL10; for entelia-formal, not made here)
 
-> **Superseded (2026-12-16).** The Lean text of this section is superseded by the Formal proposal
-> in entelia-formal (branch `docs/sel-lifecycle-review`, `reports/2026-12-16-sel-lifecycle/review.md`),
-> **pending the user's decision**. Nothing here builds on the clause names below (`IdentityKept′`,
-> `ResolvedKept′`, `ServiceStatus`, `MirrorStatus`). The implementation and the checker follow the
+> **Superseded (2026-12-16).** Formal v0.1.2 is final (entelia-formal `1912d7b`; its review is
+> `reports/2026-12-16-sel-lifecycle/review.md`). The text below was this proposal's request and is
+> kept as history: the clause names in it (`IdentityKept′`, `ResolvedKept′`, `ServiceStatus`,
+> `MirrorStatus`) are not Formal's. The implementation and the checker follow the
 > rules of §2 as amended by that review:
 > - a call's identity and responders last exactly as long as its record entry, which only T0
 >   removes (its release, or the call's own channel closing); closing ι removes ι, never the entry;
@@ -253,8 +256,8 @@ Mutation tests: one per row, each asserting its tag (I-11).
 | I-01 | approval | the `respond` is `done` only after the service's resolving commit; `dispatched` before |
 | I-02 | the same request retried | no second `Respond`; the same result |
 | I-03 | approve and refuse at once | one resolution; both answered with it; no conflicting result |
-| I-04 | unauthorized response (not in `A`, or no Allow) | no state change, no write |
-| I-05 | delegated response | admitted for `u ∈ A`; the recorded responder is `u` |
+| I-04 | unauthorized response (not in `allowed`, outside the asker's `responders`, or no Allow) | no state change, no write |
+| I-05 | delegated response | admitted for `u ∈ allowed` within `responders`; the recorded responder is `u` |
 | I-06 | Interaction ends with a pending prompt | `withdrawn`; every `accepted`/`dispatched` response `refused("withdrawn")`; nothing waits |
 | I-07 | Worker faults at each step (U, service) | no answer lost or applied twice |
 | I-08 | restore across a response | the pre-restore `respond` never taken after it; a new response under a new `seq` resolves |

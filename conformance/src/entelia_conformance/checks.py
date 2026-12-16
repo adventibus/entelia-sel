@@ -1165,7 +1165,7 @@ def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: li
 #
 # Written from the proposal's rules, not from the implementation, and named by rule tags only
 # (``[interaction/<rule>]``: mirror, respond, withdrawn, responder, service, reclaim), not by Formal
-# clause names: the Formal side is a proposal pending the user's decision. The properties checked
+# clause names. The contract is Formal v0.1.2 (SEL10, SEL7.3). The properties checked
 # over one retained history (a restore replaces the journal after its point: I-14) include that a
 # resolution, once mirrored, never changes, and that what was removed stays removed. An identity
 # is checked unique over the whole retained history, not only while it is retained.
