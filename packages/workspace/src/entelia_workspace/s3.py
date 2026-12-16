@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import os
 import posixpath
-from typing import Any
+import tempfile
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Iterator
 
 from .backend import OutOfScope, Unavailable
 
@@ -102,16 +105,31 @@ class S3Storage:
     def read_range(self, resource: str, prefix: str, path: str, offset: int, length: int) -> bytes | None:
         return self._get(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
 
+    @_guarded
+    def read_version(self, resource: str, prefix: str, path: str, offset: int, length: int) -> tuple[bytes, int, str] | None:
+        """The version is the object's ETag, of the very answer that has the bytes. Nothing is asked for
+        beyond the end, where S3 refuses a range."""
+        st = self.stat(resource, prefix, path)
+        if st is None or st["kind"] != "file":
+            return None
+        if offset >= st["size"] or not length:
+            return b"", st["size"], st["version"]
+        got = self._object(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
+        return got and (got["Body"].read(), int(got["ContentRange"].rpartition("/")[2]), got["ETag"].strip('"'))
+
     def _get(self, resource: str, prefix: str, path: str, **ranged: str) -> bytes | None:
+        got = self._object(resource, prefix, path, **ranged)
+        return got and got["Body"].read()
+
+    def _object(self, resource: str, prefix: str, path: str, **ranged: str) -> dict | None:
         client, bucket, root = self._target(resource)
         key = self._key(root, _scoped(prefix, path))
         try:
-            body = client.get_object(Bucket=bucket, Key=key, **ranged)["Body"].read()
+            return client.get_object(Bucket=bucket, Key=key, **ranged)
         except Exception as e:  # noqa: BLE001 — botocore's ClientError, by its code
             if self._missing(e):
                 return None
             raise
-        return body
 
     @_guarded
     def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> None:
@@ -126,18 +144,21 @@ class S3Storage:
         """Atomic create-if-absent: a conditional PUT (``If-None-Match: *``); a name that exists
         is a retry if it holds exactly ``data``."""
         data = data.encode() if isinstance(data, str) else data
+        return self._put_new(resource, prefix, path, data) or self.read_bytes(resource, prefix, path) == data
+
+    def _put_new(self, resource: str, prefix: str, path: str, body: Any) -> bool:
         client, bucket, root = self._target(resource)
         p = _scoped(prefix, path)
         if p == "/":
             raise OutOfScope(path)
         try:
-            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data, IfNoneMatch="*")
+            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=body, IfNoneMatch="*")
             return True
         except Exception as e:  # noqa: BLE001
             code = getattr(e, "response", {}).get("Error", {}).get("Code")
             if code not in ("PreconditionFailed", "412", "ConditionalRequestConflict"):
                 raise
-        return self.read_bytes(resource, prefix, path) == data
+        return False
 
     def _children(self, client: Any, bucket: str, key: str) -> list[str]:
         base = f"{key}/" if key else ""
@@ -159,7 +180,7 @@ class S3Storage:
         if key:
             try:
                 head = client.head_object(Bucket=bucket, Key=key)
-                return {"kind": "file", "size": head["ContentLength"]}
+                return {"kind": "file", "size": head["ContentLength"], "version": head["ETag"].strip('"')}
             except Exception as e:  # noqa: BLE001
                 if not self._missing(e):
                     raise
@@ -175,3 +196,46 @@ class S3Storage:
         client, bucket, root = self._target(resource)
         client.delete_object(Bucket=bucket, Key=self._key(root, _scoped(prefix, path)))
         return True
+
+    # ---- files in parts (parts.py) ---------------------------------------------------------------------
+
+    @_guarded
+    def place(self, resource: str, prefix: str, path: str, chunks: Iterator[bytes], exclusive: bool, stage: str) -> bool:
+        """One PUT, which is atomic and leaves nothing behind when it is cut off (an S3 multipart upload
+        would: its parts stay until someone aborts it). S3 joins no objects below 5 MiB, so the whole
+        goes through this Worker, above 8 MiB through a temporary file of its own. S3 takes at most 5 GiB
+        in one PUT."""
+        with tempfile.SpooledTemporaryFile(max_size=8 << 20) as f:
+            for data in chunks:
+                f.write(data)
+            f.seek(0)
+            if exclusive:
+                return self._put_new(resource, prefix, path, f)
+            client, bucket, root = self._target(resource)
+            p = _scoped(prefix, path)
+            if p == "/":
+                raise OutOfScope(path)
+            client.put_object(Bucket=bucket, Key=self._key(root, p), Body=f)
+            return True
+
+    def _below(self, resource: str, path: str) -> tuple[Any, str, str, list[tuple[dict, datetime]]]:
+        """The objects below ``path``, each with the service's time when it was listed."""
+        client, bucket, root = self._target(resource)
+        base = self._key(root, _scoped("/", path)) + "/"
+        out: list[tuple[dict, datetime]] = []
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base):
+            said = page["ResponseMetadata"]["HTTPHeaders"].get("date")
+            now = parsedate_to_datetime(said) if said else datetime.now(timezone.utc)
+            out += [(o, now) for o in page.get("Contents", [])]
+        return client, bucket, base, out
+
+    @_guarded
+    def tree(self, resource: str, path: str) -> list[tuple[str, int, float]]:
+        _, _, base, found = self._below(resource, path)
+        return [(o["Key"][len(base):], o["Size"], (now - o["LastModified"]).total_seconds()) for o, now in found]
+
+    @_guarded
+    def remove(self, resource: str, path: str) -> None:
+        client, bucket, _, found = self._below(resource, path)
+        for o, _ in found:
+            client.delete_object(Bucket=bucket, Key=o["Key"])

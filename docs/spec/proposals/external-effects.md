@@ -186,6 +186,11 @@ Effects stay fenced until step 7. The runbook is `docs/operations/restore.md`.
 
 A Tool whose class is unknown is `nonrepeatable`.
 
+An operation that changes nothing outside, of a Tool that is `idempotent` or `deduplicated` for its others
+(`READS`: a Workspace's `read`, `list`, `stat`, `write_status`), is treated here as `read`: there is no effect to
+report after a restore, and none that needs the ledger first. Its class in SEL4 stays the Tool's
+(programs.md §5). It is served while the ledger is lost or fenced.
+
 ## 4. Tests
 
 | ID | Test | Passes when |

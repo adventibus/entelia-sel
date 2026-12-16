@@ -38,7 +38,7 @@ from typing import Any
 # the operations that invoke something outside, by Tool type, with the request fields that are not
 # part of the call's identity (a credential reference may be renewed between two deliveries)
 EXTERNAL = {
-    "std.workspace": ({"read", "list", "stat", "attach", "write", "delete"}, ()),
+    "std.workspace": ({"attach", "write", "delete", "write_part", "write_end", "write_cancel"}, ()),  # reads change nothing
     "std.sandbox": ({"run", "start", "poll", "cancel", "dispose"}, ()),
     "std.mcp": ({"list", "invoke"}, ("cred",)),
     "std.auth": ({"acquireCredential"}, ()),

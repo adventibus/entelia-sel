@@ -21,6 +21,7 @@ from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
 from entelia_model import Model
 from entelia_std.protocol import state_of
+from fixtures.files import unversioned
 
 
 def data(program, **params):
@@ -154,6 +155,6 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     call("w2", "w1", {"op": "read", "path": "/a/f.txt"})
     call("w3", "w1", {"op": "read", "path": "/b"})
     call("w4", "w1", {"op": "write", "path": "/a/g", "text": "x"})
-    assert result("w2") == {"ok": {"text": "content"}}
+    assert unversioned(result("w2")) == {"ok": {"text": "content"}}
     assert result("w3")["refused"].startswith("out_of_scope")
     assert result("w4") == {"refused": "read_only"}

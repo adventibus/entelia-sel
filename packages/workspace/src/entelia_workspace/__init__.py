@@ -15,7 +15,7 @@ from entelia_std.tool import ToolService, ToolState, first
 
 from entelia_std import runtime
 
-from . import targets
+from . import parts, targets
 from .backend import OutOfScope, StorageBackend, Unavailable
 
 
@@ -32,9 +32,10 @@ class Workspace(ToolService):
 
     type = "std.workspace"
     State = WorkspaceState
-    EFFECT = "idempotent"  # writes and deletes are idempotent; reads take the Tool's one class (SEL4)
+    EFFECT = "idempotent"  # the Tool's one class (SEL4): writes, deletes and parts are idempotent, and so is a read
     OPS = {"read": "invoke", "list": "invoke", "stat": "invoke", "attach": "invoke", "write": "invoke",
-           "delete": "invoke", "narrow": "local", "derive": "local"}
+           "delete": "invoke", **{op: "invoke" for op in parts.OPS}, "narrow": "local", "derive": "local"}
+    READS = ("read", "list", "stat", "write_status")  # they change nothing outside: not in the ledger
     PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
     KEPT = ("scopes",)  # a scope stays while its end comes back and the channel closes
     BINDINGS = ("scopes",)  # then it is forgotten: nothing can arrive through a closed end
@@ -108,7 +109,7 @@ class Workspace(ToolService):
             return read(store, resource, prefix, path, req)
         if op == "list":
             names = store.list(resource, prefix, path)
-            out = P.ok({"names": [n for n in names if not (path == "/" and n == targets.MARKER)]})
+            out = P.ok({"names": [n for n in names if not targets.hidden(f"{path.rstrip('/')}/{n}")]})
             if bounds.size(out) > bounds.content():
                 return P.refused(f"too_large: {len(names)} names in one directory")
             return out
@@ -117,6 +118,8 @@ class Workspace(ToolService):
             return P.ok(st) if st is not None else P.refused("not_found")
         if mode != "rw":
             return P.refused("read_only")
+        if op in parts.OPS:
+            return parts.operate(store, resource, prefix, path, req, runtime.config())
         if op == "delete":
             return P.ok({"deleted": store.delete(resource, prefix, path)})
         text = req.get("text") if req.get("encoding") != "base64" else _decoded(req.get("data"))
@@ -131,8 +134,9 @@ class Workspace(ToolService):
 def read(store: StorageBackend, resource: str, prefix: str, path: str, req: dict) -> dict:
     """A file's text, or its bytes (``encoding: base64``): whole, or the part ``offset``, ``length``
     (bytes) name, with the file's ``size`` and where the ``next`` part starts (text is cut between
-    characters). An answer is committed by its reader too, so more than
-    ``bounds.content`` is refused, with the size, before anything is read."""
+    characters); with the file's ``version``: another one, and the file has changed since. An answer is
+    committed by its reader too, so more than ``bounds.content`` is refused, with the size, before
+    anything is read."""
     binary, part = req.get("encoding") == "base64", "offset" in req or "length" in req
     most = (bounds.content() - bounds.SMALL) // 4 * 3 if binary else bounds.content() - bounds.SMALL
     offset, length = req.get("offset", 0), req.get("length", most)
@@ -141,10 +145,13 @@ def read(store: StorageBackend, resource: str, prefix: str, path: str, req: dict
     st = store.stat(resource, prefix, path)
     if st is None or st.get("kind") != "file":
         return P.refused("not_found")
-    size = st["size"]
+    size, version = st["size"], st.get("version")
     if min(length, size) > most or not part and size > most:
         return P.refused(f"too_large: {size} bytes, at most {most} in one read: read it in parts with offset and length")
-    if not part:
+    if hasattr(store, "read_version"):  # the bytes, the size and the version are of one file
+        found = store.read_version(resource, prefix, path, offset, length if part else most + 1)
+        data, size, version = found or (None, size, version)
+    elif not part:
         data = store.read_bytes(resource, prefix, path)
     elif offset >= size or not length:
         data = b""
@@ -156,8 +163,9 @@ def read(store: StorageBackend, resource: str, prefix: str, path: str, req: dict
         return P.refused("not_found")
     if len(data) > most:  # it grew since
         return P.refused(f"too_large: {len(data)} bytes, at most {most} in one read: read it in parts with offset and length")
+    said = {"version": version} if version else {}
     if binary:
-        return P.ok({"data": base64.b64encode(data).decode(), **({"size": size, "next": offset + len(data)} if part else {})})
+        return P.ok({"data": base64.b64encode(data).decode(), **({"size": size, "next": offset + len(data)} if part else {}), **said})
     try:
         text = data.decode()
     except UnicodeDecodeError as e:
@@ -165,7 +173,7 @@ def read(store: StorageBackend, resource: str, prefix: str, path: str, req: dict
             return P.refused("not_found")  # not text
         data = data[:e.start]  # the part ends inside a character: the next one starts with it
         text = data.decode()
-    return P.ok({"text": text, **({"size": size, "next": offset + len(data)} if part else {})})
+    return P.ok({"text": text, **({"size": size, "next": offset + len(data)} if part else {}), **said})
 
 
 def _decoded(data: object) -> bytes | None:

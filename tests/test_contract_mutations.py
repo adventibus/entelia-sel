@@ -29,6 +29,7 @@ HERE = Path(__file__).parent / "histories"
 SESSION, OVER, LOST, TWO = "session", "session-over", "worker-lost", "two-sessions"
 BURST, MIGRATION = "registry-burst", "registry-migration"
 RESOLVED = "effect-resolved"  # a killed run, resolved by the user (external-effects.md C-c)
+PARTS = "file-parts"  # an upload one session began and another continued and ended
 CASES: dict[str, tuple] = {}
 
 
@@ -180,7 +181,7 @@ def case(name: str, history: str, *rules: str) -> Callable:
     return add
 
 
-@pytest.mark.parametrize("name", [SESSION, OVER, LOST, TWO, BURST, MIGRATION, RESOLVED])
+@pytest.mark.parametrize("name", [SESSION, OVER, LOST, TWO, BURST, MIGRATION, RESOLVED, PARTS])
 def test_the_histories_satisfy_every_contract(name):
     assert found(original(name))[0] == []
 
@@ -494,6 +495,46 @@ def _(m: Mutation) -> None:
     used = {"prefix": "/users"}  # and the Sandbox uses what it was given
     s, _ = m.find(lambda d: d.type == "std.sandbox" and any(is_ok(w, "attach") for _, w in d.reads))
     m.state(s.actor, s.i, lambda x: [r["attached"].update(used) for r in [*x.get("record", []), *x.get("work", [])] if "attached" in r])
+
+
+def accepted(op: str, last: bool = False) -> Callable[[Commit], Any]:
+    return wrote("std.workspace", test=lambda v: is_ok(v, op) and (not last or v["out"]["ok"]["next"] == v["req"]["size"]))
+
+
+@case("a file said to be whole that is not the one announced", PARTS, "workspace/parts/whole")
+def _(m: Mutation) -> None:
+    """Its first part had other bytes, and nobody asked the storage where the upload stands."""
+    _, (_, v) = m.find(accepted("write_part"))
+    up, other = v["req"], b64(b"x" * len(unb64(v["req"]["data"])))
+    stands = {"next": v["out"]["ok"]["next"]}
+
+    def change(x: Any) -> Any:
+        if isinstance(x, dict) and x.get("data") == up["data"]:
+            return {**x, "data": other}
+        if isinstance(x, dict) and "part_bytes" in x and x["next"] == stands["next"]:
+            return {**x, "next": 0}
+        return x if not isinstance(x, str) or "the next part starts at" not in x else "unavailable"
+    m.everywhere(lambda x: {k: change(w) for k, w in change(x).items()} if isinstance(x, dict) else x)
+
+
+@case("a file said to be whole with a part missing", PARTS, "workspace/parts/whole")
+def _(m: Mutation) -> None:
+    """The last part's answer is a refusal, everywhere it was told."""
+    _, (_, v) = m.find(accepted("write_part", last=True))
+    m.everywhere(lambda x: {"refused": "unavailable"} if x == v["out"] else x)
+
+
+@case("a part kept beyond the file's end", PARTS, "workspace/parts/kept")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(accepted("write_part"))
+    out = {"ok": {**v["out"]["ok"], "next": v["out"]["ok"]["next"] - 1}}
+    m.everywhere(lambda x: out if x == v["out"] else x)
+
+
+@case("a part written through a read-only end", PARTS, "workspace/W2", "workspace/W2/told")  # its refusals tell of the storage
+def _(m: Mutation) -> None:
+    m.find(accepted("write_part"))
+    m.everywhere(lambda x: "r" if x == "rw" else x)
 
 
 # ---- SEL5, SEL8: the registry ------------------------------------------------------------------------

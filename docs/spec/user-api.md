@@ -66,7 +66,7 @@ is a User executor of that session and principal before using it (§3).
 | `GET /v1/sessions/{id}/effects` → `{unresolved, effects_abandoned, generation, journal_length}` | external effects whose outcome is not known (below); the principal, and a delegate granted `resolve` |
 | `POST /v1/sessions/{id}/effects/{call_id}` `{lane, seq, generation, disposition, evidence?, note?}` → `202 {seq}` | a `resolve` request to `U` on a control lane: what the user says became of the effect (below) |
 
-**Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
+**Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete|…, path,
 encoding?, text?, data?, exclusive?, offset?, length?}` is the session principal's own (not delegable). `U` sends
 exactly that call to the Workspace through its own scoped end of the session's workspace service, so
 the Workspace answers within the principal's scope (`out_of_scope` otherwise). With `encoding:
@@ -76,7 +76,38 @@ too_large`), and so does one answer. A `read` of a larger file is refused, `too_
 at most <n> in one read: read it in parts with offset and length`. With `offset` or `length` (bytes) a
 `read` answers that part, `{text | data, size, next}`: the file's size, and the `offset` of the next
 part (text is cut between characters). A `list` above the bound is refused `too_large`. The contract checks verify that a
-dispatched `file` request is one call, the admitted one, through that end.
+dispatched `file` request is one call, the admitted one, through that end. A `read` and a `stat` of a file also
+answer its `version`: a client that reads in parts starts again when it is another one.
+
+**Files larger than one request** are written in parts (added 2026-12-17; programs.md §10.1). The client chooses an
+id for the upload (`upload`, 1 to 128 characters, random) and sends, in every request of it, `path`, `upload`, and the
+whole file's `size` in bytes and `sha256` (64 lower-case hexadecimal digits):
+
+| `action` | Further fields | `ok` |
+|---|---|---|
+| `write_status` | — | `{next, ended, part_bytes, max_bytes}`: where the next part starts (0: nothing is there), the largest part, the largest file |
+| `write_part` | `offset`, `data` (base64, at most `part_bytes` bytes) | `{next, size}` |
+| `write_end` | `exclusive?` | `{size, version}`: the file is at `path` |
+| `write_cancel` | — | `{}` |
+
+1. `write_status`; 2. `write_part` from `next` on, one after another, each with the `next` of the answer before it;
+3. `write_end`. Until then the old file, or none, is at `path`. **After any failure** (a lost answer, an
+`unknown` outcome, a new session, a reload of the page) the client begins again at 1 with the same `upload`, and
+continues; every one of these requests can be made again. It releases each request once read.
+
+| Refusal | What the client does |
+|---|---|
+| `wrong_order: the next part starts at N`, `missing_part: the next part starts at N` | continues at `N` |
+| `too_large: …` | the file, or the part, is above the limit it names: tells the user |
+| `wrong_sha256: …` | the parts are gone: starts again at 0 (the file changed while it was read) |
+| `conflict: …`, `beyond_size: …`, `bad_request` | a fault of the client: cancels |
+| `exists` | `exclusive`, and another file is there |
+| `ended` | this upload is done: another one needs another `upload` |
+| `quota: …`, `too_many_uploads: …` | cancels or ends another upload, or waits: abandoned ones go after a day |
+| `out_of_scope`, `read_only`, `not_a_file`, `unavailable` | as for `write` |
+
+`entelia_session.client.SessionClient` has both directions: `upload(path, data)` and `download(path)`. Files are read
+and listed also while the effect ledger cannot be used; writing waits for it.
 
 **History.** A conversation's history is the transcript its Agent archives in the principal's own
 workspace, `<home>/conversations/<session>/<c>/transcript/<seq>-<digest>.json`. `<c>` is the

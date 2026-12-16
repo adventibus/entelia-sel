@@ -12,6 +12,7 @@ from entelia_session.gateway import Gateway
 from entelia_std.authz import LocalPolicy
 from entelia_workspace.backend import OutOfScope
 from entelia_workspace.storage import LocalStorage
+from fixtures.files import unversioned
 
 
 def test_storage_never_follows_a_link_out_of_the_scope(tmp_path):
@@ -31,7 +32,7 @@ def test_storage_never_follows_a_link_out_of_the_scope(tmp_path):
     s.write("u", alice, "/users/alice/notes/a.txt", "ok")
     assert s.read("u", alice, "/users/alice/notes/a.txt") == "ok"
     assert s.stat("u", alice, "/users/alice/notes") == {"kind": "dir"}
-    assert s.stat("u", alice, "/users/alice/notes/a.txt") == {"kind": "file", "size": 2}
+    assert unversioned(s.stat("u", alice, "/users/alice/notes/a.txt")) == {"kind": "file", "size": 2}
     assert s.delete("u", alice, "/users/alice/notes/a.txt") and s.stat("u", alice, "/users/alice/notes/a.txt") is None
 
 
@@ -140,7 +141,7 @@ def test_a_workspace_keeps_any_bytes_and_answers_them_as_base64(backend, tmp_pat
     b64 = base64.b64encode(data).decode()
     op = lambda req: Workspace.operate(store, "users", "/users/alice", "rw", req["path"], req)  # noqa: E731
     assert "ok" in op({"op": "write", "path": "/users/alice/x.bin", "encoding": "base64", "data": b64})
-    assert op({"op": "read", "path": "/users/alice/x.bin", "encoding": "base64"}) == {"ok": {"data": b64}}
+    assert unversioned(op({"op": "read", "path": "/users/alice/x.bin", "encoding": "base64"})) == {"ok": {"data": b64}}
     assert op({"op": "read", "path": "/users/alice/x.bin"}) == {"refused": "not_found"}
     assert op({"op": "write", "path": "/users/alice/y.bin", "encoding": "base64", "data": "%%%"}) == {"refused": "bad_request"}
     created = {"op": "write", "path": "/users/alice/z.bin", "encoding": "base64", "data": b64, "exclusive": True}

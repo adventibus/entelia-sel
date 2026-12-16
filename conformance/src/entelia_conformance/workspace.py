@@ -8,20 +8,32 @@ requests: ``narrow(σ')``; ``derive``, which is ``narrow`` to the reading end's 
 for that same scope; every other operation is an ``op(o)``. A narrowing's result names ``ē``, the
 requester's new end; its dual is the service's, which the scope record must name.
 
-Rules: ``W0/changed``, ``W0/removed``, ``W0/new``, ``W0/initial``, ``W0/decode``; ``W1``; ``W2``; ``W3``.
+Rules: ``W0/changed``, ``W0/removed``, ``W0/new``, ``W0/initial``, ``W0/decode``; ``W1``; ``W2``; ``W3``;
+``parts/kept``, ``parts/whole``: a file written in parts (programs.md §10.1) is the one announced. A part said to be kept lies
+within the file's ``size``, and what is said to come next is not before its end; and an upload said to
+be ended had, in the order of their offsets, parts that together are ``size`` bytes with that ``sha256``.
+The storage can have a part whose answer is in no history (its session ended first, or a restore took it
+back). Who continues such an upload learns where it stands from the storage, so that answer (``next``,
+or "the next part starts at") counts as evidence of the parts before it, and their digest is then not compared.
+
 A refusal is no result and needs no scope, except that a refusal that tells about the storage (a
 file's absence, say) for an operation outside the scope is reported under ``W2/told``: fail-closed
 means nothing is learned either."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import posixpath
+import re
 from typing import Any
 
 from .commits import Commit, Contract, dual, end, ok, outcome
 from .tools import introduced, record
 
-CHANGES = ("write", "delete")
+CHANGES = ("write", "delete", "write_part", "write_end", "write_cancel")
+UPLOAD = ("write_part", "write_end", "write_status", "write_cancel")
+NEXT = re.compile(r"(?:wrong_order|missing_part): the next part starts at (\d+)")
 SCOPE_REFUSALS = ("no_scope", "out_of_scope", "beyond_scope", "bad_request", "program_error")  # tell nothing of the storage
 
 
@@ -48,6 +60,10 @@ def scopes(x: dict) -> dict[str, tuple]:
 
 class WorkspaceContract(Contract):
     name = "workspace"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.uploads: dict[tuple, tuple[Any, int]] = {}  # (storage, prefix, path, upload, size, sha256) → (hash so far, or None, next)
 
     def step(self, c: Commit) -> None:
         for e, child in c.spawns:
@@ -135,6 +151,8 @@ class WorkspaceContract(Contract):
                 if (cred.get("driver"), cred.get("resource")) != (c.view.get("driver"), c.view.get("resource")):
                     self.fail("W3", c, f"{where}: a credential for another resource")
             else:
+                if op in UPLOAD and q.keys() >= {"path", "upload", "size", "sha256"}:
+                    self.parts(c, where, scope, q, out)
                 allowed = scope is not None and inside(q.get("path"), scope[0]) and (op not in CHANGES or scope[1] == "rw")
                 if outcome(out) == "ok":
                     self.met["W2 operation"] += 1
@@ -149,3 +167,31 @@ class WorkspaceContract(Contract):
             if v[0] == "intent" and (via, k) not in record(c.view) and v[1]["op"] not in ("narrow", "derive", "attach") \
                     and (via not in s0 or not inside(v[1].get("path"), s0[via][0])):
                 self.fail("W2", c, f"{v[1]['op']}({k}) through {via} begun outside the scope {s0.get(via)}")
+
+    def parts(self, c: Commit, where: str, scope: tuple | None, q: dict, out: Any) -> None:
+        up = (c.view.get("driver"), c.view.get("resource"), (scope or ("",))[0], *(q[f] for f in ("path", "upload", "size", "sha256")))
+        digest, at = self.uploads.get(up, (hashlib.sha256(), 0))
+        said = ok(out) if outcome(out) == "ok" else None
+        if said is None or q["op"] == "write_status":  # what the storage says of it
+            told = NEXT.fullmatch(str(out.get("refused", ""))) if isinstance(out, dict) else None
+            stands = said["next"] if said else int(told[1]) if told else at
+            if stands > at:
+                self.met["upload continued"] += 1
+                self.uploads[up] = (None, stands)
+        elif q["op"] == "write_cancel":
+            self.uploads.pop(up, None)
+        elif q["op"] == "write_part":
+            self.met["part kept"] += 1
+            data = base64.b64decode(q["data"])
+            stop = q["offset"] + len(data)
+            if not stop <= said["next"] <= q["size"]:
+                self.fail("parts/kept", c, f"{where}: {len(data)} bytes at {q['offset']} of {q['size']}, next {said['next']}")
+            if said["next"] == stop and q["offset"] in (0, at):  # the newest part; at 0, perhaps an upload begun again
+                digest = hashlib.sha256() if q["offset"] == 0 else digest and digest.copy()
+                if digest is not None:
+                    digest.update(data)
+                self.uploads[up] = (digest, stop)
+        else:
+            self.met["file ended"] += 1
+            if at != q["size"] or said["size"] != q["size"] or digest is not None and digest.hexdigest() != q["sha256"]:
+                self.fail("parts/whole", c, f"{where}: said to be whole, with {at} of {q['size']} bytes sent, or not those announced")

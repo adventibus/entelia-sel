@@ -13,6 +13,8 @@ The transport is a function ``call(method, path, body) -> (status, answer)`` for
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import secrets
 import time
 from typing import Any, Callable
@@ -162,6 +164,57 @@ class SessionClient:
         """``low`` of the lane holding the request labelled ``label`` (None: no such lane now)."""
         lane = self.sent[label][0]
         return next((ln["low"] for ln in self.view()[1].get("lanes", []) if ln["lane"] == lane), None)
+
+    # ---- files of any size (docs/spec/user-api.md, Files) -----------------------------------------------
+
+    def file(self, action: str, path: str, timeout_s: float = 60.0, **fields: Any) -> dict:
+        """One ``file`` request and its result, released once read. ``Refused`` if it is not taken, or if a
+        restore left its outcome unknown (``unknown`` before that: the session has not read it yet)."""
+        label = f"file-{secrets.token_hex(8)}"
+        deadline, generation = time.monotonic() + timeout_s, self.generation()
+        while (sent := self.post(label, {"op": "file", "action": action, "path": path, **fields}))[0] == 429:
+            if time.monotonic() > deadline:  # no room until something of the session is released
+                raise Refused(*sent)
+            time.sleep(self.poll_s)
+        if sent[0] != 202:
+            raise Refused(*sent)
+        while (out := self.status(label))["status"] != "done":
+            if out["status"] in ("refused", "retired") or out["status"] == "unknown" and out.get("generation") != generation:
+                raise Refused(409, out)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"file {action} {path}")
+            time.sleep(self.poll_s)
+        self.release(label)
+        del self.sent[label]
+        return out["result"]
+
+    def upload(self, path: str, data: bytes, upload: str | None = None, exclusive: bool = False, part: int | None = None) -> dict:
+        """Writes ``data`` in parts; the file appears whole, at the end. Given the same ``upload`` id and
+        data again (after a failure, also by another client), it continues where the storage stands.
+        ``part``: the bytes in one part, if fewer than the largest allowed."""
+        said = {"upload": upload or secrets.token_hex(16), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        at = self.file("write_status", path, **said)
+        size = min(part or len(data), at["ok"]["part_bytes"]) if "ok" in at else 0
+        while "ok" in at and at["ok"]["next"] < len(data):
+            n = at["ok"]["next"]
+            at = self.file("write_part", path, **said, offset=n, data=base64.b64encode(data[n:n + size]).decode())
+        return self.file("write_end", path, **said, exclusive=exclusive) if "ok" in at else at
+
+    def download(self, path: str) -> bytes | None:
+        """A file, read in ranges that are all of one version of it (begun again when it changes); None
+        if there is none."""
+        while True:
+            got, version = b"", None
+            while True:
+                out = self.file("read", path, encoding="base64", offset=len(got))
+                if "ok" not in out:
+                    return None
+                version = version or out["ok"]["version"]
+                if out["ok"]["version"] != version:
+                    break
+                got += base64.b64decode(out["ok"]["data"])
+                if len(got) >= out["ok"]["size"]:
+                    return got
 
     # ---- release (R4) ------------------------------------------------------------------------------
 
