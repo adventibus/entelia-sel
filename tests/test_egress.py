@@ -12,7 +12,7 @@ import json
 
 from entelia_session.gateway import Gateway
 
-SID, ALICES, BOBS = "cccccccc", "a" * 32, "b" * 32
+SID, ALICES, BOBS, CAROLS = "cccccccc", "a" * 32, "b" * 32, "c" * 32
 USERS = ("alice", "bob", "carol", "dave")  # the principal, two delegates, a stranger
 
 
@@ -21,18 +21,28 @@ def lane(owner: str, at: int, low: int) -> dict:
 
 
 def request(seq: int, of: str, status: str, **more) -> dict:
-    return {"op": "task", "seq": seq, "lane": of, "status": status, **more}
+    return {"op": "task", "by": STATE_LANES[of]["owner"], "seq": seq, "lane": of, "status": status, **more}
+
+
+def prompt(n: int, observers: list | None) -> dict:
+    """A question U's policy let the principal and carol answer, resolved; ``observers``: the asker's."""
+    return {"iota": {"chan": {"init": n}, "sign": "+"}, "question": f"question {n}?", "allowed": ["alice", "carol"],
+            "responders": None, "observers": observers, "status": "resolved", "answer": f"answer {n}", "by": "carol"}
+
+
+STATE_LANES = {ALICES: lane("alice", 0, 1), BOBS: lane("bob", 1024, 1024), CAROLS: lane("carol", 2048, 2048)}
 
 
 STATE = {
-    "session": SID, "alias": f"session.{SID}", "principal": "alice", "next_seq": 2048, "conflicts": [], "conversations": {},
+    "session": SID, "alias": f"session.{SID}", "principal": "alice", "next_seq": 3072, "conflicts": [], "conversations": {},
     "delegations": [["bob", ["reserve", "task"]], ["carol", ["respond"]]],
-    "lanes": {ALICES: lane("alice", 0, 1), BOBS: lane("bob", 1024, 1024)},
+    "lanes": STATE_LANES,
     "requests": {"1": request(1, ALICES, "done", out={"ok": {"text": "alice's result"}}),
                  "2": request(2, ALICES, "dispatched"),
                  "1024": request(1024, BOBS, "done", out={"ok": {"text": "bob's result"}}),
-                 "1025": request(1025, BOBS, "accepted")},
-    "prompts": [{"iota": {"chan": {"init": 7}, "sign": "+"}, "question": "may I?", "status": "resolved", "answer": "yes", "by": "alice"}],
+                 "1025": request(1025, BOBS, "accepted"),
+                 "2048": request(2048, CAROLS, "done", op="respond", prompt="init.8", out={"ok": {"answer": "answer 8", "by": "carol"}})},
+    "prompts": [prompt(7, None), prompt(8, ["carol"])],
 }
 
 
@@ -49,8 +59,8 @@ def answers(g: Gateway) -> set[tuple]:
     """Every item each user gets: ``(user, seq, status, result)``, every lane and number asked for."""
     out = set()
     for u in USERS:
-        for name in (ALICES, BOBS):
-            for seq in (0, 1, 2, 3, 1024, 1025, 1026, 4096):
+        for name in STATE_LANES:
+            for seq in (0, 1, 2, 3, 1024, 1025, 1026, 2048, 4096):
                 status, body = g.get_request(u, SID, name, str(seq))
                 if status == 200 and body["status"] != "unknown":
                     out.add((u, seq, body["status"], json.dumps(body.get("result"))))
@@ -59,26 +69,29 @@ def answers(g: Gateway) -> set[tuple]:
 
 def visible() -> set[tuple]:
     """``Visible``, from the Lean definition: a recorded status, and a recorded result, for the
-    principal or the input's own user (the observer policy here); ``retired`` is the lane's bound."""
+    principal or the input's own user (the observer policy here); ``retired`` is the lane's bound. The
+    result of a response is a resolution: SEL10 shows it to the question's observers only, so to the
+    principal as no result when the question excludes them."""
     items = {(int(k), r["lane"], r["status"], json.dumps(r.get("out"))) for k, r in STATE["requests"].items()}
     items |= {(0, ALICES, "retired", "null")}
-    return {(u, seq, status, result) for u in USERS for seq, of, status, result in items
+    return {(u, seq, status, "null" if seq == 2048 and u != "carol" else result) for u in USERS for seq, of, status, result in items
             if u == STATE["principal"] or u == STATE["lanes"][of]["owner"]}
 
 
 def test_a_user_reads_exactly_the_items_visible_to_them():
     got = answers(gateway())
     assert got == visible()
-    assert {u for u, *_ in got} == {"alice", "bob"}  # delegation to act (carol) is not permission to observe
+    assert {u for u, *_ in got} == {"alice", "bob", "carol"}
+    assert {s for u, s, *_ in got if u == "carol"} == {2048}  # a delegation to act is not permission to observe
     assert gateway().get_request("dave", SID, ALICES, "1") == (404, {"error": "unknown_session"})
 
 
 def test_lanes_and_prompts_go_to_their_users_only():
     g = gateway()
     lanes = {u: {ln["lane"] for ln in g.get_lanes(u, SID)[1].get("lanes", [])} for u in USERS}
-    assert lanes == {"alice": {ALICES, BOBS}, "bob": {BOBS}, "carol": set(), "dave": set()}
+    assert lanes == {"alice": {ALICES, BOBS, CAROLS}, "bob": {BOBS}, "carol": {CAROLS}, "dave": set()}
     prompts = {u: len(g.get_prompts(u, SID)[1].get("prompts", [])) for u in USERS}
-    assert prompts == {"alice": 1, "bob": 0, "carol": 1, "dave": 0}  # carol's scope covers ``respond``
+    assert prompts == {"alice": 1, "bob": 0, "carol": 2, "dave": 0}  # carol's scope covers ``respond``; one question is hers alone
 
 
 def test_a_gateway_that_shows_a_session_to_anyone_or_invents_a_result_is_found():

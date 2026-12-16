@@ -45,15 +45,15 @@ A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functio
 | SEL7.3 I3 | routes from bindings: an end `U` uses for a task is the answer to its own keyed call; a conversation's end is that of `U`'s spawn | enforced | `session/binding`, with `caller` |
 | SEL-15 | delivery conditional on a read | enforced | `session_flows` |
 | SEL7.3 egress | a recorded result is the answer to its request's own dispatch, read in that commit, and never changes | enforced | `session/result`, `session/result-kept`; `ingress` (no result for a retired number) |
-| SEL7.3 egress, responses | a `respond` request's result (`ResultsGrounded` for responses) | outstanding | §4: SEL-03 |
-| SEL7.3 `Visible` | a user reads of a session only what is recorded, and only as its principal or the request's own user | enforced | a read is no commit, so no history shows it: `test_egress.py` compares the gateway's answers with the Lean relation for every user and item |
+| SEL7.3 egress, responses | a `respond` request's result is the `Resolved` or `NotAdmitted` that names it, read on its question's ι after its one dispatch; any other answer is one of `U`'s own, marked `own`, for every operation (`ResultsGrounded`) | enforced | `interaction/result`, `respond`, `responder`, `message`, `withdrawn`; the mapping of `U`'s entry to Formal's record and result: `user-api.md` §3 |
+| SEL7.3 `Visible` | a user reads of a session only what is recorded, and only as its principal or the request's own user; a resolution, only as an observer of its question | enforced | a read is no commit, so no history shows it: `test_egress.py` compares the gateway's answers with the Lean relation for every user and item, a response to a question that excludes the principal included |
 | SEL7.3 | VerifiedAuth: the assertion verified before admission | trusted implementation assumption | the assertion is never committed (by design), so no checker can see it; negative end-to-end tests |
 | SEL7.3 | dispatch target checked by its initialization contract | enforced | the session refuses a target whose descriptor refuses the parameters (`bad_target`); `_declared_init` |
 | SEL8, SEL-7 | listing sound and complete for the table and the descriptions (D1) | enforced | `registry/list`; descriptions at creation: `table_granted` |
 | SEL9 | an Auth's bindings: made by a `session` or `derive` it read, never changed; a credential only to a principal the policy allows, for a resource the end is for, and a reference, never a secret | enforced | `auth/initial`, `binding`, `credential` |
 | SEL9, SEL-17 | the backend's answers are sound for the call's arguments | external hypothesis | $H_{\mathrm{auth}}$ |
 | SEL9 | credential mediation: no secret in committed data | external hypothesis | $H_{\mathrm{cred}}$; tested: the end-to-end teardown searches the store and journal for every secret |
-| SEL10, SEL-18 | User Interaction: identity, responder, response admission, lifetime with the entry | outstanding | §4: SEL-03 |
+| SEL10, SEL-18 | User Interaction: ι allocated with the intent and naming one call for ever (`IdentityAllocated`, `IdentityInjective`), kept with its entry (`KeptWithEntry`), a response admitted only through ι from a user the question admits (`ResponseAdmitted`), a result told only once recorded (`Announced`), one resolution observed (`Observed`), the entry gone only by T0 | enforced | `interaction/identity`, `admitted`, `announced`, `mirror`, `service`, `reclaim`; `tool-contract`, `tool_records` (a mutation for every tag: `test_interaction_lifecycle.py` I-11) |
 | SEL11 W0, SEL-6 | a scope is kept unchanged until its channel is closed; a new one only for the end its narrowing made in that commit | enforced | `workspace/W0/*` |
 | SEL11 W1, SEL-6 | narrowing only | enforced | `workspace/W1` |
 | SEL11 W2 | a committed result only for an operation within the end's scope; a refusal tells nothing of what is outside | enforced | `workspace/W2`, `workspace/W2/told`; `confinement` (a session's scopes under its principal's prefix) |
@@ -247,14 +247,7 @@ The Agent also stops a task after `MAX_TOOL_CALLS` (32) tool calls, so no Model 
 
 ## 4. Outstanding
 
-| Property | What is missing |
-|---|---|
-| SEL10, SEL-18: User Interaction (`IdentityAllocated`, `IdentityInjective`, `KeptWithEntry`, `ResponseAdmitted`, `Observed`) | the lifecycle against the final contracts, and a checker on retained histories: SEL-03 |
-| SEL7.3 `ResultsGrounded` for a `respond` request | the same work: SEL-03 |
-
-The Interaction service keeps the results of a closed end (it removes nothing then). SEL4 T0 permits
-the removal and does not ask for it, so this is bounded growth, not a violation; it belongs to the same
-work.
+No property of §1 is outstanding.
 
 Formal 0.1.2 gives no contract for reclaiming a released key's unsettled `intent`: it is kept until an
 operator resolves it (contract-table.md §6, SEL-04).

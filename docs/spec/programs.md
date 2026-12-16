@@ -391,7 +391,8 @@ naming ι, by a user the recorded question admits, resolves the pending intent o
 `{"answer", "by"}`, reply to the asker, `Resolved` on ι). Any other response changes nothing: for a
 resolved ι it is told the resolution if its user is admitted; from a user the question excludes it
 is answered `NotAdmitted`; through any other end, or naming another channel, it is counted as stray.
-A question nobody answers is ended by an answer or with the service
+A question is ended by an answer, by its asker (`Withdraw`, or its end come back: settled
+`uncertain`, ι given back to `U`) or with the service
 ([`user-api.md`](user-api.md) §3). The delegated path is `U`'s: the response it sends was
 committed by `U` under BoundAuthorized (§7.2).
 
