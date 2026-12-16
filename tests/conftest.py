@@ -11,3 +11,11 @@ pytest_plugins = ["entelia.testing"]
 
 from deployment import deployment  # noqa: E402, F401
 from fixtures.minio import minio  # noqa: E402, F401
+
+
+def pytest_runtest_setup(item):
+    """An ``artifacts`` test needs scripts/artifacts.py's output: skipped, never failed, without it."""
+    import os
+    if item.get_closest_marker("artifacts") and not os.environ.get("ENTELIA_ARTIFACTS"):
+        import pytest
+        pytest.skip("artifacts: set ENTELIA_ARTIFACTS to scripts/artifacts.py's output")
