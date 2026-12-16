@@ -101,7 +101,7 @@ continues; every one of these requests can be made again. It releases each reque
 | `too_large: …` | the file, or the part, is above the limit it names: tells the user |
 | `wrong_sha256: …` | the parts are gone: starts again at 0 (the file changed while it was read) |
 | `conflict: …`, `beyond_size: …`, `bad_request` | a fault of the client: cancels |
-| `exists` | `exclusive`, and another file is there |
+| `exists` | `exclusive`, and another file is there: this upload is over |
 | `ended` | this upload is done: another one needs another `upload` |
 | `quota: …`, `too_many_uploads: …` | cancels or ends another upload, or waits: abandoned ones go after a day |
 | `out_of_scope`, `read_only`, `not_a_file`, `unavailable` | as for `write` |

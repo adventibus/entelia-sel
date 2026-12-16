@@ -122,6 +122,10 @@ class Upload:
         if size != self.size or digest.hexdigest() != self.sha256:
             raise Wrong("wrong_sha256: the parts are not the file announced")
 
+    def drop_parts(self) -> None:
+        for at, n in self.parts.items():
+            self.store.delete(self.resource, "/", self.file(at, n))
+
     def remove(self, name: str | None = None) -> None:
         self.store.remove(self.resource, f"{self.scope}/{name or self.name}")
 
@@ -152,6 +156,8 @@ def operate(store: Any, resource: str, prefix: str, path: str, req: dict, cfg: d
     if at is not None and at["kind"] != "file":
         return P.refused("not_a_file")
     if op == "write_end":
+        if ended:
+            up.drop_parts()  # a kill may have left some
         return ended or end(up, prefix, path, req)
     return P.refused("ended") if ended else part(up, req, cfg)
 
@@ -194,8 +200,7 @@ def end(up: Upload, prefix: str, path: str, req: dict) -> dict:
     else:
         out = P.refused("exists")
     up.store.write(up.resource, "/", f"{up.dir}/{ENDED}", json.dumps(out))
-    for at, n in up.parts.items():
-        up.store.delete(up.resource, "/", up.file(at, n))
+    up.drop_parts()
     done = sorted((names[ENDED][1], u) for u, names in up.uploads.items() if ENDED in names)
     for _, old in done[KEPT - 1:]:  # the oldest answers go
         up.remove(old)

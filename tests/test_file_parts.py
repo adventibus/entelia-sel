@@ -295,6 +295,7 @@ def test_a_kill_at_any_step_of_the_end_leaves_the_old_file_or_the_new_one(store,
         out = c.call("write_end", exclusive=exclusive)
         assert out["ok"]["size"] == 900 and c.now() == c.data, n
         assert c.call("write_end", exclusive=exclusive) == out
+        assert not [x for x in c.staged() if f"/{kept_name(c)}/" in x and parts.NAME.fullmatch(x.rsplit("/", 1)[1])], n  # no part left
         if not was_killed:
             break
         n += 1
