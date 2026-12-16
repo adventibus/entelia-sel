@@ -59,8 +59,8 @@ is a User executor of that session and principal before using it (§3).
 | `POST /v1/sessions/{id}/requests` `{lane, seq, generation, op, key?, …}` → `202 {seq}` | submits `{op, lane, seq, key?, assertion, …}` to `session.<id>`, fenced by `generation`; a request is identified by its `seq` (I2); `key` is the client's own label, compared by nothing |
 | — the requests `U` takes ([`agent.md`](agent.md) §8) | `task {text}` (the default op: a one-shot conversation), `open` → `{conversation}`, `message {conversation, text}`, `stop {conversation}`, `close {conversation}`, `refresh {conversation}`, `end`, `respond`, `delegate`, `file {action, path, …}`; each answered in the request's result |
 | `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal) |
-| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts addressed to the user, from `U`'s record: `pending`, or `resolved` with its resolution |
-| `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane; its result is the prompt's resolution (the recorded one if it was already resolved) |
+| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts the authenticated user may answer (both restrictions, below), from `U`'s mirror: `pending`, `resolved` with the service's resolution, or `withdrawn` |
+| `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane: `accepted`, `dispatched` (its one `Respond` written on ι), then `done` with the service's resolution `{answer, by}`; `done` at once with the resolution if the prompt is already resolved, `refused("withdrawn")` if it is withdrawn, `refused("not_authorized")` from a user `U`'s policy does not allow, `refused("not_responder")` from a user outside the asker's restriction, `refused("unknown_prompt")` for a prompt `U` does not hold |
 
 **Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
 encoding?, text?, data?, exclusive?}` is the session principal's own (not delegable). `U` sends
@@ -116,6 +116,25 @@ revision 5: the contract in full, with every answer code).
 - Every mutating call carries the `generation` the client read; the Engine refuses the input if a
   restore has changed it (E-09). After a generation change, `unknown` and `retired` are unknown
   outcomes, never "not executed".
+
+**Prompts** ([`proposals/interaction-lifecycle.md`](proposals/interaction-lifecycle.md), SEL-03
+revision 2, approved 2026-12-16):
+- The User Interaction service resolves a prompt; `U` keeps a mirror of what it has read from the
+  service. A `pending` prompt is "not resolved as of `U`'s last read", never "not resolved"; a
+  `resolved` one is always the service's committed resolution, and never changes.
+- One `Respond` is written per prompt, for the first response in `U`'s input order; every response
+  to the prompt is answered with the one resolution. `by` is the user who answered: a delegate's
+  response records the delegate, not the session's principal.
+- Two restrictions decide who may answer a prompt, and a response must pass both: `U`'s policy
+  (the principal and the users holding a `respond` delegation when `U` takes the prompt; a later
+  delegation does not widen it), and the asker's optional `responders` list, carried with the
+  prompt. Only users both admit see the prompt.
+- `withdrawn`: the asker no longer waits (its turn was stopped, its Agent closed, or the service
+  ended) and nothing was resolved. Responses waiting for it are `refused("withdrawn")`. A
+  resolution the service committed is always delivered first: it is never shown `withdrawn`.
+- A settled prompt (`resolved` or `withdrawn`) stays listed while a response naming it is
+  unreleased, and among the last `session_limits.settled_prompts` settled prompts of the session
+  (default 64); then it is dropped and its channel closed. A pending prompt is never dropped.
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
 `done` means a reply was committed by `U`; `retired` means the `seq` was released; `unknown` means
