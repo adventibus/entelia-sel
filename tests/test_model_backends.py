@@ -1,0 +1,315 @@
+"""Backends selected by executors, connected by Workers (sel-target.md §6.0, the Model reference;
+gate items 29, 30, 36, 38): one Model Worker serves executors on different inference services;
+the generic provider makes Model executors within its policy; an Agent gets its own Model from a
+provider; a target the Worker cannot resolve is never served by another backend."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from entelia_model import targets
+from entelia_model.chat_completions import ChatCompletions
+from fixtures import fake_inference
+
+ALICE = "tok-alice"
+REQ = {"op": "infer", "messages": [{"role": "user", "text": "hello"}]}
+
+
+def models(d) -> dict:
+    return {e: x for e, t, x, _ in d.states() if t == "std.model"}
+
+
+# ---- the package's own resolution -------------------------------------------------------------
+
+
+def test_a_target_is_resolved_by_the_worker_or_refused_never_replaced(tmp_path):
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text(json.dumps({"k": "s3cret"}))
+    cfg = {"model_services": {"a": {"endpoint": "http://a.internal/v1", "secret": "k"}},
+           "model_endpoints": ["https://allowed.example/"], "resource_secrets_file": str(secrets)}
+    assert targets.connection({"driver": "openai-compatible", "service": "a"}, cfg) == \
+        {"endpoint": "http://a.internal/v1", "secret": "s3cret", "ambient": False}
+    assert targets.connection({"driver": "openai-compatible", "endpoint": "https://allowed.example/v1"}, cfg)["endpoint"]
+    for target, why in [({"driver": "nope"}, "no model driver"),
+                        ({"driver": "openai-compatible", "service": "b"}, "no model service"),
+                        ({"driver": "openai-compatible", "endpoint": "http://10.0.0.1/v1"}, "may not reach"),
+                        ({"driver": "openai-compatible", "service": "a", "endpoint": "https://allowed.example/"},
+                         "not both")]:
+        with pytest.raises(targets.Unresolvable, match=why):
+            targets.resolve(target, cfg)
+
+
+def test_allowed_endpoints_match_whole_hosts_and_path_segments():
+    allow = ["https://allowed.example/v1", "http://10.0.0.5:8000/"]
+    assert targets.allowed("https://allowed.example/v1", allow)
+    assert targets.allowed("https://allowed.example/v1/chat", allow)
+    assert targets.allowed("http://10.0.0.5:8000/v1", allow)
+    for url in ["https://allowed.example.evil/v1", "https://allowed.example/v10", "https://allowed.example/v1/../x",
+                "http://allowed.example/v1", "https://allowed.example:444/v1", "https://u@allowed.example/v1",
+                "http://10.0.0.5:8001/v1", "http://10.0.0.5/v1", "https://allowed.example/v1?x=1"]:
+        assert not targets.allowed(url, allow), url
+
+
+def test_a_target_has_exactly_one_form():
+    from entelia import initialization
+    ok = [{"driver": "d"}, {"driver": "d", "service": "s"}, {"driver": "d", "endpoint": "https://e/v1"}]
+    bad = [{"driver": "d", "service": "s", "endpoint": "https://e/v1"}, {"service": "s"}, {"driver": "d", "x": 1}]
+    for t in ok:
+        initialization.check(targets.TARGET_SCHEMA, t)
+    for t in bad:
+        with pytest.raises(initialization.InitError):
+            initialization.check(targets.TARGET_SCHEMA, t)
+
+
+def test_credentials_only_as_the_connection_names_them():
+    from entelia_model.claude import ClaudeBackend
+    with pytest.raises(targets.Unresolvable, match="secret"):
+        ClaudeBackend({}, {"endpoint": "https://allowed.example/v1", "secret": None, "ambient": False}).client()
+
+
+def test_a_malformed_response_is_a_backend_error_never_repaired():
+    import http.server
+    import threading
+
+    class Bad(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"id": "c1", "function": {"name": "t", "arguments": "{not json"}}]}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bad)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(targets.BackendError):
+            ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1", "secret": None}).infer(
+                "m", {"messages": [{"role": "user", "text": "hi"}], "tools": [], "options": {}})
+    finally:
+        server.shutdown()
+
+
+def test_the_chat_completions_adapter_speaks_the_inference_contract():
+    server, url, seen = fake_inference.serve("x")
+    try:
+        out = ChatCompletions({}, {"endpoint": url, "secret": "t"}).infer(
+            "m1", {"system": "be brief", "messages": [{"role": "user", "text": "hi"}], "tools": [],
+                   "options": {"maxTokens": 10}})
+    finally:
+        server.shutdown()
+    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end"}
+    [r] = seen
+    assert r["path"] == "/v1/chat/completions" and r["auth"] == "Bearer t"
+    assert r["body"]["max_tokens"] == 10 and r["body"]["messages"][0] == {"role": "system", "content": "be brief"}
+
+
+# ---- one Worker, several backends; no fallback (gate 29, 38) ----------------------------------
+
+
+def test_one_model_worker_serves_executors_on_different_backends(deployment):
+    d = deployment
+    for name, service, model in [("model-a", "inference-a", "qwen"), ("model-b", "inference-b", "llama"),
+                                 ("model-x", "nowhere", "qwen")]:
+        init = {"target": {"driver": "openai-compatible", "service": service}, "model": model}
+        assert "ok" in d.admin(f"create:{name}", "root", {"op": "create", "name": name, "type": "std.model",
+                                                          "init": init})
+        assert "ok" in d.admin(name, "root", {"op": "lookup", "name": name})
+    assert d.admin("infer:a", "model-a", REQ)["ok"]["text"] == "inference-a/qwen: hello"
+    assert d.admin("infer:b", "model-b", REQ)["ok"]["text"] == "inference-b/llama: hello"
+    assert [r["auth"] for r in d.inference["inference-b"]] == ["Bearer b-token"]  # the Worker's secret
+    assert [r["auth"] for r in d.inference["inference-a"]] == [None]
+    states = models(d)
+    assert "b-token" not in json.dumps(states)  # never in committed state
+
+    # the Model Worker replaced: the same executors, their selected targets unchanged, still served
+    before = {e: x["target"] for e, x in models(d).items()}
+    d.kill_worker("agents-1")
+    d.start_worker("agents-2", "agents")
+    assert d.admin("infer:b2", "model-b", REQ)["ok"]["text"] == "inference-b/llama: hello"
+    assert {e: x["target"] for e, x in models(d).items()} == before
+    assert [r["auth"] for r in d.inference["inference-b"]] == ["Bearer b-token"] * 2
+
+    # a target this Worker cannot resolve: no answer, nothing recorded, no other backend used
+    with pytest.raises(AssertionError, match="timed out"):
+        d.admin("infer:x", "model-x", REQ, timeout=5)
+    [x] = [s for s in models(d).values() if s["target"].get("service") == "nowhere"]
+    assert x["record"] == []
+    assert len(d.inference["inference-a"]) == 1 and len(d.inference["inference-b"]) == 2
+    logs = "".join(p.read_text(errors="replace") for p in d.logs)
+    assert "this Worker has no model service 'nowhere'" in logs
+
+
+# ---- the generic provider makes Model executors within its policy (gate 36) -------------------
+
+
+def test_the_provider_allows_only_the_policys_backend_and_model_pairs(deployment):
+    d = deployment
+    pol = {"std.model": {
+        "init": {},
+        "overrides": {"target": {"type": "object"}, "model": {"type": "string"}},
+        "all": {"oneOf": [
+            {"properties": {"target": {"properties": {"service": {"const": "inference-a"}}, "required": ["service"]},
+                            "model": {"enum": ["qwen", "llama"]}}, "required": ["target", "model"]},
+            {"properties": {"target": {"properties": {"service": {"const": "inference-b"}}, "required": ["service"]},
+                            "model": {"const": "big"}}, "required": ["target", "model"]}]}}}
+    assert "ok" in d.admin("models", "root", {"op": "create", "name": "models", "type": "std.provider",
+                                              "init": {"policies": pol}})
+    assert "ok" in d.admin("models:end", "root", {"op": "lookup", "name": "models"})
+
+    def prov(key: str, service: str, model: str) -> dict:
+        return d.admin(key, "models:end", {"op": "prov", "type": "std.model", "def": {
+            "target": {"driver": "openai-compatible", "service": service}, "model": model}})
+
+    assert prov("p:bad-pair", "inference-b", "qwen") == {"refused": "not_allowed"}
+    assert prov("p:bad-host", "inference-a", "big") == {"refused": "not_allowed"}
+    assert d.admin("p:secret", "models:end", {"op": "prov", "type": "std.model", "def": {
+        "target": {"driver": "openai-compatible", "service": "inference-a", "secret": "x"}, "model": "qwen"}}) \
+        == {"refused": "not_allowed"}  # a field the type's own schema does not have
+    assert "ep" in prov("p:b", "inference-b", "big")["ok"]
+    assert d.admin("infer:p", "p:b", REQ)["ok"]["text"] == "inference-b/big: hello"
+
+
+# ---- an Agent gets its own Model from a provider (gate 30) ------------------------------------
+
+
+def provisioned_models(doc: dict) -> None:
+    """The operator's definition: a Model provider granted to sessions, no shared Model; every
+    task's Agent provisions its own."""
+    doc["services"]["models"] = {"type": "std.provider", "init": {"policies": {"std.model": {
+        "init": {"target": {"driver": "scripted"}},
+        "overrides": {"model": {"type": "string", "enum": ["echo"]}}}}}}
+    sessions = doc["services"]["sessions"]["init"]
+    sessions["grants"]["models"] = "$grant:models"
+    sessions["services"] = [s for s in sessions["services"] if s["name"] != "model"]
+    sessions["services"].append({"name": "models", "kind": "shared", "grant": "models"})
+    sessions["target"] = {"type": "std.agent", "init": {"model_source": {
+        "mode": "provision", "provider": "models", "def": {"model": "echo"}}}}
+
+
+@pytest.mark.definition(provisioned_models, {})
+def test_an_agent_provisions_its_own_model(deployment):
+    d = deployment
+    sid = d.session(ALICE)
+    assert d.post(ALICE, sid, "c1", {"op": "open"})[0] == 202
+    d.done(ALICE, sid, "c1")
+    status, body = d.post(ALICE, sid, "t1",  # a turn: the Agent stays
+                          {"op": "message", "conversation": "c1", "text": "say this back"})
+    assert status == 202, body
+    assert "say this back" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    used = [s for s in models(d).values() if s["record"]]
+    assert len(used) == 1 and used[0]["model"] == "echo"  # the provisioned Model, not Root's
+    [agent] = [x for _, t, x, _ in d.states() if t == "std.agent"]
+    assert agent["model_source"]["mode"] == "provision" and "model" in agent["tools"]
+
+
+def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refused():
+    """Provider deviations seen with gpt-oss over OpenRouter: the complete arguments sent again in a
+    later chunk (the same object twice: one call); a second call at the same index with its own id
+    (a new call). Two different objects under one id are not guessed at."""
+    import json as J
+    from entelia_model.chat_completions import ChatCompletions
+
+    def sse(*deltas, finish="tool_calls"):
+        lines = [f"data: {J.dumps({'choices': [{'delta': {'tool_calls': d}}]})}" for d in deltas]
+        return lines + [f"data: {J.dumps({'choices': [{'delta': {}, 'finish_reason': finish}]})}", "data: [DONE]"]
+
+    args = '{"path": "/a"}'
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args[:5]}}],
+                                         [{"index": 0, "function": {"arguments": args[5:]}}],
+                                         [{"index": 0, "function": {"arguments": args}}]), lambda _: None)
+    [call] = got["choices"][0]["message"]["tool_calls"]
+    assert J.loads(call["function"]["arguments"]) == {"path": "/a"}
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args}}],
+                                         [{"index": 0, "id": "c2", "function": {"name": "read", "arguments": '{"path": "/b"}'}}]),
+                                     lambda _: None)
+    assert [(c["id"], J.loads(c["function"]["arguments"])) for c in got["choices"][0]["message"]["tool_calls"]] == \
+        [("c1", {"path": "/a"}), ("c2", {"path": "/b"})]
+    got = ChatCompletions._assembled(sse([{"index": 0, "id": "c1", "function": {"name": "read", "arguments": args + '{"path": "/b"}'}}]),
+                                     lambda _: None)
+    with pytest.raises(ValueError):
+        J.loads(got["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+
+
+def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_else():
+    """A replayed request on the reference deployment: gpt-oss (several providers) closes an
+    object once too often (``{"data": "…"}}``) and leaks a format token into a name
+    (``docs__text<|channel|>commentary``). Both are unambiguous and read; other damage is refused."""
+    from entelia_model.chat_completions import _arguments, _name
+    assert _arguments('{"data": "x"}}') == {"data": "x"} and _arguments('{"a": [1]}]} \n') == {"a": [1]}
+    assert _name("docs__text<|channel|>commentary") == "docs__text" and _name("docs__text") == "docs__text"
+    for bad in ('{"a": 1}{"b": 2}', '{"a": 1} x', '{"a": '):
+        with pytest.raises(ValueError):
+            _arguments(bad)
+
+
+
+def test_a_backends_transport_failures_are_transient_and_other_error_statuses_are_answered():
+    """Directive finding #6 for the Model's drivers: a service that cannot be reached, does not
+    answer in time, or answers a transient status (429, 5xx) raises ``runtime.Transient`` (tried
+    again after a backoff, never answered for it); another error status raises ``BackendError``
+    (answered ``backend_error``). The Claude SDK's own exception types are told apart the same way
+    (before, they counted as defects: three tries, then ``program_error``)."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from entelia_model.claude import ClaudeBackend
+    from entelia_std import runtime
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    closed = s.getsockname()[1]
+    s.close()
+    req = {"system": "", "messages": [{"role": "user", "text": "hi"}], "tools": []}
+    with pytest.raises(runtime.Transient):
+        ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{closed}/v1"}).infer("m", req)
+
+    def status(code):
+        class Answer(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.send_response(code)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        return Answer
+
+    class Silent(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            import time
+            time.sleep(3)
+
+        def log_message(self, *a):
+            pass
+    for handler, raised in ((status(503), runtime.Transient), (status(429), runtime.Transient),
+                            (status(400), targets.BackendError), (Silent, runtime.Transient)):
+        srv = HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            backend = ChatCompletions({"model_timeout_s": 1}, {"endpoint": f"http://127.0.0.1:{srv.server_port}/v1"})
+            with pytest.raises(raised):
+                backend.infer("m", req)
+        finally:
+            srv.shutdown()
+
+    import anthropic
+    import httpx
+
+    class Client:
+        def __init__(self, exc):
+            def create(**kw):
+                raise exc
+            self.beta = type("B", (), {"messages": type("M", (), {"create": staticmethod(create)})()})()
+    request = httpx.Request("POST", "https://api.example/v1/messages")
+    for exc, raised in ((anthropic.APIConnectionError(request=request), runtime.Transient),
+                        (anthropic.InternalServerError("x", response=httpx.Response(529, request=request), body=None),
+                         runtime.Transient),
+                        (anthropic.BadRequestError("x", response=httpx.Response(400, request=request), body=None),
+                         targets.BackendError)):
+        with pytest.raises(raised):
+            ClaudeBackend({}, {"secret": "x"}, client=Client(exc)).infer("m", req)

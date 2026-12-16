@@ -1,0 +1,243 @@
+"""C4: MCP over Streamable HTTP against a real server (the official SDK's MCPServer), in both
+response forms (JSON and SSE). The executor names its server; the Worker's configuration says it
+is reached over HTTP. A call's credential goes as a Bearer token. A call sent whose response is
+lost is Uncertain, never refused (H_NR). An unknown server is Unresolvable before anything is
+recorded."""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from entelia_mcp import Mcp, McpState, connect
+from entelia_mcp.backend import Uncertain, Unresolvable
+from entelia_mcp.http import HttpClient
+from entelia_std import protocol as P
+from entelia_std import runtime
+
+HERE = Path(__file__).resolve().parent
+pytest.importorskip("mcp.server.mcpserver", reason="the MCP SDK (pip install mcp) runs the test server")
+
+
+def free_port() -> int:
+    """A TCP port on 127.0.0.1, free now, below the kernel's ephemeral range (32768 and up on
+    Linux): a port bound later, after other processes start, is then never taken by one of their
+    outgoing connections."""
+    import random
+    import socket
+    for _ in range(200):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
+
+
+def start(tmp_path: Path, *flags: str):
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text(json.dumps({"mcp": "mcp-secret-" + tmp_path.name[-6:], "conn": "conn-token"}))
+    port = free_port()
+    proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(secrets), str(port), *flags],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    url = f"http://127.0.0.1:{port}/mcp"
+    for _ in range(100):
+        try:
+            httpx.get(url, timeout=0.5)
+            break
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    return proc, url, secrets
+
+
+@pytest.fixture(params=["sse", "json"])
+def server(request, tmp_path):
+    proc, url, secrets = start(tmp_path, *(["--json"] if request.param == "json" else []))
+    yield url, secrets
+    proc.kill()
+    proc.wait()
+
+
+def cfg(url, secrets):
+    return {"mcp_servers": {"tools": {"transport": "http", "url": url}}, "resource_secrets_file": str(secrets)}
+
+
+def test_tools_listed_and_called_over_http_with_the_calls_credential(server):
+    url, secrets = server
+    token = json.loads(secrets.read_text())["mcp"]
+    client, own = connect("tools", cfg(url, secrets))
+    assert isinstance(client, HttpClient) and own is None
+    [listed] = client.session("tools", [{"method": "tools/list", "params": {}}], None)
+    assert [t["name"] for t in listed["result"]["tools"]] == ["word_stats"]
+    call = {"method": "tools/call", "params": {"name": "word_stats", "arguments": {"text": "a b c"},
+                                               "_meta": {"idempotencyKey": "k-1"}}}
+    [r] = client.session("tools", [call], token)
+    assert r["result"]["content"][0]["text"] == "words: 3", r
+    [denied] = client.session("tools", [call], "wrong")
+    assert denied["error"]["message"] == "unauthorized" and "resource_metadata" in denied["error"]["www_authenticate"]
+    log = [json.loads(x) for x in (secrets.parent / "mcp.log").read_text().splitlines()]
+    assert [(e["tool"], e["key"]) for e in log] == [("word_stats", "k-1")]  # the denied call never ran
+
+
+def test_the_program_answers_over_http(server, monkeypatch):
+    url, secrets = server
+    token = json.loads(secrets.read_text())["mcp"]
+    from entelia_std import credentials
+    monkeypatch.setattr(credentials, "resolve", lambda ref, res, cfg=None: token if ref == "cred-ok" else ("bad" if ref else None))
+    runtime.configure(cfg(url, secrets))
+    try:
+        s, mcp = McpState(server="tools"), Mcp()
+        job = lambda req: {"via": {"chan": {"init": 0}, "sign": "+"}, "key": 1, "req": req}  # noqa: E731
+        assert [t["name"] for t in mcp.invoke(s, job({"op": "list"}))["ok"]["tools"]] == ["word_stats"]
+        ok = mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {"text": "x y"}, "cred": "cred-ok"}))
+        assert ok == P.ok({"content": ["words: 2"]})
+        assert mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {}, "cred": "cred-x"})) \
+            == P.refused("unauthorized")
+        with pytest.raises(Unresolvable):
+            mcp.reachable(McpState(server="elsewhere"), job({"op": "list"}))
+    finally:
+        runtime.configure({})
+
+
+def test_a_call_whose_response_is_lost_is_uncertain(tmp_path):
+    proc, url, secrets = start(tmp_path, "--drop-after-call")
+    try:
+        token = json.loads(secrets.read_text())["mcp"]
+        client, _ = connect("tools", cfg(url, secrets))
+        with pytest.raises(Uncertain):
+            client.session("tools", [{"method": "tools/call", "params": {"name": "word_stats",
+                                      "arguments": {"text": "a"}, "_meta": {"idempotencyKey": "k-lost"}}}], token)
+        log = [json.loads(x) for x in (secrets.parent / "mcp.log").read_text().splitlines()]
+        assert [e["key"] for e in log] == ["k-lost"]  # it did run: reporting it as not run would be wrong
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_an_unreachable_server_is_an_error_answer_nothing_sent(tmp_path):
+    client, _ = connect("tools", {"mcp_servers": {"tools": {"transport": "http", "url": f"http://127.0.0.1:{free_port()}/mcp"}}})
+    [r] = client.session("tools", [{"method": "tools/list", "params": {}}], None)
+    assert "cannot connect" in r["error"]["message"]
+
+
+def test_unknown_servers_and_transports_are_unresolvable(tmp_path):
+    with pytest.raises(Unresolvable):
+        connect("tools", {})
+    with pytest.raises(Unresolvable):
+        connect("tools", {"mcp_servers": {"tools": {"transport": "carrier-pigeon"}}})
+    with pytest.raises(Unresolvable):  # a connection secret this Worker cannot resolve
+        connect("tools", {"mcp_servers": {"tools": {"transport": "http", "url": "http://x/mcp", "secret": "nope"}},
+                          "resource_secrets_file": str(tmp_path / "none.json")} if (tmp_path / "none.json").write_text("{}") else {})
+
+
+
+def _call(key, text="a b"):
+    return {"method": "tools/call", "params": {"name": "word_stats", "arguments": {"text": text},
+                                               "_meta": {"idempotencyKey": key}}}
+
+
+def test_a_session_is_kept_per_credential_and_reopened_when_the_server_forgets_it(tmp_path):
+    """C4 persistent sessions: calls with one credential share one MCP session; another credential
+    never rides on it; a server restarted (its sessions gone: 404) is met by a new session, the
+    call sent once; an idle session is closed and a new one opened."""
+    import entelia_mcp.http as H
+    proc, url, secrets = start(tmp_path)
+    port = url.split(":")[2].split("/")[0]
+    token = json.loads(secrets.read_text())["mcp"]
+    client, _ = connect("tools", {**cfg(url, secrets), "mcp_session_idle_s": 2})
+    log = lambda: [json.loads(x) for x in (secrets.parent / "mcp.log").read_text().splitlines()]  # noqa: E731
+    try:
+        for k in ("k1", "k2", "k3"):
+            [r] = client.session("tools", [_call(k)], token)
+            assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert len({e["session"] for e in log()}) == 1 and log()[0]["session"]
+        [denied] = client.session("tools", [_call("k4")], "another-principals-token")
+        assert denied["error"]["message"] == "unauthorized"  # its own session, refused at the server
+        assert sum(k[0] == url for k in H._POOL) == 2
+        proc.kill()
+        proc.wait()
+        proc = subprocess.Popen([sys.executable, str(HERE / "mcp_http_server.py"), str(secrets), port],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                httpx.get(url, timeout=0.5)
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        [r] = client.session("tools", [_call("k5")], token)  # 404 for the old session: a new one
+        assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert [e["key"] for e in log()] == ["k1", "k2", "k3", "k5"]  # k5 ran once
+        assert log()[-1]["session"] != log()[0]["session"]
+        time.sleep(2.5)
+        client.session("tools", [_call("k6")], token)
+        assert log()[-1]["session"] != log()[-2]["session"]  # the idle one was closed
+    finally:
+        H._close_all()
+        proc.kill()
+        proc.wait()
+
+
+def test_a_stdio_server_process_is_kept_per_credential(tmp_path):
+    import entelia_mcp.client as C
+    from entelia_mcp.client import StdioClient
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text(json.dumps({"mcp": "stdio-secret"}))
+    c = StdioClient({"mcp_servers": {"tools": {"command": [sys.executable, str(HERE / "mcp_server.py"), str(secrets)]}}})
+    log = lambda: [json.loads(x) for x in (tmp_path / "mcp.log").read_text().splitlines()]  # noqa: E731
+    try:
+        for k in ("k1", "k2"):
+            [r] = c.session("tools", [_call(k)], "stdio-secret")
+            assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert len({e["pid"] for e in log()}) == 1
+        [other] = c.session("tools", [_call("k3")], "wrong")
+        assert other["result"].get("isError")  # its own process, with its own (wrong) token
+        [p] = [p for k, p in C._POOL.items() if k[0] == "tools" and p.proc.poll() is None and
+               k[1] == __import__("hashlib").sha256(b"stdio-secret").hexdigest()]
+        p.proc.kill()
+        p.proc.wait()
+        [r] = c.session("tools", [_call("k4")], "stdio-secret")  # it ended between calls: a new one
+        assert r["result"]["content"][0]["text"] == "words: 2", r
+        assert [e["key"] for e in log()] == ["k1", "k2", "k4"] and log()[-1]["pid"] != log()[0]["pid"]
+    finally:
+        C._end_all()
+
+
+def test_a_stdio_answer_written_together_with_a_notification_is_read(tmp_path):
+    """F.3 audit: a server that writes a notification and its answer in one write. Both lines are
+    in the reader's buffer at once; the answer is read at once, not lost at the deadline. A line
+    that never ends (no newline) does not hold the call past its deadline."""
+    import time
+
+    import entelia_mcp.client as C
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'stall':\n"
+        "        sys.stdout.write('{\"partial\": '); sys.stdout.flush(); continue\n"
+        "    note = json.dumps({'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {}})\n"
+        "    sys.stdout.write(note + '\\n' + json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': m['method']}}) + '\\n')\n"
+        "    sys.stdout.flush()\n")
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    c = C.StdioClient({})
+    try:
+        t = time.monotonic()
+        for i in range(1, 4):
+            assert c._call(proc, i, f"m{i}", {}, time.monotonic() + 5)["result"] == {"ok": f"m{i}"}
+        assert time.monotonic() - t < 2
+        t = time.monotonic()
+        assert c._call(proc, 9, "stall", {}, time.monotonic() + 0.5)["error"]["message"] == "no response"
+        assert time.monotonic() - t < 1.5
+    finally:
+        proc.kill()
+        proc.wait()

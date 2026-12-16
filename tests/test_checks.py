@@ -3,7 +3,7 @@ injected fault."""
 
 import copy
 
-from entelia_sel import checks
+from entelia_conformance import checks
 
 
 def snap(states: dict, channels: dict | None = None) -> checks.Snapshot:
@@ -29,15 +29,62 @@ def test_tool_records():
     assert any("not as an intent" in v for v in checks.tool_records([a, b]))
     c = snap({"s": ("std.sandbox", {"record": [{**DONE, "out": {"ok": {"other": 1}}}]})})
     assert any("changed" in v for v in checks.tool_records([b, c]))
-    assert any("removed" in v for v in checks.tool_records([b, a]))
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([b, a]))
 
 
-def user(**requests):
-    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "ui": None,
-            "delegations": [], "calls": []}
+def test_tool_records_enforce_the_release_rule_exactly():
+    """SEL4 T0′: an entry goes only below its end's ``low``, ``low`` rises only by a ``release``
+    of that bound read through the end (gone from the channel), never falls, and no entry is
+    created below it."""
+    from entelia_std import protocol as P
+    from entelia.wire import Payload
+    via = ref(1, "-")
+    e = lambda k: {"via": via, "key": k, "req": {"op": "read"}, "st": "done", "out": {"ok": {}}, "x": None}  # noqa: E731
+    rel = lambda b: [{"msg": m["msg"], "count": m["count"]} for m in P.Release(b).payload().to_json()]  # noqa: E731
+    buffered = {"alloc:1:0:1": {"+": {"owner": "c", "h": []}, "-": {"owner": "w", "h": rel(2)}}}
+    empty = {"alloc:1:0:1": chan("c", "w")}
+    a = snap({"w": ("std.workspace", {"record": [e(0), e(1), e(2)]})}, buffered)
+    b = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 2]]})}, empty)
+    assert checks.tool_records([a, b]) == []  # the release read, the entries below it gone
+    unread = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 2]]})}, buffered)
+    assert any("without reading release(2)" in v for v in checks.tool_records([a, unread]))
+    no_release = snap({"w": ("std.workspace", {"record": [e(0), e(1), e(2)]})}, empty)
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([no_release, snap({"w": ("std.workspace", {"record": [e(2)]})}, empty)]))
+    above = snap({"w": ("std.workspace", {"record": [e(0)], "low": [[via, 2]]})}, empty)
+    assert any(v.startswith("[tool/entry-removed]") for v in checks.tool_records([a, above]))  # entry 2 is not below 2
+    fell = snap({"w": ("std.workspace", {"record": [e(2)], "low": [[via, 1]]})}, empty)
+    assert any("decreased" in v for v in checks.tool_records([b, fell]))
+    new_below = snap({"w": ("std.workspace", {"record": [e(2), e(1)], "low": [[via, 2]]})}, empty)
+    assert any("created below" in v for v in checks.tool_records([b, new_below]))
+    assert Payload  # imported for the wire form above
 
 
-ALLOW = {"alice": ["session:task", "session:delegate", "use:sandbox"], "bob": ["session:task", "session:respond"]}
+WORK, CONTROL, BOBS = "a" * 32, "c" * 32, "b" * 32  # lane ids (request-identity.md §2)
+
+
+def lane(owner: str = "alice", at: int = 0, kind: str = "work", low: int | None = None, by: str | None = None,
+         open_: bool = True) -> dict:
+    return {"owner": owner, "kind": kind, "from": at, "low": at if low is None else low, "to": at + 1024, "by": by,
+            "open": open_, "over": False}
+
+
+def user(requests: dict | None = None, lanes: dict | None = None) -> dict:
+    """A revision-5 ``U`` (request-identity.md §2): alice's work lane [0, 1024) and control lane
+    [1024, 2048), bob's work lane [2048, 3072), unless ``lanes`` says otherwise; ``requests`` keyed
+    by the decimal ``seq``."""
+    lanes = {WORK: lane(), CONTROL: lane(at=1024, kind="control"), BOBS: lane("bob", 2048)} if lanes is None else lanes
+    return {"principal": "alice", "alias": "session.a", "requests": requests or {}, "r": None, "scoped": {}, "children": {},
+            "target": {"type": "std.agent"}, "delegations": [], "calls": [], "lanes": lanes,
+            "next_seq": max([x["to"] for x in lanes.values()], default=0), "bytes": 0}
+
+
+def found(tag: str, problems: list[str]) -> bool:
+    """The ``ingress`` rule ``tag`` (request-identity.md §7) was reported, not merely something."""
+    return any(p.startswith(f"[ingress/{tag}]") for p in problems)
+
+
+ALLOW = {"alice": ["session:task", "session:delegate", "session:release", "session:reserve", "session:lane_close", "use:sandbox"],
+         "bob": ["session:task", "session:respond"]}
 
 
 def allow(p, a):
@@ -45,60 +92,130 @@ def allow(p, a):
 
 
 def test_ingress():
+    """§7 rules 10 (``existing``: I2, I4, authorization by the earlier state), 8 and 9, on the
+    states alone (no input evidence)."""
     r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
-    a = snap({"u": ("std.session", user(k=r))})
+    a = snap({"u": ("std.session", user({"0": r}))})
 
     def check(*xs):
         return checks.ingress([a, *[snap({"u": ("std.session", x)}) for x in xs]], allow)
 
-    assert any("went back" in v for v in check(user(k={**r, "status": "accepted"})))
-    assert any("changed" in v for v in check(user(k={**r, "digest": "e"})))
-    assert any("removed" in v for v in check(user()))
-    # a request of another principal without a delegation, and one without Allow
-    assert any("neither the principal" in v for v in check(user(k=r, b={**r, "by": "bob"})))
-    assert any("without Allow" in v for v in check(user(k=r, c={**r, "op": "respond"})))
+    assert check(user({"0": r})) == []
+    assert any("went back" in v for v in check(user({"0": {**r, "status": "accepted"}})) if v.startswith("[ingress/existing]"))
+    assert found("existing", check(user({"0": {**r, "digest": "e"}})))
+    assert found("results", check(user({"0": {**r, "out": {"ok": {"other": 1}}}})))
+    assert found("entry-removed", check(user()))
+    # a request of another user without a delegation (in bob's own lane), and one without Allow
+    bob = {**r, "by": "bob", "status": "accepted", "out": None}
+    assert any("neither the principal" in v for v in check(user({"0": r, "2048": bob})))
+    assert any("without Allow" in v for v in check(user({"0": r, "1024": {**r, "op": "respond"}})))
     # a delegation that no admitted request of the principal made; then one that did
-    sneaky = {**user(k=r), "delegations": [["bob", ["task"]]]}
-    assert any("without the principal's request" in v for v in check(sneaky))
-    made = {**user(k=r, g={**r, "op": "delegate"}), "delegations": [["bob", ["task"]]]}
+    sneaky = {**user({"0": r}), "delegations": [["bob", ["task"]]]}
+    assert any("without the principal's request" in v for v in check(sneaky) if v.startswith("[ingress/existing]"))
+    made = {**user({"0": r, "1": {**r, "op": "delegate"}}), "delegations": [["bob", ["task"]]]}
     assert check(made) == []
-    assert any("neither the principal" in v for v in check({**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}))
-    assert check(made, {**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}) == []
+    # the delegation authorizes nothing in the commit that adds it (I0: the earlier state's)
+    assert any("neither the principal" in v for v in check({**made, "requests": {**made["requests"], "2048": bob}}))
+    assert check(made, {**made, "requests": {**made["requests"], "2048": bob}}) == []
 
 
 def test_dispatch_grounding():
     acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "task", "text": "hi"}
-    u0 = {**user(k=acc), "r": ref(1, "+")}
-    call = {"key": 0, "req": {"op": "task", "text": "hi"}, "via": ref(2, "+"), "request": "k"}
+    u0 = {**user({"0": acc}), "r": ref(1, "+")}
+    call = {"key": 0, "req": {"op": "task", "text": "hi"}, "via": ref(2, "+"), "request": 0}  # the call names its seq
     states = {"u": ("std.session", u0), "r": ("std.registry", {"D": []}),
               "a": ("std.agent", {"env": {"endpoint": ref(3, "+")}})}
     channels = {"alloc:1:0:1": chan("u", "r"), "alloc:2:0:1": chan("u", "a"), "alloc:3:0:1": chan("a", "r")}
-    disp = {**u0, "requests": {"k": {**acc, "status": "dispatched"}}, "calls": [call]}
+    disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
     good = snap({**states, "u": ("std.session", disp)}, channels)
     assert checks.ingress([snap(states, channels), good], allow) == []
     wrong = {**disp, "calls": [{**call, "req": {"op": "task", "text": "other"}}]}
-    assert any("carrying the accepted" in v for v in
+    assert any(v.startswith("[ingress/existing]") and "carrying the accepted" in v for v in
                checks.ingress([snap(states, channels), snap({**states, "u": ("std.session", wrong)}, channels)], allow))
     elsewhere = {**channels, "alloc:3:0:1": chan("a", "x")}
-    assert any("not to an Agent of this session" in v for v in
+    assert any("not to a std.agent of this session" in v for v in
                checks.ingress([snap(states, elsewhere), snap({**states, "u": ("std.session", disp)}, elsewhere)], allow))
 
 
+def test_a_file_request_is_one_call_through_the_sessions_workspace():
+    """``file``: exactly the admitted Workspace call, through the session's scoped workspace end."""
+    req = {"op": "read", "path": "/users/alice/a.txt"}
+    acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "file", "file": req}
+    ws, other = ref(5, "+"), ref(6, "+")
+    u0 = {**user({"0": acc}), "scoped": {"auth": other, "workspace": ws},
+          "descs": {"workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}}}
+    ALLOW["alice"].append("session:file")
+    try:
+        def check(call):
+            disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
+            return checks.ingress([snap({"u": ("std.session", u0)}), snap({"u": ("std.session", disp)})], allow)
+        good = {"key": 0, "req": req, "via": ws, "request": 0}
+        assert check(good) == []
+        assert any("accepted file request" in v for v in check({**good, "req": {**req, "path": "/users/bob/a.txt"}}))
+        assert any("accepted file request" in v for v in check({**good, "via": other}))
+    finally:
+        ALLOW["alice"].remove("session:file")
+
+
 def test_table_and_confinement():
-    u1 = {**user(), "r": ref(1, "+"), "ui": None}
-    u2 = {**user(), "principal": "bob", "alias": "session.b", "r": ref(2, "+"), "ui": None}
-    states = {"u1": ("std.session", u1), "r1": ("std.registry", {"D": [["sandbox", ref(9, "+"), "dup"]]}),
-              "u2": ("std.session", u2), "r2": ("std.registry", {"D": []}),
+    sp = {"grants": {"model": ref(5, "+"), "sandbox": ref(6, "+"), "workspace": ref(7, "+")},
+          "services": [{"name": "model", "kind": "shared", "grant": "model"},
+                       {"name": "sandbox", "kind": "provisioned", "grant": "sandbox", "call": {}},
+                       {"name": "workspace", "kind": "scoped", "grant": "workspace", "call": {}}],
+          "descriptions": {"model": {"kind": "model"}},
+          "sessions": {"a": {"status": "created", "principal": "alice", "allowed": ["model", "sandbox", "workspace"]},
+                       "b": {"status": "created", "principal": "bob", "allowed": []}}}
+    u1 = {**user(), "session": "a", "r": ref(1, "+"), "scoped": {"workspace": ref(11, "+")},
+          "env": {"endpoint": ref(1, "+")}}
+    u2 = {**user(), "principal": "bob", "session": "b", "alias": "session.b", "r": ref(2, "+"),
+          "env": {"endpoint": ref(2, "+")}}
+    r1 = {"D": [["model", ref(10, "+"), "dup"], ["sandbox", ref(9, "+"), "dup"]], "desc": {"model": {"kind": "model"}},
+          "admins": [ref(1, "-")]}
+    states = {"sp": ("std.sessions", sp), "u1": ("std.session", u1), "r1": ("std.registry", r1),
+              "u2": ("std.session", u2), "r2": ("std.registry", {"D": [], "admins": [ref(2, "-")]}),
+              "m": ("std.model", {}), "sb": ("std.sandbox", {}),
               "w": ("std.workspace", {"scopes": [[ref(4, "-"), "/users/bob", "rw"]]})}
-    channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"),
-                "alloc:3:0:1": chan("r1", "u2"), "alloc:4:0:1": chan("r1", "w"), "alloc:9:0:1": chan("r1", "w")}
+    channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"), "alloc:3:0:1": chan("r1", "u2"),
+                "alloc:4:0:1": chan("r1", "w"), "alloc:5:0:1": chan("sp", "m"), "alloc:6:0:1": chan("sp", "p"),
+                "alloc:7:0:1": chan("sp", "w"), "alloc:9:0:1": chan("r1", "sb"), "alloc:10:0:1": chan("r1", "m"),
+                "alloc:11:0:1": chan("u1", "w"), "alloc:12:0:1": chan("p", "sb")}  # p made sb
+    every = lambda p, a: True  # noqa: E731
+
+    def at_r1(states, channels=channels, allow=every):
+        return [v for v in checks.table_granted([snap(states, channels)], allow) if "r1" in v or "u1" in v]
+
     s = snap(states, channels)
-    assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "u2": "bob", "r2": "bob"}
-    assert any("'sandbox' not allowed" in v for v in checks.table_granted([s], lambda p, a: False))
-    found = checks.table_granted([s], allow)
-    assert any("'sandbox' does not lead to the session's sandbox service" in v for v in found)  # provenance
-    assert not any("missing" in v for v in found)
-    assert any("allowed name 'model' missing" in v for v in checks.table_granted([s], lambda p, a: p == "alice"))
+    assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "sb": "alice", "u2": "bob", "r2": "bob"}
+    assert at_r1(states) == []
+    # strict: the table is the decision the Provider recorded; the decision is the policy's
+    assert any("not the policy's" in v for v in at_r1(states, allow=lambda p, a: a != "use:sandbox"))
+
+    def decided(names, sessions=None):
+        a = {"status": "created", "principal": "alice", "allowed": names} if names is not None \
+            else {"status": "created", "principal": "alice"}
+        return {**states, "sp": ("std.sessions", {**sp, "sessions": {**sp["sessions"], "a": a, **(sessions or {})}})}
+    assert any("are not the allowed" in v for v in at_r1(decided(["model", "workspace"])))
+    assert any("scoped ends" in v for v in at_r1(decided(["model", "sandbox"])))
+    assert any("recorded no decision" in v for v in at_r1(decided(None)))
+    # U a member of R: its environment is its own end toward R
+    assert any("not a member of its registry" in v for v in at_r1({**states, "u1": ("std.session", {**u1, "env": None})}))
+    # a failed construction records the ends it leaves with the Provider
+    failed = decided(["model", "sandbox", "workspace"], {"c": {"status": "failed", "principal": "carol", "allowed": []}})
+    assert any("without the record of its ends" in v for v in checks.table_granted([snap(failed, channels)], every))
+    failed["sp"][1]["sessions"]["c"]["left"] = ["sandbox"]
+    assert not any("without the record" in v for v in checks.table_granted([snap(failed, channels)], every))
+    assert any("does not lead to the granted service" in v
+               for v in at_r1(states, {**channels, "alloc:10:0:1": chan("r1", "sb")}))  # provenance
+    assert any("descriptions" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "desc": {}})}))
+    assert any("AdminInitial" in v for v in at_r1({**states, "r1": ("std.registry", {**r1, "admins": []})}))
+    # provenance: a provisioned entry leads to a child of the granted provider
+    assert any("child of the granted provider" in v
+               for v in at_r1(states, {k: c for k, c in channels.items() if k != "alloc:12:0:1"}))
+    # a scoped end leads to the service its grant names
+    assert any("does not lead to the granted service" in v and "u1" in v
+               for v in at_r1(states, {**channels, "alloc:11:0:1": chan("u1", "m")}))
+    # the Session Provider keeps nothing toward the session
+    assert any("keeps an end toward session" in v for v in at_r1(states, {**channels, "alloc:13:0:1": chan("sp", "r1")}))
     found = checks.confinement([s])
     assert any("joins sessions of alice and bob" in v for v in found)
     assert any("/users/bob reachable from alice" in v for v in found)
@@ -120,3 +237,153 @@ def test_acyclic():
     assert checks.acyclic([snap(states, channels)]) == []
     channels["alloc:2:0:1"] = chan("b", "a")
     assert any("cycle" in v for v in checks.acyclic([snap(states, channels)]))
+
+
+def test_registered_members():
+    """SEL5.4 for U: a read member notice is in R's member record."""
+    u = {**user(), "env": {"endpoint": ref(1, "+")}, "member": "sent"}
+    channels = {"alloc:1:0:1": chan("u", "r")}
+    recorded = {"u": ("std.session", u), "r": ("std.registry", {"members": [ref(1, "-")]})}
+    assert checks.registered_members([snap(recorded, channels)]) == []
+    missing = {**recorded, "r": ("std.registry", {"members": []})}
+    assert any("not recorded" in v for v in checks.registered_members([snap(missing, channels)]))
+    unread = {"alloc:1:0:1": {"+": {"owner": "u", "h": [{"msg": "", "count": 1}]}, "-": {"owner": "r", "h": []}}}
+    assert checks.registered_members([snap(missing, unread)]) == []  # not read yet: nothing to record
+
+
+def test_dispatch_target_by_its_descriptor():
+    """A dispatched executor is checked by its type's declared initialization parameters."""
+    a = {"env": {"endpoint": ref(1, "+")}, "tools": {"workspace": ref(2, "+")}, "model_source": "m"}
+    channels = {"alloc:1:0:1": chan("a", "r"), "alloc:2:0:1": chan("a", "w")}
+    s = snap({"a": ("std.agent", a)}, channels)
+    target = {"type": "std.agent", "init": {"model_source": "m"}}
+    assert checks._declared_init(s, 1, "a", target) == []
+    assert any("not the target's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"model_source": "x"}}))
+    assert any("is not std.agent's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"ctr": 3}}))
+    stolen = {**channels, "alloc:2:0:1": chan("w", "a")}
+    assert any("not its own end" in v for v in checks._declared_init(snap({"a": ("std.agent", a)}, stolen), 1, "a", target))
+
+
+def typed(type_: str, **fields) -> checks.Snapshot:
+    """A snapshot holding one executor ``x`` of ``type_`` with the given state, as committed."""
+    from entelia import packages
+    prog = packages.program(type_)()
+    data = prog.typed_state(prog.State(**fields)).to_json()
+    raw = {"executors": {"x": {"data": data}}, "channels": {}}
+    return checks.Snapshot(raw)
+
+
+def test_declared_contracts():
+    """Contract-driven: a program's declared invariants and keyed edges, read from its code."""
+    via = ref(3, "-")
+    job = {"via": via, "key": 0, "req": {"op": "lookup", "name": "n"}}
+    given = typed("std.registry", work=[{**job, "status": "given"}])
+    gone = typed("std.registry", work=[])
+    assert checks.declared_contracts([given, gone]) == []  # given -> ABSENT: declared
+    back = typed("std.registry", work=[{**job, "status": "forwarded"}],
+                 calls=[{"via": ref(4, "+"), "key": 0, "req": {}, "purpose": "forward", "job": checks._k(job)}])
+    found = checks.declared_contracts([given, back])
+    assert any("'given' -> 'forwarded', along no declared edges" in v for v in found), found
+    orphan = typed("std.registry", work=[{**job, "status": "forwarded"}])  # no outstanding forward
+    assert any("forwards_outstanding does not hold" in v for v in checks.declared_contracts([orphan]))
+
+
+def test_capability_flow():
+    """SEL-21's premises over steps: K-ends stay in H; spawns by H join H; dups across K join K."""
+    s = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o")})
+    start = lambda s: ({"init:0"}, {"u", "r"})  # noqa: E731
+    child = {"chan": {"alloc": [1, 1, 1]}, "sign": "+"}
+    spawn = {"op": "spawn", "actor": "u", "child": "a", "init": [], "chan": child["chan"], "sign": "+"}
+    after = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o"), "alloc:1:1:1": chan("u", "a")})
+    give = {"op": "xfer", "ep": {"chan": {"alloc": [1, 1, 1]}, "sign": "+"}, "via": {"chan": {"init": 1}, "sign": "+"},
+            "target": "o"}
+    assert checks.capability_flow([s, after], [{"steps": [spawn]}], start) == []
+    gave = snap({}, {"init:0": chan("u", "r"), "init:1": chan("r", "o"), "alloc:1:1:1": chan("o", "a")})
+    found = checks.capability_flow([s, after, gave], [{"steps": [spawn]}, {"steps": [give]}], start)
+    assert any("transferred to o, outside H" in v for v in found), found
+    assert any("conclusion" in v for v in found)  # and the conclusion fails with it
+    bad_start = lambda s: ({"init:1"}, {"u", "r"})  # noqa: E731 — o holds an end of a K-channel
+    assert any("premise" in v for v in checks.capability_flow([s], [], bad_start))
+
+
+def test_tool_records_follow_the_configured_class():
+    mcp = {"via": ref(1, "-"), "key": 0, "req": {"op": "invoke"}, "st": "done", "out": {"ok": {}}, "x": 1}
+    a = snap({"m": ("std.mcp", {"record": [], "effect": "nonrepeatable"})})
+    b = snap({"m": ("std.mcp", {"record": [mcp], "effect": "nonrepeatable"})})
+    assert any("not as an intent" in v for v in checks.tool_records([a, b]))
+    d = snap({"m": ("std.mcp", {"record": [mcp], "effect": "deduplicated"})})
+    assert not any("not as an intent" in v for v in checks.tool_records([snap({"m": ("std.mcp", {"record": [], "effect": "deduplicated"})}), d]))
+    assert any("effect class changed" in v for v in checks.tool_records([a, d]))
+
+
+def test_each_session_is_its_own_capability_flow_segment():
+    """Two sessions of one principal: the later one is checked from its own creation, with its own
+    K and H, and a protected end it gives away is found."""
+    u = lambda r: ("std.session", {**user(), "r": ref(r, "+")})  # noqa: E731
+    reg = ("std.registry", {"D": []})
+    first = {"u1": u(1), "r1": reg}
+    both = {**first, "u2": u(2), "r2": reg}
+    c1 = {"alloc:1:0:1": chan("u1", "r1"), "alloc:9:0:1": chan("u1", "o")}
+    c2 = {**c1, "alloc:2:0:1": chan("u2", "r2"), "alloc:5:0:1": chan("u2", "r2")}
+    gave = {**c2, "alloc:5:0:1": chan("o", "r2")}
+    h = [snap(first, c1), snap(both, c2), snap(both, gave)]
+    give = {"op": "xfer", "ep": {"chan": {"alloc": [5, 0, 1]}, "sign": "+"}, "via": ref(9, "+"), "target": "o"}
+    records = [{"steps": []}, {"steps": [give]}]
+    found = checks.session_flows(h, records)
+    assert any(v.startswith("session u2 of alice") and "transferred to o, outside H" in v for v in found), found
+    assert not any(v.startswith("session u1") for v in found), found
+
+
+def test_settings_reach_an_agent_only_as_the_target_allows_and_as_recorded():
+    target = {"type": "std.agent", "init": {"home": "/users/alice/.entelia"}, "overrides": {"limits": {"type": "object"}}}
+    agent = {"home": "/users/alice/.entelia/conversations/k", "limits": {"turn_tool_calls": 0}, "tools": {}}
+    s = snap({"a": ("std.agent", agent)})
+    assert checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 0}}) == []
+    assert any("setting 'limits'" in v for v in checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 5}}))
+    assert any("setting 'home'" in v for v in checks._declared_init(s, 0, "a", target, {"home": "/users/alice/.entelia/conversations/k"}))
+    assert any("initialization parameter 'limits'" in v or "setting" in v
+               for v in checks._declared_init(s, 0, "a", {**target, "init": {**target["init"], "limits": {}}}))
+
+
+def test_ingress_release():
+    """§7 rules 3 and 8 (I0, revision 5): an entry goes only when ``done`` in the earlier state and
+    below its lane's ``low``, raised in the same commit by an admissible ``release`` taken (rule 3);
+    ``low`` never falls (rule 2); nothing is recorded below it (rule 7)."""
+    r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
+    entries = {"0": r, "1": r, "2": {**r, "status": "accepted", "out": None}}
+    base = user(entries)
+    a = snap({"u": ("std.session", base)})
+
+    def at(low, requests):
+        return {**base, "requests": requests, "lanes": {**base["lanes"], WORK: lane(low=low, by="alice")}}
+
+    def check(x, below=None):
+        rel = [{"op": "release", "lane": WORK, "below": below, "by": "alice"}] if below is not None else []
+        return checks.ingress([a, snap({"u": ("std.session", x)})], allow, taken=lambda i: rel)
+
+    released = at(2, {"2": entries["2"]})
+    assert check(released, below=2) == []
+    assert found("release", check(released))  # the state alone records an acknowledgement: no input
+    assert found("entry-removed", check({**base, "requests": {"2": entries["2"]}}))  # no release
+    assert found("entry-removed", check(at(3, {}), below=3))  # 2 was not settled
+    assert found("release", check(at(3, {}), below=3))  # so the release was not admissible
+    assert found("lane", checks.ingress([snap({"u": ("std.session", released)}),
+                                         snap({"u": ("std.session", at(1, {"2": entries["2"]}))})], allow))
+    again = {**released, "requests": {**released["requests"], "0": r}}
+    assert found("placement", checks.ingress([snap({"u": ("std.session", released)}), snap({"u": ("std.session", again)})], allow))
+
+
+def test_evidence_covers_only_the_sessions_whose_every_input_has_a_known_fate():
+    """request-identity.md §7 in a deployment: evidence is complete for a U or not used for it. An
+    input whose status no longer answers (U ended and its alias was unbound) leaves that U to the
+    state checks; the inputs of a U that answers are grouped by the commit that took them."""
+    submitted = [{"alias": "session.a", "id": 2, "by": "alice", "body": {"op": "reserve", "assertion": "x"}},
+                 {"alias": "session.a", "id": 1, "by": "alice", "body": {"op": "task"}},
+                 {"alias": "session.b", "id": 3, "by": "bob", "body": {"op": "task"}},
+                 {"alias": "session.c", "id": 4, "by": "carol", "body": {"op": "task"}}]
+    fate = {1: {"status": "committed", "record": 5}, 2: {"status": "committed", "record": 5},
+            3: {"status": "rolled_back", "record": 6}, 4: {}}
+    taken = checks.evidence(submitted, lambda item: fate[item["id"]])
+    assert taken.aliases == {"session.a", "session.b"}
+    assert [x["op"] for x in taken(5)] == ["task", "reserve"]  # input-id order; the assertion dropped
+    assert all("assertion" not in x for x in taken(5)) and taken(6) == []

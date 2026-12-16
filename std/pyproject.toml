@@ -1,0 +1,13 @@
+[project]
+name = "entelia-std"
+version = "0.1.0"
+description = "What every standard Entelia executor shares above the SDK: the SEL call protocol, the program base, the Tool record and its Worker discipline, scopes, external authorization and credential mediation. No executor backends."
+requires-python = ">=3.11"
+dependencies = ["entelia", "httpx>=0.27"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/entelia_std"]

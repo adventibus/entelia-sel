@@ -1,11 +1,11 @@
-"""The Claude model adapter (SEL16): the transcript becomes a Messages request, a ``use`` call the
-next action, plain text the final answer, a refusal a final text. A fake client stands in for the
-API (no credential, nothing billed)."""
+"""The Model/Agent split (SEL16, SEL13): the Agent's harness builds a neutral inference request and
+reads the result; the Claude backend only converts it to and from a Messages request. A fake client
+stands in for the API (no credential, nothing billed)."""
 
 from types import SimpleNamespace as NS
 
-import pytest
-from entelia_sel import adapters
+from entelia_agent import AgentState, harness
+from entelia_model.claude import ClaudeBackend
 
 
 class Fake:
@@ -18,45 +18,50 @@ class Fake:
         return self.response
 
 
-@pytest.fixture
-def fake(monkeypatch):
-    def install(response):
-        client = Fake(response)
-        monkeypatch.setattr(adapters, "_claude_client", client)
-        return client
-    return install
+OPS = {"read": {"description": "Read a file.", "input_schema": {"type": "object"}}}
+STATE = AgentState(descs={"workspace": {"kind": "workspace", "operations": OPS}}, events=[
+    {"seq": 0, "kind": "user", "text": "summarize /notes.txt", "arch": "none"},
+    {"seq": 1, "kind": "assistant", "text": "", "calls": [{"id": "c1_0", "name": "workspace__read",
+                                                         "input": {"path": "/notes.txt"}}], "arch": "none"},
+    {"seq": 2, "kind": "result", "cid": "c1_0", "content": {"ok": {"text": "a\nb\n"}}, "arch": "none"},
+])
 
 
-TRANSCRIPT = [
-    {"role": "user", "text": "summarize /notes.txt"},
-    {"role": "tool", "tool": "model", "op": "lookup", "out": {"ok": {}}},
-    {"role": "tool", "tool": "workspace", "op": "read", "req": {"op": "read", "path": "/notes.txt"},
-     "out": {"ok": {"text": "a\nb\n"}}},
-]
-
-
-def test_request_and_tool_action(fake):
-    c = fake(NS(stop_reason="tool_use", content=[
-        NS(type="thinking", thinking=""),
-        NS(type="tool_use", name="use", input={"tool": "sandbox", "op": "run", "input": {"argv": ["wc", "-l"]}})]))
-    assert adapters.claude_model(TRANSCRIPT) == {"action": "tool", "tool": "sandbox", "op": "run",
-                                                 "input": {"argv": ["wc", "-l"]}}
-    r = c.requests[0]
-    assert r["model"] == "claude-opus-5-5" and r["thinking"] == {"type": "adaptive"}
+def test_the_harness_request_is_neutral_and_its_own():
+    r = harness.request(STATE)
+    assert r["system"] == harness.SYSTEM
+    assert r["tools"] == [{"name": "workspace__read", "description": "Read a file.", "input_schema": {"type": "object"}}]
     assert r["messages"] == [
-        {"role": "user", "content": "summarize /notes.txt"},
-        {"role": "assistant", "content": [{"type": "tool_use", "id": "s1", "name": "use",
-                                           "input": {"tool": "workspace", "op": "read", "input": {"path": "/notes.txt"}}}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s1",
-                                      "content": '{"ok": {"text": "a\\nb\\n"}}'}]},
+        {"role": "user", "text": "summarize /notes.txt"},
+        {"role": "assistant", "text": "", "calls": [{"id": "c1_0", "name": "workspace__read", "input": {"path": "/notes.txt"}}]},
+        {"role": "tool", "id": "c1_0", "content": {"ok": {"text": "a\nb\n"}}},
     ]
+
+
+def test_the_backend_converts_only():
+    fake = Fake(NS(stop_reason="tool_use", content=[
+        NS(type="thinking", thinking=""),
+        NS(type="tool_use", id="toolu_2", name="sandbox__run", input={"argv": ["wc"]})]))
+    out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in harness.request(STATE).items()
+                                                                  if k != "op"})
+    assert out == {"text": "", "calls": [{"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}],
+                   "stop": "tool"}
+    r = fake.requests[0]
+    assert r["model"] == "claude-opus-5-5" and r["thinking"] == {"type": "adaptive"}
+    assert r["system"] == harness.SYSTEM and r["tools"][0]["name"] == "workspace__read"
+    assert r["messages"][0] == {"role": "user", "content": "summarize /notes.txt"}
+    assert r["messages"][1]["content"][-1] == {"type": "tool_use", "id": "c1_0", "name": "workspace__read",
+                                               "input": {"path": "/notes.txt"}}
+    assert r["messages"][2] == {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1_0",
+                                                            "content": '{"ok": {"text": "a\\nb\\n"}}'}]}
     assert "api_key" not in r  # the credential is the client's, never in the request
 
 
-def test_final_refusal_and_invalid(fake):
-    fake(NS(stop_reason="end_turn", content=[NS(type="text", text="2 lines")]))
-    assert adapters.claude_model(TRANSCRIPT[:1]) == {"action": "final", "text": "2 lines"}
-    fake(NS(stop_reason="refusal", content=[]))
-    assert adapters.claude_model(TRANSCRIPT[:1])["text"] == "the model declined the task"
-    fake(NS(stop_reason="tool_use", content=[NS(type="tool_use", name="use", input={"op": 3})]))
-    assert adapters.claude_model(TRANSCRIPT[:1])["text"] == "the model gave an invalid call"
+def test_the_harness_reads_answers():
+    ok = lambda **r: {"ok": {"text": "", "calls": [], "stop": "end", **r}}  # noqa: E731
+    assert harness.answer(ok(text="2 lines")) == {"end": "2 lines"}
+    assert harness.answer(ok(stop="refusal")) == {"end": "the model declined"}
+    assert harness.answer(ok(calls=[{"id": "x", "name": "a", "input": 3}], stop="tool")) == {"end": "the model gave an invalid call"}
+    assert harness.answer({"refused": "bad_request"}) == {"end": "the model failed: refused (bad_request)"}
+    call = {"id": "x", "name": "ui__ask", "input": {}}
+    assert harness.answer(ok(calls=[call], stop="tool")) == {"calls": [call], "text": ""}

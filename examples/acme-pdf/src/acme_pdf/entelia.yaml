@@ -1,0 +1,19 @@
+apiVersion: entelia.adventibus.com/v1
+kind: WorkerPackage
+metadata: {name: acme/pdf, version: 0.1.0}
+compatibility: {api: v1, sdk: ">=0.1"}
+interop: {sel: v1}
+programs:
+  - type: acme.pdf
+    entrypoint: "acme_pdf:Pdf"
+    init: init/acme.pdf.json
+    description:
+      kind: pdf
+      operations:
+        text:
+          description: The text of a PDF document, page by page.
+          input_schema: {type: object, required: [data], properties: {data: {type: string, description: "the PDF's bytes, base64"}}}
+provides: [pdf/v1]
+requires: []
+permissions: []
+runtime: {language: python, worker: "entelia_std.runtime:serve"}

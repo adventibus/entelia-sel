@@ -54,15 +54,72 @@ is a User executor of that session and principal before using it (§3).
 | Operation | Meaning |
 |---|---|
 | `POST /v1/sessions` with `Authorization: Bearer <user credential>` → `202 {session}` | authenticates with the IdP adapter; mints a `sessions` assertion; submits `createSession` to the `sessions` alias; writes the token file of alias `session.<id>` |
-| `GET /v1/sessions/{id}` → `{ready}` | ready once `U` is exposed and its data shows the session accepted |
-| `POST /v1/sessions/{id}/requests` `{key, op, …}` → `202` | submits `{op, key, assertion, …}` to `session.<id>`; the key is the client's (I2) |
-| `GET /v1/sessions/{id}/requests/{key}` → `{status: accepted|dispatched|done|conflict|unknown, result?}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user |
-| `GET /v1/sessions/{id}/prompts` → `[{iota, question}]` | User Interaction prompts addressed to the user, from `U`'s outbox |
-| `POST /v1/sessions/{id}/prompts/{iota}` `{key, answer}` | a `respond` request to `U` |
+| `GET /v1/sessions/{id}` → `{ready, ended}` | ready once `U` is exposed and its data shows the session accepted; `ended` (and not ready) once its `end` is admitted. `U` stays, to answer a repeated `end` and refuse new work (`409 ended`), until every request is released (the last release ends the session). Then `U` ends itself and every executor made for the session (its registry, UI, subagent provider and Sandbox), within the scheduler's idle offer interval, and this answers `404`. What the session wrote to the user's workspace stays |
+| `GET /v1/sessions/{id}/lanes`, `PUT …/lanes/{lane}`, `POST …/lanes/{lane}/close` | the caller's lanes: number ranges reserved for one client (below) |
+| `POST /v1/sessions/{id}/requests` `{lane, seq, generation, op, key?, …}` → `202 {seq}` | submits `{op, lane, seq, key?, assertion, …}` to `session.<id>`, fenced by `generation`; a request is identified by its `seq` (I2); `key` is the client's own label, compared by nothing |
+| — the requests `U` takes ([`agent.md`](agent.md) §8) | `task {text}` (the default op: a one-shot conversation), `open` → `{conversation}`, `message {conversation, text}`, `stop {conversation}`, `close {conversation}`, `refresh {conversation}`, `end`, `respond`, `delegate`, `file {action, path, …}`; each answered in the request's result |
+| `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal) |
+| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts addressed to the user, from `U`'s record: `pending`, or `resolved` with its resolution |
+| `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane; its result is the prompt's resolution (the recorded one if it was already resolved) |
+
+**Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
+encoding?, text?, data?, exclusive?}` is the session principal's own (not delegable). `U` sends
+exactly that call to the Workspace through its own scoped end of the session's workspace service, so
+the Workspace answers within the principal's scope (`out_of_scope` otherwise). With `encoding:
+base64`, `data` carries any bytes. The answer is committed in the request's record (as every answer
+is), so text or data is bounded to 1 MiB characters per request. The contract checks verify that a
+dispatched `file` request is one call, the admitted one, through that end.
+
+**History.** A conversation's history is the transcript its Agent archives in the principal's own
+workspace, `<home>/conversations/<session>/<c>/transcript/<seq>-<digest>.json`. `<c>` is the
+conversation id `U` gave (`open`'s answer, or a `task`'s `conversation`): the name of the Agent's
+spawn channel, never reused, so a restore never writes over an older transcript (`agent.md`; a hash chain,
+`entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
+`U`'s settled request records are not a history: T0′ may drop them.
+
+**Settings.** `<home>/settings.json` in the principal's workspace, written with `file`. When `U`
+dispatches a task or opens a conversation, it reads the file through its workspace end. It keeps
+only the fields the target's `overrides` names, with their JSON types (the standard definition:
+`limits`), commits them in the request as `settings`, and gives them to the Agent. The contract
+checks verify that the Agent's parameters are the target's, overlaid only by those recorded
+settings.
+
+**Streamed output.** `GET /v1/sessions/{id}/stream?from=<n>&wait=<s>` → `text/event-stream`: the
+session's inference deltas whose sequence number `id` is `n` or later, each `{id, turn, n, delta |
+end, committed: false}`. `id` is the session's own counter, never reused; the gateway keeps the last
+2,000. A reader behind them gets first `{id: n, gap: {from, to}, next, committed: false}`: the
+deltas `from`…`to−1` are gone, the committed history covers them, and it reads on from `next`. It
+is the principal's only, and is held in the gateway's memory, never stored. The committed answer is
+the result; a delta may be missing or repeated (proposals/package-lifecycle.md §3).
+
+**Lanes, numbers and release** ([`proposals/request-identity.md`](proposals/request-identity.md),
+revision 5: the contract in full, with every answer code).
+- A client reserves a **lane**, 1,024 consecutive numbers of the session, with `PUT …/lanes/{id}`
+  `{at: next_seq, generation, kind}`; `id` is 32 random hex digits of its own. A `work` lane takes
+  work (`task`, `open`, `message`, `refresh`, `file`, `delegate`); a `control` lane takes
+  `respond`, `stop`, `close` and `end`. Each owner has at most one open control lane, so approving,
+  stopping and ending never wait for room among work.
+- Every request names its lane and a `seq` in it. The same `seq` with the same request is a retry
+  and changes nothing; with another request it is a conflict (`conflict: true`; the first result
+  stays readable). The same `key` under two numbers is two requests.
+- `POST …/requests` `{op: "release", lane, below, generation}`, by the lane's owner or the
+  principal, once every entry under `below` is `done` and read: the entries go, and the lane
+  records `low = below` and who released it. A released `seq` reads `retired` and is never taken
+  again (`409 released`). A lane released to its end is dropped.
+- `POST …/lanes/{id}/close` fences a lost client's lane: no new request is taken in it; its entries
+  settle and stay readable until released. It closes no conversation.
+- Delegates act in their own lanes: a delegation names `reserve` (and `release`, `lane_close`) as
+  well as the operations it allows. Allow grants them as `session:reserve`, `session:release` and
+  `session:lane_close`.
+- Session limits (`session_limits` in the deployment configuration) bound lanes, entries and bytes;
+  work stops below them, so control, release and `lane_close` always have room.
+- Every mutating call carries the `generation` the client read; the Engine refuses the input if a
+  restore has changed it (E-09). After a generation change, `unknown` and `retired` are unknown
+  outcomes, never "not executed".
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
-`done` means a reply was committed by `U`; `unknown` means nothing is committed for the key (yet,
-or after a restore). No status promises that a reply will come (no liveness). Every status is
+`done` means a reply was committed by `U`; `retired` means the `seq` was released; `unknown` means
+nothing is committed for the `seq` in that lane (yet, or after a restore). No status promises that a reply will come (no liveness). Every status is
 "as of the generation and journal length returned".
 
 ## 4. Contracts for future user screens

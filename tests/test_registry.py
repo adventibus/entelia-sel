@@ -15,11 +15,12 @@ import sys
 import httpx
 import pytest
 from deployment import until
+from entelia_conformance import checks
 from entelia_core.admin import AdminUser
+from entelia_core.bootstrap import init_ref
 from entelia_core.registry import Registry
 from entelia_model import Model
-from entelia_sel import checks
-from entelia_sel.standard import init_ref, state_of
+from entelia_std.protocol import state_of
 
 
 def data(program, **params):
@@ -34,7 +35,7 @@ def m0():
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "child": init_ref(2, "+"), "child-user": init_ref(5, "+")}}),
         (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(4, "+"), "dup"]]}),
         (Registry(), {"admins": [init_ref(2, "-")], "env": {"endpoint": init_ref(3, "+")}}),
-        (Model(), {"script": "echo"}),
+        (Model(), {"model": "echo"}),
     ]
     owners = {1: (0, 1), 2: (0, 2), 3: (2, 1), 4: (1, 3), 5: (0, 2)}
     return {"executors": [{"id": k, "data": data(p, **kw)} for k, (p, kw) in enumerate(ex)],
@@ -88,8 +89,8 @@ def test_resolve_forwarding_and_admin_ends(system):
     call("r1", "child", {"op": "resolve", "name": "model", "budget": 1})
     call("r2", "child", {"op": "resolve", "name": "model", "budget": 3})
     assert "ok" in result("r1") and "ok" in result("r2")
-    call("i1", "r1", {"op": "infer", "transcript": [{"role": "user", "text": "hello"}]})
-    assert result("i1") == {"ok": {"action": "final", "text": "hello"}}
+    call("i1", "r1", {"op": "infer", "messages": [{"role": "user", "text": "hello"}]})
+    assert result("i1") == {"ok": {"text": "hello", "calls": [], "stop": "end"}}
     # budget 0 is answered locally; the root has no environment (Fwd = ⊥); lookup never forwards
     call("r3", "child", {"op": "resolve", "name": "model", "budget": 0})
     call("r4", "root", {"op": "resolve", "name": "nothing", "budget": 5})
@@ -114,5 +115,5 @@ def test_resolve_forwarding_and_admin_ends(system):
     assert result("l1") == {"ok": {"entries": [["model2", None]]}}
     call("r7", "child-user", {"op": "resolve", "name": "model2", "budget": 0})
     assert "ok" in result("r7")
-    call("i2", "r7", {"op": "infer", "transcript": [{"role": "user", "text": "again"}]})
-    assert result("i2") == {"ok": {"action": "final", "text": "again"}}
+    call("i2", "r7", {"op": "infer", "messages": [{"role": "user", "text": "again"}]})
+    assert result("i2") == {"ok": {"text": "again", "calls": [], "stop": "end"}}

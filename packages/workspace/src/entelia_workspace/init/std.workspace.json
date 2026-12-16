@@ -1,0 +1,24 @@
+{
+ "params": {
+  "driver": {
+   "type": "string"
+  },
+  "resource": {
+   "type": "string"
+  },
+  "scopes": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  }
+ },
+ "public": {},
+ "state": {
+  "driver": "filesystem",
+  "env": null,
+  "resource": "",
+  "scopes": []
+ },
+ "type": "std.workspace"
+}

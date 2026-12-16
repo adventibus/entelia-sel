@@ -1,0 +1,16 @@
+{
+ "params": {},
+ "public": {},
+ "state": {
+  "changes": [],
+  "ends": {},
+  "env": null,
+  "failed": null,
+  "lock": {},
+  "phase": "idle",
+  "plan": [],
+  "run": null,
+  "steps": {}
+ },
+ "type": "std.configurator"
+}

@@ -1,9 +1,9 @@
 [project]
 name = "entelia-mcp"
 version = "0.1.0"
-description = "Entelia executor package entelia/mcp (manifest: src/entelia_mcp/entelia.yaml)."
+description = "Entelia worker package entelia/mcp (manifest: src/entelia_mcp/entelia.yaml)."
 requires-python = ">=3.11"
-dependencies = ["entelia-sel"]
+dependencies = ["entelia-std", "httpx>=0.27"]  # httpx: the Streamable HTTP transport
 
 [project.entry-points."entelia.programs"]
 "std.mcp" = "entelia_mcp:Mcp"

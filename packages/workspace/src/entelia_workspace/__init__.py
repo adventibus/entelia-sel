@@ -1,16 +1,26 @@
-"""Workspace (SEL11): scoped file storage; new scoped ends only by the service."""
+"""Workspace (SEL11): scoped file storage; new scoped ends only by the service. The state names the
+storage ``driver`` and ``resource`` (``targets``): the executor selects its backend, the Worker
+connects to it."""
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
-from entelia_sel import adapters as A
-from entelia_sel import protocol as P
-from entelia_sel.tool import ToolService, ToolState
+from entelia import ABSENT, transition
+from entelia_std import protocol as P
+from entelia_std import scope as S
+from entelia_std.tool import ToolService, ToolState, first
+
+from entelia_std import runtime
+
+from . import targets
+from .backend import OutOfScope, StorageBackend, Unavailable
 
 
 class WorkspaceState(ToolState):
-    root: str = ""
+    resource: str = ""  # the storage's identity, the same for every Worker serving it (targets)
+    driver: str = "filesystem"  # which backend: "filesystem", "s3", or a Worker's own (targets)
     scopes: list[list] = []  # [end, prefix, mode]
 
 
@@ -21,25 +31,34 @@ class Workspace(ToolService):
 
     type = "std.workspace"
     State = WorkspaceState
-    EFFECTS = {"read": "read", "list": "read", "stat": "read", "attach": "read",
-               "write": "idempotent", "narrow": "scope", "derive": "scope"}
+    EFFECT = "idempotent"  # writes and deletes are idempotent; reads take the Tool's one class (SEL4)
+    OPS = {"read": "invoke", "list": "invoke", "stat": "invoke", "attach": "invoke", "write": "invoke",
+           "delete": "invoke", "narrow": "local", "derive": "local"}
+    PARAMS: dict = {}  # the resource and scopes are the provider's, never a caller's
+    KEPT = ("scopes",)  # a scope stays while its end comes back and the channel closes
+    BINDINGS = ("scopes",)  # then it is forgotten: nothing can arrive through a closed end
 
     @staticmethod
     def scope(s: WorkspaceState, via: P.Ref) -> list | None:
         return next((k for k in s.scopes if k[0] == via), None)
 
-    def serve(self, tx: Any, job: dict) -> None:
+    @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "done")]},
+                when=lambda g: first(g, "accepted") is not None)
+    def scope_end(self, tx: Any) -> None:
+        """``narrow`` or ``derive``: a new end of a scope within the reading end's, made by the
+        service and recorded with it; refused (and not recorded) beyond it."""
+        job = first(tx, "accepted")
+        tx.state.work.remove(job)
+        job = {k: job[k] for k in ("via", "key", "req")}
         req = job["req"]
-        if self.EFFECTS[req["op"]] != "scope" or self.recorded(tx.state, job) is not None:
-            return super().serve(tx, job)
         s = self.scope(tx.state, job["via"])
         if s is None:
             return self.answer(tx, job, P.refused("no_scope"))
         prefix, mode = s[1], s[2]
         if req["op"] == "narrow":
-            prefix = A.norm(req.get("prefix"))
+            prefix = S.norm(req.get("prefix"))
             mode = req.get("mode", s[2])
-            if prefix is None or not A.within(prefix, s[1]) or mode not in ("r", "rw") \
+            if prefix is None or not S.within(prefix, s[1]) or mode not in ("r", "rw") \
                     or (mode == "rw" and s[2] != "rw"):
                 return self.answer(tx, job, P.refused("beyond_scope"))
         if tx.owns(P.ep(job["via"])):
@@ -52,19 +71,53 @@ class Workspace(ToolService):
             return P.refused("no_scope")
         _, prefix, mode = scope
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
-            return P.ok({"root": s.root, "prefix": prefix, "mode": mode})
-        path = A.norm(req.get("path"))
-        if path is None or not A.within(path, prefix):
-            return P.refused("out_of_scope")
-        if req["op"] == "read":
-            text = A.storage_read(s.root, path)
+            return P.ok({"driver": s.driver, "resource": s.resource, "prefix": prefix, "mode": mode})
+        path = S.norm(req.get("path"))
+        # the scope named (the caller's own): a model that sent "users/a", "" or "/" can correct it
+        outside = P.refused(f"out_of_scope: path must be absolute, within {prefix}")
+        if path is None or not S.within(path, prefix) or targets.hidden(path):
+            return outside
+        store: StorageBackend = targets.resolve(s.driver, s.resource, runtime.config())  # Unresolvable: no answer
+        try:
+            return self.operate(store, s.resource, prefix, mode, path, req)
+        except OutOfScope:
+            return outside
+        except Unavailable:
+            return P.refused("unavailable")
+
+    @staticmethod
+    def operate(store: StorageBackend, resource: str, prefix: str, mode: str, path: str, req: dict) -> dict:
+        op = req["op"]
+        if op == "read" and req.get("encoding") == "base64":  # any file, its bytes
+            data = store.read_bytes(resource, prefix, path)
+            return P.ok({"data": base64.b64encode(data).decode()}) if data is not None else P.refused("not_found")
+        if op == "read":
+            text = store.read(resource, prefix, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
-        if req["op"] in ("list", "stat"):
-            return P.ok({"names": A.storage_list(s.root, path)})
+        if op == "list":
+            names = store.list(resource, prefix, path)
+            return P.ok({"names": [n for n in names if not (path == "/" and n == targets.MARKER)]})
+        if op == "stat":
+            st = store.stat(resource, prefix, path)
+            return P.ok(st) if st is not None else P.refused("not_found")
         if mode != "rw":
             return P.refused("read_only")
-        text = req.get("text")
-        if not isinstance(text, str):
+        if op == "delete":
+            return P.ok({"deleted": store.delete(resource, prefix, path)})
+        text = req.get("text") if req.get("encoding") != "base64" else _decoded(req.get("data"))
+        if not isinstance(text, (str, bytes)):
             return P.refused("bad_request")
-        A.storage_write(s.root, path, text)
+        if req.get("exclusive") is True:  # immutable: created once, never replaced (a retry is ok)
+            return P.ok() if store.create(resource, prefix, path, text) else P.refused("exists")
+        store.write(resource, prefix, path, text)
         return P.ok()
+
+
+def _decoded(data: object) -> bytes | None:
+    """A base64 ``data`` field's bytes; None if it is not valid base64."""
+    if not isinstance(data, str):
+        return None
+    try:
+        return base64.b64decode(data, validate=True)
+    except ValueError:
+        return None

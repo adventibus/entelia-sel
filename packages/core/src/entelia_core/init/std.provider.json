@@ -1,0 +1,53 @@
+{
+ "params": {
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "grants": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "made": {
+   "type": "integer"
+  },
+  "parent": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "policies": {
+   "type": "object"
+  },
+  "record": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  }
+ },
+ "public": {},
+ "state": {
+  "closing": null,
+  "env": null,
+  "grants": {},
+  "made": 0,
+  "parent": null,
+  "policies": {},
+  "record": []
+ },
+ "type": "std.provider"
+}

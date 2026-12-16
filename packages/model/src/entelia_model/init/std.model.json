@@ -1,0 +1,93 @@
+{
+ "params": {
+  "model": {
+   "type": "string"
+  },
+  "options": {
+   "type": "object"
+  },
+  "target": {
+   "type": "object"
+  }
+ },
+ "public": {
+  "model": {
+   "maxLength": 64,
+   "type": "string"
+  },
+  "options": {
+   "additionalProperties": false,
+   "properties": {
+    "maxTokens": {
+     "maximum": 200000,
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  },
+  "target": {
+   "oneOf": [
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      },
+      "service": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver",
+      "service"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      },
+      "endpoint": {
+       "maxLength": 512,
+       "pattern": "^https?://",
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver",
+      "endpoint"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "driver": {
+       "maxLength": 64,
+       "type": "string"
+      }
+     },
+     "required": [
+      "driver"
+     ],
+     "type": "object"
+    }
+   ]
+  }
+ },
+ "state": {
+  "env": null,
+  "model": "echo",
+  "options": {},
+  "target": {
+   "driver": "scripted"
+  }
+ },
+ "type": "std.model"
+}

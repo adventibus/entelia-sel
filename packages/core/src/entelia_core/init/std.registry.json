@@ -1,0 +1,69 @@
+{
+ "params": {
+  "D": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  },
+  "admins": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  },
+  "consents": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  },
+  "desc": {
+   "type": "object"
+  },
+  "members": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  },
+  "mig": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  },
+  "offers": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  },
+  "record": {
+   "items": {
+    "type": "array"
+   },
+   "type": "array"
+  },
+  "retired": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  }
+ },
+ "public": {},
+ "state": {
+  "D": [],
+  "admins": [],
+  "consents": [],
+  "desc": {},
+  "env": null,
+  "members": [],
+  "mig": [],
+  "offers": [],
+  "record": [],
+  "retired": []
+ },
+ "type": "std.registry"
+}

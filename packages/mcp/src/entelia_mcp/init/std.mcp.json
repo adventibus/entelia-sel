@@ -1,0 +1,27 @@
+{
+ "params": {
+  "effect": {
+   "enum": [
+    "read",
+    "idempotent",
+    "deduplicated",
+    "nonrepeatable"
+   ],
+   "type": "string"
+  },
+  "resource": {
+   "type": "string"
+  },
+  "server": {
+   "type": "string"
+  }
+ },
+ "public": {},
+ "state": {
+  "effect": "nonrepeatable",
+  "env": null,
+  "resource": "mcp",
+  "server": ""
+ },
+ "type": "std.mcp"
+}

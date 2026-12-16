@@ -74,7 +74,7 @@ cannot tell a secret from data. So the obligation lies with the programs and the
 | $H_S$ | the `bwrap` runtime (Linux): every namespace unshared (no network, no host processes), system directories read-only, only the attached copy and a private `/tmp`; **not** the `local` runtime, which runs commands as the Worker's user | the isolation is bubblewrap's (kernel namespaces), not a VM boundary; resource limits are the deployment's |
 | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ (SEL14) | the standard Agent's Worker hosts only Engine calls; external interaction exists only in service programs' adapters | a developer's non-standard Agent is outside SEL-19 |
 | $H_{\mathrm{ops}}$, $H_{\mathrm{MCP}}$ (SEL15) | described Tools invoke only declared operations; the MCP adapter maps calls one-to-one to `tools/call` | the MCP server's behaviour |
-| Confinement (SEL-21) | a run check over the journal (`entelia_sel.checks.capability_flow`) | not a runtime mechanism; no secrecy or physical isolation |
+| Confinement (SEL-21) | a run check over the journal (`entelia_conformance.checks.capability_flow`) | not a runtime mechanism; no secrecy or physical isolation |
 
 ## 6. Transport
 

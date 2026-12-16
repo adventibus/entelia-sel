@@ -1,6 +1,7 @@
 # Milestone 2 — status
 
-Plan: [`milestone-2.md`](milestone-2.md). Formal baseline `entelia-formal` `v0.1.1`.
+Plan: [`milestone-2.md`](milestone-2.md); target: [`sel-target.md`](sel-target.md) (the completion
+goal, adopted 2026-12-11). Formal baseline `entelia-formal` `v0.1.1`.
 
 ## 2026-12-11 — first end-to-end realization
 
@@ -72,7 +73,7 @@ and every decision listed there remains open to change.
 - **Registry protocols** (Phase 2, SEL5): `resolve` with upstream forwarding (budget,
   `Fwd = ⊥`, refusals passed back, concurrent forwards), `grantAdmin`, `register` of a transferred
   end, `list`.
-- **Contract checkers** (`entelia_sel.checks`). They run on the retained history of every test,
+- **Contract checkers** (`entelia_conformance.checks`). They run on the retained history of every test,
   after the oracle:
   - Tool records (T1–T3, and non-repeatable entries entering as intents);
   - ingress (I0–I4);
@@ -237,7 +238,7 @@ declaration.
 
 ## 2026-12-11 — recovery and authorization review (independent)
 
-An independent review of `entelia_sel` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
+An independent review of `entelia_std` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
 recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and the authorization
 paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
 
@@ -304,7 +305,7 @@ definitions (M2-B). Dependencies between packages are declared as interfaces
 
 | Before (in `entelia`) | Now |
 |---|---|
-| `programs/python/src/entelia_std` (`entelia-std`) | `sel/src/entelia_sel` (`entelia-sel`) |
+| `programs/python/src/entelia_std` (`entelia-std`) | `sel/src/entelia_std` (`entelia-sel`) |
 | `programs/python/tests` | `tests/` |
 | `packages/` | `packages/` |
 | `entelia_std.packages`, `entelia_std.worker_cli` (`entelia-worker`) | the SDK: `entelia.packages`, `entelia-worker` (sdk.md §9) |
@@ -312,22 +313,438 @@ definitions (M2-B). Dependencies between packages are declared as interfaces
 | `test_server_additions.py` (Engine API, no SEL) | `entelia/sdk/python/tests/` |
 | `docs/spec/{programs,security,user-api,integration-review}.md`, `docs/plans/milestone-2*.md` | `docs/` here |
 
-Every manifest names the SEL Worker runtime (`runtime.worker: entelia_sel.runtime:serve`), so the
+Every manifest names the SEL Worker runtime (`runtime.worker: entelia_std.runtime:serve`), so the
 SDK's `entelia-worker` runs SEL packages on a `StdWorker`. Behaviour is unchanged: the same 29
 tests pass here against `entelia-server` and `oracle-check` built from `entelia`, and the two
 server-addition tests pass in `entelia`.
 
-## Remaining limitations
+## 2026-12-11 — M2-B: configurator and system definitions
 
-- **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
-  This includes Stop (C3.5): `protocol.Stop` is defined, but no standard program handles it, so
-  ending an Agent's work on request is a product policy still to decide.
-- **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
-  (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
-  Engine-enforced. `security.md` §2 lists the obligations.
-- **No exactly-once, no external rollback.** A non-repeatable call whose activation is lost is
-  `uncertain`; restore undoes no external effect (K4). The tests show this; nothing claims more.
-- **Scheduling**: a failed exposed executor is offered again on a new input, or after
-  `idle_offer_interval_ms` (60 s by default). This is the Milestone 1 `fair` policy, unchanged.
-- **User screens and the Entelia App**: unchanged until the user-facing Gateway contracts are
-  complete. Sandbox resource limits are the deployment's (cgroups), outside bubblewrap.
+The SEL target (`sel-target.md`) was approved in principle with four corrections, made in its §5,
+§6.1, §8.1–8.2, §13 and §14. M2-B implements them:
+
+- **`std.configurator`** (`entelia/core`): runs a plan by keyed calls in dependency order; each
+  step's status is committed state (`waiting`, `sent`, `done`, `failed`); a step is sent at most
+  once; ends from answers are owned under the step's id until given away; `refused` or `uncertain`
+  fails the run without retry; a plan that can no longer progress fails as `blocked`.
+- **System definitions** (`entelia_core.definitions`, `definitions/standard-agent-system.yaml`):
+  `SystemDefinition` YAML with parameters, compiled into a plan of `create` steps on Root.
+  `standard.bootstrap(plan)` replaces `standard.configure()`: `grantAdmin` (SEL-14), create the
+  configurator, look it up, `run(plan)` giving it the admin end. Every end-to-end test now builds
+  the standard system this way from `M0 = {u, Root}`.
+- **Initialization policies** (`entelia_core.policy`): a provider's configuration is a template per
+  type plus override schemas; ends are named by object tokens only the template may contain; a
+  caller's `def` outside the overrides, invalid, or naming an end is refused `not_allowed`.
+- **Keyed provisioning records** (`base.repeated`/`keep`): the provider's `prov` and the
+  registry's `create`, `register`, `unregister`, `grantAdmin` answer a repeated call from the
+  record — no second spawn or entry, and an end already transferred is named, not transferred.
+- **Registry** `members` and `unregister` (SEL5.2).
+- **Tests** (37 in all after the review corrections, every history conforming on the oracle; the full suite passed 3 runs in a row on 2026-12-11):
+  - `test_configurator_resumes_after_each_kind_of_failure`: the configurator's Worker killed with a
+    step sent and unanswered, with its answer written and unread, and holding an end not yet
+    given; the plan finishes with every executor and entry once, contracts checked;
+  - `test_a_repeated_call_acts_once`: one key sent several times to the provider and the registry,
+    one spawn, one entry, one end, `conflict` for the other request;
+  - `test_agent_worker_recovers_at_each_harness_boundary`: the Agent alone in its pool, its Worker
+    killed while waiting for the model, while waiting for the Sandbox, and with the Sandbox's
+    answer unread; each task completes, the command ran once;
+  - the initialization policy cases in `test_provision_deliver_member_migrate_and_list`.
+
+**Review corrections (closing M2-B):**
+
+- the configurator returns Root's admin end and every end it still holds with its answer to
+  `run`, success or failure, and holds no authority afterwards (sel-target.md §8.2 (6));
+- a failure drains: no further step is sent, the answer waits for every sent step and reports
+  every step's status; nothing is undone (§8.2 (3));
+- programs declare public initialization parameters (`PARAMS`); overrides must be public and in
+  the policy, and end-shaped values are refused at any depth (§6.1; `tests/test_policy.py`);
+- restore rolls back retained logical state only, never external effects (§8.2 (5));
+- `test_engine_restart_during_configuration` and `test_a_failed_plan_drains_its_sent_steps`.
+
+Not in M2-B: tenant registries and their forwarding rule (sel-target.md §14.1, M2-E), schema'd
+service descriptions (M2-C), reconfiguration by a later definition (needs a diff of definitions;
+`unregister` is its base).
+
+## 2026-12-11 — Executor packages, backends, configurable sessions
+
+SEL is the set of executor packages; the shared library (`std/`, `entelia_std`) holds only what
+every standard executor needs above the SDK (call protocol, program base, Tool record and H_NR,
+scope order, SEL2 authorization, SEL9 credential mediation). Branch `chore/executor-packages`:
+
+- **Backends** (programs.md §1.3): each package names the interface it needs; the Worker's
+  configuration binds the implementation and the resources. States name resources, never host
+  paths, commands or secrets. Storage refuses physical targets outside a scope; the Sandbox copies
+  links as links; the MCP client follows the lifecycle and gives servers a minimal environment;
+  policy denies by default everywhere.
+- **Model is not the Agent**: a neutral inference contract; the prompt and the `use` tool are the
+  Agent's harness.
+- **Sessions from configuration** (§7.1): the Session Provider's `services` (`shared`, `scoped`,
+  `provisioned`, `session`), `descriptions` and `target` come from the definition. `R` gets the
+  descriptions and its own spawn end as its first admin end (AdminInitial). The Registry's
+  `derive` lookups are gone (a lookup is a `dup`, R-5): `U` holds the scoped ends and derives one
+  per task for the target (SEL18 item 9).
+- **Acceptance:** `test_a_third_party_tool_is_discovered_and_used` — a package outside
+  `packages/` (`tests/thirdparty`, `acme/echo`) is installed, created and granted by a changed
+  definition, and used by an Agent, with no change to any standard executor.
+- 44 tests; the full suite passed twice in a row.
+
+Open from the reviews: a Workspace path checked and then opened is not atomic (TOCTOU, M2-D with
+the storage backends); the Sandbox is still a per-run copy (M2-D); backends are bound per kind,
+not per resource (a resource → backend map when a Worker needs two storage backends); the
+Formal conformance pass is next.
+
+## 2026-12-11 — Worker packages (entelia `feature/worker-package`)
+
+The packaging contract is the platform's: `entelia/docs/spec/worker-package.md`, realized by the
+Python SDK. SEL supplies standard worker packages and has no packaging of its own.
+
+- **Physical, not logical.** `kind: WorkerPackage`. Installing or running a Worker creates,
+  registers or connects nothing; composition is ordinary execution.
+- **Metadata, initialization, implementation apart.** A Worker loads only the code it hosts. Every
+  standard type except `std.sessions` ships an initialization descriptor (`init/<type>.json`,
+  `scripts/descriptors.py`), verified against its code (`tests/test_descriptors.py`). Registry,
+  Provider, Session Provider and `U` create types by name from descriptors (`tx.spawn("type", …)`):
+  the same two steps as before, InitLinked as before.
+- **Logical dependencies are diagnostics.** `provides`/`requires` per type; `definitions.diagnose`
+  reports, never refuses.
+- **Manifests:** `compatibility: {api: v1, sdk}`, `interop: {sel: v1}`.
+- **Acceptance** (`test_a_worker_package_is_composed_into_a_non_root_registry_by_ordinary_executions`):
+  only the acme pool has acme's code; the others know it by a metadata-only copy
+  (`ENTELIA_CATALOG`). The Admin User has Root create a registry provider. It provisions a registry,
+  whose admin end comes back by handover. That registry creates `acme.echo` on a Worker without acme's
+  code. The admin discovers it by description and name, and calls it. acme's Worker is killed and
+  replaced, and the same executor continues its record.
+- Requires the SDK of entelia `feature/worker-package`.
+
+Not done (worker-package.md §10): catalog, installer, retention, signed bundles, per-package
+environments, per-Worker execution rights, configuration definitions shipped in packages.
+
+## 2026-12-11 — plan revised: backends, initialization, then the conformance pass
+
+`sel-target.md` revised (committed): backends are selected by executors and connected by Workers,
+with no backend manager (§6.0); one fail-closed schema checker and program constructors (§7.4);
+approved order WP → 1. SDK fixes → 2. backend contract → 3. conformance A–C → 4. Model reference →
+5. conformance D–H → M2-C (§12); backend gate items 29–42 (§13). Conformance pass, then
+uncommitted (committed since as `3e7e954`, below):
+
+- (A) one effect class per Tool (`EFFECT`), operations named `invoke` or `local` (`OPS`);
+- (B) H_NR: `runtime.once` marks the start, a failed or repeated computation is `uncertain` and
+  never invokes again; an ended activation starts no invocation (`activation_live`);
+- (C) SEL10: prompts `pending`/`resolved`; a repeated answer from an allowed responder gets the
+  recorded resolution; observers see status and resolution.
+
+Targeted tests pass (`test_tool_contract.py`, `test_descriptors.py`, `test_e2e.py` 9/9); the full
+suite has not been run on these changes. D–H open (`sel-target.md` §12, CP).
+
+## 2026-12-11 — steps 1–3: schema checker, constructors, backend contract, conformance A–C
+
+- **1. SDK** (`entelia` `f170a79`): one fail-closed schema checker (`entelia.initialization`;
+  unknown keywords refused at any depth; `oneOf`, `allOf`, `const`, bounds, lengths, item counts,
+  `pattern`; `all` for rules across fields); programmatic initialization by the program's
+  constructor `construct(params)`, computed twice; metadata-only packages bound by format and Engine
+  API, not by `sdk`. SEL `5f3e066`: `policy.py` uses that checker; malformed policies refused when a
+  definition loads and `bad_policy` at `prov`.
+- **2. Backend contract** (docs): `entelia` worker-package.md §6.1, SEL programs.md §1.3.
+- **3. Conformance A–C** (SEL `3e7e954`, the work listed above, now committed).
+- Tests: SEL 55 passed; SDK 314 passed; `entelia` tests and examples 24 passed.
+
+Next: 4. Model reference (MR), then 5. conformance D–H.
+
+## 2026-12-11 — step 4: Model reference; plan extended for M2-C–E
+
+- **Model reference** (SEL `ca6d587`): `std.model` selects its backend (`target`, `model`,
+  `options`); `entelia_model.targets` resolves against the Worker's drivers, services (secret by
+  name) and allowed endpoints; an OpenAI-compatible adapter; no fallback (unresolvable: no answer,
+  no record, logged). The Agent's `model_source` takes a service by name or provisions its own
+  Model; `U` passes `target.init` and refuses `bad_target`. Provider `all` rules check the template
+  with the def over it. Tests: two inference services in one Worker, Worker replaced with targets
+  unchanged, provider pairs, an Agent provisioning its Model (gates 29, 30, 36, 38).
+- **Plan** (`sel-target.md`): the General Agent as a C9 construction with subgraphs, written first
+  (`docs/spec/agent.md`, M2-C0); Workspace as the Agent's environment; skills by progressive
+  disclosure; bounded context and compaction as a protocol; basic dynamic MCP in M2-C4; Workspace,
+  Sandbox, MCP and Auth each to show the backend contract (gates 43–49); General Agent gates 50–56.
+  `entelia` `docs/plans/journal-storage.md`: physical journal encoding, measured first.
+
+## 2026-12-12 — R1 decided; Model corrections
+
+- **R1 approved** with refinements (`construction-review.md` §3.1, §4): field components versus
+  projections, rules moving several keyed entries, fragment composition by an explicit list,
+  view invariants limited to the observation, shared Tool record, and how the recorded authorization
+  decision relates to TableGranted.
+- **Model corrections** (found by review): allowed endpoints match scheme, host, port and whole
+  path segments, not a string prefix; a target has exactly one form (`oneOf`); an ambient SDK
+  credential only for a service configured `ambient: true`; a malformed provider response is
+  `backend_error`, never repaired into `{}`; an Agent whose Model cannot be had finishes instead of
+  asking again.
+- **Tests:** SEL full suite 66 passed, oracle 21 histories conform (after the Model reference and
+  these corrections; the earlier "55 passed" predates both).
+
+- **R2 SDK construction layer** (`entelia` `519c05d`, sdk.md §7.5): keyed machines with declared
+  moves (several entries per rule), fragments with write scopes composed by an explicit list,
+  `derived` control checked but never set, `Commit.rules` trace, `Program.describe()`. All compile
+  into `StandardProgram`. View checks are deferred to the first program that needs one (S5). What
+  drove it: the Configurator cannot declare `control = "phase"` while it inherits `Std`, because
+  `idle → running` happens in `serve`, under a generic transition with no target. SDK suite 321
+  passed (80 histories conform).
+
+- **SDK review fixes** (`entelia` `e572884`): checks on the final successor (a field target is applied
+  before the write-scope check), unique keyed identities with a hashable status, a trace that
+  records the one selection the commit makes; `OWN` places a program's own rules among its
+  fragments.
+- **Goal set (2026-12-12): the production desktop app** on Linux, macOS and Windows, with inference
+  configured by the user. Plan: `entelia-app` `docs/plans/desktop-production.md` (P1 = R3–R5 here).
+
+## 2026-12-12 — R3, first part
+
+- `entelia_std.fragments`: `Caller` (replies matched by end, key **and echoed request**; stray
+  replies counted), `Answers`/`Server(ops)` (answers decided by handlers, written by one transition;
+  unknown operations refused), `Invalid` (malformed messages counted). `Standard` is the rule-free
+  type base; `Std` keeps the old dispatch for programs not yet converted.
+- **Configurator constructed**: `control = "phase"` (idle → running → done, running → failing →
+  failed), keyed steps (`waiting → sent → done | failed`, `waiting → done`, `waiting → failed`),
+  `fragments = (Server, OWN, Caller, Invalid)`, the invariant "sent ⇔ outstanding call". `run` is
+  reserved at admission. `INIT = ()`: one initial state, so its descriptor stays sound with an
+  invariant of its own. `tests/test_configurator_construction.py`: a second run in the same commit
+  refused, replies in any order, failure drains without new steps, a reply with a different echoed
+  request is not an answer, unknown and malformed messages.
+- **F1 fixed**: the Agent takes the task in the step that admits it (`Std.admitted`); a second
+  task is refused `busy` (test). **F4 fixed**: the Session Provider decides `A(u,c,Λ)` once at
+  intake and records it; later steps read the record. **F2/F3 for `Std`**: replies must echo their
+  request; `env` is read only when acceptable; the blanket drop now reads only malformed messages
+  and stray replies, and leaves every other message unread.
+- Found: a third-party package's descriptor embeds SEL's internal state fields (`answers`,
+  `strays` changed `acme.echo.json`). Independently versioned packages need internal fields kept
+  out of descriptors, or a compatibility range. Tracked for WorkerPackage distribution (P5).
+- Tests: SEL 73 passed (21 histories conform), SDK 325 passed.
+
+### 2026-12-12 — A1 (R3): every standard program constructed; `Std` deleted
+
+The production plan (`entelia-app` `docs/plans/production.md`, approved 2026-12-12) names this
+step A1. Every standard program now derives from the rule-free `Standard` and declares its own
+graph; the dispatcher `Std` (`accept` / `serve` / `on_reply` through one `next_job`) is gone.
+
+- **Session Provider**: keyed sessions `ABSENT → pending | denied`, `pending → asking →
+  created | failed`; transitions `ask`, `bind`, `create_session`; replies read per purpose;
+  invariant: pending records exactly for sessions in progress (`bcdc0a4`).
+- **User Session**: keyed requests (`accepted → deriving | ready → dispatched → done`) and
+  prompts (`pending → resolved`); transitions `respond`, `derive`, `dispatch_task` (`bcdc0a4`).
+- **Admin**: keyed operations `ABSENT → queued → sent → ABSENT`; `deliver` and `call` apart; a
+  key already pending is not admitted again (before, a `deliver` could overwrite it).
+- **Registry**: keyed requests by (end, key), the oldest accepted served next by the transition
+  of its operation (`repeat`, `query`, `forward`, `change`, `offer`); forwards `forwarded → given |
+  failed → ABSENT`; migrations `offered → consented → ABSENT` (`detach`); consents it gives
+  `due → sent`. Migration no longer threads through the request queue (F6).
+- **Provider**: keyed requests; `repeat` and `provision`.
+- **Tools**: one `Tool(effect, ops)` fragment (intake, `repeat`, the class's edges: `invoke_now`
+  for read / idempotent / deduplicated; `intend` and `invoke_intent` for non-repeatable), keyed
+  `work` and `record`. Workspace `scope_end`, Auth `bind_end`, Sandbox `bind`, `attach`,
+  `attached`, `attach_failed` (a run is attached before its intent). `ToolService` stays only
+  as a declarative shorthand listing the fragment, for third-party Tools (`acme.echo`).
+- **Interaction**: the Tool record with no invocation edges, and its own prompt graph (`ask`,
+  `take_response`); no longer overrides a superclass rule to disable it (F6).
+- **Agent** (the present one, replaced in B): `take_task`, the six moves, one reply handler per
+  purpose; the environment through the `Environment` fragment.
+- Found: an invariant of its own makes a type with parameters lose its descriptor (the rule
+  allows one only with `INIT = ()`). The Registry's `forwarded_are_outstanding` and Admin's
+  `answered_once` are therefore construction-test checks until A4 separates public initialization
+  from internal state construction.
+  **Resolved (A4, first part)**: the SDK's `@invariant(reads=…)` (`entelia` `db9a71f`) declares
+  and enforces the fields an invariant reads; an invariant that reads no settable field keeps the
+  descriptor. Both are declared invariants again; Admin's descriptor now takes only `ends`.
+- A second call with the same end and key now stays unread while the first is in progress (the
+  keyed machine has one entry per call), where `Std` queued it twice.
+
+### 2026-12-12 — A4: public initialization apart from internal state
+
+- `@invariant(reads=…)` (SDK `db9a71f`): Registry `forwards_outstanding` and Admin
+  `keys_answered_once` are declared invariants again; Admin's descriptor takes only `ends`.
+- `State.omit_defaults` (SDK `b55f6b9`): SEL's internal fields (`ctr`, `calls`, `work`, `member`,
+  `answers`, `strays`, and a Tool's `record`) are encoded only when they differ from their
+  defaults. No initial state, and so no descriptor, contains them: SEL can change them without
+  changing a package's descriptor (`acme.echo.json` is now `{env}` only, regenerated once; test
+  `test_a_packages_descriptor_holds_none_of_seLs_internal_fields`). A Tool's record is no longer
+  an initialization parameter. Metadata-only provisioning is unchanged: descriptor states stay
+  byte-identical to the code's (`initialization.verify`). `protocol.state_of` fills the omitted
+  fields for observers. SEL suite: 89 passed, 21 histories conform.
+
+### 2026-12-12 — A2, A3, A5: constructions tested, conformance D–H, Worker credentials
+
+- **A2.** Construction tests for every program: Model, MCP, Auth and Agent
+  (`test_service_construction.py`) join Registry, Admin, Provider, Tool, Session and Sandbox.
+- **A3 D.** The Session Provider records its decision `A(u, c, Λ)` with the session;
+  `table_granted` checks the table strictly against it. `U` is spawned with `R` as its
+  environment and sends its member notice (`registered_members`). A failed construction records
+  the ends it leaves (`left`).
+- **A3 E.** A dispatched executor is checked by its type's descriptor (`_declared_init`).
+- **A3 F.** `declared_contracts`: every program's declared invariants and keyed edges, read from
+  its code, on every committed state (a path through `ABSENT` is not a move).
+- **A3 G.** `session_flows`: SEL-21's premises and conclusion over the journal's steps from each
+  session's creation, `K` and `H` as SEL19 defines them. The `deployment` fixture passes the
+  journal; every end-to-end test runs all checkers.
+- **A3 H.** `docs/verification/conformance.md` classifies every Formal SEL property and
+  hypothesis; none outstanding. H_NR: a lease margin before the intent and before the invocation
+  (`runtime.activation_live`, SDK `lease_left_ms`); the operating conditions and restricted paths
+  are stated there. MCP's effect class is configured per server (`effect`, default
+  `nonrepeatable`). The Agent never repeats an `uncertain` call and reports it; it stops after 32
+  tool calls.
+- **A5** (`entelia` `be3fca2`): scoped Worker credentials in the server.
+- **OOM guard** (`entelia` SDK testing): a history over 32 MB is not checked; the oracle runs
+  with at most 4 GB (notes/2026-12-12-oom-incident.md).
+
+Next: report step A; B0 needs approval before B1.
+
+### 2026-12-12 — B: the General Agent (B0 approved; B1–B5 implemented)
+
+- **B0** [`docs/spec/agent.md`](../spec/agent.md): approved; the implementation's changes are marked
+  "(as built)" there (Ending returns each end to its own peer and `term`s in a fresh activation;
+  the workspace is optional for readiness; MCP tools as `<service>__<tool>`; subagents get the
+  registry and a narrowed workspace only).
+- **The Agent** (`packages/agent`): subgraphs as SDK fragments (Discovery, Conversation, Context,
+  Invocation, Delegation, Reasoning, Ending), a base-graph projection checked at every rule, five
+  keyed machines, seven declared invariants; the harness pure (`harness.py`).
+- **B1/B2/B4** initialization as a graph: member notice, Model (service or provisioned), the
+  registry's listing, each MCP server's tools, skills by front matter (bodies on `skill__load`);
+  tools only from descriptions, which packages declare in their manifests and the definition loader
+  registers; several calls outstanding (`parallel_calls`), MCP credentials by reference.
+- **B3** transcript archived per event in the Workspace; the window compacted by the Model in its
+  own commits, an event removed only once archived and acknowledged.
+- **B5** conversations in `U` (`open`, `message`, `stop`, `close`, `end`; `task` one-shot): follow-ups
+  queued, Stop ends the turn at once (late replies recorded), Close drains and ends the Agent owning
+  nothing; subagents from a `kind: agents` provider; limits.
+- **Checks:** SEL suite 114 passed, 22 histories conform (oracle) and the SEL contract checkers
+  (extended: conversations in `ingress`; SEL-12 under `EnvKept`). **Real model:**
+  `tests/test_real_model.py` (opt-in, `ENTELIA_REAL_MODEL=1`, `OPENROUTER_KEY`) passed with
+  `openai/gpt-oss-20b` through OpenRouter: `sandbox__run` then `workspace__read` from the discovered
+  catalog, the second turn answered from the conversation's context.
+- **Returned channels closed:** a registry, provider or Tool service that gets an ended Agent's
+  end back closes that channel by its own rule (`Returned`) [corrected 2026-12-13: it removes nothing; see below];
+  `test_conversations.py` asserts no executor holds both ends of a channel after the conversations.
+- **Recovery at every commit boundary** (agent.md §9): `test_agent.py` runs a whole conversation
+  (initialization, parallel calls with a credential, a follow-up, a skill, compaction, Stop with a
+  held call, Close, `term`) three ways: plainly, with a new program decoding the committed state
+  after every commit, and with every commit built twice from the same view; the answers, calls,
+  final state and phases are identical.
+- **Real model in the full suite** (`ENTELIA_REAL_MODEL=1`): 117 passed, none skipped, 24
+  histories conform. Alone, 10 of 10 runs passed with the Workspace paths described as absolute.
+  Seen while tuning, all model behavior, never a system fault: `wc` run through `/bin/sh -c` (the
+  check now accepts it); paths with a leading space or relative, refused `out_of_scope` as the
+  Workspace's contract says; with a `pattern: "^/"` added to the schemas, gpt-oss-20b read `/`
+  until the Agent's 32-call limit stopped the turn (pattern removed). Such a 32-call turn makes a
+  history the oracle cannot check within `ORACLE_MEM_MB=4096` (a test-infrastructure limit).
+- **Subagents in a deployment** (`test_conversations.py`): the child is made by the session's own
+  `agents` provider (kind `session`), so it is a session member and the registry end it gets never
+  leaves the session (SEL-21; with a shared provider the session checker refused that transfer:
+  delegation had only been tested on the program alone); it gets a narrowed workspace and an Auth
+  end the parent derives (`dlg.derive`), and its MCP call gets a credential by reference.
+- **Not B's:** the dedicated User API endpoints for conversations: the approved B0 (§8) gives
+  them to D, over the requests B added.
+
+### 2026-12-13 — A–B review closure (review of 308fbb1; the Implementation Directive)
+
+Corrected (the review's P0s):
+- **Workspace required** for every Agent, subagents included: `InitReady = EnvReady ∧
+  WorkspaceReady ∧ ModelReady ∧ DiscoveryReady`, ownership in the LocalView (`ready`); `no
+  workspace` refuses every message. (B had made it optional to simplify delegation: withdrawn.)
+- **Tool records never removed:** `Returned` closes a returned channel and removes nothing;
+  `tool_records` is strict again (the deletion exception of 2026-12-12 withdrawn).
+- **Restore-safe transcript:** immutable files named by sequence and content digest, a hash chain
+  whose head is in the committed state; a reused sequence after a restore gets another name.
+
+Added (P1s): rediscovery (`refresh`, the Discovery subgraph re-run between turns, relayed by `U`);
+the complete Model request bounded (system, skills, tool schemas, summary, window, reserved
+output; a Model's declared token limits); backpressure and bounds (`inbox`, `message_chars`,
+`summary_chars`, `uncertain` by digest, `turn_inferences`); archive failure retried, messages
+refused `context_full` until it recovers; skills beyond the index named, searchable
+(`skill__search`) and loadable by name. Stated, not fixed: a subagent's authority is narrowed only
+in the Workspace (agent.md §5.7 table): **open**.
+
+Measured:
+- Program level, 200 turns: the Agent's committed state ≤ ≈ 24 KB, flat after turn 20; Model
+  requests ≤ ≈ 25 KB; 800 archived events, the chain whole.
+- **Deployment, release-blocking finding:** at 100 turns the journal is 648 MB in 1,934 records
+  (quadratic), the Model service's state 1.7 MB (its Tool record keeps each whole inference
+  request, ≈ 17 KB, T0), `U` 65 KB (≈ 630 B per turn, I0); 200 turns exceed the 10 GB cap.
+  Causes: T0 keeps `done(q, r)` with the whole `q`; every commit's `Write` records the
+  executor's data before and after (`d0`, `v`). The test is kept, opt-in (`ENTELIA_LONG=1`),
+  until the decisions are made (Tool record representation, record retention in Formal,
+  physical journal encoding).
+
+Checks: SEL suite with `ENTELIA_REAL_MODEL=1`: 125 passed, 1 skipped (the long deployment test),
+24 histories conform. Evidence matrix: entelia-app `docs/plans/completion-matrix.md`.
+
+### 2026-12-14 — the store's chunked journal, measured; the remaining bound is logical
+
+entelia `feature/journal-delta` 9196e1b (store-sqlite schema version 3, chunked steps;
+`cargo test --workspace` passes). The 100-turn deployment run against it (inline requests,
+this branch):
+
+| at 100 turns | value |
+|---|---|
+| logical journal (`/v1/admin/journal`) | 647 MB, 1,921 records (unchanged, as designed) |
+| journal as stored (chunks + manifests) | 55.6 MB (11.6× smaller) |
+| store file | 159 MB (chunks of about 4 KiB on 4 KiB pages spill into overflow pages, close to 2×; executor rows) |
+
+The run was killed again after turn 100 (exit 137 inside 10 GB). The test process reads the whole
+logical journal, and so does the oracle. Disk is no longer the bound; the logical size is, and it
+comes from Tool records that only grow (the Model's: 1.73 MB at 100 turns). The fix is the record
+release in `docs/spec/proposals/tool-record-release.md`, which changes a Formal law and the
+`tool_records` checker and so awaits the user's approval. Nothing in it is implemented.
+
+### 2026-12-14 — B5 follow-ups
+
+- **Auth narrowed for subagents** (a986821): `derive` with `resources`. The child's end acquires
+  credentials only for the services of its allowed tools; checked in the program and in a
+  deployment (the binding is `["mcp", "workspace"]`).
+- **Registry not narrowed:** SEL8 D1 rules out a partial view of `R`. The child needs a registry
+  of its own, an architecture decision that is pending.
+- **Refresh through U:** a deployment test (`refresh` between turns, then the next turn).
+- **Subagent cleanup tested:**
+  - a refused narrowing or derivation closes the child already made, and its channel closes when
+    it returns its end;
+  - a Stop reaches a running child, and its late answer is recorded but not acted on.
+
+### 2026-12-14 — SEL4 T0′ implemented (f961d88); 200 turns measured
+
+Callers release settled keys and Tools drop the entries below (approved proposal); the checker
+enforces T0′ exactly. The full suite passes (132 passed, 23 histories conform). The opt-in
+200-turn run now finishes within 10 GB:
+
+| turn | Agent | U | Model record | journal |
+|---|---|---|---|---|
+| 50 | 13 KB | 34 KB | 1 entry, 13 KB | 56 MB |
+| 100 | 24 KB | 66 KB | 2, 44 KB | 135 MB |
+| 150 | 17 KB | 97 KB | 3, 46 KB | 230 MB |
+| 200 | 27 KB | 129 KB | 3, 75 KB | 336 MB |
+
+- **The Agent, sampled every 10 turns,** rises and falls with compaction: its peaks stay near
+  28 KB, and its maximum is 44.6 KB, within its construction bound. The test now asserts that
+  bound instead of a ratio to the turn-50 sample.
+- **Still open:** U's request record (SEL7.3 I0) grows by about 640 B per turn. The recorded
+  history (888 MB) is therefore over the oracle's cap, so the 200-turn run is not
+  oracle-checked. The fix is proposed in `docs/spec/proposals/ingress-record-release.md` and
+  awaits approval.
+
+### 2026-12-14 — B5 closed; C2 Workspace on S3 started
+
+- **Subagent authority closed** (f43add4): the child's own registry `R_c`, together with the
+  narrowed Workspace and the restricted Auth end.
+- **C2:** `entelia_workspace.s3:S3Storage`, behind the optional extra
+  `entelia-workspace[s3]` (boto3). The Worker's configuration binds it; credentials come from the
+  environment variables it names.
+  - **Same contract on both backends:** one suite runs on the filesystem and on a real MinIO
+    server (`tests/test_storage_contract.py`). It covers reading and writing, listing, stat,
+    delete, scope escapes refused by the backend after normalization, an unknown resource, an
+    unreachable service (`Unavailable` → `refused(unavailable)`, no fallback), and one bucket
+    shared by two backends.
+  - **A deployment on S3:** a whole conversation runs on S3 with its history oracle-checked; its
+    transcript lands in the bucket and nothing is written locally.
+  - **Found and fixed:** the local backend raised `ValueError` on a NUL path where it should
+    refuse `OutOfScope`.
+  - **MinIO:** it ships source only now (Docker Hub repository gone, downloads 410). The tests
+    take `ENTELIA_MINIO_BIN`, a binary built with `go install github.com/minio/minio@latest`.
+- **Full suite with MinIO:** 159 passed, 2 skipped, 24 histories conform.
+- **C2 still open:**
+  - versions for transcripts and artifacts;
+  - the path-escape suite on macOS and Windows (needs those machines);
+  - backend-specific attachment to the Sandbox from S3;
+  - filesystem races (TOCTOU) in LocalStorage under concurrent writers.

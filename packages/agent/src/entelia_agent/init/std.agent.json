@@ -1,0 +1,241 @@
+{
+ "params": {
+  "approve": {
+   "type": "array"
+  },
+  "descs": {
+   "type": "object"
+  },
+  "env": {
+   "anyOf": [
+    {
+     "type": "null"
+    },
+    {
+     "enum": [
+      {
+       "self": true
+      }
+     ]
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "endpoint": {
+       "type": "endpoint"
+      }
+     },
+     "required": [
+      "endpoint"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "pending": {
+       "type": "endpoint"
+      }
+     },
+     "required": [
+      "pending"
+     ],
+     "type": "object"
+    }
+   ]
+  },
+  "home": {
+   "type": "string"
+  },
+  "limits": {
+   "type": "object"
+  },
+  "model_source": {
+   "type": "object"
+  },
+  "once": {
+   "type": "boolean"
+  },
+  "preapproved": {
+   "type": "array"
+  },
+  "skills": {
+   "type": "string"
+  },
+  "stream": {
+   "type": "string"
+  },
+  "tools": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  }
+ },
+ "public": {
+  "approve": {
+   "items": {
+    "maxLength": 128,
+    "type": "string"
+   },
+   "maxItems": 64,
+   "type": "array"
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "context_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "depth": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "inbox": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "keep_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "message_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "output_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "parallel_calls": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "request_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "result_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "skills_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "skills_indexed": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "subagents": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "summary_chars": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "turn_inferences": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "turn_tool_calls": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "uncertain": {
+     "maximum": 1000000,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  },
+  "model_source": {
+   "oneOf": [
+    {
+     "additionalProperties": false,
+     "properties": {
+      "mode": {
+       "const": "service"
+      },
+      "name": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "mode",
+      "name"
+     ],
+     "type": "object"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "def": {
+       "type": "object"
+      },
+      "mode": {
+       "const": "provision"
+      },
+      "provider": {
+       "maxLength": 128,
+       "type": "string"
+      }
+     },
+     "required": [
+      "mode",
+      "provider",
+      "def"
+     ],
+     "type": "object"
+    }
+   ]
+  },
+  "once": {
+   "type": "boolean"
+  },
+  "preapproved": {
+   "items": {
+    "maxLength": 128,
+    "type": "string"
+   },
+   "maxItems": 64,
+   "type": "array"
+  }
+ },
+ "state": {
+  "approve": [],
+  "descs": {},
+  "env": null,
+  "home": "",
+  "limits": {},
+  "model_source": {
+   "mode": "service",
+   "name": "model"
+  },
+  "once": false,
+  "preapproved": [],
+  "skills": "",
+  "stream": "",
+  "tools": {}
+ },
+ "type": "std.agent"
+}

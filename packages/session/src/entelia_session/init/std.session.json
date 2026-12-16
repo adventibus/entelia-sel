@@ -1,0 +1,115 @@
+{
+ "params": {
+  "alias": {
+   "type": "string"
+  },
+  "children": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "closers": {
+   "type": "object"
+  },
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "conflicts": {
+   "type": "array"
+  },
+  "conversations": {
+   "type": "object"
+  },
+  "delegations": {
+   "type": "array"
+  },
+  "descs": {
+   "type": "object"
+  },
+  "ending": {
+   "type": "boolean"
+  },
+  "fresh": {
+   "type": "array"
+  },
+  "lanes": {
+   "type": "object"
+  },
+  "next_seq": {
+   "type": "integer"
+  },
+  "principal": {
+   "type": "string"
+  },
+  "prompts": {
+   "type": "array"
+  },
+  "r": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "refused": {
+   "type": "integer"
+  },
+  "requests": {
+   "type": "object"
+  },
+  "scoped": {
+   "additionalProperties": {
+    "type": "endpoint"
+   },
+   "type": "object"
+  },
+  "session": {
+   "type": "string"
+  },
+  "spawned": {
+   "type": "array"
+  },
+  "target": {
+   "type": "object"
+  }
+ },
+ "public": {},
+ "state": {
+  "alias": "",
+  "children": {},
+  "closers": {},
+  "closing": null,
+  "conflicts": [],
+  "conversations": {},
+  "delegations": [],
+  "descs": {},
+  "ending": false,
+  "env": null,
+  "fresh": [],
+  "lanes": {},
+  "next_seq": 0,
+  "principal": "",
+  "prompts": [],
+  "r": null,
+  "refused": 0,
+  "requests": {},
+  "scoped": {},
+  "session": "",
+  "spawned": [],
+  "target": {
+   "type": "std.agent"
+  }
+ },
+ "type": "std.session"
+}

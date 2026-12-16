@@ -1,0 +1,83 @@
+# The standard agent system (docs/plans/sel-target.md §8): run by the configurator from
+# M0 = {Admin User, Root}. Each service is a Root entry; "$self" and "$grant:<entry>" are the
+# registry create's placeholders (Core C11.1), "${name}" a parameter given at install.
+# States name external resources (a storage resource, an MCP server, a model); the Workers'
+# configuration binds them to backends. No host path, command or secret is in a definition.
+apiVersion: entelia.adventibus.com/v1
+kind: SystemDefinition
+metadata: {name: standard-agent-system, version: 0.1.0}
+
+parameters:
+  model: {type: string, default: summarize}
+  storage: {type: string, default: users}
+  storage_driver: {type: string, default: filesystem}
+  sandbox_driver: {type: string, default: bwrap}  # process (not isolated), bwrap or container  # filesystem or s3 (entelia-workspace targets)
+  mcp_server: {type: string, default: tools}
+  # the MCP server's effect class (SEL4): weaker than nonrepeatable only for a server known to
+  # honour it (deduplicated: it honours _meta.idempotencyKey)
+  mcp_effect: {type: string, default: nonrepeatable}
+
+services:
+  model:
+    type: std.model
+    init: {model: "${model}"}
+    description: {kind: model}
+  workspace:  # the users' storage; its root scope moves to the Session Provider
+    type: std.workspace
+    init: {resource: "${storage}", driver: "${storage_driver}", scopes: [["$self", "/", "rw"]]}
+    description: {kind: workspace}
+  sandbox:  # one Sandbox per session, made on the Session Provider's request
+    type: std.provider
+    init:
+      policies:
+        # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then)
+        std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}}, overrides: {}}
+  mcp:
+    type: std.mcp
+    init: {server: "${mcp_server}", effect: "${mcp_effect}"}
+    description: {kind: mcp}
+  auth:  # its admin end moves to the Session Provider
+    type: std.auth
+    init: {admins: ["$self"]}
+  sessions:  # exposed by its Worker as the alias "sessions"
+    type: std.sessions
+    init:
+      grants: {model: "$grant:model", workspace: "$grant:workspace", sandbox: "$grant:sandbox",
+               mcp: "$grant:mcp", auth: "$grant:auth"}
+      # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
+      services:
+        - {name: model, kind: shared, grant: model}
+        - {name: mcp, kind: shared, grant: mcp}
+        - name: workspace  # the principal's own scope, held by the User executor
+          kind: scoped
+          grant: workspace
+          call: {op: narrow, prefix: "/users/{principal}", mode: rw}
+        - name: auth  # an Auth end bound to the principal
+          kind: scoped
+          grant: auth
+          call: {op: session, principal: "{principal}"}
+        - name: sandbox  # the session's own Sandbox, bound to the principal's scope
+          kind: provisioned
+          grant: sandbox
+          call: {op: prov, type: std.sandbox, def: {}}
+          bind: {op: bind, field: ws, grant: workspace, call: {op: narrow, prefix: "/users/{principal}", mode: rw}}
+          end: {op: dispose}  # at the session's end: its runtime and any run it started are removed
+        - {name: ui, kind: session, type: std.ui}
+        - name: agents  # subagents (docs/spec/agent.md §5.7): the session's own provider of one-shot
+          kind: session  # Agents, so that each child is a session member (SEL19: spawned within H)
+          type: std.provider
+          init:
+            policies:
+              std.agent:
+                init: {}
+                overrides: {model_source: {type: object}, limits: {type: object}, once: {type: boolean},
+                            approve: {type: array}, preapproved: {type: array}}
+      # each over its type's own description (its package's operations), filled in by the loader
+      descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
+                     workspace: {kind: workspace}, agents: {kind: agents}}
+      # one Agent per conversation; its transcript archive and the principal's skills in the workspace
+      target:
+        type: std.agent
+        init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}
+        overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
+    move: [workspace, auth]

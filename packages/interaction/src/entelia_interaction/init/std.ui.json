@@ -1,0 +1,38 @@
+{
+ "params": {
+  "closing": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "ids": {
+   "items": {
+    "type": "endpoint"
+   },
+   "type": "array"
+  },
+  "parent": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  }
+ },
+ "public": {},
+ "state": {
+  "closing": null,
+  "env": null,
+  "ids": [],
+  "parent": null
+ },
+ "type": "std.ui"
+}

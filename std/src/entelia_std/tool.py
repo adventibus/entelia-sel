@@ -1,0 +1,291 @@
+"""The Tool record (SEL4, T0–T3) and its invocation rules (docs/spec/programs.md §6).
+
+A ``ToolService`` keeps one record entry per call ``(c̄, κ)``: ``intent(q)``, then ``done(q, out)``.
+A Tool has **one** effect class, ``EFFECT`` (SEL4 ``Tool.effectClass``): a service whose
+operations differ takes the most demanding, and every invocation runs under it. ``configured``:
+the class is the executor's ``effect`` field, an initialization parameter that no rule changes (a
+Tool fronting several external services, e.g. MCP servers, whose classes differ: each executor
+fronts one, with its class). ``OPS`` names each
+operation either ``invoke`` (an invocation of its external function ``F_T``) or ``local`` (a change
+of the service's own state that invokes nothing: narrowing, binding, asking a person; the subclass
+serves those).
+
+- ``read`` / ``idempotent``: invoked in the commit that reads the call, recorded ``done`` with the
+  reply in that commit (a recomputed commit may invoke again: harmless for these classes);
+- ``deduplicated``: invoked in the reading commit with an idempotency key fixed by the call
+  (``idempotency_key``: the service type, the reading end, κ); that the external service honours it
+  is its hypothesis ``H_F_T``, not checked here;
+- ``nonrepeatable``: the intent is recorded by a transition (never at intake, which shares the
+  transition's commit), with the identity ``x`` of the right it is committed under. H_NR, on this
+  Worker:
+  1. the invocation happens only in a later commit's computation under the same ``x`` — the
+     activation whose commit introduced the intent (rights are never shared by two activations);
+  2. at most once: ``runtime.once`` marks the invocation started before it runs, and a
+     recomputation finds the mark, with the result, or with the failure;
+  3. never once the activation has ended (``runtime.activation_live``): the computation stops;
+  4. an intent found under another right is answered ``uncertain`` and stays so (T3), and so is
+     an invocation that failed: the effect may or may not have happened, and is never repeated.
+
+A repeated call with the same key gets the recorded answer (or ``uncertain`` while an intent of an
+earlier right is open); a different request under a used key is refused ``conflict``.
+
+**Construction** (construction-review.md §4.1, R4). ``Tool(effect, ops)`` is the fragment every
+Tool lists; there is no Tool superclass. It has one observation intake and two keyed machines:
+
+- ``work[(end, key)]``, the calls read: ``ABSENT → ready`` (an ``invoke`` operation) or
+  ``ABSENT → accepted`` (a ``local`` one, or an ``invoke`` one the program prepares first:
+  ``prepare``); a second call with the same end and key stays unread while the first is in
+  ``work``; ``repeat`` answers a call already recorded (``→ ABSENT``);
+- ``record[(end, key)].st`` (T0–T3), with the edges of the effect class: ``read``,
+  ``idempotent``, ``deduplicated``: ``invoke`` takes ``work ready → ABSENT`` and ``record ABSENT
+  → done`` in one commit; ``nonrepeatable``: ``intend`` takes ``ready → ABSENT`` and ``ABSENT →
+  intent``, and ``invoke_intent`` ``intent → done | uncertain`` in a later commit (H_NR).
+  ``effect=None``: no invocation edges; the program declares its own (the Interaction service).
+
+The program's own rules serve its ``accepted`` calls (``local`` operations: scopes, bindings,
+prompts) and declare their edges. ``ToolService`` is a shorthand, not a shared graph: a subclass
+setting ``EFFECT``, ``OPS`` (and ``PREPARE``) gets ``fragments = (Server(OPS), OWN, Tool(EFFECT,
+OPS, PREPARE), Invalid)`` and the two keyed machines, declared for it; third-party Tools use it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
+
+from . import protocol as P
+from . import runtime
+from .base import Standard, StdState, job_id
+from .fragments import Forgets, Invalid, Returned, Server
+
+
+class ToolState(StdState):
+    omit_defaults = (*StdState.omit_defaults, "record", "low")  # the record is the Tool's, never a parameter
+    record: list[dict] = []  # {via, key, req, st: intent|done|uncertain, out, x, …}
+    low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′)
+
+
+def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
+    return {"via": job["via"], "key": job["key"], "req": job["req"], "st": st, "out": out, "x": x}
+
+
+CONFIGURED = "configured"  # the class is the executor's own ``effect`` field, fixed at initialization
+CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
+KEYED = (Keyed("work", status="status", key=job_id), Keyed("record", status="st", key=job_id))
+
+
+def low_of(s: Any, via: Any) -> int:
+    """The release bound of the caller's end ``via``: 0 until it releases."""
+    return next((b for v, b in s.low if v == via), 0)
+
+
+def released(s: Any, via: Any, key: Any) -> bool:
+    return isinstance(key, int) and not isinstance(key, bool) and key < low_of(s, via)
+
+
+def recorded(s: Any, job: dict) -> dict | None:
+    """The record entry of ``job``'s call ``(via, key)``, if any."""
+    return next((e for e in s.record if e["via"] == job["via"] and e["key"] == job["key"]), None)
+
+
+def call_of(e: dict) -> dict:
+    return {"via": e["via"], "key": e["key"], "req": e["req"]}
+
+
+def first(g: Any, status: str, ops: Any = None, again: bool = False) -> dict | None:
+    """The oldest call in ``work`` with ``status`` (of one of ``ops``), recorded before or not."""
+    return next((j for j in g.state.work if j["status"] == status and (ops is None or j["req"]["op"] in ops)
+                 and (recorded(g.state, j) is not None) == again), None)
+
+
+def done(tx: Any, job: dict, out: dict) -> None:
+    """Records ``job`` done with ``out`` and answers it, in one commit."""
+    tx.state.record.append(entry(job, "done", out))
+    answer(tx, job, out)
+
+
+def answer(tx: Any, job: dict, out: dict) -> None:
+    via = P.ep(job["via"])
+    if tx.owns(via):
+        tx.send(via, P.Reply(job["key"], job["req"], out))
+
+
+def issue_end(tx: Any, job: dict, table: list, value: list) -> None:
+    """A new end made by the service across the reading end (``dup``: the requester gets the far
+    end), recorded in ``table`` as ``[end, *value]`` before any message can arrive on it, and the
+    keyed reply naming it, in one commit."""
+    f = tx.dup(P.ep(job["via"]))
+    table.append([P.ref(f), *value])
+    done(tx, job, P.ok({"ep": P.ref(f.dual)}))
+
+
+def idempotency_key(type_: str, job: dict) -> str:
+    return hashlib.sha256(json.dumps([type_, job["via"], job["key"]], sort_keys=True).encode()).hexdigest()
+
+
+def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ()) -> type:  # noqa: N802
+    """The Tool fragment for a program of effect class ``effect`` whose operations are ``ops``
+    (op → ``invoke`` | ``local``). The program implements ``invoke(state, call)`` → ``out`` for
+    its ``invoke`` operations."""
+    if effect not in (*CLASSES, CONFIGURED, None) or not set(ops.values()) <= {"invoke", "local"}:
+        raise TypeError(f"Tool: EFFECT one of {CLASSES}, {CONFIGURED!r} (or None); OPS values invoke or local")
+    known = dict(ops)
+
+    def class_of(g: Any) -> str | None:
+        """The executor's class: the program's, or, ``configured``, its ``effect`` field."""
+        return g.state.effect if effect == CONFIGURED else effect
+
+    invoking = effect is not None and effect != "nonrepeatable"  # invoke_now may apply
+    nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend / invoke_intent may apply
+
+    class Tool(Fragment):
+        writes = ("work", "record", "low", "answers")
+
+        @handle(P.Call, when=lambda c, m: P.is_call(m) and released(c.state, P.ref(c.via), m.key))
+        def released_call(self, c: Any, m: P.Call) -> None:
+            """T0′: a key the caller released is never executed nor recorded."""
+            c.state.answers.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "out": P.refused("released")})
+
+        @handle(P.Release, moves={"record": [("done", ABSENT)]},
+                when=lambda c, m: P.is_release(m) and not any(
+                    j["via"] == P.ref(c.via) and released(c.state, j["via"], j["key"]) or
+                    j["via"] == P.ref(c.via) and isinstance(j["key"], int) and j["key"] < m.below
+                    for j in c.state.work))
+        def take_release(self, c: Any, m: P.Release) -> None:
+            """T0′: ``low`` rises to ``max(low, b)`` for this end only, and the ``done`` entries
+            below it go. An ``intent`` or ``uncertain`` entry stays (T0: a release ends no
+            responsibility for an unsettled invocation); a call with its key is answered
+            ``released`` and starts nothing. Read only once no call of this end below ``b`` is
+            still being served."""
+            s, via = c.state, P.ref(c.via)
+            b = max(low_of(s, via), m.below)
+            s.low = [[v, x] for v, x in s.low if v != via] + [[via, b]]
+            s.record = [e for e in s.record
+                        if not (e["via"] == via and e["st"] == "done" and released(s, via, e["key"]))]
+
+        @handle(P.Call, moves={"work": [(ABSENT, "ready"), (ABSENT, "accepted")]},
+                when=lambda c, m: P.is_call(m) and m.req["op"] in known and not released(c.state, P.ref(c.via), m.key)
+                and all(job_id(j) != job_id({"via": P.ref(c.via), "key": m.key}) for j in c.state.work))
+        def take_call(self, c: Any, m: P.Call) -> None:
+            op = m.req["op"]
+            status = "ready" if known[op] == "invoke" and op not in prepare else "accepted"
+            c.state.work.append({"via": P.ref(c.via), "key": m.key, "req": m.req, "status": status})
+
+        @transition(moves={"work": [("ready", ABSENT), ("accepted", ABSENT)]},
+                    when=lambda g: (first(g, "ready", again=True) or first(g, "accepted", again=True)) is not None)
+        def repeat(self, tx: Any) -> None:
+            """A call recorded before: its answer (``uncertain`` while open), ``conflict`` for
+            another request under the same key."""
+            job = first(tx, "ready", again=True) or first(tx, "accepted", again=True)
+            tx.state.work.remove(job)
+            e = recorded(tx.state, job)
+            if e["req"] != job["req"]:
+                answer(tx, job, P.refused("conflict"))
+            else:
+                answer(tx, job, e["out"] if e["st"] == "done" else P.UNCERTAIN)
+
+        if invoking:
+            @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "done")]},
+                        when=lambda g: class_of(g) != "nonrepeatable" and first(g, "ready") is not None)
+            def invoke_now(self, tx: Any) -> None:
+                """Invoked in the commit that reads it (a recomputation may invoke again: harmless
+                for this class), recorded done and answered."""
+                job = first(tx, "ready")
+                getattr(self, "reachable", lambda s, j: None)(tx.state, job)
+                tx.state.work.remove(job)
+                key = [type(self).__name__, job["via"], job["key"]]
+                try:
+                    out = self.invoke(tx.state, job)
+                except runtime.NotHere:
+                    raise  # no answer: another Worker serves it
+                except Exception as e:  # noqa: BLE001 — told apart below
+                    if runtime.transient(e):
+                        runtime.wait_transient(key, e)
+                        raise  # no answer: tried again after the backoff, never counted
+                    if runtime.failed_again(key, e):
+                        raise  # a defect, perhaps: tried again a bounded number of times
+                    out = P.refused("program_error")
+                runtime.succeeded(key)
+                done(tx, call_of(job), out)
+
+        if nonrepeatable:
+            @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "intent")]},
+                        when=lambda g: class_of(g) == "nonrepeatable" and first(g, "ready") is not None)
+            def intend(self, tx: Any) -> None:
+                """The intent, with the right it is committed under (never at intake). Recorded only
+                while the activation could still invoke it (``runtime.activation_live``): otherwise
+                the computation stops before the intent, and the call waits for the next right
+                instead of becoming ``uncertain`` with nothing started."""
+                runtime.activation_live()
+                job = first(tx, "ready")
+                getattr(self, "reachable", lambda s, j: None)(tx.state, job)  # unresolvable: no intent, no answer
+                tx.state.work.remove(job)
+                extra = {k: v for k, v in job.items() if k not in ("via", "key", "req", "status")}
+                tx.state.record.append({**entry(job, "intent", None, runtime.current_right()), **extra})
+
+            @transition(moves={"record": [("intent", "done"), ("intent", "uncertain")]},
+                        when=lambda g: any(e["st"] == "intent" for e in g.state.record))
+            def invoke_intent(self, tx: Any) -> None:
+                """The oldest open intent: invoked under the right that recorded it, else
+                ``uncertain``."""
+                e = next(e for e in tx.state.record if e["st"] == "intent")
+                job = call_of(e)
+                right = runtime.current_right()
+                if right is None or e["x"] != right:  # H_NR 4: not the introducing activation
+                    e["st"] = "uncertain"
+                    return answer(tx, job, P.UNCERTAIN)
+                runtime.activation_live()  # H_NR 3: no invocation once the activation has ended
+                try:
+                    out = runtime.once(right, [e["via"], e["key"]], lambda: self.invoke(tx.state, dict(e)))
+                except runtime.InvocationFailed:  # it started: its effect is unknown, never repeated
+                    e["st"] = "uncertain"
+                    return answer(tx, job, P.UNCERTAIN)
+                e["st"], e["out"] = "done", out
+                answer(tx, job, out)
+
+    Tool.effect, Tool.ops = effect, known
+    return Tool
+
+
+class ToolService(Standard):
+    """A Tool declared by ``EFFECT`` (its class), ``OPS`` (op → ``invoke`` | ``local``) and
+    ``PREPARE`` (``invoke`` operations its own rules prepare before the invocation edges); it
+    implements ``invoke(state, call)`` → ``out`` and serves its ``accepted`` calls with its own
+    rules."""
+
+    State = ToolState
+    EFFECT: str = "read"
+    OPS: dict[str, str] = {}
+    PREPARE: tuple[str, ...] = ()
+    KEPT: tuple[str, ...] = ()  # further lists whose entries may name a closed caller's end (kept as they are)
+    BINDINGS: tuple[str, ...] = ()  # lists of [end, …] bindings, forgotten once their channel is closed
+    uses_env = False
+
+    def __init_subclass__(cls, **kw: Any) -> None:
+        if "fragments" not in cls.__dict__:
+            cls.fragments = (Server(set(cls.OPS)), OWN, Tool(cls.EFFECT, cls.OPS, cls.PREPARE),
+                             Returned(("record", *cls.KEPT)),
+                             *((Forgets(cls.BINDINGS),) if cls.BINDINGS else ()), Invalid)
+        if "keyed" not in cls.__dict__:
+            cls.keyed = KEYED
+        super().__init_subclass__(**kw)
+
+    recorded = staticmethod(recorded)
+    done = staticmethod(done)
+    answer = staticmethod(answer)
+    issue_end = staticmethod(issue_end)
+
+    def idempotency_key(self, job: dict) -> str:
+        return idempotency_key(self.type, job)
+
+    def invoke(self, s: Any, job: dict) -> dict:
+        raise NotImplementedError
+
+    def reachable(self, s: Any, job: dict) -> None:
+        """Raises if this Worker cannot reach the backend ``job`` needs (an unresolvable target),
+        **before** anything is recorded: the computation stops, the call is neither answered nor
+        recorded, and the activation is released (no fallback). Called before an intent and before
+        an immediate invocation."""
