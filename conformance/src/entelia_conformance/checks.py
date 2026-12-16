@@ -201,52 +201,57 @@ def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
                 continue
             b = before[1]
             if (b["principal"], b["alias"]) != (after["principal"], after["alias"]):
-                bad.append(f"J≤{i} {cre}: principal or alias changed")  # I4
+                bad.append(f"[ingress/existing] J≤{i} {cre}: principal or alias changed")  # I4
             new_del = [d for d in after["delegations"] if d not in b["delegations"]]
             if b["delegations"] != after["delegations"][:len(b["delegations"])]:
-                bad.append(f"J≤{i} {cre}: a delegation removed or changed")
+                bad.append(f"[ingress/existing] J≤{i} {cre}: a delegation removed or changed")
             low0, low = b.get("watermark", 0), after.get("watermark", 0)
             if low < low0:
-                bad.append(f"J≤{i} {cre}: the watermark fell from {low0} to {low}")  # I0′
+                bad.append(f"[ingress/existing] J≤{i} {cre}: the watermark fell from {low0} to {low}")  # I0′
             for k, r in b["requests"].items():
                 n = after["requests"].get(k)
                 if n is None:  # I0′: only a settled entry below a watermark raised in this commit
                     if not (low > low0 and r["status"] == "done" and isinstance(r.get("seq"), int) and r["seq"] < low):
-                        bad.append(f"J≤{i} {cre}: request {k} removed")  # I0
+                        bad.append(f"[ingress/entry-removed] J≤{i} {cre}: request {k} removed")  # I0
                     continue
                 if n["digest"] != r["digest"] or n.get("by") != r.get("by"):
-                    bad.append(f"J≤{i} {cre}: request {k} changed")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} changed")
                 if ORDER[n["status"]] < ORDER[r["status"]]:
-                    bad.append(f"J≤{i} {cre}: request {k} went back from {r['status']} to {n['status']}")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} went back from {r['status']} to {n['status']}")
                 if r["status"] == "done" and n["out"] != r["out"]:
-                    bad.append(f"J≤{i} {cre}: the answer of {k} changed")
+                    bad.append(f"[ingress/results] J≤{i} {cre}: the answer of {k} changed")
                 if r["status"] != "dispatched" and n["status"] == "dispatched":  # I1
-                    bad += _dispatch(s, i, cre, after, k, n)
+                    bad += _tagged("existing", _dispatch(s, i, cre, after, k, n))
             for k, n in after["requests"].items():
                 if k in b["requests"]:
                     continue
                 if isinstance(n.get("seq"), int) and n["seq"] < low:  # I0′: a released one is never taken again
-                    bad.append(f"J≤{i} {cre}: request {k} recorded below the watermark")
+                    bad.append(f"[ingress/placement] J≤{i} {cre}: request {k} recorded below the watermark")
                 if n["status"] == "dispatched":  # I1: acceptance and dispatch in one commit
-                    bad += _dispatch(s, i, cre, after, k, n)
+                    bad += _tagged("existing", _dispatch(s, i, cre, after, k, n))
                 u, op = n.get("by"), n.get("op")  # BoundAuthorized's recorded decision
                 if not allow(u, f"session:{op}"):
-                    bad.append(f"J≤{i} {cre}: request {k} of {u} recorded without Allow")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} of {u} recorded without Allow")
                 if u != after["principal"] and not any(d == u and op in sc for d, sc in b["delegations"]):
-                    bad.append(f"J≤{i} {cre}: request {k} of {u}, neither the principal nor delegated for {op}")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} of {u}, neither the principal nor delegated for {op}")
             for c, conv in after.get("conversations", {}).items():  # opened only by its admitted ``open``
                 if c in b.get("conversations", {}):
                     continue
                 r = after["requests"].get(c)
                 if r is None or r["op"] != "open" or r["status"] != "done" or r["out"] != {"ok": {"conversation": c}}:
-                    bad.append(f"J≤{i} {cre}: conversation {c} opened without its open request")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: conversation {c} opened without its open request")
                 else:
-                    bad += _agent(s, i, cre, after, c, conv["end"])
+                    bad += _tagged("existing", _agent(s, i, cre, after, c, conv["end"]))
             for d in new_del:  # I4: only by the principal's delegate request admitted in this commit
                 if not any(k not in b["requests"] and n.get("op") == "delegate" and n.get("by") == after["principal"]
                            for k, n in after["requests"].items()):
-                    bad.append(f"J≤{i} {cre}: delegation {d} added without the principal's request")
+                    bad.append(f"[ingress/existing] J≤{i} {cre}: delegation {d} added without the principal's request")
     return bad
+
+
+def _tagged(tag: str, problems: list[str]) -> list[str]:
+    """Prefixes each problem with the ``ingress`` rule it violates (request-identity.md §7)."""
+    return [f"[ingress/{tag}] {p}" for p in problems]
 
 
 def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[str]:

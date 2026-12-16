@@ -155,24 +155,29 @@ def _ingress(*states: dict) -> list[str]:
     return checks.ingress([_snap({"u": ("std.session", s)}) for s in states], _allow)
 
 
+def _finds(rule: str, problems: list[str]) -> bool:
+    """The violation named by its rule (request-identity.md §7), not merely some problem."""
+    return any(p.startswith(f"[ingress/{rule}]") for p in problems)
+
+
 @ACK
 def test_the_checker_finds_a_retirement_without_a_recorded_acknowledgement():
-    assert _ingress(_user({"k0": _r(0), "k1": _r(1)}), _user({}, watermark=2))
+    assert _finds("entry-removed", _ingress(_user({"k0": _r(0), "k1": _r(1)}), _user({}, watermark=2)))
 
 
 @SEL02
 def test_the_checker_finds_two_entries_for_one_seq():
     before = _user({"a": _r(3, status="accepted")})
     after = _user({"a": _r(3, status="accepted"), "b": {**_r(3, status="accepted"), "digest": "other"}})
-    assert _ingress(before, after)
+    assert _finds("placement", _ingress(before, after))
 
 
 @SEL02
 def test_the_checker_finds_an_unsequenced_entry():
-    assert _ingress(_user({}), _user({"k": _r(None, status="accepted")}))
+    assert _finds("placement", _ingress(_user({}), _user({"k": _r(None, status="accepted")})))
 
 
 def test_the_checker_finds_a_retired_seq_admitted_again_later():
     h = [_user({"k0": _r(0)}), _user({}, watermark=1), _user({}, watermark=1),
          _user({"again": _r(0, status="accepted")}, watermark=1)]
-    assert _ingress(*h)
+    assert _finds("placement", _ingress(*h))

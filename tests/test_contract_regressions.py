@@ -157,7 +157,7 @@ def test_the_checker_accepts_a_done_entry_removed_by_a_release():
 # ---- SEL-02, checker: ingress finds identity and grounding violations ---------------------------
 
 LANE = "0123456789abcdef0123456789abcdef"
-# Hand-made revision-3 states. They keep today's ``watermark`` beside the lanes, so that today's
+# Hand-made revision-4 states. They keep today's ``watermark`` beside the lanes, so that today's
 # checker, which reads only the watermark, accepts what it should not: each defect test isolates one
 # rule of request-identity.md §7 that the checker does not have.
 
@@ -168,11 +168,14 @@ def _user(requests: dict, lanes: dict, watermark: int = 0) -> dict:
 
 
 def _lane(low: int = 0, by: str | None = None, owner: str = "alice") -> dict:
-    return {LANE: {"owner": owner, "from": 0, "low": low, "to": 1024, "by": by, "over": False}}
+    return {LANE: {"owner": owner, "kind": "work", "from": 0, "low": low, "to": 1024, "by": by, "open": True, "over": False}}
 
 
 def _allow(p, a):
-    return a in {"alice": ["session:task", "session:respond", "session:release", "session:reserve"]}.get(p, [])
+    """alice may do everything these histories record; mallory nothing. A test that expects a
+    violation for mallory has a twin that records the same thing for alice and expects none."""
+    scopes = ["session:task", "session:respond", "session:release", "session:reserve", "session:lane_close"]
+    return a in {"alice": scopes}.get(p, [])
 
 
 def _r(seq: int | None, status: str = "done", op: str = "task", by: str = "alice", **x) -> dict:
@@ -190,6 +193,12 @@ def _ingress(*states: dict, taken: dict | None = None) -> list[str]:
     return checks.ingress(h, _allow)
 
 
+def _finds(rule: str, problems: list[str]) -> bool:
+    """The checker reported a violation of ``rule`` (request-identity.md §7 tag), not merely
+    something."""
+    return any(p.startswith(f"[ingress/{rule}]") for p in problems)
+
+
 def _released(below: int, by: str = "alice") -> dict:
     return {1: [{"op": "release", "lane": LANE, "below": below, "by": by}]}
 
@@ -201,13 +210,14 @@ SETTLED = {"0": _r(0), "1": _r(1)}
 def test_the_checker_finds_a_retirement_without_a_recorded_acknowledgement():
     """§7 rule 6: entries go only when their lane's ``low`` rose past them. Here the lane is unchanged
     (no acknowledgement recorded), only the old watermark rose."""
-    assert _ingress(_user(SETTLED, _lane()), _user({}, _lane(), watermark=2))
+    assert _finds("entry-removed", _ingress(_user(SETTLED, _lane()), _user({}, _lane(), watermark=2)))
 
 
 @ACK
 def test_the_checker_finds_a_release_recorded_for_someone_not_allowed_to_release():
     """§7 rule 2: a raised ``low`` names who released; mallory is neither the owner nor the principal."""
-    assert _ingress(_user(SETTLED, _lane()), _user({}, _lane(2, "mallory"), watermark=2), taken=_released(2, "mallory"))
+    assert _finds("release", _ingress(_user(SETTLED, _lane()), _user({}, _lane(2, "mallory"), watermark=2),
+                                      taken=_released(2, "mallory")))
 
 
 def test_the_checker_accepts_a_retirement_grounded_in_the_owners_release():
@@ -218,36 +228,38 @@ def test_the_checker_accepts_a_retirement_grounded_in_the_owners_release():
 @SEL02
 def test_the_checker_finds_an_entry_outside_every_lane():
     """§7 rule 5: every seq lies in [low, to) of a lane whose owner made the request."""
-    assert _ingress(_user({}, _lane()), _user({"2000": _r(2000, status="accepted")}, _lane()))
+    assert _finds("placement", _ingress(_user({}, _lane()), _user({"2000": _r(2000, status="accepted")}, _lane())))
 
 
 @SEL02
 def test_the_checker_finds_an_unsequenced_entry():
-    assert _ingress(_user({}, _lane()), _user({"k": _r(None, status="accepted")}, _lane()))
+    assert _finds("placement", _ingress(_user({}, _lane()), _user({"k": _r(None, status="accepted")}, _lane())))
 
 
 def test_the_checker_finds_a_retired_seq_admitted_again_later():
     """Guard: the readmission is found even several commits after the retirement, under a new key."""
     h = [_user({"0": _r(0)}, _lane()), _user({}, _lane(1, "alice"), watermark=1), _user({}, _lane(1, "alice"), watermark=1),
          _user({"again": _r(0, status="accepted")}, _lane(1, "alice"), watermark=1)]
-    assert _ingress(*h)
+    assert _finds("placement", _ingress(*h))
 
 
 @ACK
 def test_the_checker_finds_a_forged_acknowledgement():
     """§7 rule 3, the mutation of 2026-12-16: the state records a full release by the principal
     (``low = to``, ``by = alice``), but no release input was taken. The state alone could be forged."""
-    assert _ingress(_user({}, _lane()), _user({}, _lane(1024, "alice")))
+    assert _finds("release", _ingress(_user({}, _lane()), _user({}, _lane(1024, "alice"))))
 
 
 def test_the_checker_finds_an_entry_released_before_its_reply_was_consumed():
     """Guard, §7 rule 8: an entry goes only if it was ``done`` in the earlier state."""
     before = _user({"0": _r(0, status="dispatched")}, _lane())
-    assert _ingress(before, _user({}, _lane(1, "alice"), watermark=1), taken=_released(1))
+    assert _finds("entry-removed", _ingress(before, _user({}, _lane(1, "alice"), watermark=1), taken=_released(1)))
 
 
+@ACK
 def test_the_checker_finds_a_late_result_for_a_retired_seq():
-    """Guard, §7 rule 9 (ResultsGrounded, v0.1.2): a retired seq takes no new result."""
+    """§7 rule 9 (ResultsGrounded, v0.1.2): a retired seq takes no new result. Today the checker
+    reports only the readmitted entry (``placement``), not the result: a defect of the checker."""
     h = [_user({}, _lane(2, "alice"), watermark=2), _user({"1": _r(1)}, _lane(2, "alice"), watermark=2)]
-    assert _ingress(*h)
+    assert _finds("results", _ingress(*h))
 

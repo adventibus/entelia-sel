@@ -1,9 +1,11 @@
 # Proposal: one request identity, `(session, seq)` (SEL-02)
 
-**Status:** revision 3, 2026-12-16. Nothing here is built yet.
+**Status:** revision 4, 2026-12-16. Nothing here is built yet.
 - The identity `(SessionIdentity, Sequence)` was approved on 2026-12-16, under six conditions.
 - The lane construction was approved in principle on 2026-12-16, under eight required revisions.
-  Revision 3 makes them; §10 maps each one to where it is handled.
+  Revision 3 made them; §10 maps each one to where it is handled.
+- Revision 3 was approved in principle on 2026-12-16, with four corrections before SEL-02 is built
+  and one for SEL-04. Revision 4 makes them (§11).
 - Checked against Formal 0.1.2, `entelia-formal` `v0.1.2` (`a2ff65c`; same Lean as `6ff47db` but two doc comments) (SEL7.3 I0–I4, SEL-16,
   `ResultsGrounded`; `UserExecutor.RecordMonotone`, `retired`, `acknowledged`, `acknowledges`).
 - It needs Engine E-09, generation-fenced inputs (§5). E-09 is generic and knows nothing of SEL.
@@ -24,7 +26,8 @@
 
 ```
 next_seq : ℕ                                     the first number never handed out
-lanes    : lane id → {owner, from, low, to, by, open, over}
+lanes    : lane id → {owner, kind, from, low, to, by, open, over}
+                                                 kind: work | control (R9)
                                                  from ≤ low ≤ to; by: who released last
 requests : seq → entry                           every seq lies in [low, to) of a lane
 bytes    : ℕ                                     the bytes of the entries kept (R9)
@@ -33,6 +36,25 @@ bytes    : ℕ                                     the bytes of the entries kept
 One definition carries the design:
 
 > **`seq` is retired** iff `seq < next_seq` and no lane has `low ≤ seq < to`.
+
+**R0. One commit, several inputs.** A commit may take several inputs (reserves, requests, releases,
+lane closes) of one session. `U` applies them in the order of the commit's input list, each against
+the state the earlier ones left, with three exceptions that read the commit's **view** (the state
+before the commit):
+- **authorization**: Allow and the delegations (R7, R8; I0);
+- **a release's `done` check** (R4);
+- **a lane's use**: a request, release or `lane_close` names a lane that exists in the view. A lane
+  granted in a commit takes nothing else until a later one. The client learns a lane only when its
+  reserve is committed (§4), so this refuses nothing a correct client sends.
+
+Consequences, each a construction test (§8):
+- two reserves with the same `at` in one commit: the first is granted (it moves `next_seq`), the
+  second refused as stale (R2). A second reserve whose `at` is the first one's `to` is granted;
+- a reserve and a request for its lane in one commit: the reserve is granted, the request refused;
+- a request and a release over it in one commit: the release is refused (the entry is not `done` in
+  the view);
+- a `lane_close` and a later request on that lane in one commit: the request is refused; in the
+  other order the request is taken, then the lane closes.
 
 **R1. Identity.**
 - A request is `(session, seq)`. `key` is an optional label: stored, and never read by any rule.
@@ -89,20 +111,24 @@ One definition carries the design:
 - Until it is dropped, the lane counts toward the limits.
 
 **R6. Unsequenced requests** are refused by the gateway (`400 seq_required`, nothing submitted)
-and by `U` (counted only). `reserve`, `release` and `close` are the only inputs without a `seq`.
+and by `U` (counted only). `reserve`, `release` and `lane_close` are the only inputs without a `seq`.
+
+**Names.** `lane_close {lane}` (R10) fences a lane. It is not the existing `close {conversation}`
+request, which closes a conversation and is a numbered control request (R9). They have different
+ops, scopes (`session:lane_close`, `session:close`), API routes and checker rules.
 
 **R7. Delegates: explicit, never implied.**
-- `reserve`, `release` and `close` are delegable scopes like `task`. A delegation covers them only
-  if its scope names them.
-- `Allow` must also grant `session:reserve`, `session:release` and `session:close`.
-- A delegate may release or close only lanes it owns. The principal may release or close any lane.
+- `reserve`, `release` and `lane_close` are delegable scopes like `task`. A delegation covers them
+  only if its scope names them.
+- `Allow` must also grant `session:reserve`, `session:release` and `session:lane_close`.
+- A delegate may release or `lane_close` only lanes it owns. The principal may release or `lane_close` any lane.
 - **Owning a lane grants no visibility.** Reading a request's status or result follows `Visible`
   (SEL7.3): the principal, or an observer the observer policy admits for that request. A delegate
   who submitted a request sees its result only if the observer policy admits it.
 - **Revoking a delegation.** Today delegations only grow; a revoke operation is an F.6 lifecycle
   item. When it exists, it must, in the commit that revokes:
-  - close (R10) every lane the delegate owns;
-  - refuse the delegate's later reserve, request, release and close.
+  - `lane_close` (R10) every lane the delegate owns;
+  - refuse the delegate's later reserve, request, release and `lane_close`.
   
   Entries already taken still settle, and only the principal can release them.
 
@@ -114,30 +140,51 @@ and by `U` (counted only). `reserve`, `release` and `close` are the only inputs 
 - I4 also wants the entry present at the end of the commit that adds the delegation, and it is:
   the entry is `accepted`, so no release in that commit can remove it (R4).
 
-**R9. Limits.** Each one is checked at intake; a refusal counts and changes nothing.
+**R9. Limits.** They bound new work only. Each is checked at intake; a refusal counts and changes
+nothing else.
 
 | Limit | Default | Scope |
 |---|---|---|
-| open lanes per owner | 16 | owner |
-| lanes per session, open or closed and not yet dropped | 64 | session |
-| entries per session (`requests`) | 4 096 | session |
-| entry bytes per session (`bytes`: the stored entries, request and result) | 64 MiB | session |
+| open work lanes per owner | 16 | owner |
+| work lanes per session, open or closed and not yet dropped | 64 | session |
+| work entries per session | 4 096 | session |
+| work entry bytes per session (request and result) | 64 MiB | session |
 | one request body | 1 MiB | gateway (as today) |
 
-- The defaults are provisional, to be set by the F.6 measurements.
-- The worst case is therefore bounded by the session, not by each user. 16 users × 16 lanes ×
-  1 024 numbers × 1 MiB is no longer reachable: it is capped at 4 096 entries and 64 MiB.
-- Once `end` is admitted, `reserve` and every request except `end` are refused. `release` and
-  `close` remain, so that the session can drain and end (`session_over`).
+The defaults are provisional (kept on 2026-12-16), to be set by the F.6 measurements.
 
-**R10. Close: fencing a lane without taking it over.**
-- `close {lane}` sets `open := false`.
+**What a limit never blocks.** Reaching a limit must not stop the user from approving, stopping,
+ending or reclaiming, and must not touch anything already accepted:
+- **Reclamation needs no lane and no quota.** `release` and `lane_close` name an existing lane;
+  the transitions that drop finished lanes (R5) and end the session run whatever the counts. None of
+  them is counted.
+- **Control requests** — `respond` (an approval or a prompt's answer), `stop`, `close`
+  (a conversation) and `end` — are numbered requests like any other, but go through a **control
+  lane**: `reserve {lane, at, kind: control}`. Each owner may hold one open control lane, beyond the
+  work-lane limits; it takes only control requests, and none of them counts toward the work limits.
+  Control entries are bounded without a quota: a control request whose target (the prompt, the
+  conversation, the session) already has a control entry not yet released is answered as that
+  entry (a retry), so the control entries are at most the session's prompts and conversations,
+  plus one. A lost control lane is closed (`lane_close`) and replaced; closed control lanes count
+  only toward a cap of 4 per owner, which a release of their settled entries frees.
+- **Accepted requests keep their responsibilities.** A refusal never removes, changes or releases
+  an entry, a conflict mark or a lane. An entry taken before a limit was reached settles as usual.
+- Once `end` is admitted, reserve (of either kind) and every request except control requests are
+  refused. `release` and `lane_close` remain, so that the session can drain and end
+  (`session_over`).
+
+The assumption under "never blocks": control requests settle by commits of SEL executors (the
+Agent, Interaction, `U` itself), with no external effect, so they settle whenever those executors'
+Workers run. A control lane cannot be exhausted by work, and work cannot be exhausted by control.
+
+**R10. Lane close: fencing a lane without taking it over.**
+- `lane_close {lane}` sets `open := false`.
 - A closed lane takes no request, from anyone. That includes a late request still on its way from
   the client that lost the lane.
 - Entries already taken settle as usual, and the lane can still be released. Once released to
   `to`, it is finished (R5).
-- A closed lane does not count toward its owner's 16 open lanes, but it does count toward the
-  session's 64 lanes.
+- A closed work lane does not count toward its owner's 16 open lanes, but it does count toward the
+  session's 64 lanes. A closed control lane counts toward its owner's 4 (R9).
 - **No lane is ever used by two clients.** There is no takeover. A client that needs to send more
   reserves a new lane.
 
@@ -154,7 +201,7 @@ and by `U` (counted only). `reserve`, `release` and `close` are the only inputs 
   new acknowledgement (I0).
 - **A release is refused, not lowered.** Its recorded acknowledgement then says exactly what it
   retired, and two successive ones always differ (I0: the acknowledgement is new to the view).
-- **Close instead of takeover.** Revision 2 let a client take over a lost lane. Two live clients
+- **`lane_close` instead of takeover.** Revision 2 let a client take over a lost lane. Two live clients
   could then send different work under one `seq` and have it merged as a retry. Close makes the
   lost client's use end atomically, and new work always goes into a fresh lane.
 - **`at` on reserve.** A delayed reserve whose lane is gone cannot create a lane, because `next_seq`
@@ -165,14 +212,15 @@ and by `U` (counted only). `reserve`, `release` and `close` are the only inputs 
 | Call | Answer |
 |---|---|
 | `GET /v1/sessions/{id}/lanes` | `{next_seq, generation, lanes}`. Each lane has `owner`, `from`, `low`, `to`, `open` and `next` (one past its highest recorded `seq`, or `low`). The caller sees its own lanes; the principal sees all |
-| `PUT /v1/sessions/{id}/lanes/{lane}` `{at, generation}` | `200 {lane, from, low, to, generation}` once committed. `202` if not yet: repeat the call. `409 stale` when `at` is old: read again and reserve a new id. `409 lane` for another's id. `429 lanes` at a limit. `409 generation_changed` |
-| `POST …/lanes/{lane}/close` `{generation}` | `202`; `409 lane`; `409 generation_changed` |
+| `PUT /v1/sessions/{id}/lanes/{lane}` `{at, generation, kind?}` | `kind` is `work` (default) or `control`. `200 {lane, kind, from, low, to, generation}` once committed. `202` if not yet: repeat the call. `409 stale` when `at` is old: read again and reserve a new id. `409 lane` for another's id. `429 lanes` at a limit. `409 generation_changed` |
+| `POST …/lanes/{lane}/close` `{generation}` | submits `lane_close`. `202`; `409 lane`; `409 generation_changed` |
 | `POST …/requests` `{lane, seq, generation, op, …}` | `202 {seq}`; `400 seq_required`; `409 lane`; `409 closed`; `409 released`; `429 quota`; `409 generation_changed {generation}` |
 | `POST …/requests` `{op: "release", lane, below, generation}` | `202`; `200` if already done; `400` past `to`; `409 unsettled`; `409 lane`; `409 generation_changed` |
 | `GET …/lanes/{lane}/requests/{seq}` | `{status: accepted\|dispatched\|done\|retired\|unknown, result?, conflict?, generation, journal_length}` |
-| `POST …/prompts/{iota}` `{lane, seq, generation, answer}` | as a request |
+| `POST …/prompts/{iota}` `{lane, seq, generation, answer}` | a control request (`respond`) on a control lane |
+| `POST …/requests` `{op: "stop" \| "close" \| "end", lane, seq, generation, …}` | control requests on a control lane; `close` closes a conversation, never a lane |
 
-- **Every input is fenced.** The gateway submits every mutating input (reserve, close, request,
+- **Every input is fenced.** The gateway submits every mutating input (reserve, `lane_close`, request,
   release, respond) with the `generation` the client sent, as E-09's `expected_generation`. The
   Engine refuses it in the transaction that would store it if the generation has changed (§5).
   The gateway's own read of the generation only answers early.
@@ -190,15 +238,17 @@ and by `U` (counted only). `reserve`, `release` and `close` are the only inputs 
   - a `202` can still end in a refusal by `U`, which the client sees as a `seq` that stays
     `unknown`, or a `low` that does not move.
 
-**Recovering at the limit.** A client never touches a lane it did not reserve, except by the user's
-explicit choice at the 16-lane limit. The client then shows the user their lanes (`GET …/lanes`),
+**Recovering at the limit.** Approving, stopping and ending need no work lane: they use the control
+lane (R9). A client never touches a lane it did not reserve, except by the user's explicit choice at
+the 16-lane limit. The client then shows the user their lanes (`GET …/lanes`),
 and the user may:
 - **release** a lane up to `to`, if its entries are settled: its unread answers are gone;
-- **close** a lane whose entries are not settled. Requests of the lost client still on their way are
+- **close** (`lane_close`) a lane whose entries are not settled. Requests of the lost client still on their way are
   refused, the entries settle, their results stay readable to the principal, and the lane is
   released later.
 
-The session-wide limits (R9) still leave room to do this, because release and close need no lane.
+The session-wide limits (R9) still leave room to do this, because release and `lane_close` need no
+lane and count toward no limit.
 
 ## 5. Restore
 
@@ -227,13 +277,22 @@ is **not** offered again (Engine api.md §4, `rolled_back`).
   Engine tests).
 - **A client with an `unknown` after a generation change** never resends on its own. Sending again
   under the new generation is the user's decision, and the client presents it as one.
-- **Request identity and external-effect identity are different things:**
+- **Request identity and external-effect identity are different things, and neither is unique
+  across a restore:**
   - `(session, seq)` identifies a request **within a retained history**. A restore can hand the
     same numbers out again.
-  - An external effect is identified by the SEL3 call that caused it: channel name and key. Channel
-    names are allocated from rights and never reused, restores included (CEM G3), so a call made
-    after a restore never shares an identity with one made before it.
-  - Consequently, a `deduplicated` Tool does **not** deduplicate across a restore.
+  - An SEL3 call is identified by its channel and key. A channel created after the restore point is
+    gone after the restore, and a new channel never reuses its name (names come from rights, never
+    reissued). But **a channel created before the restore point survives it, while its caller's key
+    counter goes back with the caller's state**. So a channel/key pair used after the restore point
+    can be used again, for another call, in the new generation.
+  - The Tool's record of that pair went back too, so the Tool does not know the earlier call. A
+    Tool that passes the pair to an external service as an idempotency key can have a *different*
+    request answered as the earlier one; a Tool that does not can repeat the effect.
+  - Consequently **no deduplication across generations is claimed**, by a `deduplicated` Tool or
+    anything else, until SEL-04 states and verifies one (for example an external call identity that
+    includes something a restore does not give back). Until then live restore stays restricted
+    (below).
 - **Work restored to before an external call** is SEL-04's case, not this proposal's. Example: an
   Agent whose state goes back to before a Tool call that already ran. SEL-04 must decide it and
   test it (directive F.7 §6.4).
@@ -242,8 +301,10 @@ is **not** offered again (Engine api.md §4, `rolled_back`).
     procedure.
   - No automatic re-execution is allowed.
 
-**Workspace paths.** A conversation's id is the name of its Agent's channel, which is never
-allocated twice, restores included (§6, item 3). So an archived transcript is never overwritten.
+**Workspace paths.** A conversation's id is the name of its Agent's channel (§6, item 3). A
+conversation opened after a restore gets a new name. One opened before the restore point keeps its
+name and its path, and its Agent's transcript head goes back; the archive is content-addressed
+(each event named by its hash, chained), so later appends never overwrite an archived event.
 
 ## 6. Audit of every `key` use (approval condition 3)
 
@@ -282,30 +343,38 @@ Whether an input was genuinely authenticated is therefore shown by the negative 
 (forged, expired and other-principal tokens are refused), not by this checker. That is the
 checker's stated boundary.
 
+It applies R0: the inputs of `r` in their order, with authorization, the `done` check and lane use
+read from the earlier state. Each violation is reported with its rule's tag, `[ingress/<tag>]`, and a
+checker test names the tag it expects (§8): a test that fails for another rule does not count.
+
 Between two successive states of `U` (commit `r`), it requires:
 
-1. **Counter.** `next_seq` never falls. The new lanes exactly cover `[old next_seq, new next_seq)`,
+1. **Counter.** `[counter]` `next_seq` never falls. The new lanes exactly cover `[old next_seq, new next_seq)`,
    1 024 numbers each, with no overlap. Each new lane is grounded in a `reserve` input taken by `r`
-   whose `at` was the old `next_seq` and whose principal is the owner.
-2. **Lanes.** A lane keeps `owner`, `from` and `to`. `low` never falls, and `open` never returns to
+   whose `at` was `next_seq` at its place in `r`'s input order and whose principal is the owner; its
+`kind` is the input's.
+2. **Lanes.** `[lane]` A lane keeps `owner`, `from` and `to`. `low` never falls, and `open` never returns to
    true.
-3. **Grounded release.** If `low` rose, `r` took a `release` input for that lane with
+3. **Grounded release.** `[release]` If `low` rose, `r` took a `release` input for that lane with
    `below = new low` and principal `by`. `by` is the owner (under R7) or the principal, and Allow
    holds, all by the **earlier** state's delegations. Recording `low` and `by` without such an
    input is a violation: the state alone could be forged.
-4. **Grounded close.** If `open` fell, `r` took a `close` input for that lane from the owner (R7)
-   or the principal.
-5. **Reserve authorization.** A new lane's owner is the principal or a delegate with the `reserve`
-   scope, and Allow holds. The limits of R9 hold.
-6. **Lane removal.** A lane disappears only if it was finished in the earlier state.
-7. **Entry placement.** Every entry's `seq` is in `[low, to)` of a lane whose owner is the entry's
-   `by`. A new entry's lane was open in the earlier state, and `r` took the request's input.
-8. **Entry removal.** An entry disappears only if its lane's `low` rose past it in `r` and it was
+4. **Grounded close.** `[lane-close]` If `open` fell, `r` took a `lane_close` input for that lane
+   from the owner (R7) or the principal.
+5. **Reserve authorization.** `[reserve]` A new lane's owner is the principal or a delegate with the `reserve`
+   scope, and Allow holds. The limits of R9 hold for new work; no limit refuses a release, a
+   `lane_close` or a control request (R9), and an entry never goes because a limit was reached.
+6. **Lane removal.** `[lane-removed]` A lane disappears only if it was finished in the earlier state.
+7. **Entry placement.** `[placement]` Every entry's `seq` is in `[low, to)` of a lane whose owner is the entry's
+   `by`. A new entry's lane existed and was open in the earlier state, and `r` took the request's
+   input. A control lane holds only control requests, a work lane only work. The record key is the decimal
+   form of the entry's `seq`, so one `seq` has at most one entry.
+8. **Entry removal.** `[entry-removed]` An entry disappears only if its lane's `low` rose past it in `r` and it was
    `done` in the **earlier** state. A reply waiting unread does not count (R4).
-9. **ResultsGrounded.** A recorded result is kept, or removed together with its entry when its
+9. **ResultsGrounded.** `[results]` A recorded result is kept, or removed together with its entry when its
    `seq` is retired. A result new in `r` is for a `seq` not retired at the end of `r`. A reply that
    arrives late for a retired `seq` records nothing.
-10. **Existing checks, by `seq`.** I1, I2 and I4, with authorization by the earlier state's
+10. **Existing checks, by `seq`.** `[existing]` I1, I2 and I4, with authorization by the earlier state's
     delegations.
 
 **Mutation tests.** A hand-made history per way to break each rule (§8) includes the forged
@@ -321,6 +390,11 @@ The three classes live in separate files and are counted separately.
 | **Construction acceptance** | `tests/test_request_identity.py` | revision 3 built correctly: lanes, R1–R10, the gateway, restore and E-09, restart | `LANES` until built, then none |
 | **Contract conformance** | `tests/test_contract_regressions.py` | Formal contract violations found by the implementation **and** by the checker, independently: SEL-01 (T0) and SEL-02/ACK (I0, `ResultsGrounded`) | defect markers |
 
+- **Fixtures.** Each test's Allow grants exactly what its case needs: a test of a refusal for
+  authorization has a fixture that would admit the same input from an authorized principal, so the
+  refusal is shown to come from authorization and not from a missing scope elsewhere.
+- **Checker tests name the rule.** A checker test asserts that the expected `[ingress/<tag>]` is
+  reported, not merely that something is.
 - A baseline test sends no `reserve` and uses no lane, so it fails today because of the defect
   alone. The tests of revision 2 that sent `reserve` to today's code are construction tests and are
   filed as such.
@@ -333,9 +407,11 @@ The three classes live in separate files and are counted separately.
 | Identity | retry; conflict; the same `key` on two numbers is two requests; 100 retries make one entry; numeric order past 9 |
 | Reserve | repeated → the same lane; stale `at` → refused; a delayed reserve after its lane was finished and dropped makes no lane; another's id |
 | Lanes | an unknown lane, another's lane, a number outside the lane; a closed lane refuses a late request; the limits of R9, per owner and per session, including bytes |
+| Limits never block control or reclamation | at every work limit: an approval, a Stop, a conversation close and `end` go through the control lane; release, `lane_close` and the drop of finished lanes still run; entries accepted before the limit settle and keep their results; a control request for a target that already has one is a retry |
+| Names | `lane_close` fences the lane and closes no conversation; `close {conversation}` closes the conversation and fences no lane |
 | Release | by a stranger; by a delegate on another's lane; by a delegate without the `release` scope; past `to`; over an entry not `done` in the view; a reply and its release in one commit (refused); repeated; one lane's release leaves the same user's other lane alone |
-| Recovery | 16 lost lanes: close and release free the limit without using any lane |
-| One commit, several inputs | a delegate and the delegate's first request; reserve, request and release; two releases of one lane, by owner and principal |
+| Recovery | 16 lost lanes: `lane_close` and release free the limit without using any lane |
+| One commit, several inputs (R0) | two reserves with one `at`; two chained reserves; reserve and a request for its lane; request and a release over it; `lane_close` before and after a request; a delegate and the delegate's first request; two releases of one lane, by owner and principal |
 | Finished lanes | kept in the commit that finishes them; dropped later; a late request is refused |
 | Visibility | a delegate owning a lane does not see a result the observer policy denies |
 | Session end | after `end`, reserve is refused; the last release ends the session |
@@ -380,3 +456,13 @@ correspondence. It is not a refinement proof: the checker and the tests stand in
 | 6 | delegated reserve and release explicitly authorized; ownership grants no visibility | R7 |
 | 7 | session-wide limits on lanes, requests and bytes; safe recovery at the limit | R9, §4 |
 | 8 | defect evidence kept apart from construction tests; markers removed on the fix | §8 |
+
+## 11. The corrections of revision 3's approval (2026-12-16)
+
+| Correction | Here |
+|---|---|
+| multiple reserves, and reserve/request combinations, in one commit: construction and checker agree | R0; checker preamble, rules 1 and 7 |
+| lane close distinct from conversation close | `lane_close` (R6 names, R7, R10, §4) |
+| limits never prevent approvals, Stop, session end or reclamation; accepted requests keep their responsibilities | R9 (control lanes, what a limit never blocks) |
+| test authorization fixtures; checker tests identify the intended violation | §7 tags, §8 fixtures and tags |
+| SEL-04: external-effect identity across restore | §5: a surviving channel with a rolled-back key counter can reuse a channel/key pair; no cross-generation deduplication claimed; live restore stays restricted |
