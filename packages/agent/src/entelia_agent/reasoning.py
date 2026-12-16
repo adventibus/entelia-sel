@@ -29,7 +29,7 @@ class Reasoning(Fragment):
     writes = ("turn", "events", "next_seq", "invocations", "subagents", "next_inv", *CALLS)
 
     @transition(when=lambda g: thinking(g) and not compactable(g.state)
-                and not (crowded(g.state) and archiving(g.state)) and not harness.fits(g.state))
+                and not archiving(g.state) and not (harness.fits(g.state) and harness.roomy(g)))
     def overflow(self, tx: Any) -> None:
         """The complete request cannot be brought within the Model's budget: the turn ends."""
         tx.state.turn["end"] = "the context is full"
@@ -40,7 +40,7 @@ class Reasoning(Fragment):
 
     @transition(when=lambda g: thinking(g) and held(g, "model") is not None and not compactable(g.state)
                 and not (crowded(g.state) and archiving(g.state)) and harness.fits(g.state)
-                and g.state.turn.get("infers", 0) < limits(g.state)["turn_inferences"])
+                and g.state.turn.get("infers", 0) < limits(g.state)["turn_inferences"] and harness.roomy(g))
     def infer(self, tx: Any) -> None:
         """The complete request (system, skills, tool schemas, summary, window), within budget."""
         s = tx.state

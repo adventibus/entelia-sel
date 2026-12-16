@@ -147,12 +147,15 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
 
     # ---- unauthorized-resolution ------------------------------------------------------------------------
     decided: dict[str, dict] = {}
+    brief: set[str] = set()  # those first seen in the history after the Agent dropped their texts
     asked: set = set()
     for j in range(len(h)):
         for s in h[j].of("std.agent").values():
             for x in s.get("resolutions", []):
                 if x.get("resolution") and x["call_id"] not in decided:
                     decided[x["call_id"]] = x["resolution"]
+                    if x["st"] in ("acked", "refused"):  # its texts are dropped once the ledger was told
+                        brief.add(x["call_id"])
         for s in h[j].of("std.session").values():
             for r in (s.get("requests") or {}).values():
                 if r.get("op") == "resolve" and isinstance(r.get("resolve"), dict):
@@ -162,7 +165,8 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                         asked.add((r["resolve"].get("call_id"), r["resolve"].get("disposition"), r["by"]))
     told = {cid: r["resolution"] for cid, r in rows.items() if r.get("resolution")}
     for cid, x in {**decided, **told}.items():
-        if cid in told and decided.get(cid) != x:
+        said = {k: v for k, v in x.items() if k not in ("evidence", "note")} if cid in brief else x
+        if cid in told and decided.get(cid) != said:
             if cid in decided or not restored:
                 fail("unauthorized-resolution", f"{cid}: the ledger's resolution is not one an Agent committed")
             continue

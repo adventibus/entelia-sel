@@ -473,6 +473,11 @@ committed by `U` under BoundAuthorized (§7.2).
   is outstanding records one intent (SEL4 T0). Runtime
   `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
   every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).
+- **A user's `.entelia` directory is no part of what a command gets**: the transcripts of all their
+  conversations, their settings and their skills. It is not copied in, counted or listed (`pulled`),
+  and nothing a command writes there is written back; a scope inside it is `not_attachable`. The
+  Agent reads skills and transcripts through the Workspace. A script bundled in a skill's directory
+  therefore has to be copied elsewhere in the workspace before a command can run it.
 
 ## 11. Model and MCP [F: SEL15, SEL16]
 
@@ -602,3 +607,68 @@ forwards answered in any order, repeat and conflict); `test_session_construction
 only its session, a late reply settled, the ingress record); `test_tool_construction.py`
 (Interaction's prompt graph, Workspace scopes narrow only, conflict, a replaced Worker never
 invoking an earlier intent); `test_sandbox_calls.py`; `test_agent_moves.py`.
+
+## 18. The size of a commit [I; request-identity.md R9]
+
+The Engine refuses a commit above `max_request_bytes` (16 MiB by default, and at most). A commit
+restates data: the state once for each message read, about three times for each written, four times for
+an executor made; everything unread on an endpoint for each message read from it; all in base64. An
+executor whose state outgrew that could never commit again, so every standard program keeps within
+shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a deployment sets:
+
+| Bound | Default | Holds |
+|---|---|---|
+| `state()` | 2.7 MiB | a state, with the room reserved for the answers it waits for |
+| `message()` | 1.5 MiB | one message |
+| `content()` | 1.1 MiB | a file's content in one request or answer |
+| `result()` | 255 KiB | any other answer of a service |
+| `answer()` | 113 KiB | an Agent's answer to its session |
+| `prompt()` | 34 KiB | a question |
+
+| Program | What keeps it within them |
+|---|---|
+| every one (`Standard`) | its schedule takes into a commit only the messages and transitions that fit, at least one; a call with no room for its answer, beside those of the calls being served, stays unread until there is; results are released at 8 keys or 4 KiB; an answer above `result()` is refused, or cut if the operation took effect |
+| `std.session` | R9: admission with reserved room, contents held once |
+| `std.workspace` | a read or list above `content()` is refused with the size; ranged reads |
+| `std.model` | an answer above `result()` is refused `result_too_large` |
+| `std.mcp` | a tool's result above `result()` is cut: `{truncated, bytes}` |
+| `std.sandbox` | output tails of 8 KiB; each list of files names at most 200, then how many more |
+| `std.ui` | a question above `prompt()` is refused `too_long`; notices are written a commit's worth at a time |
+| `std.agent` | its limits have ceilings (agent.md §2); nothing new is asked while its state is above half of `state()`; a tool result is kept up to `answer()`; its answer is cut to half of `answer()`, with `truncated: {chars, kept}`, and is whole in the transcript |
+
+A value outside the codec's data model (a fraction, a lone surrogate) can never be committed either: a
+service's answer with one is refused `result_not_representable`, or cut to text if it took effect.
+
+**The outcome of an external operation has its room before the operation starts.** A Tool reads a call
+only if its state has room for the call, its answer and the answers of every call it is still serving,
+those with an intent included. Otherwise the call stays unread: no intent, no reservation in the effect
+ledger, no invocation. So no limit leaves an effect without its record.
+- What is counted for a call is 1 KiB for its record and the most it can answer: `result()`, `content()`
+  for a Workspace `read` or `list`, `prompt()` for a question, and 16 KiB (`RESOLUTION`) for `check_effect` and
+  `record_resolution`, whatever `result()` is.
+- An `uncertain` entry never leaves the record (T0), so its request takes room for good. A Tool executor
+  full of them reads no further call; it loses nothing, and another executor has to serve.
+- The ledger is a file, not a commit: its rows do not count toward the limit. What a Tool commits of
+  it is `ledger_id`, `ledger_seq`, and a `call_id` in each entry.
+
+**An answer above its bound, after the operation ran.** It may have changed something outside, so it
+is never told as if nothing had run, and it is never `uncertain`, because the Tool knows what it was:
+
+| Where | What is recorded |
+|---|---|
+| effect ledger | the row is `finished`, with the digest and the size of the **whole** answer; its body only up to 64 KiB and only if the Tool retains bodies. Its result is `done`. As for every finished call of the class `nonrepeatable`, no later delivery invokes it again, also after a restore. An answer with no canonical form is recorded too, as its text |
+| the Tool's record and its reply | an `ok` is cut: `ok {truncated, bytes}`. An `uncertain` stays `uncertain`, a refusal stays a refusal, with its reason cut |
+| class `read` (`std.model`) | refused `result_too_large`: nothing was changed, and nothing is in the ledger |
+| `U` | the answer of an Agent or a service above the room of the request is not kept: `U` says `result_too_large`. The request was dispatched, so whatever ran has run; each Tool call is in the ledger with its own outcome, found by `entelia-effects effects --all` under the session as `origin`. The effects the answer called uncertain are listed (`GET …/effects`) and can be resolved |
+
+**What the Agent and `U` keep of uncertain effects.**
+- An Agent starts a call only while its uncertain effects and its calls under way are fewer than its limit
+  `uncertain`. The limit's ceiling is what one answer can name: a fifth of `answer()`, at 256 bytes each (88).
+- An answer names every uncertain effect not reported yet, with its request where that fits.
+- A `resolve` is read only with room for it four times over, 64 KiB: as asked, as decided, in the transcript, in its answer.
+  A settled resolution keeps no `evidence` or `note` (the transcript and the ledger have them), and the last 64 are kept.
+- `U` reserves 17 KiB for the answer to a `resolve`. Its list of unresolved effects grows by no more than the answer left of its own room.
+
+Checked by `conformance` (`bounds`: `commit`, `state`, `reserved`, `outcome`, `content`, `result`) on every
+history, and by `test_commit_bounds.py`, `test_session_bounds.py` and `test_effect_bounds.py`, which give each program more than
+it can hold and measure each commit.

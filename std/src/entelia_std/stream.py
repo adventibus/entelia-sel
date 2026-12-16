@@ -1,8 +1,8 @@
 """Streamed output (proposals/package-lifecycle.md §3, approved 2026-12-14): a display aid outside
 the model. The committed answer stays the only result.
 
-- A session's stream reference is ``stream:<session>``. ``U`` gives it to its Agents, and an Agent
-  sends it with each inference request.
+- A conversation's stream reference is ``stream:<session>:<conversation>``. ``U`` gives it to the
+  conversation's Agent, which sends it with each inference request.
 - The credential is ``HMAC(stream_key, reference)``, where ``stream_key`` is a secret of the
   deployment's credential store. Only the Model Workers and the gateway read it; it is never in a
   state.
@@ -25,8 +25,24 @@ def credential(key: str, reference: str) -> str:
     return hmac.new(key.encode(), reference.encode(), hashlib.sha256).hexdigest()
 
 
+def reference(session: str, conversation: str) -> str:
+    return f"stream:{session}:{conversation}"
+
+
+def _parts(reference: Any) -> tuple[str | None, str | None]:
+    """``(session, conversation)``; neither id has a colon."""
+    if not isinstance(reference, str) or not reference.startswith("stream:"):
+        return None, None
+    session, _, conversation = reference[len("stream:"):].partition(":")
+    return session or None, conversation or None
+
+
 def session_of(reference: Any) -> str | None:
-    return reference[len("stream:"):] if isinstance(reference, str) and reference.startswith("stream:") else None
+    return _parts(reference)[0]
+
+
+def conversation_of(reference: Any) -> str | None:
+    return _parts(reference)[1]
 
 
 class Poster:

@@ -87,11 +87,11 @@ class World:
         self.save()
 
     # -- what the asker and the user do (outside the programs) --
-    def ask(self, question: str = "ok?", responders: list | None = None, observers: list | None = None) -> int:
+    def ask(self, question: str = "ok?", responders: list | None = None, observers: list | None = None, **what) -> int:
         k = self.next_key
         self.next_key += 1
         only = {k: v for k, v in (("responders", responders), ("observers", observers)) if v is not None}
-        self.put(self.asker, P.Call(k, {"op": "ask", "question": question, **only}))
+        self.put(self.asker, P.Call(k, {"op": "ask", "question": question, **only, **what}))
         return k
 
     def put(self, end: Endpoint, m: P.StdMessage) -> None:
@@ -1348,6 +1348,44 @@ def test_i11_announced_a_prompt_that_is_not_the_question():
     w = asked()
     got = _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", P.Prompt, lambda m: _with(m, question="other?"))))
     assert got == {"announced"}
+
+
+OTHERWISE = [{"kind": "approve", "about": {"tool": "t", "input": {}}}, {"conversation": "alloc.9.9.9"}]
+
+
+@pytest.mark.parametrize("what", OTHERWISE, ids=["kind", "conversation"])
+def test_i11_announced_a_prompt_told_as_another_kind_or_of_another_conversation(what):
+    w = asked()
+    assert _tags(_mutated(w, lambda h, rec: _edit_all(rec, "write", P.Prompt, lambda m: _with(m, **what)))) == {"announced"}
+
+
+@pytest.mark.parametrize("what", OTHERWISE, ids=["kind", "conversation"])
+def test_i11_mirror_a_question_recorded_as_another_kind_or_of_another_conversation(what):
+    w = asked()
+    assert _tags(_mutated(w, lambda h, rec: [p.update(what) for s in h for p in _u_of(s)["prompts"]])) == {"mirror"}
+
+    def change(h, rec):  # recorded as read, and changed later
+        h.append(copy.deepcopy(h[-1]))
+        _u_of(h[-1])["prompts"][0].update(what)
+        rec.append({"actor": "U", "steps": []})
+    assert _tags(_mutated(w, change)) == {"mirror"}
+
+
+def test_a_question_keeps_its_kind_its_fields_and_its_conversation_to_the_user_api():
+    from entelia_session.gateway import Gateway
+    w = world()
+    w.ask("Allow t?", kind="approve", about={"tool": "t", "input": {"a": "b"}}, conversation="alloc.1.2.3")
+    w.ask("Open it", kind="authorize", about={"service": "mcp", "url": "https://idp.example/c"}, conversation="alloc.1.2.4")
+    w.ask("which?")
+    w.settle()
+    g = object.__new__(Gateway)
+    g.session_state = lambda sid, principal: ({"generation": 0}, w.snapshot().states["U"][1])
+    shown = [{k: v for k, v in p.items() if k not in ("prompt", "status")} for p in g.get_prompts("alice", "cccccccc")[1]["prompts"]]
+    assert sorted(shown, key=lambda p: p["question"]) == [
+        {"kind": "approve", "conversation": "alloc.1.2.3", "question": "Allow t?", "tool": "t", "input": {"a": "b"}},
+        {"kind": "authorize", "conversation": "alloc.1.2.4", "question": "Open it", "service": "mcp", "url": "https://idp.example/c"},
+        {"kind": "question", "conversation": None, "question": "which?"}]
+    assert w.violations() == []
 
 
 def test_i11_mirror_a_question_recorded_that_was_not_read():

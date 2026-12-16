@@ -17,10 +17,11 @@ from __future__ import annotations
 
 from entelia import Endpoint, Keyed, invariant
 from entelia.program import Projection
+from entelia_std import bounds
 from entelia_std.base import INTERNAL, Standard, StdState
 from entelia_std.fragments import Caller, Environment, Invalid, Server
 
-from . import harness
+from . import harness, resolution
 from .harness import LIMITS
 from .subgraphs import (Context, Conversation, Delegation, Discovery, Ending, Invocation, Reasoning,
                         Resolution, initialized)
@@ -54,7 +55,7 @@ class AgentState(StdState):
     skills: str = ""  # the principal's skills directory (<skill>/SKILL.md); "" for none
     limits: dict = {}  # over harness.LIMITS
     once: bool = False  # a one-shot task: the Agent ends after its first answer
-    stream: str = ""  # the session's stream reference, sent with each inference (entelia_std.stream)
+    stream: str = ""  # the conversation's stream reference, sent with each inference (entelia_std.stream)
     approve: list = []  # tools (``<service>__<op>``, or ``<service>__*``) whose calls wait for the user's yes
     preapproved: list = []  # a subagent's: the tools its parent's approved plan named (it cannot ask)
 
@@ -116,6 +117,13 @@ class Agent(Standard):
     fragments = (Server({"message", "task", "stop", "close", "refresh", "resolve"}), Environment, Discovery, Delegation, Ending,
                  Conversation, Context, Invocation, Resolution, Reasoning, Caller, Invalid)
     projection = Projection(image=phase, base=BASE)
+
+    def answer_bytes(self, req: dict) -> int:
+        """A ``resolve`` is kept four times over: as asked, as decided, in the transcript, and in its answer."""
+        return 4 * bounds.RESOLUTION if req.get("op") == "resolve" else super().answer_bytes(req)
+
+    def owing(self, x: AgentState) -> int:
+        return super().owing(x) + resolution.owing(x, self.room)
 
     @invariant(reads=("turn", "inbox"))
     def one_turn(self, s: AgentState) -> bool:

@@ -21,6 +21,7 @@ replace the Engine oracle, which checks the history against the DEM.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import zlib
@@ -28,6 +29,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, Callable
 
+from entelia import codec
 from entelia_std.protocol import state_of
 
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
@@ -200,6 +202,46 @@ def tool_records(h: list[Snapshot]) -> list[str]:
 
 LANE = 1024  # the numbers one granted lane holds (R2)
 CONTROL = {"respond", "stop", "close", "end", "resolve"}  # control requests (R9); every other op is work
+# R9's byte bounds, from the Engine's ``max_request_bytes`` (16 MiB): a commit carries its data in
+# base64, beside an envelope, and the state several times (request-identity.md R9).
+PAYLOAD = ((16 << 20) - (64 << 10)) * 3 // 4  # the bytes of data one commit can carry
+STATE, CONTENT, ANSWER = PAYLOAD * 9 // 40, PAYLOAD // 11, PAYLOAD // 108  # a state; a file's content; an Agent's answer
+SMALL, OPENING = 1 << 10, 8 << 10  # any other answer; a conversation being made
+RESULT, QUESTION, RESOLUTION = PAYLOAD // 48, PAYLOAD // 360, 16 << 10  # a service's answer; a question; a resolution
+
+
+def held_bytes(x: dict) -> int:
+    """The bytes ``U``'s state takes in a commit."""
+    return len(codec.encode({"type": "std.session", "state": x}))
+
+
+def room_of(r: dict) -> int:
+    """R9: what a request may still add to the state: the room reserved for its answer."""
+    op = r.get("op")
+    if r.get("status") == "done":
+        return 0
+    if op == "file" and r.get("status") == "dispatched" and r["file"]["op"] in ("read", "list"):
+        return CONTENT
+    if op == "respond":
+        return 2 * len(codec.encode(r.get("answer"))) + SMALL
+    return {"task": OPENING + ANSWER, "message": ANSWER, "refresh": ANSWER, "open": OPENING,
+            "resolve": RESOLUTION + SMALL}.get(op, SMALL)
+
+
+def reserved_bytes(x: dict) -> int:
+    return sum(room_of(r) for r in (x.get("requests") or {}).values())
+
+
+def brief(v: Any) -> Any:
+    """R9: what a dispatched request keeps of what it carried: a text of more than 256 characters by
+    its length and digest."""
+    if isinstance(v, dict):
+        return {k: brief(x) for k, x in v.items()}
+    if isinstance(v, str) and len(v) > 256:
+        return {"sha256": hashlib.sha256(v.encode()).hexdigest(), "chars": len(v)}
+    return v
+
+
 LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass small ones)
     "open_work_lanes": 16,       # open work lanes per owner
     "work_lanes": 64,            # work lanes per session, open or closed, not yet dropped
@@ -207,9 +249,9 @@ LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass 
     "closed_control_lanes": 4,   # closed control lanes per owner, not yet dropped
     "entries": 4096,             # entries per session, work and control
     "entries_headroom": 256,     # work stops this many entries below ``entries``
-    "bytes": 64 << 20,           # entry bytes per session (request and result), work and control
-    "bytes_headroom": 1 << 20,   # work stops this many bytes below ``bytes``
-    "body": 1 << 20,             # one request body (the gateway's limit): the most one intake adds
+    "bytes": STATE,              # the state's bytes, with the room reserved for answers
+    "bytes_headroom": STATE // 8,  # work stops this many bytes below ``bytes`` (a question, half of it)
+    "control": 64 << 10,         # the most one control request needs with its answer
 }
 
 
@@ -217,7 +259,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
             taken: Callable[[int], list[dict]] | None = None, limits: dict | None = None) -> list[str]:
     """SEL7.3 I0–I4 and ``ResultsGrounded`` on every User executor ``U``, on the state of
     request-identity.md revision 5 (``next_seq``, ``lanes``, ``requests`` keyed by the decimal
-    ``seq``, ``bytes``), by its §7. It imports nothing from the implementation: every expectation
+    ``seq``), by its §7. It imports nothing from the implementation: every expectation
     below is the spec's. Each violation is tagged ``[ingress/<rule>]``.
 
     **Two sources.** The committed states, and, with ``taken``, the input evidence: ``taken(i)`` is
@@ -285,8 +327,8 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
 
     **Boundary.** The assertion is never committed, by design: whether an input was genuinely
     authenticated is shown by the negative integration tests, not here. ``by`` in the evidence is
-    trusted as the deployment recorded it. The byte limits are checked on the state's own ``bytes``
-    account; how a body is measured is the implementation's. A request refused only for bytes,
+    trusted as the deployment recorded it. The byte limits are checked on the bytes of the state
+    itself, as it is committed, with the room R9 reserves. A request refused only for bytes,
     followed in the same commit by a release over its ``seq``, is reported (the stricter reading:
     the checker cannot tell that refusal from an admission it would have to refuse to release).
 
@@ -547,11 +589,13 @@ def _ingress_commit(s: Snapshot, i: int, cre: str, b: dict, a: dict, allow: Call
     if new_entries and not has_end and len(R1) > lim["entries"]:
         fail("reserve", f"requests taken past {lim['entries']} entries ({len(R1)})")
     fresh = any(r.get("out") is not None and (k not in R0 or R0[k].get("out") is None) for k, r in R1.items())
-    if "bytes" in a and new_entries and not fresh and not has_end:
-        if kinds == {"work"} and a["bytes"] > lim["bytes"] - lim["bytes_headroom"]:
-            fail("reserve", f"work taken past {lim['bytes'] - lim['bytes_headroom']} bytes ({a['bytes']})")
-        if a["bytes"] > lim["bytes"]:
-            fail("reserve", f"requests taken past {lim['bytes']} bytes ({a['bytes']})")
+    if new_entries and not fresh and not has_end:
+        size = held_bytes(a) + reserved_bytes(a)
+        work = lim["bytes"] - lim["bytes_headroom"] // 2  # a question read in the same commit may use the other half
+        if kinds == {"work"} and size > work:
+            fail("reserve", f"work taken past {work} bytes ({size})")
+        if size > lim["bytes"]:
+            fail("reserve", f"requests taken past {lim['bytes']} bytes ({size})")
     if ended:
         for n in new_lanes:
             if L1[n]["kind"] == "work":
@@ -587,7 +631,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
     pending: dict[str, str] = {}   # seq → lane: requests taken (or to be taken) in this commit
     grounded: set[str] = set()     # new entries whose request input was admissible at its place
     count = len(R0)
-    body = 0                        # bodies taken so far in this commit (each at most ``lim["body"]``)
+    size = held_bytes(b) + reserved_bytes(b)  # with what the requests taken so far in this commit may need
 
     def lanes_of(u: str) -> list[tuple[str, bool]]:
         return [(l["kind"], open_[n]) for n, l in [*L0.items(), *granted.items()] if l["owner"] == u]
@@ -656,13 +700,13 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
             if not room:
                 fail("reserve", f"{_kind(op)} request {k} taken at {count} entries, past its limit")
             grounded.add(k)
-        elif room and op in CONTROL and ("bytes" not in b or b["bytes"] + body + lim["body"] <= lim["bytes"]):
+        elif room and op in CONTROL and size + lim["control"] <= lim["bytes"]:
             fail("reserve", f"control request {op} {k} refused with room left")
         elif not room:
             continue  # refused at the limit: correct, and nothing pending
         pending[k] = n
         count += 1
-        body += lim["body"]
+        size += len(json.dumps(x)) + SMALL + (CONTENT if op == "file" else 2 * len(json.dumps(x)) + OPENING + ANSWER)
         if op == "end":
             ended = True
 
@@ -705,7 +749,7 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
         # session's own scoped Workspace end (so the Workspace's scope bounds it)
         ends = [e for n, e in sorted(x["scoped"].items()) if (x["descs"].get(n) or {}).get("kind") == "workspace"]
         sent = {**(r.get("file") or {}), "origin": x["session"]}  # said to the ledger (external-effects.md X3)
-        if len(calls) != 1 or calls[0]["req"] != sent or calls[0]["via"] not in ends[:1]:
+        if len(calls) != 1 or brief(calls[0]["req"]) != sent or calls[0]["via"] not in ends[:1]:
             return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted file request to the session's workspace"]
         return []
     wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
@@ -713,8 +757,8 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
         given = r.get("resolve") or {}
         if not set(given) <= {"call_id", "disposition", "evidence", "note"}:
             return [f"J≤{i} {cre}: resolve {k} carries more than its request"]
-        wanted = {**wanted, **given, "by": r["by"], "under": "principal" if r["by"] == x["principal"] else "delegation"}
-    if len(calls) != 1 or calls[0]["req"] != wanted:
+        wanted = {**wanted, **given, "by": brief(r["by"]), "under": "principal" if r["by"] == x["principal"] else "delegation"}
+    if len(calls) != 1 or brief(calls[0]["req"]) != wanted:
         return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
     if r["op"] != "task":  # a relayed request: to its own conversation's Agent
         conv = x.get("conversations", {}).get(r.get("conversation"))
@@ -733,8 +777,8 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
-    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}"):
-        return [f"J≤{i} {cre}: dispatch of {k} with another session's stream reference"]
+    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}:{(_chan(via) or '').replace(':', '.')}"):
+        return [f"J≤{i} {cre}: dispatch of {k} with another conversation's stream reference"]
     return _declared_init(s, i, agent, x["target"], (x["requests"].get(k) or {}).get("settings") or {})
 
 
@@ -1211,10 +1255,14 @@ OWN_ANSWERS = {  # what U may answer to a request it dispatched to nobody, by op
     "stop": {"unknown_conversation", "already_stopped", "closed"},
     "close": {"unknown_conversation", "closed"},
     "refresh": {"unknown_conversation", "closed"},
-    "file": {"no_files", "bad_request"},
+    "file": {"no_files", "bad_request", "quota"},
     "resolve": {"unknown_effect", "closed", "bad_request"},
     "end": {"bad_request"},
 }
+
+
+ANY_OWN = {"too_large", "bad_request"}  # R9: refused before anything of it was kept
+LATE_OWN = {"result_too_large"}  # R9: what a dispatch answered, above the room reserved for it
 
 
 def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
@@ -1223,13 +1271,20 @@ def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
     if not isinstance(out, dict) or len(out) != 1:
         return False
     if "refused" in out:  # any other operation: ``bad_request`` only
-        return out["refused"] in OWN_ANSWERS.get(op, {"bad_request"})
+        return out["refused"] in OWN_ANSWERS.get(op, set()) | ANY_OWN
     ok = out.get("ok")
     if op == "delegate":
         return ok == {}
     if op == "open":
         return isinstance(ok, dict) and set(ok) == {"conversation"} and ok["conversation"] in conversations
     return op == "end" and isinstance(ok, dict) and set(ok) <= {"cleanup_required"}
+
+
+def _what(m: Any) -> tuple:
+    """What a question is: its kind, that kind's fields, and the conversation it is asked in (of a
+    ``Prompt`` or of ``U``'s record of it)."""
+    get = m.get if isinstance(m, dict) else lambda f, d=None: getattr(m, f, d)
+    return get("kind", "question"), get("about"), get("conversation")
 
 
 def _chan(x: Any) -> str | None:
@@ -1346,6 +1401,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     fail("service", i, actor, f"Resolved on ι {ck} is not the service's committed resolution")
             if isinstance(m, P.Prompt) and ui and not any(
                     _chan(e.get("iota")) == ck and e["req"].get("question") == m.question
+                    and (e["req"].get("kind", "question"), e["req"].get("about"), e["req"].get("conversation")) == _what(m)
                     and all(_users(e["req"].get(f)) == _users(getattr(m, f)) for f in ("responders", "observers"))
                     for y in ui for e in y["record"]):
                 fail("announced", i, actor, f"the prompt told on ι {ck} is not the recorded question")
@@ -1373,7 +1429,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                         fail("responder", i, cre, f"prompt {k}: allowed {p.get('allowed')} is not the view's principal and respond delegates {view_allowed}")
                     # the question and its restrictions: exactly what the prompt read on ι carried
                     carried = [m for ck, m in reads if ck == k and isinstance(m, P.Prompt)] if actor == cre else []
-                    if not any(m.question == p.get("question") for m in carried):
+                    if not any((m.question, _what(m)) == (p.get("question"), _what(p)) for m in carried):
                         fail("mirror", i, cre, f"prompt {k} recorded without reading that question on ι")
                     for f in ("responders", "observers"):
                         if carried and _users(p.get(f)) != _users(getattr(carried[0], f)):
@@ -1381,7 +1437,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     continue
                 if any(p.get(f) != q.get(f) for f in ("allowed", "responders", "observers")):
                     fail("responder", i, cre, f"prompt {k}: who may answer or observe it changed")
-                if p.get("question") != q.get("question"):
+                if (p.get("question"), _what(p)) != (q.get("question"), _what(q)):
                     fail("mirror", i, cre, f"prompt {k}: its question changed")
                 if q["status"] == "resolved" and (p["status"] != "resolved" or (p.get("answer"), p.get("by")) != (q.get("answer"), q.get("by"))):
                     fail("mirror", i, cre, f"prompt {k}: a resolution changed ({q['status']} → {p['status']})")
@@ -1414,7 +1470,9 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                 t = settled_at.get((cre, k))
                 if t is not None:
                     later = sum(1 for (c2, k2), t2 in settled_at.items() if c2 == cre and k2 != k and t2 >= t)
-                    if later < settled_prompts:
+                    # R9: fewer are kept when they take more than half the headroom, but always the last
+                    kept = sum(len(codec.encode(p)) for k2, p in {**P0, **P1}.items() if settled_at.get((cre, k2), -1) >= t)
+                    if later < settled_prompts and not (later and kept > STATE // 16):
                         fail("reclaim", i, cre, f"prompt {k} dropped among the last {settled_prompts} settled")
             for rk, r in R1.items():
                 r0 = R0.get(rk)
@@ -1433,6 +1491,13 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     fail("result", i, cre, f"request {rk} has the answer {r.get('out')} while {now}")
                 if now == "done" and was != "done":
                     if r.get("own"):
+                        late = isinstance(r.get("out"), dict) and r["out"].get("refused") in LATE_OWN
+                        if late:
+                            most = room_of({**r, "status": "dispatched"})
+                            if not any((ck, m.key) == sent_as.get((cre, rk)) and len(codec.encode(m.out)) > most
+                                       for ck, m in reads if isinstance(m, P.Reply)):
+                                fail("result", i, cre, f"request {rk}: no answer above {most} bytes was read")
+                            continue
                         if was == "dispatched" or (cre, rk) in sent_as:
                             fail("result", i, cre, f"request {rk} was dispatched, and answered by U itself")
                         if not _own_answer(r.get("op"), r.get("out"), x1.get("conversations") or {}):

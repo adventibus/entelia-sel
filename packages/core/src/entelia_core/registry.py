@@ -77,6 +77,7 @@ from typing import Any
 from entelia import ABSENT, OWN, Endpoint, Fragment, Keyed, handle, invariant, transition
 from entelia import packages
 from entelia.initialization import InitError
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
 from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server
@@ -175,7 +176,7 @@ class Relay(Fragment):
     """What SEL5.2 and SEL5.3 tie to the commit of a read, all of it in one transition, before any
     other rule of the registry."""
 
-    writes = ("work", "admins", "record", "ctr", "calls", "released")
+    writes = ("work", "admins", "record", "ctr", "calls", "released", "owed")
 
     @transition(moves={"work": [("asked", "forwarded"), ("answered", ABSENT), ("granting", ABSENT)]},
                 when=lambda g: any(j["status"] in NOW for j in g.state.work))
@@ -250,6 +251,10 @@ class Registry(Standard):
     uses_env = False  # the environment is given at creation (E1/E2), never delivered later
     keyed = (Keyed("work", status="status", key=job_id),)
     fragments = (Relay, Server(OPS), OWN, Caller, Returned(("record",)), Invalid)
+
+    def answer_bytes(self, req: dict) -> int:
+        """An end, or ok; a listing takes more."""
+        return bounds.result() if req.get("op") in ("list", "members") else bounds.SMALL
 
     entry = staticmethod(entry)
     settle = staticmethod(settle)

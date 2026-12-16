@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from entelia import codec
 from entelia.wire import b64, unb64
-from entelia_conformance import saved
+from entelia_conformance import checks, saved
 from entelia_conformance.commits import Commit, Contract, commits, dual, end, ok, outcome
 from entelia_conformance.contracts import checked
 from entelia_std.authz import LocalPolicy
@@ -935,6 +935,35 @@ def _(m: Mutation) -> None:
     m.everywhere(lambda x: {**x, "out": {"ok": {**v["out"]["ok"], "text": "another"}}} if isinstance(x, dict) and x.get("out") == v["out"] else x)
 
 
+def asked_by_model(c: Commit) -> Any:
+    """The Model's question (``ui__ask``) written by its Agent: ``(end, message)``."""
+    return wrote("std.agent", test=lambda v: is_call(v, "ask"))(c)
+
+
+@case("the Model's question told as an approval", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "sandbox__run", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+
+
+@case("an approval that names another tool", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "another", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+    m.state(c.actor, c.i, lambda x: [k.update(purpose="tool.approve") for k in x.get("calls", []) if k["req"] == req], until=c.i + 1)
+
+
+@case("an answer cut that had room", SESSION, "agent/A2")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))
+    text = v["out"]["ok"]["text"]
+    out = {"ok": {**v["out"]["ok"], "text": text[:2], "truncated": {"chars": len(text), "kept": 2}}}
+    m.message(c.i, e, lambda w: w == v, lambda w: w.update(out=out))
+    m.everywhere(lambda x: {**x, "out": out} if isinstance(x, dict) and x.get("out") == v["out"] else x)
+
+
 @case("an answer to a message that is not the turn's", SESSION, "agent/A2")
 def _(m: Mutation) -> None:
     c, _ = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))
@@ -986,6 +1015,64 @@ def _(m: Mutation) -> None:
     c, k = m.find(lambda c: c.type == "std.session" and c.final and next(
         (k for k in c.final.get("conversations", {}) if k not in c.view.get("conversations", {})), None))
     m.state(c.actor, c.i, lambda x: k in x.get("conversations", {}) and x["conversations"][k].update(end=ref("alloc:15:9:9-")))
+
+
+# ---- R9: the bytes of a commit -----------------------------------------------------------------------
+
+def outstanding(c: Commit) -> Any:
+    """A request dispatched at the end of a commit, with room reserved for its answer; the commit
+    restates its state at most twice, so that a larger state alone is within its limit."""
+    if c.type != "std.session" or c.final is None or sum(s["op"] in ("comp", "write", "spawn") for s in c.steps) > 2:
+        return None
+    return next((k for k, r in c.final.get("requests", {}).items() if r["op"] in ("task", "message") and r["status"] == "dispatched"), None)
+
+
+@case("a commit over the Engine's limit", SESSION, "bounds/commit")
+def _(m: Mutation) -> None:
+    c, (e, _) = m.find(wrote("std.session", test=is_call))
+    m.write(c.i, e, {"junk": "j" * (12 << 20)})  # no standard message: no contract but this one sees it
+
+
+@case("a state that leaves no room for a commit", SESSION, "bounds/state")
+def _(m: Mutation) -> None:
+    c, _ = m.find(outstanding)
+    m.state(c.actor, c.i, lambda x: x.setdefault("descs", {}).update(big={"text": "d" * (3 << 20)}), until=c.i + 1)
+
+
+@case("a request whose answer has no room", SESSION, "bounds/reserved")
+def _(m: Mutation) -> None:
+    c, _ = m.find(outstanding)
+    free = checks.STATE - checks.held_bytes(c.final) - checks.ANSWER // 2
+    m.state(c.actor, c.i, lambda x: x.setdefault("descs", {}).update(big={"text": "d" * free}), until=c.i + 1)
+
+
+@case("an operation started with no room for its outcome", RESOLVED, "bounds/outcome")
+def _(m: Mutation) -> None:
+    c, _ = m.find(lambda c: c.type == "std.sandbox" and c.final is not None
+                  and any(e["st"] == "intent" and e["req"]["op"] == "run" for e in c.final["record"]))
+    free = checks.STATE - len(codec.encode({"type": c.type, "state": c.final})) - checks.RESULT // 2
+    m.state(c.actor, c.i, lambda x: x.update(padding="d" * free), until=c.i + 1)
+
+
+@case("a request's text kept once it is dispatched", SESSION, "bounds/content")
+def _(m: Mutation) -> None:
+    c, k = m.find(outstanding)
+    m.state(c.actor, c.i, lambda x: k in x.get("requests", {}) and x["requests"][k].update(text="t" * 300), until=c.i + 1)
+
+
+@case("an answer above its room recorded", SESSION, "bounds/result")
+def _(m: Mutation) -> None:
+    c, (k, r) = m.find(finished)
+    e, v = next((e, v) for e, v in c.reads if v["p"] == "reply" and v["out"] == r["out"])
+    out = {"ok": {"text": "z" * checks.room_of({**r, "status": "dispatched"})}}
+    m.message(c.i, e, lambda w: w == v, lambda w: w.update(out=out), read=True)
+    m.state(c.actor, c.i, lambda x: k in x["requests"] and x["requests"][k].update(out=out))
+
+
+@case("an answer within its room said to be too large", SESSION, "session/result")
+def _(m: Mutation) -> None:
+    c, (k, r) = m.find(finished)
+    m.state(c.actor, c.i, lambda x: k in x["requests"] and x["requests"][k].update(out={"refused": "result_too_large"}, own=True))
 
 
 @pytest.mark.parametrize("name", list(CASES))

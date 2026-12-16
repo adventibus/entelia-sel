@@ -60,6 +60,7 @@ from entelia import ABSENT, OWN, Endpoint, Keyed, handle, transition
 from entelia import packages
 from entelia.initialization import InitError
 from entelia_std.base import init_info
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, job_id, keep, recorded
 from entelia_std.fragments import Answers, Caller, Invalid, Returned, Server, Stoppable
@@ -155,6 +156,10 @@ class ConfiguredProvider(Standard):
     # Stoppable: a session's own provider (``parent`` set) is stopped by its User executor at the
     # session's end; a shared one has no parent and is never stopped this way
     fragments = (Server({"prov", *POLICY_OPS}), OWN, Caller, Returned(("record", "subs")), Stoppable("parent"), Invalid)
+
+    def answer_bytes(self, req: dict) -> int:
+        """An end; or the policy: its version and the names withdrawn."""
+        return 8 * bounds.SMALL
 
     @staticmethod
     def refusal(c: Any, req: dict) -> str | None:

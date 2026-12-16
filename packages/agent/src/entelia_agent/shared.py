@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT
+from entelia_std import bounds
 from entelia_std import protocol as P
 
 from . import harness
@@ -13,7 +14,7 @@ from .harness import limits
 
 EV = [(ABSENT, "new"), (ABSENT, "none")]  # an event appended (archived later, or never: no home)
 LIVE = ("approve", "pending", "cred", "sent", "delegated")
-CALLS = ("ctr", "calls", "released")  # Caller.send also tracks the release bound
+CALLS = ("ctr", "calls", "released", "owed")  # Caller also tracks what it may release
 
 
 def env_end(s: Any) -> Any:
@@ -62,7 +63,7 @@ def outstanding(s: Any, purpose: str, **tag: Any) -> list[dict]:
 
 def append(s: Any, kind: str, **fields: Any) -> None:
     """A transcript event with a new identity ``seq``: archived when there is a home and a workspace,
-    else held as it is (clipped) and never discarded."""
+    else held as it is (clipped) and never discarded. A result is kept up to ``bounds.answer``."""
     archived = bool(s.home) and "workspace" in s.tools
     e = {"seq": s.next_seq, "kind": kind, **fields, "arch": "new" if archived else "none"}
     if kind == "result" and not archived:
@@ -72,7 +73,7 @@ def append(s: Any, kind: str, **fields: Any) -> None:
 
 
 def result(s: Any, cid: str, out: Any) -> None:
-    append(s, "result", cid=cid, content=out)
+    append(s, "result", cid=cid, content=harness.clip(out, bounds.answer()))
 
 
 STARTED_KEPT = 32  # what calls started, kept to be stopped (the oldest forgotten beyond it)

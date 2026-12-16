@@ -28,6 +28,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from entelia import codec
+
+from .checks import ANSWER
 from .commits import Commit, Contract, end, ok, outcome
 
 TASKS = ("message", "task")
@@ -49,6 +52,16 @@ class Ends:
         return isinstance(text, str) if self.texts is None else text in self.texts
 
 
+def output(out: dict, said: list) -> str | None:
+    """The output an answer states: its text; or, if it says it is cut, the whole one it is the
+    beginning of. Only an output above half of an Agent's bound may be cut (programs.md §18)."""
+    text, cut = out.get("text"), out.get("truncated")
+    if cut is None:
+        return text
+    return next((t for t in said if isinstance(text, str) and t.startswith(text) and len(codec.encode(t)) > ANSWER // 2
+                 and cut == {"chars": len(t), "kept": len(text)}), None)
+
+
 class AgentContract(Contract):
     name = "agent"
 
@@ -65,6 +78,7 @@ class AgentContract(Contract):
         self.transcript(c, x0, x1, answered)
         self.turn(c, x0, x1, answered)
         self.replies(c, x0, x1, answered)
+        self.asks(c, x1)
 
     # ---- A1 ---------------------------------------------------------------------------------------
 
@@ -168,6 +182,26 @@ class AgentContract(Contract):
                   and isinstance(ok(out), dict) and not ok(out).get("calls")]
         return Ends([f for f in finals if f] or None)
 
+    # ---- what the user is asked -----------------------------------------------------------------------
+
+    KINDS = {"tool.approve": ("approve", "plan"), "tool.authorize": ("authorize",)}
+
+    def asks(self, c: Commit, x1: dict) -> None:
+        """A question says what it is by its ``kind``, which the Agent's own code sets: the Model's
+        question is ``question`` and carries no fields, and an approval names the tool it lets run."""
+        made = {(end(k["via"]), k["key"]): k for k in x1.get("calls") or []}
+        names = {k["id"]: k["name"] for e in x1.get("events") or [] if e["kind"] == "assistant" for k in e.get("calls") or []}
+        for e, m in c.writes:
+            if m["p"] != "call" or m["req"].get("op") != "ask":
+                continue
+            call, kind, about = made.get((e, m["key"]), {}), m["req"].get("kind", "question"), m["req"].get("about")
+            self.met[f"asked: {kind}"] += 1
+            if kind not in self.KINDS.get(call.get("purpose"), ("question",)) or (kind == "question") != (about is None):
+                self.fail("asks", c, f"a question of kind {kind} asked for {call.get('purpose')}")
+            cid = (x1.get("invocations") or {}).get(call.get("inv"), {}).get("cid")
+            if kind == "approve" and cid in names and about.get("tool") != names[cid]:
+                self.fail("asks", c, f"approval of {about.get('tool')} asked for a call of {names[cid]}")
+
     # ---- A2 ---------------------------------------------------------------------------------------
 
     def replies(self, c: Commit, x0: dict, x1: dict, answered: list) -> None:
@@ -176,8 +210,9 @@ class AgentContract(Contract):
             if m["p"] != "reply" or m["req"].get("op") not in TASKS or outcome(m["out"]) != "ok":
                 continue
             self.met["task answered"] += 1
-            turn, text = x0.get("turn"), ok(m["out"]).get("text")
+            turn = x0.get("turn")
             said = [ev["text"] for ev in x1.get("events") or [] if ev["seq"] >= x0.get("next_seq", 0) and ev["kind"] == "answer"]
+            text = output(ok(m["out"]), said)
             if active.get((e, m["key"])) != m["req"]:
                 self.fail("A2", c, f"reply({m['key']}) through {e}, not to the message of the turn")
             elif x1.get("turn") == turn or said != [text] or text not in self.ends(x0, answered):

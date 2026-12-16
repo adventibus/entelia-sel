@@ -18,11 +18,10 @@ correct client's input one commit later than R0 would, and never admits one soon
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Callable
 
-from entelia_std import runtime
+from entelia_std import bounds, runtime
 
 LANE_SIZE = 1024
 LANE_ID = re.compile(r"[0-9a-f]{32}")
@@ -36,28 +35,70 @@ DEFAULTS = {
     "closed_control_lanes": 4,  # per owner, not yet dropped
     "entries": 4096,  # per session, work and control
     "control_headroom": 256,  # entries below ``entries`` that work may not use
-    "bytes": 64 << 20,  # entry bytes per session, work and control
-    "bytes_headroom": 1 << 20,  # bytes below ``bytes`` that work may not use
 }
 
 
-def limits() -> dict[str, int]:
-    """R9's limits: the deployment's ``session_limits``, each defaulting to the provisional value."""
-    given = runtime.config().get("session_limits") or {}
-    return {k: int(given.get(k, v)) for k, v in DEFAULTS.items()}
+def limits(cfg: dict | None = None) -> dict[str, int]:
+    """R9's limits: the deployment's ``session_limits`` (``cfg``: the gateway's configuration; by
+    default the Worker's), each defaulting to the provisional value. ``bytes``, what ``U``'s state may
+    hold with the room reserved for answers, follows from the Engine's commit limit
+    (``entelia_std.bounds``): a deployment can lower it, never raise it. Work stops
+    ``bytes_headroom`` below it."""
+    cfg = runtime.config() if cfg is None else cfg
+    given, most = cfg.get("session_limits") or {}, bounds.state(cfg)
+    size = min(int(given.get("bytes", most)), most)
+    return {**{k: int(given.get(k, v)) for k, v in DEFAULTS.items()},
+            "bytes": size, "bytes_headroom": int(given.get("bytes_headroom", size // 8))}
 
 
 def kind_of(op: Any) -> str:
     return "control" if op in CONTROL else "work"
 
 
-def entry_bytes(entry: dict) -> int:
-    """An entry's size as R9 counts it: its canonical JSON (request fields and result)."""
-    return len(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+ENTRY = 512  # bytes of an entry beside what its request carries, with its calls' bookkeeping
+OPENING = 8 << 10  # a conversation being made: its ends, its settings, its record
 
 
-def session_bytes(s: Any) -> int:
-    return sum(entry_bytes(r) for r in s.requests.values())
+def reserved(r: dict, cfg: dict | None = None) -> int:
+    """The bytes an admitted request may still add to the state: its answer, until it is there. A
+    read's is reserved when it is dispatched (``U`` dispatches one only when there is room)."""
+    op = r["op"]
+    if r["status"] == "done":
+        return 0
+    if op == "file":
+        reading = r["status"] == "dispatched" and r["file"]["op"] in ("read", "list")
+        return bounds.content(cfg) if reading else bounds.SMALL
+    if op == "respond":  # kept with the response, its result and the question
+        return 2 * bounds.size(r["answer"]) + bounds.SMALL
+    return {"task": OPENING + bounds.answer(cfg), "message": bounds.answer(cfg), "refresh": bounds.answer(cfg),
+            "open": OPENING, "resolve": bounds.RESOLUTION + bounds.SMALL}.get(op, bounds.SMALL)
+
+
+def outstanding(requests: dict, cfg: dict | None = None) -> int:
+    """The room reserved for every answer not there yet."""
+    return sum(reserved(r, cfg) for r in requests.values())
+
+
+def needed(value: dict, cfg: dict | None = None) -> int:
+    """The bytes a request needs when it is admitted: what it carries, its entry and its answer."""
+    op = value.get("op")
+    entry = {"op": op, "status": "accepted", "answer": value.get("answer"), "file": {"op": value.get("action")}}
+    return bounds.size({k: v for k, v in value.items() if k != "assertion"}) + ENTRY + reserved(entry, cfg)
+
+
+def mark(lane: dict, seq: int, full: bool) -> None:
+    """R9: the numbers of the lane refused for want of room, as a bit set (hexadecimal) of constant
+    size, so that the refusal can always be told. A number admitted later is cleared."""
+    bits = int(lane.get("full", "0"), 16)
+    bit = 1 << (seq - lane["from"])
+    bits = bits | bit if full else bits & ~bit
+    lane.pop("full", None)
+    if bits:
+        lane["full"] = format(bits, "x")
+
+
+def marked(lane: dict, seq: int) -> bool:
+    return bool(int(lane.get("full", "0"), 16) >> (seq - lane["from"]) & 1)
 
 
 def is_fresh(s: Any, mark: str) -> bool:
@@ -168,15 +209,13 @@ def placed(s: Any, u: str, lane_id: Any, seq: Any, op: Any) -> bool:
         and isinstance(seq, int) and not isinstance(seq, bool) and lane["low"] <= seq < lane["to"]
 
 
-def room(s: Any, op: Any, entry: dict, first_end: bool) -> bool:
-    """R9: work stops ``control_headroom`` entries and ``bytes_headroom`` bytes below the session's
-    limits; control requests may use the rest; the session's first ``end`` passes whatever the
-    counts."""
-    if first_end:
-        return True
-    lim = limits()
-    entries, size = len(s.requests) + 1, session_bytes(s) + entry_bytes(entry)
-    if kind_of(op) == "work":
+def room(requests: dict, held: int, value: dict, cfg: dict | None = None) -> bool:
+    """R9: whether the request fits beside what the session holds (``held`` bytes of state) and waits
+    for. Work stops ``control_headroom`` entries and ``bytes_headroom`` bytes below the session's
+    limits; control requests may use the rest. (The session's first ``end`` is never asked.)"""
+    lim = limits(cfg)
+    entries, size = len(requests) + 1, held + outstanding(requests, cfg) + needed(value, cfg)
+    if kind_of(value.get("op")) == "work":
         return entries <= lim["entries"] - lim["control_headroom"] and size <= lim["bytes"] - lim["bytes_headroom"]
     return entries <= lim["entries"] and size <= lim["bytes"]
 

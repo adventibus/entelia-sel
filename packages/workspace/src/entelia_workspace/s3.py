@@ -96,10 +96,17 @@ class S3Storage:
 
     @_guarded
     def read_bytes(self, resource: str, prefix: str, path: str) -> bytes | None:
+        return self._get(resource, prefix, path)
+
+    @_guarded
+    def read_range(self, resource: str, prefix: str, path: str, offset: int, length: int) -> bytes | None:
+        return self._get(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
+
+    def _get(self, resource: str, prefix: str, path: str, **ranged: str) -> bytes | None:
         client, bucket, root = self._target(resource)
         key = self._key(root, _scoped(prefix, path))
         try:
-            body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            body = client.get_object(Bucket=bucket, Key=key, **ranged)["Body"].read()
         except Exception as e:  # noqa: BLE001 — botocore's ClientError, by its code
             if self._missing(e):
                 return None

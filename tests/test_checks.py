@@ -493,3 +493,12 @@ def test_each_mutation_of_the_ledger_is_found_by_its_rule(mutate, tag):
     dump, h, outcomes = effects_world()
     executed = mutate(dump, h, outcomes) or ()
     assert effects_found(dump, h, outcomes, executed) == {tag}
+
+
+def test_a_cut_answer_states_the_whole_output_and_only_a_long_one_may_be_cut():
+    from entelia_conformance.agent import output
+    long, short = "w" * checks.ANSWER, "w" * 100
+    cut = lambda t, n, **x: {"text": t[:n], "truncated": {"chars": len(t), "kept": n, **x}}  # noqa: E731
+    assert output(cut(long, 50), [long]) == long and output({"text": short}, [short]) == short
+    assert output(cut(short, 50), [short]) is None and output(cut(long, 50, kept=49), [long]) is None
+    assert output({**cut(long, 50), "text": "x" * 50}, [long]) is None

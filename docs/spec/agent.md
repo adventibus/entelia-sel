@@ -51,7 +51,7 @@ the answer. Subagents use it.
 | `home` | the Workspace directory of this conversation (transcript archive), inside the workspace scope |
 | `skills` | the Workspace directory of the principal's skills (`<skill>/SKILL.md`) |
 | `descs` | the descriptions of the ends in `tools` (the session's scoped services, from the Session Provider through `U`) |
-| `limits` | `turn_tool_calls` (32), `turn_inferences` (40), `parallel_calls` (4), `context_chars` (24 000: the window), `keep_chars` (8 000), `request_chars` (64 000: the complete request), `output_chars` (8 000: reserved for the answer), `result_chars` (4 000), `summary_chars` (4 000), `skills_chars` (4 000), `skills_indexed` (64), `message_chars` (16 000), `inbox` (8), `uncertain` (64), `subagents` (2), `depth` (1) — `entelia_agent.harness.LIMITS` |
+| `limits` | `turn_tool_calls` (32), `turn_inferences` (40), `parallel_calls` (4), `context_chars` (24 000: the window), `keep_chars` (8 000), `request_chars` (64 000: the complete request), `output_chars` (8 000: reserved for the answer), `result_chars` (4 000), `summary_chars` (4 000), `skills_chars` (4 000), `skills_indexed` (64), `message_chars` (16 000), `inbox` (8), `uncertain` (64), `subagents` (2), `depth` (1) — `entelia_agent.harness.LIMITS`. Each has a ceiling (`ceilings`), which neither a definition nor a user's settings pass: the Agent's commits must fit in the Engine's limit (programs.md §18) |
 | `once` | `true` for a one-shot task: the Agent closes after its first answer |
 
 **Internal data** (encoded only when not at their defaults, so no descriptor holds them, A4):
@@ -202,8 +202,9 @@ operations (C9).
   not Formal's.
 - **Archive failure and backpressure:** a refused write → `arch: failed`; such an event is never
   discarded. Each new message first sets failed events back to `new` (they are tried again); while
-  the window exceeds twice `context_chars` the message is refused `context_full`, so nothing more
-  is held until archiving recovers and compaction frees the window. A refused summary →
+  the window exceeds twice `context_chars` a message waits for the archives and the summary under
+  way; with none, it is refused `context_full`, so nothing more is held until archiving recovers and
+  compaction frees the window. A refused summary →
   compaction is retried at the next turn.
 - **Bounds:** the complete Model request (system instructions, skills index, tool schemas,
   summary, window) is measured before every inference (`harness.fits`): within `request_chars −
@@ -278,7 +279,10 @@ stopped by the close. A cancel of a run already ended is a no-op.
   on yes (then it is sent as any call), and `approve → ABSENT` otherwise, with the result
   `refused(not_approved)`. A call waiting for approval belongs to its turn (`busy`). A Stop or a
   close removes it with `refused(stopped)`, and the user's late answer is recorded only.
-  Without `ui` (a subagent) it is refused `not_approved: no one to ask`.
+  Without `ui` (a subagent) it is refused `not_approved: no one to ask`. The question is of kind
+  `approve` and carries the tool and its input as fields (user-api.md §3, "Prompts"); a plan is of
+  kind `plan`, a consent URL `authorize`. The Agent's code sets the kind (`harness.asking`): the
+  Model's own question (`ui__ask`) is built from its text alone and is always a `question`.
 - *Approved multi-step plans.* When `approve` is set, the catalog has the Agent's own
   `plan__propose {steps: [{tool, why}]}` (at most 20 steps). It is asked as one question listing
   the steps. On yes, `plan_ok = {turn, tools}`, and for the rest of that turn the tools it names
@@ -301,7 +305,8 @@ stopped by the close. A cancel of a run already ended is a no-op.
 - `recording`: the outbox to the Tool's ledger (`record_resolution`). It is answered once the ledger
   has it; a Tool Worker that died in between serves the same call again.
 - `acked`: only now does the effect leave `uncertain`, and the same call may be made again, as a new one.
-  A Tool that refuses the record leaves it `refused`, and the call blocked.
+  A Tool that refuses the record leaves it `refused`, and the call blocked. Either way the state no longer keeps
+  its `evidence` and `note`: the transcript and the ledger have them. The last 64 `acked` are kept.
 
 A resolution the ledger has from a history that a restore removed is adopted, and the request
 refused `already_resolved`. The Agent ends only once no resolution is under way.

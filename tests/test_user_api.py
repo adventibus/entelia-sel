@@ -10,6 +10,7 @@ import json
 import time
 
 import pytest
+from deployment import until
 from fixtures.pdf import document
 
 ALICE, BOB = "tok-alice", "tok-bob"
@@ -129,19 +130,19 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    d.open(ALICE, sid, "c1")
+    c1 = d.open(ALICE, sid, "c1")
     answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
     r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0&wait=5", headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200 and r.headers["content-type"] == "text/event-stream"
     events = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
-    assert events and all(e["committed"] is False for e in events)
+    assert events and all(e["committed"] is False and e["conversation"] == c1 for e in events)
     assert "".join(e.get("delta", "") for e in events) == answer and events[-1].get("end") is True
     assert httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream", headers={"Authorization": "Bearer tok-bob"}).status_code == 404
     forged = httpx.post(f"{d.gateway_url}/v1/streams", headers={"Authorization": "Bearer " + "0" * 64},
                         json={"ref": f"stream:{sid}", "turn": 0, "n": 99, "delta": "forged"})
     assert forged.status_code == 401
     [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-    assert a["stream"] == f"stream:{sid}"
+    assert a["stream"] == f"stream:{sid}:{c1}"
 
 
 def test_administration_is_apart_from_the_user_api(deployment):
@@ -333,6 +334,33 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
     d.open(ALICE, sid2, "c1")
     assert post2("m1", op="message", conversation="c1", text="sh cat kept.txt notes/kept.md")["ok"]["text"] == \
         "from-the-sandbox\nfrom the api"
+
+
+@pytest.mark.worker_config({"max_request_bytes": 2 << 20})
+def test_a_session_filled_at_once_refuses_visibly_goes_on_and_ends(deployment):
+    """R9 on the Engine itself: more files at once than one commit could carry. What has no room is
+    told, at the gateway or by its status; the rest is done; the session goes on, and ends. (With an
+    Engine limit of 2 MiB: every bound follows from it, and the history stays small.) No Worker ever made a commit the Engine refuses."""
+    d = deployment
+    sid = d.session(ALICE)
+    text = "x" * (96 << 10)
+    write = lambda key: d.post(ALICE, sid, key, {"op": "file", "action": "write", "path": f"/users/alice/{key}", "text": text})  # noqa: E731
+    over = lambda key: until(lambda: (r := d.request(ALICE, sid, key)).get("status") in ("done", "refused") and r, what=key)  # noqa: E731
+    told: dict = {}
+    for n in range(8):
+        status, body = write(f"w{n}")
+        assert (status, body) == (429, {"error": "quota"}) or status == 202, (status, body)
+        told[f"w{n}"] = "refused" if status == 429 else None
+    for key in [k for k, v in told.items() if v is None]:
+        r = over(key)
+        told[key] = r["status"]
+        assert r["status"] == "done" and "ok" in r["result"] or r.get("reason") == "quota", r
+    assert set(told.values()) == {"done", "refused"}, told
+    assert write("again")[0] == 202 and "ok" in d.done(ALICE, sid, "again")["result"]
+    assert d.release(ALICE, sid)[0] == 202
+    assert d.post(ALICE, sid, "e", {"op": "end"})[0] == 202
+    assert d.done(ALICE, sid, "e")["result"] == {"ok": {}}
+    assert not any("exceeds" in p.read_text(errors="replace") for p in d.dir.glob("*.log"))
 
 
 def test_a_user_finds_who_they_are_and_their_own_sessions(deployment):

@@ -13,7 +13,8 @@ request dispatched as a call (``DISPATCHED``).
   of the channel to the executor it spawned for it in that commit;
 - ``result``: a new result is the answer, read in that commit, to the request's own dispatch,
   outstanding in the view (so written in an earlier commit) and through the end it was written
-  through; a request answered with no dispatch is a refusal;
+  through; a request answered with no dispatch is a refusal. An answer above the room R9 reserved
+  for it is recorded as no result: ``U`` says ``result_too_large`` itself, and only then;
 - ``result-kept``: a recorded result never changes, and goes only with its entry (whose key I0 asks
   to be retired: ``ingress``).
 
@@ -24,6 +25,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from entelia import codec
+
+from .checks import room_of
 from .commits import Commit, Contract, end, ok, outcome
 
 DISPATCHED = ("task", "message", "stop", "close", "refresh", "file")
@@ -82,7 +86,11 @@ class SessionContract(Contract):
                 and call["purpose"] in ("task", "conv", "file")]
         if mine:
             self.met["result from its dispatch"] += 1
-            if r["out"] not in mine:
+            if r.get("own") and r["out"] == {"refused": "result_too_large"}:
+                self.met["an answer above its room"] += 1
+                if all(len(codec.encode(o)) <= room_of({**r, "status": "dispatched"}) for o in mine):
+                    self.fail("result", c, f"request {k}: an answer within its room was not recorded")
+            elif r["out"] not in mine:
                 self.fail("result", c, f"request {k} recorded {_short(r['out'])}, its dispatch was answered {_short(mine[0])}")
         elif old is not None and old["status"] == "dispatched":
             self.fail("result", c, f"request {k} done with no answer to its dispatch read in this commit")

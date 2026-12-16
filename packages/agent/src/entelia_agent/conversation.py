@@ -6,11 +6,13 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.base import job_id
 from entelia_std.fragments import Answers
 
 from . import harness
+from .context import freeing, overfull
 from .harness import limits
 from .shared import EV, append, call_of, job, ready, stop_started, stop_turn
 
@@ -32,7 +34,8 @@ class Conversation(Fragment):
         lim = limits(s)
         if len(m.req["text"]) > lim["message_chars"]:
             return Answers.queue(c, j["via"], m.key, m.req, P.refused("too_long"))
-        if sum(e["st"] == "queued" for e in s.inbox) >= lim["inbox"]:  # backpressure
+        if sum(e["st"] == "queued" for e in s.inbox) >= lim["inbox"] \
+                or bounds.held(c.view) + bounds.size(m.req) > bounds.state() // 2:  # backpressure
             return Answers.queue(c, j["via"], m.key, m.req, P.refused("busy"))
         if m.req["op"] == "task":
             s.once = True
@@ -77,7 +80,8 @@ class Conversation(Fragment):
     @transition(moves={"inbox": [("queued", "active"), ("queued", ABSENT)], "events": [*EV, ("failed", "new")]},
                 when=lambda g: g.state.closing is None and g.state.turn is None and ready(g)
                 and (n := next((e for e in g.state.inbox if e["st"] == "queued"), None)) is not None
-                and (n["req"]["op"] != "refresh" or g.state.failed is not None))
+                and (n["req"]["op"] != "refresh" or g.state.failed is not None)
+                and not (overfull(g.state) and freeing(g.state)))
     def start_turn(self, tx: Any) -> None:
         s = tx.state
         e = next(e for e in s.inbox if e["st"] == "queued")
@@ -87,7 +91,7 @@ class Conversation(Fragment):
         for x in s.events:  # an archive the Workspace refused is tried again
             if x["arch"] == "failed":
                 x["arch"] = "new"
-        if harness.window(s) > 2 * limits(s)["context_chars"]:
+        if overfull(s):
             # nothing more can be held until archiving recovers and compaction frees the window
             s.inbox.remove(e)
             return Answers.reply(tx, e, P.refused("context_full"))
@@ -104,14 +108,14 @@ class Conversation(Fragment):
         t, s.turn = s.turn, None
         e = next(e for e in s.inbox if e["id"] == t["msg"])
         s.inbox.remove(e)
-        unsure = [u for u in s.uncertain if not u["reported"]]
-        for u in unsure:
-            u["reported"] = True
+        unsure = harness.report(s)
         append(s, "answer", text=t["end"])
         out = {"text": t["end"]}
+        if bounds.size(t["end"]) > bounds.answer() // 2:  # its reader commits it too: the whole is in the transcript
+            kept = bounds.cut(t["end"], bounds.answer() // 2)
+            out = {"text": kept, "truncated": {"chars": len(t["end"]), "kept": len(kept)}}
         if unsure:
-            out["uncertain"] = [{"tool": u["service"], "req": u["req"], **({"call_id": u["call_id"]} if u.get("call_id") else {})}
-                                for u in unsure]
+            out["uncertain"] = unsure
         Answers.reply(tx, e, P.ok(out))
         if s.once and s.closing is None:
             s.closing = "stopping"

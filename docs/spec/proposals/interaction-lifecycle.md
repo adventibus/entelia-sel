@@ -100,12 +100,22 @@ pending ──(Resolved read on ι)──▶ resolved(u, r) ──┐
 - At the session's end, `U` stops the service, which returns its ends. Its pending prompts are
   then withdrawn by this rule.
 
+**What a question is** (added 2026-12-17). A `Prompt` carries, beside its text, its `kind`
+(`question`, `approve`, `plan`, `authorize`), the fields of that kind (`about`), and the
+`conversation` the asker works for. They are part of the question: recorded with the call, told on ι,
+and mirrored by `U` unchanged. The asking *code* sets them. The Agent builds the Model's question from its text
+alone, so a Model cannot make its words an approval. The service refuses (`bad_request`) an unknown
+kind, fields that are not the kind's, and a `url` that is no web address. Checked by
+`interaction/announced` and `interaction/mirror`, and, at the Agent, by `agent/asks`.
+
 **R5. Reclamation, never before the result can be read.**
 A settled prompt (`resolved` or `withdrawn`) is dropped from `U.prompts` only when:
 - no unreleased `respond` entry names it (a result stays readable until its lane is released,
   SEL-02 R4); and
 - it is not among the last `settled_prompts` settled prompts of the session (a deployment
-  setting, default 64), so that a user reading the prompt list sees recent outcomes (A7).
+  setting, default 64), so that a user reading the prompt list sees recent outcomes (A7). Fewer are
+  kept when they take more than half of the bytes' headroom, but always the last (R9 of
+  request-identity.md).
 
 When it is dropped, ι is closed:
 - by `U`, if `U` holds both ends (`Returned`);

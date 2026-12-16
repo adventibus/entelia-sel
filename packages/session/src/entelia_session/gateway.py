@@ -32,15 +32,16 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 import httpx
-from entelia_std import authz, effects
+from entelia_std import authz, bounds, effects
 from entelia_std import protocol as P
 from entelia_std.protocol import state_of
 
 from . import lanes as L
 from .oidc import Oidc
-from .user import observation, prompt_id, settled_for_release
+from .user import most, observation, prompt_id, settled_for_release
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+HELD = "held bytes"  # in a session's state as the gateway reads it: its size, no field of it
 
 
 def visible_prompt(p: dict, principal: str) -> bool:
@@ -140,6 +141,8 @@ class Gateway:
             return None
         body = r.json()
         decoded = state_of(body["data"])
+        if decoded and alias != "sessions" and isinstance(decoded[1], dict):  # R9 counts the state as it is committed
+            decoded[1][HELD] = sum(len(base64.b64decode(m["msg"])) * m["count"] for m in body["data"])
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
                 decoded if decoded else None)
 
@@ -235,8 +238,7 @@ class Gateway:
     # ---- lanes and numbered requests (request-identity.md §4) -------------------------------------
 
     def limits(self) -> dict[str, int]:
-        given = self.cfg.get("session_limits") or {}
-        return {k: int(given.get(k, v)) for k, v in L.DEFAULTS.items()}
+        return L.limits(self.cfg)
 
     @staticmethod
     def lane_view(lane_id: str, ln: dict, requests: dict) -> dict:
@@ -368,7 +370,11 @@ class Gateway:
                 and not self.policy.allow(principal, "delegate-to:" + body["to"]):
             return 403, {"error": "forbidden"}  # U refuses it regardless
         value = {k: v for k, v in body.items() if k not in ("assertion", "generation")}
-        if not self.room(x, value):
+        if not bounds.representable(value):  # a fraction, or text that is not Unicode: never committed
+            return 400, {"error": "bad_request"}
+        if bounds.size(value) > most(op, self.cfg):
+            return 413, {"error": "too_large", "max_bytes": most(op, self.cfg)}
+        if str(seq) not in x["requests"] and not self.room(x, value):  # a retry needs none
             return 429, {"error": "quota"}  # R9: nothing submitted; a release frees room
         return self.send(principal, sid, value, meta, {"seq": seq})
 
@@ -379,11 +385,7 @@ class Gateway:
         read."""
         if value["op"] == "end" and not x.get("ending"):
             return True
-        lim, requests = self.limits(), x["requests"].values()
-        entries, size = len(requests) + 1, sum(L.entry_bytes(r) for r in requests) + L.entry_bytes(value)
-        if L.kind_of(value["op"]) == "work":
-            return entries <= lim["entries"] - lim["control_headroom"] and size <= lim["bytes"] - lim["bytes_headroom"]
-        return entries <= lim["entries"] and size <= lim["bytes"]
+        return L.room(x["requests"], x.get(HELD, 0), value, self.cfg)
 
     def get_request(self, principal: str, sid: str, lane_id: str, seq_text: str) -> tuple[int, dict]:
         """A request's status, named by its lane (a restore can hand the same numbers to another
@@ -405,6 +407,8 @@ class Gateway:
                       **({"conflict": True} if seq_text in x["conflicts"] else {})}
         elif seq < ln["low"]:
             status = {"status": "retired"}
+        elif L.marked(ln, seq):  # R9: U had no room for it; nothing was done, and it may be sent again
+            status = {"status": "refused", "reason": "quota"}
         else:
             status = {"status": "unknown"}
         return 200, {**status, **meta}
@@ -420,7 +424,8 @@ class Gateway:
         # R6, R7 (interaction-lifecycle.md): ``U``'s committed mirror, each prompt to the users who
         # may observe it: allowed by U's policy when U took it, and by the question. ``pending`` is "not resolved as of U's last read";
         # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
-        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
+        prompts = [{"prompt": prompt_id(p["iota"]), "kind": p.get("kind", "question"), "conversation": p.get("conversation"),
+                    "question": p["question"], **(p.get("about") or {}), "status": p["status"],
                     **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}
                    for p in x["prompts"] if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
@@ -525,7 +530,7 @@ class Gateway:
             if not self.session_exists(sid):
                 return 404, {"error": "unknown_session"}
             self.stream_known[sid] = time.monotonic()
-        event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
+        event = {"conversation": stream.conversation_of(ref), **{k: body[k] for k in ("turn", "n", "delta", "end") if k in body}}
         with self.stream_cv:
             seq = self.stream_seq.get(sid, 0)
             self.stream_seq[sid] = seq + 1
@@ -636,7 +641,7 @@ class Gateway:
                     return self._reply(413, {"error": "too_large", "max_body_bytes": gateway.max_body})
                 try:
                     body = json.loads(self.rfile.read(n) or b"{}")
-                except ValueError:
+                except (ValueError, RecursionError):
                     body = None
                 auth = self.headers.get("Authorization", "")
                 bearer = auth[7:] if auth.startswith("Bearer ") else None

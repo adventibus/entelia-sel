@@ -62,6 +62,7 @@ def test_session_task_with_every_service(deployment):
     # the Agent's question reaches Alice through her User executor's committed data
     prompts = until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
     assert prompts[0]["question"].startswith("Summarize /users/alice/notes/plan.md")
+    assert prompts[0]["kind"] == "question" and prompts[0]["conversation"] == d.request(ALICE, sid, "t1")["conversation"]
     assert not str(prompts[0]["prompt"]).isdigit()  # its channel's name, not a position
     status, _ = answer(d, ALICE, sid, "r1", "yes")
     assert status == 202
@@ -406,6 +407,7 @@ def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_c
     assert status == 202
     ask = _prompt(d, sid, "Authorize access to mcp")
     url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
+    assert (ask["kind"], ask["service"], ask["url"]) == ("authorize", "mcp", url), ask
     r = httpx.get(url, follow_redirects=True, timeout=10)  # the user's browser: consent, then the callback
     assert r.status_code == 200 and "authorized" in r.text, r.text
     assert d.respond(ALICE, sid, ask['prompt'], "a1", "done")[0] == 202
@@ -499,6 +501,8 @@ def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployme
     d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Allow sandbox__run")
     assert '"argv": ["wc", "-l", "plan.md"]' in ask["question"], ask
+    assert (ask["kind"], ask["tool"], ask["input"]["argv"]) == ("approve", "sandbox__run", ["wc", "-l", "plan.md"]), ask
+    assert ask["conversation"] == d.request(ALICE, sid, "t1")["conversation"]
     assert not (d.dir / "sandbox.log").exists()  # nothing ran before the answer
     assert d.respond(ALICE, sid, ask['prompt'], "a1", said)[0] == 202
     summarize = _prompt(d, sid, "Summarize")

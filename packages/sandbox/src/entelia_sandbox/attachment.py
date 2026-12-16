@@ -24,7 +24,12 @@ last agreed with the storage.
 Anything that cannot be attached raises ``NotAttachable`` **before a run**: an unknown driver or
 resource, a scope whose directory leaves its resource, a key leaving the scope, a scope over the
 size limit, an unreachable service. Nothing runs on an empty copy in its place. Links in a
-filesystem scope are copied as links and never followed."""
+filesystem scope are copied as links and never followed.
+
+**A user's ``.entelia`` directory is no part of it** (``private``): it holds the transcripts of all
+their conversations and their settings, which the system keeps and no command needs. It is neither
+copied in nor counted nor listed, and what a command leaves at such a path stays in the runtime: it
+is never written back, so a command cannot change a transcript or the settings."""
 
 from __future__ import annotations
 
@@ -49,6 +54,14 @@ MARKER = ".entelia-resource"  # the storage's own identity (entelia-workspace ta
 _proven: set[str] = set()
 
 
+PRIVATE = ".entelia"
+
+
+def private(rel: str) -> bool:
+    """``rel`` is in a user's ``.entelia`` (the scope can hold several users' directories)."""
+    return PRIVATE in rel.split("/")
+
+
 def _rel_ok(rel: str) -> bool:
     parts = rel.split("/")
     return bool(rel) and not rel.startswith("/") and all(p not in ("", ".", "..") for p in parts) and "\x00" not in rel
@@ -65,12 +78,13 @@ class FsScope:
         if not self.dir.is_dir():
             return
         for root, dirs, names in os.walk(self.dir):
+            dirs[:] = [d for d in dirs if d != PRIVATE]
             for n in names:
                 p = Path(root) / n
                 if p.is_symlink() or not p.is_file():
                     continue  # only regular files are synchronized; links stay where they are
                 rel = str(p.relative_to(self.dir))
-                if not (self.root and rel == MARKER):
+                if not (self.root and rel == MARKER) and not private(rel):
                     yield rel, p.lstat().st_size
 
     def _path(self, rel: str) -> Path:
@@ -194,7 +208,7 @@ class S3Scope:
                 rel = o["Key"][len(self.base):]
                 if not _rel_ok(rel):
                     raise NotAttachable(f"a key leaves the scope: {o['Key']!r}")
-                if not (self.root and rel == MARKER):
+                if not (self.root and rel == MARKER) and not private(rel):
                     yield rel, o["Size"]
 
     def read(self, rel: str) -> bytes | None:
@@ -278,6 +292,8 @@ SCOPES = {"filesystem": FsScope, "s3": S3Scope}
 
 
 def scope(cfg: dict[str, Any], attached: dict) -> Any:
+    if private(str(attached.get("prefix", "/"))):
+        raise NotAttachable(f"a user's {PRIVATE} directory is not given to a command")
     kind = SCOPES.get(attached.get("driver", "filesystem"))
     if kind is None:
         raise NotAttachable(f"no storage driver {attached.get('driver')!r} here")
@@ -311,16 +327,35 @@ def _guard(f: Any) -> Any:
 
 def _local_files(work: Path) -> dict[str, Path]:
     out = {}
-    for root, _, names in os.walk(work):
+    for root, dirs, names in os.walk(work):
+        dirs[:] = [d for d in dirs if d != PRIVATE]
         for n in names:
             p = Path(root) / n
-            if p.is_file() and not p.is_symlink():
+            if p.is_file() and not p.is_symlink() and n != PRIVATE:
                 out[str(p.relative_to(work))] = p
     return out
 
 
+LISTED = 200  # the names one list of an answer gives, and its bytes: an answer is committed several times
+LISTED_BYTES = 16 << 10
+
+
+def listed(names: list[str]) -> list[str]:
+    """``names`` as an answer tells them: the first ones, then how many more there are. A name that is
+    not Unicode is told with its bytes replaced (the answer could not be committed otherwise)."""
+    out, size = [], 0
+    for n in names[:LISTED]:
+        n = n.encode(errors="replace").decode()
+        size += len(n.encode())
+        if size > LISTED_BYTES:
+            break
+        out.append(n)
+    return out if len(out) == len(names) else [*out, f"({len(names) - len(out)} more)"]
+
+
 def _load(manifest: Path) -> dict[str, str]:
-    return json.loads(manifest.read_text()) if manifest.exists() else {}
+    """The manifest, without what an earlier version had copied of ``.entelia``."""
+    return {rel: d for rel, d in json.loads(manifest.read_text()).items() if not private(rel)} if manifest.exists() else {}
 
 
 def _save(manifest: Path, m: dict[str, str]) -> None:
@@ -339,7 +374,7 @@ def materialize(cfg: dict[str, Any], attached: dict, work: str, max_bytes: int, 
             raise NotAttachable(f"the scope is over {max_bytes} bytes")
         if sc.dir.is_dir():
             shutil.copytree(sc.dir, work, symlinks=True, dirs_exist_ok=True,
-                            ignore=(lambda d, names: [MARKER] if sc.root and d == str(sc.dir) else []))
+                            ignore=(lambda d, names: [PRIVATE, *([MARKER] if sc.root and d == str(sc.dir) else [])]))
         return
     m: dict[str, str] = {}
     total = 0
@@ -390,7 +425,7 @@ def refresh(cfg: dict[str, Any], attached: dict, work: str, manifest: str, max_b
             m[rel] = theirs
         pulled.append(rel)
     _save(man, m)
-    return {"pulled": pulled, "conflicts": conflicts}
+    return {"pulled": listed(pulled), "conflicts": listed(conflicts)}
 
 
 @_guard
@@ -422,5 +457,5 @@ def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) ->
             m[rel] = mine
             written.append(rel)
     _save(man, m)
-    return {"written": written, "deleted": deleted, "conflicts": conflicts,
-            **({"not_deleted": kept} if kept else {})}
+    return {"written": listed(written), "deleted": listed(deleted), "conflicts": listed(conflicts),
+            **({"not_deleted": listed(kept)} if kept else {})}

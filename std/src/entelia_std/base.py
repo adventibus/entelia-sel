@@ -31,10 +31,11 @@ from entelia import initial as initial_predicate
 from entelia.errors import ProgramError
 from entelia.program import NOT_DECODED
 
+from . import bounds
 from . import protocol as P
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
-INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays", "released")  # never an initialization parameter
+INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays", "released", "owed")  # never an initialization parameter
 ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [P.SELF]},
                         {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
                          "required": ["endpoint"], "additionalProperties": False},
@@ -58,13 +59,18 @@ class StdState(State):
     answers: list[dict] = []  # answers decided by handlers, written by the next transition (fragments.Server)
     strays: int = 0  # messages read as invalid or as replies to no outstanding call (fragments)
     released: list[list] = []  # [end, below, next]: keys below ``below`` released through end; ``next`` past the last sent
+    owed: list[list] = []  # [end, bytes]: of the calls settled through end since it was last released in full (fragments.Caller)
+
+    def served(self) -> list[dict]:
+        """The calls read and not answered yet."""
+        return self.work
 
 
 def json_input(body: bytes) -> dict | None:
     """An exposed program's external input: a JSON map with a text ``"op"``."""
     try:
         v = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):  # not JSON, or nested without end
         return None
     return v if isinstance(v, dict) and isinstance(v.get("op"), str) else None
 
@@ -85,6 +91,23 @@ class Standard(Program[StdState]):
     # initial predicates of its own ships a descriptor only with INIT = (): one initial state, the
     # default, checked against them when the descriptor is made.
     INIT: tuple[str, ...] | None = None
+
+    @property
+    def schedule(self) -> bounds.Bounded:
+        """One commit's schedule: every commit fits in the Engine's limit (``bounds``)."""
+        return bounds.Bounded(self)
+
+    def answer_bytes(self, req: dict) -> int:
+        """The most the answer to the served call ``req`` adds to the state."""
+        return bounds.result()
+
+    def room(self, req: dict) -> int:
+        """What is reserved for the call ``req`` before it is read: its answer, and its record."""
+        return bounds.SMALL + (bounds.RESOLUTION if req.get("op") in P.EFFECT_OPS else self.answer_bytes(req))
+
+    def owing(self, x: Any) -> int:
+        """What the state may still grow by: the outcomes of the calls being served."""
+        return sum(self.room(j["req"]) for j in x.served())
 
     @classmethod
     def init_fields(cls) -> set[str]:

@@ -535,8 +535,11 @@ def deployment(request, start_server, tmp_path: Path):
     supervised = request.node.get_closest_marker("supervised") is not None
     if supervised:  # every Worker under a per-version credential the package supervisor issues (E-10)
         has_e10(request)
+    # the Engine's limit for one request, when a test sets it: the same for the Workers and the gateway
+    commit_bytes = (m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {}).get("max_request_bytes")
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200,
-                                 **({"server.unrestricted_worker_token": False} if supervised else {})},
+                                 **({"server.unrestricted_worker_token": False} if supervised else {}),
+                                 **({"server.max_request_bytes": commit_bytes} if commit_bytes else {})},
                           oracle=request.node.get_closest_marker("scale") is None
                           and request.node.get_closest_marker("store_replaced") is None)
     # what the operator makes before any Worker starts: the system's namespace, and its effect ledger
@@ -571,7 +574,8 @@ def deployment(request, start_server, tmp_path: Path):
                              "principal_claim": "preferred_username"}}
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), **identity,
-                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store, **effect_ledger})
+                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store, **effect_ledger,
+                  **({"max_request_bytes": commit_bytes} if commit_bytes else {})})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server(port=gateway_port)
     threading.Thread(target=http.serve_forever, daemon=True).start()

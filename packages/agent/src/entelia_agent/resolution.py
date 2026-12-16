@@ -7,6 +7,7 @@ The Agent's commit is the decision (C-c). ``resolutions`` is keyed by ``call_id`
 ``checking → ABSENT``           it may not: the request is refused, the effect stays uncertain
 ``checking → decided``          **the decision**, with its ``resolution_id``, and its answer
 ``decided → recording → acked`` the outbox: the Tool's ledger is told, until it acknowledges
+``acked → ABSENT``              the oldest, once more than ``ACKED_KEPT`` are kept
 
 Until ``acked`` the effect stays in ``uncertain``, so the same call is not made again
 (``invocation.plan``). Nothing is ever repeated by a resolution: after it, the Model may make a new
@@ -17,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.fragments import Answers, Caller
 from entelia_std.jcs import sha256
@@ -27,6 +29,7 @@ from .shared import CALLS, EV, append, call_of, held, job
 TEXT_MAX = 1024  # characters of evidence and of a note
 # what may follow each disposition: never a repetition, only a new call of the Model's own
 RETRY = {"happened": "none", "not_happened": "new_call_allowed"}
+ACKED_KEPT = 64  # settled resolutions kept, to answer ``already_resolved``; asked after that: ``unknown_effect``
 UNSETTLED = ("asked", "checking", "decided", "recording")  # the Agent does not end before these do
 
 
@@ -49,7 +52,7 @@ def told(x: Any) -> bool:
 def refusal(s: Any, req: dict) -> str | None:
     """Why a ``resolve`` cannot be taken up, or None."""
     if req.get("disposition") not in RETRY or not told(req.get("evidence")) or not told(req.get("note")) \
-            or not isinstance(req.get("by"), str):
+            or not isinstance(req.get("by"), str) or bounds.size(req) > bounds.RESOLUTION - bounds.SMALL:
         return "bad_request"
     if resolution_of(s, req.get("call_id")) is not None:
         return "already_resolved"
@@ -58,8 +61,19 @@ def refusal(s: Any, req: dict) -> str | None:
     return "closed" if s.closing is not None else None
 
 
-def settled(s: Any, r: dict) -> None:
-    s.uncertain = [u for u in s.uncertain if u.get("call_id") != r["call_id"]]
+def settle(s: Any, r: dict, st: str) -> None:
+    """The outbox is done with ``r``. Its texts go: the transcript and the ledger have them."""
+    r["st"] = st
+    r["resolution"] = {k: v for k, v in r["resolution"].items() if k not in ("evidence", "note")}
+    if st == "acked":
+        s.uncertain = [u for u in s.uncertain if u.get("call_id") != r["call_id"]]
+        old = [x["call_id"] for x in s.resolutions if x["st"] == "acked" and x is not r][:-(ACKED_KEPT - 1)]
+        s.resolutions = [x for x in s.resolutions if x["call_id"] not in old]
+
+
+def owing(s: Any, room: Any) -> int:
+    """What the resolutions being decided may still add to the state (``Standard.owing``)."""
+    return sum(room(r["job"]["req"]) for r in s.resolutions if "job" in r)
 
 
 def being_decided(s: Any, call_id: Any) -> bool:
@@ -95,7 +109,7 @@ class Resolution(Fragment):
                               "evidence": req.get("evidence")}, "effect.check", call_id=r["call_id"])
 
     @handle(P.Reply, when=Caller.replies("effect.check"),
-            moves={"resolutions": [("checking", "decided"), ("checking", "acked"), ("checking", ABSENT)], "events": EV})
+            moves={"resolutions": [("checking", "decided"), ("checking", "acked"), ("checking", ABSENT), ("acked", ABSENT)], "events": EV})
     def decide_resolution(self, c: Any, m: P.Reply) -> None:
         """The decision, committed with its answer and its place in the transcript."""
         s, call = c.state, Caller.take(c, m)
@@ -105,8 +119,8 @@ class Resolution(Fragment):
         if got.get("why") == "already_resolved" and isinstance(got.get("resolution"), dict):
             # decided in a history a restore removed: that decision stands, and this one is refused
             r.pop("job")
-            r.update(st="acked", resolution=got["resolution"])
-            settled(s, r)
+            r["resolution"] = got["resolution"]
+            settle(s, r, "acked")
             return Answers.queue(c, j["via"], j["key"], req, P.refused("already_resolved"))
         if not got.get("allowed"):
             s.resolutions.remove(r)
@@ -130,13 +144,12 @@ class Resolution(Fragment):
                                                  "resolution": r["resolution"]}, "effect.record", call_id=r["call_id"])
 
     @handle(P.Reply, when=Caller.replies("effect.record"),
-            moves={"resolutions": [("recording", "acked"), ("recording", "refused")]})
+            moves={"resolutions": [("recording", "acked"), ("recording", "refused"), ("acked", ABSENT)]})
     def resolution_recorded(self, c: Any, m: P.Reply) -> None:
         """The ledger has it: the effect is settled. Refused, the call stays blocked."""
         s, call = c.state, Caller.take(c, m)
         r = resolution_of(s, call["call_id"])
         if P.outcome(m.out) != "ok":
-            r.update(st="refused", why=m.out.get("refused"))
-            return
-        r["st"] = "acked"
-        settled(s, r)
+            r["why"] = m.out.get("refused")
+            return settle(s, r, "refused")
+        settle(s, r, "acked")

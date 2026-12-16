@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import process, runtime
+from . import bounds, process, runtime
 from . import protocol as P
 from .jcs import jcs, sha256
 
@@ -88,10 +88,25 @@ def identity(*, ns: str, tool: str, end: Any, key: Any, op: str, target: Any, re
 
 
 def bounded(value: Any, keep: bool = True) -> dict:
-    """``{digest, size}``, with ``body`` if it may be kept and is small enough."""
-    text = jcs(value)
+    """``{digest, size}``, with ``body`` if it may be kept and is small enough. Whatever a service
+    answered can be recorded: a value with no canonical form (NaN, a driver's own type) is taken as its
+    text, and one that is not Unicode is kept by its digest alone."""
+    try:
+        text = jcs(value)
+    except (TypeError, ValueError):
+        value = {"not_json": repr(value)}
+        text = jcs(value)
     size = len(text.encode("utf-8", "surrogatepass"))
-    return {"digest": sha256(value), "size": size, **({"body": value} if keep and size <= KEPT_BYTES else {})}
+    return {"digest": sha256(value), "size": size,
+            **({"body": value} if keep and size <= KEPT_BYTES and is_unicode(text) else {})}
+
+
+def is_unicode(text: str) -> bool:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 # ---- the file ------------------------------------------------------------------------------------
@@ -649,7 +664,7 @@ def serve(tool: Any, s: Any, job: dict) -> dict:
         return P.ok({**check(tool, s, row, req.get("disposition"), req.get("evidence")), "at": now_ms()})
     given = req.get("resolution")
     if not isinstance(given, dict) or not isinstance(given.get("resolution_id"), str) \
-            or given.get("disposition") not in DISPOSITIONS:
+            or given.get("disposition") not in DISPOSITIONS or bounds.size(given) > bounds.RESOLUTION:
         return P.refused("bad_request")
     kept = held.resolve(row["call_id"], given)
     return P.ok({"recorded": kept["resolution_id"]}) if kept["resolution_id"] == given["resolution_id"] \
@@ -669,7 +684,7 @@ def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any) -> dict
         return {"allowed": True, "basis": "reconciled"} if found == disposition \
             else {"allowed": False, "why": "contradicted"}
     if disposition == "happened":  # the principal's statement; what the ledger kept of the result goes with it
-        return {"allowed": True, "basis": "statement", **({"result": json.loads(row["body"])} if row["body"] else {})}
+        return {"allowed": True, "basis": "statement", **({"result": shown_result(row)} if row["body"] else {})}
     if row.get("never_started"):
         return {"allowed": True, "basis": "never_started"}
     if passed_deadline(row):
@@ -678,6 +693,12 @@ def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any) -> dict
         # nothing of it runs any more; what it changed has to have been looked at (C-a)
         return {"allowed": True, "basis": "process_gone"} if evidence else {"allowed": False, "why": "evidence_required"}
     return {"allowed": False, "why": "may_still_complete"}
+
+
+def shown_result(row: dict) -> dict:
+    """What the ledger kept of the result, as an answer can carry it: cut beyond half of what is
+    reserved for that answer. The operator reads the whole (``entelia-effects effects --bodies``)."""
+    return bounds.fit(P.ok(json.loads(row["body"])), bounds.RESOLUTION // 2, ran=True)["ok"]
 
 
 def workers_done(row: dict) -> bool:

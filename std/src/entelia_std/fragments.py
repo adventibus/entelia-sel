@@ -32,10 +32,12 @@ from typing import Any, Callable
 from entelia import ABSENT, Endpoint, Fragment, handle, transition
 from entelia.program import NOT_DECODED
 
+from . import bounds
 from . import protocol as P
 
 
 RELEASE_EVERY = 8  # a release once this many keys on an end are settled (SEL4 T0′)
+RELEASE_BYTES = 4 << 10  # or once their requests and answers, which the server keeps until then, take this many bytes
 
 
 def release_bound(s: Any, r: list) -> int:
@@ -43,13 +45,23 @@ def release_bound(s: Any, r: list) -> int:
     return min([c["key"] for c in s.calls if c["via"] == r[0] and isinstance(c["key"], int)] or [r[2]])
 
 
+def owed(s: Any, via: Any) -> int:
+    """The bytes of the calls settled through ``via`` since its last full release."""
+    return next((n for v, n in s.owed if v == via), 0)
+
+
+def release_due(s: Any, r: list) -> bool:
+    n = release_bound(s, r) - r[1]
+    return n >= RELEASE_EVERY or n > 0 and owed(s, r[0]) >= RELEASE_BYTES
+
+
 class Caller(Fragment):
     """SEL3 keyed calls, and the release of settled keys (SEL4 T0′, tool-record-release.md): once
-    ``RELEASE_EVERY`` keys through an end are settled (none of them outstanding), ``release(b)``
-    tells the server that no key below ``b`` is sent there again, so a Tool may drop their entries.
+    ``RELEASE_EVERY`` keys through an end are settled (none of them outstanding), or fewer that
+    together hold ``RELEASE_BYTES``, ``release(b)`` tells the server that no key below ``b`` is sent there again, so a Tool may drop their entries.
     Keys are never reused, so the obligation holds by construction."""
 
-    writes = ("ctr", "calls", "strays", "released")
+    writes = ("ctr", "calls", "strays", "released", "owed")
 
     @staticmethod
     def send(tx: Any, via: Any, req: dict, purpose: str, **tag: Any) -> int:
@@ -67,12 +79,14 @@ class Caller(Fragment):
             r[2] = key + 1
         return key
 
-    @transition(when=lambda g: any(release_bound(g.state, r) - r[1] >= RELEASE_EVERY and g.owns(P.ep(r[0]))
+    @transition(when=lambda g: any(release_due(g.state, r) and g.owns(P.ep(r[0]))
                                    for r in g.state.released))
     def release(self, tx: Any) -> None:
         s = tx.state
-        r = next(r for r in s.released if release_bound(s, r) - r[1] >= RELEASE_EVERY and tx.owns(P.ep(r[0])))
+        r = next(r for r in s.released if release_due(s, r) and tx.owns(P.ep(r[0])))
         r[1] = release_bound(s, r)
+        if r[1] == r[2]:  # else a later key settled before an earlier one: its bytes are still kept there
+            s.owed = [o for o in s.owed if o[0] != r[0]]
         tx.send(P.ep(r[0]), P.Release(r[1]))
 
     @transition(when=lambda g: any(not g.owns(P.ep(r[0])) and not any(c["via"] == r[0] for c in g.state.calls)
@@ -81,6 +95,7 @@ class Caller(Fragment):
         """An end given away or closed: nothing more is sent through it."""
         s = tx.state
         s.released = [r for r in s.released if tx.owns(P.ep(r[0])) or any(c["via"] == r[0] for c in s.calls)]
+        s.owed = [o for o in s.owed if any(r[0] == o[0] for r in s.released)]
 
     @staticmethod
     def matched(c: Any, m: Any) -> dict | None:
@@ -104,6 +119,9 @@ class Caller(Fragment):
         """Consumes the outstanding call ``m`` answers (the handler's guard found it)."""
         call = Caller.matched(c, m)
         c.state.calls.remove(call)
+        s, via = c.state, call["via"]
+        n = owed(s, via) + bounds.size(m.req) + bounds.size(m.out)
+        s.owed = [*(o for o in s.owed if o[0] != via), [via, n]]
         return call
 
     @handle(P.Reply, when=lambda c, m: P.is_reply(m) and Caller.matched(c, m) is None)
@@ -118,9 +136,10 @@ class Answers(Fragment):
 
     @transition(when=lambda g: bool(g.state.answers))
     def send_answers(self, tx: Any) -> None:
-        for a in tx.state.answers:
+        now = bounds.batch(tx.view, [bounds.size(a) for a in tx.state.answers])
+        for a in tx.state.answers[:now]:
             Answers.reply(tx, a, a["out"])
-        tx.state.answers = []
+        tx.state.answers = tx.state.answers[now:]
 
     @staticmethod
     def queue(c: Any, via: P.Ref, key: Any, req: dict, out: dict) -> None:
@@ -132,7 +151,7 @@ class Answers(Fragment):
         """Writes the answer to ``job`` now (in a transition), if its end is still owned."""
         via = P.ep(job["via"])
         if tx.owns(via):
-            tx.send(via, P.Reply(job["key"], job["req"], out))
+            tx.send(via, P.Reply(job["key"], job["req"], bounds.fit(out, bounds.result(), ran=True)))
 
 
 def Server(ops: set[str] | frozenset[str]) -> type:  # noqa: N802 — a fragment class, made per program
@@ -214,7 +233,7 @@ def _names(v: Any, ends: tuple) -> bool:
 
 # Fields that may name a closed channel's end: a Tool's release bounds and a caller's release
 # bookkeeping (SEL4 T0′; the caller forgets an end once it no longer holds it).
-ALWAYS_KEPT = ("low", "released")
+ALWAYS_KEPT = ("low", "released", "owed")
 
 
 def returned_channel(g: Any, kept: tuple[str, ...]) -> Endpoint | None:

@@ -61,7 +61,7 @@ from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, Fragment, Keyed, handle, transition
 
-from . import effects, runtime
+from . import bounds, effects, runtime
 from . import protocol as P
 from .base import Standard, StdState, job_id
 from .fragments import Forgets, Invalid, Server, returned_channel
@@ -73,6 +73,10 @@ class ToolState(StdState):
     low: list[list] = []  # [end, b]: keys below b released by the caller through end (SEL4 T0′); gone with its channel (T0″)
     ledger_id: str = ""  # the effect ledger this executor is bound to, from its first external effect on (X2)
     ledger_seq: int = 0  # the highest reservation it has committed: a ledger that ends below it is a stale copy
+
+    def served(self) -> list[dict]:
+        """Also those whose intent is recorded: a non-repeatable operation's, a question's."""
+        return [*self.work, *(e for e in self.record if e["st"] == "intent")]
 
 
 def entry(job: dict, st: str, out: Any, x: int | None = None) -> dict:
@@ -147,7 +151,7 @@ def issue_end(tx: Any, job: dict, table: list, value: list) -> None:
     done(tx, job, P.ok({"ep": P.ref(f.dual)}))
 
 
-EFFECT_OPS = ("check_effect", "record_resolution")  # what the holder of an uncertain call asks its Tool (X4)
+EFFECT_OPS = P.EFFECT_OPS
 
 
 def bind(s: Any, ledger_id: str, seq: int = 0) -> None:
@@ -347,6 +351,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                     if call is not None:
                         call.told("done", commit)
                 runtime.succeeded(key)
+                out = bounds.fit(out, self.answer_bytes(job["req"]), ran=class_of(tx) != "read")
                 done(tx, call_of(job), out, **({"call_id": call.call_id} if call is not None else {}))
 
         if nonrepeatable:
@@ -401,6 +406,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                         out = None
                     if out is not None and P.outcome(out) != "uncertain":
                         call.told("done", now)
+                        out = bounds.fit(out, self.answer_bytes(e["req"]), ran=True)
                         e["st"], e["out"] = "done", out
                         return answer(tx, job, out)
                     call.told("uncertain", now)

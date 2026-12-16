@@ -16,7 +16,7 @@ from .shared import CALLS, EV, echo, env_ready, held, result, sub_where
 def startable(g: Any, v: dict) -> bool:
     """A subagent ready to start: its ends ours, and every service its registry will hold either
     held or known missing."""
-    return v["st"] == "start" and g.owns(P.ep(v["end"])) and g.owns(P.ep(v["ws"])) \
+    return v["st"] == "start" and harness.roomy(g) and g.owns(P.ep(v["end"])) and g.owns(P.ep(v["ws"])) \
         and harness.child_model(g.state)[1] in g.state.tools \
         and all(n in g.state.tools or n in g.state.missing for n in harness.child_services(g.state, v["allow"]))
 

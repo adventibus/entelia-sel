@@ -12,8 +12,8 @@ programs:
       kind: workspace
       operations:
         read:
-          description: Read a text file of the workspace; with encoding base64, any file, as its bytes in data.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, encoding: {type: string, enum: [base64]}}}
+          description: Read a text file of the workspace; with encoding base64, any file, as its bytes in data. A file of more than about 1 MB is read in parts; give offset and length (in bytes), and go on from next.
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, encoding: {type: string, enum: [base64]}, offset: {type: integer, minimum: 0}, length: {type: integer, minimum: 1}}}
         list:
           description: List the names in a directory of the workspace.
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
