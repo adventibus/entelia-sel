@@ -67,6 +67,27 @@ Engine's credential list (E-10), and continues from there. The phases:
   its generation.
 - `runtime.withdrawn` and its file read are removed.
 
+**C3, correction found while building it (2026-12-16).** Revision 1's C3 has the Configurator
+send the withdrawal to every Provider through its ends. That cannot work, for three reasons:
+- After a run, the Configurator holds no end: it returns all its authority (`configurator.py`,
+  "Authority is returned").
+- A Provider's spawn end belongs to its Registry (`create` records the parent's end as `D(name)`),
+  and a Registry relays nothing to the services it lists.
+- The Provider takes only `prov`, through any end. Its policies are fixed at creation.
+
+So no one holds an authorized path to change a Provider's committed policy. The principle stays
+the same: withdrawal is committed state, checked at intake, and comes back with a restore. Its
+path needs one of:
+
+| Option | How | Cost |
+|---|---|---|
+| **A** (recommended) | The plan gives each Provider an **admin end** at creation: `init: {admin: "$grant:<name>-admin"}`, from a registry entry the plan makes for it. The Admin User keeps the dual (through the run's `left` ends). The Provider takes `withdraw {types}` and `allow {types}` only through that end, records them in its state, and refuses `prov` of a withdrawn type at intake. The operator tool calls each Provider. | a new admin channel per Provider in the definitions; two Provider operations; no Core contract change beyond the Provider's own SEL6 operations |
+| B | Each Provider holds an end to the Configurator (a grant at creation), and asks it, per `prov`, whether the type is withdrawn; the answer is read in a commit before the spawn. | a call per provisioning; the Configurator must stay reachable |
+
+Under either option, a provisioning admitted just before the withdrawal can still spawn after
+it. C4 revision 2 tolerates that: nothing is deleted at uninstall, and such an executor is
+reported `unhostable`.
+
 **C4. Uninstall (revision 2): hosting stops; removing artifacts is separate.**
 
 Revision 1 counted executors and then uninstalled. That cannot exclude a direct spawn of the type
@@ -173,6 +194,8 @@ user decides the tag question.
 | E-10 | disable atomic with revoke (a commit racing it either lands before or is refused); three Engines see one table; kept across restart; a restore changes nothing; a name never reused |
 
 ## 5. Decisions asked
+
+- Choose C3's path: A (recommended) or B.
 
 - Approve the revised C2, C4 and C5. C1, C3 and C6 were approved in principle on 2026-12-16.
 - Approve E-10 as specified in §3. Its development on a separate branch is already approved.
