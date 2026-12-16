@@ -1,124 +1,211 @@
-# External effects across restore (SEL-04), revision 1
+# External effects across restore (SEL-04), revision 2
 
-Status: **proposal, for approval**. It finishes G3's last item: directive F.7 §6.4 and
-`request-identity.md` §5. Its requirements:
-- effect classes;
-- a stable external call identity;
-- an operator procedure for `uncertain`;
-- no deduplication claimed across generations until verified;
-- live restore of SEL sessions restricted until this passes.
+Status: **revision 2, for approval before implementation.** On 2026-12-16 the user approved the
+direction of revision 1's X1–X6. That includes two choices:
+- `uncertain`, never a result reused from an abandoned history;
+- `nonrepeatable` Tool pools on a single host in the first release.
 
-No Engine change and no Formal change. What is added is a Worker-side record outside the
-restorable state. It belongs to `H_NR` and `H_F_T`, the hypotheses about Workers and the outside
-world that the model leaves open (SEL4).
+The user asked for this revision first (production.md §8.5).
 
-## 1. Today, from the code
+Not claimed: exactly-once external execution, external rollback, or unrestricted live restore.
+No Engine change and no Formal change. The ledger is part of `H_NR` and `H_F_T`, the hypotheses
+SEL4 leaves outside the model.
 
-| Class | Today (`entelia_std/tool.py`) | After a restore to before the call |
-|---|---|---|
-| `read`, `idempotent` | invoked in the reading commit | invoked again: harmless by the class |
-| `deduplicated` | external idempotency key `sha256(type, end, κ)` (line 125) | **D1.** The channel survives the restore and the caller's key counter goes back. A *different* request `q′` under the same `(end, κ)` gets the same key, so the external service answers `q′` with `q`'s result. |
-| `nonrepeatable` | intent, then `runtime.once(x, …)`: marks in memory, per right (`runtime.py` 230) | **D2.** The intent went back with the Tool's state, so the call is invoked again and the effect repeats. **D3.** Nothing reports that the effect of the abandoned history happened. |
-| any, `uncertain` | the Agent keeps it, by digest, and refuses to repeat it (`invocation.py` 62–65), at most 64 | **D4.** No one can resolve it. After 64, the Agent invokes no tool at all. |
+## 1. Defects (from revision 1)
+
+| # | Defect |
+|---|---|
+| D1 | `deduplicated` key `sha256(type, end, κ)`: after a restore, a different request under the same `(end, κ)` is answered with the old one's result |
+| D2 | a `nonrepeatable` call that ran is invoked again after a restore: its intent went back with the state |
+| D3 | effects of an abandoned history are not reported |
+| D4 | `uncertain` can never be resolved; at 64 the Agent invokes no tool |
 
 ## 2. Construction
 
-**X1. The external call identity.**
-- `call_id = sha256(executor, end, κ, digest(q))`.
-  - The channel name is never reissued.
-  - The request's digest separates the different calls that a rolled-back key counter can produce
-    under one `(end, κ)`.
-- The `deduplicated` idempotency key becomes `call_id` (fixes D1):
-  - the same request again, in any generation, is deduplicated by the external service;
-  - a different request is a new call.
-- The Tool's view of a call, `(end, κ)` and its T0–T3 record, does not change.
+### X1. The external call identity
 
-**X2. The effect ledger (nonrepeatable class).**
-- The Tool's Worker keeps a durable ledger: a SQLite file named by the Worker setting
-  `effect_ledger`. It sits outside the Engine's store, so no restore changes it.
-- Before an invocation, `invoke_intent` writes `started(call_id, generation, x, at)` and syncs
-  it. After the invocation it writes `finished(call_id, out digest)`. The in-memory `once` marks
-  stay for recomputation within a right.
-- Before invoking, `invoke_intent` reads the ledger:
-  - **no entry:** it invokes, as today;
-  - **an entry for `call_id`** (the same call, made in some generation): the intent is completed
-    `uncertain`, never invoked again (fixes D2). This satisfies T3, because the view holds the
-    intent.
-- The class requires a ledger. A Worker serving a `nonrepeatable` Tool without `effect_ledger`
-  refuses to start. `serve` checks this, as it checks the package lock.
+`call_id = sha256(JCS(I))`. JCS is the canonical JSON encoding of RFC 8785. `I` is:
 
-**Why `uncertain` and not the recorded result.**
-- A ledger entry from another history was computed from that history's Tool state. T2 grounds
-  `done(q, r)` in `F_T` at the *view's* state, which may differ.
-- `uncertain` is always justified. The recorded result goes to the operator instead (X4).
+| Field | Value |
+|---|---|
+| `v` | `1`, the identity version; a new version never equals an old one |
+| `ns` | the system namespace: a random id made at bootstrap, committed in the Configurator, given to every Worker |
+| `tool` | the Tool executor's channel-derived name, stable for its life and never reissued |
+| `end` | the caller's end: the channel name, never reissued |
+| `key` | κ |
+| `op` | the operation |
+| `target` | the target resource identity, from the program's `target(state, call)`: for example the Workspace root and scope, the Sandbox runtime id, the MCP server URL and account. Default: the Tool's configured backend identity |
+| `req` | the request, canonical |
 
-**X3. Effects of an abandoned history (D3).**
-- The ledger keeps `generation` with every entry. The Admin's view `effects` lists the ledger
-  entries that the current history does not contain: their `(end, κ)` has no record entry, or
-  holds a different request.
-- These are effects that happened in a history a restore abandoned. They are reported, never
-  undone and never repeated. External rollback is never claimed.
-- The Session reports them to the owning principal (`effects_abandoned` in the session's status),
-  as it reports `uncertain` today.
+**Scope of the guarantee.** It prevents duplicate execution of *the same call identity*. The same
+external action made through a new channel, a new key or another target is another call, and is
+not detected. A rolled-back key counter gives a different request a different id. The *same*
+request under the same `(end, κ)` after a restore is the same call, and is deduplicated.
 
-**X4. Resolving `uncertain` (D4).**
-- New request: `resolve {tool, digest, as: happened | not_happened, note}`. It goes from the
-  principal (or a delegate granted `resolve`) through `U` to the conversation's Agent.
-  - `happened`: the Agent removes the entry and appends the note and the tool's recorded result
-    (when the ledger has one) to the transcript as an operator statement, never as a tool
-    result.
-  - `not_happened`: the Agent removes the entry. A later call is a new call with a new key, never
-    an automatic repeat.
-- The Tool's record keeps its `intent` (T0: never removed), until SEL-01 reclaims the closed
-  channel.
-- The operator's statement is a hypothesis about the outside world, recorded with its author. The
-  checker requires that every resolution names a principal allowed to make it.
-- Runbook `docs/operations/uncertain.md`:
-  1. list (`effects`, the sessions' `uncertain`);
-  2. check the external system;
-  3. resolve.
+The `deduplicated` class sends `call_id` as its idempotency key (fixes D1).
 
-**X5. Restore.**
-- The restore runbook gains two steps:
-  - before: every `nonrepeatable` Tool's ledger is reachable from the Workers that will serve it;
-  - after: list `effects` and report them.
-- When X1–X4 and §4 pass, the restriction on live restore of SEL sessions is lifted for
-  deployments whose ledgers meet X6.
+### X2. The effect ledger: atomic reservation, fail-closed
 
-**X6. Where the ledger lives.**
-- Every Worker that may host a given Tool executor must see one ledger:
-  - single host (Platform v0.1, desktop): one file per Tool pool on local disk;
-  - several hosts: a shared ledger service, which is out of scope here. Until it exists, a
-    `nonrepeatable` Tool pool runs on one host.
-- A lost ledger loses only X2 and X3 for the calls it held. The runbook then keeps live restore
-  restricted for that system.
+- A SQLite file per Tool pool, named by the Worker setting `effect_ledger`. It is outside the
+  Engine's store and is never restored with it. Writes are `synchronous=FULL`.
+- The ledger has an identity: `{ledger_id, ns}`, made at creation. The Tool's committed state
+  holds the `ledger_id` it was bound to and `ledger_seq`, the highest reservation sequence it has
+  committed.
+- **Reservation is one atomic, durable operation:** `INSERT` under `UNIQUE(call_id)`, in a write
+  transaction that also checks the fence (X5) and takes the next `seq`. It commits before the
+  invocation starts.
+  - the insert succeeds: this activation owns the call, and invokes;
+  - `call_id` exists: never invoked again (D2). The intent completes `uncertain` (T3 holds: the
+    view has the intent), except as in the class table (§3).
+- **The row:**
+  - `call_id`, `I`, `class`;
+  - the intent's commit `(x, n)`;
+  - `generation`;
+  - the owning Worker process (pid, boot, start time);
+  - `reserved_at`;
+  - `state`: `reserved`, then `finished` or `failed`;
+  - the result: a digest, and the body up to 64 KiB (X4).
+- **A crash after the reservation and before the call** leaves the effect `uncertain`. This is
+  accepted as the conservative choice.
+- **Fail closed.** The Worker refuses to invoke, and leaves the intent open with no answer and
+  `ledger_unavailable` in its health report, when:
+  - the ledger is missing;
+  - its `ledger_id` or `ns` differs from the committed one;
+  - it fails its integrity check (SQLite `integrity_check` and a hash chain over rows);
+  - its highest `seq` is below the Tool's committed `ledger_seq`, which means a stale copy, for
+    example restored from an older backup.
 
-## 3. Effect classes, stated
+  Nothing is invoked until an operator repairs the ledger. A new empty ledger is never made
+  automatically: making one is an explicit operator command, refused while any intent is open.
+- One Worker process or several on one host share the file. SQLite's write lock makes the
+  reservation atomic across them.
 
-| Class | The external function | Within a generation | Across a restore |
+### X3. Effects of an abandoned history: by provenance
+
+A missing Tool record proves nothing: it is also the result of a normal release, of reclamation
+(SEL-01) and of forget. The classification uses the intent commit `(x, n)` that the row records,
+and the Engine's commit outcome (`GET /v1/engine/commits/{x}/{n}`, api.md §3.5):
+
+| Outcome | Classified |
+|---|---|
+| `applied` | in the current history: a normal effect, whether or not its record has since been reclaimed |
+| `rolled_back` | **abandoned**: the restore removed the commit that intended it |
+| unavailable (beyond retention, or the ledger damaged) | **unknown**, never `abandoned` |
+
+- Covered: every class that changes the outside world (`idempotent`, `deduplicated`,
+  `nonrepeatable`; §3).
+- The Tool pool's command `effects` lists abandoned and unknown rows.
+- The Session reports those of the principal's own sessions (`effects_abandoned`, with their
+  `call_id`).
+- An abandoned or unknown effect is reported, never undone, never repeated.
+
+### X4. Resolving `uncertain`, by exact call identity
+
+`resolve {call_id, generation, disposition, evidence, note}`:
+- it goes from the principal, or a delegate granted `resolve`, through `U`, to the Agent that
+  holds the uncertainty;
+- `generation` is the one the caller read. A different generation is refused, as with every
+  generation-fenced request (SEL-02);
+- `disposition` is `happened` or `not_happened`.
+
+**Durable.** The resolution is committed in the Agent's state, and the Tool pool's ledger records
+it too. Each holds:
+- the resolving principal, and the delegation or assertion that allowed it;
+- the time and `call_id`;
+- the evidence (bounded text, no secrets);
+- the retry policy that results.
+
+One resolution per `call_id`. A second one is refused `already_resolved`, whatever its
+disposition (EF-07).
+
+**`not_happened` permits a new call only when the earlier invocation cannot still complete.**
+That needs one of:
+- the ledger row is `finished` or `failed`;
+- the owning process is proven gone (pid with boot and start time) and its right has ended;
+- the Tool's declared `call_deadline_ms` has passed since `reserved_at`.
+
+Otherwise the resolution is refused `may_still_complete`, and the call stays uncertain. A new
+call is always a new call, with a new key and a new `call_id`, made by the Agent's own decision.
+Nothing is ever repeated automatically.
+
+**`happened`** puts the operator's statement and the ledger's recorded result body (if any) in
+the transcript, as a statement, never as the tool's answer.
+
+**Results for the operator.** The body is kept up to 64 KiB, beyond that only a digest. It is
+readable only through the Tool pool's admin command, under the pool's operator credential, and
+it is kept for as long as the row is kept. Results are already subject to the rule that secrets
+never enter results.
+
+### X5. Restore with external effects: an administered procedure
+
+For a system with `nonrepeatable` or `deduplicated` Tools, a restore is an administered
+procedure. Unrestricted live restore is not claimed.
+
+1. **Fence.** Set the ledger fence. From then on, every reservation is refused `fenced`, checked
+   in the reservation's own transaction, and no new effect starts. Intents stay open and
+   unanswered.
+2. **Drain.** Wait until every `reserved` row is `finished` or `failed`, or its process is proven
+   gone. A row that stays reserved is listed and then counted `uncertain`.
+3. **Check the ledger:** identity, integrity and `seq` (X2). Take a backup of the ledger.
+4. **Engine restore,** with `expected_generation`.
+5. **Reconcile effects:** classify the rows by provenance (X3); report abandoned, unknown and
+   uncertain effects.
+6. **Reconcile packages and Worker credentials** (package switch, C5).
+7. **Unfence.** Workers resume.
+
+Effects stay fenced until step 7. The runbook is `docs/operations/restore.md`.
+
+### X6. Single host, one ledger
+
+- A pool of `nonrepeatable` or `deduplicated` Tools runs on one host in the first release.
+- Every Worker of the pool binds to the same ledger. A Worker whose ledger identity differs from
+  the Tool's committed `ledger_id` refuses the executor (X2).
+- Several processes on the host share the ledger through X2's atomic reservation.
+- A distributed ledger is later work.
+
+### X7. Retention and disaster recovery
+
+- **Retention.** A row is needed while a restore could still bring back a state before its
+  intent. Once the Engine's horizon (forget) is past the intent's commit, no restore can do that.
+  The row is then removed after `ledger_audit_days` (default 90), with its resolution. Unresolved
+  and `reserved` rows are never removed.
+- **Disaster recovery.** Back up the ledger **after** the store's backup, never before.
+  - A ledger ahead of its store is safe: extra rows only refuse calls.
+  - A ledger behind its store fails closed (X2): the operator must use a newer ledger backup, or
+    accept the gap explicitly, by a command that records the decision and marks every intent
+    above the gap `uncertain`.
+
+## 3. Effect classes
+
+| Class | Reserved in the ledger | A second reservation of the same `call_id` | Reported by X3 |
 |---|---|---|---|
-| `read` | changes nothing | may run again | may run again |
-| `idempotent` | the same request has the same effect | may run again | may run again |
-| `deduplicated` | the service honours `call_id` (`H_F_T`) | at most one effect per `call_id` | the same: the key is stable (X1) |
-| `nonrepeatable` | no assumption | at most once (`H_NR`); a crash leaves it `uncertain` | at most once per `call_id`, given an intact ledger (X2) |
+| `read` | no | not applicable | no |
+| `idempotent` | yes, without refusing an existing row | invoked again (harmless by the class) | yes |
+| `deduplicated` | yes | invoked again with the same `call_id`, which the service deduplicates, while `reserved_at` is within the declared `dedup_ttl_ms`; past it, `uncertain` (EF-09) | yes |
+| `nonrepeatable` | yes | never invoked: `uncertain` | yes |
 
-A Tool fronting a service whose class is unknown is `nonrepeatable`, as MCP's default is today.
+A Tool whose class is unknown is `nonrepeatable`.
 
 ## 4. Tests
 
-| Test | Passes when |
-|---|---|
-| D1 | restored before a `deduplicated` call; a different request under the same key is answered by a new effect, not by the old result (a fake service counting keys) |
-| D2 | restored before a `nonrepeatable` call that ran; the same call again: one external effect in total, answered `uncertain` |
-| D2, crash | Worker killed between `started` and the commit; restored: no second effect |
-| D3 | restored before a call that ran; a different call made instead: the first is listed in `effects` and in the session's status |
-| D4 | `resolve` of each kind by the principal and by a delegate with and without `resolve`; a refused one changes nothing; at the uncertainty limit, resolving one frees a slot |
-| ledger required | a `nonrepeatable` Tool Worker without `effect_ledger` refuses to start |
-| checker | a resolution without an allowed principal and an invocation with a ledger entry are each detected (mutation tests) |
-| Agent restore | an Agent restored to before a Sandbox command that ran, driven by a scripted model that issues the same command: no second run |
+| ID | Test | Passes when |
+|---|---|---|
+| EF-01 | the same `call_id` reserved by two Worker processes at once | the external call starts at most once |
+| EF-02 | a crash after the reservation, before the call | no automatic second call; `uncertain` |
+| EF-03 | a crash right after the external success, before the commit | the row survives; `uncertain`; never repeated |
+| EF-04 | a normal record released and reclaimed | classified normal (`applied`), never abandoned |
+| EF-05 | a restore during an external call (X5) | fenced: no new effect; no duplicate; no result reused |
+| EF-06 | ledger missing, foreign, damaged, or restored from an older backup | the Worker refuses to invoke; nothing is made automatically |
+| EF-07 | two resolutions of one `call_id`, the same and opposite | the first is kept; the second refused `already_resolved` |
+| EF-08 | the same request in another system namespace, another target, another principal | different `call_id`s; no result or permission crosses |
+| EF-09 | a `deduplicated` row older than `dedup_ttl_ms` | `uncertain`, never sent again |
+| EF-10 | 100 000 rows over a long run with forget | rows past the horizon and the audit period removed; open ones kept; the file stays bounded |
+| EF-11 | an external call that completes after a `not_happened` attempt | the resolution is refused `may_still_complete` until it cannot complete; no second call |
+| D1–D4 | revision 1's tests, kept | as in revision 1 |
+| checker | mutation tests: an invocation without a reservation; a second invocation of one `call_id`; an unauthorized resolution; an abandoned classification from a missing record | each is detected, by tag |
 
 ## 5. Decisions asked
 
-- Approve X1–X6.
-- Agree that a ledger hit answers `uncertain` rather than the recorded result (§2).
-- Agree that `nonrepeatable` Tool pools are single-host until a ledger service exists.
+- Approve X1–X7 and the class table of §3.
+- The defaults: a 64 KiB result body, `ledger_audit_days` 90, `call_deadline_ms` declared by each
+  Tool (no default: without it, `not_happened` needs proof that the process is gone).
