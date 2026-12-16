@@ -59,7 +59,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia import ABSENT, OWN, Fragment, Keyed, handle, transition
+from entelia import ABSENT, OWN, Endpoint, Fragment, Keyed, handle, transition
 
 from . import effects, runtime
 from . import protocol as P
@@ -176,16 +176,23 @@ def ReturnedEnds(kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per
     """``Returned`` for a Tool (SEL4 T0″): a returned channel is closed and, in that commit, the
     record gives up what only that channel could ask for: its ``done`` entries and its release
     bound. No message can arrive through a closed end and its name is never reused, so nothing
-    can repeat those calls. An ``uncertain`` entry stays (T0: a closed end ends no responsibility for
-    an invocation whose effect is unknown), and a channel with an open intent is not closed."""
+    can repeat those calls. It waits until those results are told (``untold``), as a release does. An
+    ``uncertain`` entry stays (T0: a closed end ends no responsibility for an invocation whose effect is
+    unknown), and a channel with an open intent is not closed."""
     fields = ("record", *kept)
+
+    def closable(g: Any) -> Endpoint | None:
+        e = returned_channel(g, fields)
+        if e is None or any(r["st"] == "done" and P.ep(r["via"]) in (e, e.dual) and untold(g.state, r) for r in g.state.record):
+            return None  # what is queued is written by the next transition (``Answers``, the notices)
+        return e
 
     class ReturnedEnds(Fragment):
         writes = ("record", "low")
 
-        @transition(moves={"record": [("done", ABSENT)]}, when=lambda g: returned_channel(g, fields) is not None)
+        @transition(moves={"record": [("done", ABSENT)]}, when=lambda g: closable(g) is not None)
         def close_returned(self, tx: Any) -> None:
-            e = returned_channel(tx, fields)
+            e = closable(tx)
             s, pair = tx.state, (P.ref(e), P.ref(e.dual))
             tx.close(e)
             s.record = [r for r in s.record if not (r["st"] == "done" and r["via"] in pair)]

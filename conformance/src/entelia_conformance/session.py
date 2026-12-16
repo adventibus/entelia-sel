@@ -17,7 +17,8 @@ request dispatched as a call (``DISPATCHED``).
 - ``result-kept``: a recorded result never changes, and goes only with its entry (whose key I0 asks
   to be retired: ``ingress``).
 
-``respond`` (SEL10) is not here: it waits for SEL-03."""
+A refusal of ``U``'s own is no task result; ``interaction/result`` checks that it is marked so
+(``own``), for every operation, and the results of ``respond`` (SEL10)."""
 
 from __future__ import annotations
 

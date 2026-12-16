@@ -54,12 +54,12 @@ def m0():
 
 
 @pytest.fixture
-def system(start_server, tmp_path):
+def system(start_server, tmp_path, effect_ledger):
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     cfg = tmp_path / "worker.json"
     (tmp_path / "ws").mkdir(exist_ok=True)
     (tmp_path / "ws" / ".entelia-resource").write_text('{"resource": "files"}')  # its identity, as deployed
-    cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}}))
+    cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}, **effect_ledger}))
     workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
                                  str(server.dir / "worker.token"), str(cfg), f"w{i}"],
                                 env=os.environ,

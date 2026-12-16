@@ -1,58 +1,118 @@
 # SEL conformance: every property and how it holds
 
-This document says, for every property of Formal's SEL (`entelia-formal` `spec/sel.md`, v0.1.1) and
-every hypothesis its theorems rest on, how this implementation stands to it. Each is in exactly one
-class:
+This document says, for every property of Formal's SEL (`entelia-formal` `v0.1.2`, `1912d7b`:
+`spec/sel.md` and `lean/Entelia/SEL/`) and every hypothesis its theorems rest on, how this
+implementation stands to it. Each is in exactly one class:
 
-- **enforced**: checked by code at every commit (the SDK's construction checks: the control
-  graph, fragment write scopes, keyed edges, declared invariants; or a refusal in the program), or
-  by a contract checker (`conformance/src/entelia_conformance/checks.py`) that runs on the retained
-  history of every end-to-end test (the `deployment` fixture's teardown) and of the provisioning,
-  registry and configurator tests;
+- **enforced**: an independent check refuses or reports a violation. Either code refuses it at every
+  commit (the SDK's construction checks: the control graph, fragment write scopes, keyed edges,
+  declared invariants; or a refusal in the program), or a contract checker of `entelia_conformance`
+  runs on the retained history of every deployment test (the `deployment` fixture's teardown) and of
+  the registry, provisioning and configurator tests;
 - **trusted implementation assumption**: our code implements it and tests exercise it, but no
   check refuses or detects a violation on an arbitrary history;
 - **external hypothesis**: about a Worker's or the outside world's behaviour, which committed data
   cannot show (Formal SEL21.1: these get no definition and become no Engine state);
-- **outstanding**: known not to hold. None is open (see the end of this document).
+- **outstanding**: not shown to hold. §4 says what is missing.
 
 Documenting a gap is not conformance: a property is enforced only if a check would catch its
-violation.
+violation. Per contract, with its code and tests: [`contract-table.md`](../plans/contract-table.md).
 
 ## 1. Contracts and theorems
 
+A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functions of `checks.py`.
+
 | Formal | Property | Class | How |
 |---|---|---|---|
-| SEL3 | call protocol: keyed calls and replies, `KeyedGrounded` | enforced | `Caller`, `Server` fragments; keyed machines `calls`, `work` checked at every commit; `declared_contracts` |
+| SEL3 | a caller's discipline: one request per key, a key released only once settled, a call kept until its answer is read; a Tool's replies are to calls it read (`KeyedGrounded`) | enforced | `caller`; keyed machines `calls`, `work` at every commit |
 | SEL-2 | authorized answers | enforced | from `KeyedGrounded` with `Acc = Authorized`: `Server` intake refuses before any effect; `ingress` (for `U`) |
-| SEL4 T0–T3, SEL-3 | Tool record: one entry per `(c̄, κ)`, never removed (also when the Tool closes a returned channel: `Returned` removes nothing; a deletion exception added 2026-12-12 was withdrawn 2026-12-13), `done`/`uncertain` final, a non-repeatable operation enters as an intent | enforced | `Tool` fragment (keyed `record`, declared edges); `tool_records`, `declared_contracts` |
-| SEL4 effect class | one class per Tool, fixed | enforced | `EFFECT` (class-level), or `configured`: the executor's initialization parameter `effect` (MCP), refused by the descriptor's schema unless a class, written by no rule; `tool_records` refuses a change and checks intents by it |
+| SEL4 T0, SEL-3 | record retention: an entry changes only `intent → done`; a `done` goes with its key's release or its closed channel (T0″), an unsettled entry never; no new entry for a released key or a closed end; the bound rises only by a release read | enforced | `tool-contract/entry-removed`, `intent-removed`, `entry-changed`, `new-entry`, `released-fell`, `released-unread`; `tool_records` |
+| SEL4 T1 | an answer is the recorded result | enforced | `tool-contract/reply` |
+| SEL4 T2 | a result is introduced by the rule of the Tool's class: a non-repeatable one only over an intent of the view | enforced | `tool-contract/result`; that the result is in $\mathcal F_T$ is $H_{\mathcal F_T}$ |
+| SEL4 T3 | `uncertain` only for an intent of the view | enforced | `tool-contract/uncertain` |
+| SEL4 effect class | one class per Tool, fixed | enforced | `EFFECT`, or `configured`: the executor's initialization parameter `effect` (MCP), written by no rule; `tool_records` |
 | SEL-4 | call correspondence | enforced | its hypotheses (C1)–(C3) are SEL3 and T0–T3 above |
-| SEL5.2, SEL-14 | registry admin authority; registry-side ends | enforced | admin ops refused unless through `admins` (`Server` intake); `forwards_outstanding` invariant; AdminInitial in `table_granted` |
-| SEL5.3, SEL-11 | resolution (a)–(e): bounded forwarding, local refusal, attenuation with provenance, nearest binding | trusted implementation assumption | `registry.py` `query`/`forward`; `test_registry.py`, `test_core_construction.py` |
-| SEL5.4, SEL-12 | member record grounding and soundness | enforced (under `EnvKept`: a member that ended and returned its environment end to the registry is outside SEL-12's hypotheses until the registry reads its `leave`, (m2)) | `member_records`, `registered_members` |
-| SEL5.5, SEL-13 | member migration | trusted implementation assumption | `registry.py` `offer`/`give`/`send_consent`/`detach`; construction tests |
-| SEL5.6, SEL-A | acyclicity (optional) | enforced on this configuration | `acyclic` |
-| SEL6, SEL-9 | configured provisioning: `Ok`, linked initialization, handover, one child per request | enforced (`Ok`, linkage); trusted (once per request) | `entelia_core.policy` refuses at intake (fail-closed schema); keyed `work`; `test_provisioning.py` |
-| SEL7.2, SEL-1 | Session Provider: TableGranted (strict, from the recorded decision), AdminInitial, `Δ_T`, scoped ends, `SP` keeps nothing | enforced, as listed in §1.2 | `table_granted` |
-| SEL7.2 | `U` a member of `R` | enforced | `U` is spawned with `R` as its environment and sends its member notice; `table_granted`, `registered_members` |
-| SEL7.2 | a failed construction records the ends it leaves | enforced | `sessions[sid].left`; `table_granted` |
+| SEL5.2, SEL-14 | registry admin authority: an admin end only by a `grantAdmin` read in that commit through an admin end; `members` answers the view's record | enforced | `registry/admin`, `registry/members`; AdminInitial in `table_granted` |
+| SEL5.3, SEL-11 | resolution (a)–(e): an answer is the entry's or the upstream's, read in that commit; one forward per request, with a fresh key and a smaller budget, recorded until answered; `not_found` only for a name not in the table | enforced | `registry/resolve`, `forward`, `forward-record`, `forward-key`, `chain` |
+| SEL5.4, SEL-12 | member record and notices | enforced (a member that ended and returned its environment end is outside SEL-12's hypotheses until the registry reads its `leave`, (m2)) | `registry/member`, `registry/notice`; `member_records`, `registered_members` |
+| SEL5.5, SEL-13 | member migration: offer, consent, detach with the transfer, attach | enforced | `registry/offer`, `consent`, `detach`, `moved`, `member` |
+| SEL5.6, SEL-A | acyclicity (optional) | enforced | `acyclic` |
+| SEL6, SEL-9 | configured provisioning: `Ok`, linked initialization, handover | enforced | `entelia_core.policy` refuses at intake (fail-closed schema); `test_provisioning.py` |
+| SEL6 | one child per request | enforced | the provider's keyed `work` and record, at every commit |
+| SEL7.2, SEL-1 | Session Provider: TableGranted (strict, from the recorded decision), AdminInitial, `Δ_T`, scoped ends, `SP` keeps nothing; `U` a member of `R`; a failed construction records the ends it leaves | enforced | `table_granted` (§1.2), `registered_members` |
 | SEL7.2 (C3.7) | the decision `A(u, c, Λ)` still holds at the spawn | external hypothesis | the decision is taken once, at intake, and recorded; that the policy did not withdraw it meanwhile is the policy's |
-| SEL7.3 I0–I4, SEL-15, SEL-16, SEL-2 for `U` | keyed ingress, delegations, at most one dispatch, dispatch grounded in acceptance; a conversation opened only by its admitted `open`, each relayed `message`/`stop`/`close` one call to that conversation's Agent | enforced | `ingress` |
-| SEL7.3 | VerifiedAuth: the assertion verified before admission | trusted implementation assumption | the assertion is never committed (by design), so no checker can see it; `session.admitted`; negative end-to-end tests |
+| SEL7.3 I0–I2, I4, SEL-16, SEL-2 for `U` | keyed ingress by `(session, seq)`: retirement only by a recorded acknowledgement, at most one dispatch, grounded in acceptance; the principal fixed, delegations granted | enforced | `ingress`, with each deployment's input evidence |
+| SEL7.3 I3 | routes from bindings: an end `U` uses for a task is the answer to its own keyed call; a conversation's end is that of `U`'s spawn | enforced | `session/binding`, with `caller` |
+| SEL-15 | delivery conditional on a read | enforced | `session_flows` |
+| SEL7.3 egress | a recorded result is the answer to its request's own dispatch, read in that commit, and never changes | enforced | `session/result`, `session/result-kept`; `ingress` (no result for a retired number) |
+| SEL7.3 egress, responses | a `respond` request's result is the `Resolved` or `NotAdmitted` that names it, read on its question's ι after its one dispatch; any other answer is one of `U`'s own, marked `own`, for every operation (`ResultsGrounded`) | enforced | `interaction/result`, `respond`, `responder`, `message`, `withdrawn`; the mapping of `U`'s entry to Formal's record and result: `user-api.md` §3 |
+| SEL7.3 `Visible` | a user reads of a session only what is recorded, and only as its principal or the request's own user; a resolution, only as an observer of its question | enforced | a read is no commit, so no history shows it: `test_egress.py` compares the gateway's answers with the Lean relation for every user and item, a response to a question that excludes the principal included |
+| SEL7.3 | VerifiedAuth: the assertion verified before admission | trusted implementation assumption | the assertion is never committed (by design), so no checker can see it; negative end-to-end tests |
 | SEL7.3 | dispatch target checked by its initialization contract | enforced | the session refuses a target whose descriptor refuses the parameters (`bad_target`); `_declared_init` |
-| SEL8, SEL-7 | descriptions and listing | enforced (descriptions at creation); trusted (listing) | `table_granted`; `registry.py` `list` |
-| SEL9, SEL-17 | Auth answers sound for the call's arguments | external hypothesis `H_auth` | — |
-| SEL9 | credential mediation: no secret in committed data | external hypothesis `H_cred`; tested | the vault; the end-to-end test searches the store and journal for every secret |
-| SEL10, SEL-18 | User Interaction: pending across activations, responder authorized, a duplicate gets the recorded resolution | enforced (record); trusted (responder) | Tool record and keyed `prompts`; `ingress` for `respond` requests; S5-F tests |
-| SEL11 W0–W3, SEL-6 | Workspace scopes: entries kept, narrowing only, committed results within scope | trusted implementation assumption (W0–W3); enforced per session (scope prefixes) | `workspace.py`; `confinement` checks every scope reachable from a session is under the principal's prefix |
-| SEL-6, SEL-8 (actual effects) | operations and credentials within scope | external hypotheses `H_scope`, `H_W`, `H_K`, `H_S` | backends |
-| SEL12 | attachment and Sandbox | external hypotheses `H_K`, `H_S`; H_NR (§2) | — |
-| SEL13 A1–A3, SEL-5, SEL-10 | Agent work state and resumption from committed state | enforced (keyed graphs, write scopes, the base-graph projection and seven invariants at every rule, [`agent.md`](../spec/agent.md) §6); trusted (`F_A` correspondence) | `declared_contracts`; `test_agent.py`, `test_agent_recovery.py`, `test_conversations.py` |
+| SEL8, SEL-7 | listing sound and complete for the table and the descriptions (D1) | enforced | `registry/list`; descriptions at creation: `table_granted` |
+| SEL9 | an Auth's bindings: made by a `session` or `derive` it read, never changed; a credential only to a principal the policy allows, for a resource the end is for, and a reference, never a secret | enforced | `auth/initial`, `binding`, `credential` |
+| SEL9, SEL-17 | the backend's answers are sound for the call's arguments | external hypothesis | $H_{\mathrm{auth}}$ |
+| SEL9 | credential mediation: no secret in committed data | external hypothesis | $H_{\mathrm{cred}}$; tested: the end-to-end teardown searches the store and journal for every secret |
+| SEL10, SEL-18 | User Interaction: ι allocated with the intent and naming one call for ever (`IdentityAllocated`, `IdentityInjective`), kept with its entry (`KeptWithEntry`), a response admitted only through ι from a user the question admits (`ResponseAdmitted`), a result told only once recorded (`Announced`), one resolution observed (`Observed`), the entry gone only by T0 | enforced | `interaction/identity`, `admitted`, `announced`, `mirror`, `service`, `reclaim`; `tool-contract`, `tool_records` (a mutation for every tag: `test_interaction_lifecycle.py` I-11) |
+| SEL11 W0, SEL-6 | a scope is kept unchanged until its channel is closed; a new one only for the end its narrowing made in that commit | enforced | `workspace/W0/*` |
+| SEL11 W1, SEL-6 | narrowing only | enforced | `workspace/W1` |
+| SEL11 W2 | a committed result only for an operation within the end's scope; a refusal tells nothing of what is outside | enforced | `workspace/W2`, `workspace/W2/told`; `confinement` (a session's scopes under its principal's prefix) |
+| SEL11 W3, SEL-8 | a credential of exactly the end's scope | enforced | `workspace/W3` |
+| SEL-6, SEL-8 (actual effects) | operations and credentials within scope in the outside world | external hypothesis | $H_{\mathrm{scope}}$, $H_W$, $H_K$, $H_S$: backends |
+| SEL12 | the Sandbox is bound once, to an end it was given, with an identity of its own; a command runs only with the credential its attachment was answered, in a directory within it | enforced | `sandbox/bound`, `credential`, `attached` |
+| SEL12 (actual attachment) | the runtime honours the credential | external hypothesis | $H_K$, $H_S$; $H_{\mathrm{NR}}$ (§2) |
+| SEL13 A1, SEL-5, SEL-10 | the transcript advances only by what the commit read (a message, the Model's answer, a call's answer) and otherwise stutters | enforced | `agent/A1/*`; keyed graphs, write scopes and invariants at every rule ([`agent.md`](../spec/agent.md) §6) |
+| SEL13 A1 | the harness's own choices (what it calls, when it ends a turn for a limit) are $F_A$'s | trusted implementation assumption | `test_agent.py`, `test_agent_recovery.py`, `test_conversations.py` |
+| SEL13 A2 | a task's answer is the output of the turn that this commit ends | enforced | `agent/A2`, `agent/A1/answer` |
+| SEL13 A3 | the Agent's caller discipline | enforced | `caller` (every executor) |
 | SEL14 Pu1 | the pure Agent takes no external input | enforced | `std.agent` declares no input rule (`takes_input` is false) |
-| SEL14, SEL-19 | purity on the journal; attribution to services | external hypotheses `H_pure`, `H_svc` | — |
-| SEL15, SEL-20 | description soundness for ok-results; MCP adapter | external hypotheses `H_ops`, `H_MCP` | — |
-| SEL19, SEL-21 | conditional capability flow | enforced on this configuration | `session_flows`: from each session's own creation (two sessions of one principal are two segments), `K` and `H` as SEL19 defines them, step by step over the journal; the premises (initial ends in `H`, no transfer of a `K`-end outside `H`) and the conclusion after every commit; `confinement` |
+| SEL14, SEL-19 | purity on the journal; attribution to services | external hypothesis | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
+| SEL15 | a Tool's record and status follow its declared operations and edges | enforced | `declared_contracts` |
+| SEL15, SEL-20 | a Worker performs no undeclared operation; the MCP adapter | external hypothesis | $H_{\mathrm{ops}}$, $H_{\mathrm{MCP}}$ |
+| SEL19, SEL-21 | conditional capability flow | enforced | `session_flows`: from each session's own creation (two sessions of one principal are two segments), `K` and `H` as SEL19 defines them, step by step over the journal; the premises and the conclusion after every commit; `confinement` |
 | SEL1 `H_if` | Worker interfaces change no logical state outside a commit, give users no activation control, bypass no authorization | trusted implementation assumption | `entelia_std.runtime`; the SDK Worker |
+
+### 1.0 The contract checkers, and why their silence means something
+
+`checks.all_checks` runs `contracts.checked` on every deployment history: the retained states and the
+journal's realized steps, commit by commit (`commits.py`: the view, the final state, what was read,
+written, transferred, allocated and closed). Each module (`tools`, `callers`, `workspace`, `registry`,
+`auth`, `sandbox`, `agent`, `session`) states how it reads the implementation's data as Formal's
+relation, and uses nothing else of the implementation.
+
+- **Each rule fails on what it forbids.** `tests/test_contract_mutations.py` takes a history that a real
+  deployment committed (`tests/histories`), makes one forbidden change, asserts that the history
+  changed and that exactly the named rule reports it: 89 mutations, at least one for each of the
+  57 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
+  case names both.
+- **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
+  full suite (60 histories, 12,044 commits):
+
+| Contract | Situations met (number of them) |
+|---|---|
+| `tool-contract` | entry introduced 1,302; ok reply 1,241; result introduced (idempotent) 888; result removed, key released 594; keys released 319; result introduced (read) 215; result removed, end closed 205; intent completed 193; result introduced (nonrepeatable) 193; bound dropped, end closed 130; uncertain reply 4; intent kept, end closed 4; result introduced (undeclared) 1 |
+| `caller` | call written 2,311; reply matched 2,307; ok reply written 2,215; release written 405 |
+| `workspace` | W0 entry kept 6,644; W2 operation 506; W0 entry new 157; W1 narrowing 157; initial scope 54; W3 attachment 42; W0 entry removed 36; W2 operation refused by scope 5 |
+| `registry` | resolved locally 235; member notice written 110; member added by its notice 110; listing 63; admin end added 58; member removed 38; forward 15; forward answered 15; not found 12; resolved upstream 10; listing with a filter 4; members listed 4; offer 2; consent 2; moved 2; member end transferred 2; member attached 2; commit with several forwards 2 |
+| `auth` | binding new 103; binding removed 34; credential 25 |
+| `sandbox` | bound 51; invocation attached 42; command result 38 |
+| `agent` | stuttering 1,697; advancing 1,053; assistant event 124; result event 122; user event 77; answer event 76; task answered 76; ending commit 35; turn ended 2; summary 2; turn ended by the Model 1 |
+| `session` | result from its dispatch 113; end bound 101; conversation bound 25; result removed with its entry 6; answered without a dispatch 3 |
+
+With `ENTELIA_SITUATIONS=<file>` each checked history appends its counts there; with
+`ENTELIA_HISTORIES=<dir>` each is saved, and its replay compared with the Engine's own snapshots
+(`saved.py`). That is how `tests/histories` is made again.
+
+**Met in no history so far.** A forward given up because its requester is gone: allowed by
+`registry/forward-record`, so no violation is missed by it.
+
+**Not claimed.** T2 for a Tool of another package that has its class only in its code (`undeclared`
+above: the acme examples, which read): its other rules are checked. A package whose class the checker
+must know states it in its executor's `effect`.
+
+**What the history cannot show.** Which of an end's closing and a record's removal came first inside one
+commit; a refusal's reason, except that it must not tell of what lies outside a scope; anything said
+to a reader of committed data (`Visible`, tested at the gateway).
 
 ### 1.1 Two levels of graph checking
 
@@ -195,11 +255,7 @@ The Agent also stops a task after `MAX_TOOL_CALLS` (32) tool calls, so no Model 
 
 ## 4. Outstanding
 
-None open. Closed in this pass:
+No property of §1 is outstanding.
 
-- MCP's effect class was fixed at `deduplicated`, a claim of `H_F_T` that a server not honouring
-  idempotency keys breaks. It is now the MCP executor's initialization parameter `effect`,
-  `nonrepeatable` unless the definition (`mcp_effect`) names a weaker class for a server known to
-  support it.
-- The Agent re-asked an `uncertain` non-repeatable call under a new key, against decision 1. It
-  now declines and reports it.
+Formal 0.1.2 gives no contract for reclaiming a released key's unsettled `intent`: it is kept until an
+operator resolves it (contract-table.md §6, SEL-04).
