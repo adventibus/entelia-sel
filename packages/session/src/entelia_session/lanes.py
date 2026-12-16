@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from entelia_std import runtime
 
@@ -139,17 +139,18 @@ def lane_close(s: Any, u: str, lane_id: Any) -> bool:
     return True
 
 
-def release(s: Any, u: str, lane_id: Any, below: Any, busy: set) -> bool:
+def release(s: Any, u: str, lane_id: Any, below: Any, busy: set, settled: Callable[[dict], bool]) -> bool:
     """R4: ``low := below``, ``by := u``; the lane's entries and conflict marks under ``below`` go.
-    Only if every entry of the lane under ``below`` was ``done`` in the commit's view and no
-    outstanding call of ``U`` names one of them (``busy``: the seqs calls name)."""
+    Only if every entry of the lane under ``below`` was ``settled`` in the commit's view (I0 lets an
+    acknowledgement retire any entry; ``U`` takes one only for entries nothing more will happen to)
+    and no outstanding call of ``U`` names one of them (``busy``: the seqs calls name)."""
     lane = viewed_lane(s, lane_id)
     if lane is None or not may_manage(s, u, lane):
         return False
     if not isinstance(below, int) or isinstance(below, bool) or not lane["low"] < below <= lane["to"]:
         return False
     covered = [k for k, r in s.requests.items() if r.get("lane") == lane_id and r["seq"] < below]
-    if any(s.requests[k]["status"] != "done" or is_fresh(s, seq_mark(s.requests[k]["seq"])) or k in busy
+    if any(not settled(s.requests[k]) or is_fresh(s, seq_mark(s.requests[k]["seq"])) or k in busy
            for k in covered):
         return False
     lane.update(low=below, by=u)

@@ -260,8 +260,9 @@ until then.
 
 ## 5. Tool [F: SEL4, SEL15]
 
-`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`, never removed
-(T0); replies only from the record (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
+`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`. An
+`intent` or `uncertain` entry is never removed; a `done` one goes once its key is released and
+nothing queued still tells its result (T0, `Announced`); replies only from the record (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
 `EFFECT`, the most demanding of its operations', and every invocation runs under it. `OPS` names each
 operation `invoke` (an invocation of `F_T`) or `local` (a change of the service's own state that
 invokes nothing — narrowing, binding, asking a person — served by the subclass). Classes [I, D8]:
@@ -353,15 +354,15 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
   the derived ends as its `tools`; its reply makes it `done`. A target type takes `env` and `tools`
   and answers `task`.
 - **Prompts:** a `prompt` read through an end from `UI` is recorded with its channel ι. Its
-  external identity is ι's name (`alloc.x.n.i`), never reused, restores included (CEM G3). A
-  `respond` names it. A prompt is `pending` or `resolved` (with `answer` and `by`). A response to a
-  pending prompt resolves it, is sent through ι with its responder, and is answered with the
-  resolution; a response to a resolved prompt from an allowed responder (admitted for `respond`:
-  the principal or a delegate whose scope covers it, `A`) is answered with the recorded resolution
-  and changes nothing; a name not in the record (dropped by a restore) is `refused:
-  unknown_prompt`. A request not admitted is not committed (only counted), so anyone else learns
-  nothing. Observers (`Obs` ⊇ `A`: the same principals, through the gateway) see each prompt's
-  status and, once resolved, its resolution.
+  external identity is ι's name (`alloc.x.n.i`), never reused, restores included (CEM G3). `U`'s
+  prompts mirror the service: `pending`, `resolved` (with the `answer` and `by` the service told), or
+  `withdrawn`. A `respond` names a prompt. If `U`'s policy and the question admit its user, it is
+  `accepted`; the first one to a pending prompt is `dispatched` as one `Respond` on ι, and is `done`
+  only when a reply naming it is read. Every other one keeps its status and has no result; what it
+  sees of the question is an `observation`. A name not in the record (dropped by a restore) is
+  `refused: unknown_prompt`. A prompt and its resolution are shown only to users `U`'s policy
+  allows and the question lets observe it. The mapping of every operation's statuses to Formal's
+  record and result: [`user-api.md`](user-api.md) §3, "Request records".
 - **Exposure:** the Worker hosting `U` binds `session.<id>` with the exposure credential under `U`'s
   current right (§1.1). `U` is exposed and never rests (K4).
 
@@ -374,10 +375,14 @@ the vault, outside committed data. The MCP adapter's Worker resolves ι, outside
 
 ## 9. User Interaction [F: SEL10]
 
-`ask(question)` records `intent` with identity ι, a channel made by `dup` across the service's end
-toward `U` in that commit, and writes `prompt` on ι. A `respond` read through ι resolves the
-pending intent once (`done`, `{"answer", "by"}`, reply to the asker); responses through any other
-end, or for a resolved ι, change nothing. The delegated path is `U`'s: the response it sends was
+`ask(question, responders?, observers?)` records `intent` with identity ι, a channel made by `dup` across the service's end
+toward `U` in that commit, and writes `prompt` on ι. A `respond` read through ι,
+naming ι, by a user the recorded question admits, resolves the pending intent once (`done`,
+`{"answer", "by"}`, reply to the asker, `Resolved` on ι). Any other response changes nothing: for a
+resolved ι it is told the resolution if its user is admitted; from a user the question excludes it
+is answered `NotAdmitted`; through any other end, or naming another channel, it is counted as stray.
+A question nobody answers is ended by an answer or with the service
+([`user-api.md`](user-api.md) §3). The delegated path is `U`'s: the response it sends was
 committed by `U` under BoundAuthorized (§7.2).
 
 ## 10. Workspace, attachment, Sandbox [F: SEL11, SEL12]
@@ -463,8 +468,9 @@ oracle), end-to-end scenarios ([`milestone-2.md`](../plans/milestone-2.md)), and
 
 | Checker | What it checks | Not checked (why) |
 |---|---|---|
-| `tool_records` | T0–T2: entries never removed, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
-| `ingress` | I0–I2, I4 on `U`'s record: entries never removed, request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
+| `tool_records` | T0–T2: only a `done` entry of a released key is removed, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
+| `ingress` | I0–I2, I4 on `U`'s record: an entry is removed only by a release of its lane, once settled; request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
+| `interaction` | SEL10 and SEL7.3 `ResultsGrounded`, `Announced`, `Observed`, through `U`'s mirror and the Interaction service ([`proposals/interaction-lifecycle.md`](proposals/interaction-lifecycle.md) §6) | who the gateway shows a prompt to (`Visible`): no commit records it; tested at the gateway |
 | `table_granted` | `TableGranted`: `R`'s names are exactly those `u₀` is allowed; each entry an end `R` owns leading to a service of that name, `ui` to the session's own | — |
 | `member_records` | SEL-12: every recorded member has the registry as its parent | — |
 | `acyclic` | SEL-A (optional): no parent cycle | — |
@@ -484,9 +490,7 @@ refuse an operation it does not offer):
   (a task's target is always a new Agent under `R`);
 - Auth `authenticate`, `authorize`, `validateDelegation`, `resolveAuthorization`,
   `refreshCredential` (the session's Auth end is bound at creation);
-- described-Tool schemas (SEL15 description soundness): descriptions are free-form maps;
-- User Interaction `responders`/`observers` arguments: the responder set is the session's
-  principal and its delegates, the observers the same.
+- described-Tool schemas (SEL15 description soundness): descriptions are free-form maps.
 
 ## 17. Constructions [I; production.md A1–A2]
 
@@ -512,7 +516,7 @@ type's descriptor (sdk.md §7.5).
 | Provider `std.provider` | `work[(end, key)]`: `ABSENT → accepted → ABSENT` | `take_prov` (Ok at intake) | `repeat`, `provision` | — | rests | the policy (`policies`) is configuration |
 | Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `keys_answered_once` (reads `pending`, `results`; `INIT = (ends)`) | released (K4) | the operator's alias credential |
 | Session Provider `std.sessions` | `sessions[sid]`: `ABSENT → pending \| denied`, `pending → asking → created \| failed` | `take_input` (external; `A(u,c,Λ)` recorded), `end_came`, `bound`, `call_failed`, `late_reply` | `ask`, `bind`, `create_session` | `pending_exactly_in_progress` (declared; no descriptor: `configured`) | released | assertion verification (VerifiedAuth), the policy |
-| User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
+| User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved \| withdrawn → ABSENT` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
 | Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |
 | Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `bind`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
 | Model `std.model` | Tool `read` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | the target resolved by the Worker, no fallback |

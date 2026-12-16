@@ -91,6 +91,19 @@ def recorded(s: Any, job: dict) -> dict | None:
     return next((e for e in s.record if e["via"] == job["via"] and e["key"] == job["key"]), None)
 
 
+def untold(s: Any, e: dict) -> bool:
+    """A message telling ``e``'s result is still queued: its reply, or a notice on its ``iota``
+    (User Interaction). It is written only while the result is recorded (``Announced``), so ``e``
+    stays until then. T0 says what may be removed, not when."""
+    return any(a["via"] == e["via"] and a["key"] == e["key"] for a in s.answers) \
+        or e.get("iota") is not None and any(n["iota"] == e["iota"] for n in getattr(s, "notices", ()))
+
+
+def removable(s: Any, e: dict) -> bool:
+    """T0′: ``done``, its key released, and told."""
+    return e["st"] == "done" and released(s, e["via"], e["key"]) and not untold(s, e)
+
+
 def call_of(e: dict) -> dict:
     return {"via": e["via"], "key": e["key"], "req": e["req"]}
 
@@ -156,15 +169,20 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                     for j in c.state.work))
         def take_release(self, c: Any, m: P.Release) -> None:
             """T0′: ``low`` rises to ``max(low, b)`` for this end only, and the ``done`` entries
-            below it go. An ``intent`` or ``uncertain`` entry stays (T0: a release ends no
+            below it go, each once nothing that tells it is queued (``drop_released``). An ``intent`` or ``uncertain`` entry stays (T0: a release ends no
             responsibility for an unsettled invocation); a call with its key is answered
             ``released`` and starts nothing. Read only once no call of this end below ``b`` is
             still being served."""
             s, via = c.state, P.ref(c.via)
             b = max(low_of(s, via), m.below)
             s.low = [[v, x] for v, x in s.low if v != via] + [[via, b]]
-            s.record = [e for e in s.record
-                        if not (e["via"] == via and e["st"] == "done" and released(s, via, e["key"]))]
+            s.record = [e for e in s.record if not (e["via"] == via and removable(s, e))]
+
+        @transition(moves={"record": [("done", ABSENT)]}, when=lambda g: any(removable(g.state, e) for e in g.state.record))
+        def drop_released(self, tx: Any) -> None:
+            """The results released before they could go: told only after the release was read, or
+            recorded after it."""
+            tx.state.record = [e for e in tx.state.record if not removable(tx.state, e)]
 
         @handle(P.Call, moves={"work": [(ABSENT, "ready"), (ABSENT, "accepted")]},
                 when=lambda c, m: P.is_call(m) and m.req["op"] in known and not released(c.state, P.ref(c.via), m.key)

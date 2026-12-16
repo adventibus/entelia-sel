@@ -68,12 +68,14 @@ def test_session_task_with_every_service(deployment):
     resolved = {"ok": {"answer": "yes", "by": "alice"}}
     assert d.done(ALICE, sid, "r1")["result"] == resolved
 
-    # SEL10: the prompt is resolved once; a responder in A answering again gets the recorded
-    # resolution and changes nothing; observers see its status and resolution
+    # SEL10: the prompt is resolved once; a responder in A answering again changes nothing: never
+    # dispatched, it has no result, and observes the recorded resolution; so do the observers
     pid = prompts[0]["prompt"]
     again = d.respond(ALICE, sid, pid, "r2", "no")
     assert again[0] == 202, again
-    assert d.done(ALICE, sid, "r2")["result"] == resolved
+    late = d.observed(ALICE, sid, "r2")
+    assert late["status"] == "accepted" and "result" not in late, late
+    assert late["observation"] == {"status": "already_resolved", "resolution": resolved["ok"]}, late
     [seen] = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
     assert seen["status"] == "resolved" and seen["answer"] == "yes" and seen["by"] == "alice", seen
 
