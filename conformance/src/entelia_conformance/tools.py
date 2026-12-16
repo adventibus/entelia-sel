@@ -29,6 +29,8 @@ def is_tool(type_: str | None, x: Any) -> bool:
 
 
 def effect_class(type_: str, x: dict) -> str | None:
+    """The Tool's one class; ``None`` for another package's Tool that has it only in its code. T2
+    claims nothing of that one's results, and ``met`` counts them apart (``undeclared``)."""
     return x.get("effect") or CLASS.get(type_)
 
 
@@ -120,7 +122,7 @@ class ToolContract(Contract):
                 self.fail("new-entry", c, f"an entry for {e} {k} with no such call read")
         cls = effect_class(c.type, c.view)
         for e, k, q, _ in introduced(c):
-            self.met[f"result introduced ({cls})"] += 1
+            self.met[f"result introduced ({cls or 'undeclared'})"] += 1
             if cls == "nonrepeatable" and r0.get((e, k)) != ("intent", q):
                 self.fail("result", c, f"a non-repeatable {q.get('op')!r} of {e} {k} done with no intent in the view")
         for (e, _), v in r1.items():

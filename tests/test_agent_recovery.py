@@ -31,9 +31,10 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
         purpose = {"infer": "reasoning.infer", "tool": "tool.invoke"}[what]
         return any(c["purpose"] == purpose for _, t, x, _ in d.states() if t == "std.agent" for c in x.get("calls", []))
 
-    def sandbox_done() -> int:
-        return sum(e["st"] == "done" for _, t, x, _ in d.states() if t == "std.sandbox"
-                   for e in x["record"] if e["req"]["op"] == "run")
+    def sandbox_done() -> set[str]:
+        """The runs recorded done, by end and key (an ended Agent's go with its channels, T0″)."""
+        return {json.dumps([e["via"], e["key"]]) for _, t, x, _ in d.states() if t == "std.sandbox"
+                for e in x["record"] if e["st"] == "done" and e["req"]["op"] == "run"}
 
     def submit(key: str) -> None:
         status, body = d.post(ALICE, sid, key, {"text": TASK})
@@ -82,7 +83,7 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
     until(lambda: lines(sandbox_log) == runs + 1 and waiting("tool"), what="the run held")
     d.kill_worker("agent-3")
     hold.unlink()
-    until(lambda: sandbox_done() == done + 1, what="the Sandbox answered")
+    until(lambda: len(sandbox_done() - done) == 1, what="the Sandbox answered")
     assert waiting("tool")  # the answer is on its channel, unread
     d.start_worker("agent-4", "agent")
     assert "lines: 3" in finished("t3")
