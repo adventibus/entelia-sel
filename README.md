@@ -65,6 +65,15 @@ manifest and descriptors) into `<out>/catalog`. A Worker of an environment runs
 
 A Worker pool: `entelia-worker --packages entelia/agent,entelia/model <engine-url> <token-file> [config.json] [worker-id]`.
 
+Package lifecycle after the build: the platform tool `entelia-packages` (`tools/packages`, installed
+by `scripts/dev-setup.sh`; `entelia-packages --help`). It switches a package's version through a
+committed `prepared → fencing → activating → active` lifecycle, one Engine Worker credential per
+locked version (Engine E-10); withdraws and allows provisioning (the committed policy of every
+managed Provider, acknowledged); uninstalls (hosting ends, nothing is deleted; `unhostable` lists
+what waits); purges artifacts inside a quiesced boundary only; and reconciles after a restore
+(`restore-reconcile`) or a disaster recovery (`recover`). `check-lock` is the restore check.
+Design: `docs/spec/proposals/package-switch.md`.
+
 ## Status
 
 Milestone 2: M2-A (packages, type-aware acquire, Worker pools) and M2-B (configurator, system

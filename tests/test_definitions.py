@@ -23,5 +23,5 @@ def test_notes_are_diagnostics_not_refusals():
     p = plan()
     p[-1]["req"]["init"]["target"]["type"] = "acme.nothing"  # perhaps installed on another machine
     assert D.diagnose(p) == ["type acme.nothing is not known here (installed elsewhere?)"]
-    p = [s for s in plan() if s["req"]["type"] != "std.model"]  # the model comes from elsewhere
+    p = [s for s in plan() if s["req"].get("type") != "std.model"]  # the model comes from elsewhere
     assert any(n.startswith("model/v1, required by std.agent") for n in D.diagnose(p))
