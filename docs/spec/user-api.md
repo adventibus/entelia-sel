@@ -77,7 +77,7 @@ workspace, `<home>/conversations/<session>/<c>/transcript/<seq>-<digest>.json`. 
 conversation id `U` gave (`open`'s answer, or a `task`'s `conversation`): the name of the Agent's
 spawn channel, never reused, so a restore never writes over an older transcript (`agent.md`; a hash chain,
 `entelia_agent.harness.transcript` reads it back). The user reads it with `file` (`list`, `read`).
-`U`'s settled request records are not a history: T0′ may drop them.
+`U`'s settled request records are not a history: a release drops them (SEL7.3 I0).
 
 **Settings.** `<home>/settings.json` in the principal's workspace, written with `file`. When `U`
 dispatches a task or opens a conversation, it reads the file through its workspace end. It keeps

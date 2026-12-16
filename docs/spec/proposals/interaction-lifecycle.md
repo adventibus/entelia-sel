@@ -88,7 +88,9 @@ pending ──(Resolved read on ι)──▶ resolved(u, r) ──┐
   service (no reply of its own: a keyed "withdraw" call would make a `done` result that resolves
   no identity, against SEL10 `ResultFromIdentity`). The service, once nothing is unread on ι,
   returns its end of ι to `U` (`xfer ι ι`) and answers the ask `uncertain` (T3); the intent stays
-  (T0). The Agent withdraws the asks of a stopped turn and of its closing (I-13).
+  (T0), recorded `uncertain`. The Agent withdraws the asks of a stopped turn and of its closing (I-13).
+- An asker whose own end came back (C6.5) without a `Withdraw` is gone as well: the same, with no
+  answer, which nobody could read. Its channel is then closed, with its told results (T0″).
 - A `pending` prompt becomes `withdrawn` when `U` holds **both** ends of ι (the service ended and
   returned its end, C6.5) **and nothing is unread on either end**.
 - A `Resolved` already written is therefore read first, and resolves the prompt instead (A3).
