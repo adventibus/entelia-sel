@@ -1,8 +1,9 @@
 # Production contract table (F-03)
 
-**Pinned to:** `entelia-formal` `v0.1.2` (`a2ff65c`, released 2026-12-16): `spec/sel.md` and
-`lean/Entelia/SEL/`. Moved from `6ff47db` on 2026-12-16: between the two, the Lean changes only two
-doc comments (`Witness/UserExecutor.lean`, `Runs/Routing.lean`), so no row changes. Directive F.7 G0, item F-03.
+**Pinned to:** `entelia-formal` `v0.1.2` (`1912d7b`, final release of 2026-12-16): `spec/sel.md` and
+`lean/Entelia/SEL/`. Moved on 2026-12-16 from the preliminary release `a2ff65c`, which
+`1912d7b` replaces: the SEL10, SEL11, SEL-6 and SEL-18 contracts change, so those two rows do; every
+other contract of this table is unchanged. Directive F.7 G0, item F-03.
 Written 2026-12-16. Update this table when the pin moves, and only then.
 
 ## How to read the table
@@ -69,8 +70,8 @@ The table covers every SEL statement and contract. Contracts outside production 
 |---|---|---|---|---|---|
 | SEL8 listing, SEL-7 | `Describing.ListingContract`, `TableAgrees` | Core registry | `registry.py` | none | gap |
 | SEL9 Auth answers, SEL-17 | `Auth.Sound`, `ToolWitness.authorized_sound` | Auth package | `packages/auth/...` | none | gap; T0 at the Tool base is **SEL-01** |
-| SEL10 User Interaction, SEL-18 | `UserInteractionService`, `IdentityAllocated`, `IdentityInjective`, `IdentityKept`, `ResponseAdmitted`, `delegated_response_grounding` | Interaction package, U (`respond`) | `packages/interaction/...`, `user.py` (`respond`) | none | gap; T0 is **SEL-01**; the `respond` identity is **SEL-02**; the lifecycle is SEL-03 (G3) |
-| SEL11 Workspace W0–W3, SEL-6, SEL-8 | `Workspace.ScopeRecordKept`, `NarrowingIntroduced`, `OperationsWithinScope`, `scope_attenuation` | Workspace package | `packages/workspace/...` | none | gap; T0 is **SEL-01** |
+| SEL10 User Interaction, SEL-18 | `UserInteractionService`, `IdentityAllocated`, `IdentityInjective`, `KeptWithEntry`, `ResponseAdmitted`, `interaction_correctness`, `delegated_response_grounding`, `delegated_response_authorized`, `observed_resolution` | Interaction package, U (`respond`) | `packages/interaction/...`, `user.py` (`respond`) | none | gap; T0 is **SEL-01**; the `respond` identity is **SEL-02**; the lifecycle is SEL-03 (G3), **not yet checked against the final contracts**: the identity and responder go with the released entry, no separate status |
+| SEL11 Workspace W0–W3, SEL-6, SEL-8 | `Workspace.ScopeRecordKept`, `NarrowingIntroduced`, `OperationsWithinScope`, `scope_attenuation` | Workspace package | `packages/workspace/...` | none | gap; T0 is **SEL-01**; W0 now lets a scope go once its channel is closed and sets none for a channel closed earlier, **not yet checked** |
 | SEL12 Sandbox and attachment | SEL4 with the SEL12 clauses | Sandbox package | `packages/sandbox/...` | none | gap; T0 is **SEL-01** |
 | SEL15 description soundness, SEL-20 | `Operations.Sound` | every Tool | `scripts/descriptors.py` | `declared_contracts` | ok |
 
