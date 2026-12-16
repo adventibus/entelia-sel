@@ -23,6 +23,16 @@ def compactable(s: Any) -> bool:
     return crowded(s) and harness.cut(s) > 0 and s.compact_failed != turn_seq(s)
 
 
+def overfull(s: Any) -> bool:
+    """The window twice over its limit: nothing more is held until archiving and compaction free it."""
+    return harness.window(s) > 2 * limits(s)["context_chars"]
+
+
+def freeing(s: Any) -> bool:
+    """What frees the window is on its way: an archive or a summary asked for, or about to be."""
+    return any(e["arch"] in ("new", "sent") for e in s.events) or bool(outstanding(s, "ctx.summarize")) or compactable(s)
+
+
 class Context(Fragment):
     writes = ("events", "summary", "summary_through", "archived_through", "compact_failed", "archive_head", *CALLS)
 

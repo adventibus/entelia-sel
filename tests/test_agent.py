@@ -204,7 +204,7 @@ def test_initialization_is_a_graph_and_discovery_builds_the_catalog():
     [write] = [st for st in sim.commits[0].steps if type(st).__name__ == "Write"]  # the first commit: one write
     assert write.ep == ENV and P.Member.from_bytes(next(iter(dict(write.value.items())))) == P.Member()
     assert phase(sim.s) == "Idle" and not any(n == "model" and r["op"] == "infer" for n, r in sim.sent)
-    assert ("workspace", {"op": "read", "path": "/u/skills/review/SKILL.md"}) in sim.sent
+    assert ("workspace", {"op": "read", "path": "/u/skills/review/SKILL.md", "length": 4096}) in sim.sent
     assert sim.s.skill_index == [{"name": "review", "description": "How to review a change.",
                                   "path": "/u/skills/review/SKILL.md"}]
     assert sorted(harness.catalog(sim.s)) == ["mcp__word_stats", "sandbox__poll", "sandbox__run", "sandbox__start",

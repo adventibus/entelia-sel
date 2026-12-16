@@ -60,6 +60,7 @@ from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, Fragment, Keyed, handle, transition
 
+from . import bounds
 from . import protocol as P
 from . import runtime
 from .base import Standard, StdState, job_id
@@ -282,7 +283,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                         raise  # a defect, perhaps: tried again a bounded number of times
                     out = P.refused("program_error")
                 runtime.succeeded(key)
-                done(tx, call_of(job), out)
+                done(tx, call_of(job), bounds.fit(out, self.answer_bytes(job["req"]), ran=class_of(tx) != "read"))
 
         if nonrepeatable:
             @transition(moves={"work": [("ready", ABSENT)], "record": [(ABSENT, "intent")]},
@@ -316,6 +317,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 except runtime.InvocationFailed:  # it started: its effect is unknown, never repeated
                     e["st"] = "uncertain"
                     return answer(tx, job, P.UNCERTAIN)
+                out = bounds.fit(out, self.answer_bytes(e["req"]), ran=True)
                 if P.outcome(out) == "uncertain":  # it ran and cannot tell its effect: no result (T3)
                     e["st"] = "uncertain"
                 else:

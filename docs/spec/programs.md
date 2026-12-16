@@ -544,3 +544,38 @@ forwards answered in any order, repeat and conflict); `test_session_construction
 only its session, a late reply settled, the ingress record); `test_tool_construction.py`
 (Interaction's prompt graph, Workspace scopes narrow only, conflict, a replaced Worker never
 invoking an earlier intent); `test_sandbox_calls.py`; `test_agent_moves.py`.
+
+## 18. The size of a commit [I; request-identity.md R9]
+
+The Engine refuses a commit above `max_request_bytes` (16 MiB by default, and at most). A commit
+restates data: the state once for each message read, about three times for each written, four times for
+an executor made; everything unread on an endpoint for each message read from it; all in base64. An
+executor whose state outgrew that could never commit again, so every standard program keeps within
+shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a deployment sets:
+
+| Bound | Default | Holds |
+|---|---|---|
+| `state()` | 2.7 MiB | a state, with the room reserved for the answers it waits for |
+| `message()` | 1.5 MiB | one message |
+| `content()` | 1.1 MiB | a file's content in one request or answer |
+| `result()` | 255 KiB | any other answer of a service |
+| `answer()` | 113 KiB | an Agent's answer to its session |
+| `prompt()` | 34 KiB | a question |
+
+| Program | What keeps it within them |
+|---|---|
+| every one (`Standard`) | its schedule takes into a commit only the messages and transitions that fit, at least one; a call with no room for its answer stays unread until there is; results are released at 8 keys or 4 KiB; an answer above `result()` is refused, or cut if the operation took effect |
+| `std.session` | R9: admission with reserved room, contents held once |
+| `std.workspace` | a read or list above `content()` is refused with the size; ranged reads |
+| `std.model` | an answer above `result()` is refused `result_too_large` |
+| `std.mcp` | a tool's result above `result()` is cut: `{truncated, bytes}` |
+| `std.sandbox` | output tails of 8 KiB; each list of files names at most 200, then how many more |
+| `std.ui` | a question above `prompt()` is refused `too_long`; notices are written a commit's worth at a time |
+| `std.agent` | its limits have ceilings (agent.md §2); nothing new is asked while its state is above half of `state()`; a tool result is kept up to `answer()`; its answer is cut to half of `answer()`, with `truncated: {chars, kept}`, and is whole in the transcript |
+
+A value outside the codec's data model (a fraction, a lone surrogate) can never be committed either: a
+service's answer with one is refused `result_not_representable`, or cut to text if it took effect.
+
+Checked by `conformance` (`bounds`: `commit`, `state`, `reserved`, `content`, `result`) on every
+history, and by `test_commit_bounds.py` and `test_session_bounds.py`, which give each program more than
+it can hold and measure each commit.

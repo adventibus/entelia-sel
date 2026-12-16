@@ -338,7 +338,7 @@ def _gateway(submitted: list, lanes: dict | None = None, requests: dict | None =
     """A gateway whose policy admits alice for every operation used here, and nobody else: the 400 and
     409 answers below come from the rule under test, not from Allow."""
     from entelia_session import gateway as gw
-    scopes = {"alice": {f"session:{op}" for op in ["task", "reserve", "release", "lane_close", *[c.split(":")[1] for c in CONTROL]]}}
+    scopes = {"alice": {f"session:{op}" for op in ["task", "file", "reserve", "release", "lane_close", *[c.split(":")[1] for c in CONTROL]]}}
     g = object.__new__(gw.Gateway)
     g.cfg = cfg or {}
     g.session_state = lambda sid, principal: ({"generation": 0}, {"principal": "alice", "requests": requests or {}, "conflicts": [],
@@ -388,6 +388,37 @@ def test_the_gateway_answers_quota_at_the_work_limit_and_lets_control_and_the_fi
     assert status == 429 and len(submitted) == 1
     status, _ = g.post_request("alice", "cccccccc", {"op": "end", "lane": CTRL, "seq": 1026, "generation": 0})
     assert status == 202 and submitted[-1]["op"] == "end"  # the first end passes whatever the counts
+
+
+def test_the_gateway_answers_what_no_commit_could_hold_before_accepting_it():
+    """R9, from the committed state: a request too large ``413``, one outside the data model ``400``,
+    one with no room beside what the session holds ``429``; a retry of one recorded needs no room."""
+    from entelia_session.gateway import HELD
+    from entelia_std import bounds
+    submitted: list = []
+    g = _gateway(submitted, ALICES)
+    ask = {"op": "file", "lane": LANE, "seq": 5, "generation": 0, "action": "write", "path": "/f"}
+    status, body = g.post_request("alice", "cccccccc", {**ask, "text": "x" * (bounds.content({}) + 1)})
+    assert (status, body) == (413, {"error": "too_large", "max_bytes": bounds.content({})}) and submitted == []
+    for value in (0.5, "\ud800"):
+        assert g.post_request("alice", "cccccccc", {**ask, "text": value})[0] == 400 and submitted == []
+    held = {"principal": "alice", "requests": {"6": {"op": "task", "lane": LANE, "status": "done", "out": {"ok": {}}}}, "conflicts": [],
+            "delegations": [], "lanes": ALICES, "next_seq": 1024, HELD: bounds.state({}) - bounds.state({}) // 8 - (100 << 10)}
+    g.session_state = lambda sid, principal: ({"generation": 0}, held)
+    assert g.post_request("alice", "cccccccc", {**ask, "text": "x" * (200 << 10)}) == (429, {"error": "quota"}) and submitted == []
+    assert g.post_request("alice", "cccccccc", {**ask, "text": "x" * (50 << 10)})[0] == 202
+    assert g.post_request("alice", "cccccccc", {**ask, "seq": 6, "text": "x" * (200 << 10)})[0] == 202
+    low = _gateway(submitted, ALICES, cfg={"max_request_bytes": 1 << 20})  # a deployment with a smaller Engine limit
+    assert low.post_request("alice", "cccccccc", {**ask, "text": "x" * (200 << 10)})[0] == 413
+
+
+def test_a_refusal_for_room_is_told_by_the_requests_status():
+    lanes = {LANE: {**ALICES[LANE], "full": "5"}}  # the bits of 0 and 2; 0 is released since
+    g = _gateway([], lanes)
+    told = lambda seq: {k: v for k, v in g.get_request("alice", "cccccccc", LANE, str(seq))[1].items() if k != "generation"}  # noqa: E731
+    assert told(0) == {"status": "retired"} and told(5) == {"status": "unknown"}
+    lanes[LANE].update({"low": 0})
+    assert told(2) == {"status": "refused", "reason": "quota"}
 
 
 def test_the_gateway_answers_a_delegate_without_the_scope_forbidden_before_any_lane():

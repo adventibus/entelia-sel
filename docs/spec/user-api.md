@@ -60,16 +60,20 @@ is a User executor of that session and principal before using it (§3).
 | `GET /v1/sessions/{id}/lanes`, `PUT …/lanes/{lane}`, `POST …/lanes/{lane}/close` | the caller's lanes: number ranges reserved for one client (below) |
 | `POST /v1/sessions/{id}/requests` `{lane, seq, generation, op, key?, …}` → `202 {seq}` | submits `{op, lane, seq, key?, assertion, …}` to `session.<id>`, fenced by `generation`; a request is identified by its `seq` (I2); `key` is the client's own label, compared by nothing |
 | — the requests `U` takes ([`agent.md`](agent.md) §8) | `task {text}` (the default op: a one-shot conversation), `open` → `{conversation}`, `message {conversation, text}`, `stop {conversation}`, `close {conversation}`, `refresh {conversation}`, `end`, `respond`, `delegate`, `file {action, path, …}`; each answered in the request's result |
-| `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, own?, observation?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal). `result` and `observation` are two things: see "Request records" below |
+| `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|refused|retired|unknown, result?, own?, reason?, observation?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal). `result` and `observation` are two things: see "Request records" below |
 | `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts the authenticated user may observe (below), from `U`'s mirror: `pending`, `resolved` with the service's resolution, or `withdrawn` |
 | `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane: `accepted`, `dispatched` (its `Respond` written on ι), then `done` with the service's reply to it: the resolution `{answer, by}`. A response that was not dispatched gets no result; once the prompt is settled it shows an `observation`. `done` at once, as `U`'s own answer, with `refused("not_authorized")` from a user `U`'s policy does not allow, `refused("not_responder")` from a user the question excludes, `refused("unknown_prompt")` for a prompt `U` does not hold |
 
 **Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
-encoding?, text?, data?, exclusive?}` is the session principal's own (not delegable). `U` sends
+encoding?, text?, data?, exclusive?, offset?, length?}` is the session principal's own (not delegable). `U` sends
 exactly that call to the Workspace through its own scoped end of the session's workspace service, so
 the Workspace answers within the principal's scope (`out_of_scope` otherwise). With `encoding:
 base64`, `data` carries any bytes. The answer is committed in the request's record (as every answer
-is), so text or data is bounded to 1 MiB characters per request. The contract checks verify that a
+is), so both are bounded: one request carries at most 1.1 MiB, within a body of 1 MiB (`413
+too_large`), and so does one answer. A `read` of a larger file is refused, `too_large: <size> bytes,
+at most <n> in one read: read it in parts with offset and length`. With `offset` or `length` (bytes) a
+`read` answers that part, `{text | data, size, next}`: the file's size, and the `offset` of the next
+part (text is cut between characters). A `list` above the bound is refused `too_large`. The contract checks verify that a
 dispatched `file` request is one call, the admitted one, through that end.
 
 **History.** A conversation's history is the transcript its Agent archives in the principal's own
@@ -114,7 +118,14 @@ revision 5: the contract in full, with every answer code).
   well as the operations it allows. Allow grants them as `session:reserve`, `session:release` and
   `session:lane_close`.
 - Session limits (`session_limits` in the deployment configuration) bound lanes, entries and bytes;
-  work stops below them, so control, release and `lane_close` always have room.
+  work stops below them, so control, release and `lane_close` always have room. The bytes follow from
+  the Engine's limit for one commit: a session holds about 2.7 MiB, with the room reserved for
+  answers not there yet. **A client releases what it has read, and sends large files one after another.**
+- A refusal for room is always told. `POST` answers `429 {error: "quota"}` when the committed state
+  already shows it (nothing was submitted). After a `202`, the status of the request becomes
+  `{status: "refused", reason: "quota"}`: nothing was done. Either way, the same `seq` may be sent
+  again once something was released, and a lane is released past it like past a number never used. A
+  request too large for any session is answered `413 {error: "too_large", max_bytes}`.
 - Every mutating call carries the `generation` the client read; the Engine refuses the input if a
   restore has changed it (E-09). After a generation change, `unknown` and `retired` are unknown
   outcomes, never "not executed".
@@ -145,10 +156,10 @@ revision 2, approved 2026-12-16):
   resolution the service committed is always delivered first: it is never shown `withdrawn`.
 - A settled prompt (`resolved` or `withdrawn`) stays listed while a response naming it is
   unreleased, and among the last `session_limits.settled_prompts` settled prompts of the session
-  (default 64); then it is dropped and its channel closed. A pending prompt is never dropped.
+  (default 64; fewer if they are large, always the last one); then it is dropped and its channel closed. A pending prompt is never dropped.
 
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
-`done` means an answer was committed by `U` (`own: true`: its own, no reply to a dispatch); `retired` means the `seq` was released; `unknown` means
+`done` means an answer was committed by `U` (`own: true`: its own, no reply to a dispatch); `refused` means `U` had no room for it and did nothing; `retired` means the `seq` was released; `unknown` means
 nothing is committed for the `seq` in that lane (yet, or after a restore). No status promises that a reply will come (no liveness). Every status is
 "as of the generation and journal length returned".
 
@@ -159,7 +170,7 @@ read (`ResultsGrounded`). `U`'s entry maps to it so:
 
 | `U`'s entry | `record` | `result` | `retired`, `acknowledged` |
 |---|---|---|---|
-| none, `seq ≥ low` (never taken, or the input refused before it was recorded: unauthorized, misplaced, over a limit) | — | — | no |
+| none, `seq ≥ low` (never taken, or the input refused before it was recorded: unauthorized, misplaced, over a limit; the last is shown `refused`) | — | — | no |
 | `accepted`, `deriving`, `ready`, `reading` | `accepted(m)` | — | no |
 | `dispatched` | `dispatched(m, route)` | — | no |
 | `done` without `own` | `dispatched(m, route)` | `out` | no |
@@ -168,18 +179,20 @@ read (`ResultsGrounded`). `U`'s entry maps to it so:
 | removed, `seq < low` (`retired`) | — | — | yes, by the `release` input whose `low` covers it (lane field `by`) |
 
 `U`'s own answers are the executor's refusal, or the outcome of something `U` did itself. They are
-never a task result: the request was dispatched to nobody, and stays so.
+never a task result: the request was dispatched to nobody, and stays so (but for `result_too_large`,
+where the operation may have taken effect).
 
 | `op` | dispatched as | result | `U`'s own answers (`own: true`) |
 |---|---|---|---|
 | `task` | the call to the Agent made for it | the Agent's reply | `bad_request`, `bad_target` |
 | `open` | — (`U` makes the Agent itself) | — | `ok {conversation}`, `bad_target` |
 | `message`, `stop`, `close`, `refresh` | the call to the conversation's Agent | the Agent's reply | `unknown_conversation`, `closed`; `message`: `bad_request`; `stop`: `already_stopped` |
-| `file` | the call to the session's Workspace | the Workspace's reply | `bad_request`, `no_files` |
+| `file` | the call to the session's Workspace | the Workspace's reply | `bad_request`, `no_files`, `quota` (a read whose answer has no room) |
 | `respond` | `Respond` on ι | `Resolved`, or `NotAdmitted` (`refused`), naming it | `unknown_prompt`, `not_authorized`, `not_responder` |
 | `delegate` | — | — | `ok`, `denied`, `bad_request` |
 | `end` | — | — | `ok {cleanup_required?}`, `bad_request` |
 | any other | — | — | `bad_request` |
+| any of them | — | — | `too_large`, `bad_request`: refused before anything of it was kept; `result_too_large`: it was dispatched and answered, and the answer was above its room (R9) |
 
 `release`, `reserve` and `lane_close` are not requests: they have no `seq` and no entry. A `release`
 retires only entries that are settled: `done`, or a `respond` with an `observation`. Formal's I0

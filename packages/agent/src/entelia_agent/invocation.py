@@ -75,6 +75,8 @@ def sendable(g: Any) -> str | None:
     s = g.state
     if sum(v["st"] == "sent" for v in s.invocations.values()) >= limits(s)["parallel_calls"]:
         return None
+    if not harness.roomy(g) and any(e["arch"] in ("new", "sent") for e in s.events):
+        return None  # what is being archived is kept shorter then
     return first_inv(g, lambda v: v["st"] == "pending" and held(g, v["service"]) is not None
                      and (not v["mcp"] or v["service"] in s.creds or held(g, "auth") is None))
 

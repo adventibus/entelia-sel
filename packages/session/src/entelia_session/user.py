@@ -31,7 +31,7 @@ from entelia import (
     transition,
 )
 from entelia.initialization import InitError
-from entelia_std import authz, runtime
+from entelia_std import authz, bounds, runtime
 from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
 from entelia_std.fragments import Caller, Environment, Invalid, Server
@@ -78,6 +78,35 @@ def own(out: dict) -> dict:
     return {"status": "done", "out": out, "own": True}
 
 
+def brief(value: Any) -> Any:
+    """What is kept of a request once it is dispatched: its fields, each long text replaced by its
+    length and digest. The text itself is in the outstanding call, and nowhere once it is answered."""
+    if isinstance(value, dict):
+        return {k: brief(v) for k, v in value.items()}
+    if isinstance(value, str) and len(value) > 256:
+        return {"sha256": hashlib.sha256(value.encode()).hexdigest(), "chars": len(value)}
+    return value
+
+
+def most(op: Any, cfg: dict | None = None) -> int:
+    """R9: the bytes one request may carry (``cfg``: the gateway's configuration)."""
+    texts = bounds.result(cfg)
+    return {"file": bounds.content(cfg), "task": texts, "message": texts}.get(op, bounds.prompt(cfg) // 2)
+
+
+def answer_most(r: dict) -> int:
+    """The bytes the answer to a dispatched request may have: what is reserved for it."""
+    return L.reserved({**r, "status": "dispatched"})
+
+
+def answer_of(r: dict, out: dict) -> dict:
+    """The entry's fields once its dispatch is answered. An answer above its room is not kept: ``U``
+    says so itself."""
+    if bounds.size(out) > answer_most(r):
+        return own(P.refused("result_too_large"))
+    return {"status": "done", "out": out}
+
+
 SETTLED_PROMPTS = 64  # R5: the settled prompts kept for the prompt list (``session_limits.settled_prompts``)
 
 
@@ -86,6 +115,28 @@ def settled_prompts() -> int:
     prompt's settled status is always committed before the prompt is dropped."""
     given = (runtime.config().get("session_limits") or {}).get("settled_prompts", SETTLED_PROMPTS)
     return max(int(given), 1)
+
+
+def kept_from(s: Any) -> int:
+    """R5: the settling number of the oldest settled prompt kept: the last ``settled_prompts`` of
+    them, and no more than half the bytes headroom holds, but always the last one."""
+    last = sorted((p for p in s.prompts if p["status"] != "pending"), key=lambda p: -p["settled"])[:settled_prompts()]
+    left = L.limits()["bytes_headroom"] // 2
+    oldest = s.settled + 1
+    for n, p in enumerate(last):
+        left -= bounds.size(p)
+        if n and left < 0:
+            break
+        oldest = p["settled"]
+    return oldest
+
+
+def prompt_fits(c: Any, m: Any) -> bool:
+    """A question is taken when there is room for it (beyond what work may use; at the session's end
+    beyond what questions may): until then it stays unread on its own channel, and is shown later."""
+    lim, s = L.limits(), c.state
+    free = lim["bytes"] - lim["bytes_headroom"] // (4 if s.ending else 2)
+    return bounds.held(c.view) + L.outstanding(s.requests) + bounds.size(m.to_value()) + L.ENTRY <= free
 
 
 def allowed_responders(s: Any) -> list[str]:
@@ -167,9 +218,9 @@ def withdrawable(g: Any) -> dict | None:
 def droppable(g: Any) -> dict | None:
     """R5: a settled prompt no unreleased response names, outside the last ``settled_prompts``,
     whose ι ``U`` can close (both ends, nothing unread) or give back (its own end only)."""
-    s, keep = g.state, settled_prompts()
+    s, oldest = g.state, kept_from(g.state)
     for p in s.prompts:
-        if p["status"] == "pending" or p["settled"] > s.settled - keep:
+        if p["status"] == "pending" or p["settled"] >= oldest:
             continue
         pid = prompt_id(p["iota"])
         if any(r["op"] == "respond" and r.get("prompt") == pid for r in s.requests.values()):
@@ -243,20 +294,35 @@ STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
 AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
 FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
-FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive")
-FILE_MAX = 1 << 20  # characters of text or base64 data a ``file`` request may carry (it is committed)
+FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive", "offset", "length")
 
 
 def file_request(value: dict) -> dict | None:
     """A ``file`` request's call to the Workspace (``action`` and its fields), or None if malformed.
-    The Workspace checks the path against the session's scope; this only bounds the size."""
+    The Workspace checks the path against the session's scope."""
     action = value.get("action")
     if action not in FILE_ACTIONS or not isinstance(value.get("path"), str):
         return None
-    req = {"op": action, **{k: value[k] for k in FILE_FIELDS if k in value}}
-    if any(isinstance(req.get(k), str) and len(req[k]) > FILE_MAX for k in ("text", "data")):
-        return None
-    return req
+    return {"op": action, **{k: value[k] for k in FILE_FIELDS if k in value}}
+
+
+READS = ("read", "list")  # the file actions whose answer can be large
+
+
+def room_to_read(g: Any) -> bool:
+    lim, s = L.limits(), g.state
+    return bounds.held(g.view) + L.outstanding(s.requests) + bounds.content() <= lim["bytes"] - lim["bytes_headroom"]
+
+
+def file_due(g: Any) -> str | None:
+    """The first ``file`` request, to dispatch or refuse now. A read waits while there is no room for
+    its answer and another read is still to be answered; with none, it is refused (``quota``)."""
+    s = g.state
+    k = first(g, "accepted", "file")
+    if k is None or s.requests[k]["file"]["op"] not in READS or room_to_read(g):
+        return k
+    waits = any(r["op"] == "file" and r["status"] == "dispatched" and r["file"]["op"] in READS for r in s.requests.values())
+    return None if waits else k
 
 
 SETTINGS_MAX = 4096  # characters of a user's settings file
@@ -276,7 +342,7 @@ def user_settings(target: dict, out: Any) -> dict:
         return {}
     allowed = target.get("overrides") or {}
     return {k: v for k, v in doc.items() if k in allowed and isinstance(v, JSON_TYPES.get(allowed[k].get("type"), ()))
-            and not (allowed[k].get("type") in ("integer", "number") and isinstance(v, bool))} \
+            and not (allowed[k].get("type") in ("integer", "number") and isinstance(v, bool)) and bounds.representable(v)} \
         if isinstance(doc, dict) else {}
 
 
@@ -340,7 +406,7 @@ class UserSession(Standard):
                 s.refused += 1
             return
         seq, lane, key = value.get("seq"), value.get("lane"), value.get("key")
-        if u is None or (key is not None and not (isinstance(key, str) and P.is_key(key))) \
+        if u is None or (key is not None and not (isinstance(key, str) and P.is_key(key) and bounds.representable(key))) \
                 or not L.placed(s, u, lane, seq, op):
             s.refused += 1  # unsequenced, outside the requester's lane, or not BoundAuthorized (R3, R6)
             return
@@ -357,9 +423,17 @@ class UserSession(Standard):
             return
         entry = {"op": op, "by": u, "digest": d, "out": None, "seq": seq, "lane": lane,
                  **({"key": key} if key is not None else {})}
-        first_end = op == "end" and not s.ending
-        if not L.room(s, op, entry, first_end):
-            s.refused += 1  # R9: nothing accepted is touched
+        asked = {k: v for k, v in value.items() if k != "assertion"}
+        kept = bounds.representable(asked) and bounds.size(asked) <= most(op)
+        if not (op == "end" and not s.ending) \
+                and not L.room(s.requests, bounds.held(c.view), asked if kept else {"op": op, "action": "stat"}):
+            s.refused += 1  # R9: nothing accepted is touched; the lane tells the number was refused
+            L.mark(s.lanes[lane], seq, True)
+            return
+        L.mark(s.lanes[lane], seq, False)
+        if not kept:  # none of it is kept: a value no commit can hold, or one too large
+            s.requests[k] = {**entry, **own(P.refused("too_large" if bounds.representable(asked) else "bad_request"))}
+            s.fresh.append(L.seq_mark(seq))
             return
         self.intake(s, k, value, u, entry, retry if cleanup else [])
         if settled_for_release(s.prompts, s.requests[k]):  # in this commit: not so in its view (R4)
@@ -437,7 +511,7 @@ class UserSession(Standard):
             if L.finished(ln):
                 ln["over"] = True
 
-    @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts),
+    @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts) and prompt_fits(c, m),
             moves={"prompts": [(ABSENT, "pending")]})
     def take_prompt(self, c: Any, m: P.Prompt) -> None:
         """R7: two separate restrictions, both recorded now. ``allowed``: U's own policy, the
@@ -494,7 +568,8 @@ class UserSession(Standard):
     @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("task"))
     def task_done(self, c: Any, m: P.Reply) -> None:
         call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="done", out=m.out)
+        r = c.state.requests[call["request"]]
+        r.update(answer_of(r, m.out))
 
     @transition(moves={"requests": [("accepted", "dispatched")]}, when=lambda g: dispatchable(g) is not None)
     def dispatch_response(self, tx: Any) -> None:
@@ -526,24 +601,29 @@ class UserSession(Standard):
             tx.xfer(e, e)
 
     @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")]},
-                when=lambda g: first(g, "accepted", "file") is not None)
+                when=lambda g: file_due(g) is not None)
     def file(self, tx: Any) -> None:
         """A file of the session's workspace scope: the call goes through the session's own scoped
         end, so the Workspace answers within the principal's scope only."""
         s = tx.state
-        key = first(tx, "accepted", "file")
+        key = file_due(tx)
         r = s.requests[key]
         name = file_store(s)
         if name is None or not tx.owns(s.scoped[name]):
             r.update(own(P.refused("no_files")))
             return
+        if r["file"]["op"] in READS and not room_to_read(tx):
+            r.update(own(P.refused("quota")))  # R9: its answer has no room until something is released
+            return
         r["status"] = "dispatched"
-        Caller.send(tx, s.scoped[name], r["file"], "file", request=key)  # kept: what was asked
+        Caller.send(tx, s.scoped[name], r["file"], "file", request=key)
+        r["file"] = brief(r["file"])  # kept: what was asked
 
     @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("file"))
     def file_answered(self, c: Any, m: P.Reply) -> None:
         call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="done", out=m.out)
+        r = c.state.requests[call["request"]]
+        r.update(answer_of(r, m.out))
 
     @transition(moves={"requests": [("accepted", "deriving"), ("accepted", "ready")]},
                 when=lambda g: g.owns(g.state.r) and first(g, "accepted", *STARTS) is not None)
@@ -552,10 +632,24 @@ class UserSession(Standard):
         W1: made by the service; the session keeps its own)."""
         key = first(tx, "accepted", *STARTS)
         r = tx.state.requests[key]
-        held = {n: e for n, e in tx.state.scoped.items() if tx.owns(e)}
-        r.update(status="ready" if not held else "deriving", ends={}, asked=len(held))
-        for name, e in held.items():
-            Caller.send(tx, e, {"op": "derive"}, "derive", request=key, derive=name)
+        held = [n for n, e in tx.state.scoped.items() if tx.owns(e)]
+        r.update(status="ready" if not held else "deriving", ends={}, asked=len(held), todo=held)
+        self.ask_derive(tx, key, r)
+
+    @transition(when=lambda g: first_where(g.state.requests, lambda r: r.get("todo")) is not None)
+    def derive_more(self, tx: Any) -> None:
+        """The services one commit had no room to ask."""
+        key = first_where(tx.state.requests, lambda r: r.get("todo"))
+        self.ask_derive(tx, key, tx.state.requests[key])
+
+    @staticmethod
+    def ask_derive(tx: Any, key: str, r: dict) -> None:
+        now = bounds.batch(tx.view, [L.ENTRY] * len(r["todo"])) if r["todo"] else 0
+        for name in r["todo"][:now]:
+            Caller.send(tx, tx.state.scoped[name], {"op": "derive"}, "derive", request=key, derive=name)
+        r["todo"] = r["todo"][now:]
+        if not r["todo"]:
+            del r["todo"]
 
     @transition(moves={"requests": [("ready", "reading")]},
                 when=lambda g: settings_path(g.state.target) is not None
@@ -571,7 +665,7 @@ class UserSession(Standard):
             r["settings"] = {}
             return
         r["status"] = "reading"
-        Caller.send(tx, s.scoped[name], {"op": "read", "path": settings_path(s.target)}, "settings", request=key)
+        Caller.send(tx, s.scoped[name], {"op": "read", "path": settings_path(s.target), "length": 4 * SETTINGS_MAX}, "settings", request=key)
 
     @handle(P.Reply, moves={"requests": [("reading", "ready")]}, when=Caller.replies("settings"))
     def settings_read(self, c: Any, m: P.Reply) -> None:
@@ -622,6 +716,7 @@ class UserSession(Standard):
             return
         r.update(status="dispatched", conversation=conv)
         Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
+        r["text"] = brief(r["text"])
 
     @staticmethod
     def agent_init(s: Any, conversation: str, op: str) -> dict:
@@ -654,13 +749,15 @@ class UserSession(Standard):
         r["status"] = "dispatched"
         Caller.send(tx, end, {"op": r["op"], **({"text": r["text"]} if r["op"] == "message" else {})}, "conv",
                     request=key)
+        if r["op"] == "message":
+            r["text"] = brief(r["text"])
 
     @handle(P.Reply, moves={"requests": [("dispatched", "done")], "conversations": [("closing", "closed")]},
             when=Caller.replies("conv"))
     def conv_answered(self, c: Any, m: P.Reply) -> None:
         s, call = c.state, Caller.take(c, m)
         r = s.requests[call["request"]]
-        r.update(status="done", out=m.out)
+        r.update(answer_of(r, m.out))
         if r["op"] == "close":
             s.conversations[r["conversation"]]["status"] = "closed"
 
@@ -700,7 +797,7 @@ class UserSession(Standard):
         call = Caller.take(c, m)
         outcome = P.outcome(m.out)
         c.state.closers[call["closer"]].update(st={"ok": "settled", "uncertain": "uncertain"}.get(outcome, "refused"),
-                                               out=m.out, retry=outcome == "refused")
+                                               out=bounds.fit(m.out, 4 * bounds.SMALL, ran=True), retry=outcome == "refused")
 
     @transition(moves={"requests": [("accepted", "done")]},
                 when=lambda g: first(g, "accepted", "end") is not None

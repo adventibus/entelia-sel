@@ -175,7 +175,7 @@ class Relay(Fragment):
     """What SEL5.2 and SEL5.3 tie to the commit of a read, all of it in one transition, before any
     other rule of the registry."""
 
-    writes = ("work", "admins", "record", "ctr", "calls", "released")
+    writes = ("work", "admins", "record", "ctr", "calls", "released", "owed")
 
     @transition(moves={"work": [("asked", "forwarded"), ("answered", ABSENT), ("granting", ABSENT)]},
                 when=lambda g: any(j["status"] in NOW for j in g.state.work))

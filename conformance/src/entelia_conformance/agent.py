@@ -25,6 +25,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from entelia import codec
+
+from .checks import ANSWER
 from .commits import Commit, Contract, end, ok, outcome
 
 TASKS = ("message", "task")
@@ -44,6 +47,16 @@ class Ends:
 
     def __contains__(self, text: Any) -> bool:
         return isinstance(text, str) if self.texts is None else text in self.texts
+
+
+def output(out: dict, said: list) -> str | None:
+    """The output an answer states: its text; or, if it says it is cut, the whole one it is the
+    beginning of. Only an output above half of an Agent's bound may be cut (programs.md §18)."""
+    text, cut = out.get("text"), out.get("truncated")
+    if cut is None:
+        return text
+    return next((t for t in said if isinstance(text, str) and t.startswith(text) and len(codec.encode(t)) > ANSWER // 2
+                 and cut == {"chars": len(t), "kept": len(text)}), None)
 
 
 class AgentContract(Contract):
@@ -159,8 +172,9 @@ class AgentContract(Contract):
             if m["p"] != "reply" or m["req"].get("op") not in TASKS or outcome(m["out"]) != "ok":
                 continue
             self.met["task answered"] += 1
-            turn, text = x0.get("turn"), ok(m["out"]).get("text")
+            turn = x0.get("turn")
             said = [ev["text"] for ev in x1.get("events") or [] if ev["seq"] >= x0.get("next_seq", 0) and ev["kind"] == "answer"]
+            text = output(ok(m["out"]), said)
             if active.get((e, m["key"])) != m["req"]:
                 self.fail("A2", c, f"reply({m['key']}) through {e}, not to the message of the turn")
             elif x1.get("turn") == turn or said != [text] or text not in self.ends(x0, answered):

@@ -12,6 +12,7 @@ import json
 import re
 from typing import Any
 
+from entelia_std import bounds
 from entelia_std import protocol as P
 
 LIMITS = {
@@ -73,10 +74,27 @@ def call_question(tool: str, inp: Any) -> str:
 APPROVED = ("yes", "y", "ok", "approve", "approved", "allow")
 
 
+def ceilings() -> dict:
+    """The most a limit can be set to: beyond it the Agent's state, or the answers it waits for at
+    once, could outgrow a commit (``entelia_std.bounds``)."""
+    return {"parallel_calls": 5, "context_chars": 2 * bounds.result(), "request_chars": 2 * bounds.result(),
+            "output_chars": bounds.result(), "result_chars": bounds.answer(), "summary_chars": bounds.answer(), "skills_chars": bounds.answer(),
+            "skills_indexed": 256, "message_chars": bounds.result() // 4, "uncertain": 256, "subagents": 5,
+            "turn_tool_calls": 256}
+
+
 def limits(s: Any) -> dict:
-    """The Agent's limits: the defaults, with its own (an initialization parameter) over them."""
-    own = s.limits if isinstance(s.limits, dict) else {}
-    return {k: own[k] if isinstance(own.get(k), int) and own[k] >= 0 else v for k, v in LIMITS.items()}
+    """The Agent's limits: the defaults, with its own (an initialization parameter, which a user's
+    settings may overlay) over them, each up to its ceiling."""
+    own, most = s.limits if isinstance(s.limits, dict) else {}, ceilings()
+    return {k: min(own[k] if isinstance(own.get(k), int) and own[k] >= 0 else v, most.get(k, 1000000))
+            for k, v in LIMITS.items()}
+
+
+def roomy(g: Any) -> bool:
+    """The state leaves room for another round: a Model's answer, its calls and their results. Until
+    then nothing new is asked of anyone; archiving, which frees it, goes on."""
+    return bounds.held(g.view) <= bounds.state() // 2
 
 
 def budget(s: Any) -> tuple[int, int]:

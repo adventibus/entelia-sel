@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 
 from .agent import AgentContract
 from .auth import AuthContract
+from .bounds import BoundsContract
 from .callers import CallerDiscipline
 from .checks import Snapshot
 from .commits import commits
@@ -26,7 +27,7 @@ from .workspace import WorkspaceContract
 def checked(h: Sequence[Snapshot], records: Sequence[dict], allow: Callable[[str, str], bool]) -> tuple[list[str], Counter]:
     """``(violations, situations)`` of every contract."""
     contracts = [ToolContract(), CallerDiscipline(), WorkspaceContract(), RegistryContract(), AuthContract(allow),
-                 SandboxContract(), AgentContract(), SessionContract()]
+                 SandboxContract(), AgentContract(), SessionContract(), BoundsContract()]
     for c in commits(h, records):
         for k in contracts:
             k.step(c)

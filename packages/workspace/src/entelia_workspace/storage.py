@@ -134,6 +134,9 @@ class LocalStorage:
             return None
 
     def read_bytes(self, resource: str, prefix: str, path: str) -> bytes | None:
+        return self.read_range(resource, prefix, path, 0, -1)
+
+    def read_range(self, resource: str, prefix: str, path: str, offset: int, length: int) -> bytes | None:
         comps, name = self._split(prefix, path)
         with _Walk() as w:
             d = self._dir(w, resource, comps)
@@ -151,7 +154,8 @@ class LocalStorage:
                 os.close(fd)
                 return None
             with os.fdopen(fd, "rb") as f:
-                return f.read()
+                f.seek(offset)
+                return f.read(length)
 
     def _put(self, resource: str, prefix: str, path: str, data: str | bytes, exclusive: bool) -> bool:
         data = data.encode() if isinstance(data, str) else data

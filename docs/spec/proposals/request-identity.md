@@ -34,7 +34,8 @@ lanes    : lane id → {owner, kind, from, low, to, by, open, over}
                                                  kind: work | control (R9)
                                                  from ≤ low ≤ to; by: who released last
 requests : seq → entry                           every seq lies in [low, to) of a lane
-bytes    : ℕ                                     the bytes of the entries kept (R9)
+                                                 full?: the numbers refused for want of room,
+                                                 a bit set of constant size (R9)
 ```
 
 One definition carries the design:
@@ -152,11 +153,46 @@ ops, scopes (`session:lane_close`, `session:close`), API routes and checker rule
 | work lanes per session, open or closed and not yet dropped | 64 | work reserves |
 | open control lanes per owner; closed ones not yet dropped | 1; 4 | control reserves |
 | entries per session, work and control | 4 096 | all requests; work stops at 4 096 − 256 |
-| entry bytes per session (request and result), work and control | 64 MiB | all requests; work stops at 64 MiB − 1 MiB |
+| bytes of `U`'s state, with the room reserved for answers | 2.7 MiB: what one commit can carry (below) | all requests; work stops one eighth below |
+| what one request carries | `file` 1.1 MiB; `task`, `message` 255 KiB; any other 17 KiB | `U`, and the gateway before it accepts |
 | one request body | 1 MiB | gateway (as today) |
 
-The defaults are provisional (kept on 2026-12-16), to be set by the F.6 measurements. They are
+The counts are provisional (kept on 2026-12-16), to be set by the F.6 measurements. They are
 deployment settings (`session_limits` in the runtime configuration), so that tests use small ones.
+
+**Bytes: every commit `U` needs fits in the Engine's limit** (corrected 2026-12-17). The earlier
+bound, 64 MiB of entries, was above what the Engine takes: it refuses a commit above
+`max_request_bytes` (16 MiB by default, and at most), and a commit carries the whole state several times,
+in base64. A session over it could never commit again. The bound now follows from that limit
+(`entelia_std.bounds`; programs.md §18), and `session_limits.bytes` can only lower it. A deployment that
+lowers the Engine's `server.max_request_bytes` gives its Workers and its gateway the same value as
+`max_request_bytes`.
+
+- **What is counted** is the state as it is committed, plus, for every request not answered yet, the
+  room its answer may need: 113 KiB for `task`, `message` and `refresh`; 1.1 MiB for a `read` or
+  `list` that was dispatched; twice the answer for `respond`; 1 KiB for any other (8 KiB more where a
+  conversation is made). A request is admitted only if it fits with all of them.
+- **A read waits for its room.** A `file` `read` or `list` is dispatched only when its answer has
+  room. It stays `accepted` while another read is still to be answered; with none, the session is full
+  of what was not released, and `U` answers `quota` itself.
+- **A file's content is held once.** Once a request is dispatched, its entry keeps each text of
+  more than 256 characters by its digest and length (`{sha256, chars}`); the text itself is in the
+  outstanding call, and nowhere once it is answered. The conflict rule (R3) needs the digest only.
+- **An answer above its room is not recorded.** `U` answers `result_too_large` itself (`own: true`).
+  The standard services keep their own answers below it.
+- **A question** is taken only while it has room (half of the headroom, then the rest once the
+  session is ending); until then it stays unread on its channel, and is shown later. Settled
+  questions are kept as R5 of interaction-lifecycle.md says, but no more than half the headroom of
+  them, always the last one.
+- **A refusal is visible.** The gateway answers before it accepts: `413 too_large`,
+  `429 quota`, `400 bad_request` for a value no commit can hold (a fraction, a lone surrogate). When
+  only `U` can see it, the status of the request is `{status: "refused", reason: "quota"}`: nothing
+  was done, and the same `seq` may be sent again when there is room, or released like a number never
+  used. A request `U` can never hold is recorded, without its content, as its own answer
+  `too_large` or `bad_request`.
+- **Not bounded by `U`:** what a program of somebody else's writes into its own channel. The Engine
+  restates everything unread on a channel when one message of it is read, so a peer that fills its own
+  channel beyond the limit stops that channel, and only that one.
 
 **Every request is its own request.** A control request (`respond`, `stop`, `close {conversation}`,
 `end`) is a numbered request like any other: its `seq` is its identity, R2–R4 decide retries and
@@ -168,7 +204,7 @@ ever answered as another one.
 
 **No target bypasses a limit.** A control entry counts toward the session's entries and bytes like
 a work entry, whether its target exists or not. What keeps control possible is headroom, not
-exemption: work requests are refused at 256 entries and 1 MiB below the session's limits, so that
+exemption: work requests are refused at 256 entries and an eighth of the bytes below the session's limits, so that
 room is left for control requests only. A control request that names a nonexistent or arbitrary
 target, like any other, can use that room up. Then it is freed by releasing settled entries, and a
 release is never refused for a limit.

@@ -319,6 +319,23 @@ def _local_files(work: Path) -> dict[str, Path]:
     return out
 
 
+LISTED = 200  # the names one list of an answer gives, and its bytes: an answer is committed several times
+LISTED_BYTES = 16 << 10
+
+
+def listed(names: list[str]) -> list[str]:
+    """``names`` as an answer tells them: the first ones, then how many more there are. A name that is
+    not Unicode is told with its bytes replaced (the answer could not be committed otherwise)."""
+    out, size = [], 0
+    for n in names[:LISTED]:
+        n = n.encode(errors="replace").decode()
+        size += len(n.encode())
+        if size > LISTED_BYTES:
+            break
+        out.append(n)
+    return out if len(out) == len(names) else [*out, f"({len(names) - len(out)} more)"]
+
+
 def _load(manifest: Path) -> dict[str, str]:
     return json.loads(manifest.read_text()) if manifest.exists() else {}
 
@@ -390,7 +407,7 @@ def refresh(cfg: dict[str, Any], attached: dict, work: str, manifest: str, max_b
             m[rel] = theirs
         pulled.append(rel)
     _save(man, m)
-    return {"pulled": pulled, "conflicts": conflicts}
+    return {"pulled": listed(pulled), "conflicts": listed(conflicts)}
 
 
 @_guard
@@ -422,5 +439,5 @@ def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) ->
             m[rel] = mine
             written.append(rel)
     _save(man, m)
-    return {"written": written, "deleted": deleted, "conflicts": conflicts,
-            **({"not_deleted": kept} if kept else {})}
+    return {"written": listed(written), "deleted": listed(deleted), "conflicts": listed(conflicts),
+            **({"not_deleted": listed(kept)} if kept else {})}

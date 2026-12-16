@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT, OWN, Endpoint, handle, transition
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.base import Standard
 from entelia_std.fragments import Answers, Invalid, Server, Stoppable
@@ -94,6 +95,9 @@ class UserInteraction(Standard):
     fragments = (Server(set(OPS)), OWN, Tool(None, OPS), ReturnedEnds(("ids", "notices")),
                  Stoppable("parent", ("notices",)), Invalid)
 
+    def answer_bytes(self, req: dict) -> int:
+        return bounds.prompt()
+
     @transition(moves={"work": [("accepted", ABSENT)], "record": [(ABSENT, "intent")]},
                 when=lambda g: first(g, "accepted") is not None)
     def ask(self, tx: Any) -> None:
@@ -104,6 +108,8 @@ class UserInteraction(Standard):
         only = {f: job["req"].get(f) for f in ("responders", "observers")}
         if not isinstance(question, str) or not tx.owns(tx.state.parent) or not all(map(P.is_users, only.values())):
             return Answers.reply(tx, job, P.refused("bad_request"))
+        if bounds.size(job["req"]) > bounds.prompt():
+            return Answers.reply(tx, job, P.refused("too_long"))
         iota = tx.dup(tx.state.parent)
         tx.send(iota, P.Prompt(question, **{f: None if us is None else sorted(set(us)) for f, us in only.items()}))
         tx.state.record.append({**job, "st": "intent", "out": None, "x": None, "iota": P.ref(iota)})
@@ -137,13 +143,14 @@ class UserInteraction(Standard):
     def send_notices(self, tx: Any) -> None:
         """R2: each queued reply written on its ι, once. A resolution is written while its call is
         recorded (``Announced``): the Tool removes no entry a notice still names."""
-        for n in tx.state.notices:
+        now = bounds.batch(tx.view, [bounds.size(n) for n in tx.state.notices])
+        for n in tx.state.notices[:now]:
             iota = P.ep(n["iota"])
             named = {"iota": n["iota"]["chan"], "request": n["request"]}
             if tx.owns(iota):
                 tx.send(iota, P.NotAdmitted(**named, why=n["why"]) if "why" in n
                         else P.Resolved(**named, answer=n["answer"], by=n["by"]))
-        tx.state.notices = []
+        tx.state.notices = tx.state.notices[now:]
 
     @handle(P.Withdraw, when=lambda c, m: any(e["via"] == P.ref(c.via) and e["key"] == m.key for e in c.state.record))
     def take_withdraw(self, c: Any, m: P.Withdraw) -> None:

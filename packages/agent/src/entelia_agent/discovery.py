@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.fragments import Answers, Caller
 
@@ -37,6 +38,9 @@ def wanted(s: Any) -> list[tuple[str, str]]:
             out += [(n, n) for n in harness.child_services(s, x["allow"])]
     asked = {c["keep"] for c in outstanding(s, "lookup")}
     return [(n, k) for n, k in out if k not in s.tools and k not in s.missing and k not in asked]
+
+
+FRONT_MATTER = 4096  # bytes of a SKILL.md read for its front matter
 
 
 class Discovery(Fragment):
@@ -149,7 +153,7 @@ class Discovery(Fragment):
         s, call = c.state, Caller.take(c, m)
         tools = (m.out.get("ok") or {}).get("tools") if P.outcome(m.out) == "ok" else None
         step = s.boot[f"mcp:{call['svc']}"]
-        if isinstance(tools, list):
+        if isinstance(tools, list) and bounds.size(s.mcp) + bounds.size(tools) <= 2 * bounds.result():
             s.mcp[call["svc"]] = tools
             step["st"] = "done"
         else:
@@ -192,7 +196,8 @@ class Discovery(Fragment):
         k = next(k for k, v in s.boot.items() if k.startswith("skill:") and v["st"] == "due")
         s.boot[k]["st"] = "asked"
         name = k[len("skill:"):]
-        Caller.send(tx, held(tx, "workspace"), {"op": "read", "path": f"{s.skills.rstrip('/')}/{name}/SKILL.md"},
+        Caller.send(tx, held(tx, "workspace"), {"op": "read", "path": f"{s.skills.rstrip('/')}/{name}/SKILL.md",
+                                               "length": FRONT_MATTER},
                     "disc.skill", skill=name)
 
     @handle(P.Reply, when=Caller.replies("disc.skill"), moves={"boot": [("asked", "done"), ("asked", "failed")]})
