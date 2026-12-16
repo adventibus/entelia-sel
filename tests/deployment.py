@@ -237,7 +237,7 @@ class Deployment:
             if path.exists() and not (log == "mcp.log" and (self.dir / "mcp-started.log").exists()):
                 executed += [v for line in path.read_text().splitlines() if (v := json.loads(line).get(field_))]
         return checker.ledger(checker.dump(cfg["effect_ledger"]), h, allow, executed,
-                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 1)
+                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 0)  # the first is 0
 
     # ---- the input evidence of request-identity.md §7 -----------------------------------------------
 
