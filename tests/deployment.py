@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
+import retained
 import yaml
 
 HERE = Path(__file__).resolve().parent
@@ -219,6 +220,7 @@ class Deployment:
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
+        retained.keep(retained.reader(self.server)[0], records[:len(h) - 1], policy=POLICY)
         taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
         return checks.all_checks(h, policy.allow, records, taken)  # records past J≤len(h)-1 are never read
 
