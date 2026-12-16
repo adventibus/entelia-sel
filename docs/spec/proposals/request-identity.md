@@ -1,189 +1,232 @@
 # Proposal: one request identity, `(session, seq)` (SEL-02)
 
-**Status:** proposed 2026-12-16, Phase 1 of directive F.7. The canonical identity
-`(SessionIdentity, Sequence)` was approved on 2026-12-16 under six conditions. This document is
-the construction for review, and nothing in it is built yet. It is checked against Formal 0.1.2 at
-`entelia-formal` `306f678` (SEL7.3 I0–I4, SEL-16; `UserExecutor.retired`, `acknowledged`,
-`acknowledges`, `RetireBound`, `retireBound_monotone`). It replaces the identity part of
-[`ingress-record-release.md`](ingress-record-release.md).
+**Status:** revision 2, 2026-12-16, for the user's approval. Nothing here is built. The identity
+`(SessionIdentity, Sequence)` is approved (2026-12-16, six conditions); this is its construction.
+Checked against Formal 0.1.2 at `entelia-formal` `306f678` (SEL7.3 I0–I4, SEL-16;
+`UserExecutor.RecordMonotone`, `retired`, `acknowledged`, `acknowledges`). It replaces the identity
+part of [`ingress-record-release.md`](ingress-record-release.md).
 
 ## 1. Today's defect
 
-- The User executor `U` deduplicates by the client's `key`, but it retires by `seq < watermark`.
-- **One identity, two names.** One `seq` can hold several entries under different keys.
-- **Readmission.** A retired key can be admitted again under a new `seq`, or under none.
-- **Unbounded growth.** Unsequenced requests are never retired, so the record grows without limit.
-- **No grounding.** The release is "not recorded". Formal I0 requires retirement to happen in a
-  commit that records the acknowledgement, so `U` has no committed ground for retiring.
-- **A shared blind spot.** The checker `ingress` checks none of these.
+- `U` deduplicates by the client's `key` but retires by `seq < watermark`: one `seq` can hold
+  several entries, and a retired key can come back under a new `seq` or none.
+- Requests without `seq` are never retired, so the record grows without limit.
+- The release is not recorded. Formal I0 retires a key only in a commit that records an authorized
+  acknowledgement, so `U` has no committed ground for it.
+- The checker `ingress` finds none of these.
 
-`tests/test_contract_regressions.py` (SEL-02, ACK) shows each point.
+## 2. Rules
 
-## 2. Identity
+**State of `U`** (replaces `watermark`; `requests` and `conflicts` are keyed by `seq`):
 
-- **The identity is `(session, seq)`.** `seq ∈ ℕ`, and `session` is `U`'s session id. In Formal
-  terms, `seq` is the ingress key κ, and the keys are ordered.
-- **`key` is only a label.** A request may carry one, and `U` stores it, but no rule reads it:
-  not retry, conflict, lookup, retirement or routing.
-- **Retries and conflicts:**
-  - The same `seq` with an equal request (the same digest of every field except the
-    assertion, `key` and `lane`) is a retry. It writes nothing, and the answer comes from the record.
-  - The same `seq` with another request is a conflict. Nothing about the entry changes. The
-    conflict is marked for that `seq` and goes when the `seq` is retired.
-- **`key=k, seq=1` retired, then `key=k, seq=2`:** this is a new request, `seq` 2. The key is not
-  identity. A client that wants the old answer asks for `seq` 1 and is told `retired`.
+```
+next_seq : ℕ                                    the first number never handed out
+lanes    : lane id → {owner, from, low, to, by, over}  from ≤ low ≤ to; by: who released last
+requests : seq → entry                          every seq lies in [low, to) of a lane
+```
 
-## 3. Allocation: lanes
+One definition carries the design:
 
-A client gets sequence numbers from `U` in blocks called **lanes**. A lane is never chosen by the
-client alone, so two clients can never pick the same `seq`.
+> **`seq` is retired** iff `seq < next_seq` and no lane has `low ≤ seq < to`.
 
-**Reserving.**
-- The call is `POST /v1/sessions/{id}/lanes {count ≤ 1024}`. It answers
-  `{lane: <128-bit random token>, from: a, to: b}`.
-- The gateway draws the token. `U` records `[token, owner u, a, b)` and advances its counter
-  `next_seq` to `b`.
-- The owner is the authenticated principal: the session's principal, or a delegate admitted for
-  the operation.
-- A reserve is the one admitted input without a `seq`. It writes one lane, and each principal may
-  hold at most 16 live lanes. A 17th is refused (`429 lanes`) until one is retired.
+**R1. Identity.** A request is `(session, seq)`. `key` is an optional label, stored and never read by
+any rule. JSON object keys are strings: the record's key is the decimal form of `seq`, and wherever
+`U` picks "the first" request it picks the numerically lowest (`"10" < "9"` as strings).
 
-**Using a lane.**
-- A request carries `{lane, seq}`, with `seq` in `[a, b)` of a live lane owned by the request's
-  principal.
-- An unknown lane, another principal's lane, or a `seq` outside the lane is refused, and nothing
-  is recorded:
-  - the gateway answers `409 lane`;
-  - `U` counts it in `refused`.
+**R2. Reserve.** `reserve {lane}` gives a lane of 1 024 numbers: `[next_seq, next_seq + 1024)`, owned
+by the authenticated user. The client draws the lane id (128 random bits), so repeating a reserve
+returns the same lane. An id held by someone else is refused. An owner has at most 16 lanes.
 
-**Lost replies.** If a reserve reply is lost and the client reserves again, the first lane is
-never used. It is retired with the owner's next release past it (§5), and the 16-lane limit
-bounds the leak.
+**R3. Request.** `{lane, seq, op, …}` is taken only if the lane exists, the requester owns it and
+`low ≤ seq < to`. Otherwise nothing is recorded but the `refused` count.
+- Same `seq`, equal request: a retry; nothing is written.
+- Same `seq`, different request: a conflict; the entry is unchanged and `seq` is marked.
+- "Equal" compares every field except `assertion`, `key` and `generation`.
 
-## 4. Unsequenced requests
+**R4. Release.** `release {lane, below}` sets `low := below` and `by := u`, and drops the lane's
+entries and conflict marks under `below`. It is admitted only if:
+- `u` is the lane's owner or the session's principal;
+- `low < below ≤ to` (at or under `low` it was already done: nothing changes);
+- every entry of the lane under `below` is `done` and named by no outstanding call of `U`.
 
-A request without `seq`, or without a live lane, is refused at both points:
-- **Gateway:** `400 {error: "seq_required"}`, and nothing is submitted.
-- **`U`:** a refused count, and no entry.
+Otherwise nothing changes. `below` is never lowered for the client. A release carries no `seq` and
+makes no entry; repeating it changes nothing.
 
-Every client must change; §8 lists them.
+**R5. Finished lanes.** A lane with `low = to` is finished. It holds no number, but `by` and `low`
+are the recorded acknowledgement, so it must survive the commit that finished it. Two transitions
+remove it: the first marks finished lanes `over`, the second drops lanes marked `over`. A commit
+takes at most one transition, after its inputs (`entelia.program.translate`), so the drop is always
+in a later commit. Until then the lane counts toward the 16.
 
-## 5. Retirement: a recorded acknowledgement
+**R6. Unsequenced requests** are refused by the gateway (`400 seq_required`, nothing submitted) and
+by `U` (count only). `reserve` and `release` are the only inputs without `seq`.
 
-**The release request.**
-- A release is an ordinary sequenced request in one of the owner's lanes:
-  `{op: "release", lane, seq, below: b}`.
-- It is admitted like every input (BoundAuthorized) and recorded as an entry
-  `{op: release, by, below}`. That recorded entry is the Formal acknowledgement (`acknowledged`,
-  `acknowledges`).
+**R7. Delegates.** A delegation of any operation also covers `reserve`, and `release` of the
+delegate's own lanes. This is part of "covers", used by `admitted` and by the checker; nothing is
+added to the recorded scope. `Allow` must grant `session:reserve` and `session:release`, so the
+reference and test policies change.
 
-**What it retires.**
-- In the commit that records it, the owner's own `seq`s below `b` are retired, both settled
-  entries and unused numbers. The bound is first lowered to the owner's first unsettled entry, as
-  today.
-- The session's principal may retire any lane. A delegate may retire only its own.
-- Accepted but undispatched entries are not cancelled (Formal allows it; v1 does not).
+**R8. Delegating.** The `delegate` request adds its delegation at intake, with its `seq`, but its
+entry is `accepted`; a transition makes it `done`. `admitted` ignores a delegation whose entry is
+still `accepted`. Both halves are needed, because one commit can take several inputs:
+- I4 wants the entry present at the end of the commit that adds the delegation. Were it `done` at
+  intake, as today, a release taken in the same commit would remove it.
+- I0 authorizes by the delegations of the commit's **view**. Today a delegate's request taken in the
+  same commit already uses the new delegation.
 
-**Representation (bounded).**
-- `low[u]` holds one bound per owner, and it never falls.
-- A `seq` is retired if:
-  - it is below `next_seq`,
-  - it has no entry,
-  - and it is outside every live lane, or in a lane of owner `u` and below `low[u]`.
-- Once a lane lies wholly below `low[owner]`, it is dropped.
-- The state is therefore O(principals + live lanes + unsettled entries + one last release entry
-  per owner). The release entry is itself retired by the owner's next release.
+## 3. Why it is built this way
 
-**Retired requests.**
-- A retired `seq` takes no new entry under any key or lane, and it is never dispatched
-  (`retired_never_dispatched`).
-- The gateway answers `409 released`.
-- `GET …/requests/{seq}` answers `{status: "retired"}`, which never means "not executed".
+- **Server-side ranges.** If clients chose numbers, two clients sending the same text under the same
+  `seq` would look like a retry, and one request would be lost silently.
+- **One bound per lane, not per user.** Two tabs of one user hold two lanes. With a bound per user,
+  one tab's release would retire the other's unread answers and unused numbers.
+- **A release is not a numbered request.**
+  - `U` ends itself only when `requests` is empty (`session_over`). A release kept as an entry would
+    never be released itself, and no session would end.
+  - A user whose clients lost their lanes could not release for want of a number.
+- **`below ≤ to`.** A bound beyond the numbers handed out would retire later lanes at birth, with no
+  new acknowledgement (I0).
+- **A release is refused, not lowered.** The recorded acknowledgement then states exactly what it
+  retired, and two successive ones always differ (I0: the acknowledgement is new to the view).
 
-## 6. Concurrency
+**Bound.** `U`'s ingress state is at most 16 lanes per user plus the entries not yet released, at
+most 16 384 per user. Limits on their bytes (a `file` request may carry 1 MiB) are F.6's.
 
-- **In one view.** Inputs for one `seq` in a commit are taken in input order: the first is
-  recorded, an equal later one is a retry, and a different later one is a conflict. One hundred
-  clients retrying one request leave one entry (tested).
-- **Across commits.** Retries read the record, and the Engine serializes the commits of `U`.
-- **Lanes.** A lane has one owner, so different clients never race for the same `seq`.
+## 4. User API
 
-## 7. Restore
-
-`U`'s state is part of the restored prefix:
-- Lanes, entries, `low`, and `next_seq` go back to the restore point.
-- A lane reserved after the restore point is unknown afterwards, so its requests are refused
-  `409 lane`. Its token is random and never drawn again, so a later lane with the same numbers
-  cannot take its requests.
-
-**What the client is told.**
-- `409 lane` or `retired` means the outcome is **unknown**. The client never resends the same
-  request on its own. Any new request is the client's own decision, under a new lane, and the
-  client keeps the duplicate-effect risk (Formal: a restore does not undo external effects).
-- The gateway also returns `generation` in every answer, so a client can tell that a restore
-  happened.
-
-**Workspace paths.** Conversation identities, and the paths built from them, never reuse a name
-across a restore (§8, item 3).
-
-## 8. Audit of every `key` use (approval condition 3)
-
-| # | Where | Use today | Change |
-|---|---|---|---|
-| 1 | `user.py` `requests`, `take_input` | the record, keyed by `key`; I2 is per key | keyed by `seq`; `key` kept as a label |
-| 2 | `user.py` `conflicts` | a list of keys | a list of `seq`s, dropped on retirement |
-| 3 | `user.py` `conversations`, `open` | the conversation id is the opening request's `key` | the id is the name of the Agent's channel allocated by the `open` dispatch: allocated once, never again, restores included (CEM G3), like `prompt_id`. `open` answers `{conversation: <that name>}` |
-| 4 | Workspace paths: `<home>/conversations/<session>/<c>/transcript` (`user.py` ~418, the Agent harness) | `c` is the opening request's key, chosen by the client, so it is reusable and can collide across restores | `c` is the conversation id from item 3: never reused, so an archived transcript is never overwritten |
-| 5 | `user.py` `Caller.send(…, request=key)` (8 sites) | links calls to the request | `request=seq` |
-| 6 | `gateway.py` `post_request`, `get_request`, route `/requests/{key}` | returns `{key}`; looks up by key | returns `{seq}`; route `/requests/{seq}`; `retired` status; `lane` checks; `400 seq_required` |
-| 7 | `gateway.py` the prompts route (`/prompts/{p}` → `respond` with `key`) | the respond request is identified by a key | carries `lane` and `seq` like every request; the prompt's own identity (the channel name, SEL10 `IdentityInjective`) is unchanged |
-| 8 | `gateway.py` the release body | `{below}`, unrecorded | `{lane, seq, below}`, recorded (§5) |
-| 9 | Interaction service (`entelia_interaction`) | Tool keys of the Agent's calls (SEL3) | unchanged: those are SEL3 call keys, not ingress identity. Its T0 is SEL-01 |
-| 10 | Core `admin.py` operator ingress | the operator's `key`; `results` are kept forever | not the User API, so not changed by SEL-02. **Finding:** the same unbounded growth; listed for F.6 lifecycle |
-| 11 | SDK clients | none: the Engine's Python SDK has no User API client; entelia-app and entelia-console do not call it | — |
-| 12 | Test and reference clients: `tests/deployment.py` (`done(token, sid, key)`, `session`), `deploy/reference/scenarios.py`, and 16 test files posting `key` (about 130 call sites) | `key` only | one client helper that reserves a lane and numbers requests; every call site goes through it |
-| 13 | `docs/spec/user-api.md` §3 and "Releasing the record" | `key`, optional `seq`, unrecorded release | rewritten to this proposal |
-
-## 9. Tests (approval condition 5)
-
-These are already in `tests/test_contract_regressions.py`. They fail today, are marked `xfail`
-strict, and the run with `--runxfail` shows the failures.
-
-**Implementation:**
-- unsequenced requests are refused by `U` and by the gateway;
-- one `seq` makes one entry whatever its key, with retry and conflict;
-- 100 clients retrying one request make one entry;
-- a release is recorded as the principal's acknowledgement.
-
-**Checker:**
-- a retirement with no recorded acknowledgement is found;
-- two entries for one `seq` are found;
-- an unsequenced entry is found.
-
-**Guards, passing today:**
-- a release by someone else retires nothing;
-- a retired `seq` is never admitted again, under any key;
-- the checker finds a retired `seq` admitted several commits later;
-- the gateway refuses a released `seq`.
-
-**To add with the construction (Phase 3):**
-- lanes: an unknown lane, another principal's lane, a `seq` outside its lane;
-- the 16-lane limit;
-- delegate retirement limited to the delegate's own lanes;
-- after a restore, an old lane is refused and the old conversation's Workspace path is not reused;
-- duplicate detection survives a restart;
-- the checker's grounding rule for retirement checks `by`, `Allow` and the owner's lane.
-
-## 10. Formal correspondence
-
-| Formal (306f678) | Here |
+| Call | Answer |
 |---|---|
-| key κ, ordered | `seq` |
-| `Accepted(q)`, `Dispatched(q, receipt)` | the entry `accepted` and later states, `dispatched` |
-| `acknowledged` (data), `acknowledges` | the recorded `release` entries; release `below` covers the owner's `seq`s under the bound |
-| `retired` | §5's predicate |
-| `RetireBound`, `retireBound_monotone` | `low[u]`, which never falls (one bound per owner: the union of the owners' retired sets is what Formal's `retired` names; each owner's bound is monotone) |
-| `retired_never_dispatched` | a retired `seq` takes no entry, so it is never dispatched |
-| I2 | §2 retries and conflicts |
+| `PUT /v1/sessions/{id}/lanes/{lane}` | `200 {lane, from, low, to, generation}` once committed; `202` if not yet (repeat the call); `409 lane` another's id; `429 lanes` at 16 |
+| `GET /v1/sessions/{id}/lanes` | the caller's lanes (the principal: all), each with `owner`, `from`, `low`, `to` and `next` (one past its highest recorded `seq`, or `low`) |
+| `POST …/requests` `{lane, seq, generation, op, …}` | `202 {seq}`; `400 seq_required`; `409 lane`; `409 released`; `409 generation_changed {generation}` |
+| `POST …/requests` `{op: "release", lane, below, generation}` | `202`; `200` if already done; `400` past `to`; `409 unsettled`; `409 lane`; `409 generation_changed` |
+| `GET …/lanes/{lane}/requests/{seq}` | `{status: accepted\|dispatched\|done\|retired\|unknown, result?, conflict?, generation, journal_length}` |
+| `POST …/prompts/{iota}` `{lane, seq, generation, answer}` | as a request |
 
-No Formal change is needed: Formal leaves which acknowledgements are kept to the representation.
+- Neither `retired` nor `unknown` means "not executed". `unknown` is the answer whenever the lane
+  does not exist (any more), does not hold `seq`, or is not visible to the caller.
+- A read names its lane because a restore can hand the same numbers to another client's lane: by
+  `seq` alone, a client could read another's result as its own.
+- A `task`'s answer also names its `conversation`, so its client can find the transcript.
+- `conflict: true` is added to the entry's status. Today a conflict hides the first request's result.
+- The gateway's checks only answer early; `U` decides. A `202` can still end in a refusal, which the
+  client sees as a `seq` that stays `unknown`, or a lane whose `low` does not move.
+
+**Lost clients.** A new client reserves its own lane and leaves the others alone: `GET …/lanes`
+cannot tell a lost lane from another open tab's. Only at the 16 limit does it show the user the
+lanes, and only by the user's choice does it:
+- release a lane up to `to`. Requests of that lane still on their way are then refused, and its
+  unread answers are gone;
+- or, if an unsettled request prevents that, take the lane over and send from `next` on, for example
+  `stop` or `end`. Two clients using one lane at once could merge equal requests.
+
+## 5. Restore
+
+A restore puts back `U`'s lanes, entries, `low` and `next_seq`. An input taken by a removed record is
+**not** offered again (Engine api.md §4, `rolled_back`), so a request whose record was removed exists
+only if its client sends it again. Its effect may already have happened.
+
+- **The hazard.** A lane reserved before the restore point survives. Request 7, run after that point,
+  is absent again. A client that retries 7 automatically would run it twice.
+- **The rule.** Each request and release carries the `generation` its client last saw. If it is not
+  the current one, the gateway answers `409 generation_changed` and submits nothing.
+- **The client** reads its requests again. One now `unknown` has an **unknown outcome**. Sending it
+  again under the new generation is the user's decision, never automatic.
+- **Residual, stated in the User API:** `U` cannot see the generation, and the gateway reads it
+  before it submits. A request that was on its way while the restore ran, sent or not yet taken, can
+  be taken afterwards even if another copy ran before. Closing this needs a guarded submit in the
+  Engine; it is not claimed.
+
+A reserve repeated after a restore may get the same numbers under the same id; the generation check
+covers those too.
+
+**Workspace paths.** A conversation's id becomes the name of its Agent's channel, which is never
+allocated twice, restores included (§6, item 3). An archived transcript is never overwritten.
+
+## 6. Audit of every `key` use (approval condition 3)
+
+| # | Where | Change |
+|---|---|---|
+| 1 | `user.py` `requests`, `take_input`, `release` | R1–R6 |
+| 2 | `user.py` `conflicts` | marks by `seq`, dropped by the release |
+| 3 | `user.py` `conversations`, `open` | id = the channel name allocated by the `open` dispatch, as `prompt_id`; the answer is `{conversation: <name>}`. A one-shot `task` records the same name in its entry |
+| 4 | Workspace transcript paths (`user.py`, the Agent harness) | use the id of item 3 |
+| 5 | `user.py` `Caller.send(…, request=key)` (8 sites), `first` | `request=seq`; numeric order |
+| 6 | `gateway.py` requests, prompts, release; new lane calls | §4 |
+| 7 | `checks.py` `ingress`, `_dispatch` | §7. The check that a conversation comes from its `open` request looks the request up by the conversation id; it must match the request's recorded answer instead. `_agent` compares the Agent's `home` with the request's key: now with the recorded conversation |
+| 8 | Interaction service | unchanged: its keys are SEL3 call keys. Its T0 is SEL-01 |
+| 9 | Core `admin.py` operator ingress | not the User API. It also keeps `results` forever: F.6 |
+| 10 | Clients: `tests/deployment.py`, `deploy/reference/scenarios.py`, about 130 calls in 16 test files | one helper that reserves, numbers, carries `generation` and releases |
+| 11 | Policies: `deploy/reference/launch.py`, `tests/deployment.py`, `tests/test_backends.py` | R7 |
+| 12 | `docs/spec/user-api.md` §3 | rewritten to §4 and §5 |
+
+Found by the audit, for F.6 and not SEL-02: `conversations`, `prompts` and `delegations` only grow.
+
+A session written by the old program is not migrated: there are no users and no release. Its state
+does not decode, so it does not start.
+
+## 7. Checker
+
+`ingress` decides from committed states only. It imports nothing from `user.py`. Between two
+successive states of `U` it requires:
+1. `next_seq` never falls. The new lanes exactly cover `[old next_seq, new next_seq)`, 1 024 numbers
+   each, without overlap: a gap would be numbers retired without an acknowledgement.
+2. A lane keeps `owner`, `from` and `to`; `low` never falls. If `low` rose, `by` is the owner or the
+   principal and `Allow` (with R7) holds for `release`. A new lane counts as having had `low = from`.
+3. A new lane's owner is the principal or a delegate, with `Allow` for `reserve`. An owner has at
+   most 16 lanes.
+4. A lane disappears only if it was finished in the **earlier** state.
+5. Every `seq` is in `[low, to)` of a lane whose owner is the entry's `by`.
+6. An entry disappears only if its lane's `low` rose past it and it was `done` in the earlier state,
+   or its reply was waiting there unread (a commit can read the reply and then the release).
+7. The existing I1, I2 and I4 checks, by `seq`; authorization by the **earlier** state's delegations.
+
+## 8. Tests (approval condition 5)
+
+**The Phase 1 tests must change before the construction is built.** They send `seq` without a lane.
+The construction refuses that, so several would still fail after a correct fix. Marked `xfail`, they
+would then count as expected failures, and the suite would stay green without testing anything.
+
+1. Rewrite the SEL-02 and ACK tests and their guards to this design, with a lane in every setup and
+   `lanes` and `low` in place of `watermark`.
+2. Each must fail today because of its defect. A test that only lacks a feature (no lanes yet) is a
+   construction test and is not counted as a defect test. Set up by sending `reserve` as an input,
+   never by building `lanes` into the state; assert on entries.
+3. Remove each marker in the commit that fixes its defect. Phase 3 ends with no `xfail` in the file.
+
+| Area | Tests, on the program |
+|---|---|
+| Identity | retry; conflict; the same `key` on two numbers is two requests; 100 retries make one entry; numeric order past 9 |
+| Lanes | a repeated reserve returns the same lane; unknown lane, another's lane, number outside it; the 16 limit; 16 lost lanes recovered through `GET` and release |
+| Release | by a stranger; by a delegate on another's lane; past `to`; over an unsettled entry; repeated; one lane's release leaves the same user's other lane alone |
+| One commit, several inputs | delegate and its release; delegate and the delegate's first request; a reply and the release of its request; reserve, request and release; two releases of one lane by owner and principal |
+| Finished lanes | finished and kept in that commit; dropped by a later reserve; a late request for it is refused |
+| Session end | after `end` and the last release the session ends itself |
+| Restore | an old `generation` is refused; a lane from after the restore point is refused; the old transcript is not overwritten; a lane from before the restore reads nothing of the lane that now holds its numbers |
+| Restart | duplicates are still found after a Worker and an Engine restart |
+
+On the checker, one hand-made history for each way to break each of the seven rules of §7, and one
+valid history that uses them all and passes.
+
+## 9. Formal correspondence
+
+| Formal (`306f678`) | Here |
+|---|---|
+| key κ | `seq` |
+| `record`: `accepted`, `dispatched` | the entry; later states refine them |
+| `retired` | the definition in §2 |
+| `acknowledged` (in data) | for each lane with `low > from`: the release `(lane, from, below = low, by)` |
+| `acknowledges` | that release, for every `seq` with `from ≤ seq < below` |
+| a newly retired key has a new, authorized acknowledgement | R4 is the only rule that retires a number, and it raises `low` |
+| a retired key stays retired | `low` and `next_seq` never fall; a new lane takes only numbers from `next_seq` on; R5 drops a lane that holds none |
+| a retired key is never dispatched | it has no entry and takes none |
+
+- **`RetireBound` is not used.** It states that the retired keys are those under one number. Here
+  they are not, so `retireBound_monotone` does not apply; the row above gives the argument. The
+  contract itself (`RecordMonotone`) is general, so `UserExecutor.Contract` needs no change.
+- **The commit that finishes a lane** still holds the acknowledgement at its end, by R5.
+- **Open in Formal: `ResultsGrounded`.** Beside the contract, it says that a recorded task result is
+  kept in every later state. Any release of an answered request breaks that, today's included, and
+  so does any other realization of I0's retirement. Formal 0.1.2 should allow a result to go with
+  its retired key. It is the user's decision; until then this contract is not met, and the contract
+  table says so.

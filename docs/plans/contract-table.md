@@ -54,13 +54,13 @@ The table covers every SEL statement and contract. Contracts outside production 
 | Contract | Lean (306f678) | Component | Allowed / forbidden | Hypotheses | Code | Checker | Tests | Status |
 |---|---|---|---|---|---|---|---|---|
 | Principal binding, SEL-2 for U | `BoundAuthorized`, `authorized_of_boundAuthorized` | User executor, gateway | allowed: inputs whose assertion verifies for the principal or a covering delegation; forbidden: anything else committed | VerifiedAuth (assertion keys) | `user.py` `take_input`, `admitted` | `ingress` (Allow, delegation) | `test_session_construction.py`, `test_oidc.py` | ok |
-| **I0, retention and retirement** | `UserExecutor` (`retired`, `acknowledged`, `acknowledges`), `RecordMonotone`, `retired_never_dispatched`; SEL-16 (i) | User executor | allowed: `Accepted → Dispatched` for the same request; removing an entry with its key retired; forbidden: retirement except in a commit that **records** an authorized acknowledgement input that is new to the view; a new entry for a retired key; a dispatch of a retired key | acknowledgement authenticity: External Authorization | `user.py` `release` (~67–82), `take_input` (~216–228) | `ingress` | `test_contract_regressions.py` SEL-02 and acknowledgement tests | **defect SEL-02**: (a) the release is not recorded, so retirement is not grounded, and `ingress` does not ask for grounding; (b) the identity is `key` while retirement goes by `seq`, so one `seq` can hold two entries and unsequenced entries are never retired; `ingress` checks neither |
+| **I0, retention and retirement** | `UserExecutor` (`retired`, `acknowledged`, `acknowledges`), `RecordMonotone`, `retired_never_dispatched`; SEL-16 (i). `RetireBound` (one bound for all keys) does not apply to the lane construction | User executor | allowed: `Accepted → Dispatched` for the same request; removing an entry with its key retired; forbidden: retirement except in a commit that **records** an authorized acknowledgement input that is new to the view; a new entry for a retired key; a dispatch of a retired key | acknowledgement authenticity: External Authorization | `user.py` `release` (~67–82), `take_input` (~216–228) | `ingress` | `test_contract_regressions.py` SEL-02 and acknowledgement tests | **defect SEL-02**: (a) the release is not recorded, so retirement is not grounded, and `ingress` does not ask for grounding; (b) the identity is `key` while retirement goes by `seq`, so one `seq` can hold two entries and unsequenced entries are never retired; `ingress` checks neither |
 | I1, dispatch from acceptance; SEL-16 (ii)–(iii) | `DispatchFromAcceptance`, `DispatchIn`; `ingress_record_correctness` | User executor | allowed: one dispatch per key, in the commit that introduces `Dispatched` | — | `user.py` dispatch rules | `ingress` (`_dispatch`) | `test_checks.py::test_ingress` | ok per key; **the key changes to `seq` under SEL-02** |
 | I2, retries and conflict; SEL-16 (iv) | `UserExecutor.Contract` | User executor, gateway | allowed: the same key with an equal request is answered from the record; the same key with another request is a conflict and writes nothing | — | `user.py` (~235–238), `gateway.py` `get_request` | none for conflicts | `test_session_construction.py::test_ingress_record_conflict_and_bad_requests` | **defect SEL-02**: done per `key`, not per `(session, seq)` |
 | I3, keyed lookups | SEL-4 | User executor | allowed: a lookup that U needs is a keyed call under the caller discipline | — | `user.py` `Caller.send` | none | — | gap |
 | I4, principal stable, delegations granted | `PrincipalStable`, `DelegationsGranted` | User executor | forbidden: a changed principal or alias; a delegation that no admitted delegate request added | — | `user.py` | `ingress` | `test_checks.py::test_ingress` | ok |
 | SEL-15, delivery conditional on a read | `ConditionalDelivery` | User executor | — | — | `user.py` | `session_flows` (with SEL-21) | `test_checks.py` | ok |
-| Egress, results grounded | `TaskResults`, `ResultsGrounded`, `Visible` | gateway | — | — | `gateway.py` `get_request` (reads the committed record) | none | `test_user_api.py` | gap |
+| Egress, results grounded | `TaskResults`, `ResultsGrounded`, `Visible` | gateway | — | — | `gateway.py` `get_request` (reads the committed record) | none | `test_user_api.py` | gap; **Formal item:** `ResultsGrounded` keeps every result forever, which no release of an answered request satisfies |
 
 ## 4. Services (SEL8–SEL12, SEL15)
 
@@ -100,7 +100,9 @@ The table covers every SEL statement and contract. Contracts outside production 
 
 - **Defects:** two, both covered by failing tests.
   - SEL-01: T0, implementation and checker.
-  - SEL-02: I0 and I2, implementation, checker and gateway.
+  - SEL-02: I0 and I2, implementation, checker and gateway. Its construction is
+    `docs/spec/proposals/request-identity.md`, revision 2; the SEL-02 tests are rewritten to it
+    first (its §8).
 - **Gaps:** contracts with no committed-history checker. They are the G2 C-04 work list: T1, T3,
   T0″, SEL-11 (a)–(e), SEL-13, I3, egress, SEL8–SEL12, and SEL13 A1–A3.
 - **Unbuilt:** T0″ reclamation.
