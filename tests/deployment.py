@@ -507,6 +507,8 @@ def deployment(request, start_server, tmp_path: Path):
         # the operator's lock, from the artifacts; the Workers read its export (until bootstrap
         # commits it, the export is the operator's file)
         shutil.copy(Path(built) / "lock.json", d / "lock.json")
+    if (m := request.node.get_closest_marker("pools")) is not None:  # another layout of the same packages
+        dep.pools = dict(m.args[0])
     dep.dex = dep_dex  # the OIDC issuer, under @pytest.mark.identity("oidc")
     dep.inference = {name: seen for name, (_, _, seen) in inference.items()}
     catalog = d / "catalog" / "acme_echo"  # acme's metadata, without its code

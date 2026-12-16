@@ -1,5 +1,15 @@
 {
  "params": {
+  "admin": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "closing": {
    "anyOf": [
     {
@@ -32,22 +42,34 @@
   "policies": {
    "type": "object"
   },
+  "policy_version": {
+   "type": "integer"
+  },
   "record": {
    "items": {
     "type": "array"
+   },
+   "type": "array"
+  },
+  "withdrawn": {
+   "items": {
+    "type": "string"
    },
    "type": "array"
   }
  },
  "public": {},
  "state": {
+  "admin": null,
   "closing": null,
   "env": null,
   "grants": {},
   "made": 0,
   "parent": null,
   "policies": {},
-  "record": []
+  "policy_version": 0,
+  "record": [],
+  "withdrawn": []
  },
  "type": "std.provider"
 }
