@@ -100,6 +100,7 @@ class Supervisor:
         self.home = Path(self.cfg.home)
         for d in ("tokens", "handoff"):
             (self.home / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(self.home / "tokens", 0o700)
 
     # ---- plumbing ------------------------------------------------------------------------------
 
@@ -157,8 +158,9 @@ class Supervisor:
         token = secrets.token_urlsafe(32)
         path = self.token_path(name)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(token)
-        os.chmod(tmp, 0o600)
+        tmp.unlink(missing_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:  # never readable by others
+            f.write(token)
         tmp.replace(path)  # the token is kept before the Engine knows it
         self.point("issue:written")
         self.engine.add_credential(name, token, sorted(types))

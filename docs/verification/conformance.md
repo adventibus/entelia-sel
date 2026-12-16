@@ -86,18 +86,18 @@ relation, and uses nothing else of the implementation.
   63 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
   case names both.
 - **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
-  full suite (60 histories, 12,044 commits):
+  full suite (70 histories, 14,435 commits):
 
 | Contract | Situations met (number of them) |
 |---|---|
-| `tool-contract` | entry introduced 1,302; ok reply 1,241; result introduced (idempotent) 888; result removed, key released 594; keys released 319; result introduced (read) 215; result removed, end closed 205; intent completed 193; result introduced (nonrepeatable) 193; bound dropped, end closed 130; uncertain reply 4; intent kept, end closed 4; result introduced (undeclared) 1 |
-| `caller` | call written 2,311; reply matched 2,307; ok reply written 2,215; release written 405 |
-| `workspace` | W0 entry kept 6,644; W2 operation 506; W0 entry new 157; W1 narrowing 157; initial scope 54; W3 attachment 42; W0 entry removed 36; W2 operation refused by scope 5 |
-| `registry` | resolved locally 235; member notice written 110; member added by its notice 110; listing 63; admin end added 58; member removed 38; forward 15; forward answered 15; not found 12; resolved upstream 10; listing with a filter 4; members listed 4; offer 2; consent 2; moved 2; member end transferred 2; member attached 2; commit with several forwards 2 |
-| `auth` | binding new 103; binding removed 34; credential 25 |
-| `sandbox` | bound 51; invocation attached 42; command result 38 |
-| `agent` | stuttering 1,697; advancing 1,053; assistant event 124; result event 122; user event 77; answer event 76; task answered 76; ending commit 35; turn ended 2; summary 2; turn ended by the Model 1 |
-| `session` | result from its dispatch 113; end bound 101; conversation bound 25; result removed with its entry 6; answered without a dispatch 3 |
+| `tool-contract` | entry introduced 1,450; ok reply 1,382; result introduced (idempotent) 989; result removed, key released 659; keys released 359; result removed, end closed 267; result introduced (read) 236; intent completed 217; result introduced (nonrepeatable) 217; bound dropped, end closed 177; intent kept, end closed 8; uncertain reply 6; result introduced (undeclared) 1 |
+| `caller` | call written 2,758; reply matched 2,754; ok reply written 2,647; release written 471 |
+| `workspace` | W0 entry kept 7,489; W2 operation 562; W0 entry new 177; W1 narrowing 177; initial scope 64; W3 attachment 46; W0 entry removed 43; W2 operation refused by scope 5 |
+| `registry` | resolved locally 331; member notice written 123; member added by its notice 123; listing 69; admin end added 68; member removed 44; forward 15; forward answered 15; not found 12; resolved upstream 10; listing with a filter 4; members listed 4; offer 2; consent 2; moved 2; member end transferred 2; member attached 2; commit with several forwards 2 |
+| `auth` | binding new 115; binding removed 40; credential 29 |
+| `sandbox` | bound 58; invocation attached 46; command result 42 |
+| `agent` | stuttering 1,884; advancing 1,178; assistant event 142; result event 140; user event 82; answer event 81; task answered 81; ending commit 40; turn ended 3; summary 2; turn ended by the Model 1 |
+| `session` | result from its dispatch 121; end bound 112; conversation bound 27; result removed with its entry 7; answered without a dispatch 3 |
 
 With `ENTELIA_SITUATIONS=<file>` each checked history appends its counts there; with
 `ENTELIA_HISTORIES=<dir>` each is saved, and its replay compared with the Engine's own snapshots
