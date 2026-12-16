@@ -85,7 +85,7 @@ def out_file(request, name: str) -> Path:
 
 def post(d, sid: str, key: str, timeout: float = 120, **body) -> tuple[dict, float]:
     t0 = time.monotonic()
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **body})
+    status, out = d.post(ALICE, sid, key, {**body})
     assert status == 202, out
     result = d.done(ALICE, sid, key, timeout=timeout)["result"]
     return result, time.monotonic() - t0
@@ -97,15 +97,15 @@ def test_one_long_conversation(deployment, request):
     d = deployment
     n = int(os.environ.get("ENTELIA_SCALE_TURNS", "1000"))
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open", seq=0)[0] == {"ok": {"conversation": "c1"}}
+    assert "conversation" in post(d, sid, "c1", op="open")[0]["ok"]
     lat, rows, t_start = [], [], time.monotonic()
     every = max(n // 10, 1)
     for k in range(1, n + 1):
-        out, dt = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200, seq=k)
+        out, dt = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200)
         assert "ok" in out, out
         lat.append(dt)
         if k % 10 == 0:
-            assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": k + 1})[0] == 202
+            assert d.release(ALICE, sid, f"m{k}")[0] == 202
         if k % every == 0:
             m = measure(d)
             m.update(turn=k, elapsed_s=round(time.monotonic() - t_start, 1),
@@ -132,12 +132,12 @@ def test_sessions_created_and_ended(deployment, request):
     for k in range(1, n + 1):
         t0 = time.monotonic()
         sid = d.session(ALICE)
-        assert "ok" in post(d, sid, "c1", op="open", seq=0)[0]
-        out, _ = post(d, sid, "m1", op="message", conversation="c1", text="hello", seq=1)
+        assert "ok" in post(d, sid, "c1", op="open")[0]
+        out, _ = post(d, sid, "m1", op="message", conversation="c1", text="hello")
         assert "ok" in out, out
-        assert post(d, sid, "e1", op="end", seq=2)[0] == {"ok": {}}
+        assert post(d, sid, "e1", op="end")[0] == {"ok": {}}
         # everything read: released, and the session ends what was made for it
-        assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
+        assert d.release(ALICE, sid)[0] == 202
         lat.append(time.monotonic() - t0)
         if k % every == 0:
             m = measure(d)
@@ -170,9 +170,9 @@ def test_concurrent_sessions(deployment, request):
 
         def run(sid: str, lat: list = lat, errors: list = errors, lock: Any = lock) -> None:
             try:
-                post(d, sid, "c1", op="open", seq=0, timeout=900)
+                post(d, sid, "c1", op="open", timeout=900)
                 for j in range(msgs):
-                    out, dt = post(d, sid, f"m{j}", op="message", conversation="c1", text=f"hello {j}", seq=j + 1, timeout=900)
+                    out, dt = post(d, sid, f"m{j}", op="message", conversation="c1", text=f"hello {j}", timeout=900)
                     with lock:
                         (lat.append(dt) if "ok" in out else errors.append(str(out)))
             except Exception as e:  # noqa: BLE001 — counted, the level reported

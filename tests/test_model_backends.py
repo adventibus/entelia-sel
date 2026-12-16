@@ -196,7 +196,7 @@ def provisioned_models(doc: dict) -> None:
 def test_an_agent_provisions_its_own_model(deployment):
     d = deployment
     sid = d.session(ALICE)
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "c1", "op": "open"})[0] == 202
+    assert d.post(ALICE, sid, "c1", {"op": "open"})[0] == 202
     d.done(ALICE, sid, "c1")
     status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,  # a turn: the Agent stays
                           {"key": "t1", "op": "message", "conversation": "c1", "text": "say this back"})

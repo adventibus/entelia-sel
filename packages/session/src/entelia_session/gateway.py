@@ -35,6 +35,7 @@ import httpx
 from entelia_std import authz
 from entelia_std.protocol import state_of
 
+from . import lanes as L
 from .oidc import Oidc
 from .session import prompt_id
 
@@ -93,9 +94,13 @@ class Gateway:
             self.tokens.pop(alias, None)
             (self.alias_dir / alias).unlink(missing_ok=True)
 
-    def submit(self, alias: str, body: dict) -> int:
+    def submit(self, alias: str, body: dict, generation: int | None = None) -> int:
+        """Stores an input for ``alias``. With ``generation`` it is fenced (Engine E-09): refused
+        (409) in the transaction that would store it if the generation has changed, and never taken
+        after a restore (request-identity.md §5)."""
         raw = base64.b64encode(json.dumps(body).encode()).decode()
-        r = self.http.post(f"/v1/external/{alias}/inputs", json={"input": raw},
+        r = self.http.post(f"/v1/external/{alias}/inputs",
+                           json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
                            headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
         return r.status_code
 
@@ -121,6 +126,11 @@ class Gateway:
     @staticmethod
     def delegated(x: dict, principal: str, op: str | None = None) -> bool:
         return any(u == principal and (op is None or op in scope) for u, scope in x.get("delegations", []))
+
+    @classmethod
+    def acts(cls, x: dict, principal: str, op: str) -> bool:
+        """The principal, or a delegate whose scope names ``op`` (R7; ``U`` checks it again)."""
+        return principal == x["principal"] or cls.delegated(x, principal, op)
 
     def session_state(self, sid: str, principal: str) -> tuple[dict, dict] | None:
         """``U``'s state if the session is visible to the principal, else ``None``."""
@@ -155,52 +165,166 @@ class Gateway:
         ended = bool(got[1].get("ending"))  # its end admitted: it takes no new work (kept to answer it)
         return 200, {"ready": not ended, "ended": ended, **got[0]}
 
-    def post_request(self, principal: str, sid: str, body: dict) -> tuple[int, dict]:
-        got = self.session_state(sid, principal)
-        if got is None:
-            return 404, {"error": "unknown_session"}
-        if body.get("op") == "release":  # I0′: the principal's; U checks it again and records nothing
-            if principal != got[1]["principal"]:
-                return 403, {"error": "forbidden"}
-            below = body.get("below")
-            if not isinstance(below, int) or isinstance(below, bool) or below < 0:
-                return 400, {"error": "bad_request"}
-            assertion = self.identity.mint(principal, f"session.{sid}")
-            status = self.submit(f"session.{sid}", {"op": "release", "below": below, "assertion": assertion})
-            return (202, {"below": below}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
-        seq = body.get("seq")
-        if isinstance(seq, int) and not isinstance(seq, bool) and seq < got[1].get("watermark", 0):
-            return 409, {"error": "released"}  # never sent again (U ignores it too)
-        key = body.get("key")
-        if not isinstance(key, str) or not KEY.match(key):
-            return 400, {"error": "bad_key"}
-        if not self.allowed(principal, str(body.get("op"))):
-            return 403, {"error": "forbidden"}
-        if body.get("op") == "delegate" and isinstance(body.get("to"), str) \
-                and not self.policy.allow(principal, "delegate-to:" + body["to"]):
-            return 403, {"error": "forbidden"}  # U refuses it regardless
-        alias = f"session.{sid}"
-        assertion = self.identity.mint(principal, alias)
-        status = self.submit(alias, {**{k: v for k, v in body.items() if k != "assertion"}, "assertion": assertion})
-        return (202, {"key": key}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+    # ---- lanes and numbered requests (request-identity.md §4) -------------------------------------
 
-    def get_request(self, principal: str, sid: str, key: str) -> tuple[int, dict]:
+    def limits(self) -> dict[str, int]:
+        given = self.cfg.get("session_limits") or {}
+        return {k: int(given.get(k, v)) for k, v in L.DEFAULTS.items()}
+
+    @staticmethod
+    def lane_view(lane_id: str, ln: dict, requests: dict) -> dict:
+        held = [r["seq"] for r in requests.values() if r.get("lane") == lane_id]
+        return {"lane": lane_id, **{k: ln[k] for k in ("owner", "kind", "from", "low", "to", "open")},
+                "next": max(held) + 1 if held else ln["low"]}
+
+    def get_lanes(self, principal: str, sid: str) -> tuple[int, dict]:
+        """``next_seq`` and the caller's lanes (the principal sees all), with the generation."""
         got = self.session_state(sid, principal)
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        r = x["requests"].get(key)
-        if principal != x["principal"] and (r is None or r.get("by") != principal
-                                            or not self.allowed(principal, "task")):
-            return 200, {"status": "unknown", **meta}  # not visible: reveals nothing (SEL7.3: same binding)
-        if key in x["conflicts"]:
-            status = {"status": "conflict"}
-        elif key in x["requests"]:
-            r = x["requests"][key]
-            status = {"status": r["status"], **({"result": r["out"]} if r["status"] == "done" else {})}
-        else:  # nothing committed for the key, or released (``low``: a key of a lower seq was)
+        lanes = [self.lane_view(i, ln, x["requests"]) for i, ln in sorted(x.get("lanes", {}).items())
+                 if principal in (ln["owner"], x["principal"])]
+        return 200, {"next_seq": x.get("next_seq", 0), "lanes": lanes, **meta}
+
+    @staticmethod
+    def fenced(body: dict, meta: dict) -> tuple[int, dict] | None:
+        """Every mutating call names the generation it was decided in: missing, 400; another one
+        than the session's now, 409 (an early answer; the Engine checks it again when storing)."""
+        g = body.get("generation")
+        if not isinstance(g, int) or isinstance(g, bool):
+            return 400, {"error": "generation_required"}
+        if g != meta["generation"]:
+            return 409, {"error": "generation_changed", "generation": meta["generation"]}
+        return None
+
+    def put_lane(self, principal: str, sid: str, lane_id: str, body: dict) -> tuple[int, dict]:
+        """R2: a reserve fenced by ``at``; 200 once committed (a repeat of a granted reserve)."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        refused = self.fenced(body, meta)
+        if refused is not None:
+            return refused
+        at, kind = body.get("at"), body.get("kind", "work")
+        if not L.LANE_ID.fullmatch(lane_id) or kind not in L.KINDS or not isinstance(at, int) or isinstance(at, bool):
+            return 400, {"error": "bad_request"}
+        if not self.allowed(principal, "reserve") or not self.acts(x, principal, "reserve"):
+            return 403, {"error": "forbidden"}
+        ln = x.get("lanes", {}).get(lane_id)
+        if ln is not None:
+            if ln["owner"] != principal or ln["kind"] != kind:
+                return 409, {"error": "lane"}
+            if ln["from"] != at:
+                return 409, {"error": "stale"}
+            return 200, {**self.lane_view(lane_id, ln, x["requests"]), **meta}
+        if at != x.get("next_seq", 0):
+            return 409, {"error": "stale", "next_seq": x.get("next_seq", 0)}
+        lim, mine = self.limits(), [ln for ln in x.get("lanes", {}).values() if ln["owner"] == principal]
+        if kind == "work" and (sum(ln["open"] and ln["kind"] == "work" for ln in mine) >= lim["open_work_lanes"]
+                               or sum(ln["kind"] == "work" for ln in x.get("lanes", {}).values()) >= lim["work_lanes"]):
+            return 429, {"error": "lanes"}
+        return self.send(principal, sid, {"op": "reserve", "lane": lane_id, "at": at, "kind": kind}, meta,
+                         {"lane": lane_id})
+
+    def close_lane(self, principal: str, sid: str, lane_id: str, body: dict) -> tuple[int, dict]:
+        """R10: ``lane_close``, by the lane's owner or the principal. Not a conversation's close."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        refused = self.fenced(body, meta)
+        if refused is not None:
+            return refused
+        ln = x.get("lanes", {}).get(lane_id)
+        if ln is None or principal not in (ln["owner"], x["principal"]):
+            return 409, {"error": "lane"}
+        if not self.allowed(principal, "lane_close") or not self.acts(x, principal, "lane_close"):
+            return 403, {"error": "forbidden"}
+        return self.send(principal, sid, {"op": "lane_close", "lane": lane_id}, meta, {"lane": lane_id})
+
+    def send(self, principal: str, sid: str, value: dict, meta: dict, answer: dict) -> tuple[int, dict]:
+        alias = f"session.{sid}"
+        status = self.submit(alias, {**value, "assertion": self.identity.mint(principal, alias)}, meta["generation"])
+        if status == 409:
+            return 409, {"error": "generation_changed"}
+        return (202, answer) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+
+    def release_lane(self, principal: str, meta: dict, x: dict, sid: str, body: dict) -> tuple[int, dict]:
+        """R4: the lane's owner or the principal; settled entries under ``below`` only."""
+        lane_id, below = body.get("lane"), body.get("below")
+        ln = x.get("lanes", {}).get(lane_id) if isinstance(lane_id, str) else None
+        if ln is None or principal not in (ln["owner"], x["principal"]):
+            return 409, {"error": "lane"}
+        if not isinstance(below, int) or isinstance(below, bool) or below > ln["to"]:
+            return 400, {"error": "bad_request"}
+        if below <= ln["low"]:
+            return 200, {"lane": lane_id, "low": ln["low"]}
+        if any(r.get("lane") == lane_id and r["seq"] < below and r["status"] != "done" for r in x["requests"].values()):
+            return 409, {"error": "unsettled"}
+        if not self.allowed(principal, "release") or not self.acts(x, principal, "release"):
+            return 403, {"error": "forbidden"}
+        return self.send(principal, sid, {"op": "release", "lane": lane_id, "below": below}, meta, {"lane": lane_id})
+
+    def post_request(self, principal: str, sid: str, body: dict) -> tuple[int, dict]:
+        """A numbered request (R3) or a release (R4), fenced by the client's generation."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        seq, op = body.get("seq"), body.get("op")
+        if op != "release" and (not isinstance(seq, int) or isinstance(seq, bool)):
+            return 400, {"error": "seq_required"}  # R6: nothing submitted
+        refused = self.fenced(body, meta)
+        if refused is not None:
+            return refused
+        if op == "release":
+            return self.release_lane(principal, meta, x, sid, body)
+        ln = x.get("lanes", {}).get(body.get("lane")) if isinstance(body.get("lane"), str) else None
+        if ln is None or ln["owner"] != principal or seq >= ln["to"] or seq < ln["from"] \
+                or ln["kind"] != L.kind_of(op):
+            return 409, {"error": "lane"}
+        if seq < ln["low"]:
+            return 409, {"error": "released"}  # never sent again (U refuses it too)
+        if not ln["open"]:
+            return 409, {"error": "closed"}
+        if x.get("ending") and op not in ("respond", "end"):
+            return 409, {"error": "ended"}  # R9: after end no new work; stop and close have nothing to do
+        key = body.get("key")
+        if key is not None and (not isinstance(key, str) or not KEY.match(key)):
+            return 400, {"error": "bad_key"}
+        if not self.allowed(principal, str(op)) or not self.acts(x, principal, str(op)):
+            return 403, {"error": "forbidden"}
+        if op == "delegate" and isinstance(body.get("to"), str) \
+                and not self.policy.allow(principal, "delegate-to:" + body["to"]):
+            return 403, {"error": "forbidden"}  # U refuses it regardless
+        value = {k: v for k, v in body.items() if k not in ("assertion", "generation")}
+        return self.send(principal, sid, value, meta, {"seq": seq})
+
+    def get_request(self, principal: str, sid: str, lane_id: str, seq_text: str) -> tuple[int, dict]:
+        """A request's status, named by its lane (a restore can hand the same numbers to another
+        lane). ``unknown`` whenever the lane does not exist, does not hold the seq, or the caller may
+        not see it; ``retired`` below the lane's ``low``. Neither means "not executed"."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        ln = x.get("lanes", {}).get(lane_id)
+        seq = int(seq_text) if seq_text.isdigit() else None
+        r = x["requests"].get(seq_text) if seq is not None else None
+        visible = principal == x["principal"] or (ln is not None and ln["owner"] == principal)
+        if ln is None or seq is None or not visible or not ln["from"] <= seq < ln["to"]:
+            return 200, {"status": "unknown", **meta}
+        if r is not None and r.get("lane") == lane_id:
+            status = {"status": r["status"], **({"result": r["out"]} if r["status"] == "done" else {}),
+                      **({"conversation": r["conversation"]} if "conversation" in r else {}),
+                      **({"conflict": True} if seq_text in x["conflicts"] else {})}
+        elif seq < ln["low"]:
+            status = {"status": "retired"}
+        else:
             status = {"status": "unknown"}
-        return 200, {**status, "low": x.get("watermark", 0), **meta}
+        return 200, {**status, **meta}
 
     def get_prompts(self, principal: str, sid: str) -> tuple[int, dict]:
         got = self.session_state(sid, principal)
@@ -343,13 +467,21 @@ class Gateway:
             return self.get_session(principal, rest[0])
         if method == "POST" and len(rest) == 2 and rest[1] == "requests":
             return self.post_request(principal, rest[0], {**body, "op": body.get("op", "task")})
-        if method == "GET" and len(rest) == 3 and rest[1] == "requests":
-            return self.get_request(principal, rest[0], rest[2])
+        if method == "GET" and len(rest) == 2 and rest[1] == "lanes":
+            return self.get_lanes(principal, rest[0])
+        if method == "PUT" and len(rest) == 3 and rest[1] == "lanes":
+            return self.put_lane(principal, rest[0], rest[2], body)
+        if method == "POST" and len(rest) == 4 and rest[1] == "lanes" and rest[3] == "close":
+            return self.close_lane(principal, rest[0], rest[2], body)
+        if method == "GET" and len(rest) == 5 and rest[1] == "lanes" and rest[3] == "requests":
+            return self.get_request(principal, rest[0], rest[2], rest[4])
         if method == "GET" and len(rest) == 2 and rest[1] == "prompts":
             return self.get_prompts(principal, rest[0])
         if method == "POST" and len(rest) == 3 and rest[1] == "prompts":
-            return self.post_request(principal, rest[0], {"op": "respond", "key": body.get("key"),
-                                                          "prompt": unquote(rest[2]), "answer": body.get("answer")})
+            return self.post_request(principal, rest[0], {**{k: body.get(k) for k in ("lane", "seq", "generation", "key")
+                                                             if k in body},
+                                                          "op": "respond", "prompt": unquote(rest[2]),
+                                                          "answer": body.get("answer")})
         return 404, {"error": "not_found"}
 
     def server(self, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
@@ -438,6 +570,9 @@ class Gateway:
 
             def do_POST(self) -> None:  # noqa: N802
                 self._do("POST")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._do("PUT")
 
             def log_message(self, *args: Any) -> None:
                 pass

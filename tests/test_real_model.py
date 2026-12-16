@@ -29,7 +29,7 @@ def real_model(doc: dict) -> None:
 
 
 def post(d, sid: str, key: str, **body) -> dict:
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **body})
+    status, out = d.post(ALICE, sid, key, {**body})
     assert status == 202, out
     try:
         return d.done(ALICE, sid, key, timeout=240)["result"]

@@ -36,7 +36,7 @@ def test_an_independent_package_is_installed_hosted_composed_discovered_and_used
     assert "acme-pdf" in d.pools and d.pools["acme-pdf"] == ["acme/pdf"], d.pools
     (d.dir / "ws" / "users" / "alice" / "report.pdf").write_bytes(document(PAGES))
     sid = d.session(ALICE)
-    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "read /users/alice/report.pdf"})
+    status, body = d.post(ALICE, sid, "t1", {"text": "read /users/alice/report.pdf"})
     assert status == 202, body
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert text == "docs__text: 2 pages: " + " / ".join(PAGES), text
@@ -59,7 +59,7 @@ def test_a_file_that_is_not_a_pdf_is_refused_by_the_package(deployment):
     d = deployment
     (d.dir / "ws" / "users" / "alice" / "report.pdf").write_bytes(b"plain text, not a PDF")
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "read /users/alice/report.pdf"})
+    d.post(ALICE, sid, "t1", {"text": "read /users/alice/report.pdf"})
     assert d.done(ALICE, sid, "t1")["result"]["ok"]["text"] == "refused: {'refused': 'not_a_pdf'}"
 
 

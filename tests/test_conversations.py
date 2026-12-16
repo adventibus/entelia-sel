@@ -19,9 +19,17 @@ PLAN = "/users/alice/notes/plan.md"
 
 
 def post(d, sid: str, key: str, **body) -> dict:
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **body})
+    status, out = d.post(ALICE, sid, key, body)
     assert status == 202, out
     return d.done(ALICE, sid, key)["result"]
+
+
+def opened(d, sid: str, key: str) -> str:
+    """Opens a conversation (request labelled ``key``): its id, the one ``U`` named it by."""
+    out = post(d, sid, key, op="open")
+    conv = d.conversation(ALICE, sid, key)
+    assert out == {"ok": {"conversation": conv}}, out
+    return conv
 
 
 def agents(d) -> int:
@@ -39,7 +47,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
         return {(k, final.states.get(c["+"]["owner"], ("?",))[0]) for k, c in final.channels.items()
                 if c["+"]["owner"] == c["-"]["owner"]}
     before = kept()  # e.g. U's own spawn channel, given to it whole by the Session Provider
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1 = opened(d, sid, "c1")
     assert post(d, sid, "m1", op="message", conversation="c1", text="hello") == {"ok": {"text": "echo: hello (turn 1)"}}
     out = post(d, sid, "m2", op="message", conversation="c1", text=f"read {PLAN}")["ok"]["text"]
     assert out == (d.dir / "ws" / PLAN.lstrip("/")).read_text().splitlines()[0], out
@@ -56,8 +64,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     hold.write_text("")
     log = d.dir / "model.log"
     seen = len(log.read_text().splitlines()) if log.exists() else 0
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "m4", "op": "message", "conversation": "c1",
-                                                            "text": "slow"})
+    d.post(ALICE, sid, "m4", {"op": "message", "conversation": "c1", "text": "slow"})
     until(lambda: log.exists() and len(log.read_text().splitlines()) > seen, what="the inference held")
     assert post(d, sid, "s1", op="stop", conversation="c1") == {"ok": {"stopped": True}}
     assert d.done(ALICE, sid, "m4")["result"] == {"ok": {"text": "stopped"}}
@@ -70,19 +77,19 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     assert post(d, sid, "m6", op="message", conversation="c1", text="late") == {"refused": "closed"}
     assert post(d, sid, "m7", op="message", conversation="nope", text="x") == {"refused": "unknown_conversation"}
     u = next(x for _, t, x, _ in d.states() if t == "std.session")
-    assert u["conversations"]["c1"]["status"] == "closed" and u["spawned"] == []  # its channel closed
+    assert u["conversations"][c1]["status"] == "closed" and u["spawned"] == []  # its channel closed
 
     # the transcript, one file per event, in Alice's workspace
-    root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / sid / "c1" / "transcript"
+    root = d.dir / "ws" / "users" / "alice" / ".entelia" / "conversations" / sid / c1 / "transcript"
     events = harness.transcript({f.name: f.read_text() for f in root.glob("*.json")})
     assert [e["text"] for e in events if e["kind"] == "user"] == ["hello", f"read {PLAN}", "again", "still", "slow", "after"]
 
     # End: every open conversation closed, then nothing new
-    assert post(d, sid, "c2", op="open") == {"ok": {"conversation": "c2"}}
+    opened(d, sid, "c2")
     until(lambda: agents(d) == 1, what="the second Agent")
     assert post(d, sid, "e1", op="end") == {"ok": {}}
     until(lambda: agents(d) == 0, what="every Agent ended")
-    assert post(d, sid, "c3", op="open") == {"refused": "ended"}
+    assert d.post(ALICE, sid, "c3", {"op": "open"}) == (409, {"error": "ended"})
 
     # every end an ended Agent returned went back to its peer, which closed the channel: no channel
     # is left with both ends at one executor (registry, services, the Agent's own Model, U)
@@ -129,27 +136,32 @@ def test_a_client_releases_what_it_has_read_and_a_restore_across_the_release_sta
     not send them again), and the client may release them again."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     for k in (1, 2):
-        assert "ok" in post(d, sid, f"m{k}", op="message", conversation="c1", text=f"hello {k}", seq=k)
+        assert "ok" in post(d, sid, f"m{k}", op="message", conversation="c1", text=f"hello {k}")
+    client = d.client(ALICE, sid)
+    lane, m2 = client.placed("m2")
     session = lambda: next(x for _, t, x, _ in d.states() if t == "std.session")  # noqa: E731
-    assert {"c1", "m1", "m2"} <= set(session()["requests"])
+    keys = lambda: {r.get("key") for r in session()["requests"].values()}  # noqa: E731
+    assert {"c1", "m1", "m2"} <= keys()
     before = d.request(ALICE, sid, "m2")["journal_length"]
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"op": "release", "below": 3})[0] in (403, 404)
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})
+    assert d.client(BOB, sid).raw({"op": "release", "lane": lane, "below": m2 + 1})[0] in (403, 404, 409)
+    status, out = d.release(ALICE, sid)
     assert status == 202, out
-    until(lambda: d.request(ALICE, sid, "m1").get("low") == 3, 30, "the release committed")
-    assert not {"c1", "m1", "m2"} & set(session()["requests"])
-    assert d.request(ALICE, sid, "m1")["status"] == "unknown"
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                  {"key": "m1", "op": "message", "conversation": "c1", "text": "hello 1", "seq": 1}) == (409, {"error": "released"})
-    assert post(d, sid, "m3", op="message", conversation="c1", text="hello 3", seq=3)["ok"]["text"].startswith("echo: hello 3")
+    until(lambda: client.low("m2") == m2 + 1, 30, "the release committed")
+    assert not {"c1", "m1", "m2"} & keys()
+    assert d.request(ALICE, sid, "m1")["status"] == "retired"  # below low: neither done nor not done
+    _, m1 = client.placed("m1")
+    assert client.raw({"op": "message", "conversation": d.conversation(ALICE, sid, "c1"), "text": "hello 1",
+                       "lane": lane, "seq": m1, "key": "m1"}) == (409, {"error": "released"})
+    assert post(d, sid, "m3", op="message", conversation="c1", text="hello 3")["ok"]["text"].startswith("echo: hello 3")
     d.server.admin().restore(before)  # to before the release: the entries as they were
     r = d.request(ALICE, sid, "m2")
-    assert r["status"] == "done" and r["low"] == 0 and r["result"]["ok"]["text"].startswith("echo: hello 2"), r
+    assert r["status"] == "done" and r["result"]["ok"]["text"].startswith("echo: hello 2"), r
+    assert client.low("m2") < m2
     assert d.request(ALICE, sid, "m3")["status"] == "unknown"  # after the restore point
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
-    until(lambda: d.request(ALICE, sid, "m2").get("low") == 3, 30, "released again")
+    assert client.raw({"op": "release", "lane": lane, "below": m2 + 1})[0] == 202
+    until(lambda: client.low("m2") == m2 + 1, 30, "released again")
 
 
 @pytest.mark.skipif(os.environ.get("ENTELIA_LONG") != "1", reason=(
@@ -164,15 +176,15 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
     as the Tool record is by T0′."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     rows, sizes = [], []
     turns = int(os.environ.get("ENTELIA_LONG_TURNS", "200"))  # smaller only to diagnose
     for k in range(1, turns + 1):
-        out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200, seq=k)
+        out = post(d, sid, f"m{k}", op="message", conversation="c1", text=f"note {k} " + "n" * 200)
         assert "ok" in out, out
         if k % 10 == 0:  # every result up to k read: released
-            assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": k + 1})[0] == 202
-            until(lambda: d.request(ALICE, sid, f"m{k}").get("low") == k + 1, 30, "the release committed")
+            assert d.release(ALICE, sid, f"m{k}")[0] == 202
+            until(lambda: d.request(ALICE, sid, f"m{k}")["status"] == "retired", 30, "the release committed")
         if k % 10 == 0:  # the Agent's state, finely: it rises and falls with compaction
             sizes.append(len(json.dumps(next(x for _, t, x, _ in d.states() if t == "std.agent"), sort_keys=True)))
         if k % 50 == 0:
@@ -205,12 +217,12 @@ def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
     from entelia_workspace.s3 import S3Storage
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    c1 = opened(d, sid, "c1")
     out = post(d, sid, "m1", op="message", conversation="c1", text=f"read {PLAN}")["ok"]["text"]
     assert out == "Plan: ship the standard library", out
     assert post(d, sid, "m2", op="message", conversation="c1", text="hello")["ok"]["text"].startswith("echo: hello")
     s3 = S3Storage({"s3": d.storage["s3"]})
-    root = f"/users/alice/.entelia/conversations/{sid}/c1/transcript"
+    root = f"/users/alice/.entelia/conversations/{sid}/{c1}/transcript"
     until(lambda: len(s3.list("users", "/", root)) >= 4, 30, "the transcript archived in the bucket")
     events = harness.transcript({n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)})
     assert [e["text"] for e in events if e["kind"] == "user"] == [f"read {PLAN}", "hello"]
@@ -220,7 +232,7 @@ def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
 
 def _runtime_keeps_files_and_writes_back(d):
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
     assert say("m1", "sh echo one > made.txt; mkdir -p out; echo written > out/w.txt; echo done") == "done"
     assert say("m2", "sh cat made.txt") == "one"  # the runtime kept the file between runs
@@ -253,7 +265,7 @@ def test_an_expired_credential_reference_is_replaced_and_the_call_sent_again(dep
     the Agent asks Auth for a new one and sends the call again, once."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
     assert "words: 3" in say("m1", "mcp a b c")
     time.sleep(1.5)
@@ -275,7 +287,7 @@ def test_a_replaced_tools_worker_reaches_the_same_bucket_resource(deployment):
     from entelia_workspace.s3 import S3Storage
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
     assert say("m1", "sh mkdir -p out; echo written-before > out/w.txt; echo done") == "done"
     targets = lambda: sorted((x["driver"], x["resource"]) for _, t, x, *_ in d.states() if t == "std.workspace")  # noqa: E731
@@ -302,7 +314,7 @@ def test_a_runtime_lost_with_its_worker_is_recreated_and_recorded(deployment):
     import shutil
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
     assert say("m1", "sh echo kept > kept.txt; echo done") == "done"
     sandbox = lambda: next(x for _, t, x, *_ in d.states() if t == "std.sandbox" and x.get("runtime"))  # noqa: E731
@@ -328,7 +340,7 @@ def test_an_asynchronous_run_is_started_cancelled_and_observed_across_a_worker_r
     started run outlives its tools Worker: the replacement polls it to its end."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     say = lambda key, text: json.loads(post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"])  # noqa: E731
     started = say("m1", "bg echo begun > begun.txt; sleep 60; echo never > never.txt")
     run = started["ok"]["run"]
@@ -355,7 +367,7 @@ def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deploym
     removed; ``end`` is answered only after the disposal."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
     run = json.loads(started["ok"]["text"])["ok"]["run"]
     pids = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
@@ -376,7 +388,7 @@ def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     and its Sandbox, go on."""
     d = deployment
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    opened(d, sid, "c1")
     started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
     run = json.loads(started["ok"]["text"])["ok"]["run"]
     [pid_file] = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
@@ -385,7 +397,7 @@ def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
     until(lambda: _gone(pid), 30, "the run cancelled")
     assert (pid_file.parent / "cancelled").exists() and runtime.exists()  # cancelled; the Sandbox stays
-    assert post(d, sid, "c2", op="open") == {"ok": {"conversation": "c2"}}  # the session goes on
+    opened(d, sid, "c2")  # the session goes on
 
 
 def _gone(pgid: int) -> bool:
@@ -412,9 +424,9 @@ def test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothi
     hold, log = d.dir / "hold", d.dir / "sandbox.log"
     hold.write_text("")
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-           {"key": "m1", "op": "message", "conversation": "c1", "text": "sh echo stale > paused.txt"})
+    opened(d, sid, "c1")
+    d.post(ALICE, sid, "m1",
+           {"op": "message", "conversation": "c1", "text": "sh echo stale > paused.txt"})
     until(lambda: log.exists() and log.read_text().strip(), 60, "the run about to start")
     [name] = [n for n in d.workers if "entelia/sandbox" in d.pools[n.rsplit("-", 1)[0]]]
     pool, paused = name.rsplit("-", 1)[0], d.workers[name]
@@ -456,14 +468,14 @@ def test_a_session_over_and_released_ends_what_was_made_for_it(deployment):
         return len(st["std.auth"]["bound"]), len(st["std.workspace"]["scopes"])
     before, chans, bound = by_type(), channels(), bindings()
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open", seq=0) == {"ok": {"conversation": "c1"}}
-    assert "ok" in post(d, sid, "m1", op="message", conversation="c1", text="hello", seq=1)
-    assert post(d, sid, "e1", op="end", seq=2) == {"ok": {}}
+    opened(d, sid, "c1")
+    assert "ok" in post(d, sid, "m1", op="message", conversation="c1", text="hello")
+    assert post(d, sid, "e1", op="end") == {"ok": {}}
     until(lambda: agents(d) == 0, what="the Agent ended")
     during = by_type()
     assert during["std.session"] == before.get("std.session", 0) + 1  # ended, not released: kept
     assert d.request(ALICE, sid, "m1")["result"]["ok"]  # a retry still reads its result
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"op": "release", "below": 3})[0] == 202
+    assert d.release(ALICE, sid)[0] == 202  # every lane, through its last request
     per_session = ("std.session", "std.registry", "std.ui", "std.sandbox")
     # U's own term is the first commit of a later activation; an exposed executor (its alias stays
     # bound, engine.md §13) is offered again within the scheduler's idle_offer_interval_ms (60 s)
@@ -500,9 +512,9 @@ def test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_n
         d.start_worker(f"{pool}-p", pool, url=net.url)
         hold.write_text("")
         sid = d.session(ALICE)
-        assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
-        d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-               {"key": "m1", "op": "message", "conversation": "c1", "text": "sh echo stale > partitioned.txt"})
+        opened(d, sid, "c1")
+        d.post(ALICE, sid, "m1",
+               {"op": "message", "conversation": "c1", "text": "sh echo stale > partitioned.txt"})
         until(lambda: log.exists() and log.read_text().strip(), 60, "the run about to start")
         net.cut()
         time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over

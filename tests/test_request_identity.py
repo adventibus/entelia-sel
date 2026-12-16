@@ -294,9 +294,10 @@ def test_at_the_work_lane_limit_control_and_reclamation_still_go_through(worker)
     base = lane_of(s, CTRL)["from"]
     s, _ = settle_user(UserSession(), s, [ask(base, "a", lane=CTRL, op="respond", prompt="p"),
                                          ask(base + 1, "s", lane=CTRL, op="stop", conversation="none"),
-                                         lane_close(ids[1]), release(1024 * 3, lane=ids[2])])
+                                         lane_close(ids[1]), release(1024 * 2 + 10, lane=ids[2])])
     assert len(by_seq(s, base)) == 1 and len(by_seq(s, base + 1)) == 1
-    assert lane_of(s, ids[1]).get("open") is False and lane_of(s, ids[2]).get("low") == 1024 * 3
+    # released part-way, so the lane is not finished and stays (R5 drops a lane released to its end)
+    assert lane_of(s, ids[1]).get("open") is False and lane_of(s, ids[2]).get("low") == 1024 * 2 + 10
     assert len(by_seq(s, 0)) == 1, "the entry accepted before the limit is kept"
 
 
@@ -373,7 +374,7 @@ def _gateway(submitted: list, lanes: dict | None = None):
     g.allowed = lambda principal, op: f"session:{op}" in scopes.get(principal, set())
     g.policy = type("Policy", (), {"allow": staticmethod(lambda p, a: a in scopes.get(p, set()))})()
     g.identity = type("Identity", (), {"mint": staticmethod(lambda p, a, **k: "assertion")})()
-    g.submit = lambda alias, body: (submitted.append(body), 202)[1]
+    g.submit = lambda alias, body, generation=None: (submitted.append(body), 202)[1]
     return g
 
 

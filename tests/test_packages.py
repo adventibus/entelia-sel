@@ -76,7 +76,7 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     hold = d.dir / "hold"
     hold.write_text("")
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     log = d.dir / "sandbox.log"
     until(lambda: log.exists() and log.read_text().strip(), what="the run started")
     d.kill_worker("tools-1")
@@ -90,7 +90,7 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
 
     d.start_worker("tools-2", "tools")
     prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]  # the agents pool asks the user
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", ALICE, {"key": "r1", "answer": "yes"})
+    d.respond(ALICE, sid, prompt, "r1", "yes")
     ok = d.done(ALICE, sid, "t1")["result"]["ok"]
     assert "lines: ?" in ok["text"] and [u["tool"] for u in ok["uncertain"]] == ["sandbox"], ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
@@ -112,9 +112,9 @@ def test_every_package_runs_from_its_own_environment_installed_from_wheels(deplo
     assert set(standard) <= set(d.pools), d.pools  # and any independent package added (``artifacts.py add``)
     assert d.pools["control"] == ["entelia/core", "entelia/session"]  # std.sessions has no descriptor
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", ALICE, {"key": "r1", "answer": "yes"})
+    d.respond(ALICE, sid, prompt, "r1", "yes")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "lines: 3" in text and "words:" in text, text
     for name, proc in d.workers.items():

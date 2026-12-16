@@ -36,7 +36,7 @@ def local_model(doc: dict) -> None:
 
 
 def post(d, sid: str, key: str, timeout: float = 600, **body) -> dict:
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **body})
+    status, out = d.post(ALICE, sid, key, {**body})
     assert status == 202, out
     return d.done(ALICE, sid, key, timeout=timeout)["result"]
 
@@ -67,11 +67,11 @@ def test_a_local_inference_process_serves_the_agent_and_its_loss_is_reported(dep
     until = time.monotonic() + 30
     while served() and time.monotonic() < until:
         time.sleep(0.5)
-    status, out = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                         {"key": "m2", "op": "message", "conversation": "c1", "text": "Answer with one word: what colour is snow?"})
+    status, out = d.post(ALICE, sid, "m2",
+                         {"op": "message", "conversation": "c1", "text": "Answer with one word: what colour is snow?"})
     assert status == 202, out
     time.sleep(10)  # the inference fails meanwhile: tried again, the turn waits
-    pending = d.call("GET", f"/v1/sessions/{sid}/requests/m2", ALICE)[1]
+    pending = d.request(ALICE, sid, "m2")
     assert pending["status"] == "dispatched", pending
     restarted = subprocess.Popen(cmd, shell=True, start_new_session=True,  # the operator's command, as given
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

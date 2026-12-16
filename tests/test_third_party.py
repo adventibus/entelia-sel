@@ -29,7 +29,7 @@ def test_a_third_party_tool_is_discovered_and_used(deployment):
     d = deployment
     d.start_worker("acme-1", "acme")
     sid = d.session(ALICE)
-    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "hello acme"})
+    status, body = d.post(ALICE, sid, "t1", {"text": "hello acme"})
     assert status == 202, body
     assert d.done(ALICE, sid, "t1")["result"]["ok"]["text"] == "acme said HELLO ACME"
     [r] = [x for _, t, x, _ in d.states() if t == "std.registry" and any(e[0] == "acme" for e in x["D"])

@@ -58,9 +58,9 @@ def test_users_sign_in_with_id_tokens_and_see_only_their_own(deployment):
     alice, bob = d.dex.token("alice"), d.dex.token("bob")
     assert d.call("POST", "/v1/sessions", "tok-alice")[0] == 401  # the users file is not consulted
     sid = d.session(alice)
-    d.call("POST", f"/v1/sessions/{sid}/requests", alice, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(alice, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     prompts = until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", alice)[1]["prompts"], what="a prompt")
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompts[0]['prompt']}", alice, {"key": "r1", "answer": "yes"})
+    d.respond(alice, sid, prompts[0]['prompt'], "r1", "yes")
     assert d.done(alice, sid, "r1")["result"] == {"ok": {"answer": "yes", "by": "alice"}}
     assert "words:" in d.done(alice, sid, "t1")["result"]["ok"]["text"]
     assert d.call("GET", f"/v1/sessions/{sid}", bob)[0] == 404

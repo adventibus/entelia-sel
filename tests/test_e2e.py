@@ -21,7 +21,7 @@ ALICE, BOB, CAROL, DAVE, ERIN = "tok-alice", "tok-bob", "tok-carol", "tok-dave",
 def answer(d, token, sid, key, text):
     """Answers the session's open prompt, named by the identity the gateway lists."""
     prompt = d.prompted(token, sid)["prompts"][-1]["prompt"]
-    return d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", token, {"key": key, "answer": text})
+    return d.respond(token, sid, prompt, key, text)
 
 
 def direct(d, principal, sid, body):
@@ -38,6 +38,15 @@ def direct(d, principal, sid, body):
     assert r.status_code in (200, 201, 202), r.text
 
 
+def placed(d, token, sid, key, body):
+    """``body`` numbered in the lane of ``token``'s client (reserved as needed), for ``direct``."""
+    c = d.client(token, sid)
+    lane = c.lane("control" if body.get("op") in c.CONTROL else "work")
+    c.sent[key] = (lane[0], lane[1])
+    lane[1] += 1
+    return {**body, "key": key, "lane": c.sent[key][0], "seq": c.sent[key][1]}
+
+
 def user_state(d, sid):
     return next(x for _, t, x, _ in d.states() if t == "std.session" and x["session"] == sid)
 
@@ -45,8 +54,8 @@ def user_state(d, sid):
 def test_session_task_with_every_service(deployment):
     d = deployment
     sid = d.session(ALICE)
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    status, _ = d.post(ALICE, sid, "t1",
+                       {"text": "summarize /users/alice/notes/plan.md"})
     assert status == 202
 
     # the Agent's question reaches Alice through her User executor's committed data
@@ -61,7 +70,7 @@ def test_session_task_with_every_service(deployment):
     # SEL10: the prompt is resolved once; a responder in A answering again gets the recorded
     # resolution and changes nothing; observers see its status and resolution
     pid = prompts[0]["prompt"]
-    again = d.call("POST", f"/v1/sessions/{sid}/prompts/{pid}", ALICE, {"key": "r2", "answer": "no"})
+    again = d.respond(ALICE, sid, pid, "r2", "no")
     assert again[0] == 202, again
     assert d.done(ALICE, sid, "r2")["result"] == resolved
     [seen] = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
@@ -80,17 +89,22 @@ def test_session_task_with_every_service(deployment):
     runs = (d.dir / "sandbox.log").read_text().splitlines()
     assert [json.loads(r)["argv"] for r in runs] == [["wc", "-l", "plan.md"]]
 
-    # a retry with the same key and request changes nothing; another request under it conflicts
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "something else"})
-    until(lambda: d.request(ALICE, sid, "t1")["status"] == "conflict", what="conflict")
+    # a retry (the same seq and request) changes nothing; another request under its seq conflicts,
+    # and the first request's result stays readable
+    lane, seq = d.client(ALICE, sid).placed("t1")
+    first = {"op": "task", "key": "t1", "lane": lane, "seq": seq}
+    assert d.client(ALICE, sid).raw({**first, "text": "summarize /users/alice/notes/plan.md"})[0] == 202
+    assert d.client(ALICE, sid).raw({**first, "text": "something else"})[0] == 202
+    r = until(lambda: (r := d.request(ALICE, sid, "t1")).get("conflict") and r, what="conflict")
+    assert r["status"] == "done" and "ok" in r["result"], r
+    assert len([e for e in user_state(d, sid)["requests"].values() if e.get("key") == "t1"]) == 1
 
     # Bob: his own session; nothing of Alice's is visible to him; his scope excludes her files
     bob = d.session(BOB)
     assert d.call("GET", f"/v1/sessions/{sid}", BOB)[0] == 404
     assert d.call("GET", f"/v1/sessions/{sid}/requests/t1", BOB)[0] == 404
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"key": "x", "text": "hi"})[0] == 404
-    d.call("POST", f"/v1/sessions/{bob}/requests", BOB, {"key": "b1", "text": "summarize /users/alice/notes/plan.md"})
+    assert d.post(BOB, sid, "x", {"text": "hi"})[0] == 404
+    d.post(BOB, bob, "b1", {"text": "summarize /users/alice/notes/plan.md"})
     out = d.done(BOB, bob, "b1")["result"]["ok"]["text"]
     assert "cannot read" in out and "out_of_scope" in out, out
 
@@ -141,7 +155,7 @@ def test_unauthenticated_and_unauthorized(deployment):
 
     # Dave has a session but no Allow for any request in it: refused at the gateway, and by U
     dave = d.session(DAVE)
-    assert d.call("POST", f"/v1/sessions/{dave}/requests", DAVE, {"key": "d1", "text": "hi"})[0] == 403
+    assert d.post(DAVE, dave, "d1", {"text": "hi"})[0] == 403
     direct(d, "dave", dave, {"op": "task", "key": "d2", "text": "hi"})
     # Bob's valid credential on Alice's session (allowed tasks in general, not hers)
     direct(d, "bob", alice, {"op": "task", "key": "b1", "text": "summarize /users/alice/notes/plan.md"})
@@ -153,13 +167,14 @@ def test_unauthenticated_and_unauthorized(deployment):
 def test_delegation(deployment):
     """A delegation (SEL7.3 I4): Alice lets Bob respond in her session. Bob then sees and answers
     her prompts, but may not submit tasks (outside the scope), nor delegate further; Carol sees
-    nothing. Bob's answer reaches the Agent with Bob as the responder."""
+    nothing. Bob's answer reaches the Agent with Bob as the responder. Bob numbers his answers in
+    his own lane, so the delegation names ``reserve`` too (R7)."""
     d = deployment
     sid = d.session(ALICE)
     assert d.call("GET", f"/v1/sessions/{sid}", BOB)[0] == 404
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "g1", "op": "delegate", "to": "bob", "scope": ["respond"]})
+    d.post(ALICE, sid, "g1", {"op": "delegate", "to": "bob", "scope": ["respond", "reserve"]})
     assert d.done(ALICE, sid, "g1")["result"] == {"ok": {}}
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     assert answer(d, BOB, sid, "r1", "from bob")[0] == 202
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "style: from bob" in text, text
@@ -170,12 +185,15 @@ def test_delegation(deployment):
     assert list(answered.values()) == ["bob"]
 
     assert d.request(BOB, sid, "t1")["status"] == "unknown"  # Alice's task: not Bob's to see
-    d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"key": "b1", "text": "hi"})
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", BOB,
-                  {"key": "b2", "op": "delegate", "to": "carol", "scope": ["respond"]})[0] == 403  # no Allow
-    direct(d, "bob", sid, {"op": "delegate", "key": "b3", "to": "carol", "scope": ["respond"]})  # nor in scope
+    assert d.post(BOB, sid, "b1", {"text": "hi"})[0] == 403  # outside his scope: the gateway's answer
+    assert d.post(BOB, sid, "b2",
+                  {"op": "delegate", "to": "carol", "scope": ["respond"]})[0] == 403  # no Allow
+    # past the gateway, in a work lane of his own: U refuses both itself (BoundAuthorized)
+    direct(d, "bob", sid, placed(d, BOB, sid, "b3", {"op": "delegate", "to": "carol", "scope": ["respond"]}))
+    direct(d, "bob", sid, placed(d, BOB, sid, "b4", {"op": "task", "text": "hi"}))
     until(lambda: user_state(d, sid)["refused"] == 2, what="Bob's task and delegation refused")
-    assert user_state(d, sid)["delegations"] == [["bob", ["respond"]]]
+    assert not {"b3", "b4"} & {e.get("key") for e in user_state(d, sid)["requests"].values()}
+    assert user_state(d, sid)["delegations"] == [["bob", ["reserve", "respond"]]]
     assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404
 
 
@@ -188,7 +206,7 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     hold = d.dir / "hold"
     hold.write_text("")
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     log = d.dir / "sandbox.log"
     until(lambda: log.exists() and log.read_text().strip(), what="the run started")
     for name in list(d.workers):  # every pool's Worker
@@ -220,7 +238,7 @@ def test_restore_shows_the_retained_state(deployment):
     undone. Answering again completes the task."""
     d = deployment
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     before = d.prompted(ALICE, sid)["journal_length"]
     answer(d, ALICE, sid, "r1", "yes")
     d.done(ALICE, sid, "t1")
@@ -242,14 +260,14 @@ def test_stale_response_after_restore(deployment):
     d = deployment
     sid = d.session(ALICE)
     start = d.request(ALICE, sid, "none")["journal_length"]
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     old = d.prompted(ALICE, sid)["prompts"][0]["prompt"]
     d.server.admin().restore(start)
     assert d.request(ALICE, sid, "t1")["status"] == "unknown"
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     new = d.prompted(ALICE, sid)["prompts"]
     assert [p["prompt"] for p in new] != [old], (new, old)
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{old}", ALICE, {"key": "stale", "answer": "stale"})
+    d.respond(ALICE, sid, old, "stale", "stale")
     assert d.done(ALICE, sid, "stale")["result"] == {"refused": "unknown_prompt"}
     assert d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["status"] == "pending"
     answer(d, ALICE, sid, "r1", "fresh")
@@ -278,7 +296,7 @@ def test_each_session_has_its_own_sandbox(deployment):
     by review: a shared Sandbox could be made to run over another caller's Workspace end)."""
     d = deployment
     s1, s2 = d.session(ALICE), d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{s1}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, s1, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     d.prompted(ALICE, s1)
     sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
     assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
@@ -333,8 +351,8 @@ def test_a_task_runs_in_a_container_over_a_workspace_on_s3(deployment):
     bucket. No program changed."""
     d = deployment
     sid = d.session(ALICE)
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    status, _ = d.post(ALICE, sid, "t1",
+                       {"text": "summarize /users/alice/notes/plan.md"})
     assert status == 202
     until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
     pid = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["prompt"]
@@ -354,8 +372,8 @@ def test_a_task_calls_an_mcp_server_over_streamable_http(deployment):
     and the call's idempotency key; no program changed."""
     d = deployment
     sid = d.session(ALICE)
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    status, _ = d.post(ALICE, sid, "t1",
+                       {"text": "summarize /users/alice/notes/plan.md"})
     assert status == 202
     until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
     assert answer(d, ALICE, sid, "r1", "yes")[0] == 202
@@ -380,16 +398,16 @@ def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_c
     recorded history, the committed states or the logs."""
     d = deployment
     sid = d.session(ALICE)
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                       {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    status, _ = d.post(ALICE, sid, "t1",
+                       {"text": "summarize /users/alice/notes/plan.md"})
     assert status == 202
     ask = _prompt(d, sid, "Authorize access to mcp")
     url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
     r = httpx.get(url, follow_redirects=True, timeout=10)  # the user's browser: consent, then the callback
     assert r.status_code == 200 and "authorized" in r.text, r.text
-    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "done"})[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", "done")[0] == 202
     summarize = _prompt(d, sid, "Summarize")
-    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})[0] == 202
+    assert d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")[0] == 202
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert f"words: {len(PLAN.split())}" in text, text
     calls = [json.loads(x) for x in (d.dir / "mcp.log").read_text().splitlines()]
@@ -414,13 +432,13 @@ def test_oauth_with_openbao_keeps_every_token_out_of_the_hosts_files(deployment)
     pending authorization, the token and its refresh are in OpenBao; no OAuth file is written."""
     d = deployment
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Authorize access to mcp")
     url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
     assert httpx.get(url, follow_redirects=True, timeout=10).status_code == 200
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "done"})
+    d.respond(ALICE, sid, ask['prompt'], "a1", "done")
     summarize = _prompt(d, sid, "Summarize")
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     assert f"words: {len(PLAN.split())}" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     _no_oauth_secret_anywhere(d, url)
     assert not (d.dir / "vault").exists() or not any((d.dir / "vault").rglob("*"))
@@ -430,11 +448,11 @@ def test_oauth_with_openbao_keeps_every_token_out_of_the_hosts_files(deployment)
 def test_refusing_the_authorization_refuses_the_call(deployment):
     d = deployment
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Authorize access to mcp")
-    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": "no"})[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", "no")[0] == 202
     summarize = _prompt(d, sid, "Summarize")
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "| ? |" in text or "words: ?" in text or "not_authorized" in text, text  # no word statistics
     assert not (d.dir / "mcp.log").exists()  # the tool never ran
@@ -448,16 +466,16 @@ def test_a_delegation_never_crosses_a_tenant(deployment):
     cannot delegate hers to Alice either."""
     d = deployment
     sid, theirs = d.session(ALICE), d.session(ERIN)
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                  {"key": "g1", "op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
-    direct(d, "alice", sid, {"op": "delegate", "key": "g2", "to": "erin", "scope": ["respond"]})
+    assert d.post(ALICE, sid, "g1",
+                  {"op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
+    direct(d, "alice", sid, placed(d, ALICE, sid, "g2", {"op": "delegate", "to": "erin", "scope": ["respond"]}))
     assert d.done(ALICE, sid, "g2")["result"] == {"refused": "denied"}  # U's own Allow
     assert user_state(d, sid)["delegations"] == []
     assert d.call("GET", f"/v1/sessions/{sid}", ERIN)[0] == 404
-    assert d.call("POST", f"/v1/sessions/{theirs}/requests", ERIN,
-                  {"key": "e1", "op": "delegate", "to": "alice", "scope": ["respond"]})[0] == 403
-    assert d.call("POST", f"/v1/sessions/{sid}/requests", ALICE,
-                  {"key": "g3", "op": "delegate", "to": "bob", "scope": ["respond"]})[0] == 202  # inside her tenant
+    assert d.post(ERIN, theirs, "e1",
+                  {"op": "delegate", "to": "alice", "scope": ["respond"]})[0] == 403
+    assert d.post(ALICE, sid, "g3",
+                  {"op": "delegate", "to": "bob", "scope": ["respond"]})[0] == 202  # inside her tenant
     assert d.done(ALICE, sid, "g3")["result"] == {"ok": {}}
 
 
@@ -475,13 +493,13 @@ def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployme
     so."""
     d = deployment
     sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Allow sandbox__run")
     assert '"argv": ["wc", "-l", "plan.md"]' in ask["question"], ask
     assert not (d.dir / "sandbox.log").exists()  # nothing ran before the answer
-    assert d.call("POST", f"/v1/sessions/{sid}/prompts/{ask['prompt']}", ALICE, {"key": "a1", "answer": said})[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", said)[0] == 202
     summarize = _prompt(d, sid, "Summarize")
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{summarize['prompt']}", ALICE, {"key": "r1", "answer": "yes"})
+    d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     log = d.dir / "sandbox.log"
     if said == "yes":

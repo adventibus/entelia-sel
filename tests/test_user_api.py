@@ -15,7 +15,7 @@ ALICE, BOB = "tok-alice", "tok-bob"
 
 
 def file(d, token: str, sid: str, key: str, **req) -> dict:
-    status, body = d.call("POST", f"/v1/sessions/{sid}/requests", token, {"key": key, "op": "file", **req})
+    status, body = d.post(token, sid, key, {"op": "file", **req})
     assert status == 202, (status, body)
     return d.done(token, sid, key)["result"]
 
@@ -43,8 +43,8 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
 def test_another_user_cannot_reach_a_sessions_files(deployment):
     d = deployment
     sid = d.session(ALICE)
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/requests", BOB,
-                       {"key": "x1", "op": "file", "action": "read", "path": "/users/alice/notes/plan.md"})
+    status, _ = d.post(BOB, sid, "x1",
+                       {"op": "file", "action": "read", "path": "/users/alice/notes/plan.md"})
     assert status == 404  # not bob's session: the gateway does not submit it
     bobs = d.session(BOB)
     assert file(d, BOB, bobs, "x2", action="read", path="/users/alice/notes/plan.md") == {"refused": "out_of_scope: path must be absolute, within /users/bob"}
@@ -60,7 +60,7 @@ def test_a_conversations_history_is_its_archived_transcript_read_through_the_api
     from entelia_agent.harness import transcript
     d = deployment
     sid = d.session(ALICE)
-    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+    post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
     assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
     said = [post(f"m{i}", op="message", conversation="c1", text=t)["ok"]["text"] for i, t in enumerate(["hello", "again"])]
@@ -77,7 +77,7 @@ def test_a_conversations_history_is_its_archived_transcript_read_through_the_api
     # another session of the same principal, the same key c1: its own history, both whole (found by
     # the reference deployment: one directory per key let two chains mix)
     sid2 = d.session(ALICE)
-    post2 = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid2}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+    post2 = lambda key, **b: (d.post(ALICE, sid2, key, {**b}),  # noqa: E731
                               d.done(ALICE, sid2, key)["result"])[1]
     assert post2("c1", op="open") == {"ok": {"conversation": "c1"}}
     post2("m0", op="message", conversation="c1", text="other")
@@ -98,7 +98,7 @@ def test_a_users_settings_set_only_what_the_target_allows(deployment):
     import json
     d = deployment
     sid = d.session(ALICE)
-    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+    post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
     assert post("c0", op="open") == {"ok": {"conversation": "c0"}}
     settings = {"limits": {"turn_tool_calls": 0}, "home": "/users/bob", "model_source": {"name": "other"}}
@@ -124,7 +124,7 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     import httpx
     d = deployment
     sid = d.session(ALICE)
-    post = lambda key, **b: (d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, **b}),  # noqa: E731
+    post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
     assert post("c1", op="open") == {"ok": {"conversation": "c1"}}
     answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
@@ -307,7 +307,7 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
     sid = d.session(ALICE)
 
     def poster(s):
-        return lambda key, **b: (d.call("POST", f"/v1/sessions/{s}/requests", ALICE, {"key": key, **b}),
+        return lambda key, **b: (d.post(ALICE, s, key, {**b}),
                                  d.done(ALICE, s, key)["result"])[1]
     post = poster(sid)
     assert post("c1", op="open") == {"ok": {"conversation": "c1"}}

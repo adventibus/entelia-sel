@@ -357,9 +357,11 @@ class Reference:
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui", "use:agents",
               "use:docs", "credential:mcp", "session:task", "session:respond", "session:open", "session:message",
-              "session:stop", "session:close", "session:refresh", "session:end", "session:file", "session:delegate"],
+              "session:stop", "session:close", "session:refresh", "session:end", "session:file", "session:delegate",
+              "session:reserve", "session:release", "session:lane_close"],
     "bob": ["createSession", "use:model", "use:workspace", "use:ui", "session:task", "session:respond", "session:open",
-            "session:message", "session:close", "session:end", "session:file"],
+            "session:message", "session:close", "session:end", "session:file", "session:reserve", "session:release",
+            "session:lane_close"],
 }, "tenants": {"example": {"members": ["alice", "bob", "carol"]}, "other": {"members": ["erin"]}}}
 
 

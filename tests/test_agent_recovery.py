@@ -36,7 +36,7 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
                    for e in x["record"] if e["req"]["op"] == "run")
 
     def submit(key: str) -> None:
-        status, body = d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, "text": TASK})
+        status, body = d.post(ALICE, sid, key, {"text": TASK})
         assert status == 202, body
 
     answered: set[str] = set()
@@ -50,8 +50,7 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
             for p in d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]:
                 if p["prompt"] not in answered:
                     answered.add(p["prompt"])
-                    d.call("POST", f"/v1/sessions/{sid}/prompts/{p['prompt']}", ALICE,
-                           {"key": f"r-{p['prompt']}", "answer": "yes"})
+                    d.respond(ALICE, sid, p["prompt"], f"r-{p['prompt']}", "yes")
             return None
         return until(step, 90, f"{key} done")["result"]["ok"]["text"]
 

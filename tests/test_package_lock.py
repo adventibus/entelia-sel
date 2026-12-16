@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def read_pdf(d, sid: str, key: str) -> str:
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": key, "text": "read /users/alice/report.pdf"})
+    d.post(ALICE, sid, key, {"text": "read /users/alice/report.pdf"})
     return d.done(ALICE, sid, key)["result"]["ok"]["text"]
 
 

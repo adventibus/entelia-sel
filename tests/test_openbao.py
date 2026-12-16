@@ -61,9 +61,9 @@ def test_a_deployment_whose_secrets_are_only_in_openbao(deployment):
     assert "resource_secrets_file" not in json.loads(d.cfg.read_text())
     alice = "tok-alice"
     sid = d.session(alice)
-    d.call("POST", f"/v1/sessions/{sid}/requests", alice, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.post(alice, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     prompts = until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", alice)[1]["prompts"], what="a prompt")
-    d.call("POST", f"/v1/sessions/{sid}/prompts/{prompts[0]['prompt']}", alice, {"key": "r1", "answer": "yes"})
+    d.respond(alice, sid, prompts[0]['prompt'], "r1", "yes")
     text = d.done(alice, sid, "t1")["result"]["ok"]["text"]
     assert "words:" in text, text
     assert len((d.dir / "mcp.log").read_text().splitlines()) == 1

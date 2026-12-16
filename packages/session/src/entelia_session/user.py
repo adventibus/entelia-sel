@@ -1,7 +1,8 @@
 """The User executor (SEL7, SEL9; docs/spec/programs.md §8).
 
 **User executor** ``U`` (exposed by its Worker as ``session.<id>``): ingress record I0–I4 keyed by
-the client's key; a request is committed only if BoundAuthorized: the assertion verifies to a
+the request's ``seq`` in a lane (proposals/request-identity.md, revision 5; ``lanes.py``); a request
+is committed only if BoundAuthorized: the assertion verifies to a
 principal ``u``, ``Allow(u, session:<op>)`` holds, and ``u`` is ``U``'s principal or holds a recorded
 delegation covering the operation (delegations are added only by the principal's admitted
 ``delegate`` request). A task goes to a new executor of the configured ``target`` type: for it, ``U``
@@ -35,50 +36,39 @@ from entelia_std import protocol as P
 from entelia_std.base import Standard, StdState, json_input
 from entelia_std.fragments import Caller, Environment, Invalid, Server
 
+from . import lanes as L
+
+
+UNCOMPARED = ("assertion", "key", "generation")  # R3: "equal" compares every other field
+
 
 def digest(req: dict) -> str:
-    return hashlib.sha256(json.dumps({k: v for k, v in req.items() if k != "assertion"},
+    return hashlib.sha256(json.dumps({k: v for k, v in req.items() if k not in UNCOMPARED},
                                      sort_keys=True).encode()).hexdigest()
 
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
-DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh")  # the requests a delegation may cover (its scope σ)
+# the requests a delegation may cover (its scope σ); reserve, release and lane_close only if named (R7)
+DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh", "reserve", "release", "lane_close")
 
 
 def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
     """``BoundAuthorized_{u0,Del}`` (SEL7.3): the principal ``u`` the assertion authenticates
     (``Auth(k) = (u, c)``), if ``Allow(u, c, q)`` and either ``u = u0`` or a recorded delegation
     ``(u, σ)`` covers ``q``; else ``None``. ``q`` is the request's operation, and ``Allow`` is asked
-    for the action ``session:<op>``."""
+    for the action ``session:<op>``. Delegations are those of the commit's view (R0, R8)."""
     if claims is None or not isinstance(op, str):
         return None
     u = claims["sub"]
     if not authz.allow(u, f"session:{op}"):
         return None
-    if u == s.principal or any(d == u and op in scope for d, scope in s.delegations):
+    if u == s.principal or any(d == u and op in scope for d, scope in L.viewed_delegations(s)):
         return u
     return None
 
 
 def is_count(x: Any) -> bool:
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
-
-
-def release(s: Any, below: int) -> None:
-    """I0′ (proposals/ingress-record-release.md §2): ``low := max(low, b)``, then the entries
-    with ``seq < low`` go. ``b`` is lowered first to the ``seq`` of any entry not yet settled, or
-    still named by a call: the client asks this only once those are done and read, and U never
-    drops what it still needs. Entries without ``seq`` are never released."""
-    busy = {c.get("request") for c in s.calls}
-    held = [r["seq"] for k, r in s.requests.items() if "seq" in r and (r["status"] != "done" or k in busy)]
-    low = max(s.watermark, min([below, *held]))
-    if low == s.watermark:
-        return
-    s.watermark = low
-    gone = [k for k, r in s.requests.items() if "seq" in r and r["seq"] < low]
-    for k in gone:
-        del s.requests[k]
-    s.conflicts = [k for k in s.conflicts if k not in gone]
 
 
 def resolution(prompt: dict) -> dict:
@@ -103,12 +93,11 @@ class SessionState(StdState):
     target: dict = {"type": "std.agent"}  # what tasks go to: a type taking ``env`` and ``tools``,
     # and ``init``: further initialization parameters of every task's executor (e.g. its model_source)
     delegations: list = []  # [principal, scope]
-    requests: dict = {}  # the ingress record, by the client's key
-    conflicts: list = []
-    # I0′: the watermark (``low`` in the proposal and the User API); requests of a lower ``seq`` were
-    # released and are refused. Not named ``low``: that name marks a Tool's per-end T0′ bound, and a
-    # program with it is taken for a Tool that reads ``release`` itself (fragments.Server)
-    watermark: int = 0
+    requests: dict = {}  # the ingress record, by the decimal form of the request's seq (R1)
+    conflicts: list = []  # seqs (decimal) that received a different request (R3)
+    next_seq: int = 0  # the first number never handed out (R2)
+    lanes: dict = {}  # lane id → {owner, kind, from, low, to, by, open, over} (R2, R4, R5, R10)
+    fresh: list = []  # what this commit's intake made, not yet in its view (R0; lanes.py)
     prompts: list = []  # {iota, question, status: pending|resolved, answer?, by?} (SEL10)
     refused: int = 0
     descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
@@ -129,14 +118,20 @@ SETTLED = ("settled", "refused", "uncertain")  # a closer whose answer came (or 
 
 
 def first(g: Any, status: str, *ops: str) -> str | None:
-    """The first request in ``status`` of one of the operations ``ops``."""
-    return next((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] in ops), None)
+    """The first request (the lowest seq, R1) in ``status`` of one of the operations ``ops``."""
+    return min((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] in ops),
+               key=int, default=None)
+
+
+def first_where(requests: dict, test: Any) -> str | None:
+    return min((k for k, r in requests.items() if test(r)), key=int, default=None)
 
 
 REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"), ("done", ABSENT)],  # done → ABSENT: a release
                  "prompts": [("pending", "resolved")]}
 STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
+AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
 FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
 FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive")
 FILE_MAX = 1 << 20  # characters of text or base64 data a ``file`` request may carry (it is committed)
@@ -214,79 +209,117 @@ class UserSession(Standard):
 
     @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=REQUEST_EDGES)
     def take_input(self, c: Any, body: bytes) -> None:
+        """One input, in the commit's input order (R0). Lane operations first (R2, R4, R10), then a
+        numbered request (R3): placed in a lane of the view, authorized by the view's delegations,
+        within R9's limits; otherwise nothing but the ``refused`` count changes."""
         value, s = json_input(body), c.state
-        key = value.get("key")
         claims = authz.verify_assertion(value.get("assertion"), s.alias)
-        if value.get("op") == "release":  # I0′: the principal's own, never recorded itself
-            if claims is None or claims["sub"] != s.principal or not is_count(value.get("below")):
+        op = value.get("op")
+        u = admitted(s, claims, op)
+        if op in ("reserve", "lane_close", "release"):
+            busy = {str(call.get("request")) for call in s.calls}
+            taken = u is not None and (
+                L.reserve(s, u, value.get("lane"), value.get("at"), value.get("kind", "work")) if op == "reserve"
+                else L.lane_close(s, u, value.get("lane")) if op == "lane_close"
+                else L.release(s, u, value.get("lane"), value.get("below"), busy))
+            if not taken:
                 s.refused += 1
-            else:
-                release(s, value["below"])
             return
-        seq = value.get("seq")
-        if is_count(seq) and seq < s.watermark:  # released: refused, never recorded nor run again
-            s.refused += 1
+        seq, lane, key = value.get("seq"), value.get("lane"), value.get("key")
+        if u is None or (key is not None and not (isinstance(key, str) and P.is_key(key))) \
+                or not L.placed(s, u, lane, seq, op):
+            s.refused += 1  # unsequenced, outside the requester's lane, or not BoundAuthorized (R3, R6)
             return
-        u = admitted(s, claims, value.get("op"))
-        if u is None or not isinstance(key, str) or not P.is_key(key):
-            s.refused += 1  # not BoundAuthorized: nothing of it is committed but the count
+        k, d = str(seq), digest(value)
+        if k in s.requests:  # I2: a retry changes nothing; a different request is a conflict
+            if s.requests[k]["digest"] != d and k not in s.conflicts:
+                s.conflicts.append(k)
             return
-        d = digest(value)
-        if key in s.requests:  # I2: a retry changes nothing; a different request is a conflict
-            if s.requests[key]["digest"] != d and key not in s.conflicts:
-                s.conflicts.append(key)
+        retry = [n for n, cl in s.closers.items() if cl["st"] == "refused" and cl.get("retry")]
+        cleanup = s.ending and op == "end" and u == s.principal and retry \
+            and not any(r["op"] == "end" and r["status"] == "accepted" for r in s.requests.values())
+        if s.ending and op not in AFTER_END and not cleanup:
+            s.refused += 1  # R9: after end, no new work, and stop or close has nothing left to do
             return
+        entry = {"op": op, "by": u, "digest": d, "out": None, "seq": seq, "lane": lane,
+                 **({"key": key} if key is not None else {})}
+        first_end = op == "end" and not s.ending
+        if not L.room(s, op, entry, first_end):
+            s.refused += 1  # R9: nothing accepted is touched
+            return
+        self.intake(s, k, value, u, entry, retry if cleanup else [])
+        if s.requests[k]["status"] == "done":  # settled in this commit: not done in its view (R4)
+            s.fresh.append(L.seq_mark(seq))
+
+    @staticmethod
+    def intake(s: Any, k: str, value: dict, u: str, entry: dict, retry: list) -> None:
+        """The entry of an admitted request (I1), by what it asks."""
         op = value["op"]
-        entry = {"op": op, "by": u, "digest": d, "out": None, **({"seq": seq} if is_count(seq) else {})}
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
         conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
-        retry = [n for n, c in s.closers.items() if c["st"] == "refused" and c.get("retry")]
-        if seq is not None and not is_count(seq):
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
-        elif s.ending and op == "end" and u == s.principal and retry \
-                and not any(r["op"] == "end" and r["status"] == "accepted" for r in s.requests.values()):
-            for n in retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
+        if retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
+            for n in retry:
                 s.closers[n].update(st="held")
-            s.requests[key] = {**entry, "status": "accepted"}
-        elif s.ending and op in (*STARTS, *RELAYED, "end", "file"):
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("ended")}
+            s.requests[k] = {**entry, "status": "accepted"}
         elif op == "task" and isinstance(value.get("text"), str):
-            s.requests[key] = {**entry, "text": value["text"], "status": "accepted"}
+            s.requests[k] = {**entry, "text": value["text"], "status": "accepted"}
         elif op == "open":
-            s.requests[key] = {**entry, "status": "accepted"}
+            s.requests[k] = {**entry, "status": "accepted"}
         elif op in RELAYED and conv is None:
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("unknown_conversation")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("unknown_conversation")}
+        elif op == "stop" and conv["status"] != "open":
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("already_stopped")}
         elif op in RELAYED and conv["status"] != "open":
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("closed")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("closed")}
         elif op == "message" and not isinstance(value.get("text"), str):
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("bad_request")}
         elif op in RELAYED:
-            s.requests[key] = {**entry, "conversation": value["conversation"], "status": "accepted",
-                               **({"text": value["text"]} if op == "message" else {})}
+            s.requests[k] = {**entry, "conversation": value["conversation"], "status": "accepted",
+                             **({"text": value["text"]} if op == "message" else {})}
         elif op == "file" and file_request(value) is not None:  # the principal's own (not delegable)
-            s.requests[key] = {**entry, "file": file_request(value), "status": "accepted"}
+            s.requests[k] = {**entry, "file": file_request(value), "status": "accepted"}
         elif op == "end" and u == s.principal:
             s.ending = True
-            s.requests[key] = {**entry, "status": "accepted"}
+            s.requests[k] = {**entry, "status": "accepted"}
         elif op == "respond" and prompt is not None and prompt["status"] == "pending":
             prompt.update(status="resolved", answer=value.get("answer"), by=u)
-            s.requests[key] = {**entry, "prompt": value["prompt"], "status": "accepted"}
+            s.requests[k] = {**entry, "prompt": value["prompt"], "status": "accepted"}
         elif op == "respond" and prompt is not None:  # SEL10: an allowed responder (admitted for
             # respond, so in A) gets the recorded resolution, and nothing changes
-            s.requests[key] = {**entry, "status": "done", "out": resolution(prompt)}
+            s.requests[k] = {**entry, "status": "done", "out": resolution(prompt)}
         elif op == "respond":  # not in the record (e.g. dropped by a restore)
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and not authz.allow(u, "delegate-to:" + value["to"]):  # e.g. outside u's tenants
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("denied")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("denied")}
         elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
                 and isinstance(value.get("scope"), list) and value["scope"] \
                 and all(q in DELEGABLE for q in value["scope"]):
-            # I4: a delegation is added only by the admitted input whose decision it is
+            # I4: a delegation is added only by the admitted input whose decision it is; it
+            # authorizes from the next commit on (R8)
             s.delegations.append([value["to"], sorted(set(value["scope"]))])
-            s.requests[key] = {**entry, "status": "done", "out": P.ok()}
+            s.fresh.append(L.delegation_mark(len(s.delegations) - 1))
+            s.requests[k] = {**entry, "status": "done", "out": P.ok()}
         else:
-            s.requests[key] = {**entry, "status": "done", "out": P.refused("bad_request")}
+            s.requests[k] = {**entry, "status": "done", "out": P.refused("bad_request")}
+
+    @transition(when=lambda g: bool(g.state.fresh))
+    def settle_intake(self, tx: Any) -> None:
+        """R0: what intake made in a commit is in the view of the next one."""
+        tx.state.fresh = []
+
+    @transition(when=lambda g: any(ln["over"] for ln in g.state.lanes.values()))
+    def drop_lanes(self, tx: Any) -> None:
+        """R5: the lanes marked ``over`` in an earlier commit go."""
+        tx.state.lanes = {i: ln for i, ln in tx.state.lanes.items() if not ln["over"]}
+
+    @transition(when=lambda g: any(L.finished(ln) and not ln["over"] for ln in g.state.lanes.values()))
+    def finish_lanes(self, tx: Any) -> None:
+        """R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the
+        recorded acknowledgement); it is marked here and dropped in a later commit."""
+        for ln in tx.state.lanes.values():
+            if L.finished(ln):
+                ln["over"] = True
 
     @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts),
             moves={"prompts": [(ABSENT, "pending")]})
@@ -353,13 +386,13 @@ class UserSession(Standard):
 
     @transition(moves={"requests": [("ready", "reading")]},
                 when=lambda g: settings_path(g.state.target) is not None
-                and next((k for k, r in g.state.requests.items() if r["status"] == "ready" and r["op"] in STARTS
-                          and "settings" not in r), None) is not None)
+                and first_where(g.state.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS
+                                and "settings" not in r) is not None)
     def read_settings(self, tx: Any) -> None:
         """The user's settings, read through the session's own workspace end (no file, or no
         workspace: none)."""
         s = tx.state
-        key = next(k for k, r in s.requests.items() if r["status"] == "ready" and r["op"] in STARTS and "settings" not in r)
+        key = first_where(s.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS and "settings" not in r)
         r, name = s.requests[key], file_store(s)
         if name is None or not tx.owns(s.scoped[name]):
             r["settings"] = {}
@@ -373,17 +406,19 @@ class UserSession(Standard):
         c.state.requests[call["request"]].update(status="ready", settings=user_settings(c.state.target, m.out))
 
     @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")], "conversations": [(ABSENT, "open")]},
-                when=lambda g: g.owns(g.state.r) and next((k for k, r in g.state.requests.items() if r["status"] == "ready"
-                     and r["op"] in STARTS and ("settings" in r or settings_path(g.state.target) is None)), None) is not None)
+                when=lambda g: g.owns(g.state.r) and first_where(g.state.requests, lambda r: r["status"] == "ready"
+                     and r["op"] in STARTS and ("settings" in r or settings_path(g.state.target) is None)) is not None)
     def dispatch_task(self, tx: Any) -> None:
-        key = next(k for k, r in tx.state.requests.items() if r["status"] == "ready" and r["op"] in STARTS
-                   and ("settings" in r or settings_path(tx.state.target) is None))
+        key = first_where(tx.state.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS
+                          and ("settings" in r or settings_path(tx.state.target) is None))
         self.dispatch(tx, key, tx.state.requests[key])
 
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new executor of the target type — its environment a new end to ``R``, its tools the
-        derived scoped ends — and the task, in one commit."""
-        target, given = tx.state.target["type"], {**self.agent_init(tx.state, key, r["op"]), **r.get("settings", {})}
+        derived scoped ends — and the task, in one commit. Its conversation is named by the spawn
+        channel's name (request-identity.md §6 item 3), known before the spawn (K3.2): never
+        reused, restores included."""
+        target, given = tx.state.target["type"], {**self.agent_init(tx.state, "", r["op"]), **r.get("settings", {})}
         tools = {n: P.ep(e) for n, e in (r.get("ends") or {}).items() if e is not None and tx.owns(P.ep(e))}
         try:  # the target's own initialization contract decides; nothing is done if it refuses
             packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),
@@ -393,29 +428,36 @@ class UserSession(Standard):
             return
         r.pop("ends", None)
         f = tx.dup(tx.state.r)
-        q_a = tx.spawn(target, {**given, "env": P.endpoint_env(P.ref(f)),
-                                "tools": {n: P.ref(e) for n, e in tools.items()}})
+        names: dict = {}
+
+        def params(ends: Any) -> dict:
+            names["conversation"] = conv = prompt_id(P.ref(ends.spawn.dual))
+            home = self.agent_init(tx.state, conv, r["op"]).get("home")
+            return {**given, **({"home": home} if home is not None else {}), "env": P.endpoint_env(P.ref(f)),
+                    "tools": {n: P.ref(e) for n, e in tools.items()}}
+
+        q_a = tx.spawn(target, params)
+        conv = names["conversation"]
         tx.xfer(f, q_a)
         for e in tools.values():
             tx.xfer(e, q_a)
         r.pop("asked", None)
         tx.state.spawned.append(P.ref(q_a))
         if r["op"] == "open":  # a conversation: open until closed; its messages are relayed
-            tx.state.conversations[key] = {"status": "open", "end": P.ref(q_a)}
-            r.update(status="done", out=P.ok({"conversation": key}))
+            tx.state.conversations[conv] = {"status": "open", "end": P.ref(q_a)}
+            r.update(status="done", out=P.ok({"conversation": conv}), conversation=conv)
             return
-        r["status"] = "dispatched"
+        r.update(status="dispatched", conversation=conv)
         Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
 
     @staticmethod
-    def agent_init(s: Any, key: str, op: str) -> dict:
+    def agent_init(s: Any, conversation: str, op: str) -> dict:
         """The target's initialization: the configured fields; for an Agent (a type taking
         ``home``), its conversation's archive under the configured ``home`` (by session, then
-        conversation: two sessions of one principal may use the same key), the scoped services'
-        descriptions, and ``once`` for a one-shot task."""
+        conversation), the scoped services' descriptions, and ``once`` for a one-shot task."""
         given = dict(s.target.get("init") or {})
         if "home" in given:
-            given["home"] = f"{given['home'].rstrip('/')}/conversations/{s.session}/{key}"
+            given["home"] = f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}"
             given["descs"] = dict(s.descs)
             given["once"] = op == "task"
             given["stream"] = f"stream:{s.session}"  # entelia_std.stream: the session's, not a secret
