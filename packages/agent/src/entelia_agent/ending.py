@@ -8,13 +8,14 @@ from entelia import ABSENT, Fragment, transition
 from entelia_std import protocol as P
 from entelia_std.fragments import Answers
 
+from .resolution import UNSETTLED
 from .shared import env_end, held
 
 
 def drained(g: Any) -> bool:
     s = g.state
     return s.closing == "draining" and s.turn is None and not s.calls and not s.answers and not s.inbox \
-        and not s.invocations and not s.subagents \
+        and not s.invocations and not s.subagents and not any(r["st"] in UNSETTLED for r in s.resolutions) \
         and not (held(g, "workspace") is not None and any(e["arch"] in ("new", "sent") for e in s.events))
 
 

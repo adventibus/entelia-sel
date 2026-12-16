@@ -7,11 +7,19 @@ from typing import Any
 
 from entelia import ABSENT, Fragment, handle, transition
 from entelia_std import protocol as P
+from entelia_std import stream
 from entelia_std.fragments import Caller
 
 from . import harness
 from .harness import limits
 from .shared import CALLS, EV, STARTED_KEPT, first_inv, held, result, stop_started
+
+
+def origin(s: Any) -> dict:
+    """The session a call is made for, so that it can be told of the call's effect after a restore
+    (external-effects.md X3)."""
+    sid = stream.session_of(s.stream)
+    return {"origin": sid} if sid else {}
 
 
 def plan(s: Any, call: dict, tool: dict | None, turn: int) -> None:
@@ -236,7 +244,8 @@ class Invocation(Fragment):
         i = sendable(tx)
         inv = s.invocations[i]
         inv["st"] = "sent"
-        req = {**inv["req"], "cred": s.creds[inv["service"]]} if inv["mcp"] and inv["service"] in s.creds else inv["req"]
+        cred = {"cred": s.creds[inv["service"]]} if inv["mcp"] and inv["service"] in s.creds else {}
+        req = {**inv["req"], **cred, **origin(s)}
         Caller.send(tx, held(tx, inv["service"]), req, "tool.invoke", inv=i)
 
     @handle(P.Reply, when=Caller.replies("tool.invoke"),
@@ -273,4 +282,4 @@ class Invocation(Fragment):
         if P.outcome(m.out) == "uncertain":  # kept by digest; the report keeps the request clipped
             s.uncertain.append({"service": inv["service"], "reported": False,
                                 "digest": inv.get("digest") or harness.effect_digest(inv["service"], inv["req"], inv.get("group")),
-                                "req": harness.clip(inv["req"], 500)})
+                                "req": harness.clip(inv["req"], 500), "call_id": P.uncertain_call(m.out)})

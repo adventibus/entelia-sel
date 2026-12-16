@@ -27,7 +27,7 @@ from entelia_std import runtime
 LANE_SIZE = 1024
 LANE_ID = re.compile(r"[0-9a-f]{32}")
 KINDS = ("work", "control")
-CONTROL = ("respond", "stop", "close", "end")  # numbered requests that go through a control lane (R9)
+CONTROL = ("respond", "stop", "close", "end", "resolve")  # numbered requests that go through a control lane (R9)
 
 DEFAULTS = {
     "open_work_lanes": 16,  # per owner

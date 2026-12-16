@@ -4,7 +4,7 @@ observations (a reply matched by end and key, any order); transitions perform ch
 Every call goes through ``Caller`` with a purpose naming the subgraph its reply is for.
 
 Each subgraph is a module of its own (directive F.3): ``conversation``, ``discovery``,
-``context``, ``reasoning``, ``invocation``, ``delegation`` and ``ending``, over the shared reads of
+``context``, ``reasoning``, ``invocation``, ``resolution``, ``delegation`` and ``ending``, over the shared reads of
 ``shared``. This module names them together."""
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from .discovery import Discovery, wanted  # noqa: F401
 from .ending import Ending, drained  # noqa: F401
 from .invocation import AUTH_TRIES, Invocation, needs_credential, plan, sendable  # noqa: F401
 from .reasoning import Reasoning, archiving, thinking  # noqa: F401
+from .resolution import Resolution  # noqa: F401
 from .shared import (  # noqa: F401
     CALLS,
     EV,

@@ -49,7 +49,7 @@ def digest(req: dict) -> str:
 
 PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
 # the requests a delegation may cover (its scope σ); reserve, release and lane_close only if named (R7)
-DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh", "reserve", "release", "lane_close")
+DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh", "resolve", "reserve", "release", "lane_close")
 
 
 def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
@@ -188,6 +188,7 @@ def prompt_id(iota: P.Ref) -> str:
 
 
 class SessionState(StdState):
+    omit_defaults = (*StdState.omit_defaults, "effects")
     principal: str = ""
     session: str = ""
     alias: str = ""
@@ -212,6 +213,7 @@ class SessionState(StdState):
     refused: int = 0
     descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
     conversations: dict = {}  # id (the opening request's key) → {status: open|closing|closed, end}
+    effects: list = []  # [{call_id, conversation, tool, req}]: reported uncertain, unresolved (external-effects.md X4)
     spawned: list = []  # U's ends of the channels to the Agents it made, until each ends (closed then)
     ending: bool = False  # an ``end`` request was admitted: nothing new is opened or sent
     # the provisioned services whose configuration names an end call (``end``, e.g. a Sandbox's
@@ -240,7 +242,7 @@ def first_where(requests: dict, test: Any) -> str | None:
 REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"),
                               ("done", ABSENT), ("accepted", ABSENT), ("dispatched", ABSENT)]}  # → ABSENT: a release
 STARTS = ("task", "open")  # the requests that make an Agent
-RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
+RELAYED = ("message", "stop", "close", "refresh", "resolve")  # calls to an open conversation's Agent
 AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
 FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
 FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive")
@@ -257,6 +259,28 @@ def file_request(value: dict) -> dict | None:
     if any(isinstance(req.get(k), str) and len(req[k]) > FILE_MAX for k in ("text", "data")):
         return None
     return req
+
+
+EFFECTS_KEPT = 256  # unresolved effects listed per session (the oldest go first; the ledger keeps them all)
+RESOLVE_FIELDS = ("call_id", "disposition", "evidence", "note")
+
+
+def resolve_request(s: Any, value: dict) -> dict | None:
+    """A ``resolve``'s fields for the Agent that holds the uncertainty, or None if malformed (the
+    Agent bounds and checks them again)."""
+    given = {k: value[k] for k in RESOLVE_FIELDS if value.get(k) is not None}
+    ok = all(isinstance(v, str) and len(v) <= 1024 for v in given.values()) and "call_id" in given \
+        and given.get("disposition") in ("happened", "not_happened")
+    return given if ok else None
+
+
+def note_uncertain(s: Any, conversation: Any, out: Any) -> None:
+    """The effects an Agent's answer reports as uncertain, listed until resolved."""
+    result = out.get("ok") if isinstance(out, dict) else None
+    for u in (result.get("uncertain") or []) if isinstance(result, dict) else []:
+        if isinstance(u, dict) and isinstance(u.get("call_id"), str) and all(e["call_id"] != u["call_id"] for e in s.effects):
+            s.effects.append({"call_id": u["call_id"], "conversation": conversation, "tool": u.get("tool"), "req": u.get("req")})
+    s.effects = s.effects[-EFFECTS_KEPT:]
 
 
 SETTINGS_MAX = 4096  # characters of a user's settings file
@@ -370,6 +394,9 @@ class UserSession(Standard):
         """The entry of an admitted request (I1), by what it asks."""
         op = value["op"]
         prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
+        if op == "resolve" and not isinstance(value.get("conversation"), str):  # named by its effect
+            value = {**value, "conversation": next((e["conversation"] for e in s.effects
+                                                    if e["call_id"] == value.get("call_id")), None)}
         conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
         if retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
             for n in retry:
@@ -379,8 +406,12 @@ class UserSession(Standard):
             s.requests[k] = {**entry, "text": value["text"], "status": "accepted"}
         elif op == "open":
             s.requests[k] = {**entry, "status": "accepted"}
+        elif op == "resolve" and resolve_request(s, value) is None:
+            s.requests[k] = {**entry, **own(P.refused("bad_request"))}
+        elif op == "resolve" and conv is None and value["conversation"] in {e["conversation"] for e in s.effects}:
+            s.requests[k] = {**entry, **own(P.refused("closed"))}  # a one-shot task: its Agent has ended
         elif op in RELAYED and conv is None:
-            s.requests[k] = {**entry, **own(P.refused("unknown_conversation"))}
+            s.requests[k] = {**entry, **own(P.refused("unknown_effect" if op == "resolve" else "unknown_conversation"))}
         elif op == "stop" and conv["status"] != "open":
             s.requests[k] = {**entry, **own(P.refused("already_stopped"))}
         elif op in RELAYED and conv["status"] != "open":
@@ -389,7 +420,8 @@ class UserSession(Standard):
             s.requests[k] = {**entry, **own(P.refused("bad_request"))}
         elif op in RELAYED:
             s.requests[k] = {**entry, "conversation": value["conversation"], "status": "accepted",
-                             **({"text": value["text"]} if op == "message" else {})}
+                             **({"text": value["text"]} if op == "message" else {}),
+                             **({"resolve": resolve_request(s, value)} if op == "resolve" else {})}
         elif op == "file" and file_request(value) is not None:  # the principal's own (not delegable)
             s.requests[k] = {**entry, "file": file_request(value), "status": "accepted"}
         elif op == "end" and u == s.principal:
@@ -494,7 +526,9 @@ class UserSession(Standard):
     @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("task"))
     def task_done(self, c: Any, m: P.Reply) -> None:
         call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="done", out=m.out)
+        r = c.state.requests[call["request"]]
+        r.update(status="done", out=m.out)
+        note_uncertain(c.state, r.get("conversation"), m.out)
 
     @transition(moves={"requests": [("accepted", "dispatched")]}, when=lambda g: dispatchable(g) is not None)
     def dispatch_response(self, tx: Any) -> None:
@@ -538,7 +572,7 @@ class UserSession(Standard):
             r.update(own(P.refused("no_files")))
             return
         r["status"] = "dispatched"
-        Caller.send(tx, s.scoped[name], r["file"], "file", request=key)  # kept: what was asked
+        Caller.send(tx, s.scoped[name], {**r["file"], "origin": s.session}, "file", request=key)  # kept: what was asked
 
     @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("file"))
     def file_answered(self, c: Any, m: P.Reply) -> None:
@@ -652,7 +686,10 @@ class UserSession(Standard):
         if r["op"] == "close":
             conv["status"] = "closing"
         r["status"] = "dispatched"
-        Caller.send(tx, end, {"op": r["op"], **({"text": r["text"]} if r["op"] == "message" else {})}, "conv",
+        said = {"text": r["text"]} if r["op"] == "message" else {}
+        if r["op"] == "resolve":  # who decides, and under what: the principal, or a delegation of the view
+            said = {**r["resolve"], "by": r["by"], "under": "principal" if r["by"] == s.principal else "delegation"}
+        Caller.send(tx, end, {"op": r["op"], **said}, "conv",
                     request=key)
 
     @handle(P.Reply, moves={"requests": [("dispatched", "done")], "conversations": [("closing", "closed")]},
@@ -661,6 +698,9 @@ class UserSession(Standard):
         s, call = c.state, Caller.take(c, m)
         r = s.requests[call["request"]]
         r.update(status="done", out=m.out)
+        note_uncertain(s, r["conversation"], m.out)
+        if r["op"] == "resolve" and (P.outcome(m.out) == "ok" or m.out == P.refused("already_resolved")):
+            s.effects = [e for e in s.effects if e["call_id"] != r["resolve"]["call_id"]]
         if r["op"] == "close":
             s.conversations[r["conversation"]]["status"] = "closed"
 

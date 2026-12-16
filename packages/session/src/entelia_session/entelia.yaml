@@ -6,7 +6,7 @@ interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
   - {type: std.sessions, entrypoint: "entelia_session.provider:SessionProvider",
      provides: [sessions/v1], requires: [registry/v1]}  # no descriptor: its configuration is checked by its code
-  - {type: std.session, entrypoint: "entelia_session.user:UserSession", init: init/std.session.json, provides: [session/v1], requires: [registry/v1]}
+  - {type: std.session, entrypoint: "entelia_session.user:UserSession", init: init/std.session.json, state: {version: 2, accepts: [1, 2]}, provides: [session/v1], requires: [registry/v1]}
 provides: []  # per program above
 requires: []  # per program above; the sessions' services come from their configuration
 permissions: [ingress]  # requested, not granted

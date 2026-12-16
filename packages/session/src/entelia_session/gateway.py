@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 import httpx
-from entelia_std import authz
+from entelia_std import authz, effects
 from entelia_std import protocol as P
 from entelia_std.protocol import state_of
 
@@ -382,6 +382,27 @@ class Gateway:
                    for p in x["prompts"] if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
 
+    def get_effects(self, principal: str, sid: str) -> tuple[int, dict]:
+        """External effects (external-effects.md X3, X4), for the principal and a delegate granted
+        ``resolve``. ``unresolved``: the session's effects answered ``uncertain``, as of ``U``'s last
+        read. ``effects_abandoned``: what the operator's last reconciliation found of this session's
+        effects after a restore; None if this gateway has no ledger to ask."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        if not self.acts(x, principal, "resolve"):
+            return 403, {"error": "forbidden"}
+        open_ = {c for c, v in x["conversations"].items() if v["status"] == "open"}
+        unresolved = [{**e, "resolvable": e["conversation"] in open_} for e in x.get("effects", [])]
+        return 200, {"unresolved": unresolved, "effects_abandoned": self.abandoned(sid), **meta}
+
+    def abandoned(self, sid: str) -> list[dict] | None:
+        try:
+            return effects.abandoned(effects.ledger(self.cfg), sid)
+        except effects.Unusable:
+            return None
+
     # ---- HTTP ------------------------------------------------------------------------------------
 
     def oauth_callback(self, query: str) -> tuple[int, dict]:
@@ -518,6 +539,12 @@ class Gateway:
             return self.get_request(principal, rest[0], rest[2], rest[4])
         if method == "GET" and len(rest) == 2 and rest[1] == "prompts":
             return self.get_prompts(principal, rest[0])
+        if method == "GET" and len(rest) == 2 and rest[1] == "effects":
+            return self.get_effects(principal, rest[0])
+        if method == "POST" and len(rest) == 3 and rest[1] == "effects":
+            return self.post_request(principal, rest[0], {
+                **{k: body[k] for k in ("lane", "seq", "generation", "key", "conversation", "disposition", "evidence",
+                                        "note") if k in body}, "op": "resolve", "call_id": rest[2]})
         if method == "POST" and len(rest) == 3 and rest[1] == "prompts":
             return self.post_request(principal, rest[0], {**{k: body.get(k) for k in ("lane", "seq", "generation", "key")
                                                              if k in body},

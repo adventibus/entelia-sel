@@ -23,7 +23,7 @@ from entelia_std.fragments import Caller, Environment, Invalid, Server
 from . import harness
 from .harness import LIMITS
 from .subgraphs import (Context, Conversation, Delegation, Discovery, Ending, Invocation, Reasoning,
-                        initialized)
+                        Resolution, initialized)
 
 MODEL_SOURCE = {"oneOf": [
     {"type": "object", "properties": {"mode": {"const": "service"}, "name": {"type": "string", "maxLength": 128}},
@@ -36,11 +36,11 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False,
 
 AGENT_INTERNAL = ("boot", "services", "mcp", "skill_index", "missing", "failed", "inbox", "turn", "closing",
                   "closer", "events", "next_seq", "summary", "summary_through", "archived_through",
-                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "subagents", "allow", "plan_ok", "started")
+                  "compact_failed", "archive_head", "skills_more", "retiring", "invocations", "next_inv", "creds", "uncertain", "resolutions", "subagents", "allow", "plan_ok", "started")
 
 PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc.skill", "ctx.archive",
             "ctx.summarize", "reasoning.infer", "tool.credential", "tool.authorize", "tool.approve", "tool.invoke", "dlg.prov", "dlg.narrow", "dlg.derive",
-            "dlg.task", "dlg.ack")
+            "dlg.task", "dlg.ack", "effect.check", "effect.record")
 
 
 class AgentState(StdState):
@@ -87,7 +87,8 @@ class AgentState(StdState):
     started: list = []  # [{turn, service, req}]: what to call to stop what a call started (``on_stop``)
     next_inv: int = 0
     creds: dict = {}  # service → credential reference (never a secret)
-    uncertain: list = []  # [{service, req, reported}]
+    uncertain: list = []  # [{service, req, reported, digest, call_id}]: effects not known, unresolved
+    resolutions: list = []  # [{call_id, st, service, resolution}]: the principal's, one per call_id (resolution.py)
     subagents: dict = {}  # id → {st: due|prov|narrow|narrowing|derive|deriving|start|run|abort|wait, task, prefix, …}
 
 
@@ -110,10 +111,10 @@ class Agent(Standard):
     PARAMS = {"model_source": MODEL_SOURCE, "limits": LIMITS_SCHEMA, "once": {"type": "boolean"},
               "approve": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}, "preapproved": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}}
     keyed = (Keyed("inbox", status="st", key=lambda e: e["id"]), Keyed("invocations", status="st"),
-             Keyed("subagents", status="st"), Keyed("boot", status="st"),
+             Keyed("subagents", status="st"), Keyed("resolutions", status="st", key=lambda r: r["call_id"]), Keyed("boot", status="st"),
              Keyed("events", status="arch", key=lambda e: e["seq"]))
-    fragments = (Server({"message", "task", "stop", "close", "refresh"}), Environment, Discovery, Delegation, Ending,
-                 Conversation, Context, Invocation, Reasoning, Caller, Invalid)
+    fragments = (Server({"message", "task", "stop", "close", "refresh", "resolve"}), Environment, Discovery, Delegation, Ending,
+                 Conversation, Context, Invocation, Resolution, Reasoning, Caller, Invalid)
     projection = Projection(image=phase, base=BASE)
 
     @invariant(reads=("turn", "inbox"))

@@ -329,6 +329,20 @@ UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is n
                   "Ask the user before doing it again in any form.")
 
 
+def resolution_note(effect: dict, resolution: dict, result: Any) -> str:
+    """What the transcript says of a resolution: a statement by a person, never the tool's answer."""
+    what = json.dumps({"tool": effect["service"], "request": effect["req"]}, sort_keys=True)
+    said = {"happened": "it happened", "not_happened": "it did not happen, and can no longer happen"}[resolution["disposition"]]
+    lines = [f"[Statement by {resolution['by']} about the uncertain call {what}: {said}.]"]
+    for k in ("evidence", "note"):
+        if resolution.get(k):
+            lines.append(f"{k.capitalize()}: {resolution[k]}")
+    if result is not None:
+        lines.append(f"The operator's record of what that call returned, not its answer: {clip(result, 2000)}")
+    lines.append("It is not repeated automatically. A new call is yours to decide.")
+    return "\n".join(lines)
+
+
 def canonical(inp: Any, input_schema: Any) -> Any:
     """The input as one effect: a property given its schema's declared ``default`` is the same
     call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``)."""

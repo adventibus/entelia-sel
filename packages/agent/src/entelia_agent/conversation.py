@@ -110,7 +110,8 @@ class Conversation(Fragment):
         append(s, "answer", text=t["end"])
         out = {"text": t["end"]}
         if unsure:
-            out["uncertain"] = [{"tool": u["service"], "req": u["req"]} for u in unsure]
+            out["uncertain"] = [{"tool": u["service"], "req": u["req"], **({"call_id": u["call_id"]} if u.get("call_id") else {})}
+                                for u in unsure]
         Answers.reply(tx, e, P.ok(out))
         if s.once and s.closing is None:
             s.closing = "stopping"

@@ -17,7 +17,7 @@ import secrets
 import time
 from typing import Any, Callable
 
-CONTROL = ("respond", "stop", "close", "end")  # the requests a control lane takes (R9)
+CONTROL = ("respond", "stop", "close", "end", "resolve")  # the requests a control lane takes (R9)
 
 Call = Callable[[str, str, "dict | None"], "tuple[int, dict]"]
 
@@ -122,6 +122,17 @@ class SessionClient:
     def respond(self, label: str, prompt: str, answer: Any) -> tuple[int, dict]:
         """``respond`` to a prompt: a control request."""
         return self.post(label, {"op": "respond", "prompt": prompt, "answer": answer})
+
+    def effects(self) -> dict:
+        """``GET …/effects``: the session's unresolved uncertain effects, and those a restore abandoned."""
+        return self.call("GET", "/effects", None)[1]
+
+    def resolve(self, label: str, call_id: str, disposition: str, evidence: str | None = None,
+                note: str | None = None) -> tuple[int, dict]:
+        """``resolve`` an uncertain effect: a control request, decided once (external-effects.md X4)."""
+        return self.post(label, {"op": "resolve", "call_id": call_id, "disposition": disposition,
+                                 **({"evidence": evidence} if evidence is not None else {}),
+                                 **({"note": note} if note is not None else {})})
 
     def status(self, label: str) -> dict:
         """The request's status; ``unknown`` (with the generation and journal length read now) for
