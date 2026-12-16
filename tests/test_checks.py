@@ -371,3 +371,19 @@ def test_ingress_release():
                                          snap({"u": ("std.session", at(1, {"2": entries["2"]}))})], allow))
     again = {**released, "requests": {**released["requests"], "0": r}}
     assert found("placement", checks.ingress([snap({"u": ("std.session", released)}), snap({"u": ("std.session", again)})], allow))
+
+
+def test_evidence_covers_only_the_sessions_whose_every_input_has_a_known_fate():
+    """request-identity.md §7 in a deployment: evidence is complete for a U or not used for it. An
+    input whose status no longer answers (U ended and its alias was unbound) leaves that U to the
+    state checks; the inputs of a U that answers are grouped by the commit that took them."""
+    submitted = [{"alias": "session.a", "id": 2, "by": "alice", "body": {"op": "reserve", "assertion": "x"}},
+                 {"alias": "session.a", "id": 1, "by": "alice", "body": {"op": "task"}},
+                 {"alias": "session.b", "id": 3, "by": "bob", "body": {"op": "task"}},
+                 {"alias": "session.c", "id": 4, "by": "carol", "body": {"op": "task"}}]
+    fate = {1: {"status": "committed", "record": 5}, 2: {"status": "committed", "record": 5},
+            3: {"status": "rolled_back", "record": 6}, 4: {}}
+    taken = checks.evidence(submitted, lambda item: fate[item["id"]])
+    assert taken.aliases == {"session.a", "session.b"}
+    assert [x["op"] for x in taken(5)] == ["task", "reserve"]  # input-id order; the assertion dropped
+    assert all("assertion" not in x for x in taken(5)) and taken(6) == []

@@ -84,7 +84,8 @@ class Deployment:
     pools: dict = field(default_factory=lambda: dict(POOLS))  # pool → the packages its Workers host
     envs: Path | None = None  # @pytest.mark.artifacts: one environment per package (scripts/artifacts.py)
     clients: dict = field(default_factory=dict)  # (token, session) → SessionClient
-    taken: Any = None  # the input evidence of request-identity.md §7 (``checks.evidence``), once recorded
+    submitted: list = field(default_factory=list)  # every input sent to a session's U: {alias, id, by, body}
+    gateway: Any = None
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
@@ -218,7 +219,26 @@ class Deployment:
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
         h = self.history()
         records = self.records()
-        return checks.all_checks(h, policy.allow, records, self.taken)  # records past J≤len(h)-1 are never read
+        taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
+        return checks.all_checks(h, policy.allow, records, taken)  # records past J≤len(h)-1 are never read
+
+    # ---- the input evidence of request-identity.md §7 -----------------------------------------------
+
+    def record_input(self, alias: str, answer: Any, body: dict) -> None:
+        """An input submitted to a session's ``U`` (``session.<id>``), for the checker: its id, the
+        principal its assertion was minted for, and its body."""
+        if not alias.startswith("session.") or not isinstance(answer, dict) or "id" not in answer:
+            return
+        from entelia_std import authz
+        claims = authz.LocalIdentity({"assertion_key_file": str(self.dir / "assertion.key")}).verify(
+            body.get("assertion"), alias) or {}
+        token = (self.server.dir / "aliases" / alias).read_text()  # kept: the gateway drops it when U ends
+        self.submitted.append({"alias": alias, "id": answer["id"], "by": claims.get("sub"), "body": body, "token": token})
+
+    def input_status(self, item: dict) -> dict:
+        r = httpx.get(f"{self.server.url}/v1/external/{item['alias']}/inputs/{item['id']}",
+                      headers={"Authorization": f"Bearer {item['token']}"}, timeout=30)
+        return r.json() if r.status_code == 200 else {}
 
     # ---- the user's side: the gateway -----------------------------------------------------------
 
@@ -465,6 +485,18 @@ def deployment(request, start_server, tmp_path: Path):
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
+    dep.gateway = gw
+
+    def submit(alias: str, body: dict, generation: int | None = None) -> int:
+        """The gateway's submit, recording each input to a ``U`` for the checker (§7 evidence)."""
+        raw = base64.b64encode(json.dumps(body).encode()).decode()
+        r = gw.http.post(f"/v1/external/{alias}/inputs",
+                         json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
+                         headers={"Authorization": f"Bearer {gw.alias_token(alias)}"})
+        if r.status_code in (200, 201, 202):
+            dep.record_input(alias, r.json(), body)
+        return r.status_code
+    gw.submit = submit
     dep.storage = dep_storage
     if request.node.get_closest_marker("artifacts") is not None:
         built = os.environ.get("ENTELIA_ARTIFACTS")

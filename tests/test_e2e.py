@@ -36,6 +36,7 @@ def direct(d, principal, sid, body):
     r = httpx.post(f"{d.server.url}/v1/external/{alias}/inputs", json={"input": base64.b64encode(raw).decode()},
                    headers={"Authorization": f"Bearer {tok}"})
     assert r.status_code in (200, 201, 202), r.text
+    d.record_input(alias, r.json(), json.loads(raw))
 
 
 def placed(d, token, sid, key, body):

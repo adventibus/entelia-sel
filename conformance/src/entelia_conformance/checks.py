@@ -309,7 +309,9 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
                 if after.get("requests"):
                     bad.append(f"[ingress/placement] J≤{i} {cre}: a new U holds entries no request made")
             else:
-                inputs = None if ev is None else [x for x in ev if x.get("alias", after.get("alias")) == after.get("alias")]
+                covered = getattr(taken, "aliases", None)  # evidence complete for these U only (``evidence``)
+                inputs = None if ev is None or (covered is not None and after.get("alias") not in covered) \
+                    else [x for x in ev if x.get("alias", after.get("alias")) == after.get("alias")]
                 bad += _ingress_commit(s, i, cre, before[1], after, allow, lim, bool(seen), inputs)
             now = _ends(after)
             ends[cre] = seen | now
@@ -1122,14 +1124,28 @@ def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Calla
     ``status(item)`` is ``GET /v1/external/{alias}/inputs/{id}``: an input belongs to commit ``i``
     only if it is ``committed`` with ``record = i`` (a rolled-back or fenced one belongs to no
     retained commit). Within a commit the inputs are in input-id order, the order the Engine offers
-    pending inputs in; a deployment whose commits take them in another order passes its own."""
+    pending inputs in; a deployment whose commits take them in another order passes its own.
+
+    The answer's ``aliases`` are the ``U`` whose every recorded input has a known fate. Evidence is
+    used for those only: for a ``U`` whose alias no longer answers (it ended and was unbound) or
+    whose inputs went past the horizon, partial evidence would report inputs as missing, so that
+    ``U`` is checked on its states alone, as without evidence."""
     by_record: dict[int, list[tuple[Any, dict]]] = {}
+    known, unknown = set(), set()
     for item in submitted:
         st = status(item) or {}
+        if st.get("status") in ("committed", "rolled_back", "fenced", "pending"):
+            known.add(item["alias"])
+        else:  # no answer (the alias unbound, or past the horizon): this U's evidence is incomplete
+            unknown.add(item["alias"])
         if st.get("status") == "committed":
             body = {k: v for k, v in item["body"].items() if k != "assertion"}
             by_record.setdefault(st["record"], []).append((item["id"], {**body, "by": item["by"], "alias": item["alias"]}))
-    return lambda i: [x for _, x in sorted(by_record.get(i, []), key=lambda t: t[0])]
+
+    def taken(i: int) -> list[dict]:
+        return [x for _, x in sorted(by_record.get(i, []), key=lambda t: t[0])]
+    taken.aliases = known - unknown  # the U whose every input's fate is known: only these are checked with it
+    return taken
 
 
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None,
