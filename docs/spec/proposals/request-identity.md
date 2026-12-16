@@ -2,7 +2,7 @@
 
 **Status:** revision 2, 2026-12-16, for the user's approval. Nothing here is built. The identity
 `(SessionIdentity, Sequence)` is approved (2026-12-16, six conditions); this is its construction.
-Checked against Formal 0.1.2 at `entelia-formal` `306f678` (SEL7.3 I0–I4, SEL-16;
+Checked against Formal 0.1.2 at `entelia-formal` `6ff47db` (SEL7.3 I0–I4, SEL-16;
 `UserExecutor.RecordMonotone`, `retired`, `acknowledged`, `acknowledges`). It replaces the identity
 part of [`ingress-record-release.md`](ingress-record-release.md).
 
@@ -210,7 +210,7 @@ valid history that uses them all and passes.
 
 ## 9. Formal correspondence
 
-| Formal (`306f678`) | Here |
+| Formal (`6ff47db`) | Here |
 |---|---|
 | key κ | `seq` |
 | `record`: `accepted`, `dispatched` | the entry; later states refine them |
@@ -225,8 +225,6 @@ valid history that uses them all and passes.
   they are not, so `retireBound_monotone` does not apply; the row above gives the argument. The
   contract itself (`RecordMonotone`) is general, so `UserExecutor.Contract` needs no change.
 - **The commit that finishes a lane** still holds the acknowledgement at its end, by R5.
-- **Open in Formal: `ResultsGrounded`.** Beside the contract, it says that a recorded task result is
-  kept in every later state. Any release of an answered request breaks that, today's included, and
-  so does any other realization of I0's retirement. Formal 0.1.2 should allow a result to go with
-  its retired key. It is the user's decision; until then this contract is not met, and the contract
-  table says so.
+- **`ResultsGrounded`.** Beside the contract, it says that a recorded task result is kept, or removed
+  with its key retired, and that a retired key takes no new result. So a release removes the entry
+  and its result in one commit, and a reply that arrives later for a retired `seq` records nothing.
