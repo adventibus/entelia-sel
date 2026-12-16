@@ -277,13 +277,13 @@ def test_declared_contracts():
     """Contract-driven: a program's declared invariants and keyed edges, read from its code."""
     via = ref(3, "-")
     job = {"via": via, "key": 0, "req": {"op": "lookup", "name": "n"}}
-    given = typed("std.registry", work=[{**job, "status": "given"}])
+    given = typed("std.registry", work=[{**job, "status": "answered"}])
     gone = typed("std.registry", work=[])
-    assert checks.declared_contracts([given, gone]) == []  # given -> ABSENT: declared
+    assert checks.declared_contracts([given, gone]) == []  # answered -> ABSENT: declared
     back = typed("std.registry", work=[{**job, "status": "forwarded"}],
                  calls=[{"via": ref(4, "+"), "key": 0, "req": {}, "purpose": "forward", "job": checks._k(job)}])
     found = checks.declared_contracts([given, back])
-    assert any("'given' -> 'forwarded', along no declared edges" in v for v in found), found
+    assert any("'answered' -> 'forwarded', along no declared edges" in v for v in found), found
     orphan = typed("std.registry", work=[{**job, "status": "forwarded"}])  # no outstanding forward
     assert any("forwards_outstanding does not hold" in v for v in checks.declared_contracts([orphan]))
 

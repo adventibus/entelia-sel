@@ -1,0 +1,97 @@
+"""SEL7.3 egress (``Visible``): what the gateway lets a user read of a session is recorded in ``U``'s
+committed state, and goes to its principal or to the user whose request it is.
+
+A read through the External API is not a commit (CEM K4), so no retained history can show who read
+what: this property is checked here, on the gateway's own answers, for every user and every item.
+That a recorded result is the answer to its request's own dispatch is a statement about commits, and
+``entelia_conformance.session`` checks it on every history."""
+
+from __future__ import annotations
+
+import json
+
+from entelia_session.gateway import Gateway
+
+SID, ALICES, BOBS = "cccccccc", "a" * 32, "b" * 32
+USERS = ("alice", "bob", "carol", "dave")  # the principal, two delegates, a stranger
+
+
+def lane(owner: str, at: int, low: int) -> dict:
+    return {"owner": owner, "kind": "work", "from": at, "low": low, "to": at + 1024, "open": True}
+
+
+def request(seq: int, of: str, status: str, **more) -> dict:
+    return {"op": "task", "seq": seq, "lane": of, "status": status, **more}
+
+
+STATE = {
+    "session": SID, "alias": f"session.{SID}", "principal": "alice", "next_seq": 2048, "conflicts": [], "conversations": {},
+    "delegations": [["bob", ["reserve", "task"]], ["carol", ["respond"]]],
+    "lanes": {ALICES: lane("alice", 0, 1), BOBS: lane("bob", 1024, 1024)},
+    "requests": {"1": request(1, ALICES, "done", out={"ok": {"text": "alice's result"}}),
+                 "2": request(2, ALICES, "dispatched"),
+                 "1024": request(1024, BOBS, "done", out={"ok": {"text": "bob's result"}}),
+                 "1025": request(1025, BOBS, "accepted")},
+    "prompts": [{"iota": {"chan": {"init": 7}, "sign": "+"}, "question": "may I?", "status": "resolved", "answer": "yes", "by": "alice"}],
+}
+
+
+def gateway(cls: type = Gateway) -> Gateway:
+    """A gateway that has nothing to answer from but ``U``'s committed state."""
+    g = object.__new__(cls)
+    g.cfg = {}
+    g.data = lambda alias: ({"generation": 0, "journal_length": 9}, ("std.session", STATE))
+    g.allowed = lambda principal, op: True  # what Allow would refuse is refused here by Visible alone
+    return g
+
+
+def answers(g: Gateway) -> set[tuple]:
+    """Every item each user gets: ``(user, seq, status, result)``, every lane and number asked for."""
+    out = set()
+    for u in USERS:
+        for name in (ALICES, BOBS):
+            for seq in (0, 1, 2, 3, 1024, 1025, 1026, 4096):
+                status, body = g.get_request(u, SID, name, str(seq))
+                if status == 200 and body["status"] != "unknown":
+                    out.add((u, seq, body["status"], json.dumps(body.get("result"))))
+    return out
+
+
+def visible() -> set[tuple]:
+    """``Visible``, from the Lean definition: a recorded status, and a recorded result, for the
+    principal or the input's own user (the observer policy here); ``retired`` is the lane's bound."""
+    items = {(int(k), r["lane"], r["status"], json.dumps(r.get("out"))) for k, r in STATE["requests"].items()}
+    items |= {(0, ALICES, "retired", "null")}
+    return {(u, seq, status, result) for u in USERS for seq, of, status, result in items
+            if u == STATE["principal"] or u == STATE["lanes"][of]["owner"]}
+
+
+def test_a_user_reads_exactly_the_items_visible_to_them():
+    got = answers(gateway())
+    assert got == visible()
+    assert {u for u, *_ in got} == {"alice", "bob"}  # delegation to act (carol) is not permission to observe
+    assert gateway().get_request("dave", SID, ALICES, "1") == (404, {"error": "unknown_session"})
+
+
+def test_lanes_and_prompts_go_to_their_users_only():
+    g = gateway()
+    lanes = {u: {ln["lane"] for ln in g.get_lanes(u, SID)[1].get("lanes", [])} for u in USERS}
+    assert lanes == {"alice": {ALICES, BOBS}, "bob": {BOBS}, "carol": set(), "dave": set()}
+    prompts = {u: len(g.get_prompts(u, SID)[1].get("prompts", [])) for u in USERS}
+    assert prompts == {"alice": 1, "bob": 0, "carol": 1, "dave": 0}  # carol's scope covers ``respond``
+
+
+def test_a_gateway_that_shows_a_session_to_anyone_or_invents_a_result_is_found():
+    """The comparison fails for a gateway that forgets whose request it is, and for one that answers
+    from something else than the record."""
+    class Open(Gateway):
+        def get_request(self, principal, sid, lane_id, seq_text):
+            return super().get_request("alice", sid, lane_id, seq_text)
+
+    class Eager(Gateway):
+        def get_request(self, principal, sid, lane_id, seq_text):
+            status, body = super().get_request(principal, sid, lane_id, seq_text)
+            return status, {**body, "status": "done", "result": {"ok": {"text": "nearly"}}} if body.get("status") == "dispatched" else body
+
+    for wrong in (Open, Eager):
+        assert answers(gateway(wrong)) - visible()
