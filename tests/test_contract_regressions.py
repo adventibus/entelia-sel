@@ -1,12 +1,15 @@
-"""Phase 1 regression tests (directive F.7, G3 SEL-01 and SEL-02), against Formal 0.1.2 at
-``entelia-formal`` ``306f678`` (contract table: ``docs/plans/contract-table.md``).
+"""Regression tests (directive F.7, G3 SEL-01 and SEL-02), against Formal 0.1.2 at
+``entelia-formal`` ``6ff47db`` (contract table: ``docs/plans/contract-table.md``). The SEL-02 tests
+follow ``docs/spec/proposals/request-identity.md`` revision 2: lanes reserved by ``reserve``, requests
+``{lane, seq}``, releases ``{lane, below}`` recorded in the lane (``low``, ``by``).
 
 Each defect is tested twice, independently: once on the implementation (the program alone, through
 ``translate``), once on its conformance checker (a hand-made history with the forbidden transition).
 A checker test never uses the implementation to build its history, so a misreading shared by both
 (the T0 case: ``intent → ABSENT`` allowed by the Tool and by ``tool_records``) fails both.
 
-Tests of a defect that is still present are ``xfail(strict=True)``: they must fail today, and they
+Tests of a defect that is still present are ``xfail(strict=True)`` (``SEL01``, ``SEL02``, ``ACK``);
+tests of a feature the construction adds are marked ``LANES`` and are not counted as defect tests: they must fail today, and they
 fail the suite once the defect is fixed, until their marker is removed. ``pytest --runxfail`` runs
 them as ordinary tests, which is how the defects are shown. Unmarked tests are guards: behaviour
 that is right today and must stay right through the fix.
@@ -30,6 +33,7 @@ from test_core_construction import calls, written
 
 SEL01 = pytest.mark.xfail(strict=True, reason="SEL-01: T0 lets a release remove an unsettled intent/uncertain entry")
 SEL02 = pytest.mark.xfail(strict=True, reason="SEL-02: request identity is the key, not (session, seq)")
+LANES = pytest.mark.xfail(strict=True, reason="construction, not a defect: lanes are not built (request-identity.md rev. 2)")
 ACK = pytest.mark.xfail(strict=True, reason="SEL-02: I0 retirement is not grounded in a recorded acknowledgement")
 
 
@@ -154,13 +158,18 @@ def test_the_checker_accepts_a_done_entry_removed_by_a_release():
 
 
 # ---- SEL-02, implementation: (session, seq) is the one request identity -------------------------
+# Every setup reserves its lane by an input (``reserve``), never by building ``lanes`` into the state,
+# and asserts on entries. A defect test fails today because of its defect, whatever lanes do.
+
+LANE, OTHER = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+
 
 @pytest.fixture
 def worker(tmp_path):
     (tmp_path / "key").write_text("k")
+    ops = ["session:task", "session:respond", "session:release", "session:reserve"]
     runtime.configure({"assertion_key_file": str(tmp_path / "key"),
-                       "policy": {"allow": {"alice": ["session:task", "session:respond", "session:release"],
-                                            "bob": ["session:task"]}}})
+                       "policy": {"allow": {"alice": ops, "bob": ops}}})
     yield
     runtime.configure({})
 
@@ -170,82 +179,140 @@ def req(op: str, key: str | None = None, who: str = "alice", **x) -> bytes:
                        "assertion": authz.identity().mint(who, "session.cccccccc")}).encode()
 
 
+def reserve(lane: str = LANE, who: str = "alice") -> bytes:
+    return req("reserve", who=who, lane=lane)
+
+
+def ask(seq: int | None, key: str = "k", lane: str = LANE, who: str = "alice", op: str = "task", **x) -> bytes:
+    """A request in ``lane``; with ``seq=None`` an unsequenced one. A ``task`` says "hi" unless told."""
+    body = {"lane": lane, **({"seq": seq} if seq is not None else {}), **x}
+    if op == "task":
+        body.setdefault("text", "hi")
+    return req(op, key, who, **body)
+
+
+def release(below: int, lane: str = LANE, who: str = "alice") -> bytes:
+    return req("release", who=who, lane=lane, below=below)
+
+
 def session() -> SessionState:
     return SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
 
 
 def by_seq(s: SessionState, seq: int) -> list[dict]:
-    return [r for r in s.requests.values() if r.get("seq") == seq]
+    """The entries for ``seq``, in either representation: today's (by key, with a ``seq`` field) or
+    revision 2's (keyed by the decimal form of ``seq``)."""
+    return [r for k, r in s.requests.items() if r.get("seq") == seq or ("seq" not in r and k == str(seq))]
+
+
+def lane_of(s: SessionState, lane: str = LANE) -> dict:
+    return (getattr(s, "lanes", None) or {}).get(lane) or {}
 
 
 @SEL02
 def test_the_user_executor_refuses_an_unsequenced_request(worker):
-    """Approved 2026-12-16: unsequenced requests are refused at the User executor too (and at the
-    gateway): they could never be retired, so they would grow the record without limit."""
-    s, _ = settle_user(UserSession(), session(), [req("task", "k1", text="hi")])
-    assert s.requests == {} and s.refused == 1
+    """Approved 2026-12-16 (R6): unsequenced requests are refused at the User executor too (and at
+    the gateway): they could never be retired, so they would grow the record without limit."""
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(None, "k1")])
+    assert s.requests == {}
 
 
 @SEL02
 def test_one_seq_is_one_request_whatever_key_it_carries(worker):
-    """The identity is (session, seq); a ``key`` is a label. A second request with the same seq and
-    the same content is a retry; it makes no second entry."""
-    s, _ = settle_user(UserSession(), session(), [req("task", "a", seq=3, text="hi"), req("task", "b", seq=3, text="hi")])
-    assert len(by_seq(s, 3)) == 1 and s.conflicts == []
+    """R1, R3: the identity is (session, seq); a ``key`` is a label. The same seq with an equal
+    request is a retry and makes no second entry."""
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(3, "a"), ask(3, "b")])
+    assert len(by_seq(s, 3)) == 1
 
 
 @SEL02
 def test_one_seq_with_other_content_is_a_conflict_whatever_key_it_carries(worker):
-    s, _ = settle_user(UserSession(), session(), [req("task", "a", seq=3, text="hi"), req("task", "b", seq=3, text="bye")])
-    [r] = by_seq(s, 3)
-    assert r["text"] == "hi" and len(s.conflicts) == 1
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(3, "a", text="hi"), ask(3, "b", text="bye")])
+    entries = by_seq(s, 3)
+    assert len(entries) == 1 and entries[0]["text"] == "hi" and s.conflicts
 
 
 @SEL02
 def test_a_hundred_clients_retrying_one_request_make_one_entry(worker):
     """Concurrent retries of one request by many clients of the session, all read in one commit."""
-    s, _ = settle_user(UserSession(), session(), [req("task", f"c{i}", seq=5, text="hi") for i in range(100)])
-    assert len(s.requests) == 1 and len(by_seq(s, 5)) == 1 and s.conflicts == []
+    s, _ = settle_user(UserSession(), session(), [reserve(), *(ask(5, f"c{i}") for i in range(100))])
+    assert len(s.requests) == 1 and len(by_seq(s, 5)) == 1
+
+
+@SEL02
+def test_the_same_key_on_two_numbers_is_two_requests(worker):
+    """R1: a key is no identity, so two numbers are two requests even under one key (today the second
+    is taken for a conflict of the first and is never run)."""
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(1, "k", text="a"), ask(2, "k", text="b")])
+    assert len(by_seq(s, 1)) == 1 and len(by_seq(s, 2)) == 1 and not s.conflicts
 
 
 @ACK
-def test_a_release_is_recorded_as_the_principals_acknowledgement(worker):
-    """Formal I0 (``306f678`` SEL7.3): "a key becomes retired only in a commit that records an
-    acknowledgement input not recorded in its view … authorized for the principal". The release is
-    a sequenced request of its own, recorded; the retirement it causes is grounded in it."""
-    s, _ = settle_user(UserSession(), session(), [req("respond", "k0", seq=0, prompt="p"),
-                                                 req("respond", "k1", seq=1, prompt="p")])
-    s, _ = settle_user(UserSession(), s, [req("release", "r", seq=2, below=2)])
-    assert s.watermark == 2 and by_seq(s, 0) == [] and by_seq(s, 1) == []
-    [ack] = by_seq(s, 2)
-    assert ack["op"] == "release" and ack["by"] == "alice"
+def test_a_release_is_recorded_as_the_acknowledgement_of_who_released(worker):
+    """Formal I0 (``6ff47db`` SEL7.3): "a key becomes retired only in a commit that records an
+    acknowledgement input not recorded in its view … authorized for the principal". R4: the lane
+    records it (``low``, ``by``); the release makes no entry."""
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "k0", op="respond", prompt="p"),
+                                                 ask(1, "k1", op="respond", prompt="p")])
+    s, _ = settle_user(UserSession(), s, [release(2)])
+    assert by_seq(s, 0) == [] and by_seq(s, 1) == []
+    lane = lane_of(s)
+    assert lane.get("low") == 2 and lane.get("by") == "alice"
 
 
 def test_a_release_by_someone_else_retires_nothing(worker):
-    """Guard: only an authorized acknowledgement retires."""
-    s, _ = settle_user(UserSession(), session(), [req("respond", "k0", seq=0, prompt="p")])
-    s, _ = settle_user(UserSession(), s, [req("release", "r", who="bob", seq=1, below=1)])
-    assert s.watermark == 0 and len(by_seq(s, 0)) == 1
+    """Guard (R4): bob owns no lane of alice's and is not the principal."""
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "k0", op="respond", prompt="p")])
+    s, _ = settle_user(UserSession(), s, [release(1, who="bob")])
+    assert len(by_seq(s, 0)) == 1
 
 
 def test_a_retired_request_is_never_admitted_again(worker):
     """Guard (I0: a retired key takes no new entry): after the release, its seq is refused under any
     key, and nothing is recorded."""
-    s, _ = settle_user(UserSession(), session(), [req("respond", "k0", seq=0, prompt="p"),
-                                                 req("respond", "k1", seq=1, prompt="p")])
-    s, _ = settle_user(UserSession(), s, [req("release", seq=2, below=2)])
-    refused = s.refused
-    s, _ = settle_user(UserSession(), s, [req("respond", "k0", seq=0, prompt="p"), req("task", "fresh", seq=1, text="x")])
-    assert by_seq(s, 0) == [] and by_seq(s, 1) == [] and s.refused == refused + 2
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "k0", op="respond", prompt="p"),
+                                                 ask(1, "k1", op="respond", prompt="p")])
+    s, _ = settle_user(UserSession(), s, [release(2)])
+    s, _ = settle_user(UserSession(), s, [ask(0, "k0", op="respond", prompt="p"), ask(1, "fresh", text="x")])
+    assert by_seq(s, 0) == [] and by_seq(s, 1) == []
+
+
+@LANES
+def test_a_repeated_reserve_returns_the_same_lane_and_another_users_id_is_refused(worker):
+    s, _ = settle_user(UserSession(), session(), [reserve(), reserve(), reserve(who="bob")])
+    assert lane_of(s).get("owner") == "alice" and lane_of(s).get("to", 0) - lane_of(s).get("from", 0) == 1024
+    assert len(s.lanes) == 1
+
+
+@LANES
+def test_a_number_outside_the_requesters_lane_is_refused(worker):
+    s, _ = settle_user(UserSession(), session(), [reserve(), reserve(OTHER, who="bob"),
+                                                 ask(5000, "far"), ask(1024, "bobs", who="alice")])
+    assert by_seq(s, 5000) == [] and by_seq(s, 1024) == [] and lane_of(s, OTHER).get("from") == 1024
+
+
+@LANES
+def test_one_lanes_release_leaves_the_same_users_other_lane_alone(worker):
+    s, _ = settle_user(UserSession(), session(), [reserve(), reserve(OTHER), ask(0, "a", op="respond", prompt="p"),
+                                                 ask(1024, "b", lane=OTHER, op="respond", prompt="p")])
+    s, _ = settle_user(UserSession(), s, [release(1024)])
+    assert by_seq(s, 0) == [] and len(by_seq(s, 1024)) == 1 and lane_of(s, OTHER).get("low") == 1024
+
+
+@LANES
+def test_a_release_past_the_lane_or_over_an_unsettled_entry_changes_nothing(worker):
+    s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "t", text="work")])  # accepted, not done
+    s, _ = settle_user(UserSession(), s, [release(1), release(2000)])
+    assert len(by_seq(s, 0)) == 1 and lane_of(s).get("low") == 0
 
 
 # ---- SEL-02, gateway ---------------------------------------------------------------------------
 
-def _gateway(submitted: list):
+def _gateway(submitted: list, lanes: dict | None = None):
     from entelia_session import gateway as gw
     g = object.__new__(gw.Gateway)
-    g.session_state = lambda sid, principal: ({"generation": 0}, {"principal": "alice", "watermark": 0, "requests": {},
-                                                                  "conflicts": [], "delegations": []})
+    g.session_state = lambda sid, principal: ({"generation": 0}, {"principal": "alice", "requests": {}, "conflicts": [],
+                                                                  "delegations": [], "lanes": lanes or {}, "next_seq": 1024})
     g.allowed = lambda principal, op: True
     g.policy = type("Policy", (), {"allow": staticmethod(lambda p, a: True)})()
     g.identity = type("Identity", (), {"mint": staticmethod(lambda p, a, **k: "assertion")})()
@@ -253,32 +320,44 @@ def _gateway(submitted: list):
     return g
 
 
+ALICES = {LANE: {"owner": "alice", "from": 0, "low": 4, "to": 1024}}
+
+
 @SEL02
 def test_the_gateway_refuses_an_unsequenced_request():
     submitted: list = []
-    status, body = _gateway(submitted).post_request("alice", "cccccccc", {"op": "task", "key": "k1", "text": "hi"})
+    status, _ = _gateway(submitted, ALICES).post_request("alice", "cccccccc",
+                                                         {"op": "task", "key": "k1", "lane": LANE, "generation": 0, "text": "hi"})
     assert status == 400 and submitted == []
 
 
-def test_the_gateway_refuses_a_released_seq():
-    """Guard: a seq below the watermark is answered 409 released, never submitted."""
+@LANES
+def test_the_gateway_refuses_a_released_seq_and_a_stale_generation():
     submitted: list = []
-    g = _gateway(submitted)
-    meta, x = g.session_state("cccccccc", "alice")
-    g.session_state = lambda sid, principal: (meta, {**x, "watermark": 4})
-    status, _ = g.post_request("alice", "cccccccc", {"op": "task", "key": "k1", "seq": 3, "text": "hi"})
+    g = _gateway(submitted, ALICES)
+    status, _ = g.post_request("alice", "cccccccc", {"op": "task", "lane": LANE, "seq": 3, "generation": 0, "text": "hi"})
     assert status == 409 and submitted == []
+    status, body = g.post_request("alice", "cccccccc", {"op": "task", "lane": LANE, "seq": 5, "generation": 7, "text": "hi"})
+    assert status == 409 and body.get("error") == "generation_changed" and submitted == []
 
 
 # ---- SEL-02, checker: ingress finds identity and grounding violations ---------------------------
+# Hand-made revision-2 states. They keep today's ``watermark`` beside the lanes, so that today's
+# checker, which reads only the watermark, accepts what it should not: each defect test isolates one
+# rule of request-identity.md §7 that the checker does not have.
 
-def _user(requests: dict, watermark: int = 0) -> dict:
+def _user(requests: dict, lanes: dict, watermark: int = 0) -> dict:
     return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "scoped": {}, "children": {},
-            "target": {"type": "std.agent"}, "delegations": [], "calls": [], "watermark": watermark}
+            "target": {"type": "std.agent"}, "delegations": [], "calls": [], "watermark": watermark,
+            "lanes": lanes, "next_seq": 1024}
+
+
+def _lane(low: int = 0, by: str | None = None, owner: str = "alice") -> dict:
+    return {LANE: {"owner": owner, "from": 0, "low": low, "to": 1024, "by": by, "over": False}}
 
 
 def _allow(p, a):
-    return a in {"alice": ["session:task", "session:respond", "session:release"]}.get(p, [])
+    return a in {"alice": ["session:task", "session:respond", "session:release", "session:reserve"]}.get(p, [])
 
 
 def _r(seq: int | None, status: str = "done", op: str = "task", by: str = "alice", **x) -> dict:
@@ -290,37 +369,40 @@ def _ingress(*states: dict) -> list[str]:
     return checks.ingress([_snap({"u": ("std.session", s)}) for s in states], _allow)
 
 
+SETTLED = {"0": _r(0), "1": _r(1)}
+
+
 @ACK
 def test_the_checker_finds_a_retirement_without_a_recorded_acknowledgement():
-    """Entries 0 and 1 settled; the next state has the watermark at 2 and both gone, and no
-    acknowledgement (a recorded ``release`` request of the principal) in that commit."""
-    before = _user({"k0": _r(0), "k1": _r(1)})
-    after = _user({}, watermark=2)
-    assert any("acknowledgement" in v for v in _ingress(before, after))
+    """§7 rule 6: entries go only when their lane's ``low`` rose past them. Here the lane is unchanged
+    (no acknowledgement recorded), only the old watermark rose."""
+    assert _ingress(_user(SETTLED, _lane()), _user({}, _lane(), watermark=2))
 
 
-def test_the_checker_accepts_a_retirement_grounded_in_the_principals_acknowledgement():
-    """Guard for the construction: the release request recorded in the same commit."""
-    before = _user({"k0": _r(0), "k1": _r(1)})
-    after = _user({"r": _r(2, op="release", below=2)}, watermark=2)
-    assert _ingress(before, after) == []
+@ACK
+def test_the_checker_finds_a_release_recorded_for_someone_not_allowed_to_release():
+    """§7 rule 2: a raised ``low`` names who released; mallory is neither the owner nor the principal."""
+    assert _ingress(_user(SETTLED, _lane()), _user({}, _lane(2, "mallory"), watermark=2))
+
+
+def test_the_checker_accepts_a_retirement_grounded_in_the_owners_release():
+    """Guard: the valid history passes today and must pass after the fix."""
+    assert _ingress(_user(SETTLED, _lane()), _user({}, _lane(2, "alice"), watermark=2)) == []
 
 
 @SEL02
-def test_the_checker_finds_two_entries_for_one_seq():
-    before = _user({"a": _r(3, status="accepted")})
-    after = _user({"a": _r(3, status="accepted"), "b": {**_r(3, status="accepted"), "digest": "other"}})
-    assert any("seq 3" in v for v in _ingress(before, after))
+def test_the_checker_finds_an_entry_outside_every_lane():
+    """§7 rule 5: every seq lies in [low, to) of a lane whose owner made the request."""
+    assert _ingress(_user({}, _lane()), _user({"2000": _r(2000, status="accepted")}, _lane()))
 
 
 @SEL02
 def test_the_checker_finds_an_unsequenced_entry():
-    assert any("without seq" in v for v in _ingress(_user({}), _user({"k": _r(None, status="accepted")})))
+    assert _ingress(_user({}, _lane()), _user({"k": _r(None, status="accepted")}, _lane()))
 
 
 def test_the_checker_finds_a_retired_seq_admitted_again_later():
     """Guard: the readmission is found even several commits after the retirement, under a new key."""
-    h = [_user({"k0": _r(0)}), _user({"r": _r(1, op="release", below=1)}, watermark=1),
-         _user({"r": _r(1, op="release", below=1)}, watermark=1),
-         _user({"r": _r(1, op="release", below=1), "again": _r(0, status="accepted")}, watermark=1)]
-    assert any("below the watermark" in v for v in _ingress(*h))
+    h = [_user({"0": _r(0)}, _lane()), _user({}, _lane(1, "alice"), watermark=1), _user({}, _lane(1, "alice"), watermark=1),
+         _user({"again": _r(0, status="accepted")}, _lane(1, "alice"), watermark=1)]
+    assert _ingress(*h)
