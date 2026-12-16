@@ -280,6 +280,12 @@ class Deployment:
         return until(lambda: (r := self.request(token, sid, key)).get("status") == "done" and r,
                      timeout, f"request {key} done")
 
+    def observed(self, token: str, sid: str, key: str, timeout: float = 90.0) -> dict:
+        """The response labelled ``key`` once its question is settled: its status, with the
+        ``observation`` of a response that has no result."""
+        return until(lambda: (r := self.request(token, sid, key)).get("observation") and r,
+                     timeout, f"response {key} observing its question")
+
     def respond(self, token: str, sid: str, prompt: str, key: str, answer: Any) -> tuple[int, dict]:
         """``respond`` to a prompt, a control request on the user's control lane."""
         return self.client(token, sid).post(key, {"op": "respond", "prompt": prompt, "answer": answer})

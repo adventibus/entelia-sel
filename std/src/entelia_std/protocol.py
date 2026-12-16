@@ -95,11 +95,54 @@ class Moved(StdMessage, tag="moved"):
 
 class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     question: str
+    responders: Any = None  # mayRespond: the users the asker accepts an answer from; None: anybody
+    observers: Any = None  # mayObserve: the users who may see the question and its resolution; None: as responders
 
 
-class Respond(StdMessage, tag="respond"):  # SEL10: the answer through ι
+class Respond(StdMessage, tag="respond"):  # SEL10 ``response μ = (ι, u, r)``: the answer, through ι
+    iota: Any = None  # the channel name of ι, refused if it is not the channel the message came on
+    request: Any = None  # the request it is the dispatch of, in its sender's ingress record
     answer: Any = None
     principal: Any = None
+
+
+class Withdraw(StdMessage, tag="withdraw"):  # SEL-03 R4: the asker no longer waits for its call κ (no reply)
+    key: Any = None
+
+
+class Resolved(StdMessage, tag="resolved"):  # SEL10, SEL7.3 ``reply μ = (κ, r)``: ι's resolution, told on ι
+    iota: Any = None
+    request: Any = None  # κ: the ``Respond`` it answers
+    answer: Any = None
+    by: Any = None
+
+
+class NotAdmitted(StdMessage, tag="not_admitted"):  # SEL10: a response refused: nothing changed, nothing revealed
+    iota: Any = None
+    request: Any = None  # κ: the ``Respond`` it answers
+    why: str = "not_responder"
+
+
+def names_channel(via: Endpoint, m: Any) -> bool:
+    """The message names ι, and came on it."""
+    return m.iota == ref(via)["chan"]
+
+
+def is_users(x: Any) -> bool:
+    """A restriction of a question: None (nobody is excluded) or a list of users."""
+    return x is None or isinstance(x, list) and all(isinstance(u, str) for u in x)
+
+
+def may_respond(question: dict, u: Any) -> bool:
+    """``mayRespond(q, u)``, from the question's own data."""
+    only = question.get("responders")
+    return isinstance(u, str) and (only is None or u in only)
+
+
+def may_observe(question: dict, u: Any) -> bool:
+    """``mayObserve(q, u)``: the question's ``observers``, by default its responders."""
+    only = question.get("observers")
+    return may_respond(question, u) if only is None else isinstance(u, str) and u in only
 
 
 # ---- calls and answers (SEL3, C3.4) ---------------------------------------------------------------

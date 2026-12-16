@@ -60,9 +60,9 @@ is a User executor of that session and principal before using it (§3).
 | `GET /v1/sessions/{id}/lanes`, `PUT …/lanes/{lane}`, `POST …/lanes/{lane}/close` | the caller's lanes: number ranges reserved for one client (below) |
 | `POST /v1/sessions/{id}/requests` `{lane, seq, generation, op, key?, …}` → `202 {seq}` | submits `{op, lane, seq, key?, assertion, …}` to `session.<id>`, fenced by `generation`; a request is identified by its `seq` (I2); `key` is the client's own label, compared by nothing |
 | — the requests `U` takes ([`agent.md`](agent.md) §8) | `task {text}` (the default op: a one-shot conversation), `open` → `{conversation}`, `message {conversation, text}`, `stop {conversation}`, `close {conversation}`, `refresh {conversation}`, `end`, `respond`, `delegate`, `file {action, path, …}`; each answered in the request's result |
-| `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal) |
-| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts addressed to the user, from `U`'s record: `pending`, or `resolved` with its resolution |
-| `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane; its result is the prompt's resolution (the recorded one if it was already resolved) |
+| `GET /v1/sessions/{id}/lanes/{lane}/requests/{seq}` → `{status: accepted|dispatched|done|retired|unknown, result?, own?, observation?, conversation?, conflict?, generation, journal_length}` | reads `U`'s committed data (§2.1) and returns the item only if `Visible` to the authenticated user (the lane's owner, and the principal). `result` and `observation` are two things: see "Request records" below |
+| `GET /v1/sessions/{id}/prompts` → `[{prompt, question, status, answer?, by?}]` | User Interaction prompts the authenticated user may observe (below), from `U`'s mirror: `pending`, `resolved` with the service's resolution, or `withdrawn` |
+| `POST /v1/sessions/{id}/prompts/{iota}` `{lane, seq, generation, answer}` | a `respond` request to `U` on a control lane: `accepted`, `dispatched` (its `Respond` written on ι), then `done` with the service's reply to it: the resolution `{answer, by}`. A response that was not dispatched gets no result; once the prompt is settled it shows an `observation`. `done` at once, as `U`'s own answer, with `refused("not_authorized")` from a user `U`'s policy does not allow, `refused("not_responder")` from a user the question excludes, `refused("unknown_prompt")` for a prompt `U` does not hold |
 
 **Files** (added 2026-12-14, production.md D). `file {action: read|write|list|stat|delete, path,
 encoding?, text?, data?, exclusive?}` is the session principal's own (not delegable). `U` sends
@@ -119,10 +119,83 @@ revision 5: the contract in full, with every answer code).
   restore has changed it (E-09). After a generation change, `unknown` and `retired` are unknown
   outcomes, never "not executed".
 
+**Prompts** ([`proposals/interaction-lifecycle.md`](proposals/interaction-lifecycle.md), SEL-03
+revision 2, approved 2026-12-16):
+- The User Interaction service resolves a prompt; `U` keeps a mirror of what it has read from the
+  service. A `pending` prompt is "not resolved as of `U`'s last read", never "not resolved"; a
+  `resolved` one is always the service's committed resolution, and never changes.
+- The first response in `U`'s input order is dispatched: one `Respond` on the prompt's channel,
+  naming the channel and the request. The service's reply names them too, and is that request's
+  result. `by` is the user who answered: a delegate's response records the delegate, not the
+  session's principal.
+- A response that was not dispatched stays `accepted` and has no result. Once the prompt is settled
+  it shows `observation: {status: "already_resolved", resolution: {answer, by}}` or
+  `{status: "withdrawn"}`. A dispatched response whose prompt was withdrawn stays `dispatched` and
+  shows `{status: "withdrawn"}`: nobody replied to it. Either is settled for `release`.
+- Two restrictions decide who may answer a prompt, and a response must pass both: `U`'s policy
+  (the principal and the users holding a `respond` delegation when `U` takes the prompt; a later
+  delegation does not widen it), and the question's optional `responders` list. The service checks
+  `responders` again, from the question it recorded, and refuses a response it excludes
+  (`not_responder`): nothing changes, and nothing more is told.
+- Who may see a prompt and its resolution: a user `U`'s policy allows and the question's `observers`
+  list names; without one, its `responders`. Anyone else is shown neither, not even in the
+  `result` or `observation` of a request (the responder still sees the result of their own).
+- `withdrawn`: the asker no longer waits (its turn was stopped, its Agent closed, or the service
+  ended) and nothing was resolved. A
+  resolution the service committed is always delivered first: it is never shown `withdrawn`.
+- A settled prompt (`resolved` or `withdrawn`) stays listed while a response naming it is
+  unreleased, and among the last `session_limits.settled_prompts` settled prompts of the session
+  (default 64); then it is dropped and its channel closed. A pending prompt is never dropped.
+
 **Status meanings.** `accepted`/`dispatched` are committed states of `U`'s ingress record;
-`done` means a reply was committed by `U`; `retired` means the `seq` was released; `unknown` means
+`done` means an answer was committed by `U` (`own: true`: its own, no reply to a dispatch); `retired` means the `seq` was released; `unknown` means
 nothing is committed for the `seq` in that lane (yet, or after a restore). No status promises that a reply will come (no liveness). Every status is
 "as of the generation and journal length returned".
+
+**Request records** (Formal v0.1.2 SEL7.3). A request `m` with key κ (its `seq`) has, in Formal, a
+`record` (`accepted(m)` or `dispatched(m, route)`), possibly a `result`, and κ may be `retired`,
+`acknowledged` by an input. A `result` exists only if `m` was dispatched and a reply naming κ was
+read (`ResultsGrounded`). `U`'s entry maps to it so:
+
+| `U`'s entry | `record` | `result` | `retired`, `acknowledged` |
+|---|---|---|---|
+| none, `seq ≥ low` (never taken, or the input refused before it was recorded: unauthorized, misplaced, over a limit) | — | — | no |
+| `accepted`, `deriving`, `ready`, `reading` | `accepted(m)` | — | no |
+| `dispatched` | `dispatched(m, route)` | — | no |
+| `done` without `own` | `dispatched(m, route)` | `out` | no |
+| `done` with `own: true` | `accepted(m)` | — (`out` is `U`'s own answer) | no |
+| a `respond` with an `observation` | `accepted(m)` or `dispatched(m, ι)`, as its status says | — | no |
+| removed, `seq < low` (`retired`) | — | — | yes, by the `release` input whose `low` covers it (lane field `by`) |
+
+`U`'s own answers are the executor's refusal, or the outcome of something `U` did itself. They are
+never a task result: the request was dispatched to nobody, and stays so.
+
+| `op` | dispatched as | result | `U`'s own answers (`own: true`) |
+|---|---|---|---|
+| `task` | the call to the Agent made for it | the Agent's reply | `bad_request`, `bad_target` |
+| `open` | — (`U` makes the Agent itself) | — | `ok {conversation}`, `bad_target` |
+| `message`, `stop`, `close`, `refresh` | the call to the conversation's Agent | the Agent's reply | `unknown_conversation`, `closed`; `message`: `bad_request`; `stop`: `already_stopped` |
+| `file` | the call to the session's Workspace | the Workspace's reply | `bad_request`, `no_files` |
+| `respond` | `Respond` on ι | `Resolved`, or `NotAdmitted` (`refused`), naming it | `unknown_prompt`, `not_authorized`, `not_responder` |
+| `delegate` | — | — | `ok`, `denied`, `bad_request` |
+| `end` | — | — | `ok {cleanup_required?}`, `bad_request` |
+| any other | — | — | `bad_request` |
+
+`release`, `reserve` and `lane_close` are not requests: they have no `seq` and no entry. A `release`
+retires only entries that are settled: `done`, or a `respond` with an `observation`. Formal's I0
+would let an acknowledgement retire any entry; `U` takes one only when nothing more will happen.
+
+**A question nobody answers.** SEL has no cancellation of a question, and the service removes no
+`intent`. Formal SEL10 gives two ways to end one, and both are ordinary here:
+- *an answer that means it:* a user the question and `U`'s policy admit answers with whatever the
+  asker reads as "withdrawn". It is admitted, recorded, told and released like any answer;
+- *the end of the service:* at the session's end `U` stops it. It gives its ends back and ends with
+  the intent recorded; a new session has a new service, and the asker asks anew.
+
+`Withdraw` (an asker's turn stopped, or its Agent closing) is neither and ends no question: the
+service stops taking answers for it (it gives ι back), tells the asker `uncertain`, and keeps the
+intent for its life. That `U` then shows `withdrawn` is an observation of the channel, not a
+resolution.
 
 ## 4. Contracts for future user screens
 

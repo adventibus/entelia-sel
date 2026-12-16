@@ -1,7 +1,11 @@
 # Interaction responses in the request lifecycle (SEL-03), revision 2
 
-Status: **proposal, for approval**. Defect SEL-03 (G3, P0). Formal: SEL10
-(`lean/Entelia/SEL/UserInteraction.lean`, `v0.1.2`, read-only here), SEL7.3 (U's ingress record),
+Status: **approved 2026-12-16** (production.md §8.5 in entelia-app, f3e7807): R1–R8, the
+direction of the §5 Formal changes, `settled_prompts` configurable with default 64, and the added
+acceptance criteria I-12…I-14. Implemented on `feature/interaction-lifecycle`. The
+Formal contract is the final `v0.1.2` (entelia-formal `1912d7b`): SEL10 and SEL7.3. It supersedes
+§5's text; the implementation and the checker (§6) are held to it. Defect SEL-03 (G3, P0). Formal: SEL10
+(`lean/Entelia/SEL/UserInteraction.lean`, read-only here), SEL7.3 (U's ingress record),
 SEL-02 (`request-identity.md` revision 5).
 
 Revision 2 answers the review of revision 1 (2026-12-16):
@@ -11,7 +15,7 @@ Revision 2 answers the review of revision 1 (2026-12-16):
 - The Formal changes that Q1 and Q2 need are given as text for Formal (§5): `IdentityKept` and
   `ResponseAdmitted` together, and observation split into the service's status, the mirror and
   what is observed.
-- The acceptance criteria are I-01…I-11 (§7).
+- The acceptance criteria are I-01…I-11 (§7); the approval added I-12…I-14.
 
 No Engine change is needed.
 
@@ -51,36 +55,45 @@ pending ──(Resolved read on ι)──▶ resolved(u, r) ──┐
 **R2. A `respond` is accepted, dispatched, then done from the service's answer.**
 - An admitted `respond` (SEL-02 R3: a `seq` in the responder's control lane) to a `pending`
   prompt is `accepted`.
-- The **dispatching** transition writes `Respond(answer, principal)` on ι and moves the entry to
+- The **dispatching** transition writes `Respond(ι, κ, answer, principal)` on ι (κ: the request's
+  `seq`; the message says itself what it is about) and moves the entry to
   `dispatched` (I1). It does so only if `U` owns ι in its view and no `respond` for this prompt
   has been dispatched yet (R3).
-- The service reads `Respond` in a handler (`take_response`) and turns its entry `intent → done`
+- The service reads `Respond` in a handler (`take_response`). It refuses one that names another
+  channel, and one by a user its recorded question excludes (R7). Otherwise it turns its entry `intent → done`
   with `ok({answer, by})`. That is SEL10's resolution: `ResultFromIdentity`, `StatusFromRecord`.
-- The handler queues `Resolved(answer, by)` for ι in the service's outbox. A transition writes it
+- The handler queues `Resolved(ι, κ, answer, by)` for ι in the service's outbox. A transition writes it
   (`send_answers`), in the same commit or a later one (SDK C9.2: handlers write nothing; A5).
 - The outbox is committed state, so the notice is never lost. It is written once.
+- The `done` entry is removed only after its queued `Resolved`, and its queued reply to the asker,
+  are written (`Announced`): a release raises `low` at once, and the removal waits. T0 says what may
+  be removed, not when. An entry that becomes `done` after its release was read goes the same way.
 
-**R3. One `Respond` per prompt; every response answered with the one resolution.**
+**R3. One `Respond` per prompt; a result only for the response that was dispatched.**
 - `U` dispatches at most one `Respond` per prompt: the first `accepted` one in `U`'s input order
-  (SEL-02 R0; the lowest `seq` among those taken in one commit).
-- The others stay `accepted`.
-- When `U` reads `Resolved(r, u)` on ι, in that commit:
+  (SEL-02 R0; the lowest `seq` among those taken in one commit). If the service refuses it
+  (`NotAdmitted`), that is its result, and the next may be dispatched.
+- When `U` reads `Resolved(ι, κ, r, u)` on ι, in that commit:
   - the prompt becomes `resolved(u, r)`;
-  - **every** `respond` entry for it, dispatched or accepted, becomes `done` with
-    `ok({answer: r, by: u})`.
-- A `respond` taken while the prompt is already `resolved` in the view is `done` at intake with
-  the resolution. No write.
-- Because only one message is ever written on ι, the service never has to order messages
+  - the `dispatched` response κ becomes `done` with `ok({answer: r, by: u})`.
+- Every other response, taken before or after, stays `accepted` with no result (`ResultsGrounded`:
+  it was never dispatched). What it sees of the question is an **observation**, read from the
+  mirror: `already_resolved` with the resolution. Its lane may be released: it is settled.
+- Because one `Respond` at a time is written on ι, the service never has to order messages
   (payloads are multisets). "First" is `U`'s input order, which is deterministic and committed
   (A2).
 
 **R4. Withdrawn: the asker is gone.**
+- The asker withdraws a pending call with the message `Withdraw(key)` on its channel to the
+  service (no reply of its own: a keyed "withdraw" call would make a `done` result that resolves
+  no identity, against SEL10 `ResultFromIdentity`). The service, once nothing is unread on ι,
+  returns its end of ι to `U` (`xfer ι ι`) and answers the ask `uncertain` (T3); the intent stays
+  (T0). The Agent withdraws the asks of a stopped turn and of its closing (I-13).
 - A `pending` prompt becomes `withdrawn` when `U` holds **both** ends of ι (the service ended and
   returned its end, C6.5) **and nothing is unread on either end**.
 - A `Resolved` already written is therefore read first, and resolves the prompt instead (A3).
-- In the commit that withdraws it, every `respond` entry for it, `accepted` or `dispatched`,
-  becomes `done` with `refused("withdrawn")`. None is left waiting (A4).
-- A `respond` taken for a `withdrawn` prompt is `done` at intake with `refused("withdrawn")`.
+- No response to it gets a result: an `accepted` one was never dispatched, and nobody replied to a
+  `dispatched` one. Each keeps its status, observes `withdrawn`, and may be released (A4).
 - Nothing reports a resolution for it.
 - At the session's end, `U` stops the service, which returns its ends. Its pending prompts are
   then withdrawn by this rule.
@@ -97,11 +110,12 @@ When it is dropped, ι is closed:
 - otherwise `U` returns its end through ι (`xfer ῑ ι`) in the dropping commit, so that the
   service holds both ends and closes ι.
 
-The service:
-- removes ι from `ids` when it closes ι;
-- removes the `done` entry with it, if the entry has not already gone by T0 release.
+The service *(amended after the Formal review, see §5)*:
+- closes ι, which removes no record entry: a `done` entry, its identity and its responders stay
+  until T0 removes the entry (its release, or the call's own channel closing);
+- removes ι from `ids` once ι is closed **and** no record entry names it.
 
-An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
+An unsettled entry (`intent`) and its identity are never removed by a release.
 
 **R6. Observation.**
 - The gateway lists prompts from `U`'s committed data: `pending`, `resolved(u, r)` or
@@ -112,17 +126,24 @@ An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
 - Every read carries the generation and journal length (SEL-02 §4).
 
 **R7. Responders and observers (A1).**
-- The prompt message carries only the question.
-- The standard composition realizes SEL10's `A` and `Obs` from `U`'s session binding:
-  - `U` records, in the commit that takes the prompt, `A = Obs = {u₀} ∪ {u | (u, σ) ∈ Del, respond ∈ σ}`
+- *(Amended after the Formal review, see §5.)* Two separate restrictions, both recorded in the
+  commit that takes the prompt, and a response must pass both:
+  - **the asker's** `responders`: an optional list in the `ask` request, carried by the prompt
+    message (`Prompt(question, responders, observers)`); none means no restriction. Outside it: `refused("not_responder")`;
+  - **`U`'s own policy** (`allowed`), below. Outside it: `refused("not_authorized")`.
+- The standard composition realizes `U`'s policy from `U`'s session binding:
+  - `U` records, in the commit that takes the prompt, `allowed = {u₀} ∪ {u | (u, σ) ∈ Del, respond ∈ σ}`
     for that prompt, as of that commit's view.
-  - A `respond` is admitted only from `u ∈ A` of the prompt, with `Allow(u, session:respond)`.
-  - Its result, and the prompt in the list, are visible only to `u ∈ Obs`.
-- A delegation added later does not widen an existing prompt's `A`. Delegations only grow (I4),
+  - A `respond` is admitted only from `u ∈ allowed` (and within `responders`), with
+    `Allow(u, session:respond)`.
+  - The prompt and its resolution are shown only to users in `allowed` whom the question lets
+    observe it (`mayObserve`): its optional `observers`, by default its `responders`.
+- A delegation added later does not widen an existing prompt's `allowed`. Delegations only grow (I4),
   so a fixed snapshot is the exact set.
-- The service is not told `A`. It accepts a response only through ι, which only `U` writes
-  (F2), and `U` admits only `u ∈ A`. This is SEL10's delegated path
-  (`DelegatedResponseGrounding`).
+- The service checks the question's own restriction itself (`ResponseAdmitted`, `mayRespond`), from
+  the request it recorded: a response by an excluded user changes nothing and is answered
+  `NotAdmitted(ι, κ, "not_responder")`. It is not told `allowed`, which is `U`'s authorization of the
+  response (`ResponsesAuthorized`).
 
 **R8. Restore (A6).**
 - A response input is fenced by its generation (SEL-02, E-09). A `respond` submitted before a
@@ -135,11 +156,11 @@ An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
 
 | Executor | Commit | Handler (intake) | Transition |
 |---|---|---|---|
-| `U` | response taken | `respond` → `accepted`, or `done` at intake (R3, R4) | — |
+| `U` | response taken | `respond` → `accepted`, or `done` with `U`'s own refusal (R7) | — |
 | `U` | dispatch | — | the first `accepted` → `dispatched`, `Respond` written on ι |
 | service | resolution | `Respond` read on ι: entry `intent → done`; `Resolved` queued | `send_answers` (this or a later commit) writes `Resolved` and the Agent's reply |
-| `U` | settle | `Resolved` read on ι: prompt `resolved`; its `respond` entries `done` | — |
-| `U` | withdraw | — | ι whole in `U`, nothing unread: `withdrawn`; its `respond` entries `done` refused |
+| `U` | settle | `Resolved` read on ι: prompt `resolved`; the response it names `done` | — |
+| `U` | withdraw | — | ι whole in `U`, nothing unread: `withdrawn`; its `respond` entries unchanged |
 | `U` | reclaim | — | prompt dropped; ι closed, or its end returned through ι |
 
 ## 4. The review's additions
@@ -147,14 +168,27 @@ An unsettled entry (`intent`) and its identity are never removed (§5 Q1).
 | | Answer |
 |---|---|
 | A1 responders and observers | R7: a per-prompt snapshot of `A = Obs`, taken in the commit that takes the prompt |
-| A2 several responses at once | R3: one `Respond` per prompt, the first in `U`'s input order; all answered with the service's one resolution |
+| A2 several responses at once | R3: one `Respond` per prompt, the first in `U`'s input order; it gets the service's resolution, the others observe it |
 | A3 resolution against the return of ι | R4: withdrawn only when nothing is unread on ι; a written `Resolved` always wins |
-| A4 an accepted response when the prompt ends | R4: `done` with `refused("withdrawn")` in the withdrawing commit |
+| A4 an accepted response when the prompt ends | R4: it keeps its status, has no result, and observes `withdrawn` |
 | A5 handler writes | §3: the service's handler queues; `send_answers` writes |
 | A6 restore | R8: fenced inputs; tests I-08 |
 | A7 reclaimed before it is read | R5: kept while a `respond` entry names it, and among the last `settled_prompts` |
 
 ## 5. Formal changes asked (SEL10; for entelia-formal, not made here)
+
+> **Superseded (2026-12-16).** Formal v0.1.2 is final (entelia-formal `1912d7b`; its review is
+> `reports/2026-12-16-sel-lifecycle/review.md`). The text below was this proposal's request and is
+> kept as history: the clause names in it (`IdentityKept′`, `ResolvedKept′`, `ServiceStatus`,
+> `MirrorStatus`) are not Formal's. The implementation and the checker follow the
+> rules of §2 as amended by that review:
+> - a call's identity and responders last exactly as long as its record entry, which only T0
+>   removes (its release, or the call's own channel closing); closing ι removes ι, never the entry;
+> - identity uniqueness is checked over the whole retained history;
+> - "removed stays removed" and "a mirrored resolution never changes" are properties checked of the
+>   history (expected to be theorems), not clauses;
+> - the asker's `responders` restriction and `U`'s own authorization are separate; a response must
+>   pass both (R7).
 
 **Q1. Reclamation: `IdentityKept` and `ResponseAdmitted` together.**
 
@@ -206,34 +240,46 @@ Interaction.
 
 ## 6. Checker (independent, written from this document)
 
-`interaction(h, taken=None)`, with tags `[interaction/<rule>]`:
+`interaction(h, records)`, with tags `[interaction/<rule>]`. `I0` is `ingress`'s
+(`[ingress/entry-removed]`), T0 also `tool_records`'s.
 
-| Tag | Checks |
-|---|---|
-| `mirror` | `U`'s prompt turns `resolved(u, r)` only in a commit that reads `Resolved(r, u)` on its ι; never changes once resolved; `withdrawn` only with ι whole in `U` and nothing unread |
-| `respond` | a `respond` entry turns `done` with an `ok` resolution only in such a commit (or at intake for a prompt resolved in the view), with that resolution; at most one `Respond` written per ι; none for a prompt not `pending` |
-| `withdrawn` | in the withdrawing commit, no `respond` entry for the prompt stays `accepted` or `dispatched`; each is `refused("withdrawn")` |
-| `responder` | a `respond` entry's `by` is in the prompt's recorded `A` |
-| `service` | the service's entry turns `done` only by reading `Respond` on that entry's ι; `Resolved` with that result written exactly once, in that commit or a later one, before ι closes |
-| `reclaim` | a prompt is dropped only if settled, unnamed by any `respond` entry, and outside the last `settled_prompts`; an `intent` entry and its identity are never removed |
+| Tag | Formal | Checks |
+|---|---|---|
+| `message` | `response μ`, `reply μ` | `Respond`, `Resolved` and `NotAdmitted` name the channel they are written on |
+| `result` | `ResultsGrounded` | for every operation: an entry turns `done` only if it was `dispatched` and a reply naming it is read in that commit, with that outcome; or with one of `U`'s own answers (user-api.md), marked `own`, never dispatched |
+| `respond` | I1, I2 | a response turns `dispatched` only with its one `Respond`, carrying it; no second while one is unanswered; none for a prompt not `pending` |
+| `responder` | `ResponsesAuthorized` | a response's `by` passes `U`'s policy as of the taking commit's view and the question's `responders`; `allowed`, `responders` and `observers` are the view's and the prompt's, and never change |
+| `admitted` | `ResponseAdmitted` | a call is resolved only from an `intent` in the view, by reading on its ι a response that names ι, with that answer, from a user its recorded question admits; the resolution is told only to such a response |
+| `identity` | `IdentityAllocated`, `IdentityInjective`, `KeptWithEntry` | a recorded call has an ι allocated in the commit that recorded it; ι names one call over the whole retained history; ι and the responder never change while recorded |
+| `announced` | `Announced` | a `Resolved`, a prompt or a result told to the asker is recorded in the view or at the end of the commit that writes it |
+| `mirror` | `Observed` | a prompt is recorded, and resolved, only in a commit that reads it, so, on its ι; a resolution never changes; `withdrawn` only with ι whole in `U` and nothing unread |
+| `withdrawn` | `ResultsGrounded` | no response to a withdrawn prompt gets a result it was not sent |
+| `service` | — | a `Resolved` is written once for each response, and kept queued until written |
+| `reclaim` | T0 | a prompt is dropped only if settled, unnamed by any `respond` entry, and outside the last `settled_prompts`; a record entry goes only below a release read on the call's channel, or with that channel (never because ι closed); an identity is not removed while its entry is kept; what was removed is never recorded again |
 
-Mutation tests: one per row, each asserting its tag (I-11).
+`Visible` is the gateway's (`visible_prompt`, `request_view`), tested there: no commit shows it.
 
-## 7. Acceptance (I-01…I-11)
+Mutation tests (I-11): each passes the checker unchanged, is shown to change the history, and
+asserts its tag.
+
+## 7. Acceptance (I-01…I-14)
 
 | ID | Test | Passes when |
 |---|---|---|
 | I-01 | approval | the `respond` is `done` only after the service's resolving commit; `dispatched` before |
 | I-02 | the same request retried | no second `Respond`; the same result |
-| I-03 | approve and refuse at once | one resolution; both answered with it; no conflicting result |
-| I-04 | unauthorized response (not in `A`, or no Allow) | no state change, no write |
-| I-05 | delegated response | admitted for `u ∈ A`; the recorded responder is `u` |
-| I-06 | Interaction ends with a pending prompt | `withdrawn`; every `accepted`/`dispatched` response `refused("withdrawn")`; nothing waits |
+| I-03 | approve and refuse at once | one resolution; the dispatched one gets it as its result, the other observes it and has no result |
+| I-04 | unauthorized response (not in `allowed`, outside the asker's `responders`, or no Allow) | no state change, no write |
+| I-05 | delegated response | admitted for `u ∈ allowed` within `responders`; the recorded responder is `u` |
+| I-06 | Interaction ends with a pending prompt | `withdrawn`; no response gets a result; each observes `withdrawn` and may be released; nothing waits |
 | I-07 | Worker faults at each step (U, service) | no answer lost or applied twice |
 | I-08 | restore across a response | the pre-restore `respond` never taken after it; a new response under a new `seq` resolves |
 | I-09 | release | no `intent` entry or unsettled prompt removed |
 | I-10 | 10 000 prompts, answered and released | `U.prompts`, the service's record and `ids`, and the open channels stay within `settled_prompts` plus what is unreleased |
 | I-11 | independent checker | every mutation in §6 caught, by its tag |
+| I-12 | a resolution the service committed but has not yet delivered, then: the service ending; a Worker failure; a release of the original Tool call; the asker's end returned | the `Resolved` is written in each case (the notice is committed state, kept until written, and holds the service's ending and the closing of ι); the prompt is `resolved`, never `withdrawn` |
+| I-13 | the asking Agent's turn stopped, or the Agent closed, with a prompt pending | the asker withdraws its call (`Withdraw(key)` to the service, not a keyed call: SEL10 `ResultFromIdentity`); the service gives its end of ι back and answers the ask `uncertain` (T3: the intent stays); the prompt is `withdrawn`, waiting responses observe it; the Agent closes |
+| I-14 | one retained history; a delegate's response | `MirrorMonotone` and `RemovedStaysRemoved` hold within one history (a restore starts a new one: R8, I-08); a delegate's resolution records the delegate's identity, not the principal's |
 
 ## 8. Decisions asked
 

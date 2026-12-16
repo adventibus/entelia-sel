@@ -16,6 +16,9 @@
    },
    "type": "array"
   },
+  "notices": {
+   "type": "array"
+  },
   "parent": {
    "anyOf": [
     {
@@ -32,6 +35,7 @@
   "closing": null,
   "env": null,
   "ids": [],
+  "notices": [],
   "parent": null
  },
  "type": "std.ui"
