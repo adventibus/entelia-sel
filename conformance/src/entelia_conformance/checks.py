@@ -6,13 +6,9 @@ replace the Engine oracle, which checks the history against the DEM.
 - ``tool_records`` (SEL4 T1–T3): per Tool executor, an entry per ``(c̄, κ)``; entries are never
   removed; ``done`` and ``uncertain`` never change; an intent keeps its request; a non-repeatable
   operation enters the record as an intent, never directly as done (H_NR's precondition);
-- ``ingress`` (SEL7.3 I0–I4): per User executor, a request's key is never removed, its digest and
-  requester never change, its status only advances (accepted → deriving → ready → dispatched → done), a done answer
-  never changes; a new entry is recorded for its requester only with ``Allow`` and as the principal
-  or under a delegation recorded before it covering its operation; a delegation is added only with
-  the principal's ``delegate`` entry of that commit and never removed; a dispatch is one call
-  carrying the accepted request, to an Agent of the session's registry; principal and alias never
-  change. Not checked (not in committed data by design): that the assertion verified;
+- ``ingress`` (SEL7.3 I0–I4, ``ResultsGrounded``): per User executor, request identity
+  ``(session, seq)`` by request-identity.md revision 5 §7, from the committed states and, when the
+  history comes with it, the input evidence (``taken``; see ``ingress`` for what each source shows);
 - ``table_granted`` (SEL7 TableGranted): a session registry holds exactly the names its principal
   is allowed, each an end leading to a service of that name (``ui``: the session's own);
 - ``member_records`` (SEL5.4, SEL-12): every member a registry records has it as its parent;
@@ -193,67 +189,491 @@ def tool_records(h: list[Snapshot]) -> list[str]:
     return bad
 
 
-def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    """I0–I4 (with I0′: settled entries released below a rising watermark) on the committed record
-    of every User executor ``U``. Admission itself (the
-    assertion's verification, ``Auth(k)``) is not in committed data by design — the assertion is
-    never committed — so it is shown by the negative e2e tests; what is checked here is every
-    recorded decision against the policy and the recorded delegations, and every dispatch against
-    its acceptance and its target."""
-    bad = []
+LANE = 1024  # the numbers one granted lane holds (R2)
+CONTROL = {"respond", "stop", "close", "end"}  # control requests (R9); every other op is work
+LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass small ones)
+    "open_work_lanes": 16,       # open work lanes per owner
+    "work_lanes": 64,            # work lanes per session, open or closed, not yet dropped
+    "open_control_lanes": 1,     # open control lanes per owner
+    "closed_control_lanes": 4,   # closed control lanes per owner, not yet dropped
+    "entries": 4096,             # entries per session, work and control
+    "entries_headroom": 256,     # work stops this many entries below ``entries``
+    "bytes": 64 << 20,           # entry bytes per session (request and result), work and control
+    "bytes_headroom": 1 << 20,   # work stops this many bytes below ``bytes``
+    "body": 1 << 20,             # one request body (the gateway's limit): the most one intake adds
+}
+
+
+def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
+            taken: Callable[[int], list[dict]] | None = None, limits: dict | None = None) -> list[str]:
+    """SEL7.3 I0–I4 and ``ResultsGrounded`` on every User executor ``U``, on the state of
+    request-identity.md revision 5 (``next_seq``, ``lanes``, ``requests`` keyed by the decimal
+    ``seq``, ``bytes``), by its §7. It imports nothing from the implementation: every expectation
+    below is the spec's. Each violation is tagged ``[ingress/<rule>]``.
+
+    **Two sources.** The committed states, and, with ``taken``, the input evidence: ``taken(i)`` is
+    the list of inputs commit ``i`` (``h[i-1] → h[i]``) took, in the commit's input order, each a
+    body without its assertion plus ``by``, the principal its token was minted for (and ``alias``,
+    the input's target; an item without one applies to every ``U``). R0 is applied to them: the
+    inputs in their order, each against the state the earlier ones left, except authorization
+    (Allow and the delegations), a release's ``done`` check and a lane's use, read from ``h[i-1]``.
+    With ``taken``, a commit for which it returns nothing took no input, so any change that needs
+    one is reported.
+
+    **Rules** (``limits``: R9's, default ``LIMITS``):
+
+    - ``counter``: ``next_seq`` never falls; the new lanes tile ``[old next_seq, new next_seq)``,
+      ``LANE`` numbers each; no two lanes overlap and none passes ``next_seq``; a new ``U`` holds no
+      lane. Evidence: each new lane is granted by a ``reserve`` taken by the commit whose ``at`` is
+      ``next_seq`` at its place, whose principal is the owner and whose ``kind`` (default ``work``)
+      is the lane's; ``next_seq`` is where the granted reserves leave it.
+    - ``lane``: a lane keeps ``owner``, ``kind``, ``from``, ``to``; ``from ≤ low ≤ to``; ``low`` never
+      falls; ``open`` never returns to true; ``over`` is set only on a finished lane (``low = to``)
+      and never cleared; ``by`` changes only with ``low``.
+    - ``release``: a raised ``low`` names in ``by`` the lane's owner (with the ``release``
+      delegation if not the principal) or the principal, with Allow, by the earlier state's
+      delegations; a lane granted in the commit is not released in it. Evidence: ``low``/``by`` are
+      exactly what the admissible ``release`` inputs taken by the commit leave (``below`` the new
+      ``low``, ``by`` the last one's principal); a release over an entry not ``done`` in the earlier
+      state, or named by an outstanding call, or over a request taken earlier in the same commit, is
+      inadmissible. **States alone cannot show that a release was taken**: without ``taken`` a
+      forged acknowledgement (``low = to``, ``by`` the principal, no input) passes; with ``taken`` it
+      is reported.
+    - ``lane-close``: a lane granted in the commit is not closed in it. Evidence: ``open`` falls only
+      by a ``lane_close`` input for that lane, from its owner (with the ``lane_close`` delegation) or
+      the principal, with Allow, on a lane of the earlier state. A ``close {conversation}`` request
+      closes no lane. Without ``taken`` a closing is not checked.
+    - ``reserve`` (R7, R9): a new lane's owner is the principal or holds a ``reserve`` delegation in
+      the earlier state, with Allow; the lane limits hold for each owner that got a lane (checked on
+      the resulting state, which a correct intake never exceeds); entries: a commit whose new entries
+      are all work leaves at most ``entries − entries_headroom``; one with no new ``end`` at most
+      ``entries``; the same for ``bytes`` when no result is new in the commit (results may exceed it:
+      accepted requests keep their responsibilities); after an ``end`` entry was recorded, no new
+      work lane, work entry, ``stop`` or ``close``, and no second ``end`` under another ``seq``.
+      Evidence, at each input's place: the entry counts per request (work below the headroom,
+      control below the limit, ``end`` always); a release or ``lane_close`` admissible by R4/R10 is
+      applied (no limit refuses it); a control request admissible by R3/R7/R9 is taken whenever the
+      entry count is under the limit and the bytes have room for one more body.
+    - ``lane-removed``: a lane disappears only if the earlier state had it finished and ``over``.
+    - ``placement``: every key is the decimal form of a ``seq`` (equal to the entry's own ``seq``,
+      if recorded) lying in ``[low, to)`` of a lane owned by the entry's ``by``; a control lane holds
+      only control requests, a work lane only work; a new entry's lane existed and was open in the
+      earlier state; a new ``U`` holds no entry. Evidence: the commit took a request input for it,
+      on its lane, by its ``by``, with its ``op``, at a place where the lane was open, ``seq`` in
+      ``[low, to)``, and authorized.
+    - ``entry-removed``: an entry goes only if its lane's ``low`` rose past it in the commit, it was
+      ``done`` in the earlier state, and no call of the earlier state names it.
+    - ``results``: a recorded result (``out`` not ``None``) never changes or goes while its entry
+      stays; a result new in a commit is for a ``seq`` not retired at its end.
+    - ``existing`` (I1, I2, I4): principal and alias never change; delegations only grow, each new
+      one with the principal's ``delegate`` entry new in the commit; an entry keeps ``digest``,
+      ``by``, ``op``; its status only advances; a new entry is of its ``by`` with Allow, as the
+      principal or under a delegation of the earlier state; a dispatch is the one call carrying the
+      accepted request, to an Agent of the session's registry; a new conversation is the answer of
+      an ``open`` entry done in that commit.
+
+    **Boundary.** The assertion is never committed, by design: whether an input was genuinely
+    authenticated is shown by the negative integration tests, not here. ``by`` in the evidence is
+    trusted as the deployment recorded it. The byte limits are checked on the state's own ``bytes``
+    account; how a body is measured is the implementation's. A request refused only for bytes,
+    followed in the same commit by a release over its ``seq``, is reported (the stricter reading:
+    the checker cannot tell that refusal from an admission it would have to refuse to release).
+
+    **Readings** where the spec leaves a choice (the stricter one each time):
+    - §7 rule 5 says no limit refuses a control request, R9 (revision 5) that control entries count
+      toward the session limits and only the headroom is theirs: a control request may be refused
+      at the session limit, never at the work headroom; ``end`` and a release never;
+    - "work stops at" a limit: the total after taking the request stays within it;
+    - a lane is dropped only if finished *and* marked ``over`` in the earlier state (R5's two
+      transitions; rule 6 names only "finished");
+    - lane limits count lanes by their ``open`` flag (a finished lane not closed is open);
+    - any ``out`` other than ``None`` is a recorded result;
+    - ``end`` is admitted once an ``end`` entry was ever recorded in the retained history (``U``'s
+      own ending flag is not read); an outstanding call is any call of the earlier state naming the
+      entry's ``seq``;
+    - a new conversation is opened only by an ``open`` entry done in that commit."""
+    lim = {**LIMITS, **(limits or {})}
+    bad: list[str] = []
+    ends: dict[str, set] = {}  # U → the seqs of every ``end`` entry recorded so far
+    for cre, x in (h[0].of("std.session").items() if len(h) else []):
+        ends[cre] = _ends(x)
     for i in range(1, len(h)):
         s = h[i]
+        ev = None if taken is None else list(taken(i) or [])
         for cre, after in s.of("std.session").items():
             before = h[i - 1].states.get(cre)
-            if before is None:
+            seen = ends.get(cre, set())
+            if before is None or before[0] != "std.session":
+                if _lanes(after):
+                    bad.append(f"[ingress/counter] J≤{i} {cre}: a new U holds lanes no reserve granted")
+                if after.get("requests"):
+                    bad.append(f"[ingress/placement] J≤{i} {cre}: a new U holds entries no request made")
+            else:
+                inputs = None if ev is None else [x for x in ev if x.get("alias", after.get("alias")) == after.get("alias")]
+                bad += _ingress_commit(s, i, cre, before[1], after, allow, lim, bool(seen), inputs)
+            now = _ends(after)
+            ends[cre] = seen | now
+            if len(ends[cre]) > 1 and not (now <= seen):
+                bad.append(f"[ingress/reserve] J≤{i} {cre}: a second end under another seq ({sorted(ends[cre], key=int)})")
+    return bad
+
+
+def _lanes(x: dict) -> dict:
+    return x.get("lanes") or {}
+
+
+def _ends(x: dict) -> set:
+    return {k for k, r in (x.get("requests") or {}).items() if r.get("op") == "end"}
+
+
+def _seq(k: Any) -> int | None:
+    """The ``seq`` a record key is the decimal form of, or ``None``."""
+    if isinstance(k, str) and k.isascii() and k.isdigit() and str(int(k)) == k:
+        return int(k)
+    return None
+
+
+def _kind(op: Any) -> str:
+    return "control" if op in CONTROL else "work"
+
+
+def _int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _holding(lanes: dict, seq: int) -> tuple[str, dict] | None:
+    """The lane with ``low ≤ seq < to``, if any."""
+    return next(((n, l) for n, l in lanes.items() if l["low"] <= seq < l["to"]), None)
+
+
+def _retired(x: dict, seq: int) -> bool:
+    """§2: ``seq`` is retired iff ``seq < next_seq`` and no lane has ``low ≤ seq < to``."""
+    return seq < x.get("next_seq", 0) and _holding(_lanes(x), seq) is None
+
+
+def _may(b: dict, allow: Callable[[str, str], bool], u: Any, scope: str) -> bool:
+    """``u`` may use ``scope`` in the session, by Allow and the earlier state's delegations (R7)."""
+    return allow(u, f"session:{scope}") and (
+        u == b["principal"] or any(d == u and scope in sc for d, sc in b.get("delegations", [])))
+
+
+def _on_lane(b: dict, allow: Callable[[str, str], bool], u: Any, lane: dict, scope: str) -> bool:
+    """R7: a delegate acts (release, ``lane_close``) only on lanes it owns; the principal on any."""
+    return _may(b, allow, u, scope) and (u == b["principal"] or u == lane["owner"])
+
+
+def _names(calls: list, k: str) -> bool:
+    return any(str(c.get("request")) == k for c in calls)
+
+
+def _ingress_commit(s: Snapshot, i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bool],
+                    lim: dict, ended: bool, inputs: list[dict] | None) -> list[str]:
+    bad: list[str] = []
+
+    def fail(tag: str, text: str) -> None:
+        bad.append(f"[ingress/{tag}] J≤{i} {cre}: {text}")
+
+    L0, L1 = _lanes(b), _lanes(a)
+    R0, R1 = b.get("requests") or {}, a.get("requests") or {}
+    n0, n1 = b.get("next_seq", 0), a.get("next_seq", 0)
+    new_lanes = sorted((n for n in L1 if n not in L0), key=lambda n: L1[n]["from"])
+    new_entries = [k for k in R1 if k not in R0]
+
+    # ---- existing (I1, I2, I4) -------------------------------------------------------------
+    if (b["principal"], b["alias"]) != (a["principal"], a["alias"]):
+        fail("existing", "principal or alias changed")
+    d0, d1 = b.get("delegations", []), a.get("delegations", [])
+    if d0 != d1[:len(d0)]:
+        fail("existing", "a delegation removed or changed")
+    for d in d1[len(d0):]:
+        if not any(R1[k].get("op") == "delegate" and R1[k].get("by") == a["principal"] for k in new_entries):
+            fail("existing", f"delegation {d} added without the principal's request")
+    for k, r in R0.items():
+        n = R1.get(k)
+        if n is None:
+            continue
+        if (n.get("digest"), n.get("by"), n.get("op")) != (r.get("digest"), r.get("by"), r.get("op")):
+            fail("existing", f"request {k} changed")
+        if ORDER.get(n.get("status"), -1) < ORDER.get(r.get("status"), -1):
+            fail("existing", f"request {k} went back from {r.get('status')} to {n.get('status')}")
+        if r.get("out") is not None and n.get("out") != r["out"]:
+            fail("results", f"the recorded result of {k} changed")
+        if r.get("status") != "dispatched" and n.get("status") == "dispatched":  # I1
+            bad += _tagged("existing", _dispatch(s, i, cre, a, k, n))
+    for k in new_entries:
+        n = R1[k]
+        if n.get("status") == "dispatched":  # I1: acceptance and dispatch in one commit
+            bad += _tagged("existing", _dispatch(s, i, cre, a, k, n))
+        u, op = n.get("by"), n.get("op")
+        if not allow(u, f"session:{op}"):
+            fail("existing", f"request {k} of {u} recorded without Allow")
+        if u != b["principal"] and not any(d == u and op in sc for d, sc in d0):
+            fail("existing", f"request {k} of {u}, neither the principal nor delegated for {op}")
+    for c, conv in (a.get("conversations") or {}).items():  # opened only by its admitted ``open``
+        if c in (b.get("conversations") or {}):
+            continue
+        opener = [k for k in new_entries if R1[k].get("op") == "open" and R1[k].get("status") == "done"
+                  and R1[k].get("out") == {"ok": {"conversation": c}}] \
+            + [k for k in R0 if k in R1 and R1[k].get("op") == "open" and R0[k].get("status") != "done"
+               and R1[k].get("status") == "done" and R1[k].get("out") == {"ok": {"conversation": c}}]
+        if len(opener) != 1:
+            fail("existing", f"conversation {c} opened without its open request")
+        else:
+            bad += _tagged("existing", _agent(s, i, cre, a, opener[0], conv["end"]))
+
+    # ---- counter -----------------------------------------------------------------------------
+    if n1 < n0:
+        fail("counter", f"next_seq fell from {n0} to {n1}")
+    at = n0
+    for n in new_lanes:
+        l = L1[n]
+        if l["from"] != at or l["to"] != at + LANE:
+            fail("counter", f"new lane {n} is [{l['from']}, {l['to']}), not [{at}, {at + LANE})")
+        at = max(at, l["to"])
+    if at != n1:
+        fail("counter", f"next_seq moved {n0} → {n1}, not by the lanes granted")
+    spans = sorted((l["from"], l["to"], n) for n, l in L1.items())
+    for (f0, t0, x0), (f1, _, x1) in zip(spans, spans[1:]):
+        if f1 < t0:
+            fail("counter", f"lanes {x0} and {x1} overlap")
+    for n, l in L1.items():
+        if l["to"] > n1:
+            fail("counter", f"lane {n} passes next_seq {n1}")
+
+    # ---- lane ----------------------------------------------------------------------------------
+    for n, l in L1.items():
+        if l.get("kind") not in ("work", "control"):
+            fail("lane", f"lane {n} of kind {l.get('kind')!r}")
+        if not (l["from"] <= l["low"] <= l["to"]):
+            fail("lane", f"lane {n} has low {l['low']} outside [{l['from']}, {l['to']}]")
+        if l.get("over") and l["low"] != l["to"]:
+            fail("lane", f"lane {n} marked over, not finished")
+        o = L0.get(n)
+        if o is None:
+            if l["low"] != l["from"] or l.get("by") is not None:
+                fail("release", f"lane {n} released in the commit that granted it")
+            if not l.get("open"):
+                fail("lane-close", f"lane {n} closed in the commit that granted it")
+            continue
+        if any(o.get(f) != l.get(f) for f in ("owner", "kind", "from", "to")):
+            fail("lane", f"lane {n} changed its owner, kind or range")
+        if l["low"] < o["low"]:
+            fail("lane", f"lane {n}: low fell from {o['low']} to {l['low']}")
+        if l.get("open") and not o.get("open"):
+            fail("lane", f"lane {n} opened again")
+        if o.get("over") and not l.get("over"):
+            fail("lane", f"lane {n} no longer marked over")
+        if l["low"] == o["low"] and l.get("by") != o.get("by"):
+            fail("lane", f"lane {n}: by changed without a release")
+        if l["low"] > o["low"] and not _on_lane(b, allow, l.get("by"), o, "release"):
+            fail("release", f"lane {n} released to {l['low']} by {l.get('by')}, neither its owner (R7) nor the principal, or not allowed")
+
+    # ---- lane-removed ----------------------------------------------------------------------
+    for n, o in L0.items():
+        if n not in L1 and not (o["low"] == o["to"] and o.get("over")):
+            fail("lane-removed", f"lane {n} dropped, not finished and marked over in the earlier state")
+
+    # ---- placement, entry-removed, results ------------------------------------------------
+    for k, r in R1.items():
+        q = _seq(k)
+        if q is None or ("seq" in r and r["seq"] != q):
+            fail("placement", f"entry {k!r} is not keyed by the decimal form of its seq")
+            continue
+        held = _holding(L1, q)
+        if held is None:
+            fail("placement", f"entry {k} lies in no lane's [low, to)")
+            continue
+        n, l = held
+        if l["owner"] != r.get("by"):
+            fail("placement", f"entry {k} of {r.get('by')} in lane {n} of {l['owner']}")
+        if l.get("kind") != _kind(r.get("op")):
+            fail("placement", f"{_kind(r.get('op'))} entry {k} ({r.get('op')}) in {l.get('kind')} lane {n}")
+        if k not in R0:
+            o = L0.get(n)
+            if o is None or not o.get("open"):
+                fail("placement", f"entry {k} taken on lane {n}, which was not open in the earlier state")
+    for k, r in R0.items():
+        if k in R1:
+            continue
+        q = _seq(k)
+        o = _holding(L0, q) if q is not None else None
+        l = L1.get(o[0]) if o else None
+        if o is None or l is None or not (o[1]["low"] <= q < l["low"]):
+            fail("entry-removed", f"entry {k} removed, its lane's low not raised past it")
+        elif r.get("status") != "done":
+            fail("entry-removed", f"entry {k} removed while {r.get('status')} in the earlier state")
+        elif _names(b.get("calls", []), k):
+            fail("entry-removed", f"entry {k} removed while a call names it")
+    for k, r in R1.items():
+        q = _seq(k)
+        if r.get("out") is not None and (k not in R0 or R0[k].get("out") is None) and q is not None and _retired(a, q):
+            fail("results", f"result recorded for retired seq {k}")
+    for k, r in R0.items():
+        if k in R1 and r.get("out") is not None and R1[k].get("out") is None:
+            fail("results", f"the recorded result of {k} removed while its entry stays")
+
+    # ---- reserve (R7, R9) ------------------------------------------------------------------
+    for n in new_lanes:
+        if not _may(b, allow, L1[n]["owner"], "reserve"):
+            fail("reserve", f"lane {n} granted to {L1[n]['owner']}, neither the principal nor delegated for reserve, or not allowed")
+    owners = {L1[n]["owner"] for n in new_lanes}
+    for u in owners:
+        mine = [l for l in L1.values() if l["owner"] == u]
+        got = {L1[n]["kind"] for n in new_lanes if L1[n]["owner"] == u}
+        if "work" in got and sum(l["kind"] == "work" and l.get("open") for l in mine) > lim["open_work_lanes"]:
+            fail("reserve", f"{u} holds more than {lim['open_work_lanes']} open work lanes")
+        if "control" in got and (sum(l["kind"] == "control" and bool(l.get("open")) for l in mine) > lim["open_control_lanes"]
+                                 or sum(l["kind"] == "control" and not l.get("open") for l in mine) > lim["closed_control_lanes"]):
+            fail("reserve", f"{u} holds more than {lim['open_control_lanes']} open or {lim['closed_control_lanes']} closed control lanes")
+    if any(L1[n]["kind"] == "work" for n in new_lanes) and sum(l["kind"] == "work" for l in L1.values()) > lim["work_lanes"]:
+        fail("reserve", f"more than {lim['work_lanes']} work lanes in the session")
+    kinds = {_kind(R1[k].get("op")) for k in new_entries}
+    has_end = any(R1[k].get("op") == "end" for k in new_entries)
+    if kinds == {"work"} and len(R1) > lim["entries"] - lim["entries_headroom"]:
+        fail("reserve", f"work taken past {lim['entries'] - lim['entries_headroom']} entries ({len(R1)})")
+    if new_entries and not has_end and len(R1) > lim["entries"]:
+        fail("reserve", f"requests taken past {lim['entries']} entries ({len(R1)})")
+    fresh = any(r.get("out") is not None and (k not in R0 or R0[k].get("out") is None) for k, r in R1.items())
+    if "bytes" in a and new_entries and not fresh and not has_end:
+        if kinds == {"work"} and a["bytes"] > lim["bytes"] - lim["bytes_headroom"]:
+            fail("reserve", f"work taken past {lim['bytes'] - lim['bytes_headroom']} bytes ({a['bytes']})")
+        if a["bytes"] > lim["bytes"]:
+            fail("reserve", f"requests taken past {lim['bytes']} bytes ({a['bytes']})")
+    if ended:
+        for n in new_lanes:
+            if L1[n]["kind"] == "work":
+                fail("reserve", f"work lane {n} granted after end")
+        for k in new_entries:
+            if _kind(R1[k].get("op")) == "work" or R1[k].get("op") in ("stop", "close"):
+                fail("reserve", f"{R1[k].get('op')} {k} taken after end")
+
+    if inputs is not None:
+        bad += _evidence(i, cre, b, a, allow, lim, ended, inputs, new_lanes, new_entries)
+    return bad
+
+
+def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bool], lim: dict, ended: bool,
+              inputs: list[dict], new_lanes: list[str], new_entries: list[str]) -> list[str]:
+    """The commit's inputs walked in order (R0), each against the state the earlier ones left;
+    authorization, the ``done`` check and lane use read from the earlier state ``b``."""
+    bad: list[str] = []
+
+    def fail(tag: str, text: str) -> None:
+        bad.append(f"[ingress/{tag}] J≤{i} {cre}: {text}")
+
+    L0, L1 = _lanes(b), _lanes(a)
+    R0, R1 = b.get("requests") or {}, a.get("requests") or {}
+    nxt = b.get("next_seq", 0)
+    low = {n: l["low"] for n, l in L0.items()}
+    by = {n: l.get("by") for n, l in L0.items()}
+    open_ = {n: bool(l.get("open")) for n, l in L0.items()}
+    granted: dict[str, dict] = {}  # new lanes, as granted in the walk
+    released: set[str] = set()     # lanes some admissible release moved
+    closed: set[str] = set()       # lanes an admissible lane_close closed
+    gone: set[str] = set()         # earlier entries an admissible release dropped
+    pending: dict[str, str] = {}   # seq → lane: requests taken (or to be taken) in this commit
+    grounded: set[str] = set()     # new entries whose request input was admissible at its place
+    count = len(R0)
+    body = 0                        # bodies taken so far in this commit (each at most ``lim["body"]``)
+
+    def lanes_of(u: str) -> list[tuple[str, bool]]:
+        return [(l["kind"], open_[n]) for n, l in [*L0.items(), *granted.items()] if l["owner"] == u]
+
+    for x in inputs:
+        op, u, n = x.get("op"), x.get("by"), x.get("lane")
+        if op == "reserve":
+            if n in L1 and n not in L0 and n not in granted:
+                l = L1[n]
+                if x.get("at") != nxt or l["from"] != nxt:
+                    fail("counter", f"lane {n} granted for a reserve whose at {x.get('at')} was not next_seq {nxt} at its place")
+                if l["owner"] != u:
+                    fail("counter", f"lane {n} of {l['owner']} granted for {u}'s reserve")
+                if l.get("kind") != x.get("kind", "work"):
+                    fail("counter", f"lane {n} of kind {l.get('kind')} granted for a {x.get('kind', 'work')} reserve")
+                if not _may(b, allow, u, "reserve"):
+                    fail("reserve", f"lane {n} granted to {u}, not authorized in the earlier state")
+                mine = lanes_of(u)
+                if l.get("kind") == "work":
+                    if sum(k == "work" and o for k, o in mine) >= lim["open_work_lanes"] \
+                            or sum(ll["kind"] == "work" for ll in [*L0.values(), *granted.values()]) >= lim["work_lanes"]:
+                        fail("reserve", f"work lane {n} granted at a lane limit")
+                    if ended:
+                        fail("reserve", f"work lane {n} granted after end")
+                elif sum(k == "control" and o for k, o in mine) >= lim["open_control_lanes"] \
+                        or sum(k == "control" and not o for k, o in mine) >= lim["closed_control_lanes"]:
+                    fail("reserve", f"control lane {n} granted at a control-lane limit")
+                granted[n] = l
+                open_[n] = True
+                nxt = l["to"]
+            continue
+        if op == "lane_close":
+            if n in L0 and _on_lane(b, allow, u, L0[n], "lane_close") and open_[n]:
+                open_[n] = False
+                closed.add(n)
+            continue
+        if op == "release":
+            below = x.get("below")
+            if n not in L0 or not _on_lane(b, allow, u, L0[n], "release") or not _int(below) \
+                    or not low[n] < below <= L0[n]["to"]:
                 continue
-            b = before[1]
-            if (b["principal"], b["alias"]) != (after["principal"], after["alias"]):
-                bad.append(f"[ingress/existing] J≤{i} {cre}: principal or alias changed")  # I4
-            new_del = [d for d in after["delegations"] if d not in b["delegations"]]
-            if b["delegations"] != after["delegations"][:len(b["delegations"])]:
-                bad.append(f"[ingress/existing] J≤{i} {cre}: a delegation removed or changed")
-            low0, low = b.get("watermark", 0), after.get("watermark", 0)
-            if low < low0:
-                bad.append(f"[ingress/existing] J≤{i} {cre}: the watermark fell from {low0} to {low}")  # I0′
-            for k, r in b["requests"].items():
-                n = after["requests"].get(k)
-                if n is None:  # I0′: only a settled entry below a watermark raised in this commit
-                    if not (low > low0 and r["status"] == "done" and isinstance(r.get("seq"), int) and r["seq"] < low):
-                        bad.append(f"[ingress/entry-removed] J≤{i} {cre}: request {k} removed")  # I0
-                    continue
-                if n["digest"] != r["digest"] or n.get("by") != r.get("by"):
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} changed")
-                if ORDER[n["status"]] < ORDER[r["status"]]:
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} went back from {r['status']} to {n['status']}")
-                if r["status"] == "done" and n["out"] != r["out"]:
-                    bad.append(f"[ingress/results] J≤{i} {cre}: the answer of {k} changed")
-                if r["status"] != "dispatched" and n["status"] == "dispatched":  # I1
-                    bad += _tagged("existing", _dispatch(s, i, cre, after, k, n))
-            for k, n in after["requests"].items():
-                if k in b["requests"]:
-                    continue
-                if isinstance(n.get("seq"), int) and n["seq"] < low:  # I0′: a released one is never taken again
-                    bad.append(f"[ingress/placement] J≤{i} {cre}: request {k} recorded below the watermark")
-                if n["status"] == "dispatched":  # I1: acceptance and dispatch in one commit
-                    bad += _tagged("existing", _dispatch(s, i, cre, after, k, n))
-                u, op = n.get("by"), n.get("op")  # BoundAuthorized's recorded decision
-                if not allow(u, f"session:{op}"):
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} of {u} recorded without Allow")
-                if u != after["principal"] and not any(d == u and op in sc for d, sc in b["delegations"]):
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: request {k} of {u}, neither the principal nor delegated for {op}")
-            for c, conv in after.get("conversations", {}).items():  # opened only by its admitted ``open``
-                if c in b.get("conversations", {}):
-                    continue
-                r = after["requests"].get(c)
-                if r is None or r["op"] != "open" or r["status"] != "done" or r["out"] != {"ok": {"conversation": c}}:
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: conversation {c} opened without its open request")
-                else:
-                    bad += _tagged("existing", _agent(s, i, cre, after, c, conv["end"]))
-            for d in new_del:  # I4: only by the principal's delegate request admitted in this commit
-                if not any(k not in b["requests"] and n.get("op") == "delegate" and n.get("by") == after["principal"]
-                           for k, n in after["requests"].items()):
-                    bad.append(f"[ingress/existing] J≤{i} {cre}: delegation {d} added without the principal's request")
+            under = [k for k in R0 if k not in gone and _seq(k) is not None and low[n] <= _seq(k) < below]
+            if any(R0[k].get("status") != "done" or _names(b.get("calls", []), k) for k in under) \
+                    or any(m == n and low[n] <= int(q) < below for q, m in pending.items()):
+                continue  # not done in the view, named by a call, or taken in this very commit
+            low[n], by[n] = below, u
+            released.add(n)
+            gone.update(under)
+            count -= len(under)
+            continue
+        q = x.get("seq")  # a request: R3, R6, R7, R9
+        if not _int(q) or n not in L0 or not open_[n] or L0[n]["owner"] != u or not low[n] <= q < L0[n]["to"] \
+                or not _may(b, allow, u, op) or L0[n].get("kind") != _kind(op):
+            continue
+        k = str(q)
+        if (k in R0 and k not in gone) or k in pending:
+            continue  # a retry or a conflict: nothing new
+        if ended and (_kind(op) == "work" or op in ("stop", "close") or op == "end"):
+            if k in R1 and k not in R0:
+                fail("reserve", f"{op} {k} taken after end")
+            continue
+        room = op == "end" or (count < lim["entries"] - (lim["entries_headroom"] if _kind(op) == "work" else 0))
+        if k in R1 and k not in R0:
+            if R1[k].get("op") != op or R1[k].get("by") != u:
+                fail("placement", f"entry {k} is not the request taken for it ({op} of {u})")
+            if not room:
+                fail("reserve", f"{_kind(op)} request {k} taken at {count} entries, past its limit")
+            grounded.add(k)
+        elif room and op in CONTROL and ("bytes" not in b or b["bytes"] + body + lim["body"] <= lim["bytes"]):
+            fail("reserve", f"control request {op} {k} refused with room left")
+        elif not room:
+            continue  # refused at the limit: correct, and nothing pending
+        pending[k] = n
+        count += 1
+        body += lim["body"]
+        if op == "end":
+            ended = True
+
+    for n in new_lanes:
+        if n not in granted:
+            fail("counter", f"lane {n} granted with no reserve taken for it")
+    if granted and nxt != a.get("next_seq", 0) or not granted and a.get("next_seq", 0) != b.get("next_seq", 0):
+        fail("counter", f"next_seq {a.get('next_seq', 0)} is not where the reserves taken leave it ({nxt})")
+    for n, o in L0.items():
+        l = L1.get(n)
+        if l is None:
+            continue
+        if (l["low"], l.get("by")) != (low[n], by[n]):
+            if l["low"] != o["low"] or l.get("by") != o.get("by"):
+                fail("release", f"lane {n} released to {l['low']} by {l.get('by')} without such an admissible release taken")
+            else:
+                fail("reserve", f"an admissible release of lane {n} to {low[n]} by {by[n]} refused")
+        if o.get("open") and not l.get("open") and n not in closed:
+            fail("lane-close", f"lane {n} closed without an admissible lane_close taken")
+        if n in closed and l.get("open"):
+            fail("reserve", f"an admissible lane_close of lane {n} refused")
+    for k in new_entries:
+        if k not in grounded:
+            fail("placement", f"entry {k} with no admissible request taken for it at its place")
     return bad
 
 
@@ -265,7 +685,7 @@ def _tagged(tag: str, problems: list[str]) -> list[str]:
 def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[str]:
     """I1 and effect correspondence: the dispatch is the call for ``k`` carrying the accepted
     request, to an Agent whose environment is an end to this session's registry ``R``."""
-    calls = [c for c in x["calls"] if c.get("request") == k]
+    calls = [c for c in x["calls"] if str(c.get("request")) == str(k)]  # a call names its request's seq
     if r["op"] == "file":  # the User API's files: one call, exactly the admitted one, through the
         # session's own scoped Workspace end (so the Workspace's scope bounds it)
         ends = [e for n, e in sorted(x["scoped"].items()) if (x["descs"].get(n) or {}).get("kind") == "workspace"]
@@ -695,8 +1115,27 @@ def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
     return [f"session {u} of {us[u]}: {b}" for u in sorted(us) for b in found[u]]
 
 
-def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None) -> list[str]:
-    out = tool_records(h) + ingress(h, allow) + table_granted(h, allow) + confinement(h) + member_records(h) \
+def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Callable[[int], list[dict]]:
+    """The input evidence ``ingress`` takes (request-identity.md §7), from what a test deployment
+    recorded for each input it submitted: ``{alias, id, by, body}``, the body without its
+    assertion, ``by`` the principal its token was minted for, ``id`` the Engine's input id.
+    ``status(item)`` is ``GET /v1/external/{alias}/inputs/{id}``: an input belongs to commit ``i``
+    only if it is ``committed`` with ``record = i`` (a rolled-back or fenced one belongs to no
+    retained commit). Within a commit the inputs are in input-id order, the order the Engine offers
+    pending inputs in; a deployment whose commits take them in another order passes its own."""
+    by_record: dict[int, list[tuple[Any, dict]]] = {}
+    for item in submitted:
+        st = status(item) or {}
+        if st.get("status") == "committed":
+            body = {k: v for k, v in item["body"].items() if k != "assertion"}
+            by_record.setdefault(st["record"], []).append((item["id"], {**body, "by": item["by"], "alias": item["alias"]}))
+    return lambda i: [x for _, x in sorted(by_record.get(i, []), key=lambda t: t[0])]
+
+
+def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None,
+               taken: Callable[[int], list[dict]] | None = None) -> list[str]:
+    """Every checker; ``taken``, the input evidence when the history comes with it (``evidence``)."""
+    out = tool_records(h) + ingress(h, allow, taken) + table_granted(h, allow) + confinement(h) + member_records(h) \
         + acyclic(h) + declared_contracts(h) + registered_members(h)
     if records is not None:
         out += session_flows(h, records)

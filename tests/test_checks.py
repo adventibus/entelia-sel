@@ -59,12 +59,32 @@ def test_tool_records_enforce_the_release_rule_exactly():
     assert Payload  # imported for the wire form above
 
 
-def user(**requests):
-    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "scoped": {}, "children": {}, "target": {"type": "std.agent"},
-            "delegations": [], "calls": []}
+WORK, CONTROL, BOBS = "a" * 32, "c" * 32, "b" * 32  # lane ids (request-identity.md §2)
 
 
-ALLOW = {"alice": ["session:task", "session:delegate", "use:sandbox"], "bob": ["session:task", "session:respond"]}
+def lane(owner: str = "alice", at: int = 0, kind: str = "work", low: int | None = None, by: str | None = None,
+         open_: bool = True) -> dict:
+    return {"owner": owner, "kind": kind, "from": at, "low": at if low is None else low, "to": at + 1024, "by": by,
+            "open": open_, "over": False}
+
+
+def user(requests: dict | None = None, lanes: dict | None = None) -> dict:
+    """A revision-5 ``U`` (request-identity.md §2): alice's work lane [0, 1024) and control lane
+    [1024, 2048), bob's work lane [2048, 3072), unless ``lanes`` says otherwise; ``requests`` keyed
+    by the decimal ``seq``."""
+    lanes = {WORK: lane(), CONTROL: lane(at=1024, kind="control"), BOBS: lane("bob", 2048)} if lanes is None else lanes
+    return {"principal": "alice", "alias": "session.a", "requests": requests or {}, "r": None, "scoped": {}, "children": {},
+            "target": {"type": "std.agent"}, "delegations": [], "calls": [], "lanes": lanes,
+            "next_seq": max([x["to"] for x in lanes.values()], default=0), "bytes": 0}
+
+
+def found(tag: str, problems: list[str]) -> bool:
+    """The ``ingress`` rule ``tag`` (request-identity.md §7) was reported, not merely something."""
+    return any(p.startswith(f"[ingress/{tag}]") for p in problems)
+
+
+ALLOW = {"alice": ["session:task", "session:delegate", "session:release", "session:reserve", "session:lane_close", "use:sandbox"],
+         "bob": ["session:task", "session:respond"]}
 
 
 def allow(p, a):
@@ -72,39 +92,45 @@ def allow(p, a):
 
 
 def test_ingress():
+    """§7 rules 10 (``existing``: I2, I4, authorization by the earlier state), 8 and 9, on the
+    states alone (no input evidence)."""
     r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
-    a = snap({"u": ("std.session", user(k=r))})
+    a = snap({"u": ("std.session", user({"0": r}))})
 
     def check(*xs):
         return checks.ingress([a, *[snap({"u": ("std.session", x)}) for x in xs]], allow)
 
-    assert any("went back" in v for v in check(user(k={**r, "status": "accepted"})))
-    assert any("changed" in v for v in check(user(k={**r, "digest": "e"})))
-    assert any("removed" in v for v in check(user()))
-    # a request of another principal without a delegation, and one without Allow
-    assert any("neither the principal" in v for v in check(user(k=r, b={**r, "by": "bob"})))
-    assert any("without Allow" in v for v in check(user(k=r, c={**r, "op": "respond"})))
+    assert check(user({"0": r})) == []
+    assert any("went back" in v for v in check(user({"0": {**r, "status": "accepted"}})) if v.startswith("[ingress/existing]"))
+    assert found("existing", check(user({"0": {**r, "digest": "e"}})))
+    assert found("results", check(user({"0": {**r, "out": {"ok": {"other": 1}}}})))
+    assert found("entry-removed", check(user()))
+    # a request of another user without a delegation (in bob's own lane), and one without Allow
+    bob = {**r, "by": "bob", "status": "accepted", "out": None}
+    assert any("neither the principal" in v for v in check(user({"0": r, "2048": bob})))
+    assert any("without Allow" in v for v in check(user({"0": r, "1024": {**r, "op": "respond"}})))
     # a delegation that no admitted request of the principal made; then one that did
-    sneaky = {**user(k=r), "delegations": [["bob", ["task"]]]}
-    assert any("without the principal's request" in v for v in check(sneaky))
-    made = {**user(k=r, g={**r, "op": "delegate"}), "delegations": [["bob", ["task"]]]}
+    sneaky = {**user({"0": r}), "delegations": [["bob", ["task"]]]}
+    assert any("without the principal's request" in v for v in check(sneaky) if v.startswith("[ingress/existing]"))
+    made = {**user({"0": r, "1": {**r, "op": "delegate"}}), "delegations": [["bob", ["task"]]]}
     assert check(made) == []
-    assert any("neither the principal" in v for v in check({**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}))
-    assert check(made, {**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}) == []
+    # the delegation authorizes nothing in the commit that adds it (I0: the earlier state's)
+    assert any("neither the principal" in v for v in check({**made, "requests": {**made["requests"], "2048": bob}}))
+    assert check(made, {**made, "requests": {**made["requests"], "2048": bob}}) == []
 
 
 def test_dispatch_grounding():
     acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "task", "text": "hi"}
-    u0 = {**user(k=acc), "r": ref(1, "+")}
-    call = {"key": 0, "req": {"op": "task", "text": "hi"}, "via": ref(2, "+"), "request": "k"}
+    u0 = {**user({"0": acc}), "r": ref(1, "+")}
+    call = {"key": 0, "req": {"op": "task", "text": "hi"}, "via": ref(2, "+"), "request": 0}  # the call names its seq
     states = {"u": ("std.session", u0), "r": ("std.registry", {"D": []}),
               "a": ("std.agent", {"env": {"endpoint": ref(3, "+")}})}
     channels = {"alloc:1:0:1": chan("u", "r"), "alloc:2:0:1": chan("u", "a"), "alloc:3:0:1": chan("a", "r")}
-    disp = {**u0, "requests": {"k": {**acc, "status": "dispatched"}}, "calls": [call]}
+    disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
     good = snap({**states, "u": ("std.session", disp)}, channels)
     assert checks.ingress([snap(states, channels), good], allow) == []
     wrong = {**disp, "calls": [{**call, "req": {"op": "task", "text": "other"}}]}
-    assert any("carrying the accepted" in v for v in
+    assert any(v.startswith("[ingress/existing]") and "carrying the accepted" in v for v in
                checks.ingress([snap(states, channels), snap({**states, "u": ("std.session", wrong)}, channels)], allow))
     elsewhere = {**channels, "alloc:3:0:1": chan("a", "x")}
     assert any("not to a std.agent of this session" in v for v in
@@ -116,14 +142,14 @@ def test_a_file_request_is_one_call_through_the_sessions_workspace():
     req = {"op": "read", "path": "/users/alice/a.txt"}
     acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "file", "file": req}
     ws, other = ref(5, "+"), ref(6, "+")
-    u0 = {**user(k=acc), "scoped": {"auth": other, "workspace": ws},
+    u0 = {**user({"0": acc}), "scoped": {"auth": other, "workspace": ws},
           "descs": {"workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}}}
     ALLOW["alice"].append("session:file")
     try:
         def check(call):
-            disp = {**u0, "requests": {"k": {**acc, "status": "dispatched"}}, "calls": [call]}
+            disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
             return checks.ingress([snap({"u": ("std.session", u0)}), snap({"u": ("std.session", disp)})], allow)
-        good = {"key": 0, "req": req, "via": ws, "request": "k"}
+        good = {"key": 0, "req": req, "via": ws, "request": 0}
         assert check(good) == []
         assert any("accepted file request" in v for v in check({**good, "req": {**req, "path": "/users/bob/a.txt"}}))
         assert any("accepted file request" in v for v in check({**good, "via": other}))
@@ -320,21 +346,28 @@ def test_settings_reach_an_agent_only_as_the_target_allows_and_as_recorded():
 
 
 def test_ingress_release():
-    """I0′: an entry goes only when settled and below a watermark raised in the same commit; the
-    watermark never falls; nothing is recorded below it."""
+    """§7 rules 3 and 8 (I0, revision 5): an entry goes only when ``done`` in the earlier state and
+    below its lane's ``low``, raised in the same commit by an admissible ``release`` taken (rule 3);
+    ``low`` never falls (rule 2); nothing is recorded below it (rule 7)."""
     r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
-    base = {**user(a={**r, "seq": 0}, b={**r, "seq": 1}, c={**r, "seq": 2, "status": "accepted", "out": None}), "watermark": 0}
+    entries = {"0": r, "1": r, "2": {**r, "status": "accepted", "out": None}}
+    base = user(entries)
     a = snap({"u": ("std.session", base)})
 
-    def check(x):
-        return checks.ingress([a, snap({"u": ("std.session", x)})], allow)
+    def at(low, requests):
+        return {**base, "requests": requests, "lanes": {**base["lanes"], WORK: lane(low=low, by="alice")}}
 
-    released = {**base, "watermark": 2, "requests": {"c": base["requests"]["c"]}}
-    assert check(released) == []
-    assert any("removed" in v for v in check({**base, "requests": {"c": base["requests"]["c"]}}))  # no release
-    assert any("removed" in v for v in check({**base, "watermark": 3, "requests": {}}))  # c was not settled
-    assert any("fell" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
-                                                     snap({"u": ("std.session", {**released, "watermark": 1})})], allow))
-    again = {**released, "requests": {**released["requests"], "a": {**r, "seq": 0}}}
-    assert any("below the watermark" in v for v in checks.ingress([snap({"u": ("std.session", released)}),
-                                                                   snap({"u": ("std.session", again)})], allow))
+    def check(x, below=None):
+        rel = [{"op": "release", "lane": WORK, "below": below, "by": "alice"}] if below is not None else []
+        return checks.ingress([a, snap({"u": ("std.session", x)})], allow, taken=lambda i: rel)
+
+    released = at(2, {"2": entries["2"]})
+    assert check(released, below=2) == []
+    assert found("release", check(released))  # the state alone records an acknowledgement: no input
+    assert found("entry-removed", check({**base, "requests": {"2": entries["2"]}}))  # no release
+    assert found("entry-removed", check(at(3, {}), below=3))  # 2 was not settled
+    assert found("release", check(at(3, {}), below=3))  # so the release was not admissible
+    assert found("lane", checks.ingress([snap({"u": ("std.session", released)}),
+                                         snap({"u": ("std.session", at(1, {"2": entries["2"]}))})], allow))
+    again = {**released, "requests": {**released["requests"], "0": r}}
+    assert found("placement", checks.ingress([snap({"u": ("std.session", released)}), snap({"u": ("std.session", again)})], allow))
