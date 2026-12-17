@@ -16,7 +16,7 @@ import enum
 import logging
 
 from entelia.raw import Endpoint
-from entelia.standard import StandardExecutor, State, handle, state
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
 
@@ -53,7 +53,7 @@ def asdict(job: Job) -> dict:               # as the ledger takes it
     return {"via": P.ref(job.via), "key": job.key, "req": job.req}
 
 
-class ToolService(Service, StandardExecutor[ToolState]):
+class ToolService(Service[ToolState], StandardExecutor[ToolState]):
     """A Tool gives ``OPS``, its one ``effect`` class and ``invoke``; ``LOCAL`` operations act on its own state."""
     effect = "nonrepeatable"                # a Tool that does not say is taken as the most demanding
     LOCAL: frozenset[str] = frozenset()
@@ -68,7 +68,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
             cls.OPS, cls.LOCAL = cls.OPS | set(P.EFFECT_OPS), cls.LOCAL | set(P.EFFECT_OPS)
 
     def invoke(self, s, req: dict) -> dict: raise NotImplementedError
-    def local(self, ctx, job: Job) -> dict: raise NotImplementedError
+    def local(self, ctx: TransitionContext[ToolState], job: Job) -> dict: raise NotImplementedError
     def reachable(self, s, req: dict) -> None: pass     # raises if this Worker cannot serve it
     def target(self, s, job: dict): return {"tool": self.type}
     def identified(self, req: dict) -> dict: return req
@@ -82,7 +82,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
         return super().needs(s) | {j.via for j in s.work} | mentioned([j.req for j in s.work]) \
             | {k.job.via for k in s.record if k.st is not St.DONE}      # whoever may say what happened
 
-    def asked(self, ctx, job):
+    def asked(self, ctx: HandlerContext[ToolState], job):
         s = ctx.state
         if type(job.key) is int and job.key < s.low.get(job.via, 0):
             return self.answer_later(ctx, job, P.refused("released"))
@@ -91,7 +91,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
         s.work.append(job)
 
     @handle(P.Release)
-    def on_release(self, ctx, m):
+    def on_release(self, ctx: HandlerContext[ToolState], m):
         s, via = ctx.state, ctx.via
         if not P.is_release(m):
             s.strays += 1
@@ -105,7 +105,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
 
     # ---- what it does -------------------------------------------------------------------------
     @state
-    def serve(self, ctx):
+    def serve(self, ctx: TransitionContext[ToolState]):
         s = ctx.state
         self.send_answers(ctx)
         for k in [k for k in s.record if k.st is St.INTENT]:
@@ -117,7 +117,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
         self.release_keys(ctx)
         self.close_returned(ctx)
 
-    def serve_call(self, ctx, job):
+    def serve_call(self, ctx: TransitionContext[ToolState], job):
         s, local = ctx.state, job.req["op"] in self.LOCAL
         before = next((k for k in s.record if (k.job.via, k.job.key) == (job.via, job.key)), None)
         if before is not None:
@@ -132,7 +132,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
             return self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
         self.settle(ctx, k, out)
 
-    def serve_once(self, ctx, job, local):
+    def serve_once(self, ctx: TransitionContext[ToolState], job, local):
         s = ctx.state
         if not local:
             if sum(k.st is not St.DONE for k in s.record) >= UNRESOLVED:
@@ -149,13 +149,13 @@ class ToolService(Service, StandardExecutor[ToolState]):
         ctx.commit()                        # from here on, it may have happened
         self.settle(ctx, k, self.act_local(ctx, job) if local else self.invoke_once(ctx, k))
 
-    def settle(self, ctx, k, out):
+    def settle(self, ctx: TransitionContext[ToolState], k, out):
         """The answer recorded is the answer sent."""
         k.out = self.bounded(out)
         k.st = St.UNCERTAIN if P.outcome(k.out) == "uncertain" else St.DONE
         self.reply(ctx, k.job, k.out)
 
-    def act_local(self, ctx, job):
+    def act_local(self, ctx: TransitionContext[ToolState], job):
         if job.req["op"] in P.EFFECT_OPS:   # about an effect, not one
             with effects.reported():
                 out = effects.serve(self, ctx.state, asdict(job))
@@ -181,7 +181,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
             except effects.NeverAgain:
                 return False
 
-    def invoke_once(self, ctx, k):
+    def invoke_once(self, ctx: TransitionContext[ToolState], k):
         s, now = ctx.state, list(runtime.current_commit())
         call = self.ledger_call(s, k)
         call.generation = runtime.committed_generation(*k.made)     # none, if a restore took the intent back
@@ -198,7 +198,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
             call.told("uncertain", now)
             return P.uncertain(k.call_id)
 
-    def invoke_again(self, ctx, k) -> dict | None:
+    def invoke_again(self, ctx: TransitionContext[ToolState], k) -> dict | None:
         """For the classes that may be repeated. ``None``: not any more (its idempotency key has expired)."""
         s, job, now = ctx.state, k.job, list(runtime.current_commit())
         self.reachable(s, job.req)
@@ -226,7 +226,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
         runtime.succeeded(name)
         return out
 
-    def recover(self, ctx, k):
+    def recover(self, ctx: TransitionContext[ToolState], k):
         """An intent this activation did not make. A local operation is simply done now; an invocation may
         have happened. Telling the ledger so also stops a Worker that has lost its right and not started."""
         if k.job.req["op"] in self.LOCAL:

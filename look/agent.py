@@ -10,7 +10,7 @@ whichever that is, the answer to ``close`` included."""
 import enum
 
 from entelia.raw import Endpoint
-from entelia.standard import StandardExecutor, State, handle, state
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
 from entelia_agent.harness import APPROVED, UNCERTAIN_NOTE, answer as read_answer, call_question, effect_digest, resolution_note
 from entelia_agent.resolution import RETRY
 from entelia_std import bounds
@@ -122,14 +122,19 @@ class AgentState(ServiceState):
     uncertain: list[Unknown] = []
     closer: Job | None = None
 
+    @property
+    def running(self) -> Turn:
+        assert self.turn is not None, "only while a turn runs"
+        return self.turn
 
-class Agent(Service, StandardExecutor[AgentState]):
+
+class Agent(Service[AgentState], StandardExecutor[AgentState]):
     type = "std.agent"
     control_field = "phase"
     OPS = frozenset({"message", "task", "stop", "close", "resolve"})
 
     # ---- the conversation ---------------------------------------------------------------------
-    def asked(self, ctx, job):
+    def asked(self, ctx: HandlerContext[AgentState], job):
         s, req = ctx.state, job.req
         closing = s.closer is not None or ctx.control in (Phase.CLOSING, Phase.ENDED)
         match req["op"]:
@@ -153,7 +158,7 @@ class Agent(Service, StandardExecutor[AgentState]):
                 s.inbox.append(job)         # served in the order they were accepted, which need not be that of sending
 
     @state(Phase.IDLE)
-    def idle(self, ctx):
+    def idle(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         self.tend(ctx)
         if s.closer is not None or s.once and s.turns and not s.inbox:
@@ -164,37 +169,37 @@ class Agent(Service, StandardExecutor[AgentState]):
             ctx.enter(Phase.THINKING)
 
     @state(Phase.THINKING)
-    def think(self, ctx):
+    def think(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         self.tend(ctx)
-        if s.turn.end is None and s.turn.inferences == INFERENCES and not s.turn.asked:
-            s.turn.end = f"stopped after {INFERENCES} inference steps"
-        if s.turn.end is not None:
+        if s.running.end is None and s.running.inferences == INFERENCES and not s.running.asked:
+            s.running.end = f"stopped after {INFERENCES} inference steps"
+        if s.running.end is not None:
             return self.answer_turn(ctx)
-        if not s.turn.asked:
-            s.turn.asked = True
-            s.turn.inferences += 1
-            self.call(ctx, s.tools["model"], harness.request(s), For.MODEL, str(s.turn.seq))
+        if not s.running.asked:
+            s.running.asked = True
+            s.running.inferences += 1
+            self.call(ctx, s.tools["model"], harness.request(s), For.MODEL, str(s.running.seq))
 
     @state(Phase.ACTING)
-    def act(self, ctx):
+    def act(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         self.tend(ctx)
-        if s.turn.end is not None:
+        if s.running.end is not None:
             return self.answer_turn(ctx)
         for wid in list(s.work):
             self.advance(ctx, wid, s.work[wid])
-        if not any(w.turn == s.turn.seq for w in s.work.values()):
+        if not any(w.turn == s.running.seq for w in s.work.values()):
             ctx.enter(Phase.THINKING)
 
-    def answer_turn(self, ctx):
+    def answer_turn(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         if s.once and s.work:
             return                          # a subagent answers once: with what became of everything it had sent
-        if s.turn.stopped:
+        if s.running.stopped:
             ctx.commit()                    # the Model may have answered in the same commit: the stop came first, on record
-        self.tell(s, "answer", text=s.turn.end)
-        self.tell_user(ctx, s.turn.job, {"text": s.turn.end})
+        self.tell(s, "answer", text=s.running.end)
+        self.tell_user(ctx, s.running.job, {"text": s.running.end})
         s.turn = None
         ctx.enter(Phase.IDLE)
 
@@ -202,7 +207,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         s.events.append({"seq": s.next_event, "kind": kind, **what})
         s.next_event += 1
 
-    def tell_user(self, ctx, job, ok):
+    def tell_user(self, ctx: TransitionContext[AgentState], job, ok):
         """Answers, and names the effects of unknown outcome not told yet. They have their place first: the text is
         what is shortened. Told is only what is in a message that is sent, in the same commit."""
         limit, new = bounds.result() - 256, [u for u in ctx.state.uncertain if not u.reported]
@@ -227,7 +232,7 @@ class Agent(Service, StandardExecutor[AgentState]):
     def unknown(self, s, call_id) -> Unknown | None:
         return next((u for u in s.uncertain if u.call_id == call_id and call_id), None)
 
-    def resolve_asked(self, ctx, job):
+    def resolve_asked(self, ctx: HandlerContext[AgentState], job):
         s, req = ctx.state, job.req
         u = self.unknown(s, req.get("call_id"))
         if req.get("disposition") not in RETRY or not isinstance(req.get("by"), str) or bounds.size(req) > 8192:
@@ -238,7 +243,7 @@ class Agent(Service, StandardExecutor[AgentState]):
             return ctx.defer()              # it waits for the decision being made
         u.asked = job
 
-    def resolve_effects(self, ctx):
+    def resolve_effects(self, ctx: TransitionContext[AgentState]):
         s, out = ctx.state, {(c.purpose, c.about) for c in ctx.state.calls.values()}
         for u in s.uncertain:
             if u.decision is not None and (For.RECORD, u.call_id) not in out:
@@ -249,7 +254,7 @@ class Agent(Service, StandardExecutor[AgentState]):
                 self.call(ctx, s.tools[u.service], {"op": "check_effect", "call_id": u.call_id, "disposition": q["disposition"],
                                                     "evidence": q.get("evidence")}, For.CHECK, u.call_id)
 
-    def checked(self, ctx, u, out):
+    def checked(self, ctx: HandlerContext[AgentState], u, out):
         """Whether it may be said. The commit that answers the user is the decision."""
         s, job, u.asked = ctx.state, u.asked, None
         got = out["ok"] if P.outcome(out) == "ok" else {"why": out.get("refused", "unknown_call")}
@@ -275,7 +280,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         return True
 
     # ---- answers, by what was asked -----------------------------------------------------------
-    def answered(self, ctx, key, call, out):
+    def answered(self, ctx: HandlerContext[AgentState], key, call, out):
         s = ctx.state
         match call.purpose:
             case For.SETUP:
@@ -295,14 +300,14 @@ class Agent(Service, StandardExecutor[AgentState]):
             case For.CHECK:
                 self.checked(ctx, self.unknown(s, call.about), out)
             case For.RECORD if P.outcome(out) == "ok":      # refused: it stays, and the same call stays blocked
-                s.uncertain.remove(self.unknown(s, call.about))
+                s.uncertain = [u for u in s.uncertain if u is not self.unknown(s, call.about)]
 
-    def model_answered(self, ctx, out):
+    def model_answered(self, ctx: HandlerContext[AgentState], out):
         s = ctx.state
-        s.turn.asked = False
+        s.running.asked = False
         a = read_answer(out)
         if "end" in a:
-            s.turn.end = a["end"]
+            s.running.end = a["end"]
             return
         calls = [{**c, "id": f"c{s.next_event}_{i}"} for i, c in enumerate(a["calls"])]
         self.tell(s, "assistant", text=a["text"], calls=calls)
@@ -314,7 +319,7 @@ class Agent(Service, StandardExecutor[AgentState]):
     def plan(self, s, c):
         """One call of the Model becomes a piece of work, or at once a result."""
         tool, inp = harness.catalog(s).get(c["name"]), c["input"]
-        w = Work(c["id"], s.turn.seq, c["name"], "", {}, Status.READY)
+        w = Work(c["id"], s.running.seq, c["name"], "", {}, Status.READY)
         s.work[c["id"]] = w
         if tool is None:
             return self.result(s, w.cid, P.refused("unknown_tool"))
@@ -336,7 +341,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         if harness.named(s.approve, w.tool):
             w.status = Status.UNAPPROVED
 
-    def advance(self, ctx, wid, w):
+    def advance(self, ctx: TransitionContext[AgentState], wid, w):
         s = ctx.state
         match w.status:
             case Status.UNAPPROVED if "ui" not in s.tools:
@@ -360,7 +365,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         self.tell(s, "result", cid=w.cid, turn=w.turn, content=self.bounded(out), **({"late": True} if late else {}))
 
     # ---- subagents ----------------------------------------------------------------------------
-    def advance_child(self, ctx, cid, c):
+    def advance_child(self, ctx: TransitionContext[AgentState], cid, c):
         s = ctx.state
         if c.stop and not c.waiting and c.step in (Step.PROVISION, Step.NARROW, Step.START):
             if cid in s.work:
@@ -388,7 +393,7 @@ class Agent(Service, StandardExecutor[AgentState]):
                     ctx.send(c.registry, P.Stop())
                 del s.children[cid]                     # housekeeping closes the channels
 
-    def start_child(self, ctx, cid, c):
+    def start_child(self, ctx: TransitionContext[AgentState], cid, c):
         """One commit: its own registry with new ends to what it may use, its environment, its
         files, and its task. From here on it exists whatever happens to us."""
         s = ctx.state
@@ -404,7 +409,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         self.call(ctx, c.end, {"op": "task", "text": c.task, "tools": {"workspace": {"ep": P.ref(c.files), "desc": s.services["workspace"]}}}, For.CHILD, cid)
         c.step, c.waiting = Step.RUN, True
 
-    def child_answered(self, ctx, cid, out):
+    def child_answered(self, ctx: HandlerContext[AgentState], cid, out):
         s = ctx.state
         c, end = s.children[cid], P.ep(P.ok_end(out))
         c.waiting = False
@@ -428,13 +433,13 @@ class Agent(Service, StandardExecutor[AgentState]):
 
     # ---- the beginning and the end ------------------------------------------------------------
     @handle(P.Env)
-    def on_env(self, ctx, m):
+    def on_env(self, ctx: HandlerContext[AgentState], m):
         if ctx.via != ctx.state.env_from or not ctx.owns(P.ep(m.ep)):
             return ctx.defer()
         ctx.state.env = P.ep(m.ep)
 
     @state(Phase.STARTING)
-    def start(self, ctx):
+    def start(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         self.tend(ctx)
         ctx.commit()                        # SEL5.4: the notice goes through a committed environment
@@ -452,7 +457,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         if not s.calls:
             ctx.enter(Phase.IDLE)
 
-    def set_up(self, ctx, about, out):
+    def set_up(self, ctx: HandlerContext[AgentState], about, out):
         s = ctx.state
         if about == "list":
             s.services = {**(dict(out["ok"]["entries"]) if P.outcome(out) == "ok" else {}), **s.services}
@@ -462,7 +467,7 @@ class Agent(Service, StandardExecutor[AgentState]):
             del s.services[about]
 
     @state(Phase.CLOSING)
-    def closing(self, ctx):
+    def closing(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         self.tend(ctx)
         for job in s.inbox:
@@ -472,13 +477,13 @@ class Agent(Service, StandardExecutor[AgentState]):
             return
         if s.closer is not None:
             self.tell_user(ctx, s.closer, {})
-        if s.listed:
+        if s.listed and s.env is not None:
             ctx.send(s.env, P.Leave())
         self.give_back(ctx)
         ctx.enter(Phase.ENDED)
 
     @state(Phase.ENDED)
-    def ended(self, ctx):
+    def ended(self, ctx: TransitionContext[AgentState]):
         if not ctx.view.endpoints:
             ctx.terminate()
 
@@ -490,7 +495,7 @@ class Agent(Service, StandardExecutor[AgentState]):
     def waiting(self, s):
         return [*s.answers, *s.inbox]
 
-    def tend(self, ctx):
+    def tend(self, ctx: TransitionContext[AgentState]):
         for cid in list(ctx.state.children):
             self.advance_child(ctx, cid, ctx.state.children[cid])
         self.resolve_effects(ctx)

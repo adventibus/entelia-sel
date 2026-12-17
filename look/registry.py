@@ -17,7 +17,7 @@ from entelia.initialization import InitError
 from entelia.packages import PackageError
 from entelia import packages
 from entelia.raw import Endpoint
-from entelia.standard import StandardExecutor, State, handle, state
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
 from entelia_core.registry import SELF_PLACEHOLDER, _placeholders, _subst, known   # pure functions, unchanged
 from entelia_std import protocol as P
 
@@ -72,7 +72,7 @@ class RegistryState(ServiceState):
     record: list[Answer] = []               # the changes answered, until their key is released
 
 
-class Registry(Service, StandardExecutor[RegistryState]):
+class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     type = "std.registry"
     control_field = "phase"
     OPS = frozenset({"lookup", "resolve", "list"} | CHANGES | ON_RECORD)
@@ -89,7 +89,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
             | {e for o in s.offers for e in (o.member, o.to, o.job.via)} | {e for k in s.consents for e in (k.member, k.to)} \
             | mentioned([j.req for j in [*s.now, *s.later, *s.forwards.values()]])
 
-    def asked(self, ctx, job):
+    def asked(self, ctx: HandlerContext[RegistryState], job):
         s, op = ctx.state, job.req["op"]
         open_ = [*s.now, *s.later, *s.forwards.values(), *(o.job for o in s.offers)]
         if any((j.via, j.key) == (job.via, job.key) for j in open_):
@@ -102,31 +102,31 @@ class Registry(Service, StandardExecutor[RegistryState]):
             return ctx.defer()              # one change in a commit; unread, so it is not late
         (s.later if op in ON_RECORD else s.now).append(job)
 
-    def answered(self, ctx, key, call, out):
+    def answered(self, ctx: HandlerContext[RegistryState], key, call, out):
         ctx.state.upstream.append(Answer(ctx.state.forwards.pop(key), out))
 
     @handle(P.Release)
-    def on_release(self, ctx, m):
+    def on_release(self, ctx: HandlerContext[RegistryState], m):
         s, via = ctx.state, ctx.via
         s.record = [a for a in s.record if not (a.job.via == via and P.is_release(m)
                                                 and type(a.job.key) is int and a.job.key < m.below)]
 
     @handle(P.Stop)
-    def on_stop(self, ctx, m):
+    def on_stop(self, ctx: HandlerContext[RegistryState], m):
         if ctx.via not in ctx.state.admins:     # only an admin may; from others it stays unread
             return ctx.defer()
         ctx.state.stopping = True               # data: it ends nothing, so no request beside it is cut off
 
     @handle(P.Member)
-    def on_member(self, ctx, m):
+    def on_member(self, ctx: HandlerContext[RegistryState], m):
         ctx.state.members.add(ctx.via)
 
     @handle(P.Leave)
-    def on_leave(self, ctx, m):
+    def on_leave(self, ctx: HandlerContext[RegistryState], m):
         ctx.state.members.discard(ctx.via)
 
     @handle(P.Offer)
-    def on_offer(self, ctx, m):
+    def on_offer(self, ctx: HandlerContext[RegistryState], m):
         s = ctx.state
         if ctx.via not in s.migration or P.ep(m.ep) is None:
             return ctx.defer()
@@ -134,13 +134,13 @@ class Registry(Service, StandardExecutor[RegistryState]):
             s.consents.append(Consent(m.mu, P.ep(m.ep), ctx.via))
 
     @handle(P.Consent)
-    def on_consent(self, ctx, m):
+    def on_consent(self, ctx: HandlerContext[RegistryState], m):
         for o in ctx.state.offers:
             if (o.mu, o.member, o.to) == (m.mu, P.ep(m.ep), ctx.via):
                 o.agreed = True
 
     @handle(P.Moved)
-    def on_moved(self, ctx, m):
+    def on_moved(self, ctx: HandlerContext[RegistryState], m):
         s = ctx.state
         for k in [k for k in s.consents if (k.mu, k.member, k.to) == (m.mu, P.ep(m.ep), ctx.via) and ctx.owns(k.member)]:
             s.consents.remove(k)
@@ -148,7 +148,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
 
     # ---- what it does -------------------------------------------------------------------------
     @state(Phase.OPEN)
-    def serve(self, ctx):
+    def serve(self, ctx: TransitionContext[RegistryState]):
         s = ctx.state
         # 1. what belongs to the commit that read it
         self.send_answers(ctx)
@@ -175,11 +175,11 @@ class Registry(Service, StandardExecutor[RegistryState]):
             ctx.enter(Phase.ENDED)
 
     @state(Phase.ENDED)
-    def ended(self, ctx):
+    def ended(self, ctx: TransitionContext[RegistryState]):
         if not ctx.view.endpoints:
             ctx.terminate()
 
-    def perform(self, ctx, job):
+    def perform(self, ctx: TransitionContext[RegistryState], job):
         s, op = ctx.state, job.req["op"]
         if op in CHANGES:
             before = next((a for a in s.record if (a.job.via, a.job.key) == (job.via, job.key)), None)
@@ -194,7 +194,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
         self.reply(ctx, job, out)
 
     # ---- the operations: each returns its answer ----------------------------------------------
-    def do_lookup(self, ctx, job):
+    def do_lookup(self, ctx: TransitionContext[RegistryState], job):
         """A new channel to the service, its far end given to the requester with the answer (R-5)."""
         e = ctx.state.table.get(job.req["name"]) if isinstance(job.req.get("name"), str) else None
         if e is None:
@@ -205,14 +205,14 @@ class Registry(Service, StandardExecutor[RegistryState]):
         ctx.transfer(new, via=job.via)
         return P.ok({"ep": P.ref(new)})
 
-    def do_resolve(self, ctx, job):
+    def do_resolve(self, ctx: TransitionContext[RegistryState], job):
         s, name, budget = ctx.state, job.req.get("name"), job.req["budget"]
         if not isinstance(name, str) or name in s.table or budget == 0 or not ctx.owns(s.env):
             return self.do_lookup(ctx, job)
         key = self.call(ctx, s.env, {"op": "resolve", "name": name, "budget": budget - 1}, "forward")
         s.forwards[key] = job
 
-    def pass_on(self, ctx, job, out):
+    def pass_on(self, ctx: TransitionContext[RegistryState], job, out):
         end = P.ep(P.ok_end(out))
         if ctx.owns(end) and ctx.owns(job.via):
             ctx.transfer(end, via=job.via)
@@ -223,29 +223,29 @@ class Registry(Service, StandardExecutor[RegistryState]):
             out = P.refused("unavailable")
         self.reply(ctx, job, out)
 
-    def do_grantAdmin(self, ctx, job):
+    def do_grantAdmin(self, ctx: TransitionContext[RegistryState], job):
         mine = ctx.duplicate(job.via)
         ctx.state.admins.add(mine)
         return P.ok({"ep": P.ref(mine.dual)})
 
-    def do_list(self, ctx, job):
+    def do_list(self, ctx: TransitionContext[RegistryState], job):
         want = job.req.get("filter", {})
         if not isinstance(want, dict):
             return P.refused("bad_request")
         return P.ok({"entries": [[n, e.desc] for n, e in sorted(ctx.state.table.items())
-                                 if all(k in (e.desc or {}) and e.desc[k] == v for k, v in want.items())]})
+                                 if all(k in d and d[k] == v for d in [e.desc or {}] for k, v in want.items())]})
 
-    def do_members(self, ctx, job):
+    def do_members(self, ctx: TransitionContext[RegistryState], job):
         return P.ok({"members": [P.ref(m) for m in sorted(ctx.state.members, key=Endpoint.sort_key)]})
 
-    def do_register(self, ctx, job):
+    def do_register(self, ctx: TransitionContext[RegistryState], job):
         name, end = job.req.get("name"), P.ep(job.req.get("ep"))
         if not isinstance(name, str) or name in ctx.state.table or not ctx.owns(end):
             return P.refused("bad_register")
         ctx.state.table[name] = Entry(end, job.req.get("desc"))
         return P.ok()
 
-    def do_unregister(self, ctx, job):
+    def do_unregister(self, ctx: TransitionContext[RegistryState], job):
         s = ctx.state
         e = s.table.pop(job.req.get("name"), None)
         if e is None:
@@ -254,7 +254,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
             s.retired.add(e.end)
         return P.ok()
 
-    def do_create(self, ctx, job):
+    def do_create(self, ctx: TransitionContext[RegistryState], job):
         """The child, its channel and the ends it is given: one commit (C11.1)."""
         s, req = ctx.state, job.req
         name, type_, init, move = req.get("name"), req.get("type"), req.get("init", {}), req.get("move", [])
@@ -280,7 +280,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
         return P.ok()
 
     # ---- a member moves to another registry (SEL5.5) ------------------------------------------
-    def do_migrateOut(self, ctx, job):
+    def do_migrateOut(self, ctx: TransitionContext[RegistryState], job):
         s, member = ctx.state, P.ep(job.req.get("ep"))
         to = s.table.get(job.req.get("to"))
         if member not in s.members or to is None or to.end not in s.migration or not ctx.owns(to.end) \
@@ -290,7 +290,7 @@ class Registry(Service, StandardExecutor[RegistryState]):
         ctx.send(to.end, P.Offer(mu, P.ref(member)))
         s.offers.append(Offer(mu, member, to.end, job))
 
-    def detach(self, ctx, o):
+    def detach(self, ctx: TransitionContext[RegistryState], o):
         """One commit: the member's requests answered, every trace of it gone, its end handed over."""
         s = ctx.state
         s.offers.remove(o)

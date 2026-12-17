@@ -5,9 +5,10 @@ Four independent parts, each usable alone: what we asked (``call``, ``on_reply``
 that came back (``close_returned``). ``tend`` is the last three, for a program with no order of its own."""
 import logging
 from dataclasses import fields
+from typing import ClassVar, Generic, TypeVar
 
 from entelia.raw import Endpoint
-from entelia.standard import State, handle
+from entelia.standard import HandlerContext, State, TransitionContext, handle
 from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.fragments import well_formed
@@ -59,13 +60,17 @@ def mentioned(value) -> set:
     return set()
 
 
-class Service:
-    """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
-    OPS: frozenset[str] = frozenset()
-    HISTORY = ("links",)                    # fields that never make a returned channel needed (``needs``)
+S = TypeVar("S", bound=ServiceState)
 
-    def asked(self, ctx, job: Job): raise NotImplementedError
-    def answered(self, ctx, key: int, call: Pending, out: dict): raise NotImplementedError
+
+class Service(Generic[S]):
+    """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
+    type: ClassVar[str]
+    OPS: frozenset[str] = frozenset()
+    HISTORY: tuple[str, ...] = ("links",)                    # fields that never make a returned channel needed (``needs``)
+
+    def asked(self, ctx: HandlerContext[S], job: Job): raise NotImplementedError
+    def answered(self, ctx: HandlerContext[S], key: int, call: Pending, out: dict): raise NotImplementedError
 
     def waiting(self, s) -> list:           # what it has read and not answered yet
         return s.answers
@@ -76,7 +81,7 @@ class Service:
 
     # ---- what arrives -------------------------------------------------------------------------
     @handle(P.Call)
-    def on_call(self, ctx, m):
+    def on_call(self, ctx: HandlerContext[S], m):
         if not P.is_call(m):
             ctx.state.strays += 1
             return
@@ -94,7 +99,7 @@ class Service:
             self.asked(ctx, job)
 
     @handle(P.Reply)
-    def on_reply(self, ctx, m):
+    def on_reply(self, ctx: HandlerContext[S], m):
         s = ctx.state
         call = s.calls.get(m.key) if P.is_reply(m) else None
         if call is None or call.to != ctx.via or call.req != m.req:
@@ -102,24 +107,24 @@ class Service:
             return
         self.settled(ctx, m.key, m.out)
 
-    def settled(self, ctx, key, out):
+    def settled(self, ctx: HandlerContext[S], key, out):
         s = ctx.state
         call = s.calls.pop(key)
         s.links[call.to].owed += bounds.size(call.req) + bounds.size(out)
         self.answered(ctx, key, call, out)
 
     @handle(P.Release)
-    def on_release(self, ctx, m):
+    def on_release(self, ctx: HandlerContext[S], m):
         pass                                # for a server that keeps a record
 
     @handle()
-    def on_other(self, ctx, m):
+    def on_other(self, ctx: HandlerContext[S], m):
         if well_formed(m.payload):
             return ctx.defer()              # known, but not for this program: kept
         ctx.state.strays += 1
 
     # ---- calls --------------------------------------------------------------------------------
-    def call(self, ctx, to, req, purpose, about="") -> int:
+    def call(self, ctx: TransitionContext[S], to, req, purpose, about="") -> int:
         s = ctx.state
         key, s.next_key = s.next_key, s.next_key + 1
         s.calls[key] = Pending(to, req, purpose, about)
@@ -127,7 +132,7 @@ class Service:
         ctx.send(to, P.Call(key, req))
         return key
 
-    def release_keys(self, ctx):
+    def release_keys(self, ctx: TransitionContext[S]):
         s = ctx.state
         for to, k in list(s.links.items()):
             open_ = [key for key, c in s.calls.items() if c.to == to]
@@ -140,7 +145,7 @@ class Service:
                 k.low, k.owed = below, 0 if below == k.next else k.owed
 
     # ---- answers ------------------------------------------------------------------------------
-    def reply(self, ctx, job, out) -> bool:
+    def reply(self, ctx: TransitionContext[S], job, out) -> bool:
         """Sends ``out`` as it is: whoever records it has bounded it before (``bounded``). Whether it was sent."""
         there = ctx.owns(job.via) and not ctx.owns(job.via.dual)        # else nobody is there to read it
         if there:
@@ -150,10 +155,10 @@ class Service:
     def bounded(self, out, ran=True) -> dict:
         return bounds.fit(out, bounds.result(), ran=ran)
 
-    def answer_later(self, ctx, job, out):
+    def answer_later(self, ctx: HandlerContext[S], job, out):
         ctx.state.answers.append(Answer(job, out))
 
-    def send_answers(self, ctx):
+    def send_answers(self, ctx: TransitionContext[S]):
         for a in ctx.state.answers:
             self.reply(ctx, a.job, a.out)
         ctx.state.answers = []
@@ -163,7 +168,7 @@ class Service:
         """The endpoints this program may still use, or owes something through. **The rule; each program adds its own.**"""
         return {a.job.via for a in s.answers} | {c.to for c in s.calls.values()} | mentioned([c.req for c in s.calls.values()])
 
-    def close_returned(self, ctx):
+    def close_returned(self, ctx: TransitionContext[S]):
         """Closes a channel whose other end came back, with nothing unread, that is not needed. If the state
         names it all the same, outside ``HISTORY``, then ``needs`` has forgotten something: it is kept, and said."""
         s = ctx.state
@@ -182,16 +187,16 @@ class Service:
         """What was only for this channel goes with it."""
         s.links = {e: k for e, k in s.links.items() if e not in ends}
 
-    def tend(self, ctx):
+    def tend(self, ctx: TransitionContext[S]):
         self.send_answers(ctx)
         self.release_keys(ctx)
         self.close_returned(ctx)
 
-    def quiet(self, ctx) -> bool:
+    def quiet(self, ctx: TransitionContext[S]) -> bool:
         s = ctx.state
         return not s.calls and not s.answers and not any(ctx.owns(e.dual) for e in ctx.view.endpoints)
 
-    def give_back(self, ctx):
+    def give_back(self, ctx: TransitionContext[S]):
         """Every endpoint to the owner of its other end (C6.5)."""
         for e in ctx.view.endpoints:
             ctx.transfer(e, via=e)
