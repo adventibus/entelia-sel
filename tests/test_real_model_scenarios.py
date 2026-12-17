@@ -12,6 +12,7 @@ import time
 
 import pytest
 from deployment import until
+from entelia_agent import harness
 
 import test_real_model as real
 from test_external_effects import listed, lose_a_run, resolve, runs
