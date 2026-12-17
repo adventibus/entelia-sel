@@ -7,7 +7,7 @@ each naming the request it is for. ``offered`` is ``offers``, ``consented`` is `
 ``MigAllow(Λ, q)`` is ``q ∈ mig``. A member is recorded as a registry's when the other end of its channel
 belongs to a registry.
 
-Rules, by contract: ``admin`` (SEL5.2); ``resolve``, ``forward``, ``forward-record``,
+Rules, by contract: ``admin``, ``obligation`` (SEL5.2); ``resolve``, ``forward``, ``forward-record``,
 ``forward-key`` (SEL5.3); ``member``, ``members`` (SEL5.4, SEL5.2); ``offer``, ``consent``, ``detach``,
 ``moved`` (SEL5.5); ``notice`` (SEL5.4, the member's side, on every executor); ``list`` (SEL8 D1);
 ``chain`` (SEL-11: a resolve's forwards end: each budget is one less than the one it is for)."""
@@ -78,6 +78,7 @@ class RegistryContract(Contract):
         self.migration(c)
         if c.final is not None:
             self.admin(c)
+            self.obligation(c)
             self.members(c)
 
     def seen(self, c: Commit, what: str, e: str | None, m: str | None, of: str | None) -> bool:
@@ -92,6 +93,31 @@ class RegistryContract(Contract):
             if not any(f == e and r in a0 and any(p == r and m["p"] == "call" and m["req"].get("op") == "grantAdmin"
                                                   for p, m in c.reads) for r, f in c.dups):
                 self.fail("admin", c, f"admin end {e} not from a grantAdmin read in this commit through an admin end")
+
+    def obligation(self, c: Commit) -> None:
+        """The effect obligation for the table and the administrators: a change is the effect of a request accepted in
+        this commit (answered ok through an administrator's end, where it was read in this commit or an earlier one), or
+        maintenance: the end is not owned any more."""
+        a0, a1 = ends(c.view.get("admins")), ends(c.final.get("admins"))
+        asked = [m["req"] for e, m in c.writes if m["p"] == "reply" and outcome(m["out"]) == "ok" and e in a0 | a1
+                 and c.call_read(e, m["key"], lambda q, r=m["req"]: q == r)]
+        made = {e for e, _ in c.spawns}
+        owned = {e for e in {*a0, *table(c.view).values()} if c.owns(e)}
+        d0, d1 = table(c.view), table(c.final)
+        for n in {*d0, *d1}:
+            if d0.get(n) == d1.get(n):
+                continue
+            self.met["table changed"] += 1
+            if n in d1 and not any(q.get("name") == n and (q["op"] == "register" and end(q.get("ep")) == d1[n]
+                                                           or q["op"] == "create" and d1[n] in made) for q in asked):
+                self.fail("obligation", c, f"{n!r} leads to {d1[n]} with no register or create of it accepted in this commit")
+            elif n not in d1 and d0[n] in owned and not any(
+                    q["op"] == "unregister" and q.get("name") == n or q["op"] == "create" and n in (q.get("move") or []) for q in asked):
+                self.fail("obligation", c, f"{n!r} removed with no unregister accepted in this commit, and its end still owned")
+        for e in a0 - a1:
+            self.met["admin end removed"] += 1
+            if e in owned:
+                self.fail("obligation", c, f"the administrator's end {e} removed, and still owned")
 
     # ---- SEL5.3 resolution, SEL5.2 members, SEL8 listing: what is answered --------------------------
 

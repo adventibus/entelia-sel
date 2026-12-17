@@ -1064,9 +1064,12 @@ def declared_contracts(h: list[Snapshot]) -> list[str]:
             if x is NOT_DECODED:
                 bad.append(f"J≤{i} {cre}: committed data its program {t} does not decode")
                 continue
-            for name in prog._invariants:
+            for p in prog.predicates():
+                if p.kind != "invariant":
+                    continue
+                name = p.name
                 try:
-                    holds = prog.invariant_holds(name, x)
+                    holds = p.holds(x)
                 except Exception as e:  # noqa: BLE001 — a committed state the invariant cannot read
                     holds, name = False, f"{name} ({type(e).__name__}: {e})"
                 if not holds:

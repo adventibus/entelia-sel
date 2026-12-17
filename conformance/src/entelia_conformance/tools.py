@@ -68,7 +68,7 @@ class ToolContract(Contract):
             t, x = c.after.states.get(child, (None, None))
             if is_tool(t, x) and (x.get("record") or x.get("low")):
                 self.fail("decode", c, f"{child} created with a record that is not empty")
-        if not is_tool(c.type, c.view):
+        if not is_tool(c.type, c.view) and not is_tool(c.type, c.final):  # another package's Tool shows itself by its record
             return
         if c.final is not None and not c.ended:
             self.kept(c)

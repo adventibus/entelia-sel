@@ -131,10 +131,9 @@ class Standard(Program[StdState]):
         # those fields are the same in all of them. Any other invariant or initial predicate of its own
         # needs INIT = (): one initial state, checked here.
         settable = cls.init_fields() | ({"env"} if cls.uses_env else set())
-        own = [n for n in prog._invariants if n != "valid"
-               and (cls.invariant_reads(n) is None or set(cls.invariant_reads(n)) & settable)]
-        internal = [n for n in prog._invariants if n != "valid" and n not in own]
-        if internal and not all(prog.invariant_holds(n, prog.initial()) for n in internal):
+        declared = [p for p in prog.predicates() if p.kind == "invariant" and p.name != "valid"]
+        own = [p for p in declared if p.reads is None or set(p.reads) & settable]
+        if not all(p.holds(prog.initial()) for p in declared if p not in own):
             return None
         if [n for n in prog._initials if n != "no_work_yet"] or own:
             x = prog.initial()

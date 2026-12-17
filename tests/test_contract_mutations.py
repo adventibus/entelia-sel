@@ -552,6 +552,32 @@ def _(m: Mutation) -> None:
         m.earlier(c.i + k, e, lambda w, v=v: w == v)
 
 
+def entered(c: Commit) -> Any:
+    """A name the commit brings into a registry's table."""
+    if c.type != "std.registry" or c.final is None:
+        return None
+    return next((n for n, *_ in c.final.get("D", []) if n not in {m for m, *_ in c.view.get("D", [])}), None)
+
+
+@case("a name leads to an end no request named", SESSION, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, name = m.find(entered)
+    m.state(c.actor, c.i, lambda x: [e.__setitem__(1, x["admins"][0]) for e in x.get("D", []) if e[0] == name], until=c.i + 1)
+
+
+@case("a name that is gone with no unregister", SESSION, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, name = m.find(entered)
+    later = next(d for d in m.commits() if d.i > c.i and d.actor == c.actor and any(s["op"] == "comp" for s in d.steps))
+    m.state(c.actor, later.i, lambda x: x.update(D=[e for e in x.get("D", []) if e[0] != name]), until=later.i + 1)
+
+
+@case("an administrator's end that is gone and still owned", BURST, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, _ = m.find(lambda c: c.type == "std.registry" and c.final and len((c.view or {}).get("admins", [])) > 1)
+    m.state(c.actor, c.i, lambda x: x["admins"].pop())
+
+
 def resolving(c: Commit) -> Any:
     return c.type == "std.registry" and next(((e, v) for e, v in c.writes if is_ok(v, "resolve", "lookup")), None)
 
@@ -588,7 +614,7 @@ def _(m: Mutation) -> None:
             return
 
 
-@case("not_found for a name in the table", BURST, "registry/resolve")
+@case("not_found for a name in the table", BURST, "registry/resolve", "registry/obligation")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.registry", test=lambda v: v["p"] == "reply" and v["out"] == {"refused": "not_found"}))
     m.state(c.actor, 1, lambda x: x["D"].append([v["req"]["name"], x["admins"][0], "dup"]))
@@ -731,7 +757,7 @@ def _(m: Mutation) -> None:
     m.unread(c.i, q, lambda w: w.get("p") == "consent")
 
 
-@case("a member end transferred with an alias kept", MIGRATION, "registry/detach")
+@case("a member end transferred with an alias kept", MIGRATION, "registry/detach", "registry/obligation")
 def _(m: Mutation) -> None:
     c, (q, v) = m.find(lambda c: migrating(c, "moved"))
     m.state(c.actor, c.i, lambda x: x["D"].append(["alias", v["ep"], "dup"]))
