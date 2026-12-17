@@ -194,7 +194,7 @@ def test_a_200_turn_conversation_measures_the_complete_durable_state(deployment)
                          "session": len(json.dumps(st["std.session"], sort_keys=True)),
                          "model_record": len(st["std.model"]["record"]),
                          "model_bytes": len(json.dumps(st["std.model"], sort_keys=True)),
-                         "journal_records": len(journal), "journal_bytes": len(json.dumps(journal))})
+                         "journal_records": len(journal), "journal_bytes": sum(len(json.dumps(r)) for r in journal)})
     for r in rows:
         print("measure:", json.dumps(r))
     print("agent every 10 turns:", sizes)
