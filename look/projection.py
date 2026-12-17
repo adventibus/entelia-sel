@@ -8,7 +8,7 @@ from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_std import protocol as P
 
-PURPOSE = {"model": "reasoning.infer", "tool": "tool.invoke", "approval": "tool.approve", "child": "dlg", "told": "dlg.ack",
+PURPOSE = {"model": "reasoning.infer", "tool": "tool.invoke", "approval": "tool.approve", "child": "dlg", "told": "dlg.ack", "check": "effect.check", "record": "effect.record",
            "setup": "boot", "forward": "forward"}
 
 
@@ -44,9 +44,13 @@ def tool(s, effect):
 def agent(s):
     turn = s.turn and {"seq": s.turn.seq, "end": s.turn.end, "stopped": s.turn.stopped, "msg": job_id(s.turn.job)}
     inv = lambda k, c: {"inv": c.about}  # noqa: E731
-    return {"events": [{"arch": "none", **e} for e in s.events], "next_seq": s.next_event, "turn": turn, "inbox": [old_job(j) for j in s.inbox],
+    cid = lambda k, c: {"call_id": c.about}  # noqa: E731
+    return {"events": [{"arch": "none", **e} for e in s.events], "next_seq": s.next_event, "turn": turn, "inbox": [{**old_job(j), "st": "queued"} for j in s.inbox] + ([{**old_job(s.turn.job), "st": "active"}] if s.turn else []),
             "invocations": {i: {"cid": w.cid} for i, w in s.work.items()}, "env": {"endpoint": P.ref(s.env)} if s.env else None,
-            "calls": calls(s, tool=inv, approval=inv, child=inv), "closing": s.phase.value if s.phase.value in ("closing", "ended") else None}
+            "calls": calls(s, tool=inv, approval=inv, child=inv, check=cid, record=cid),
+            "resolutions": [{"call_id": u.call_id, "st": "decided" if u.decision else "checking", "service": u.service,
+                             **({"resolution": u.decision} if u.decision else {}), **({"job": old_job(u.asked)} if u.asked else {})}
+                            for u in s.uncertain if u.decision or u.asked], "closing": s.phase.value if s.phase.value in ("closing", "ended") else None}
 
 
 def project(programs):

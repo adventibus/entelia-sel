@@ -11,13 +11,17 @@ import enum
 
 from entelia.raw import Endpoint
 from entelia.standard import StandardExecutor, State, handle, state
-from entelia_agent.harness import APPROVED, UNCERTAIN_NOTE, answer as read_answer, effect_digest
+from entelia_agent.harness import APPROVED, UNCERTAIN_NOTE, answer as read_answer, call_question, effect_digest, resolution_note
+from entelia_agent.resolution import RETRY
+from entelia_std import bounds
 from entelia_std import protocol as P
+from entelia_std.jcs import sha256
 
 import harness                              # the prompt, the catalog: pure functions, as today
-from keyed import Job, Service, ServiceState
+from keyed import Job, Service, ServiceState, mentioned
 
 INFERENCES, PARALLEL, CHILDREN = 50, 8, 4
+UNRESOLVED = 64                             # effects of unknown outcome: at the limit no tool is invoked
 
 
 class Phase(enum.Enum):                     # of the conversation; what runs at once is in tables
@@ -36,6 +40,8 @@ class For:                                  # why we asked someone
     TOOL = "tool"
     CHILD = "child"
     TOLD = "told"
+    CHECK = "check"
+    RECORD = "record"
 
 
 class Status(enum.Enum):
@@ -84,6 +90,18 @@ class Turn(State):
     end: str | None = None
 
 
+class Unknown(State):
+    """An effect whose outcome nobody told us. It stays until a person says what happened, the Tool finds
+    that this can be said, and the Tool's ledger has it."""
+    service: str
+    req: dict
+    digest: str
+    call_id: str | None = None
+    reported: bool = False
+    asked: Job | None = None                # the ``resolve`` being looked at
+    decision: dict | None = None            # ours, once committed; then the ledger is told
+
+
 class AgentState(ServiceState):
     format: int = 3
     phase: Phase = Phase.STARTING
@@ -101,14 +119,14 @@ class AgentState(ServiceState):
     next_event: int = 0
     work: dict[str, Work] = {}
     children: dict[str, Child] = {}
-    uncertain: list[dict] = []
+    uncertain: list[Unknown] = []
     closer: Job | None = None
 
 
 class Agent(Service, StandardExecutor[AgentState]):
     type = "std.agent"
     control_field = "phase"
-    OPS = frozenset({"message", "task", "stop", "close"})
+    OPS = frozenset({"message", "task", "stop", "close", "resolve"})
 
     # ---- the conversation ---------------------------------------------------------------------
     def asked(self, ctx, job):
@@ -117,6 +135,8 @@ class Agent(Service, StandardExecutor[AgentState]):
         match req["op"]:
             case "stop":
                 self.answer_later(ctx, job, P.ok({"stopped": self.stop_turn(s, "stopped")}))
+            case "resolve":
+                self.resolve_asked(ctx, job)
             case "close" if not closing:
                 s.closer = job              # answered last
                 self.stop_turn(s, "closed")
@@ -167,6 +187,8 @@ class Agent(Service, StandardExecutor[AgentState]):
 
     def answer_turn(self, ctx):
         s = ctx.state
+        if s.turn.stopped:
+            ctx.commit()                    # the Model may have answered in the same commit: the stop came first, on record
         self.tell(s, "answer", text=s.turn.end)
         self.reply(ctx, s.turn.job, self.bounded(P.ok({"text": s.turn.end, **self.unreported(s)})))
         s.turn = None
@@ -178,9 +200,49 @@ class Agent(Service, StandardExecutor[AgentState]):
 
     def unreported(self, s) -> dict:
         """The effects of unknown outcome the user has not been told of."""
-        new = [u["req"] for u in s.uncertain if not u["reported"]]
-        s.uncertain = [{**u, "reported": True} for u in s.uncertain]
+        new = [{**u.req, "call_id": u.call_id} for u in s.uncertain if not u.reported]
+        for u in s.uncertain:
+            u.reported = True
         return {"uncertain": new} if new else {}
+
+    # ---- what happened to an effect of unknown outcome (external-effects.md X4) ------------------
+    def unknown(self, s, call_id) -> Unknown | None:
+        return next((u for u in s.uncertain if u.call_id == call_id and call_id), None)
+
+    def resolve_asked(self, ctx, job):
+        s, req = ctx.state, job.req
+        u = self.unknown(s, req.get("call_id"))
+        if req.get("disposition") not in RETRY or not isinstance(req.get("by"), str) or bounds.size(req) > 8192:
+            return self.answer_later(ctx, job, P.refused("bad_request"))
+        if u is None or u.decision is not None:
+            return self.answer_later(ctx, job, P.refused("already_resolved" if u else "unknown_effect"))
+        if u.asked is not None:
+            return ctx.defer()              # it waits for the decision being made
+        u.asked = job
+
+    def resolve_effects(self, ctx):
+        s, out = ctx.state, {(c.purpose, c.about) for c in ctx.state.calls.values()}
+        for u in s.uncertain:
+            if u.decision is not None and (For.RECORD, u.call_id) not in out:
+                self.call(ctx, s.tools[u.service], {"op": "record_resolution", "call_id": u.call_id, "resolution": u.decision},
+                          For.RECORD, u.call_id)
+            elif u.asked is not None and u.decision is None and (For.CHECK, u.call_id) not in out:
+                q = u.asked.req
+                self.call(ctx, s.tools[u.service], {"op": "check_effect", "call_id": u.call_id, "disposition": q["disposition"],
+                                                    "evidence": q.get("evidence")}, For.CHECK, u.call_id)
+
+    def checked(self, ctx, u, out):
+        """Whether it may be said. The commit that answers the user is the decision."""
+        s, job, u.asked = ctx.state, u.asked, None
+        got = out["ok"] if P.outcome(out) == "ok" else {"why": out.get("refused", "unknown_call")}
+        if not got.get("allowed"):
+            return self.answer_later(ctx, job, P.refused(got.get("why", "unknown_call")))
+        q = job.req
+        u.decision = {"resolution_id": sha256([u.call_id, P.ref(job.via), job.key]), "call_id": u.call_id, "disposition": q["disposition"],
+                      "by": q["by"], "at": got["at"], "evidence": q.get("evidence"), "note": q.get("note"), "basis": got["basis"],
+                      "retry": RETRY[q["disposition"]]}
+        self.tell(s, "user", resolves=u.call_id, text=resolution_note({"service": u.service, "req": u.req}, u.decision, got.get("result")))
+        self.answer_later(ctx, job, P.ok({"resolution": u.decision}))
 
     def stop_turn(self, s, why) -> bool:
         """Nothing new is started; what was already sent is still waited for, and recorded."""
@@ -212,6 +274,10 @@ class Agent(Service, StandardExecutor[AgentState]):
                 self.result(s, call.about, out)
             case For.CHILD:
                 self.child_answered(ctx, call.about, out)
+            case For.CHECK:
+                self.checked(ctx, self.unknown(s, call.about), out)
+            case For.RECORD if P.outcome(out) == "ok":      # refused: it stays, and the same call stays blocked
+                s.uncertain.remove(self.unknown(s, call.about))
 
     def model_answered(self, ctx, out):
         s = ctx.state
@@ -241,8 +307,10 @@ class Agent(Service, StandardExecutor[AgentState]):
             w.status = Status.DELEGATED
             return
         w.service, w.req = tool["service"], {**inp, "op": tool["op"]}
-        if any(u["digest"] == effect_digest(w.service, w.req) for u in s.uncertain):
+        if any(u.digest == effect_digest(w.service, w.req) for u in s.uncertain):
             return self.result(s, w.cid, P.refused("uncertain_not_repeated"))
+        if len(s.uncertain) >= UNRESOLVED:
+            return self.result(s, w.cid, P.refused("unresolved_effects"))
         if harness.named(s.approve, w.tool):
             w.status = Status.UNAPPROVED
 
@@ -252,8 +320,8 @@ class Agent(Service, StandardExecutor[AgentState]):
             case Status.UNAPPROVED if "ui" not in s.tools:
                 self.result(s, wid, P.refused("not_approved: no one to ask"))
             case Status.UNAPPROVED:
-                self.call(ctx, s.tools["ui"], {"op": "ask", "question": f"Run {w.tool}?", "about": w.req},
-                          For.APPROVAL, wid)
+                self.call(ctx, s.tools["ui"], {"op": "ask", "kind": "approve", "question": call_question(w.tool, w.req),
+                                                  "about": {"tool": w.tool, "input": w.req}}, For.APPROVAL, wid)
                 w.status = Status.ASKED     # for a minute or a month; no Worker is held
                 ctx.commit()
             case Status.READY if sum(x.status is Status.SENT for x in s.work.values()) < PARALLEL:
@@ -264,7 +332,7 @@ class Agent(Service, StandardExecutor[AgentState]):
     def result(self, s, wid, out):
         w = s.work.pop(wid)
         if P.outcome(out) == "uncertain":   # never repeated, and told to the user
-            s.uncertain.append({"digest": effect_digest(w.service, w.req), "req": w.req, "reported": False})
+            s.uncertain.append(Unknown(w.service, w.req, effect_digest(w.service, w.req), P.uncertain_call(out)))
             out = {"uncertain": UNCERTAIN_NOTE}
         late = s.turn is None or s.turn.seq != w.turn or s.turn.end is not None
         self.tell(s, "result", cid=w.cid, turn=w.turn, content=self.bounded(out), **({"late": True} if late else {}))
@@ -345,6 +413,8 @@ class Agent(Service, StandardExecutor[AgentState]):
         s = ctx.state
         self.tend(ctx)
         ctx.commit()                        # SEL5.4: the notice goes through a committed environment
+        if s.closer is not None:            # told to close before it ever got one
+            return ctx.enter(Phase.CLOSING)
         if s.env is None:
             return
         if not s.listed:
@@ -377,7 +447,7 @@ class Agent(Service, StandardExecutor[AgentState]):
             return
         if s.closer is not None:
             self.reply(ctx, s.closer, P.ok(self.unreported(s)))
-        if s.env is not None:
+        if s.listed:
             ctx.send(s.env, P.Leave())
         self.give_back(ctx)
         ctx.enter(Phase.ENDED)
@@ -387,7 +457,16 @@ class Agent(Service, StandardExecutor[AgentState]):
         if not ctx.view.endpoints:
             ctx.terminate()
 
+    def needs(self, s):
+        jobs = [*s.inbox, *(j for j in (s.turn and s.turn.job, s.closer, *(u.asked for u in s.uncertain)) if j)]
+        return super().needs(s) | {s.env, s.env_from} | set(s.tools.values()) | {j.via for j in jobs} \
+            | mentioned([j.req for j in jobs]) | {e for c in s.children.values() for e in (c.end, c.files, c.registry)}
+
+    def waiting(self, s):
+        return [*s.answers, *s.inbox]
+
     def tend(self, ctx):
         for cid in list(ctx.state.children):
             self.advance_child(ctx, cid, ctx.state.children[cid])
+        self.resolve_effects(ctx)
         super().tend(ctx)

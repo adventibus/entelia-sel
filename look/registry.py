@@ -21,7 +21,7 @@ from entelia.standard import StandardExecutor, State, handle, state
 from entelia_core.registry import SELF_PLACEHOLDER, _placeholders, _subst, known   # pure functions, unchanged
 from entelia_std import protocol as P
 
-from keyed import Answer, Job, Service, ServiceState
+from keyed import Answer, Job, Service, ServiceState, mentioned
 
 CHANGES = {"register", "unregister", "grantAdmin", "create"}    # once per (channel, key), recorded
 ON_RECORD = {"members", "migrateOut"}
@@ -76,11 +76,18 @@ class Registry(Service, StandardExecutor[RegistryState]):
     type = "std.registry"
     control_field = "phase"
     OPS = frozenset({"lookup", "resolve", "list"} | CHANGES | ON_RECORD)
-    HISTORY = ("links", "record")
+    # An end that came back is no admin, member or way for a member any more: nobody holds the other one.
+    HISTORY = ("links", "record", "admins", "members", "migration", "retired")
 
     # ---- what arrives -------------------------------------------------------------------------
-    def full(self, s):
-        return len(s.now) + len(s.later) + len(s.forwards) + len(s.answers) >= 64
+    def waiting(self, s):
+        return [*s.answers, *s.now, *s.later, *s.forwards.values()]
+
+    def needs(self, s):
+        return super().needs(s) | {e.end for e in s.table.values()} | {s.env} \
+            | {j.via for j in [*s.now, *s.later, *s.forwards.values(), *(a.job for a in s.upstream)]} \
+            | {e for o in s.offers for e in (o.member, o.to, o.job.via)} | {e for k in s.consents for e in (k.member, k.to)} \
+            | mentioned([j.req for j in [*s.now, *s.later, *s.forwards.values()]])
 
     def asked(self, ctx, job):
         s, op = ctx.state, job.req["op"]
@@ -106,9 +113,9 @@ class Registry(Service, StandardExecutor[RegistryState]):
 
     @handle(P.Stop)
     def on_stop(self, ctx, m):
-        if ctx.via not in ctx.state.admins:
+        if ctx.via not in ctx.state.admins:     # only an admin may; from others it stays unread
             return ctx.defer()
-        ctx.state.stopping = True
+        ctx.state.stopping = True               # data: it ends nothing, so no request beside it is cut off
 
     @handle(P.Member)
     def on_member(self, ctx, m):
@@ -192,8 +199,8 @@ class Registry(Service, StandardExecutor[RegistryState]):
         e = ctx.state.table.get(job.req["name"]) if isinstance(job.req.get("name"), str) else None
         if e is None:
             return P.refused("not_found")
-        if not ctx.owns(e.end) or not ctx.owns(job.via):
-            return P.refused("unavailable")
+        if not ctx.owns(e.end) or ctx.owns(e.end.dual) or not ctx.owns(job.via):
+            return P.refused("unavailable")     # the service has given its end back, or the requester is gone
         new = ctx.duplicate(e.end)
         ctx.transfer(new, via=job.via)
         return P.ok({"ep": P.ref(new)})
@@ -303,3 +310,4 @@ class Registry(Service, StandardExecutor[RegistryState]):
     def closed(self, s, ends):
         super().closed(s, ends)
         s.record = [a for a in s.record if a.job.via not in ends]
+        s.admins, s.members, s.migration, s.retired = (x - ends for x in (s.admins, s.members, s.migration, s.retired))

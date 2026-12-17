@@ -3,6 +3,7 @@
 Four independent parts, each usable alone: what we asked (``call``, ``on_reply``), what we owe
 (``answer_later``, ``send_answers``), what a server may forget (``release_keys``), and the channels
 that came back (``close_returned``). ``tend`` is the last three, for a program with no order of its own."""
+import logging
 from dataclasses import fields
 
 from entelia.raw import Endpoint
@@ -61,11 +62,17 @@ def mentioned(value) -> set:
 class Service:
     """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
     OPS: frozenset[str] = frozenset()
-    HISTORY = ("links",)                    # fields that name a channel without wanting it
+    HISTORY = ("links",)                    # fields that never make a returned channel needed (``needs``)
 
     def asked(self, ctx, job: Job): raise NotImplementedError
     def answered(self, ctx, key: int, call: Pending, out: dict): raise NotImplementedError
-    def full(self, s) -> bool: return len(s.answers) >= 32      # takes no request for now
+
+    def waiting(self, s) -> list:           # what it has read and not answered yet
+        return s.answers
+
+    def full(self, s) -> bool:              # then it reads no request: the sender waits, nothing is lost
+        w = self.waiting(s)
+        return len(w) >= 32 or bounds.size([x.to_value() for x in w]) > bounds.message()
 
     # ---- what arrives -------------------------------------------------------------------------
     @handle(P.Call)
@@ -73,9 +80,12 @@ class Service:
         if not P.is_call(m):
             ctx.state.strays += 1
             return
-        job = Job(ctx.via, m.key, m.req)
-        if ctx.owns(ctx.via.dual):          # whoever asked gave us their end: nobody reads the answer.
-            self.answer_later(ctx, job, P.refused("returned"))      # If it was us, our call is settled
+        job, mine = Job(ctx.via, m.key, m.req), ctx.state.calls.get(m.key)
+        if ctx.owns(ctx.via.dual):          # both ends are ours: nobody waits for the answer
+            if mine is not None and (mine.to, mine.req) == (ctx.via.dual, m.req):
+                self.settled(ctx, m.key, P.refused("returned"))     # our own call, that nobody has read
+        elif bounds.size(m.req) > bounds.message() // 2:
+            self.answer_later(ctx, job, P.refused("too_large"))
         elif m.req["op"] not in self.OPS:
             self.answer_later(ctx, job, P.refused("unknown_op"))
         elif self.full(ctx.state):
@@ -88,11 +98,15 @@ class Service:
         s = ctx.state
         call = s.calls.get(m.key) if P.is_reply(m) else None
         if call is None or call.to != ctx.via or call.req != m.req:
-            s.strays += 1
+            s.strays += not ctx.owns(ctx.via.dual)
             return
-        del s.calls[m.key]
-        s.links[call.to].owed += bounds.size(m.req) + bounds.size(m.out)
-        self.answered(ctx, m.key, call, m.out)
+        self.settled(ctx, m.key, m.out)
+
+    def settled(self, ctx, key, out):
+        s = ctx.state
+        call = s.calls.pop(key)
+        s.links[call.to].owed += bounds.size(call.req) + bounds.size(out)
+        self.answered(ctx, key, call, out)
 
     @handle(P.Release)
     def on_release(self, ctx, m):
@@ -128,7 +142,7 @@ class Service:
     # ---- answers ------------------------------------------------------------------------------
     def reply(self, ctx, job, out):
         """Sends ``out`` as it is: whoever records it has bounded it before (``bounded``)."""
-        if ctx.owns(job.via):
+        if ctx.owns(job.via) and not ctx.owns(job.via.dual):        # else nobody is there to read it
             ctx.send(job.via, P.Reply(job.key, job.req, out))
 
     def bounded(self, out, ran=True) -> dict:
@@ -143,22 +157,27 @@ class Service:
         ctx.state.answers = []
 
     # ---- channels -----------------------------------------------------------------------------
-    def wanted(self, s) -> set:
-        """The endpoints the program may still need: **every one its state names**, but in ``HISTORY``."""
-        return set().union(*(mentioned(getattr(s, f.name)) for f in fields(s) if f.name not in self.HISTORY))
+    def needs(self, s) -> set:
+        """The endpoints this program may still use, or owes something through. **The rule; each program adds its own.**"""
+        return {a.job.via for a in s.answers} | {c.to for c in s.calls.values()} | mentioned([c.req for c in s.calls.values()])
 
     def close_returned(self, ctx):
-        """Closes a channel whose other end came back, with nothing unread, that the state names nowhere."""
-        back = [e for e in ctx.view.endpoints if e.sign == "+" and ctx.owns(e.dual)
-                and not ctx.view.unread(e) and not ctx.view.unread(e.dual)]
-        wanted = self.wanted(ctx.state) if back else set()
-        for e in back:
-            if not {e, e.dual} & wanted:
-                ctx.close(e)
-                self.closed(ctx.state, {e, e.dual})
+        """Closes a channel whose other end came back, with nothing unread, that is not needed. If the state
+        names it all the same, outside ``HISTORY``, then ``needs`` has forgotten something: it is kept, and said."""
+        s = ctx.state
+        for e in [e for e in ctx.view.endpoints if e.sign == "+" and ctx.owns(e.dual)
+                  and not ctx.view.unread(e) and not ctx.view.unread(e.dual)]:
+            ends = {e, e.dual}
+            if ends & self.needs(s):
+                continue
+            if where := [f.name for f in fields(s) if f.name not in self.HISTORY and ends & mentioned(getattr(s, f.name))]:
+                logging.getLogger("entelia_std").warning("%s: %s is named in %s, and not in needs()", self.type, e, where)
+                continue
+            ctx.close(e)
+            self.closed(s, ends)
 
     def closed(self, s, ends: set):
-        """What only this channel could ask for goes with it."""
+        """What was only for this channel goes with it."""
         s.links = {e: k for e, k in s.links.items() if e not in ends}
 
     def tend(self, ctx):

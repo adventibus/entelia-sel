@@ -2,7 +2,9 @@
 
 ``St`` as Formal's record: ``DONE`` is ``done(q, r)``. ``INTENT`` **and** ``UNCERTAIN`` are both ``intent(q)``: it
 may have run and its effect is not known. Neither is ever removed, by a release or by a closed channel;
-``UNCERTAIN`` only says that the caller has been told.
+``UNCERTAIN`` only says that the caller has been told. It ends when someone with the right to it says what
+happened (``record_resolution``): then it is settled, and goes like any other. At ``UNRESOLVED`` of them
+the Tool takes no new one.
 
 A result enters the record in one of two ways:
 
@@ -18,7 +20,10 @@ from entelia.standard import StandardExecutor, State, handle, state
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
 
-from keyed import Job, Service, ServiceState
+from keyed import Job, Service, ServiceState, mentioned
+
+
+UNRESOLVED = 64
 
 
 class St(enum.Enum):
@@ -70,8 +75,12 @@ class ToolService(Service, StandardExecutor[ToolState]):
     def shown(self, req: dict): return self.identified(req)
 
     # ---- what arrives -------------------------------------------------------------------------
-    def full(self, s):
-        return len(s.work) + len(s.answers) >= 32
+    def waiting(self, s):
+        return [*s.answers, *s.work]
+
+    def needs(self, s):
+        return super().needs(s) | {j.via for j in s.work} | mentioned([j.req for j in s.work]) \
+            | {k.job.via for k in s.record if k.st is not St.DONE}      # whoever may say what happened
 
     def asked(self, ctx, job):
         s = ctx.state
@@ -126,6 +135,8 @@ class ToolService(Service, StandardExecutor[ToolState]):
     def serve_once(self, ctx, job, local):
         s = ctx.state
         if not local:
+            if sum(k.st is not St.DONE for k in s.record) >= UNRESOLVED:
+                return self.reply(ctx, job, P.refused("unresolved_effects"))
             self.reachable(s, job.req)
             runtime.activation_live()       # the right is ending: no intent, and the next one serves it
         k = Kept(job, made=list(runtime.current_commit()))
@@ -147,7 +158,13 @@ class ToolService(Service, StandardExecutor[ToolState]):
     def act_local(self, ctx, job):
         if job.req["op"] in P.EFFECT_OPS:   # about an effect, not one
             with effects.reported():
-                return effects.serve(self, ctx.state, asdict(job))
+                out = effects.serve(self, ctx.state, asdict(job))
+            if job.req["op"] == "record_resolution" and P.outcome(out) == "ok":
+                for k in ctx.state.record:
+                    if k.call_id == job.req["call_id"] and k.st is St.UNCERTAIN:
+                        said = job.req["resolution"]["disposition"]     # what the same call is answered from now on
+                        k.st, k.out = St.DONE, P.ok({"resolved": said}) if said == "happened" else P.refused("resolved: " + said)
+            return out
         return self.local(ctx, job)
 
     # ---- invocations --------------------------------------------------------------------------
@@ -168,9 +185,11 @@ class ToolService(Service, StandardExecutor[ToolState]):
         s, now = ctx.state, list(runtime.current_commit())
         call = self.ledger_call(s, k)
         call.generation = runtime.committed_generation(*k.made)     # none, if a restore took the intent back
-        runtime.activation_live()
         if not self.reserve(s, call):       # the next activation was here first and has closed it
             return P.uncertain(k.call_id)
+        # The right may end between this line and the call's first byte: by its lease, a revoke or a restore.
+        # This makes a late call unlikely. Only the other system could refuse it.
+        runtime.activation_live()
         try:
             return call.run(lambda: self.invoke(s, k.job.req), now)
         except Exception:                   # it started: never repeated
@@ -214,9 +233,6 @@ class ToolService(Service, StandardExecutor[ToolState]):
         with effects.reported():
             self.ledger_call(ctx.state, k).unsettled(list(runtime.current_commit()))
         self.settle(ctx, k, P.uncertain(k.call_id))
-
-    def wanted(self, s):
-        return super().wanted(s) | {k.job.via for k in s.record if k.st is St.INTENT}
 
     def closed(self, s, ends):
         super().closed(s, ends)

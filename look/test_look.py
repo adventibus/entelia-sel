@@ -25,18 +25,25 @@ def types(monkeypatch):
     monkeypatch.setattr(entelia.packages, "initial_payload", payload)
     monkeypatch.setattr(R, "known", lambda t: t in TYPES)
 
+HOME = []
+def new_ledger():
+    """Each run its own: the calls of two runs of a scenario have the same names."""
+    path = HOME[0] / f"effects-{len(HOME)}.sqlite"; HOME.append(path); ns = effects.new_namespace()
+    effects_admin.create(path, ns)
+    runtime.configure({**runtime.config(), "effect_ledger": str(path), "system_namespace": ns})
+
 @pytest.fixture(autouse=True)
 def ledger(tmp_path):
-    old = dict(runtime.config()); ns = effects.new_namespace()
-    effects_admin.create(tmp_path / "effects.sqlite", ns)
-    runtime.configure({**old, "effect_ledger": str(tmp_path / "effects.sqlite"), "system_namespace": ns})
+    old = dict(runtime.config()); HOME[:] = [tmp_path]; new_ledger()
     yield
     runtime.configure(old)
 
 MET = Counter()
-def judged(s):
+def judged(s, played=()):
+    """``played``: what the test itself does as another executor, and is not judged."""
     """SEL's own contract checkers, from the Lean statements, on the whole history; and nothing at rest owes an answer."""
     bad = violations(s.history, s.records, {p.type: p for p in s.programs.values()}, MET)
+    bad = [b for b in bad if not any(x in b for x in played)]
     assert bad == [], bad[:6]
     for n, e in s.executors.items():
         if e.declared is not None and (t := __import__("entelia").codec.decode_typed(e.data)): assert s.state(n).answers == []
@@ -66,7 +73,8 @@ class Provider(T.ToolService):
 class Script(Model):
     type = "t.script"
     def invoke(self, s, req):
-        ms = req["messages"]; first = ms[0]["text"]; n = sum(m["role"] == "tool" for m in ms)
+        ms = req["messages"]; at = max(i for i, m in enumerate(ms) if m["role"] == "user")
+        first = ms[at]["text"]; n = sum(m["role"] == "tool" for m in ms[at:])
         def calls(*c): return P.ok({"text": "", "calls": [{"id": str(i), "name": a, "input": b} for i, (a, b) in enumerate(c)], "stop": "tool"})
         if first == "two" and n == 0: return calls(("workspace__write", {"path": "a"}), ("workspace__write", {"path": "b"}))
         if first == "boom" and n == 0: return calls(("workspace__write", {"path": "boom"}))
@@ -77,7 +85,7 @@ def drain(o, s):
     return [m.out for m in o.read(P.Reply)]
 
 def build(*texts, approve=(), close=True, files="files"):
-    CALLS.clear()
+    CALLS.clear(); new_ledger()
     s = System([Agent, Registry, Files, Ui, Provider, Script]); s.keep = True
     c = {n: s.channel() for n in ("user", "env", "model", "workspace", "ui", "agents")}
     ops = {"model": [], "workspace": ["write"], "ui": ["ask"], "agents": ["delegate"]}
