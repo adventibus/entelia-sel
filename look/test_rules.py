@@ -624,6 +624,36 @@ def test_an_agent_does_not_end_before_every_unknown_effect_is_told_and_given(mon
         holds(s)
 
 
+def test_only_who_got_the_last_answer_gets_the_rest_of_it(monkeypatch):
+    """Another endpoint of the Agent asks for the unknown effects, and closes it: it is given nothing, and takes nothing away."""
+    s, _ = build(close=False)
+    s.run()
+    mine, its = s.channel()
+    v = s.outside("v", [mine])
+    s.executors["agent"].endpoints.add(its)
+    made = [f"{i:064}" for i in range(40)]
+    agent, files = s.state("agent"), s.state("workspace")
+    agent.uncertain = [A.Unknown("workspace", {"op": "write", "path": c}, "d" * 64, c) for c in made]
+    files.record = [T.Kept(T.Job(agent.tools["workspace"].dual, f"k{c}", {"op": "write"}), T.St.UNCERTAIN, P.uncertain(c), c) for c in made]
+    s.executors["agent"].data, s.executors["workspace"].data = Agent.initial(agent), Files.initial(files)
+    monkeypatch.setattr(bounds, "result", lambda cfg=None: 4_000)
+    v.send(mine, P.Call(0, {"op": "unresolved"}))
+    s.run()
+    s.u.send(s.e, P.Call(0, {"op": "close"}))
+    s.run()
+    v.send(mine, P.Call(1, {"op": "unresolved"}))
+    v.send(mine, P.Call(2, {"op": "close"}))
+    s.run()
+    assert replies(v) == {0: P.refused("not_yours"), 1: P.refused("not_yours"), 2: P.refused("closed")}
+    got = replies(s.u)
+    while got[max(got)]["ok"].get("more"):
+        s.u.send(s.e, P.Call(max(got) + 1, {"op": "unresolved"}))
+        s.run()
+        got |= replies(s.u)
+    assert [c for k in sorted(got) for r in got[k]["ok"].get("resolvers", []) for c in r["calls"]] == made
+    assert s.named("std.agent") == []
+
+
 # ---- N09, N10: channels and growth -------------------------------------------------------------------------------
 
 def test_n09_needs_names_everything_the_state_names(caplog):

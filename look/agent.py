@@ -8,8 +8,10 @@ What comes back late stays with the turn that asked: its event carries that ``tu
 of the present turn changes. An effect nobody can vouch for is told to the user with the next answer,
 whichever that is, the answer to ``close`` included.
 
-With its last answer an Agent also gives the right to settle them: for each Tool a channel that can do only that. It
-does not end before every one is told and every right given, in as many answers as that takes (``unresolved``)."""
+With its last answer an Agent also gives the right to settle them: for each Tool a channel that can do only that.
+One other executor gets them, whoever got that answer (``heir``): it asks for what did not fit (``unresolved``), and
+nobody else is given any. The Agent does not end before it has them all. If it is gone, or a Tool gives no such
+channel, the effects stay unsettled in the Tool's ledger and are the operator's to settle."""
 import enum
 import logging
 
@@ -155,6 +157,8 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
                 self.answer_later(ctx, job, P.ok({"stopped": self.stop_turn(s, "stopped")}))
             case "resolve":
                 self.resolve_asked(ctx, job)
+            case "unresolved" if s.heir != ctx.via:
+                self.answer_later(ctx, job, P.refused("not_yours"))
             case "unresolved":
                 s.askers.append(job)
             case "close" if not closing:
@@ -556,7 +560,10 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         if s.work or s.children or not self.quiet(ctx) or not self.resolvers_here(ctx):
             return
         for job in [*([s.closer] if s.closer else []), *s.askers]:
-            self.tell_user(ctx, job, {}, last=True)
+            if s.heir in (None, job.via) or not self.there(ctx, s.heir):
+                self.tell_user(ctx, job, {}, last=True)
+            else:                           # someone else has had the last answer, and gets the rest of it
+                self.reply(ctx, job, P.ok({}))
         s.closer, s.askers = None, []
         if left := self.untold(s, last=True):
             if s.heir is not None and self.there(ctx, s.heir):
@@ -590,8 +597,4 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         for cid in list(ctx.state.children):
             self.advance_child(ctx, cid, ctx.state.children[cid])
         self.resolve_effects(ctx)
-        if ctx.control is not Phase.CLOSING and ctx.state.heir is None:     # after the last answer ``closing`` does it, with the channels
-            for job in ctx.state.askers:
-                self.tell_user(ctx, job, {})
-            ctx.state.askers = []
         super().tend(ctx)
