@@ -15,11 +15,11 @@ distribution `entelia-<name>` with a manifest `src/entelia_<name>/entelia.yaml` 
 per program type in the group `entelia.programs`, and, for every type whose initial states its
 parameters describe exactly, an initialization descriptor `init/<type>.json` (written by
 `scripts/descriptors.py`, verified against the code by `tests/test_descriptors.py`). They share one
-library, `entelia-std` (`std/`), which depends only on the SDK distribution `entelia` (its Program API over the
-Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`, `wire`, the clients). Nothing
+library, `entelia-std` (`std/`), which depends only on the SDK distribution `entelia` (`StandardExecutor`, the
+Worker runtime and its hooks, `codec`, the clients). Nothing
 lists the programs: the SDK's loader (`entelia.packages`, sdk.md §9) finds what the environment's distributions
 declare. A package imports no other package; it creates another package's type by name
-(`tx.spawn("std.registry", params)`), from that type's descriptor: the other package need only be
+(`ctx.spawn("std.registry", params)`), from that type's descriptor: the other package need only be
 known by its metadata. `std.sessions` has no descriptor (its configuration is checked by an initial
 predicate of its own), so it is created where `entelia-session` is installed. Manifests declare
 `compatibility: {api, sdk}`, `interop: {sel: v1}` and, per type, `provides`/`requires`; a
@@ -42,7 +42,9 @@ concept; everything below is ordinary programs.
 | `entelia-std` module (shared by every standard executor) | Content | Formal |
 |---|---|---|
 | `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types); `repeated`/`keep`, the keyed record of effectful requests; `Std.descriptor()` (a type's initialization descriptor: parameters, public parameters `PARAMS`, default state) and `init_info(type)` (what a creator needs, without the type's code when it has a descriptor) | C6.1, SEL3, SEL5.4, SEL6 |
+| `entelia_std.keyed` | `Service`: keyed calls and their answers, the room kept for them, releases, returned channels (§17); a type's initialization descriptor | C6.1, SEL3, SEL4 T0′, SEL6 |
+| `entelia_std.inputs` | an exposed program's external input: JSON with an `op` | K4 |
+| `entelia_std.record`, `entelia_std.effects` | the Tool record; the effect ledger (§5.1) | SEL4, H_NR |
 | `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
 | `entelia_std.authz` | external authorization: identity (`Auth(k)`) and policy (`Allow`, deny by default) backend interfaces, local implementations | SEL2 |
 | `entelia_std.credentials` | credential mediation: the credential store interface (issue ι, resolve at the using service), the local vault | SEL9, H_cred |
@@ -62,8 +64,8 @@ by one written in any language that speaks §2. Interoperability rests on §2 on
 lifecycle hooks (`sdk.md` §6.1) carry the two Worker-side obligations:
 
 - **the current right** (H_NR): programs read the right's identity from the SDK's activation
-  context (`runtime.current_right()`); the per-right invocation cache (`runtime.once`) is dropped
-  when the activation ends;
+  context (`runtime.current_right()`), and no invocation starts once the activation is known to have
+  ended (`runtime.activation_live()`);
 - **exposure of run-time executors** (G2): in `on_activation`, a program whose state names an alias
   (`alias_of`) is bound to it with the exposure credential under the executor's current right; a
   failure is the activation's failure (the right is released with the failure hint).
@@ -73,19 +75,19 @@ is deployment configuration; nothing in the programs depends on it.
 
 ### 1.2 Program parts [I]
 
-A standard program is a `Std`: a program declared with the SDK's Program API
-(`entelia.declarative`, `sdk.md` §7) whose state class extends `StdState`. Its fixed fields: `env`
-(RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
-counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`, and `format`, the
-version of the type's state, which every state says. Code that does not read it refuses the system
-([`../operations/formats.md`](../operations/formats.md)).
-`Std` declares the intake handlers (calls, replies, `env`, and one that reads and drops any other
-message) and the transitions that send the member notice and take the head of `work`. A subclass
-gives `accept(ctx, req)` ($\operatorname{Acc}$: `None` or a refusal reason), `serve(tx, job)` (one
-work item), `on_reply(ctx, call, reply)`, and its own handlers and guarded transitions. Exposed
-programs declare `idle = Idle.RELEASE` and are never rested (K4); the others rest
-(`Idle.REST`). Children are spawned with `Transaction.spawn`, whose state may be a function of the
-child's own ends (`InitLinked`).
+A standard program is an SDK `StandardExecutor` (`sdk.md` §4) whose state extends `keyed.ServiceState`: `format`,
+the version of the type's state, which every state says (code that does not read it refuses the system,
+[`../operations/formats.md`](../operations/formats.md)); `next_key` and `calls`, its own outstanding calls
+(key → `{to, req, purpose, about}`); `answers`, those decided and not sent yet; `links`, what each caller has
+released and which channels came back; `strays`, the invalid messages read. Its base `keyed.Service` reads
+calls, answers and releases and asks the program:
+
+- `asked(ctx, job)`: a request there is room for; the program takes it into its state, or refuses it
+  (`answer_later`; $\operatorname{Acc}$);
+- `answered(ctx, key, call, out)`: the answer to a call of its own.
+
+The program's state functions do the work and send. Exposed programs take external inputs and make no empty
+commit (K4). A child's initial state may name the child's own ends (`InitLinked`). §17 has the constructions.
 
 A program written without these parts is equally standard if its committed histories meet the
 contracts; `entelia_conformance.checks` checks them on any history.
@@ -232,8 +234,8 @@ their fields.
 
 ### 3.2 Environments (C6.1)
 
-`Std` accepts `env(d)` on its handover end when its RegistryRef is `Pending(h)` and records
-`Endpoint(d)`. It writes its `member` notice in a later commit, whose view has that environment
+A program with an environment (`std.agent`) accepts `env(d)` on its handover end when its RegistryRef is `Pending(h)`
+and records `Endpoint(d)`. It writes its `member` notice in a later commit, whose view has that environment
 (`MemberNotices`). It does nothing else until then.
 
 ### 3.3 Administrator `u` and bootstrap (C7, C11.1)
@@ -305,13 +307,13 @@ result. So the Sandbox's `poll` and an MCP server's `list` keep their Tool's cla
   `tools/call` carries it in `_meta.idempotencyKey`. A call reserved before is sent again only within
   the service's declared `dedup_ttl_ms`; past it, or with none declared, it is recorded as an intent
   and answered `uncertain`.
-- **non-repeatable** ($H_{\mathrm{NR}}$): a transition records `intent` with the right `x` it runs
-  under; a later commit's computation under the same `x` invokes at most once and records `done`.
-  `runtime.once` marks the start **before** the invocation runs: a computation again under `x`
-  (a rejected commit, a concurrent one) gets the result, or — if the invocation raised or is still
-  running — `uncertain`, never a second start. No invocation starts once the activation is known to
-  have ended (`runtime.activation_live`). Under any other right the open intent is answered
-  `uncertain` and never invoked. **Not enforced:** the check before the call narrows, but does not
+- **non-repeatable** ($H_{\mathrm{NR}}$): one commit records `intent` with the right `x` it runs under;
+  after it, the same activation reserves the call in the effect ledger (§5.1), invokes it at most once,
+  and its next commit records `done`. The order is in the code of one function (`ToolService`), so the
+  invocation is after the commit and never inside a transition that may run again. An invocation that
+  raised is `uncertain`. No invocation starts once the activation is known to have ended
+  (`runtime.activation_live`). An activation that finds an open intent it did not make answers it
+  `uncertain`, tells the ledger so, and never invokes it. **Not enforced:** the check before the call narrows, but does not
   close, the window between the Engine revoking `x` and the Worker starting the call; H_NR item 3 is
   a trusted Worker assumption with that race (sel-target.md §12, conformance statuses).
 - A Tool that declares no class is `nonrepeatable`.
@@ -369,6 +371,12 @@ host. Exactly-once execution and external rollback are not claimed.
   says whether a resolution is allowed, `record_resolution {call_id, resolution}` records the Agent's
   committed one, once per `resolution_id`. Neither invokes anything. T2 holds for them too: at a
   `nonrepeatable` Tool they go through an intent, like its `local` operations.
+- **`resolver {calls, rights}`** (2026-12-18), for the end that made the calls: a new end through which its holder may
+  only `check` and/or `settle` the calls named, all of them `uncertain` and its own. The new channel, what it may do
+  and the answer that gives it are one commit. Its holder may ask for another with no more than it has: a sub-delegation
+  never widens, and the same one asked for twice is refused `already_given`. At most 256 are live; one whose calls are
+  all settled goes back to its holder, who closes it. It is how an Agent that ends leaves its unknown effects to someone
+  who can settle them ([`agent.md`](agent.md) §5.6a). It reaches no other operation of the Tool.
 - **With the record's releases (T0′, T0″).** A `done` entry goes with its released key or its closed channel; its row
   stays, so a restored state that comes to the call again does not make it. An `uncertain` entry stays, resolved or not.
   While the ledger cannot be used an intent stays open, so its channel is not closed and nothing is
@@ -401,7 +409,7 @@ template with `def` over it; the template names ends by object tokens `{"$ref": 
 `create`, so a provider's policies pass through the definition that creates it. One commit: `dup`
 of each grant the template names, the child spawned in that state with the tokens replaced by its
 actual initial ends (`InitLinked`) and, right after it, the handover `g` made by `dup` across the
-spawn end (`Transaction.spawn(links=1)`), `xfer` of the grant ends to the child, `xfer` of `g` to
+spawn end, `xfer` of the grant ends to the child, `xfer` of `g` to
 the requester, reply `ok {"ep": g}`, recorded by `(end, key)`: a repeat of the same request gets
 that answer with no second spawn and no second transfer. A child
 that uses an environment starts `Pending(h)` (E3); the requester delivers it (`deliver`, §3.3).
@@ -568,20 +576,13 @@ upload's identity, so uploads never mix, also to one path.
 
 ## 12. Agent [F: SEL13, SEL14]
 
-- **State:** `model_source`, `task`, `transcript`, `tools` (name → end looked up in the
-  environment), `action`, `waiting`.
-- **Model selection** (`model_source`, public): `{mode: service, name}` (default `model`), the end
-  looked up and kept as `model`; or `{mode: provision, provider, def}`: the provider looked up, then
-  one `prov(std.model, def)`, the handed-over end kept as `model` for the Agent's life. A refused
-  lookup or provisioning ends the task "no model". The Session Provider's `target.init` gives every
-  task's Agent its parameters (U checks them against the target's initialization contract first:
-  `bad_target` if refused).
-- **Pure** (SEL14): no external input; every model inference, file, command, MCP call and user
-  question is a keyed call to a service looked up through its environment registry; replies are
-  appended to the transcript (A1–A3). A step after `uncertain` asks again under a new key.
-- **Harness:** ask the Model for the next action; a tool action names a service, an operation and
-  its input (a Workspace scope to attach is narrowed first and transferred with the call); a final
-  action answers the task.
+The construction is [`agent.md`](agent.md). In short: one long-lived Agent per conversation, pure (SEL14: no
+external input; every model inference, file, command, MCP call and user question is a keyed call to a
+service), with one control state (`STARTING → IDLE ⇄ WORKING`, any `→ CLOSING → ENDED`). **Model selection**
+(`model_source`, public) is `{mode: service, name}` (default `model`), or `{mode: provision, provider, def}`:
+one `prov(std.model, def)`, the end kept for the Agent's life. The Session Provider's `target.init` gives
+every Agent its parameters (U checks them against the target's initialization contract first: `bad_target`
+if refused).
 
 ## 13. Standard configuration [F: SEL18]
 
@@ -644,46 +645,44 @@ refuse an operation it does not offer):
   `refreshCredential` (the session's Auth end is bound at creation);
 - described-Tool schemas (SEL15 description soundness): descriptions are free-form maps.
 
-## 17. Constructions [I; production.md A1–A2]
+## 17. Constructions [I; production.md A1–A2; written anew 2026-12-18]
 
-Every standard program derives from the rule-free `Standard` and declares its own graph
-(sdk.md §7.5): handlers (what it observes), transitions (what it writes), keyed machines with
-declared edges, a control field where one exists, and the fragments it lists. `Program.describe()`
-prints the declaration; the SDK refuses, at commit time, a change outside it. Shared fragments:
-`Caller` (keyed calls, replies matched by end, key and echoed request; a stray reply counted),
-`Server(ops)` (an unknown operation refused; answers decided by a handler written by
-`send_answers`), `Environment` (C6.1 `env`, then, in a later commit, the member notice), `Invalid` (malformed
-messages counted), `Tool(effect, ops)` (§5: intake, `repeat`, and the class's invocation edges).
-No program has a blanket drop: a well-formed message no rule admits stays unread (C9 P-3).
+Every standard program is an SDK `StandardExecutor` (sdk.md): a state class, `@handle` for what it
+observes, one function for each control state, and `check(before, after)`, which every commit must pass.
+One activation runs one control state, in one commit or several; every committed state is a valid start
+for another Worker.
 
-Common to all: initial predicate `no_work_yet` (no work, calls or answers), invariant `valid`
-(a well-formed environment, `ctr ≥ 0`). An invariant that declares its reads
-(`@invariant(reads=…)`, enforced by the SDK) and reads no field a creator may set keeps the
-type's descriptor (sdk.md §7.5).
+**What they share is two bases** (`entelia_std`), each of ordinary handlers and methods:
+- `keyed.Service`: calls by key and their answers (SEL3), requests left unread while there is no room for
+  their answers, answers owed, releases (SEL4 T0′), and channels that came back;
+- `tool.ToolService`, on it: the Tool record and the effect classes (§5), resolvers and recovery.
+  `record.Recorded` is the record alone, for User Interaction.
 
-| Program | Keyed machines (edges) and control | Observations (handlers) | Transitions | Invariants | Rest | External hypotheses |
-|---|---|---|---|---|---|---|
-| Configurator `std.configurator` | control `phase`: `idle → running → done`, `running → failing → failed`; `steps`: `ABSENT → waiting → sent → done \| failed`, `waiting → done \| failed` | `start`, `refuse_run`, `status`, `step_done`, `step_failed`, `another_failed` | `send_step`, `block`, `finish`, `finish_failed` | `sent_steps_are_outstanding` (declared; `INIT = ()`) | rests | — |
-| Registry `std.registry` | `work[(end, key)]`: `ABSENT → accepted → ABSENT`; `ABSENT → asked → forwarded → answered → ABSENT`; `ABSENT → granting → ABSENT`; `accepted → offered → consented → ABSENT` | `take_call`, `forward_answered`, `take_member`, `take_leave`, `take_offer`, `take_consent`, `take_moved` | `relay`, `repeat`, `query`, `members_committed`, `change`, `offer`, `send_consent`, `detach`, `forget_lost_members`, `give_back`, `end` | `forwards_outstanding` (reads `work`, `calls`) | rests | — |
-| Provider `std.provider` | `work[(end, key)]`: `ABSENT → accepted → ABSENT` | `take_prov` (Ok at intake) | `repeat`, `provision` | — | rests | the policy (`policies`) is configuration |
-| Admin `std.admin` | `pending[key]`: `ABSENT → queued → sent → ABSENT`, `queued → ABSENT` | `take_input` (external), `answered` | `deliver`, `call` | `keys_answered_once` (reads `pending`, `results`; `INIT = (ends)`) | released (K4) | the operator's alias credential |
-| Session Provider `std.sessions` | `sessions[sid]`: `ABSENT → pending \| denied`, `pending → asking → created \| failed` | `take_input` (external; `A(u,c,Λ)` recorded), `end_came`, `bound`, `call_failed`, `late_reply` | `ask`, `bind`, `create_session` | `pending_exactly_in_progress` (declared; no descriptor: `configured`) | released | assertion verification (VerifiedAuth), the policy |
-| User Session `std.session` | `requests[key]`: `ABSENT → accepted \| done`, `accepted → deriving \| ready \| done`, `deriving → ready → dispatched \| done`, `dispatched → done`; `prompts[ι]`: `ABSENT → pending → resolved \| withdrawn → ABSENT` | `take_input` (external; BoundAuthorized), `take_prompt`, `derived`, `task_done` | `respond`, `derive`, `dispatch_task` | — | released | assertion verification, the policy |
-| Workspace `std.workspace` | Tool `idempotent`; scopes narrow only | `Tool.take_call` | `scope_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | $H_W$ (storage), $H_K$ (attachment) |
-| Sandbox `std.sandbox` | Tool `nonrepeatable`; `work`: `accepted → attaching → ready \| failed`; `ws` set once | `Tool.take_call`, `attached` | `intend_own`, `bind`, `status`, `attach`, `attach_failed`, `Tool.intend`, `Tool.invoke_intent` | — | rests | H_NR (production.md decision 1), $H_S$ |
-| Model `std.model` | Tool `read` | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` | — | rests | the target resolved by the Worker, no fallback |
-| MCP `std.mcp` | Tool `configured` (`effect`, fixed) | `Tool.take_call` | `Tool.repeat`, `Tool.invoke_now` (classes below `nonrepeatable`), `Tool.intend`, `Tool.invoke_intent` (`nonrepeatable`) | — | rests | $H_{\mathrm{MCP}}$, and for `deduplicated` that the server honours the idempotency key |
-| Auth `std.auth` | Tool `idempotent`; a binding's principal fixed | `Tool.take_call` | `bind_end`, `Tool.repeat`, `Tool.invoke_now` | — | rests | the vault (H_cred) |
-| Interaction `std.ui` | Tool record without invocation edges; `record`: `ABSENT → intent → done \| uncertain` | `Tool.take_call`, `take_response` (through ι) | `ask`, `Tool.repeat` | — | rests | — |
-| Agent `std.agent` (replaced in production.md B) | `waiting` names the outstanding call's purpose | `take_task`, `looked_up`, `provisioned`, `inferred`, `tool_answered`, `Environment.take_env` | `lookup`, `provision`, `infer`, `call_tool`, `decline` (an action answered `uncertain` before: not repeated), `give_up` (also past `MAX_TOOL_CALLS`), `finish` (lists the uncertain calls), `Environment.notify_member` | — | rests | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
+A program adds its own states. What every one of them promises:
+- a well-formed message it does not know stays unread (C9 P-3); an invalid one is counted (`strays`);
+- an answer is matched by its end, key and echoed request; any other is counted;
+- a request it has no room to answer stays unread: the sender waits, and nothing is lost (§18);
+- the fields a creator may not set have their defaults in every initial state, so the descriptor says all.
 
-Construction tests at `translate` level, one file per group: `test_configurator_construction.py`;
-`test_core_construction.py` (Registry, Admin, Provider: intake refusals, one entry per call,
-forwards answered in any order, repeat and conflict); `test_session_construction.py`
-(authentication at intake, the decision recorded once, replies in any order, a refusal failing
-only its session, a late reply settled, the ingress record); `test_tool_construction.py`
-(Interaction's prompt graph, Workspace scopes narrow only, conflict, a replaced Worker never
-invoking an earlier intent); `test_sandbox_calls.py`; `test_agent_moves.py`.
+| Program | Control states | Each entry of work | External hypotheses |
+|---|---|---|---|
+| Configurator `std.configurator` | `idle → running → done`, `running → failing → failed` | a step: `waiting → sent → done \| failed` | — |
+| Registry `std.registry` | `open → ended` | a request: asked, forwarded, granting; a migration: offered, consented | — |
+| Provider `std.provider` | `open → ended` | a `prov` is answered in the commit that reads it | the policy (`policies`) is configuration |
+| Admin `std.admin` | one | a call of the operator's: queued, sent | the operator's alias credential |
+| Session Provider `std.sessions` | one | a session: `asking → created \| failed`, or `denied` | assertion verification (VerifiedAuth), the policy |
+| User Session `std.session` | `open → ending → leaving → stopping → ended` | a request: `accepted → making → dispatched → done`; a prompt: `pending → resolved \| withdrawn` | assertion verification, the policy |
+| Workspace `std.workspace`, Auth `std.auth` | one | the record: `done` in the commit that reads the call | $H_W$, $H_K$; the vault (H_cred) |
+| Sandbox `std.sandbox` | one | the record: `intent → done \| uncertain` | H_NR, $H_S$ |
+| Model `std.model` | one | the record: `done` at once, or as its driver's class says | the target resolved by the Worker, no fallback |
+| MCP `std.mcp` | one | the record, by the configured `effect` | $H_{\mathrm{MCP}}$, and for `deduplicated` that the server honours the idempotency key |
+| Interaction `std.ui` | `open → stopping → ended` | the record: `intent → done \| uncertain`, and nothing is invoked | — |
+| Agent `std.agent` | `starting → idle ⇄ working`, `→ closing → ended` | [`agent.md`](agent.md) §3 | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ |
+
+**How each is tested** (`tests/translated.py`): the program runs as a Worker runs it, with every commit judged by
+the Formal model's rules, and stopped after any commit, its next activation starting from the committed state alone.
+`test_core_construction.py`, `test_configurator_construction.py`, `test_session_construction.py`,
+`test_tool_construction.py`, `test_sandbox_calls.py`, `test_agent.py`, `test_agent_effects.py`.
 
 ## 18. The size of a commit [I; request-identity.md R9]
 
@@ -704,7 +703,7 @@ shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a de
 
 | Program | What keeps it within them |
 |---|---|
-| every one (`Standard`) | its schedule takes into a commit only the messages and transitions that fit, at least one; a call with no room for its answer, beside those of the calls being served, stays unread until there is; results are released at 8 keys or 4 KiB; an answer above `result()` is refused, or cut if the operation took effect |
+| every one | handlers fill at most a third of a commit (sdk.md §4.2); answers are sent in as many commits as they need; a call with no room for its answer, beside those of the calls being served, stays unread until there is; results are released at 8 keys or 4 KiB; an answer above `result()` is refused, or cut if the operation took effect |
 | `std.session` | R9: admission with reserved room, contents held once |
 | `std.workspace` | a read or list above `content()` is refused with the size; ranged reads; files in parts (§10.1) |
 | `std.model` | an answer above `result()` is refused `result_too_large` |

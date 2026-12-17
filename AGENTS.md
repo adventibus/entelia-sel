@@ -7,7 +7,7 @@ says otherwise this repository has no `main`, no tags and no releases: work goes
 - **Programs only.** Everything here is ordinary programs on `entelia`'s public API and SDK. No
   Engine change, no store shortcut, no privileged path. If a contract seems unrealizable on the
   Engine, stop and report it; do not work around it.
-- **Formal baseline.** The semantics are `adventibus/entelia-formal` `v0.1.2` (`1912d7b`;
+- **Formal baseline.** The semantics are `adventibus/entelia-formal` `v0.1.2` (`b43a0f2`;
   `spec/sel.md` for SEL), complete and frozen. Do not redesign them here.
 - **No SEL in the SDK.** SEL concepts live here, never in `entelia`. What `entelia` provides
   (`entelia.packages`, `entelia-worker`, `entelia.testing`) is generic.

@@ -110,10 +110,8 @@ Consequences, each a construction test (§8):
 **R5. Finished lanes.**
 - A lane with `low = to` is finished. It holds no number, but its `by` and `low` are the recorded
   acknowledgement, so it must survive the commit that finished it.
-- Two transitions remove it: the first marks finished lanes `over`, the second drops the lanes
-  marked `over`.
-- A commit takes at most one transition, after its inputs (`entelia.program.translate`), so the
-  drop always comes in a later commit.
+- It is removed in two steps: finished lanes are marked `over`, then the lanes marked `over` are dropped.
+- The two are separate commits of `U`, so the drop always comes in a later one.
 - Until it is dropped, the lane counts toward the limits.
 
 **R6. Unsequenced requests** are refused by the gateway (`400 seq_required`, nothing submitted)

@@ -171,10 +171,10 @@ external effects. What holds, and under which conditions:
 
 | H_NR item | Class | How |
 |---|---|---|
-| 1. invoked only under the right that recorded the intent | enforced | `Tool.invoke_intent` compares the intent's `x` with the current right |
-| 2. at most once per introducing activation | enforced (on one Worker process) | `runtime.once` marks the start before the invocation |
+| 1. invoked only under the right that recorded the intent | enforced | `ToolService` invokes only after the commit that made the intent, in the same activation |
+| 2. at most once per introducing activation | enforced (on one Worker process) | the effect ledger takes one reservation per call, before the invocation |
 | 3. never once the activation has ended | trusted implementation assumption, under the operating conditions below | `runtime.activation_live` |
-| 4. an intent found under another right is `uncertain`, never invoked; a failed invocation is `uncertain` | enforced | `Tool.invoke_intent`; T3 keeps `uncertain` final |
+| 4. an intent found under another right is `uncertain`, never invoked; a failed invocation is `uncertain` | enforced | `ToolService.recover`; T3 keeps `uncertain` final |
 
 **Supported path.** A non-repeatable Tool runs on the SDK Worker (`entelia_std.runtime.serve`),
 which always acquires leased rights and renews them every third of the lease. An intent is
@@ -200,7 +200,7 @@ and lists them in its `synced` answer. The window left is the time between that 
 conditional writes (finding #1), not the command's run time.
 
 **A paused Worker (fault injection, finding #3).** A Worker can stop between its activation's
-check (`tool.py`, before `runtime.once`) and the command's start: paused by the operating system,
+check (`tool.py`, after the reservation) and the command's start: paused by the operating system,
 a debugger, or swapped out. The test pauses it with `SIGSTOP` there, lets three lease periods
 pass and starts a replacement, which answers the call `uncertain` (H_NR 4). It then resumes the
 paused Worker with `SIGCONT`. Without a further check, the resumed Worker started the command in

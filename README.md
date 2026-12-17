@@ -11,7 +11,7 @@ M2-A). Boundaries: `entelia/docs/plans/platform-design.md` §12.
 
 | Path | What |
 |---|---|
-| `sel/` | `entelia-sel`, the shared library: SEL protocol, program base, Tool record, the SEL Worker runtime (`entelia_std.runtime:serve`), adapters, contract checkers, initialization policies, the definition compiler, the standard bootstrap (`m0`, `bootstrap`) |
+| `std/` | `entelia-std`, the shared library: SEL protocol, the bases `keyed.Service` and `tool.ToolService`, Tool record, the SEL Worker runtime (`entelia_std.runtime:serve`), adapters, contract checkers, initialization policies, the definition compiler, the standard bootstrap (`m0`, `bootstrap`) |
 | `definitions/` | system definitions run by the configurator: `standard-agent-system.yaml` |
 | `packages/<name>/` | the nine worker packages `entelia-<name>` (core, session, agent, model, workspace, sandbox, mcp, auth, interaction): manifest `entelia.yaml`, one entry point per program type in `entelia.programs`. A package never imports another; it creates another's type by name |
 | `tests/` | contract checkers, runtime, Sandbox, provisioning, the end-to-end scenarios and the M2-A acceptance (three Worker pools on one Engine) |
@@ -22,7 +22,7 @@ M2-A). Boundaries: `entelia/docs/plans/platform-design.md` §12.
 
 Only the public SDK (`entelia`, Python) and the server's public API:
 
-- the Program API, Worker runtime, clients and codec;
+- `StandardExecutor`, the Worker runtime, the clients and the codec;
 - `entelia.packages` and the `entelia-worker` command: finding installed packages by entry point
   and running a Worker for chosen packages (the manifests name `entelia_std.runtime:serve` as
   their Worker runtime);

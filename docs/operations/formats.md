@@ -10,11 +10,11 @@ writes and which ones it reads, `state: {version, accepts}`. The first supported
 
 | Version | Types |
 |---|---|
-| 3 | `std.session`, `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace` |
-| 2 | `std.sessions`, `std.registry`, `std.provider`, `std.admin`, `std.ui`, `std.model` |
+| 4 | `std.session`, `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace` |
+| 3 | `std.sessions`, `std.registry`, `std.provider`, `std.admin`, `std.ui`, `std.model` |
 
 Each reads that version only. The effect ledger says its format in its own record; the first is 1. States and ledgers made
-before say no format. They are of development builds, and no later code reads them.
+before say no format, or a lower one. They are of development builds, and no later code reads them.
 
 ## 2. What a refusal looks like
 
@@ -31,8 +31,8 @@ before say no format. They are of development builds, and no later code reads th
 In the log and in `<health_dir>/<worker>.json`:
 
 ```json
-{"worker": "control", "ok": false, "state_format": {"type": "std.admin", "found": null, "accepts": [2, 2],
- "executor": "gen:0", "detail": "std.admin: its states are of no recorded format, this code reads 2; the data is unchanged (docs/operations/formats.md)"}}
+{"worker": "control", "ok": false, "state_format": {"type": "std.admin", "found": null, "accepts": [3, 3],
+ "executor": "gen:0", "detail": "std.admin: its states are of no recorded format, this code reads 3; the data is unchanged (docs/operations/formats.md)"}}
 ```
 
 `found: null` means that the state says no format. A Worker that is offered no executor reports nothing: a system

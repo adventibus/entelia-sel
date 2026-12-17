@@ -1,17 +1,17 @@
 # The General Agent: construction (production.md B0)
 
-Status: **approved 2026-12-12, implemented (B1–B5)** in `packages/agent` (`__init__.py`: state,
-base graph, invariants; `subgraphs.py`: the fragments; `harness.py`: the pure harness) and
-`packages/session` (U's conversations). Where implementing changed the approved text, the change
-and its reason are marked **(as built)**.
+Status: **approved 2026-12-12, implemented (B1–B5); written anew on the SDK's `StandardExecutor`
+2026-12-18 (state format 4)** in `packages/agent`: `state.py` (what is committed), `agent.py` (the
+conversation and its control states), and what outlasts a turn, each in a module of its own:
+`discovery.py`, `context.py`, `tools.py`, `children.py`, `effects.py`; `harness.py` is pure. `U`'s
+conversations are in `packages/session`. Where implementing changed the approved text, the change and
+its reason are marked **(as built)**.
 
-`std.agent` is a Standard Program `P = (S, D, Init, T, H)` (Core C9) meeting SEL13 (A1–A3) and
-SEL14 (purity). This document is its construction: control, durable data, initial states,
-admission, handlers, transitions, rest, invariants and a refinement projection onto a base graph,
-composed of subgraphs. A subgraph is a construction unit of the one program, an SDK `Fragment`
-with its own write scope, never an executor kind, a workflow engine or a dispatcher. Formal is
-unchanged: the Agent's algorithm (its harness) is not Formal's (SEL13 "what it excludes"), so
-everything here is SEL's implementation choice.
+`std.agent` is a Standard Program `P = (S, D, Init, T, H)` (Core C9) meeting SEL13 (A1–A3) and SEL14
+(purity). This document is its construction. The modules are one program: one state, one control
+state, no executor kind, workflow engine or dispatcher of their own. Formal is unchanged: the Agent's
+algorithm (its harness) is not Formal's (SEL13 "what it excludes"), so everything here is SEL's
+implementation choice.
 
 ## 1. Requirements this construction answers
 
@@ -55,60 +55,54 @@ the answer. Subagents use it.
 | `once` | `true` for a one-shot task: the Agent closes after its first answer |
 
 **Internal data** (encoded only when not at their defaults, so no descriptor holds them, A4):
-the SEL fields (`ctr`, `calls`, `work`, `member`, `answers`, `strays`), and per subgraph:
+the service's own fields (`ctr`, `calls`, `answers`, `strays`, `links`), `phase` (§4), and:
 
-| Subgraph | Fields |
+| Part | Fields |
 |---|---|
-| Environment | `member` (SEL5.4), `ready` steps: which required ends are held |
-| Discovery | `boot` `{step → {st}}` (keyed: `list`, `mcp:<svc>`, `skills`, `skill:<name>`; `why`: the tools of `mcp:<svc>` that could not be listed, said in the Model's instructions), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index` `[{name, description, path}]`, `missing` (ends that could not be had), `failed`, `allow` (a subagent's tools). **(as built)** the catalog is a pure function of these (`harness.catalog`), not a stored copy |
-| Conversation | `inbox` `[{id, via, key, req, st}]` (keyed), `turn` `{msg, seq, calls, stopped, end}` or none, `closing`, `closer` |
-| Context | `events` `[{seq, kind, …, arch}]` (keyed by `seq`, the recent window), `next_seq`, `summary`, `summary_through`, `archived_through`, `compact_failed` |
-| Reasoning | the outstanding inference is a `calls` entry of purpose `reasoning.infer` |
-| Invocation | `invocations` `{id → {st, cid, turn, service, req, mcp}}` (keyed; only live ones: a result leaves the record and enters `events`), `next_inv`, `creds` `{service → credential reference}` |
-| Delegation | `subagents` `{id → {status, task, end?, out?}}` |
-| Recovery | `uncertain` `[{service, op, input}]` of the current conversation |
+| Environment and discovery | `joined` (the member notice is written), `found` `{step → {st: due\|asked\|done\|failed, why}}` (`list`, `mcp:<svc>`, `skills`, `skill:<name>`), `services` `{name → description}`, `mcp` `{svc → listed tools}`, `skill_index`, `skills_more`, `missing` `{name → why}`, `failed`, `refresh` (the request being served), `allow` (a subagent's tools). The catalog is a pure function of these (`harness.catalog`), not a stored copy |
+| Conversation | `inbox` (messages accepted and not begun), `turn` `{job, seq, calls, inferences, stopped, end}` or none, `answered` (a one-shot Agent's), `closer`, `askers`, `heir` (§5.6a) |
+| Context | `events` `[{seq, kind, …, arch}]` (the recent window), `next_seq`, `summary`, `summary_through`, `archived_through`, `archive_head`, `compact_failed` |
+| Invocation | `work` `{id → {cid, turn, tool, service, req, status, …}}` (only live ones: a result leaves it and enters `events`), `next_work`, `plan`, `started`, `creds` `{service → credential reference}`, `withdrawn` |
+| Delegation | `children` `{id → {stage, task, prefix, write, allow, end, files, auth, registry, …}}` |
+| Unknown effects | `uncertain` `[{service, req, digest, call_id, reported, end, given, asked, decision, unrecorded}]`, `settled` (the last 64) |
 
-No field accumulates without bound: the transcript leaves state when archived and summarized
-(§5.4); `uncertain`, `catalog` and `skill_index` are bounded by the services and skills of the
-session; `inbox` holds unanswered messages only.
+Every outstanding call is an entry of `calls`, with its purpose and what it is about: no part keeps a
+second record of what it waits for. No field accumulates without bound: the transcript leaves the state
+when archived and summarized (§5.4); `services`, `mcp` and `skill_index` are bounded by the session's
+services and skills, `uncertain` by its limit.
 
-## 4. Base graph and refinement
+## 4. The control state
 
-The control is derived (`control = derived(phase)`), a projection, never an enumerated product of
-the subgraphs' components:
+`phase` is the conversation's, and the only control state:
 
 ```
-phase(x) = Closing       if x.closing is set
-           Working       if x.turn is set (a turn, or a refresh)
-           Initializing  if not InitReady(x)
-           Idle          otherwise
+STARTING → IDLE | CLOSING        IDLE → WORKING | STARTING (a refresh) | CLOSING
+WORKING  → IDLE | CLOSING        CLOSING → ENDED → (terminate)
 ```
 
-Base graph `R_base` (the SDK checks every commit's π-image against it, P-2):
+An activation runs the handlers of what it reads and the function of one phase, once or more: each
+commit is complete, and any Worker continues from it. `ctx.enter` ends the activation, so the next
+phase always begins with a fresh view.
 
-```
-Initializing → Idle | Closing        Idle → Working | Closing
-Working → Idle | Closing             Closing → (terminate)
-```
+**(as built)** "The Model is asked" and "Tools run" are not phases. Both are facts of `calls` and
+`work`, and a turn is in both at once (a background run, a call answered late). As phases they would
+only add commits.
 
-`InitReady = EnvReady ∧ WorkspaceReady ∧ ModelReady ∧ DiscoveryReady`: `member = sent` (EnvReady),
-`workspace ∈ tools` (WorkspaceReady), `model ∈ tools` (ModelReady), `fin(list) ∧ ∀ MCP service:
-fin(mcp:svc) ∧ (skills = "" ∨ fin(skills) ∧ ∀ skill: fin(skill:k))` (DiscoveryReady), from state
-alone (so the projection is a function of the state); the rules that start a turn or an inference
-also require the workspace end owned in the LocalView (`ready`). **Every Agent needs its
-Workspace, a subagent included** (corrected 2026-12-13; an earlier version made it optional): a
-subagent's arrives with its task (transferred in the same commit), which is taken while
-`Initializing`, so the child becomes ready only then. If every other part is ready and a message
-waits with no workspace given, initialization fails (`no workspace`) and every message is refused,
-as for a missing Model. A message may arrive in
-`Initializing`; it is queued and served after. A turn starts only in `Idle` (so never before
-`InitReady`), ends in `Idle`, and `Closing` is entered from any phase and never left.
+`STARTING → IDLE` needs `InitReady = EnvReady ∧ WorkspaceReady ∧ ModelReady ∧ DiscoveryReady`: the
+member notice written, `workspace` and `model` held, every step of `found` done or failed. **Every
+Agent needs its Workspace, a subagent included** (corrected 2026-12-13): a subagent's arrives with its
+task, which is accepted while `STARTING`. If everything else is ready and a message waits with no
+workspace given, initialization has failed (`no workspace`), as for a missing Model: the Agent is then
+`IDLE` with `failed` set, and refuses every message. A message may arrive in any phase; it is served
+only from `IDLE`. `CLOSING` is never left but for `ENDED`.
 
-## 5. Subgraphs
+What outlasts a turn is moved on in every phase (`tend`): discovery and compaction (not while closing),
+archiving, questions to withdraw, runs to stop, subagents, effects being settled, answers owed.
 
-Each states its entry, control, admitted events (handlers), transitions, exit, rest and failure
-policy. Every call uses the one caller construction (SEL3, `Caller`): `calls[key] = {via, key, req,
-purpose, …}`; the purpose names the subgraph a reply is for, and replies are matched by end and
+## 5. Its parts
+
+Each states its entry, admitted events (handlers), transitions, exit, rest and failure policy. Every call uses the one caller construction (SEL3, `Caller`): `calls[key] = {via, key, req,
+purpose, …}`; the purpose names the part a reply is for, and replies are matched by end and
 key, in any order (no FIFO assumption). Handlers consume observations; transitions perform channel
 operations (C9).
 
@@ -116,31 +110,31 @@ operations (C9).
 
 - **Entry:** creation. `env` is `{endpoint}` (given by `U` or delivered by a parent, SEL6), or
   `{pending}` until delivered.
-- **Handlers:** `Environment.take_env` (a delivered end); `model_found` / `provisioned` (purpose
-  `env.model`).
-- **Transitions:** `notify_member` (the member notice through `env`); `find_model`: lookup of the
-  Model service, or `prov` from the Model provider (`model_source`); nothing before the notice.
+- **Handlers:** a delivered end (on the channel `env` names, and on no other); the answers of purpose
+  `lookup` and `env.model`.
+- **Transitions:** the member notice through `env`, in a commit after the one that has the end; then the
+  lookup of the Model service, or `prov` from the Model provider (`model_source`); nothing before the notice.
 - **Exit:** `owns(env) ∧ member = sent ∧ owns(workspace) ∧ owns(model)`, then Discovery.
-- **Failure:** the Model refused (lookup `not_found`, `prov` refused) → `init_failed`; no
-  workspace in `tools` → `init_failed`. In `init_failed` every message is answered
+- **Failure:** the Model refused (lookup `not_found`, `prov` refused) → `failed`; no
+  workspace in `tools` → the same. Then every message is answered
   `refused(init_failed: <reason>)` and the Agent may only close. Arrival order of the ends is free.
 
 ### 5.2 Conversation (B5)
 
-- **Admitted (handlers):** `message {text}`, `task {text}` (also sets `once`), `stop`, `close`,
-  through the end the requester calls on (`Server` intake, keyed by end and key).
-  - `message` / `task`: `inbox` entry `ABSENT → queued`; while `closing`, answered
-    `refused(closed)`.
-  - `stop`: answered at once `ok {stopped: <whether a turn was running>}`; the turn, if any,
-    becomes `stopped`.
-  - `close`: answered when the Agent terminates (§5.8).
-- **Transitions:** `start_turn` (`Idle`, the oldest `queued` → `active`; the user event appended);
-  `answer_turn` (the turn's final text or its stop/limit/failure reason → reply, `active → ABSENT`,
-  the assistant event appended).
+- **Admitted (handlers):** `message {text}`, `task {text}` (also sets `once`), `refresh`, `stop`,
+  `close`, `resolve` and `unresolved` (§5.6a), through the end the requester calls on.
+  - `message` / `task` / `refresh`: queued; while closing, answered `refused(closed)`.
+  - `stop`: answered at once `ok {stopped: <whether something was running>}`; the turn, if any, is
+    stopped; a refresh under way is answered `refused(stopped)`, and what it began is finished first.
+  - `close`: answered last (§5.8); a second one is refused `closing`.
+- **Transitions:** `IDLE` takes the oldest of the inbox: the user event is appended and the turn begins.
+  `WORKING` answers it once it has its final text or its stop, limit or failure reason: the answer event
+  is appended and the reply sent, in one commit.
 - **Policy of a follow-up during work:** queued, served after the current turn, in arrival order.
   To change the current work the user sends `stop`, then the follow-up.
-- **Answer:** `ok {text, uncertain?}`; `uncertain` lists every call answered `uncertain` in the
-  turn (decision 1).
+- **Answer:** `ok {text, uncertain?}`; `uncertain` names every effect of unknown outcome not told yet
+  (decision 1). A one-shot Agent answers only when all it has sent is answered: its answer is its last
+  (§5.6a).
 
 ### 5.3 Discovery (B2, B4)
 
@@ -164,11 +158,10 @@ operations (C9).
   each Agent's initialization (`descs`): scoped ends are not in `R`. A description grants nothing (SEL8): the service checks scope and input on every call.
 - **Failure:** a refused `list` or `read` leaves that part out; Discovery still ends.
 - **Rediscovery** (added 2026-12-13): a `refresh` request (relayed by `U` like `stop`) is queued in
-  `inbox` and served between turns: rule `refresh` makes it the turn (`Working`) and clears
-  `boot`, `services`, `mcp`, `skill_index` (edges `done|failed → ABSENT`), so this subgraph's own
-  rules read the registry's listing, every MCP server's tools and the skills again; ends already
-  held stay. Rule `refreshed` answers `{services, tools, skills}` once `InitReady` holds again. No
-  inference runs during it.
+  `inbox` and served between turns: `IDLE → STARTING` with `found`, `services`, `mcp` and
+  `skill_index` cleared, so the registry's listing, every MCP server's tools and the skills are read
+  again; ends already held stay. It is answered `{services, tools, skills}` when `InitReady` holds
+  again. No inference runs during it.
 - **Skills, never silently ignored:** front matter is read for `skills_indexed` of them; the
   system instructions list as many as fit in `skills_chars` and say how many more there are;
   `skill__search {query}` lists installed names containing the query (a Workspace `list`, filtered)
@@ -225,26 +218,26 @@ operations (C9).
 
 ### 5.5 Reasoning (B1)
 
-- **Transition `infer`** (`Working`, not stopped, no invocation outstanding, no compaction
+- **Transition `think`** (`WORKING`, not stopped, no work of the turn outstanding, no compaction
   outstanding, the complete request within budget, fewer than `turn_inferences` steps this turn):
   one inference request (the
   Model's neutral protocol, `entelia_model.protocol`): `system` (instructions, the skill index's
   names and descriptions), `messages` (the summary, then the window's events as user, assistant
   calls and tool results), `tools` (the catalog). Purpose `reasoning.infer`.
-- **Handler `inferred`:** `ok` with calls → one invocation per call (`ABSENT → pending`), the
+- **Handler `inferred`:** `ok` with calls → one entry of `work` per call, the
   assistant call event appended; `ok` without calls → the turn's final text; `refused`, invalid,
   `max_tokens`, `refusal` → the turn ends with that reason. The Model is a `read` Tool: an
   inference is never `uncertain`.
 
 ### 5.6 Invocation (B4)
 
-- **Keyed machine** `invocations[id].status`: `ABSENT → pending → (lookup →) sent → done`;
-  `pending → declined | refused`.
+- **`work[id].status`:** `UNAPPROVED → READY → (UNAUTHORIZED →) SENT`, or `DELEGATED`, each only where
+  it applies. An entry exists until its result is in the transcript; there is no `done`.
 - **Transitions:**
-  - `send_calls`: up to `parallel_calls` pending invocations whose service end is held are sent at
-    once (purpose `tool.invoke`); one whose service is not held is looked up in `R` (purpose
-    `tool.lookup`); an MCP invocation without a credential for its resource first asks Auth
-    (`acquireCredential`, purpose `tool.credential`), keeps ι in `creds` (never the secret, H_cred).
+  - up to `parallel_calls` ready calls are sent, each whose service end is held (purpose
+    `tool.invoke`); an end not held is looked up in `R` (purpose `lookup`); a call of an MCP service
+    without a credential first asks Auth (`acquireCredential`, purpose `tool.credential`), which keeps ι
+    in `creds` (never the secret, H_cred).
   - `decline`: a call of the same effect as one answered `uncertain` in this conversation is not
     made: its result is `refused(uncertain_not_repeated)` (decision 1); past `turn_tool_calls`, the
     turn ends. The `uncertain` result itself is given to the Model with a note (`UNCERTAIN_NOTE`):
@@ -253,11 +246,11 @@ operations (C9).
     the user's answer are what stand between it and a second run.
   - `skill__load` and `agent__delegate` are the Agent's own: a Workspace `read` of
     `<skills>/<name>/SKILL.md` (purpose `skill.load`), or Delegation.
-- **Handler `tool_answered`:** the result recorded (`sent → done`), the tool-result event appended,
+- **Handler `invoked`:** the entry leaves `work`, the tool-result event is appended,
   truncated to `result_chars` (the full result is in the archive); `uncertain` also appended to
   `uncertain`.
-- **Exit:** every invocation of the round `done | declined | refused` → Reasoning.
-- **Late replies:** after Stop, replies are recorded (`done`) and nothing is invoked or inferred;
+- **Exit:** no work of the turn left → Reasoning.
+- **Late replies:** after Stop, replies are recorded (`late: true`) and nothing is invoked or inferred;
   an `uncertain` among them is reported in the stop's turn answer if still unanswered, else kept in
   `uncertain`.
 
@@ -265,8 +258,8 @@ operations (C9).
 `on_stop: {op, field}` (the Sandbox's `start`: `{op: cancel, field: run}`). When such a call is
 answered `ok` with `field`, the Agent keeps `{turn, service, req: {op, field: value}}` in `started`
 (the last 32). A Stop makes that call for every entry of its turn; a close makes it for every
-entry. The call is made as an invocation of its own (`stopping`, no Model call id). Its answer is
-recorded only and never given to the Model. A start answered after its turn was stopped is
+entry. The call has a purpose of its own (`tool.stop`) and is no entry of `work`. Its answer is never
+given to the Model. A start answered after its turn was stopped is
 stopped when the answer comes: a turn ends with calls outstanding only by a Stop. Runs of earlier
 turns are left to run by a later Stop (they were the Model's deliberate background work), and are
 stopped by the close. A cancel of a run already ended is a no-op.
@@ -275,19 +268,18 @@ stopped by the close. A cancel of a run already ended is a no-op.
 
 - *Per-tool approval.* `approve` (an initialization parameter, set by the operator in the
   definition's target `init`, not by a user's settings) names tools, exactly or as
-  `<service>__*`. A call of such a tool becomes `ABSENT → approve` instead of `pending`.
-  `ask_approval` asks the user through Interaction (`ui`, purpose `tool.approve`): "Allow
-  `<tool>` with `<input>`? Answer yes or no." The handler `approval` moves it `approve → pending`
-  on yes (then it is sent as any call), and `approve → ABSENT` otherwise, with the result
-  `refused(not_approved)`. A call waiting for approval belongs to its turn (`busy`). A Stop or a
-  close removes it with `refused(stopped)`, and the user's late answer is recorded only.
+  `<service>__*`. A call of such a tool begins `UNAPPROVED` instead of `READY`. The Agent asks the user through Interaction (`ui`, purpose `tool.approve`): "Allow
+  `<tool>` with `<input>`? Answer yes or no." On yes it is `READY`, and sent as any call; otherwise
+  its result is `refused(not_approved)`. It belongs to its turn. A Stop or a close ends it with
+  `refused(stopped)` and withdraws the question (`withdrawn`): a late answer changes nothing, and a
+  question nobody answered is no effect of unknown outcome.
   Without `ui` (a subagent) it is refused `not_approved: no one to ask`. The question is of kind
   `approve` and carries the tool and its input as fields (user-api.md §3, "Prompts"); a plan is of
   kind `plan`, a consent URL `authorize`. The Agent's code sets the kind (`harness.asking`): the
   Model's own question (`ui__ask`) is built from its text alone and is always a `question`.
 - *Approved multi-step plans.* When `approve` is set, the catalog has the Agent's own
   `plan__propose {steps: [{tool, why}]}` (at most 20 steps). It is asked as one question listing
-  the steps. On yes, `plan_ok = {turn, tools}`, and for the rest of that turn the tools it names
+  the steps. On yes, `plan = {turn, tools}`, and for the rest of that turn the tools it names
   need no approval; a tool outside the plan is still asked. The Model's result is
   `{approved: true}`, or `{approved: false, answer}` with the user's words. A plan holds for its
   turn only.
@@ -296,22 +288,37 @@ stopped by the close. A cancel of a run already ended is a no-op.
 - The approval is the user's decision, recorded with the conversation (the question and the
   answer are Interaction's records). It is not an authentication of the user beyond the session's.
 
-### 5.6a Resolution of an uncertain effect (external-effects.md X4, C-a, C-c)
+### 5.6a Effects of unknown outcome (external-effects.md X4, C-a, C-c)
 
-`resolve {call_id, disposition, evidence, note, by, under}` on the user's end, for an effect in
-`uncertain`. `resolutions[call_id]`: `ABSENT → asked → checking → decided → recording → acked`, or from
-`asked` or `checking` back to `ABSENT` with a refusal.
-- `checking`: the Tool is asked (`check_effect`) whether the evidence allows it.
-- `decided`: **the decision**, committed with its answer, its `resolution_id` (from the `resolve`
-  call's own identity, so the same on every retry) and a statement in the transcript.
-- `recording`: the outbox to the Tool's ledger (`record_resolution`). It is answered once the ledger
-  has it; a Tool Worker that died in between serves the same call again.
-- `acked`: only now does the effect leave `uncertain`, and the same call may be made again, as a new one.
-  A Tool that refuses the record leaves it `refused`, and the call blocked. Either way the state no longer keeps
-  its `evidence` and `note`: the transcript and the ledger have them. The last 64 `acked` are kept.
+**Settling one.** `resolve {call_id, disposition, evidence, note, by, under}`, for an effect in
+`uncertain`:
+1. `asked`: the Tool is asked (`check_effect`) whether the evidence allows it. If not, the request is
+   refused and nothing changes.
+2. `decision`: **the commit that answers is the decision**, with its `resolution_id` (from the `resolve`
+   call's own identity, so the same on every retry) and a statement in the transcript.
+3. The Tool's ledger is told (`record_resolution`), again by whoever comes next, until it answers.
+4. Only then does the effect leave `uncertain`, and the same call may be made again, as a new one. A
+   ledger that refuses the record leaves it there with the reason (`unrecorded`), and the call blocked.
+   Its `evidence` and `note` then leave the state: the transcript has them.
 
-A resolution the ledger has from a history that a restore removed is adopted, and the request
-refused `already_resolved`. The Agent ends only once no resolution is under way.
+A resolution the ledger has from a history that a restore removed is adopted, and the request refused
+`already_resolved`. The Agent ends only once no resolution is under way. One effect is looked at for one
+request at a time; another waits.
+
+**Handing over what is left (2026-12-18).** An Agent that ends knows things nobody else does: which of
+its effects are unknown. It may not end with one untold, and whoever is told must be able to settle it.
+- Before its last answer it asks each Tool concerned for a **resolver**: a new channel through which its
+  holder can only check and settle the calls named (programs.md §7). It is no right to call the Tool.
+- The last answer (to `task` for a one-shot Agent, else to `close`) is `ok {…, uncertain?, resolvers?,
+  more?}`: `uncertain` `[{tool, call_id, digest, req?}]`, `resolvers` `[{ep, calls}]`, the ends
+  transferred in the same commit, and `more`, how many did not fit. An answer keeps room for them
+  (a quarter of `bounds.answer()`); every effect is at least named, and its request left out first.
+- **One executor gets them: whoever got that answer** (`heir`). It asks for the rest with `unresolved`,
+  and gets it in the same form. Anyone else is refused `not_yours`. The Agent ends when `more` is gone.
+- If the heir gives its end back first, or a Tool refuses to give a resolver, what is left stays
+  unresolved in the Tool's ledger and is the operator's to settle (`entelia-effects`). Nothing is lost:
+  the Agent's copy is not the record.
+- A resolver that came from a subagent is passed on as it is. No channel is given to two executors.
 
 ### 5.7 Delegation (B5)
 
@@ -322,7 +329,8 @@ refused `already_resolved`. The Agent ends only once no resolution is under way.
   parent's workspace to `prefix` (`r`, or `rw` with `write`) for the child; then one commit: `dup`
   across `env` an end to `R` delivered as the child's environment (C6.1, `env` through the handover
   end), the narrowed workspace end transferred, and `task {text, tools: {workspace}, descs, allow}`.
-  The child's answer is the tool result. **(as built)** when the parent holds Auth, a step between
+  The child's answer is the tool result; the unknown effects in it, and their resolvers, become the
+  parent's own (§5.6a), and the Model is shown the names only. **(as built)** when the parent holds Auth, a step between
   narrowing and start asks it to `derive` (purpose `dlg.derive`) a new end bound to the same
   principal, transferred with the workspace as the child's `auth` (never the parent's own end): the
   child's MCP calls get credentials by reference as the parent's do. The child has no archive
@@ -376,32 +384,37 @@ refused `already_resolved`. The Agent ends only once no resolution is under way.
     - its Auth end is restricted as above;
     - after the child ends, `R_c` is gone and no channel is left with both ends at one executor;
     - the session checkers (SEL19, SEL-21, member records) pass in a deployment.
-- **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing →
-  the tool result, and the child (already made) is told to `close`. Stop: running subagents get
+- **`children[id].stage`**, only forward: `PROVISION → NARROW → DERIVE → START → RUN → (REST →) RETURN`.
+  It outlasts its turn. `REST`: it has more unknown effects to name than its answer held.
+- **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing or
+  derivation → the tool result, and the child (already made) is told to `close`. What was made for a
+  child that gets no task (the narrowed workspace, the derived Auth end) goes back to the service that
+  made it. Stop: running subagents get
   `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are
   the parent's and the parent closes it (only when nothing is unread on either, so a call the child
   never read is read back and dropped first).
 
 ### 5.8 Ending (B5)
 
-- **Entry:** `close` admitted, or `once` and the first turn answered.
-- **Control (as built):** `closing: stopping → draining → ended`.
-  - `stopping`: the turn stopped (answered `closed`); queued messages answered `refused(closed)`;
-    running subagents told to close.
-  - `draining`: waits until no call is outstanding, no answer queued, no invocation or subagent
-    left and every event archived; archive writes still go.
-  - one commit: the `close` answered, the `leave` notice written through `env` (SEL5.4; R removes
-    the member record when it reads it, (m2)), and **every end returned to the owner of its dual**
-    (`xfer e e`, Core C6.5's leaf-child ending): the Agent owns nothing → `ended`.
-  - `term`, which needs an activation's first commit from a closed view (worker.md §7): the SDK
-    drops it from the returning activation, and the next activation commits it.
+- **Entry:** `close` admitted, or a one-shot Agent's answer sent.
+- **In `CLOSING`** (as built):
+  - a `close` stops the turn (answered `closed`), stops everything still started, and tells subagents to
+    close; queued messages are refused `closed`;
+  - it waits until no call is outstanding, no answer owed, no work, subagent or resolution is left,
+    every event is archived, and the resolvers for what is unknown are here;
+  - then the `close` is answered (§5.6a), and once the heir has everything, in one commit: the `leave`
+    notice through `env` (SEL5.4; R removes the member record when it reads it, (m2)), and **every end
+    returned to the owner of its dual** (`xfer e e`, Core C6.5's leaf-child ending): the Agent owns
+    nothing → `ENDED`.
+- **In `ENDED`:** `term`, which needs an activation's first commit from a closed view (worker.md §7).
   **(as built)** the approved text returned every end to `U` and used an answered `leave` call. `term`
   cannot follow the returns in one activation, and an end can only be closed by the owner of both:
   returning each end to its own peer is the Formal ending, and leaves nothing for `U` to hold.
+
 - **`U`'s side:** the close answer records the conversation `closed`; when the Agent's end of the
   spawn channel comes back, `U` owns both ends and closes the channel (`reclaim`).
-- **The services' side** (`Returned`, `entelia_std.fragments`): a registry, provider or Tool
-  service that gets its peer end back owns both ends; its own rule closes that channel once both
+- **The services' side** (`entelia_std.keyed.Service`): a registry, provider or Tool
+  service that gets its peer end back owns both ends; it closes that channel once both
   queues are empty and nothing live names either end (no accepted request, outstanding call,
   queued answer or table entry, no `intent`). **It removes nothing** (corrected 2026-12-13): a
   Tool's record entries stay (SEL4 T0: no entry is removed), as do Workspace scopes and Auth
@@ -413,41 +426,40 @@ refused `already_resolved`. The Agent ends only once no resolution is under way.
 | Observation | Policy |
 |---|---|
 | no reply yet | not a failure; no timeout from the Worker's clock |
-| `refused` | per subgraph above; a tool's refusal is a tool result the Model sees |
+| `refused` | per part above; a tool's refusal is a tool result the Model sees |
 | `uncertain` (a nonrepeatable Tool) | reported, recorded in `uncertain`, never repeated automatically |
 | invalid message | counted (`strays`), changes nothing else |
 | a reply to no outstanding call | counted (`strays`) |
 | Worker failure, revoke, restore | not an Agent transition; any Worker continues from committed state |
 
-## 6. Invariants (declared, `@invariant(reads=…)`, checked at every commit)
+## 6. Invariants (`Agent.check(before, after)`, at every commit)
 
-Each reads internal fields only, so the type still ships an initialization descriptor.
+A commit that breaks one is not sent: the activation ends, and the committed state stays.
 
-1. `one_turn`: `turn` set ⇔ exactly one `inbox` entry `active`, and it is the turn's message.
-2. `calls_by_purpose`: every outstanding call has a purpose of this document; at most one
-   `reasoning.infer` and one `ctx.summarize`; an invocation is `sent` ⇔ a `tool.invoke` call for it
-   is outstanding.
-3. `no_inference_before_discovery`: a `reasoning.infer` call ⇒ the registry's listing is done.
-4. `nothing_new_after_stop`: a stopped turn has no `pending` or `cred` invocation.
-5. `archived_before_discarded`: `summary_through ≤ archived_through`, and every event in the
-   window is after `summary_through`.
-6. `rounds_whole`: every tool result in the window has its call in the window.
-7. `closing_is_final`: past `stopping`, no message is queued.
+1. A turn exists exactly in `WORKING`.
+2. `CLOSING` and `ENDED` are not left for another phase.
+3. At most one inference and one summary are outstanding.
+4. No inference begins before discovery is done.
+5. Work is `SENT` exactly when a `tool.invoke` call for it is outstanding.
+6. A stopped turn has only work that is sent or delegated: nothing new begins.
+7. `summary_through ≤ archived_through`, and every event in the window is after `summary_through`:
+   nothing is discarded that is not archived and summarized.
+8. Every tool result in the window has its call in the window.
+9. An effect of unknown outcome leaves `uncertain` only as settled.
 
-By construction (not a declared invariant, since it reads the `limits` parameter): the window is
-compacted past `context_chars`, no inference request exceeds the request budget, and the bounds of
-§5.4 hold; `test_agent.py` measures the complete committed state over 200 turns.
-Keyed machines (`inbox`, `invocations`, `subagents`, `boot`, `events`) have every rule's edges
-declared and checked; the base graph is checked as a projection at every rule (P-2).
+The SDK checks the rest from the declared control field and the calls (P-2). By construction, since it
+reads the `limits` parameter: the window is compacted past `context_chars`, no inference request exceeds
+the request budget, and the bounds of §5.4 hold. `test_agent.py` measures the complete committed state
+over 200 turns.
 
 ## 7. Purity, observation, authority
 
-- The Agent declares no input rule (Pu1); every external interaction is a call (Pu2).
+- The Agent declares no external input (Pu1); every external interaction is a call (Pu2).
 - Transitions depend only on committed state and the Agent's LocalView (ends owned, messages
   read); a reply is matched by end and key.
 - Ends: the Agent obtains ends only by its creation, delivery, lookup answers, provisioning
-  answers and narrowing answers; it gives ends only to its children (Delegation) and to `U` at
-  its end. It never forwards a tool end it did not obtain for that purpose.
+  answers, narrowing answers and resolvers; it gives ends only to its children (Delegation), resolvers to
+  its heir, and every other end back to the owner of its dual at its end. It never forwards a tool end it did not obtain for that purpose.
 
 ## 8. `U` (the User executor) changes (B5)
 
@@ -467,6 +479,7 @@ refuses everything new (`ended`). The User API carries these as ordinary request
 | Test | Shows |
 |---|---|
 | `tests/test_agent.py` (program alone: real SDK commits, `check` on every one) | the member notice first; discovery from descriptions, MCP listing and skills' front matter; no inference before readiness; parallel calls answered in any order; MCP credentials by reference; follow-ups queued; Stop with a call outstanding (late reply recorded); uncertain effects declined and reported; the turn budget; compaction archive-before-discard, its own commits; a refused archive keeps events; Close draining, returning every end (`xfer e e`), `term` only at a fresh activation; one-shot tasks; a missing Model; a subagent's narrowed workspace and derived Auth end, and its channel closed; skills loaded on demand; one whole conversation identical when the Worker is replaced after every commit and when every commit is built twice |
+| `tests/test_agent_effects.py` (program alone) | the last answer names every unknown effect and gives the right to settle it; what does not fit is asked for, by the heir only; a subagent's become the parent's and are settled through its channel; ends made for a child that never starts go back; the environment's handover; a stop during a refresh |
 | `tests/test_conversations.py` (a deployment, the User API) | one Agent across turns with its context; Stop during a held inference; Close: the Agent ends, U closes the channel, every returned channel closed by its holder; the transcript archive; `end`; a subagent from the session's own provider with a narrowed workspace and a derived Auth end, its MCP call credentialed |
 | `tests/test_e2e.py`, `test_agent_recovery.py`, `test_packages.py`, `test_third_party.py` | the earlier guarantees on the new Agent: every service, Worker loss at each boundary, nonrepeatable runs, restores, third-party tools discovered from their package's description |
 | `tests/test_real_model.py` (opt-in) | `openai/gpt-oss-20b` through OpenRouter (`openai-compatible` driver): it uses `sandbox__run` and `workspace__read` from the discovered catalog and keeps the conversation; the Agent is unchanged from the scripted runs |

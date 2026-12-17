@@ -225,8 +225,10 @@ repeats it, and does not make the same call again, until a person says what beca
   (`result_too_large`) still has its uncertain calls in the list below.
 - `GET …/effects`:
   - `unresolved`: `[{call_id, conversation, tool, req, resolvable}]`, as of `U`'s last read, the last
-    256. `req` is the request, shortened, its numbers as they were sent, or `null` if there was no room for it. `resolvable: false`: its Agent has ended (a one-shot `task`, or a
-    closed conversation) and no request can settle it here.
+    256. `req` is the request, shortened, its numbers as they were sent, or `null` if there was no room for it. An Agent that ends gives the session the right to settle what it
+    leaves (agent.md §5.6a), so the effects of a `task` or a closed conversation can still be settled.
+    `resolvable: false`: there is no such right (the tool gave none), and only the operator can settle it
+    (`entelia-effects`).
   - `effects_abandoned`: `[{call_id, op, intent, effect}]`, or `null` if this gateway cannot tell.
     After a restore, what the session's removed history had done outside. `intent` is `rolled_back`
     (abandoned) or `unknown`; `effect` is `finished`, `failed`, `running`, `unknown` or `none`. It
@@ -244,7 +246,7 @@ repeats it, and does not make the same call again, until a person says what beca
 | `refused("contradicted")` | the service itself says otherwise |
 | `refused("already_resolved")` | it has a resolution; the first stands |
 | `refused("unknown_effect")` | no such unresolved effect (never, or settled before the conversation's last 64) |
-| `refused("closed")` | its conversation has ended |
+| `refused("closed")` | its conversation is ending; ask again once it has ended |
 | `refused("no_service")` | the conversation no longer holds the tool |
 | `refused("unknown_call")` | the tool's ledger has no such call made by this conversation |
 | `refused("bad_request")` | malformed |
