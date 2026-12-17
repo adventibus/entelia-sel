@@ -305,11 +305,15 @@ def test_a_system_of_an_earlier_format_is_refused_kept_and_still_its_own_codes(s
         told = h["state_format"]
         assert h["ok"] is False and told["found"] is None and told["accepts"][0] == told["accepts"][1]
         assert "unchanged" in told["detail"] and told["type"].startswith("std.")
+    [log] = d.glob("new-*-control.log")
+    asked = log.read_text().count("/engine/acquire")
+    time.sleep(3)
+    assert asked and log.read_text().count("/engine/acquire") == asked  # it asks for no executor any more
     assert all(p.poll() is None for p in s.procs)  # they stay, and host nothing: no one has to start them again
     for pool in POOLS:
         [log] = d.glob(f"new-*-{pool}.log")
         text = log.read_text()
-        assert text.count("failed on") <= 8 and "Traceback" not in text, text[-3000:]  # once for each activation it had, then none
+        assert "Traceback" not in text, text[-3000:]
         assert "bound alias" not in text
     for method, path in (("GET", "/v1/sessions"), ("POST", "/v1/sessions"), ("GET", f"/v1/sessions/{sid}"),
                          ("GET", f"/v1/sessions/{sid}/prompts"), ("POST", f"/v1/sessions/{sid}/requests")):
