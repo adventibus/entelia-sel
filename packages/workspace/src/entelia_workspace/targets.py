@@ -36,6 +36,8 @@ import json
 import threading
 from typing import Any
 
+from . import parts
+
 DRIVERS = {
     "filesystem": "entelia_workspace.storage:LocalStorage",
     "s3": "entelia_workspace.s3:S3Storage",
@@ -46,11 +48,12 @@ _adapters: dict[tuple, Any] = {}
 _proven: set[tuple] = set()
 
 MARKER = ".entelia-resource"
+HIDDEN = ("/" + MARKER, parts.STAGE)  # the deployment's own, never a user's path
 
 
 def hidden(path: str) -> bool:
-    """The identity entry, or below it: never a user's path."""
-    return path == "/" + MARKER or path.startswith("/" + MARKER + "/")
+    """The identity entry, what is being written in parts, or below them: never a user's path."""
+    return any(path == h or path.startswith(h + "/") for h in HIDDEN)
 
 
 def identity(adapter: Any, resource: str) -> str | None:
@@ -96,4 +99,5 @@ def resolve(driver: str, resource: str, cfg: dict[str, Any]) -> Any:
                                f"{'unstamped' if found is None else repr(found)}")
         with _lock:
             _proven.add((key, resource))
+        parts.keep_swept((driver, resource, key[2]), adapter, resource, cfg)
     return adapter

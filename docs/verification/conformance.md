@@ -58,6 +58,7 @@ A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functio
 | SEL11 W1, SEL-6 | narrowing only | enforced | `workspace/W1` |
 | SEL11 W2 | a committed result only for an operation within the end's scope; a refusal tells nothing of what is outside | enforced | `workspace/W2`, `workspace/W2/told`; `confinement` (a session's scopes under its principal's prefix) |
 | SEL11 W3, SEL-8 | a credential of exactly the end's scope | enforced | `workspace/W3` |
+| programs.md §10.1 [I] | a file said to be written in parts had all of them, with the announced size and `sha256` | enforced | `workspace/parts/kept`, `workspace/parts/whole`; kills at every storage call: `test_file_parts.py` |
 | SEL-6, SEL-8 (actual effects) | operations and credentials within scope in the outside world | external hypothesis | $H_{\mathrm{scope}}$, $H_W$, $H_K$, $H_S$: backends |
 | SEL12 | the Sandbox is bound once, to an end it was given, with an identity of its own; a command runs only with the credential its attachment was answered, in a directory within it | enforced | `sandbox/bound`, `credential`, `attached` |
 | SEL12 (actual attachment) | the runtime honours the credential | external hypothesis | $H_K$, $H_S$; $H_{\mathrm{NR}}$ (§2) |
@@ -83,8 +84,8 @@ relation, and uses nothing else of the implementation.
 
 - **Each rule fails on what it forbids.** `tests/test_contract_mutations.py` takes a history that a real
   deployment committed (`tests/histories`), makes one forbidden change, asserts that the history
-  changed and that exactly the named rule reports it: 105 mutations, at least one for each of the
-  67 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
+  changed and that exactly the named rule reports it: 109 mutations, at least one for each of the
+  69 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
   case names both.
 - **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
   full suite (70 histories, 14,435 commits):

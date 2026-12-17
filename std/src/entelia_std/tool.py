@@ -18,6 +18,12 @@ serves those).
 - every class but ``read``: before it is invoked, the call is reserved in the pool's effect ledger
   (``effects``; docs/spec/proposals/external-effects.md), which no restore takes back. A call
   reserved before is invoked again only as its class allows (C-f);
+- an operation named in ``READS`` changes nothing outside, though the Tool's class is another one (a
+  Workspace's ``read``). It is invoked and recorded as its class says, and **not** in the ledger:
+  there is no effect a restore could leave behind. The class stays one per Tool: SEL4, "A service whose
+  operations differ in class takes the most demanding one … per-request classes are not required". An
+  invocation without an external effect meets the hypothesis of every class; the ledger is no part
+  of SEL4. Not for a ``nonrepeatable`` Tool, whose every result needs an intent (T2);
 - ``nonrepeatable``: the intent is recorded by a transition (never at intake, which shares the
   transition's commit), with the identity ``x`` of the right it is committed under. H_NR, on this
   Worker:
@@ -206,12 +212,14 @@ def ReturnedEnds(kept: tuple[str, ...] = ()) -> type:  # noqa: N802 — made per
 
 
 
-def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ()) -> type:  # noqa: N802
+def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = (), reads: tuple[str, ...] = ()) -> type:  # noqa: N802
     """The Tool fragment for a program of effect class ``effect`` whose operations are ``ops``
     (op → ``invoke`` | ``local``). The program implements ``invoke(state, call)`` → ``out`` for
     its ``invoke`` operations."""
     if effect not in (*CLASSES, CONFIGURED, None) or not set(ops.values()) <= {"invoke", "local"}:
         raise TypeError(f"Tool: EFFECT one of {CLASSES}, {CONFIGURED!r} (or None); OPS values invoke or local")
+    if reads and (effect in ("nonrepeatable", CONFIGURED, None) or not all(ops.get(op) == "invoke" for op in reads)):
+        raise TypeError("Tool: READS names ``invoke`` operations of a Tool that is never nonrepeatable")
     known = dict(ops)
 
     def class_of(g: Any) -> str | None:
@@ -221,6 +229,17 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
     def open_intent(g: Any) -> dict | None:
         """The oldest intent of an invocation (a ``local`` operation's is its program's)."""
         return next((e for e in g.state.record if e["st"] == "intent" and known.get(e["req"]["op"]) == "invoke"), None)
+
+    def servable(g: Any) -> dict:
+        """The oldest call to invoke. Only while the ledger cannot be used do the ``READS``, which do not
+        need it, pass the calls that wait for it."""
+        oldest, free = first(g, "ready"), first(g, "ready", reads)
+        if free is not None and free is not oldest:
+            try:
+                effects.ledger().usable(g.state.ledger_id, g.state.ledger_seq)
+            except effects.Unusable:
+                return free
+        return oldest
 
     invoking = effect is not None and effect != "nonrepeatable"  # invoke_now may apply
     nonrepeatable = effect in ("nonrepeatable", CONFIGURED)  # intend may apply
@@ -324,12 +343,13 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                 for this class), recorded done and answered. A ``deduplicated`` call reserved before
                 and past its ``dedup_ttl_ms`` is not sent again: it becomes an intent of no right,
                 which the next commit answers ``uncertain`` (T3)."""
-                job = first(tx, "ready")
+                job = servable(tx)
+                pure = class_of(tx) == "read" or job["req"]["op"] in reads
                 getattr(self, "reachable", lambda s, j: None)(tx.state, job)
                 tx.state.work.remove(job)
                 key, call, commit = [type(self).__name__, job["via"], job["key"]], None, list(runtime.current_commit())
                 try:
-                    if class_of(tx) == "read":
+                    if pure:
                         out = self.invoke(tx.state, job)
                     else:
                         with effects.reported():
@@ -352,7 +372,7 @@ def Tool(effect: str | None, ops: dict[str, str], prepare: tuple[str, ...] = ())
                     if call is not None:
                         call.told("done", commit)
                 runtime.succeeded(key)
-                out = bounds.fit(out, self.answer_bytes(job["req"]), ran=class_of(tx) != "read")
+                out = bounds.fit(out, self.answer_bytes(job["req"]), ran=not pure)
                 done(tx, call_of(job), out, **({"call_id": call.call_id} if call is not None else {}))
 
         if nonrepeatable:
@@ -429,6 +449,7 @@ class ToolService(Standard):
     EFFECT: str = "nonrepeatable"  # a Tool that does not say is taken as the most demanding
     OPS: dict[str, str] = {}
     PREPARE: tuple[str, ...] = ()
+    READS: tuple[str, ...] = ()  # ``invoke`` operations that change nothing outside: not in the ledger
     KEPT: tuple[str, ...] = ()  # further lists whose entries may name a closed caller's end (kept as they are)
     BINDINGS: tuple[str, ...] = ()  # lists of [end, …] bindings, forgotten once their channel is closed
     uses_env = False
@@ -461,7 +482,7 @@ class ToolService(Standard):
 
     def __init_subclass__(cls, **kw: Any) -> None:
         if "fragments" not in cls.__dict__:
-            tool = Tool(cls.EFFECT, cls.OPS, cls.PREPARE)
+            tool = Tool(cls.EFFECT, cls.OPS, cls.PREPARE, cls.READS)
             cls.fragments = (Server({*cls.OPS, *(EFFECT_OPS if tool.reserves else ())}), OWN, tool,
                              ReturnedEnds(cls.KEPT),
                              *((Forgets(cls.BINDINGS),) if cls.BINDINGS else ()), Invalid)

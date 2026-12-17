@@ -295,8 +295,9 @@ REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"),
 STARTS = ("task", "open")  # the requests that make an Agent
 RELAYED = ("message", "stop", "close", "refresh", "resolve")  # calls to an open conversation's Agent
 AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
-FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
-FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive", "offset", "length")
+# ``file``: the session's own Workspace scope; ``write_…``: a file in parts (programs.md §10.1)
+FILE_ACTIONS = ("read", "write", "list", "stat", "delete", "write_part", "write_end", "write_status", "write_cancel")
+FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive", "offset", "length", "upload", "size", "sha256")
 
 
 def file_request(value: dict) -> dict | None:

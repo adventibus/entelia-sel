@@ -130,7 +130,7 @@ write-back (C3 lifecycle, open).
 
 | Package | Interface (`kind`) | Local implementation | Resources in the Worker's configuration |
 |---|---|---|---|
-| `entelia/workspace` | `StorageBackend`, selected by the executor's `driver` and `resource` (above): read, write (`exclusive`: create once), list, stat, delete, each within a scope prefix, refusing a physical target outside it | `LocalStorage` (`filesystem`), `S3Storage` (`s3`, extra `[s3]`) | `storage`, `s3`, `storage_drivers` |
+| `entelia/workspace` | `StorageBackend`, selected by the executor's `driver` and `resource` (above): read, write (`exclusive`: create once), list, stat, delete, each within a scope prefix, refusing a physical target outside it; and what files in parts (§10.1) are built on: `read_version`, `place`, `tree`, `remove` | `LocalStorage` (`filesystem`), `S3Storage` (`s3`, extra `[s3]`) | `storage`, `s3`, `storage_drivers` |
 | `entelia/sandbox` | `SandboxBackend` (`sandbox`): run over an attachment `{driver, resource, prefix, mode}` | `LocalRuntime` (no isolation), `BwrapRuntime` (H_S), `ContainerRuntime` (docker: no network, read-only root, no capabilities, unprivileged user) | `storage`, `s3` (the same bindings), `sandbox_image`, `sandbox_container_cli`, `sandbox_copy_max_bytes` |
 | `entelia/mcp` | `McpClient` (`mcp`): one session, initialize first | `StdioClient` (minimal environment) | `mcp_servers: {name: {command, env}}` |
 | `entelia/model` | `ModelBackend`: the inference contract (`entelia_model.protocol`), selected by the executor's `target` (above) | `ScriptedBackend` (scripts from `model_scripts`), `ClaudeBackend`, `ChatCompletions` (OpenAI-compatible) | `model_drivers`, `model_services`, `model_endpoints` |
@@ -191,7 +191,7 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"phase": "done"\|"failed", "failed", "steps": {id: status}, "ep", "left"}` once ended; `ep` and `left` are transferred back | SEL18 |
 | | `status` | — | `{"phase", "steps", "failed"}` | — |
 | Model | `infer` | `transcript` | the next action | SEL16 |
-| Workspace | `read`, `list`, `stat`, `write` (with `exclusive: true`: created once, the same text again ok, other text `refused(exists)`), `delete`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{"kind", "size"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
+| Workspace | `read`, `list`, `stat`, `write` (with `exclusive: true`: created once, the same text again ok, other text `refused(exists)`), `delete`; `write_part`, `write_end`, `write_status`, `write_cancel` (§10.1); `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text", "version"}`, `{"names"}`, `{"kind", "size"?, "version"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (the server's configured class) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
@@ -279,11 +279,23 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
 | Tool | `EFFECT` | `local` ops |
 |---|---|---|
 | Model, acme echo | read | — |
-| Workspace | idempotent (writes, deletes; reads take the same class) | `narrow`, `derive` |
+| Workspace | idempotent (writes, deletes, parts; `READS` below) | `narrow`, `derive` |
 | Auth | idempotent | `session`, `derive` |
 | MCP | `configured`: the executor's `effect` (initialization parameter, default `nonrepeatable`; the definition's `mcp_effect`); `list` takes the same class | — |
 | Sandbox | nonrepeatable | `bind`, `status` |
 | User Interaction | nonrepeatable (vacuous: it invokes nothing) | `ask` |
+
+**Reads of a Tool whose class is another one (`READS`).** Formal gives a Tool one class: "A Tool has one
+effect class … A service whose operations differ in class takes the most demanding one … This costs commits, not
+a guarantee; per-request classes are not required" (SEL4). So the Workspace stays `idempotent`, for every
+operation. `READS` names those of its operations that change nothing outside: `read`, `list`, `stat`,
+`write_status`. They are invoked, recorded and answered exactly as the class says. Only the effect ledger
+(§5.1) leaves them out. The ledger is not in SEL4: it is how this implementation keeps the hypotheses
+$H_{\mathcal F_T}$ and $H_{\mathrm{NR}}$ for effects across a restore. An invocation with no external
+effect meets "repeating an invocation gives the same effect as once" without it. `READS` is refused, when the
+class is made, for a Tool that is or can be configured `nonrepeatable`: there T2 asks an intent before every
+result. So the Sandbox's `poll` and an MCP server's `list` keep their Tool's class; Auth's
+`acquireCredential` mints something and is no read.
 
 - **read / idempotent:** invoked in the commit that reads the call; `done` and the reply in that
   commit.
@@ -359,8 +371,11 @@ host. Exactly-once execution and external rollback are not claimed.
   stays, so a restored state that comes to the call again does not make it. An `uncertain` entry stays, resolved or not.
   While the ledger cannot be used an intent stays open, so its channel is not closed and nothing is
   released unanswered.
-- **Cost.** Reads of the Workspace and polls of the Sandbox take their Tool's one class, so they are
-  recorded too: several synced writes for each.
+- **Cost.** Several synced writes for each recorded invocation. Polls of the Sandbox take their Tool's one
+  class, so they are recorded too. `READS` (§5) are not.
+- **Reading goes on without the ledger.** While it cannot be used, or is fenced, a `READS` call is served, also
+  before older calls of the same executor that wait for the ledger. With a usable ledger the order is the
+  order of the calls.
 
 **Settings.** The first two must be in the configuration of every Worker that hosts a Tool of a class other than `read`:
 
@@ -491,6 +506,53 @@ committed by `U` under BoundAuthorized (§7.2).
   and nothing a command writes there is written back; a scope inside it is `not_attachable`. The
   Agent reads skills and transcripts through the Workspace. A script bundled in a skill's directory
   therefore has to be copied elsewhere in the workspace before a command can run it.
+- **Versions:** `read` and `stat` of a file carry its `version`, an opaque text: another one means the file was
+  replaced or changed. On S3 it is the object's ETag (the same bytes written again can keep it); on a filesystem it
+  is made of the inode, the times and the size. A ranged `read` takes the bytes, the size and the version from
+  one open file, or one answer of S3.
+
+### 10.1 Files in parts [I]
+
+A file larger than one request is written by an **upload**: `path`, an id of the client's own (`upload`),
+and the whole file's `size` and `sha256`. Every call carries the four; with the end's scope they are the
+upload's identity, so uploads never mix, also to one path.
+
+| Operation | Does | Class |
+|---|---|---|
+| `write_part {offset, data}` | keeps a part (at most 720 KiB); parts come in order without gaps, and the same part again is ok | idempotent: an immutable file named by its offset and length |
+| `write_end {exclusive?}` | checks that the parts are the `size` bytes with that `sha256`, and puts the file at its path | idempotent, as `write` |
+| `write_status` | `{next, ended, part_bytes, max_bytes}` | changes nothing (`READS`) |
+| `write_cancel` | forgets the parts | idempotent |
+
+- **Staged in the storage** at `/.entelia/uploads/<scope>/<upload>/<offset>-<length>` of the resource, the same on
+  every backend: so any Worker continues an upload, and no state holds it. On S3 each part is an object, not a
+  part of a multipart upload: S3's own parts are at least 5 MiB, more than a request carries.
+- **No user's:** no operation reaches that place, whatever its scope (`out_of_scope`), `list` does not name it, and a
+  Sandbox gets nothing below a `.entelia` directory (above).
+- **Whole or not at all.** `write_end` streams the parts into one file beside them (into one object's PUT on S3),
+  and publishes it in one atomic step after the last byte was checked: a rename, or a link if `exclusive`; on
+  S3 the PUT itself, with `If-None-Match` if `exclusive`. Then it writes `ended`, with its answer, and removes
+  the parts. Killed before the step, the old file is there; after it, the new one. The same call again
+  finishes what was left, and once `ended` is there, changes nothing. Killed between the step and `ended`, it
+  publishes the same bytes once more, as a repeated `write` does.
+- **Refused, with nothing changed:** `wrong_order` and `missing_part` (both say where the next part starts),
+  `beyond_size`, `conflict` (other bytes for a part kept), `wrong_sha256` (the parts are removed: the client
+  starts again), `exists`, `ended`, `too_large`, `too_many_uploads`, `quota`.
+- **The scope** is checked on every call, and the path opened without following a link, as for a `write`.
+- **Bounds:**
+
+| Setting of the Worker | Default | Bounds |
+|---|---|---|
+| `max_file_bytes` | 256 MiB | one file. On S3 at most 5 GiB, the limit of one PUT |
+| `upload_bytes` | twice `max_file_bytes` | everything staged in one scope |
+| `upload_ttl_s` | 24 h | an upload with no new part for so long is removed, and an ended one's answer |
+
+  At most 16 uploads are under way in one scope, and the answers of the last 32 ended ones are kept. Every Worker
+  that has served a storage sweeps it, with a thread of its own, also when no call comes. With no such
+  Worker running, nothing is removed until one serves the storage again.
+- **The cost in the journal.** A part is in its request, in the call and in the states around them, each in base64: in the
+  retained journal, as the administrator reads it, about 27 times its size, and a range read about 16 times. On
+  the Engine's disk 30 MiB up and down took 195 MB. Every `write` and `read` costs the same for its bytes.
 
 ## 11. Model and MCP [F: SEL15, SEL16]
 
@@ -642,7 +704,7 @@ shares of it (`entelia_std.bounds`, where the arithmetic is), for any limit a de
 |---|---|
 | every one (`Standard`) | its schedule takes into a commit only the messages and transitions that fit, at least one; a call with no room for its answer, beside those of the calls being served, stays unread until there is; results are released at 8 keys or 4 KiB; an answer above `result()` is refused, or cut if the operation took effect |
 | `std.session` | R9: admission with reserved room, contents held once |
-| `std.workspace` | a read or list above `content()` is refused with the size; ranged reads |
+| `std.workspace` | a read or list above `content()` is refused with the size; ranged reads; files in parts (§10.1) |
 | `std.model` | an answer above `result()` is refused `result_too_large` |
 | `std.mcp` | a tool's result above `result()` is cut: `{truncated, bytes}` |
 | `std.sandbox` | output tails of 8 KiB; each list of files names at most 200, then how many more |

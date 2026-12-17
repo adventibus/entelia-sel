@@ -11,6 +11,7 @@ import time
 
 import pytest
 from deployment import until
+from fixtures.files import unversioned
 from fixtures.pdf import document
 
 ALICE, BOB = "tok-alice", "tok-bob"
@@ -29,8 +30,8 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
     assert "ok" in file(d, ALICE, sid, "w1", action="write", path="/users/alice/in/report.pdf", encoding="base64", data=pdf)
     assert "ok" in file(d, ALICE, sid, "w2", action="write", path="/users/alice/in/note.txt", text="hello")
     assert file(d, ALICE, sid, "l1", action="list", path="/users/alice/in") == {"ok": {"names": ["note.txt", "report.pdf"]}}
-    assert file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64") == {"ok": {"data": pdf}}
-    assert file(d, ALICE, sid, "r2", action="read", path="/users/alice/in/note.txt") == {"ok": {"text": "hello"}}
+    assert unversioned(file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64")) == {"ok": {"data": pdf}}
+    assert unversioned(file(d, ALICE, sid, "r2", action="read", path="/users/alice/in/note.txt")) == {"ok": {"text": "hello"}}
     assert (d.dir / "ws" / "users" / "alice" / "in" / "report.pdf").read_bytes() == document(["uploaded"])
     # outside the principal's scope: refused by the Workspace, nothing written
     assert file(d, ALICE, sid, "w3", action="write", path="/users/bob/x.txt", text="no") == {"refused": "out_of_scope: path must be absolute, within /users/alice"}
@@ -39,7 +40,7 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
     assert file(d, ALICE, sid, "s1", action="stat", path="/users/alice/in/note.txt") == {"refused": "not_found"}
     # malformed: refused at admission; a retry of a key answers the same
     assert file(d, ALICE, sid, "b1", action="chmod", path="/users/alice/in") == {"refused": "bad_request"}
-    assert file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64") == {"ok": {"data": pdf}}
+    assert unversioned(file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64")) == {"ok": {"data": pdf}}
 
 
 def test_another_user_cannot_reach_a_sessions_files(deployment):
