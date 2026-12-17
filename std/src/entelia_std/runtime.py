@@ -57,8 +57,6 @@ def current_commit() -> tuple[int | None, int | None]:
     return (ctx.right, getattr(ctx, "n", None)) if ctx is not None else (None, None)
 
 
-
-
 def committed_generation(x: int | None, n: int | None) -> int | None:
     """The generation the applied commit ``(x, n)`` was made in. A restore that removed it has ended
     this activation (``ActivationOver``). None if the Engine does not say now."""
@@ -356,7 +354,6 @@ class StdWorker(Worker):
     def on_activation_end(self) -> None:
         _forget(current().right)
         _worker_config.set(None)
-        _client.set(None)
 
 
 def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] | None = None,

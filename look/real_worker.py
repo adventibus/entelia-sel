@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 from entelia.client import EngineClient
+from entelia.testing import compares_views
 from entelia_std.runtime import serve
 
 from real_programs import CLASSES
@@ -33,6 +34,5 @@ class LosesAnswers(httpx.BaseTransport):
 
 
 token = Path(token_file).read_text().strip()
-if cfg.get("lose_answers"):
-    kw["client"] = EngineClient(engine, token, transport=LosesAnswers(cfg["lose_answers"]))
+kw["client"] = compares_views(EngineClient(engine, token, transport=LosesAnswers(cfg.get("lose_answers") or 10**9)))
 serve(engine, token, [CLASSES[t]() for t in types], cfg, worker_id=name, **kw).run()

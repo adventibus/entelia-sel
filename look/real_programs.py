@@ -7,7 +7,7 @@ from pathlib import Path
 import entelia.packages as packages
 from entelia.raw import Endpoint
 from entelia.standard import Message, StandardExecutor, State, handle, on_input, state
-from entelia_std import lock, runtime
+from entelia_std import effects, lock, runtime
 from entelia_std import protocol as P
 
 import registry as R
@@ -75,7 +75,7 @@ class Files(T.ToolService):
         slow = runtime.config().get("effect_ms", 0) / 2000
         time.sleep(slow)
         with open(runtime.config()["effects_log"], "a") as f:
-            f.write(json.dumps({"path": req["path"], "pid": os.getpid(), "at": time.time()}) + "\n")
+            f.write(json.dumps({"path": req["path"], "pid": os.getpid(), "at": time.time(), "call_id": effects.current_call_id()}) + "\n")
         time.sleep(slow)
         point("made")
         return P.ok({"written": req["path"]})

@@ -127,14 +127,50 @@ class System:
         records = checks.journal(lambda a, b: self.admin.journal(from_=a, limit=b), n)
         met = Counter()
         assert (bad := violations(h, records, RP.CLASSES, met)) == [], bad[:6]
-        made = Counter(e["path"] for e in self.effects())
-        assert all(v == 1 for v in made.values()), f"made twice: {made}"
-        rows = {r["req"]["shown"]["path"] if isinstance(r["req"].get("shown"), dict) else r["call_id"]: r for r in self.ledger.rows()
-                if r["identity"]["op"] == "write"}
-        assert len(rows) >= len(made), "every effect was reserved before it"
+        self.each_call(h, records, restored)
         for name in self.procs:
-            assert "Traceback" not in (text := (self.dir / f"{name}.log").read_text()), text[-3000:]
+            text = (self.dir / f"{name}.log").read_text()
+            assert not any(x in text for x in ("Traceback", "Error(", "VIEWS DIFFER")), text[-3000:]
         return n, met
+
+
+    def each_call(self, h, records, restored):
+        """Call by call, by its ``call_id``: the intent is committed, then exactly that call is reserved, then it is
+        made, at most once, by who reserved it; and what is recorded of it is what happened."""
+        rows = {r["call_id"]: r for r in self.ledger.rows() if r["identity"]["op"] == "write"}
+        kept, intended = {}, {}                             # what the tool recorded last; the commit of each intent
+        for snap, record in zip(h[1:], records):
+            for k in self._record(snap.data.get("gen:4")):
+                if k.job.req["op"] == "write":
+                    kept[k.call_id] = k
+                    if k.st.value == "intent":
+                        intended.setdefault(k.call_id, record)
+        made = {}
+        for e in self.effects():
+            id_, row = e["call_id"], rows[e["call_id"]]
+            assert id_ not in made, f"made twice: {e}"
+            made[id_] = e
+            assert row["req"]["shown"] == {"op": "write", "path": e["path"]}, (row["req"], e)
+            (attempt,) = row["attempts"]
+            assert attempt["owner"]["pid"] == e["pid"] and row["reserved_at"] <= attempt["at"] <= e["at"] * 1000, (attempt, e)
+            assert row["generation"] is not None, "reserved only once its intent was known to be committed"
+            if not restored:                                # a restore takes the intent out of the history
+                assert intended[id_]["actor"] == "gen:4" and kept[id_].job.req == row["req"]["shown"], id_
+        for id_, k in kept.items():
+            if k.st.value == "done" and "written" in (k.out.get("ok") or {}):
+                assert k.out["ok"]["written"] == made[id_]["path"], f"recorded as made, and it was not: {k}"
+            if k.st.value == "uncertain":
+                assert id_ in self.told() or any(u.call_id == id_ for u in self.agent_unknown()), f"nobody was told: {k}"
+
+    def _record(self, data):
+        return RP.Files.State.from_value(codec.decode_typed(Payload.from_json(data))[1]).record if data else []
+
+    def told(self):
+        """The calls the user was told are of unknown outcome."""
+        return {u["call_id"] for o in self.state("gen:0").got.values() for u in (o.get("ok") or {}).get("uncertain", [])}
+
+    def agent_unknown(self):
+        return self.state("gen:1").uncertain if any(e["executor"] == "gen:1" for e in self.admin.executors()) else []
 
 
 @pytest.fixture
@@ -164,11 +200,11 @@ def finish(s, texts, timeout=90):
 
 
 def agree(s, texts, out, closed):
-    """What the user was told is what happened: an effect is made, or it was named as unknown."""
+    """What the user was told is what happened: every effect asked for is made, or named as unknown; no other is made."""
     made = {e["path"] for e in s.effects()}
     unsure = {u["path"] for o in [*out, closed] for u in o["ok"].get("uncertain", [])}
-    due = {p for t in texts for w, _, tag in [t.partition(" ")] for p in {"two": (tag + "a", tag + "b"), "one": (tag,)}.get(w, ())}
-    assert due <= made | unsure, (due, made, unsure)
+    due = {p for t in texts for w, _, tag in [t.partition(" ")] for p in {"two": (tag + "a", tag + "b"), "one": (tag,), "child": (tag + "c",)}.get(w, ())}
+    assert made | unsure == due, (due, made, unsure)
     return made, unsure
 
 

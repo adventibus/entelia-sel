@@ -6,12 +6,13 @@ import pytest
 from entelia import codec
 from entelia.raw import Endpoint
 from entelia.testing.system import Crash, System, crash_everywhere
+from entelia.wire import Init
 from entelia_std import bounds, effects, runtime
 from entelia_std import protocol as P
 
 import agent as A
 import tool as T
-from agent import Agent
+from agent import Agent, AgentState
 from registry import Entry, Phase, Registry, RegistryState
 from model import Model
 from test_look import CALLS, Files, Ui, build, judged, ledger, new_ledger, types  # noqa: F401
@@ -355,6 +356,43 @@ def test_an_unknown_effect_is_told_blocks_its_repetition_and_is_settled_once():
         assert s.state("agent").uncertain == [] and row["resolution"]["by"] == "u"
         judged(s)
     crash_everywhere(b, drive, holds)
+
+
+@pytest.mark.parametrize("text", ["short", "x" * 200_000], ids=["short", "long"])
+@pytest.mark.parametrize("big", [False, True], ids=["small", "big"])
+def test_told_is_only_what_is_in_the_message_sent(text, big):
+    """A long answer is shortened before any unknown effect is left out; a large request is named by its digest; what
+    had no room is told with the next answer; and nothing is taken as told when nobody is there to read it."""
+    sent = []
+
+    class Ctx:
+        there = False
+        state = AgentState(uncertain=[A.Unknown("workspace", {"op": "write", "path": str(i), "text": "y" * (90_000 if big else 10)},
+                                                f"digest{i}", f"call{i}") for i in range(40)])
+
+        def owns(self, e):
+            return self.there if e == END else False
+
+        def send(self, e, m):
+            sent.append(m.out)
+
+    END = Endpoint(Init(0), "+")
+    ctx, agent, job = Ctx(), A.Agent(), A.Job(END, 1, {"op": "message", "text": "q"})
+    agent.tell_user(ctx, job, {"text": text})
+    assert not sent and not any(u.reported for u in ctx.state.uncertain), "nobody was there"
+    ctx.there = True
+    agent.tell_user(ctx, job, {"text": text})
+    named = [u["call_id"] for u in sent[0]["ok"]["uncertain"]]
+    assert bounds.size(sent[0]) <= bounds.result() and named == [u.call_id for u in ctx.state.uncertain if u.reported] and len(named) == 40
+    assert all(("digest" in u) == ("text" not in u) for u in sent[0]["ok"]["uncertain"])
+    agent.tell_user(ctx, job, {"text": text})
+    assert "uncertain" not in sent[1]["ok"], "once"
+    ctx.state.uncertain = [A.Unknown("s" * 64, {"op": "o" * 64}, "d" * 64, f"{i:064}") for i in range(2_000)]
+    while not all(u.reported for u in ctx.state.uncertain):
+        agent.tell_user(ctx, job, {"text": text})
+        assert bounds.size(sent[-1]) <= bounds.result()
+    all_ = [u["call_id"] for out in sent[2:] for u in out["ok"]["uncertain"]]
+    assert len(all_) == len(set(all_)) == 2_000 and len(sent) > 3, "in several answers, each once"
 
 
 def test_at_the_limit_of_unknown_effects_no_tool_is_invoked(monkeypatch):

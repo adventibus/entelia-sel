@@ -194,7 +194,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         if s.turn.stopped:
             ctx.commit()                    # the Model may have answered in the same commit: the stop came first, on record
         self.tell(s, "answer", text=s.turn.end)
-        self.reply(ctx, s.turn.job, self.bounded(P.ok({"text": s.turn.end, **self.unreported(s)})))
+        self.tell_user(ctx, s.turn.job, {"text": s.turn.end})
         s.turn = None
         ctx.enter(Phase.IDLE)
 
@@ -202,12 +202,26 @@ class Agent(Service, StandardExecutor[AgentState]):
         s.events.append({"seq": s.next_event, "kind": kind, **what})
         s.next_event += 1
 
-    def unreported(self, s) -> dict:
-        """The effects of unknown outcome the user has not been told of."""
-        new = [{**u.req, "service": u.service, "call_id": u.call_id} for u in s.uncertain if not u.reported]
-        for u in s.uncertain:
-            u.reported = True
-        return {"uncertain": new} if new else {}
+    def tell_user(self, ctx, job, ok):
+        """Answers, and names the effects of unknown outcome not told yet. They have their place first: the text is
+        what is shortened. Told is only what is in a message that is sent, in the same commit."""
+        limit, new = bounds.result() - 256, [u for u in ctx.state.uncertain if not u.reported]
+        named = []
+        for u in new:                       # each at least by its name; ``digest`` stands for a request left out
+            named.append({"op": u.req["op"], "service": u.service, "call_id": u.call_id, "digest": u.digest})
+            if bounds.size(named) > limit:
+                named.pop()
+                break
+        for i, u in enumerate(new[:len(named)]):
+            whole = {**u.req, "service": u.service, "call_id": u.call_id}
+            if bounds.size(named) + bounds.size(whole) <= limit // 2:
+                named[i] = whole
+        out = bounds.fit(P.ok(ok), limit - bounds.size(named), ran=True)
+        if named:
+            out = P.ok({**out["ok"], "uncertain": named})
+        if self.reply(ctx, job, out):
+            for u in new[:len(named)]:
+                u.reported = True
 
     # ---- what happened to an effect of unknown outcome (external-effects.md X4) ------------------
     def unknown(self, s, call_id) -> Unknown | None:
@@ -408,8 +422,8 @@ class Agent(Service, StandardExecutor[AgentState]):
             case Step.RUN:
                 c.step = Step.RETURN        # its answer is the tool's result, and its unknown effects are ours to tell
                 for u in (out.get("ok") or {}).get("uncertain", []):
-                    req = {k: v for k, v in u.items() if k not in ("service", "call_id")}
-                    s.uncertain.append(Unknown(u["service"], req, effect_digest(u["service"], req), u["call_id"]))
+                    req = {k: v for k, v in u.items() if k not in ("service", "call_id", "digest")}
+                    s.uncertain.append(Unknown(u["service"], req, u.get("digest") or effect_digest(u["service"], req), u["call_id"]))
                 self.result(s, cid, out)
 
     # ---- the beginning and the end ------------------------------------------------------------
@@ -457,7 +471,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         if s.work or s.children or not self.quiet(ctx):
             return
         if s.closer is not None:
-            self.reply(ctx, s.closer, P.ok(self.unreported(s)))
+            self.tell_user(ctx, s.closer, {})
         if s.listed:
             ctx.send(s.env, P.Leave())
         self.give_back(ctx)

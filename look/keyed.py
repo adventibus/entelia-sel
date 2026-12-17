@@ -140,10 +140,12 @@ class Service:
                 k.low, k.owed = below, 0 if below == k.next else k.owed
 
     # ---- answers ------------------------------------------------------------------------------
-    def reply(self, ctx, job, out):
-        """Sends ``out`` as it is: whoever records it has bounded it before (``bounded``)."""
-        if ctx.owns(job.via) and not ctx.owns(job.via.dual):        # else nobody is there to read it
+    def reply(self, ctx, job, out) -> bool:
+        """Sends ``out`` as it is: whoever records it has bounded it before (``bounded``). Whether it was sent."""
+        there = ctx.owns(job.via) and not ctx.owns(job.via.dual)        # else nobody is there to read it
+        if there:
             ctx.send(job.via, P.Reply(job.key, job.req, out))
+        return there
 
     def bounded(self, out, ran=True) -> dict:
         return bounds.fit(out, bounds.result(), ran=ran)

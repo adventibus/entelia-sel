@@ -22,3 +22,15 @@ restore  reserved  process  late call started: yes
 expiry   start     process  late call started: yes
 revoke   start     process  late call started: yes
 restore  start     process  late call started: yes
+expiry   reserved  thread   late call started: no
+revoke   reserved  thread   late call started: no
+restore  reserved  thread   late call started: no
+expiry   start     thread   late call started: yes
+revoke   start     thread   late call started: yes
+restore  start     thread   late call started: yes
+expiry   reserved  process  late call started: no
+revoke   reserved  process  late call started: no
+restore  reserved  process  late call started: no
+expiry   start     process  late call started: yes
+revoke   start     process  late call started: yes
+restore  start     process  late call started: yes
