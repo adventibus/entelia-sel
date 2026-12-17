@@ -9,10 +9,11 @@ from dataclasses import replace
 
 import pytest
 from entelia.wire import Endpoint, Init, Payload, View
+from entelia_session import provider as sessions
 from entelia_session.provider import SessionProvider, SessionsState
-from entelia_session.state import Closer, SessionState, Stage
+from entelia_session.state import Closer, SessionState, Stage, Unresolved
 from entelia_session.user import UserSession
-from entelia_std import authz, runtime
+from entelia_std import authz, bounds, runtime
 from entelia_std import protocol as P
 
 from translated import translate, typed, written
@@ -137,3 +138,19 @@ def test_u_reads_a_callers_release_on_an_end_it_serves(worker):
     s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
     s, commits = settle(us, s0, e1=P.Release(15).payload())
     assert commits, "the release was not read"
+
+
+@pytest.mark.parametrize("out, kept", [(P.ok({"recorded": "r"}), None), (P.refused("already_resolved"), None), (P.refused("not_permitted"), "not_permitted")])
+def test_a_decision_the_ledger_did_not_take_stays_with_its_reason(out, kept):
+    e = Unresolved("c1", "m", "sandbox", {}, decision={"resolution_id": "r"})
+    s = SessionState(effects=[e])
+    UserSession.recorded(s, e, out)
+    assert [x.unrecorded for x in s.effects] == ([] if kept is None else [kept])
+
+
+def test_a_provider_still_takes_a_session_after_thirty_thousand(worker):
+    s = provider()
+    s.sessions = {f"s{n:015d}": sessions.Session(sessions.Stage.CREATED, "alice", ["files", "auth"]) for n in range(30_000)}
+    assert bounds.size(s.to_value()) > bounds.service()
+    s, _ = settle(SessionProvider(), s, [create("newsession")])
+    assert s.refused == 0 and s.sessions["newsession"].status is sessions.Stage.ASKING

@@ -31,6 +31,11 @@ def roomy(s: AgentState) -> bool:
     return bounds.size(s.to_value()) <= bounds.state() // 2
 
 
+def over(s: AgentState, w: Work) -> bool:
+    """Nothing more is begun for this work: its turn has ended, or was stopped."""
+    return s.turn is None or s.turn.seq != w.turn or s.turn.stopped
+
+
 def result(s: AgentState, name: str, out: dict) -> None:
     """The work ends with ``out``, in the transcript with its call. Late: its turn had ended."""
     w = s.work.pop(name)
@@ -200,8 +205,7 @@ class Tools(Service[AgentState]):
         if purpose in ASKS:                 # the Agent's own question: its work was stopped
             return name not in s.work
         w = s.work[name] if purpose == For.INVOKE else None
-        return w is not None and w.service == "ui" and w.req.get("op") == "ask" \
-            and (s.turn is None or s.turn.seq != w.turn or s.turn.stopped)
+        return w is not None and w.service == "ui" and w.req.get("op") == "ask" and over(s, w)
 
     def stop_started(self, ctx: TransitionContext[AgentState]) -> None:
         """What is to be stopped: for each, the call its operation's description names (``on_stop``). It is none of the
@@ -262,7 +266,7 @@ class Tools(Service[AgentState]):
 
     def invoked(self, s: AgentState, key: int, name: str, out: dict) -> None:
         w = s.work[name]
-        if w.mcp and out == P.refused("bad_credential") and not w.renewed and not (s.turn is not None and s.turn.stopped):
+        if w.mcp and out == P.refused("bad_credential") and not w.renewed and not over(s, w):
             s.creds.pop(w.service, None)    # refused before anything ran (expired, or revoked): asked for again, once
             w.status, w.renewed = Status.READY, True
             return
@@ -272,8 +276,8 @@ class Tools(Service[AgentState]):
             s.uncertain.append(Unknown(w.service, harness.clip(w.req, 500), w.digest, P.uncertain_call(out)))
         said = result_of(out)
         if w.on_stop is not None and isinstance(said.get(w.on_stop["field"]), str):
-            over = s.turn is None or s.turn.seq != w.turn or s.turn.stopped     # its turn was stopped: so is this, at once
-            s.started.append(Started(w.turn, w.service, {"op": w.on_stop["op"], w.on_stop["field"]: said[w.on_stop["field"]]}, over))
+            # its turn was stopped: so is this, at once
+            s.started.append(Started(w.turn, w.service, {"op": w.on_stop["op"], w.on_stop["field"]: said[w.on_stop["field"]]}, over(s, w)))
             for x in [x for x in s.started if not x.due][:-STARTED_KEPT]:
                 s.started.remove(x)
         if w.only is not None and P.outcome(out) == "ok":

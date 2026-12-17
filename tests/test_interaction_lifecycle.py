@@ -733,6 +733,29 @@ def test_i13_the_asker_withdraws_its_prompt():
     assert w.violations() == []
 
 
+def test_i13_a_question_withdrawn_before_it_was_shown_never_is():
+    w = world()
+    key = w.ask("is it needed?")
+    w.put(w.asker, P.Withdraw(key=key))
+    w.settle()
+    assert [r.out for r in w.replies()] == [P.refused("withdrawn")] and w.u.prompts == [] and w.ui.record == []
+
+
+def test_i13_a_response_not_admitted_is_told_before_the_question_is_withdrawn():
+    w = world()
+    w.ask(responders=["alice"])
+    w.settle()
+    key = w.ui.record[0].job.key
+    iota = w.prompt().iota
+    w.put(iota, P.Respond(iota=P.ref(iota)["chan"], request=7, principal="mallory", answer="yes"))
+    w.put(w.asker, P.Withdraw(key=key))
+    w.settle("UI")
+    told = [P.NotAdmitted.from_bytes(m) for m, _ in w.inc[iota.dual].items()] + [P.NotAdmitted.from_bytes(m) for m, _ in w.inc[iota].items()]
+    assert [(m.request, m.why) for m in told if isinstance(m, P.NotAdmitted)] == [(7, "not_responder")]
+    w.settle()
+    assert [r.out for r in w.replies()] == [P.UNCERTAIN]
+
+
 def test_i13_a_response_read_before_the_withdrawal_resolves_it():
     w = asked()
     key = w.ui.record[0].job.key

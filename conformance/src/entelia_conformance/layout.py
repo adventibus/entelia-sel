@@ -97,7 +97,7 @@ def user(x: dict) -> dict:
             "lanes": {n: {**{f: v for f, v in ln.items() if f != "start"}, "from": ln["start"]} for n, ln in x["lanes"].items()},
             "env": {"endpoint": x["r"]} if x["r"] else None, "ending": x["phase"] != "open",
             "member": "left" if x["phase"] not in ("open", "ending") else "sent" if x["joined"] else "due",
-            "resolutions": [{"call_id": e["call_id"], "st": "decided", "resolution": e["decision"]} for e in x["effects"] if e.get("decision")]}
+            "resolutions": [{"call_id": e["call_id"], "st": "refused" if e.get("unrecorded") else "decided", "resolution": e["decision"]} for e in x["effects"] if e.get("decision")]}
 
 
 def agent(x: dict) -> dict:

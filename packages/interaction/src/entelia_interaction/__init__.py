@@ -92,9 +92,17 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
 
     @handle(P.Withdraw)
     def on_withdraw(self, ctx: HandlerContext[InteractionState], m: P.Withdraw) -> None:
-        for q in ctx.state.questions.values():
-            if (q.via, q.key) == (ctx.via, m.key):  # a settled call is left as it is
+        s, call = ctx.state, (ctx.via, m.key)
+        for q in s.questions.values():
+            if (q.via, q.key) == call:  # a settled call is left as it is
                 q.withdrawn = True
+                return
+        for job in [j for j in s.work if (j.via, j.key) == call]:
+            s.work.remove(job)          # read, and shown to nobody yet
+            self.answer_later(ctx, job, P.refused("withdrawn"))
+            return
+        if any(P.is_call(c) and c.key == m.key for c in ctx.view.messages(ctx.via, P.Call)):
+            ctx.defer()                 # its question is still unread
 
     @handle(P.Stop)
     def on_stop(self, ctx: HandlerContext[InteractionState], m: P.Stop) -> None:
@@ -115,8 +123,8 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             if not self.repeated(ctx, job):
                 self.ask(ctx, job)
             ctx.commit()
+        self.send_notices(ctx)              # before ι is given away
         self.withdraw(ctx)
-        self.send_notices(ctx)
         self.drop_released(s)
         self.release_keys(ctx)
         self.close_returned(ctx)

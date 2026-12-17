@@ -524,9 +524,11 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     @staticmethod
     def recorded(s: SessionState, e: Unresolved, out: dict) -> None:
-        if P.outcome(out) != "ok":          # the ledger has another resolution, or the operator acted on it
+        if P.outcome(out) == "ok" or out == P.refused("already_resolved"):
+            s.effects.remove(e)
+        else:
             log.warning("session %s: the resolution of %s was not recorded: %s", s.session, e.call_id, out)
-        s.effects.remove(e)
+            e.unrecorded = str(out.get("refused", P.outcome(out)))
 
     @staticmethod
     def who(s: SessionState, r: Request) -> dict:
@@ -798,7 +800,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                                        "evidence": r.resolve.get("evidence")}, For.CHECK, e.call_id)
                 ctx.commit()
         telling = {c.about for c in s.calls.values() if c.purpose == For.RECORD}
-        for e in [e for e in s.effects if e.decision is not None and e.call_id not in telling and ctx.owns(e.end)]:
+        for e in [e for e in s.effects if e.decision is not None and e.unrecorded is None and e.call_id not in telling and ctx.owns(e.end)]:
             self.call(ctx, e.end, {"op": "record_resolution", "call_id": e.call_id, "resolution": e.decision}, For.RECORD, e.call_id)
             ctx.commit()
         while s.untold and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.answer() <= L.limits()["bytes"]:

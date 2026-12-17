@@ -323,8 +323,9 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def invoke_again(self, ctx: TransitionContext[T], k) -> dict | None:
         """For the classes that may be repeated. ``None``: not any more (its idempotency key has expired).
         What fails ``FAILURES`` times, each time otherwise than for a while, is the request's fault or the
-        package's, and is answered: it would keep every later call waiting."""
-        s, job, call = ctx.state, k.job, None
+        package's, and is answered: it would keep every later call waiting. An idempotent call may be made again by anybody.
+        Not so a deduplicated one, for another call has another key: what became of it nobody knows."""
+        s, job, reserved = ctx.state, k.job, None
         self.reachable(s, job)
         for attempt in range(1, runtime.FAILURES + 1):
             try:
@@ -334,6 +335,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
                 k.call_id = call.call_id
                 if not self.reserve(s, call):
                     return None
+                reserved = call
                 return call.run(lambda: self.invoke(s, job), list(runtime.current_commit()))
             except (Transient, ActivationOver):
                 raise                       # later, or on another Worker (``NotHere``): nothing is recorded
@@ -343,9 +345,10 @@ class ToolService(Recorded[T], StandardExecutor[T]):
                 log.warning("%s: an invocation failed (%d of %d)", self.type, attempt, runtime.FAILURES,
                             exc_info=attempt == runtime.FAILURES)
                 time.sleep(0.1 * attempt)
-        if call is not None:
-            call.told("done", list(runtime.current_commit()))
-        return P.refused("program_error")
+        unknown = reserved is not None and self.class_of(s) == "deduplicated"
+        if reserved is not None:
+            reserved.told("uncertain" if unknown else "done", list(runtime.current_commit()))
+        return P.uncertain(k.call_id) if unknown else P.refused("program_error")
 
     def recover(self, ctx: TransitionContext[T], k):
         """An intent this activation did not make. A local operation is simply done now; an invocation may

@@ -96,7 +96,7 @@ class Delegation(State):
 class Unresolved(State):
     """An effect of unknown outcome that an Agent reported (external-effects.md X4). It stays until somebody
     says what happened and the ledger of its Tool has it."""
-    omit_defaults = ("end", "asked", "decision")
+    omit_defaults = ("end", "asked", "decision", "unrecorded")
     call_id: str
     conversation: str | None
     tool: Any
@@ -104,6 +104,7 @@ class Unresolved(State):
     end: Endpoint | None = None             # its Agent has ended, and gave U the channel to settle it
     asked: str | None = None                # the request being looked at
     decision: dict | None = None            # U's own, once committed; then the ledger is told
+    unrecorded: str | None = None           # why the ledger did not take it: an operator's matter then
 
 
 class Untold(State):

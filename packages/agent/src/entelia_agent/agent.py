@@ -114,6 +114,8 @@ class Agent(Discovery, Context, Tools, Children, Effects, Service[AgentState], S
                 for x in s.started:         # whatever is still started, of any turn
                     x.due = True
             case _ if (why := self.turned_down(s, req)) is not None:
+                if req["op"] == "task" and s.turn is None and not s.inbox:
+                    s.once = s.answered = True      # the one task it would have had: it ends
                 self.answer_later(ctx, job, P.refused(why))
             case op:
                 if op == "task":
@@ -204,6 +206,8 @@ class Agent(Discovery, Context, Tools, Children, Effects, Service[AgentState], S
         calls = [{"id": f"c{s.next_seq}_{i}", "name": c["name"], "input": c["input"]} for i, c in enumerate(a["calls"])]
         tell(s, "assistant", text=a["text"], calls=calls)
         if t.calls + len(calls) > most:
+            for c in calls:                 # each has its result: a round without is never whole, and could not be compacted
+                tell(s, "result", cid=c["id"], content=P.refused("not_run"))
             t.end = f"stopped after {most} tool calls"
             return
         t.calls += len(calls)
@@ -233,7 +237,7 @@ class Agent(Discovery, Context, Tools, Children, Effects, Service[AgentState], S
         refused. Also between turns, for a ``refresh``: the ends already held stay, and nothing is inferred until then."""
         s = ctx.state
         self.tend(ctx)
-        if s.closer is not None:
+        if s.closer is not None or s.once and s.answered:
             return ctx.enter(Phase.CLOSING)
         if s.failed is None and s.inbox and prepared(s) and "workspace" not in s.tools:
             s.failed = "no workspace"       # neither the creation nor a task gave one

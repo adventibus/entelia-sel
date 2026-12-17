@@ -240,8 +240,8 @@ operations (C9).
     without a credential first asks Auth (`acquireCredential`, purpose `tool.credential`), which keeps ι
     in `creds` (never the secret, H_cred).
   - `decline`: a call of the same effect as one answered `uncertain` in this conversation is not
-    made: its result is `refused(uncertain_not_repeated)` (decision 1); past `turn_tool_calls`, the
-    turn ends. The `uncertain` result itself is given to the Model with a note (`UNCERTAIN_NOTE`):
+    made: its result is `refused(uncertain_not_repeated)` (decision 1); past `turn_tool_calls`, each
+    call of that answer gets `refused(not_run)` and the turn ends. The `uncertain` result itself is given to the Model with a note (`UNCERTAIN_NOTE`):
     it may have run; it is not repeated automatically; ask the user before doing it again in any
     form. A reworded command (another input) is another effect and is not declined: the note and
     the user's answer are what stand between it and a second run.
@@ -390,8 +390,8 @@ its effects are unknown. It may not end with one untold, and whoever is told mus
 - **Failure:** a refused provisioning → that refusal is the tool result; a refused narrowing or
   derivation → the tool result, and the child (already made) is told to `close`. What was made for a
   child that gets no task (the narrowed workspace, the derived Auth end) goes back to the service that
-  made it. Stop: running subagents get
-  `stop`; Close: `close`. When the child has ended it returns its end: both ends of the channel are
+  made it. Stop and Close: running subagents are told to
+  `close` (after a `stop`, a task not begun yet would still be done). When the child has ended it returns its end: both ends of the channel are
   the parent's and the parent closes it (only when nothing is unread on either, so a call the child
   never read is read back and dropped first).
 

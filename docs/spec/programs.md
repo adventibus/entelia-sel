@@ -427,6 +427,9 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
   committed (refused) or the session is recorded `denied`.
 - **Services** (each under `Allow(u, use:<name>)`; `{principal}` in a call is filled in):
 
+The record of a session is never removed (a `U` is checked against it): about 110 bytes each. Above half of what a commit
+carries (some 55 000 sessions with the default `max_request_bytes`) a Provider takes no more, and counts them as `refused`.
+
   | `kind` | What the session gets | Example |
   |---|---|---|
   | `shared` | a table entry: a new end to the service of `grant` | `model`, `mcp` |
@@ -486,7 +489,7 @@ naming ι, by a user the recorded question admits, resolves the pending intent o
 `{"answer", "by"}`, reply to the asker, `Resolved` on ι). Any other response changes nothing: for a
 resolved ι it is told the resolution if its user is admitted; from a user the question excludes it
 is answered `NotAdmitted`; through any other end, or naming another channel, it is counted as stray.
-A question is ended by an answer, by its asker (`Withdraw`, or its end come back: settled
+A question withdrawn before it was shown is refused `withdrawn`. One that was shown is ended by an answer, by its asker (`Withdraw`, or its end come back: settled
 `uncertain`, ι given back to `U`) or with the service
 ([`user-api.md`](user-api.md) §3). The delegated path is `U`'s: the response it sends was
 committed by `U` under BoundAuthorized (§7.2).

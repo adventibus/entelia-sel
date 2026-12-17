@@ -174,6 +174,22 @@ def test_an_invocation_that_started_and_says_nothing_is_uncertain_and_never_repe
     judged(b.s)
 
 
+def test_a_deduplicated_call_that_keeps_failing_is_uncertain(monkeypatch, effect_ledger):
+    """Its key protects only itself: called a failure, it would be made again as another call."""
+    monkeypatch.setattr(tool.time, "sleep", lambda s: None)
+    tried = []
+
+    def invoke(self, s, job):
+        tried.append(job.key)
+        raise RuntimeError("sent, and no answer came")
+    b = bench(types.new_class("T", (ToolService[ToolState],), {}, lambda ns: ns.update(
+        {"type": "t.t", "OPS": frozenset({"do"}), "effect": "deduplicated", "dedup_ttl_ms": 60_000, "invoke": invoke})))
+    [out] = b.ask("a", (1, do("pay"))).values()
+    assert P.uncertain_call(out) and b.kept() == [(1, "uncertain")] and len(tried) == runtime.FAILURES
+    row = Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"]).row(P.uncertain_call(out))
+    assert row["resolution"] is None and row["results"][-1][0] == "uncertain"
+
+
 @pytest.mark.parametrize("effect", ["read", "idempotent"])
 def test_a_request_that_fails_is_answered_after_some_attempts_and_the_next_is_served(effect, monkeypatch, effect_ledger):
     """Directive F.2 #6: a defect is tried a bounded number of times, then answered. A backend this

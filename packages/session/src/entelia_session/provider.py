@@ -147,7 +147,7 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
         sid = value.get("session")
         claims = authz.verify_assertion(value.get("assertion"), "sessions") if value.get("op") == "createSession" else None
         if claims is None or not isinstance(sid, str) or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid \
-                or bounds.size(s.to_value()) > self.LIMIT():
+                or bounds.size(s.to_value()) > bounds.payload() // 2:   # the record of every session stays
             s.refused += 1
             return
         sub = claims["sub"]

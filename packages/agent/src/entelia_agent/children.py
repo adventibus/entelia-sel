@@ -34,8 +34,8 @@ class Children(Service[AgentState]):
             elif c.stage is Stage.START and self.startable(ctx, c):
                 self.start_child(ctx, name, c)
             elif c.stage is Stage.RUN and c.stop and not c.told and self.there(ctx, c.end):
-                c.told = True
-                self.call(ctx, self.end(c), {"op": "close" if s.closer is not None else "stop"}, For.TELL, name)
+                c.told = True               # not ``stop``: a task it has not begun would still be done
+                self.call(ctx, self.end(c), {"op": "close"}, For.TELL, name)
             elif c.stage is Stage.RETURN and ctx.owns(self.end(c).dual) and all(x.to != c.end for x in s.calls.values()):
                 if c.registry is not None and self.there(ctx, c.registry):
                     ctx.send(c.registry, P.Stop())

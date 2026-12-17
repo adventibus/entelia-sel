@@ -366,6 +366,45 @@ def test_a_summary_cut_off_or_refused_removes_nothing_and_is_asked_for_again(bad
     assert sim.s.summary == "SUMMARY" and sim.replies[-1]["out"] == P.ok({"text": "done"})
 
 
+def test_a_late_bad_credential_of_a_turn_that_is_over_is_its_result():
+    """After Close nothing would send the call again, and the Agent would never end; after Stop the next turn would."""
+    for op in ("close", "stop"):
+        sim = make(calling(("mcp__word_stats", {"text": "a b"})), tools={"workspace": WS, "auth": AUTH}, held=("mcp",))
+        sim.settle()
+        sim.release()                       # the server's tools
+        sim.settle()
+        sim.user(1, {"op": "message", "text": "count"})
+        sim.settle()
+        sim.user(2, {"op": op})
+        sim.settle()
+        [(e, call)] = sim.held
+        assert call.req["op"] == "invoke"
+        sim.held = []
+        sim.deliver(e, P.Reply(call.key, call.req, P.refused("bad_credential")))
+        sim.settle()
+        assert sim.s.work == {} and [r["op"] for n, r in sim.sent if n == "mcp"].count("invoke") == 1
+        assert (sim.s.phase is Phase.ENDED) == (op == "close") and {"key": 2, "out": P.ok() if op == "close" else P.ok({"stopped": True})} in sim.replies
+
+
+def test_a_round_over_the_limit_of_calls_can_still_be_compacted():
+    store: dict = {}
+    sim = make(calling(*[("sandbox__run", {"argv": ["x"]})] * 3), store=store, skills="",
+               limits={"turn_tool_calls": 2, "context_chars": 900, "keep_chars": 300})
+    sim.settle()
+    for k in range(8):
+        sim.user(k, {"op": "message", "text": f"turn {k} " + "y" * 60})
+        sim.settle()
+    assert [r["out"] for r in sim.replies] == [P.ok({"text": "stopped after 2 tool calls"})] * 8
+    assert sim.s.summary == "SUMMARY" and harness.window(sim.s) <= 900 + 600
+
+
+def test_a_one_shot_agent_whose_task_is_refused_ends():
+    sim = make(calling(), limits={"message_chars": 10})
+    sim.user(1, {"op": "task", "text": "x" * 11})
+    sim.settle()
+    assert sim.replies == [{"key": 1, "out": P.refused("too_long")}] and sim.s.phase is Phase.ENDED
+
+
 def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_refused_until_it_recovers():
     """agent.md §5.4 archive failure: an event the Workspace refused stays in the window (never
     discarded); each new message tries the archive again; while the window is over twice its limit
@@ -817,7 +856,7 @@ def test_a_refused_narrowing_or_derivation_closes_the_child_already_made(refused
 
 def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_is_reclaimed():
     """agent.md §5.7: Stop while a child runs: the turn ends at once (``stopped``), the child is
-    told ``stop``; its later answer is recorded as the call's result, not acted on; when it
+    told to close; its later answer is recorded as the call's result, not acted on; when it
     returns its end the channel closes."""
     narrowed, derived = fresh(), fresh()
     sim, _ = delegating(lambda r: P.ok({"ep": P.ref(narrowed)}), lambda r: P.ok({"ep": P.ref(derived)}))
@@ -830,9 +869,9 @@ def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_
     sim.user(2, {"op": "stop"})
     sim.settle()
     assert {"key": 1, "out": P.ok({"text": "stopped"})} in sim.replies
-    assert [c.req["op"] for _, c in sim.held] == ["task", "stop"]
+    assert [c.req["op"] for _, c in sim.held] == ["task", "close"]  # ``stop`` would leave a task it has not begun
     task, stop = sim.held[0][1], sim.held[1][1]
-    sim.deliver(g, P.Reply(stop.key, stop.req, P.ok({"stopped": True})))
+    sim.deliver(g, P.Reply(stop.key, stop.req, P.ok({})))
     sim.deliver(g, P.Reply(task.key, task.req, P.ok({"text": "child stopped"})))
     sim.settle()
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.ok({"text": "child stopped"})]
