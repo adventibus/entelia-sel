@@ -420,3 +420,14 @@ def test_n10_a_long_conversation_keeps_nothing_but_its_transcript():
         assert e1 == e0 and b1 <= b0 + 600, (n, size[29][n], size[59][n])
     for n in ("model", "workspace", "ui", "agents"):
         assert len(s.state(n).record) <= 9, "settled results go with the releases"
+
+
+def test_a_late_call_does_not_hide_that_the_effect_is_unknown():
+    """The Worker of right 5 finishes after right 6 has told ``uncertain``: both are kept, and the later right's
+    counts. On the real Engine: ``test_fencing_a_call_whose_right_ended``."""
+    row = {"results": []}
+    for said in (["uncertain", [6, 0]], ["done", [5, 1]], ["done", [5, 1]], ["uncertain", [6, 0]]):
+        effects.Ledger._result(row, *said)
+    assert row["results"] == [["done", 5, 1], ["uncertain", 6, 0]]
+    effects.Ledger._result(row, "done", [6, 1])
+    assert row["results"][-1] == ["done", 6, 1], "the same right may still know better"

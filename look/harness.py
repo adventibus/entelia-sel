@@ -1,5 +1,5 @@
 """Stand-in for today's ``entelia_agent.harness`` (its functions read today's state fields)."""
-from entelia_agent.harness import named  # noqa: F401
+from entelia_agent.harness import SYSTEM, named  # noqa: F401
 from entelia_std import protocol as P
 
 
@@ -18,4 +18,5 @@ def request(s):
         elif e["kind"] == "assistant":
             ms.append({"role": "assistant", "text": e["text"], "calls": e["calls"]})
             ms += [{"role": "tool", "id": c["id"], "content": results.get(c["id"], P.refused("not_run"))} for c in e["calls"]]
-    return {"op": "infer", "system": "", "messages": ms, "tools": [{"name": n} for n in catalog(s)]}
+    told = lambda t: ((s.services[t["service"]] or {}).get("tools") or {}).get(t["op"], {})  # noqa: E731
+    return {"op": "infer", "system": SYSTEM, "messages": ms, "tools": [{"name": n, **told(t)} for n, t in catalog(s).items()]}

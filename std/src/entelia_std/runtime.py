@@ -57,17 +57,16 @@ def current_commit() -> tuple[int | None, int | None]:
     return (ctx.right, getattr(ctx, "n", None)) if ctx is not None else (None, None)
 
 
-_client: contextvars.ContextVar[Any] = contextvars.ContextVar("entelia_std_client", default=None)
 
 
 def committed_generation(x: int | None, n: int | None) -> int | None:
     """The generation the applied commit ``(x, n)`` was made in. A restore that removed it has ended
     this activation (``ActivationOver``). None if the Engine does not say now."""
-    client = _client.get()
-    if client is None or x is None or n is None:
+    ctx = current()
+    if ctx is None or x is None or n is None:
         return None
     try:
-        o = client.outcome(x, n)
+        o = ctx.outcome(x, n)
     except EnteliaError:
         return None
     if o.status == "rolled_back":
@@ -342,7 +341,6 @@ class StdWorker(Worker):
 
     def on_activation(self, program: Any, data: Any) -> None:
         _worker_config.set(self.cfg)
-        _client.set(self.client)
         decoded = decode_typed(data)
         if decoded:
             self._hold_to_format(*decoded)

@@ -186,6 +186,7 @@ class ToolService(Service, StandardExecutor[ToolState]):
         call = self.ledger_call(s, k)
         call.generation = runtime.committed_generation(*k.made)     # none, if a restore took the intent back
         if not self.reserve(s, call):       # the next activation was here first and has closed it
+            call.unsettled(now)
             return P.uncertain(k.call_id)
         # The right may end between this line and the call's first byte: by its lease, a revoke or a restore.
         # This makes a late call unlikely. Only the other system could refuse it.

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from activation import NoEngine
 from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
 from entelia_auth import Auth, AuthState
@@ -19,7 +20,7 @@ from entelia_workspace import Workspace, WorkspaceState
 A = Endpoint(Init(0), "+")
 
 
-class Activation:
+class Activation(NoEngine):
     executor, ended, lease_ms, lease_left_ms = "tool", False, 3000, 3000
 
     def __init__(self, right: int, n: int = 1) -> None:

@@ -74,20 +74,27 @@ class System:
                                              str(path), name, *types], stderr=open(self.dir / f"{name}.log", "ab"), start_new_session=True)
 
     def kill(self, name, sig=signal.SIGKILL):
-        """The Worker and the processes its programs run in."""
-        os.killpg(self.procs[name].pid, sig)
+        """The Worker and the processes its programs run in, each of which is a group of its own."""
+        pid = self.procs[name].pid
+        children = [int(x) for t in Path(f"/proc/{pid}/task").iterdir() for x in (t / "children").read_text().split()]
+        for p in (pid, *children):
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
         if sig == signal.SIGKILL:
             self.procs.pop(name).wait()
 
     def close(self):
+        for name in self.procs:
+            self.kill(name, signal.SIGCONT)
         for p in self.procs.values():
-            for sig in (signal.SIGCONT, signal.SIGTERM):
-                os.killpg(p.pid, sig)
+            p.terminate()
         for p in self.procs.values():
             try:
                 p.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
+                p.kill()
                 p.wait()
 
     # ---- what the user does and sees -------------------------------------------------------------
@@ -171,26 +178,28 @@ def test_n11_n12_a_conversation_on_two_workers(system, isolation):
     s.worker("tools", TOOLS)
     s.worker("rest", OTHERS)
     texts = ["hello", "two 1", "child 2", "two 3"]
+    started = time.time()
     out, closed = finish(s, texts)
     assert [o["ok"]["text"] for o in out] == ["done hello 0", "done two 2", "done child 1", "done two 2"]
     made, unsure = agree(s, texts, out, closed)
     assert made == {"1a", "1b", "2c", "3a", "3b"} and not unsure
     n, met = s.judge()
-    print(f"{isolation}: {n} commits, {sum(met.values())} obligations met")
+    print(f"{isolation}: {n} commits, {sum(met.values())} obligations met, {time.time() - started:.1f} s")
 
 
 @pytest.mark.parametrize("seed", range(6))
 def test_n11_workers_killed_at_any_moment(system, seed):
-    """Two Workers for everything; one of them is killed every 0.2 to 1.2 s and another takes over."""
+    """Two Workers for everything; one of them is killed every 0.1 to 0.6 s and another takes over. A call takes
+    0.4 s, its effect in the middle, so that many are cut off."""
     rnd = random.Random(seed)
-    s = system(approve=["workspace__*"])
+    s = system(approve=["workspace__*"], effect_ms=400)
     for k in range(2):
         s.worker(f"w{k}", ALL)
     texts = ["two 1", "child 2", "two 3", "child 4"]
     keys = [s.ask(op="message", text=t) for t in texts]
     kills = 0
     while len([k for k in keys if k in s.state("gen:0").got]) < len(keys):
-        time.sleep(rnd.uniform(0.2, 1.2))
+        time.sleep(rnd.uniform(0.1, 0.6))
         if kills < 12:
             s.kill(rnd.choice(sorted(s.procs)))
             s.worker(f"w{2 + kills}", ALL)
@@ -243,15 +252,16 @@ def test_n06_the_worker_of_a_call_is_killed(system, at, made):
 
 @pytest.mark.parametrize("ends_by", ["expiry", "revoke", "restore"])
 @pytest.mark.parametrize("at", ["reserved", "start"])
-def test_fencing_a_call_whose_right_ended(system, ends_by, at, request):
+@pytest.mark.parametrize("isolation", ["thread", "process"])
+def test_fencing_a_call_whose_right_ended(system, ends_by, at, isolation):
     """1 the old Worker reserves; 2 its right ends; 3 a new Worker answers ``uncertain``; 4 the old one goes on.
     ``reserved``: before its last check of the right. ``start``: after it. Whether the call was then made is
     **recorded, not required**: nothing here can exclude it. Required: it is never made twice, the user was told
     that it is unknown, and nobody may say that it did not happen while it still may."""
-    s = system(lease_ms=1500)
+    s = system(isolation=isolation)
     (s.points / f"hold.{at}").write_text("")
     s.worker("rest", OTHERS)
-    s.worker("old", TOOLS, kill_grace_ms=20_000)
+    s.worker("old", TOOLS)
     k = s.ask(op="message", text="one x")
     until((s.points / f"at.{at}").exists, what=at)
     n = s.admin.snapshot(prefix=0)["journal_length"]
@@ -277,11 +287,11 @@ def test_fencing_a_call_whose_right_ended(system, ends_by, at, request):
     time.sleep(2.5)
     late = [e for e in s.effects() if e["at"] > told]
     assert len(s.effects()) == len(late) <= 1
-    if at == "reserved":
-        assert late == [], "the last check stops a Worker that knows its lease may be over"
+    if at == "reserved" and ends_by == "expiry":
+        assert late == [], "its own clock tells it that the lease may be over; of a revoke or a restore it knows nothing yet"
     assert s.answer(s.ask(op="message", text="one x"))["ok"]["text"].startswith("done") and len(s.effects()) == len(late)
     assert s.answer(s.ask(op="resolve", call_id=u["call_id"], disposition="happened", by="u"))["ok"]["resolution"]["basis"] == "statement"
     s.restful()
     s.judge(restored=ends_by == "restore")
-    with open(request.config.rootpath / "fencing.txt", "a") as f:
-        f.write(f"{ends_by:8} {at:9} late call started: {'yes' if late else 'no'}\n")
+    with open(HERE / "fencing.txt", "a") as f:
+        f.write(f"{ends_by:8} {at:9} {isolation:8} late call started: {'yes' if late else 'no'}\n")

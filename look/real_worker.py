@@ -11,7 +11,7 @@ from real_programs import CLASSES
 
 engine, token_file, config, name, *types = sys.argv[1:]
 cfg = json.loads(Path(config).read_text())
-kw = {k: cfg[k] for k in ("lease_ms", "heartbeat_ms", "wait_ms", "isolation", "kill_grace_ms") if k in cfg}
+kw = {k: cfg[k] for k in ("lease_ms", "heartbeat_ms", "wait_ms", "isolation") if k in cfg}
 
 
 class LosesAnswers(httpx.BaseTransport):

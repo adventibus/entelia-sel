@@ -4,6 +4,7 @@ class, Interaction's prompt graph, and Workspace scopes."""
 
 from __future__ import annotations
 
+from activation import NoEngine
 from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
 from entelia_interaction import InteractionState, UserInteraction
@@ -109,7 +110,7 @@ def test_a_replaced_worker_never_invokes_an_earlier_intent(monkeypatch, effect_l
     s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
     view = lambda s: View(sb.typed_state(s), {A: Payload([]), B: Payload([])})  # noqa: E731
 
-    class Activation:
+    class Activation(NoEngine):
         def __init__(self, right: int, left: float = 3000) -> None:
             self.executor, self.right, self.ended, self.lease_ms, self.lease_left_ms = "tool", right, False, 3000, left
 
@@ -142,7 +143,7 @@ def test_no_invocation_without_enough_lease_left(monkeypatch, effect_ledger):
     s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[], record=[{**job, "st": "intent", "x": 7}])
     view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
 
-    class Activation:
+    class Activation(NoEngine):
         executor, right, ended, lease_ms = "tool", 7, False, 3000
 
         def __init__(self, left: float) -> None:
@@ -171,7 +172,7 @@ def test_no_intent_without_enough_lease_left(monkeypatch):
     s = SandboxState(ws=B, runtime={"id": "sbx-1", "status": "bound"}, work=[{**job, "status": "ready", "attached": {"resource": "r"}}])
     view = View(sb.typed_state(s), {A: Payload([]), B: Payload([])})
 
-    class Activation:
+    class Activation(NoEngine):
         executor, right, ended, lease_ms, lease_left_ms = "tool", 7, False, 3000, 500
 
     monkeypatch.setattr(runtime, "current", lambda: Activation())
@@ -283,7 +284,7 @@ def test_an_invocation_that_cannot_tell_its_effect_is_uncertain_not_done(monkeyp
     from entelia_sandbox import Sandbox, SandboxState
     from entelia_std import runtime
 
-    class Activation:
+    class Activation(NoEngine):
         executor, right, n, ended, lease_ms, lease_left_ms = "sandbox", 7, 1, False, 3000, 3000
     monkeypatch.setattr(runtime, "_invoked", {})
     monkeypatch.setattr(runtime, "current", lambda: Activation())

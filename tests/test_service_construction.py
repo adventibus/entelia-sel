@@ -5,6 +5,7 @@ class), Auth (ends bound by the service; credentials under the binding). The Age
 from __future__ import annotations
 
 import pytest
+from activation import NoEngine
 from entelia import initialization
 from entelia.initialization import InitError
 from entelia.program import translate
@@ -76,7 +77,7 @@ CALL = {"op": "invoke", "operation": "word_stats", "input": {"text": "a b"}, "cr
 def test_mcp_is_nonrepeatable_unless_configured(monkeypatch, effect_ledger):
     from entelia_std import runtime
 
-    class Activation:
+    class Activation(NoEngine):
         executor, right, ended, lease_ms, lease_left_ms = "tool", 7, False, 3000, 3000
 
     monkeypatch.setattr(runtime, "current", lambda: Activation())
@@ -202,7 +203,7 @@ def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypat
 
     rights = iter(range(9100, 9200))  # each settle its own activation: the runtime keeps one start per right
 
-    class Activation:
+    class Activation(NoEngine):
         executor, ended, lease_ms, lease_left_ms = "tool", False, 3000, 3000
 
         def __init__(self, right):

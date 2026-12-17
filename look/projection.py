@@ -60,6 +60,8 @@ def project(programs):
         if found is None or found[0] not in programs:
             return P.state_of(data)
         cls = programs[found[0]]
+        if not hasattr(cls, "OPS"):         # the user a test plays: no program of SEL's
+            return P.state_of(data)
         s = cls.State.from_value(found[1])
         shown = registry(s) if hasattr(s, "table") else agent(s) if hasattr(s, "children") else tool(s, cls.effect)
         if hasattr(s, "table"):

@@ -449,8 +449,13 @@ class Ledger:
 
     @staticmethod
     def _result(row: dict, what: str, commit: list) -> None:
-        if not row["results"] or row["results"][-1] != [what, *commit]:
-            row["results"].append([what, *commit])
+        """The last one counts. A Worker whose right has ended may still finish its call and say ``done``: its
+        commit is never applied, so it does not count over what a later right has told (rights only grow)."""
+        said, all_ = [what, *commit], row["results"]
+        if said in all_[-2:]:
+            return
+        late = bool(all_) and None not in (commit[0], all_[-1][1]) and commit[0] < all_[-1][1]
+        all_.insert(len(all_) - late, said)
 
     def finish(self, call_id: str, outcome: str | None, out: Any, told: tuple[str, list] | None) -> None:
         """The last attempt ended ``finished`` or ``failed`` with ``out`` (None: no news of it); ``told``:

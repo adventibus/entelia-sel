@@ -305,11 +305,15 @@ class Agent(Service, StandardExecutor[AgentState]):
         if tool is None:
             return self.result(s, w.cid, P.refused("unknown_tool"))
         if tool["service"] == "agents":
+            if not isinstance(inp, dict) or not isinstance(inp.get("task"), str) or not isinstance(inp.get("prefix"), str):
+                return self.result(s, w.cid, P.refused("bad_request"))
             if len(s.children) >= CHILDREN:
                 return self.result(s, w.cid, P.refused("too_many_subagents"))
             s.children[w.cid] = Child(inp["task"], inp["prefix"], inp.get("write") is True)
             w.status = Status.DELEGATED
             return
+        if not isinstance(inp, dict):
+            return self.result(s, w.cid, P.refused("bad_request"))
         w.service, w.req = tool["service"], {**inp, "op": tool["op"]}
         if any(u.digest == effect_digest(w.service, w.req) for u in s.uncertain):
             return self.result(s, w.cid, P.refused("uncertain_not_repeated"))

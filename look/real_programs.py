@@ -64,15 +64,19 @@ class Files(T.ToolService):
 
     def reserve(self, s, call):
         out = super().reserve(s, call)
-        point("reserved")                   # then the last check that the right is still held
+        if out:
+            point("reserved")               # then the last check that the right is still held
         return out
 
     def invoke(self, s, req):
         point("start")                      # the check is past: nothing of ours stops the call any more
         if req["op"] == "read":
             return P.ok({"text": runtime.config().get("text", "")})
+        slow = runtime.config().get("effect_ms", 0) / 2000
+        time.sleep(slow)
         with open(runtime.config()["effects_log"], "a") as f:
             f.write(json.dumps({"path": req["path"], "pid": os.getpid(), "at": time.time()}) + "\n")
+        time.sleep(slow)
         point("made")
         return P.ok({"written": req["path"]})
 
