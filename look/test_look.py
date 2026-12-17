@@ -77,8 +77,9 @@ class Script(Model):
         first = ms[at]["text"]; n = sum(m["role"] == "tool" for m in ms[at:])
         def calls(*c): return P.ok({"text": "", "calls": [{"id": str(i), "name": a, "input": b} for i, (a, b) in enumerate(c)], "stop": "tool"})
         if first == "two" and n == 0: return calls(("workspace__write", {"path": "a"}), ("workspace__write", {"path": "b"}))
+        if first == "sub" and n == 0: return calls(("workspace__write", {"path": "c"}))
         if first == "boom" and n == 0: return calls(("workspace__write", {"path": "boom"}))
-        if first == "child" and n == 0: return calls(("agents__delegate", {"task": "hi", "prefix": "/x"}))
+        if first == "child" and n == 0: return calls(("agents__delegate", {"task": "sub", "prefix": "/x", "write": True}))
         return P.ok({"text": f"done {first} {n}", "calls": [], "stop": "end"})
 
 def drain(o, s):
@@ -103,7 +104,7 @@ def build(*texts, approve=(), close=True, files="files"):
         elif close: s.run(); s.out += drain(s.u, s)
     return s, drive
 
-@pytest.mark.parametrize("text,answer,calls", [("hello", "done hello 0", []), ("two", "done two 2", ["a", "b"]), ("child", "done child 1", [])])
+@pytest.mark.parametrize("text,answer,calls", [("hello", "done hello 0", []), ("two", "done two 2", ["a", "b"]), ("child", "done child 1", ["c"])])
 def test_agent(text, answer, calls):
     def b(): s, b.drive = build(text, approve=["workspace__write"] if text == "two" else []); return s
     def holds(s):

@@ -147,7 +147,9 @@ class Agent(Service, StandardExecutor[AgentState]):
             case _:
                 if req["op"] == "task":
                     s.once = True
-                    s.tools |= {n: P.ep(r) for n, r in req.get("tools", {}).items() if ctx.owns(P.ep(r))}
+                    given = {n: t for n, t in req.get("tools", {}).items() if ctx.owns(P.ep(t["ep"]))}
+                    s.tools |= {n: P.ep(t["ep"]) for n, t in given.items()}
+                    s.services |= {n: t["desc"] for n, t in given.items()}
                 s.inbox.append(job)         # served in the order they were accepted, which need not be that of sending
 
     @state(Phase.IDLE)
@@ -187,6 +189,8 @@ class Agent(Service, StandardExecutor[AgentState]):
 
     def answer_turn(self, ctx):
         s = ctx.state
+        if s.once and s.work:
+            return                          # a subagent answers once: with what became of everything it had sent
         if s.turn.stopped:
             ctx.commit()                    # the Model may have answered in the same commit: the stop came first, on record
         self.tell(s, "answer", text=s.turn.end)
@@ -200,7 +204,7 @@ class Agent(Service, StandardExecutor[AgentState]):
 
     def unreported(self, s) -> dict:
         """The effects of unknown outcome the user has not been told of."""
-        new = [{**u.req, "call_id": u.call_id} for u in s.uncertain if not u.reported]
+        new = [{**u.req, "service": u.service, "call_id": u.call_id} for u in s.uncertain if not u.reported]
         for u in s.uncertain:
             u.reported = True
         return {"uncertain": new} if new else {}
@@ -379,7 +383,7 @@ class Agent(Service, StandardExecutor[AgentState]):
         ctx.transfer(env, via=c.end)
         ctx.send(c.end, P.Env(P.ref(env)))
         ctx.transfer(c.files, via=c.end)
-        self.call(ctx, c.end, {"op": "task", "text": c.task, "tools": {"workspace": P.ref(c.files)}}, For.CHILD, cid)
+        self.call(ctx, c.end, {"op": "task", "text": c.task, "tools": {"workspace": {"ep": P.ref(c.files), "desc": s.services["workspace"]}}}, For.CHILD, cid)
         c.step, c.waiting = Step.RUN, True
 
     def child_answered(self, ctx, cid, out):
@@ -398,7 +402,10 @@ class Agent(Service, StandardExecutor[AgentState]):
                 c.stop = True               # it exists already: it is told to close
                 self.result(s, cid, out)
             case Step.RUN:
-                c.step = Step.RETURN        # its answer is the tool's result
+                c.step = Step.RETURN        # its answer is the tool's result, and its unknown effects are ours to tell
+                for u in (out.get("ok") or {}).get("uncertain", []):
+                    req = {k: v for k, v in u.items() if k not in ("service", "call_id")}
+                    s.uncertain.append(Unknown(u["service"], req, effect_digest(u["service"], req), u["call_id"]))
                 self.result(s, cid, out)
 
     # ---- the beginning and the end ------------------------------------------------------------
@@ -430,7 +437,7 @@ class Agent(Service, StandardExecutor[AgentState]):
     def set_up(self, ctx, about, out):
         s = ctx.state
         if about == "list":
-            s.services = dict(out["ok"]["entries"]) if P.outcome(out) == "ok" else {}
+            s.services = {**(dict(out["ok"]["entries"]) if P.outcome(out) == "ok" else {}), **s.services}
         elif ctx.owns(end := P.ep(P.ok_end(out))):
             s.tools[about] = end
         else:
