@@ -3,7 +3,7 @@ identity); the Worker's configuration says how it is reached, by transport (``ba
 
 from __future__ import annotations
 
-from entelia_std import bounds, credentials, decimals, effects
+from entelia_std import bounds, credentials, decimals, effects, oauth
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.keyed import Job
@@ -123,7 +123,10 @@ class Mcp(ToolService[McpState]):
 
     def invoke(self, s: McpState, job: Job) -> dict:
         req = job.req
-        client, own = connect(s.server, runtime.config())
+        try:
+            client, own = connect(s.server, runtime.config())
+        except credentials.StoreUnavailable:  # before anything was sent: a refusal, not an uncertainty
+            return P.refused("store_unavailable")
         if req["op"] == "list":  # each tool with its description and schemas (SEL15)
             [r] = client.session(s.server, [{"method": "tools/list", "params": {}}], own)
             if "error" in r:
@@ -134,8 +137,10 @@ class Mcp(ToolService[McpState]):
                             for t in r.get("result", {}).get("tools", [])])
         try:
             secret = credentials.resolve(req.get("cred"), s.resource, trusted(s.server, runtime.config()))
-        except credentials.StoreUnavailable:  # before anything was sent: a refusal, not an uncertainty
+        except credentials.StoreUnavailable:
             return P.refused("store_unavailable")
+        except oauth.OAuthError:
+            return P.refused("bad_credential")
         if secret is None:
             return P.refused("bad_credential")
         [r] = client.session(s.server, [{"method": "tools/call", "params": {

@@ -33,7 +33,7 @@ class ClaudeBackend:
                 from .targets import Unresolvable
                 raise Unresolvable("an anthropic target needs a service with a secret, or one configured ambient")
             given = {k: v for k, v in (("api_key", self.conn.get("secret")), ("base_url", self.conn.get("endpoint"))) if v}
-            self._client = anthropic.Anthropic(**given)
+            self._client = anthropic.Anthropic(max_retries=0, **given)   # the Tool decides what is sent again, and has it in its ledger
         return self._client
 
     @staticmethod

@@ -92,9 +92,10 @@ class ChatCompletions:
 
     @staticmethod
     def _assembled(lines: Any, on_delta: Callable[[str], None]) -> dict:
-        text, calls, finish = [], {}, None
+        text, calls, finish, done = [], {}, None, False
         for raw in lines:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
+            done = done or line == "data: [DONE]"
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             chunk = decimals.loads(line[5:], constants=True)
@@ -115,6 +116,8 @@ class ChatCompletions:
                 acc["function"]["name"] += f.get("name") or ""
                 acc["function"]["arguments"] += f.get("arguments") or ""
             finish = choice.get("finish_reason") or finish
+        if finish is None and not done:
+            raise Transient("the stream ended before the answer did")
         for at in calls.values():
             for acc in at:
                 acc["function"]["arguments"] = _once(acc["function"]["arguments"])

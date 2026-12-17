@@ -237,6 +237,20 @@ def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refus
         J.loads(got["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
 
 
+def test_a_stream_cut_off_before_its_end_is_no_answer():
+    said = 'data: {"choices": [{"delta": {"content": "half an ans"}}]}'
+    with pytest.raises(Transient):
+        ChatCompletions._assembled([said], lambda _: None)
+    assert ChatCompletions._assembled([said, "data: [DONE]"], lambda _: None)["choices"][0]["message"]["content"] == "half an ans"
+
+
+def test_the_claude_client_sends_a_request_once():
+    """What is sent again is the Tool's decision, recorded in its ledger: an effect of a nonrepeatable service is not repeated."""
+    from entelia_model.claude import ClaudeBackend
+    pytest.importorskip("anthropic")
+    assert ClaudeBackend({}, {"secret": "x"}).client().max_retries == 0
+
+
 def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_else():
     """A replayed request on the reference deployment: gpt-oss (several providers) closes an
     object once too often (``{"data": "…"}}``) and leaks a format token into a name

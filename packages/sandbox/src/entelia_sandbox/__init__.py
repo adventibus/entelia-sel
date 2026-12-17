@@ -10,7 +10,7 @@ import re
 from entelia import Endpoint
 from entelia.standard import HandlerContext, State, TransitionContext, state
 from entelia_std import protocol as P
-from entelia_std import runtime
+from entelia_std import process, runtime
 from entelia_std import scope as S
 from entelia_std.keyed import Job, Pending, mentioned
 from entelia_std.record import Kept, St
@@ -122,6 +122,8 @@ class Sandbox(ToolService[SandboxState]):
         return {"driver": s.driver, "runtime": s.runtime and s.runtime.id}
 
     def gone(self, s: SandboxState, row: dict) -> bool | None:
+        if any((a["owner"] or {}).get("host") != process.host_id() for a in row["attempts"]):
+            return None  # its processes and its copy of the files are, or were, on another host
         rt, rid = resolve(s.driver), s.runtime.id
         if not hasattr(rt, "ended") or not hasattr(rt, "unwritten"):
             return None  # a driver that cannot tell
@@ -162,14 +164,25 @@ class Sandbox(ToolService[SandboxState]):
             if not ctx.view.endpoints:
                 ctx.terminate()
             return
-        for a in [a for a in s.attaching if a.asked is None]:
-            resolve(s.driver)  # Unresolvable: not served here
-            a.asked = self.call(ctx, s.ws, {"op": "attach"}, "attach")
+        self.attach(ctx)
         super().serve(ctx)
+        self.attach(ctx)                    # for a run read together with the ``bind`` it needed
         s.attaching = [a for a in s.attaching if a.answer is None]  # of a run refused after all
         if self.unreachable(ctx):
             self.give_back(ctx)
             s.ended = True
+
+    def attach(self, ctx: TransitionContext[SandboxState]) -> None:
+        for a in [a for a in ctx.state.attaching if a.asked is None]:
+            resolve(ctx.state.driver)  # Unresolvable: not served here
+            a.asked = self.call(ctx, ctx.state.ws, {"op": "attach"}, "attach")
+
+    def serve_once(self, ctx: TransitionContext[SandboxState], job: Job, local: bool) -> None:
+        s = ctx.state
+        if job.req["op"] in RUNS and self.unfit(s, job) is None and all(a.job != job for a in s.attaching):
+            s.attaching.append(Attaching(job))      # unfit when it was read, and not any more
+        else:
+            super().serve_once(ctx, job, local)
 
     def unreachable(self, ctx: TransitionContext[SandboxState]) -> bool:
         """Made by a provider that gave it its spawn end, with no end left but that one and its Workspace end, its

@@ -77,7 +77,7 @@ class _Session:
         self.next_id = 1
         self.used = time.monotonic()
         self.lock = threading.Lock()
-        self.open = False
+        self.open = self.closed = False
 
     def post(self, message: dict, sent_matters: bool) -> tuple[httpx.Response | None, dict | None]:
         try:
@@ -139,7 +139,7 @@ class _Session:
                 self.http.delete(self.url, headers=self.headers)
             except httpx.HTTPError:
                 pass
-        self.open = False
+        self.open, self.closed = False, True
         self.http.close()
 
 
@@ -177,12 +177,19 @@ class HttpClient:
     def session(self, server: str, requests: list[dict], secret: str | None) -> list[dict]:
         self._expire()
         key = (self.url, hashlib.sha256((secret or "").encode()).hexdigest())
+        while (answers := self._in_session(key, requests, secret)) is None:
+            pass  # closed while we waited for it: nothing was sent, and the next one is new
+        return answers
+
+    def _in_session(self, key: tuple[str, str], requests: list[dict], secret: str | None) -> list[dict] | None:
         with _POOL_LOCK:
             s = _POOL.get(key)
             if s is None:
                 s = _POOL[key] = _Session(self.url, self.timeout_s, secret)
             s.used = time.monotonic()  # taken: never idle to _expire before its lock is held (F.3 audit)
         with s.lock:
+            if s.closed:
+                return None
             s.used = time.monotonic()
             if not s.open and (failed := s.initialize()) is not None:
                 return [failed for _ in requests]

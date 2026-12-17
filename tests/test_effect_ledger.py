@@ -355,6 +355,25 @@ def test_recovery_from_a_gap_is_decided_and_accounted(effect_ledger, tmp_path):
     call(3, s=s).reserve()  # and it goes on
 
 
+def test_an_effect_already_told_uncertain_can_still_be_settled_after_its_row_was_lost(effect_ledger):
+    path, ledger = Path(effect_ledger["effect_ledger"]), held(effect_ledger)
+    s = state(ledger.usable())
+    c = call(1, s=s)
+    ns = ledger.ns
+    ledger.close()
+    told = entry(1, st=St.UNCERTAIN, made=[7, 1], call_id=c.call_id)
+    engine = FakeEngine(states=lambda p: tool_at(s.ledger_id, 1, [told], ns=ns))
+    out = effects_admin.recover(path, None, engine, "op", "disk lost", accept_gap=True)
+    assert out["open_intents_blocked"] == []
+    now = held(effect_ledger)
+    effects_admin.unfence(now, "op")
+    row = now.row(c.call_id)
+    assert effects.check(None, None, row, "happened", None) == {"allowed": True, "basis": "statement"}
+    assert effects.check(None, None, row, "not_happened", "seen")["why"] == "may_still_complete"
+    with pytest.raises(NeverAgain):
+        call(1, s=s).reserve()
+
+
 def test_ef10_ce_retention(effect_ledger, monkeypatch):
     """EF-10, C-e: past the audit period and the horizon a row goes; one that a backup's range, an
     open intent or a key still to come could execute again stays, however old; so do unresolved ones."""

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,19 @@ def test_a_file_of_30_mib_goes_up_and_down(deployment, storage):
     assert got is not None and hashlib.sha256(got).digest() == hashlib.sha256(data).digest()
     print("30 MiB", storage, {"rss_mb": {"engine": rss_mb(d.server.process.pid), "test+gateway": rss_mb(os.getpid()),
                                          **{n: rss_mb(p.pid) for n, p in d.workers.items()}}, "store_mb": disk_mb(d.server.dir)})
+
+
+def test_a_file_request_leaves_the_results_of_the_others_to_be_read(deployment):
+    d = deployment
+    c = d.client(ALICE, d.session(ALICE))
+    assert c.post("c1", {"op": "open"})[0] == 202
+    assert "ok" in c.file("write", PATH, text="x") and c.download(PATH) == b"x"
+    for _ in range(300):
+        if c.status("c1")["status"] == "done":
+            break
+        time.sleep(0.1)
+    assert "ok" in c.file("write", PATH, text="y")
+    assert c.status("c1")["status"] == "done" and "ok" in c.status("c1")["result"]
 
 
 def test_workers_killed_during_an_upload_lose_and_change_nothing(deployment):

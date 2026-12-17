@@ -49,11 +49,12 @@ class SessionClient:
     def generation(self) -> int | None:
         return self.view()[1].get("generation")
 
-    def lane(self, kind: str) -> list:
+    def lane(self, kind: str, own: str | None = None) -> list:
         """The open lane of ``kind``, reserved when there is none or it is full. One reserve is
         repeated with the same id and ``at`` until it is granted; a ``409`` (another reserve took
         the number, or a restore) starts again with a new id at the new ``next_seq``."""
-        held = self.lanes.get(kind)
+        name = own or kind
+        held = self.lanes.get(name)
         if held is not None and held[1] < held[2]:
             return held
         deadline, asked = time.monotonic() + self.lane_timeout_s, {}
@@ -66,8 +67,8 @@ class SessionClient:
                          "body": {"at": view["next_seq"], "generation": view["generation"], "kind": kind}}
             status, out = self.call("PUT", f"/lanes/{asked['lane']}", asked["body"])
             if status == 200:
-                self.lanes[kind] = [out["lane"], out["next"], out["to"]]
-                return self.lanes[kind]
+                self.lanes[name] = [out["lane"], out["next"], out["to"]]
+                return self.lanes[name]
             if status == 409:
                 asked = {}
             elif status != 202:
@@ -86,15 +87,15 @@ class SessionClient:
 
     # ---- requests (R3) -----------------------------------------------------------------------------
 
-    def post(self, label: str, body: dict) -> tuple[int, dict]:
+    def post(self, label: str, body: dict, own: str | None = None) -> tuple[int, dict]:
         """A new request labelled ``label``: ``(status, answer)`` of the gateway. If its lane is gone
         (``409 lane``, e.g. removed by a restore), it goes into a new lane: a new request, never a
-        resend of one whose outcome is unknown."""
+        resend of one whose outcome is unknown. ``own``: the name of a work lane apart from the others."""
         try:
-            status, out = self._send(label, body)
+            status, out = self._send(label, body, own)
             if (status, out) == (409, {"error": "lane"}):
-                self.lanes.pop(self.kind(body), None)
-                status, out = self._send(label, body)
+                self.lanes.pop(own or self.kind(body), None)
+                status, out = self._send(label, body, own)
         except Refused as e:
             return e.status, e.answer
         return status, out
@@ -103,8 +104,8 @@ class SessionClient:
     def kind(body: dict) -> str:
         return "control" if body.get("op", "task") in CONTROL else "work"
 
-    def _send(self, label: str, body: dict) -> tuple[int, dict]:
-        lane = self.lane(self.kind(body))
+    def _send(self, label: str, body: dict, own: str | None = None) -> tuple[int, dict]:
+        lane = self.lane(self.kind(body), own)
         seq = lane[1]
         lane[1] += 1
         self.sent[label] = (lane[0], seq)
@@ -169,10 +170,11 @@ class SessionClient:
 
     def file(self, action: str, path: str, timeout_s: float = 60.0, **fields: Any) -> dict:
         """One ``file`` request and its result, released once read. ``Refused`` if it is not taken, or if a
-        restore left its outcome unknown (``unknown`` before that: the session has not read it yet)."""
+        restore left its outcome unknown (``unknown`` before that: the session has not read it yet). These requests
+        have a lane of their own: to release one is to release all before it, and another's result may be unread."""
         label = f"file-{secrets.token_hex(8)}"
         deadline, generation = time.monotonic() + timeout_s, self.generation()
-        while (sent := self.post(label, {"op": "file", "action": action, "path": path, **fields}))[0] == 429:
+        while (sent := self.post(label, {"op": "file", "action": action, "path": path, **fields}, own="files"))[0] == 429:
             if time.monotonic() > deadline:  # no room until something of the session is released
                 raise Refused(*sent)
             time.sleep(self.poll_s)

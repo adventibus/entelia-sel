@@ -425,10 +425,10 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
 - **Entry:** external input `createSession {assertion, session}`. The assertion is verified in
   Compute (`Auth`) and `Allow(u, createSession)` by policy; otherwise nothing but a count is
   committed (refused) or the session is recorded `denied`.
+- **Bound:** the record of a session is never removed (a `U` is checked against it): about 110 bytes
+  each. Above half of what a commit carries (some 55 000 sessions with the default
+  `max_request_bytes`) a Provider takes no more, and counts them as `refused`.
 - **Services** (each under `Allow(u, use:<name>)`; `{principal}` in a call is filled in):
-
-The record of a session is never removed (a `U` is checked against it): about 110 bytes each. Above half of what a commit
-carries (some 55 000 sessions with the default `max_request_bytes`) a Provider takes no more, and counts them as `refused`.
 
   | `kind` | What the session gets | Example |
   |---|---|---|

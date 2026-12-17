@@ -127,6 +127,8 @@ E reconcile; E effects; E unfence --by alice
 
 - The file replaced is kept beside the new one.
 - Every intent open now is blocked: it will be `uncertain`, and is never invoked.
+- An effect already told `uncertain` gets a row again, so whoever may settle it still can: as `happened`, or as
+  `not_happened` if the service itself can tell (`reconcile`).
 - What was done after the backup is in no ledger. The gap is recorded, and `effects` shows it, with the
   calls the Tools' states still name (`unknown_in_gaps`). Every effect of that time is `unknown`.
 - **If the Engine too goes back to before the end of the gap, a call made in the gap can come again and

@@ -10,6 +10,7 @@ import pytest
 from entelia.testing.system import Crash
 from entelia_sandbox import Runtime, Sandbox, SandboxState
 from entelia_sandbox.attachment import NotAttachable
+from entelia_std import process
 from entelia_std import protocol as P
 from entelia_workspace import Scope, Workspace, WorkspaceState
 from inprocess import Bench, judged
@@ -88,6 +89,30 @@ def test_a_run_is_attached_for_itself_and_stays_within_the_bound_scope(host):
     assert sorted(host.ran) == [("e", "", "/users/alice"), ("x", "", "/users/alice"), ("y", "d", "/users/alice")]
     assert len([m for m in b.s.sent(P.Call) if m.req["op"] == "attach"]) == 5 and b.state.attaching == []
     judged(b.s)
+
+
+@pytest.mark.parametrize("first, second", [(1, 2), (2, 1)])
+def test_a_run_read_together_with_the_bind_it_needs_is_attached_or_refused(host, first, second):
+    """A channel has no order: the run may be read before the ``bind``. Either way nothing behind it waits for ever."""
+    b = sandbox()
+    b.send("a", (first, {"op": "bind", "ws": P.ref(b.ws)}), (second, run("x")))
+    b.me.give(b.ws, via=b.out["a"])
+    out = b.ask("a")
+    assert out[first] == P.ok() and b.state.attaching == [] and b.state.work == []
+    assert out[second] == P.refused("unbound") if not host.ran else "ok" in out[second]
+    assert "ok" in b.ask("a", (3, run("y")))[3]
+    judged(b.s)
+
+
+def test_only_the_host_a_command_ran_on_can_tell_that_it_is_gone(monkeypatch):
+    class Driver:
+        def ended(self, rid, call_id): return True
+        def unwritten(self, rid): return False
+    monkeypatch.setattr(entelia_sandbox, "resolve", lambda driver: Driver())
+    s = SandboxState(runtime=Runtime("sbx-1"))
+    row = lambda *hosts: {"call_id": "c", "attempts": [{"owner": {"host": h}} for h in hosts]}  # noqa: E731
+    here = process.host_id()
+    assert Sandbox().gone(s, row(here)) is True and Sandbox().gone(s, row(here, "another")) is None
 
 
 def test_the_same_run_read_again_is_answered_from_the_record(host):

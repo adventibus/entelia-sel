@@ -92,11 +92,11 @@ def tools_of(snapshot: dict) -> dict[str, dict]:
     return out
 
 
-def open_intents(tools: dict[str, dict]) -> list[tuple[str, dict]]:
-    """Intents of external effects not yet settled: those with a ``call_id``. The intent of a ``local``
-    operation (a question to a person, a binding) has none: it invokes nothing."""
+def unsettled(tools: dict[str, dict]) -> list[tuple[str, dict]]:
+    """Intents of external effects not yet settled, told ``uncertain`` or not: those with a ``call_id``. The
+    intent of a ``local`` operation (a question to a person, a binding) has none: it invokes nothing."""
     return [(name, e) for name, s in tools.items() for e in s.get("record", [])
-            if e["st"] == "intent" and e.get("call_id")]
+            if e["st"] in ("intent", "uncertain") and e.get("call_id")]
 
 
 def namespace_of(snapshot: dict) -> str:
@@ -155,9 +155,9 @@ def init(path: Path, ns: str | None, snapshot: dict) -> dict:
     ns = ns or committed
     if not ns:
         raise Refused("the system has no namespace yet: give --namespace")
-    lost = open_intents(tools)
+    lost = unsettled(tools)
     if lost:
-        raise Refused(f"{len(lost)} intents are open: what became of them is in the ledger that is "
+        raise Refused(f"{len(lost)} effects are not settled: what became of them is in the ledger that is "
                       "missing. Use recover")
     bound = sorted({s["ledger_id"] for s in tools.values() if s.get("ledger_id")})
     if bound:
@@ -392,11 +392,12 @@ def recover(path: Path, source: Path | None, engine: Engine, by: str, reason: st
     t.meta["fence"] = t.meta["fence"] or {"by": by, "reason": "recovered", "at": now_ms()}
     t.put_meta(seq=max(last, t.head[0]) + 1, kind="recovered")
     blocked = []
-    for name, e in open_intents(tools):
+    for name, e in unsettled(tools):        # with a row, each can still be settled by whoever may
         call_id = e["call_id"]
         if t.row(call_id) is None:
             t.put("reserve", _blocked(call_id, name, e, t.meta["ns"]))
-        blocked.append(call_id)
+        if e["st"] == "intent":
+            blocked.append(call_id)
     db.execute("COMMIT")
     head = t.head
     db.close()
@@ -413,7 +414,8 @@ def _blocked(call_id: str, tool: str, e: dict, ns: str) -> dict:
     return {"call_id": call_id, "seq": 0, "class": "nonrepeatable", "state": "reserved", "reserved_at": now_ms(), "gap": True,
             "identity": {"v": 1, "ns": ns, "tool": tool, "end": e["via"], "key": e["key"], "op": e["req"]["op"], "target": None},
             "req": {"digest": sha256(decimals.normal(e["req"]))}, "origin": e["req"].get("origin"), "limits": {}, "retain": False,
-            "generation": None, "intents": [[e.get("x"), e.get("n")]], "results": [], "result": None, "body": None,
+            "generation": None, "intents": [[e.get("x"), e.get("n")]],
+            "results": [["uncertain", e.get("x"), e.get("n")]] if e["st"] == "uncertain" else [], "result": None, "body": None,
             "attempts": [], "resolution": None, "provenance": None}
 
 
