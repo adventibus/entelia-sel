@@ -417,7 +417,8 @@ def answer(out: Any) -> dict:
         return {"calls": calls, "text": r.get("text", "") if isinstance(r.get("text"), str) else ""}
     if r.get("stop") == "max_tokens":
         return {"end": "the model ran out of output"}
-    return {"end": r.get("text", "") if isinstance(r.get("text"), str) else ""}
+    text = r.get("text") if isinstance(r.get("text"), str) else ""
+    return {"end": text if text.strip() else "the model gave no answer"}
 
 
 UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is not repeated automatically. "

@@ -60,6 +60,7 @@ def test_the_harness_reads_answers():
     ok = lambda **r: {"ok": {"text": "", "calls": [], "stop": "end", **r}}  # noqa: E731
     assert harness.answer(ok(text="2 lines")) == {"end": "2 lines"}
     assert harness.answer(ok(stop="refusal")) == {"end": "the model declined"}
+    assert harness.answer(ok(text="")) == harness.answer(ok(text=" \n")) == {"end": "the model gave no answer"}
     assert harness.answer(ok(calls=[{"id": "x", "name": "a", "input": 3}], stop="tool")) == {"end": "the model gave an invalid call"}
     assert harness.answer({"refused": "bad_request"}) == {"end": "the model failed: refused (bad_request)"}
     call = {"id": "x", "name": "ui__ask", "input": {}}

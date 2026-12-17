@@ -155,6 +155,7 @@ def test_a_ledger_of_another_format_is_neither_used_nor_changed(effect_ledger, s
 # ---- a real system of an earlier format ------------------------------------------------------------------------
 
 OLD = "f8c53a2"
+OLD_SDK = "6a06b88"  # the ``entelia`` commit OLD ran on: its SDK, from the repository ``ENTELIA`` names
 PLAN_OF = """
 import json, sys
 from entelia_core.bootstrap import DEFINITION, bootstrap
@@ -179,7 +180,8 @@ class System:
 
     def env(self, old: bool) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV", "ENTELIA_CATALOG")}
-        code = [self.old / "std" / "src", *sorted(self.old.glob("packages/*/src")), self.old / "tests"] if old else [HERE]
+        code = [self.old / "sdk" / "python" / "src", self.old / "std" / "src", *sorted(self.old.glob("packages/*/src")),
+                self.old / "tests"] if old else [HERE]
         return {**env, "PYTHONPATH": os.pathsep.join(map(str, code))}
 
     def start(self, old: bool, cfg: dict, gateway: dict) -> None:
@@ -250,6 +252,11 @@ def system(start_server, tmp_path):
     old = tmp_path / "old"
     old.mkdir()
     tar = subprocess.run(["git", "-C", str(REPO), "archive", OLD], check=True, capture_output=True).stdout
+    subprocess.run(["tar", "-x", "-C", str(old)], input=tar, check=True)
+    sdk = os.environ.get("ENTELIA")
+    if not sdk:
+        pytest.skip("the earlier build's SDK: set ENTELIA to the entelia repository")
+    tar = subprocess.run(["git", "-C", sdk, "archive", OLD_SDK, "sdk/python/src"], check=True, capture_output=True).stdout
     subprocess.run(["tar", "-x", "-C", str(old)], input=tar, check=True)
     s = System(tmp_path / "system", old)
     start = s.run("import json; from entelia_core.bootstrap import m0; print(json.dumps(m0()))")
