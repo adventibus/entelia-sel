@@ -4,9 +4,8 @@
  "state": {
   "changes": [],
   "ends": {},
-  "env": null,
   "failed": null,
-  "format": 3,
+  "format": 4,
   "generation": 0,
   "lock": {},
   "phase": "idle",

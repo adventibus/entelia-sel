@@ -33,6 +33,7 @@ from entelia.program import NOT_DECODED
 
 from . import bounds, decimals
 from . import protocol as P
+from .keyed import Service
 
 TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
 INTERNAL = ("ctr", "calls", "work", "member", "answers", "strays", "released", "owed")  # never an initialization parameter
@@ -203,8 +204,11 @@ def init_info(type_: str) -> dict:
     if d is not None:
         return {"params": sorted(d["params"]), "public": d.get("public", {}), "env": "env" in d["params"]}
     cls = packages.program(type_)  # programmatic: its code must be installed here
-    params = set(cls.State.field_schemas()) - {"format"} - set(INTERNAL) - set(cls.State.omit_defaults) \
-        if getattr(cls, "INIT", None) is None \
-        else set(cls.INIT) | ({"env"} if getattr(cls, "uses_env", False) else set())
+    if issubclass(cls, Service):
+        params = set(cls.INIT)
+    elif getattr(cls, "INIT", None) is None:
+        params = set(cls.State.field_schemas()) - {"format"} - set(INTERNAL) - set(cls.State.omit_defaults)
+    else:
+        params = set(cls.INIT) | ({"env"} if getattr(cls, "uses_env", False) else set())
     return {"params": sorted(params), "public": dict(getattr(cls, "PARAMS", {})),
             "env": bool(getattr(cls, "uses_env", False))}

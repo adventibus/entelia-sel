@@ -6,7 +6,8 @@ from __future__ import annotations
 from entelia_std import bounds, credentials, decimals, effects
 from entelia_std import protocol as P
 from entelia_std import runtime
-from entelia_std.tool import CLASSES, CONFIGURED, ToolService, ToolState
+from entelia_std.keyed import Job
+from entelia_std.tool import CLASSES, ToolService, ToolState
 
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,7 +61,7 @@ def listing(tools: list[dict]) -> dict:
 
 
 class McpState(ToolState):
-    format: int = 3
+    format: int = 4
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"
     # The server's effect class (SEL4), fixed at initialization: nonrepeatable unless the definition
@@ -70,17 +71,23 @@ class McpState(ToolState):
     effect: str = "nonrepeatable"
 
 
-class Mcp(ToolService):
+class Mcp(ToolService[McpState]):
     """An MCP server's tools as Tool operations (SEL15): ``list`` from ``tools/list``; ``invoke``
     maps one-to-one to ``tools/call`` with the secret a credential reference resolves to, under the
     server's configured effect class (``effect``). The call's identity, its ``call_id``, travels in
     ``_meta.idempotencyKey`` for every class but ``read``, which has none."""
 
     type = "std.mcp"
-    State = McpState
-    EFFECT = CONFIGURED  # the server's class, from the state; listing takes the same class
-    OPS = {"list": "invoke", "invoke": "invoke"}
+    effect = "nonrepeatable"  # of the type: the most a server may need. An executor's is its server's, in its state
+    OPS = frozenset({"list", "invoke"})
+    INIT = ("server", "resource", "effect")
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}}  # fixed: no rule writes it
+
+    def class_of(self, s: McpState) -> str:
+        return s.effect
+
+    def check(self, before: McpState | None, after: McpState) -> bool:
+        return super().check(before, after) and after.effect in CLASSES and (before is None or after.effect == before.effect)
 
     # Its effects (external-effects.md). MCP has no operation that tells what became of a call, so there
     # is no ``reconcile``. ``dedup_ttl_ms`` and ``effect_deadline_ms`` are the server's own guarantees,
@@ -100,7 +107,7 @@ class Mcp(ToolService):
     def dedup_ttl_ms(self, s: McpState) -> int | None:
         return self._server(s).get("dedup_ttl_ms")
 
-    def target(self, s: McpState, job: dict) -> dict:
+    def target(self, s: McpState, job: Job) -> dict:
         """The server, where it is, and the account used there: as the connection states it
         (``account``), else the name of its own secret, else the resource the call's credential is for. Never a secret, so never a URL's user or query."""
         conf = self._server(s)
@@ -111,11 +118,11 @@ class Mcp(ToolService):
     def identified(self, req: dict) -> dict:
         return {k: v for k, v in req.items() if k != "cred"}
 
-    def reachable(self, s: McpState, job: dict) -> None:
+    def reachable(self, s: McpState, job: Job) -> None:
         connect(s.server, runtime.config())  # Unresolvable: no intent, no answer
 
-    def invoke(self, s: McpState, job: dict) -> dict:
-        req = job["req"]
+    def invoke(self, s: McpState, job: Job) -> dict:
+        req = job.req
         client, own = connect(s.server, runtime.config())
         if req["op"] == "list":  # each tool with its description and schemas (SEL15)
             [r] = client.session(s.server, [{"method": "tools/list", "params": {}}], own)

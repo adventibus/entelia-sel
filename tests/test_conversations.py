@@ -328,9 +328,7 @@ def test_a_runtime_lost_with_its_worker_is_recreated_and_recorded(deployment):
     until(lambda: sandbox()["runtime"].get("lost") == 1, 30, "the loss committed")
     assert sandbox()["runtime"]["id"] == rid
     assert say("m3", "sh cat kept.txt") == "kept"
-    assert sandbox()["runtime"]["lost"] == 1 and sandbox()["runtime"]["last_lost"][1] is not None  # reused since
-    rt = sandbox()["runtime"]  # observations named by their call (end, key), only while their entry is kept
-    assert all(isinstance(m, list) and len(m) == 2 for m in rt["seen"]) and len(rt["seen"]) <= 2
+    assert sandbox()["runtime"]["lost"] == 1 and sandbox()["runtime"]["last_lost"]["key"] is not None  # reused since
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})

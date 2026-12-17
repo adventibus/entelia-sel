@@ -2,16 +2,26 @@
 
 Four independent parts, each usable alone: what we asked (``call``, ``on_reply``), what we owe
 (``answer_later``, ``send_answers``), what a server may forget (``release_keys``), and the channels
-that came back (``close_returned``). ``tend`` is the last three, for a program with no order of its own."""
+that came back (``close_returned``). ``tend`` is the last three, for a program with no order of its own.
+
+**Sizes** (``bounds``). A program that answers in the commit that reads the request keeps its state within
+``LIMIT``. A request is left unread while its answer, with those of all that waits, has no room: the
+sender waits, and nothing is lost.
+
+**Initialization** (worker-package.md §5). ``INIT`` names the fields a creator may set; every other field
+of an initial state has its default (``check``), so a type's descriptor says all there is to know."""
+from __future__ import annotations
+
 import logging
 from dataclasses import fields
-from typing import ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar
 
+from entelia import initialization
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, State, TransitionContext, handle
-from entelia_std import bounds
-from entelia_std import protocol as P
-from entelia_std.fragments import well_formed
+
+from . import bounds
+from . import protocol as P
 
 
 class Job(State):                           # a request read and not answered yet
@@ -39,6 +49,8 @@ class Link(State):                          # what the server behind an endpoint
 
 
 class ServiceState(State):
+    omit_defaults = ("next_key", "calls", "links", "answers", "strays")     # bookkeeping: in no descriptor
+    format: int = 1                         # of this type's state (docs/operations/formats.md); each type sets its own
     next_key: int = 0
     calls: dict[int, Pending] = {}
     links: dict[Endpoint, Link] = {}
@@ -60,6 +72,15 @@ def mentioned(value) -> set:
     return set()
 
 
+def well_formed(b: bytes) -> bool:
+    """``b`` is a message of the standard protocol, and a call or reply has its shape."""
+    for cls in P.StdMessage.__subclasses__():
+        m = cls.from_bytes(b)
+        if isinstance(m, cls):
+            return P.is_call(m) if isinstance(m, P.Call) else P.is_reply(m) if isinstance(m, P.Reply) else True
+    return False
+
+
 S = TypeVar("S", bound=ServiceState)
 
 
@@ -67,17 +88,55 @@ class Service(Generic[S]):
     """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
     type: ClassVar[str]
     OPS: frozenset[str] = frozenset()
-    HISTORY: tuple[str, ...] = ("links",)                    # fields that never make a returned channel needed (``needs``)
+    INIT: tuple[str, ...] = ()              # the fields a creator may set
+    PARAMS: ClassVar[dict[str, dict]] = {}          # of these, what a provider's policy may let a requester choose, with its schema
+    PARAM_SCHEMAS: ClassVar[dict[str, dict]] = {}   # narrower schemas than the fields' own
+    LIMIT = staticmethod(bounds.service)    # the most this state may take
+    HISTORY: tuple[str, ...] = ("links",)   # fields that never make a returned channel needed (``needs``)
 
     def asked(self, ctx: HandlerContext[S], job: Job): raise NotImplementedError
     def answered(self, ctx: HandlerContext[S], key: int, call: Pending, out: dict): raise NotImplementedError
 
-    def waiting(self, s) -> list:           # what it has read and not answered yet
-        return s.answers
+    # ---- its states ---------------------------------------------------------------------------
+    @classmethod
+    def descriptor(cls) -> dict | None:
+        """The type's initialization descriptor, for its package (scripts/descriptors.py)."""
+        own = cls.State.field_schemas()
+        return {**initialization.describe(cls, {n: cls.PARAM_SCHEMAS.get(n, own[n]) for n in cls.INIT}), "public": dict(cls.PARAMS)}
 
-    def full(self, s) -> bool:              # then it reads no request: the sender waits, nothing is lost
-        w = self.waiting(s)
-        return len(w) >= 32 or bounds.size([x.to_value() for x in w]) > bounds.message()
+    def check(self, before: S | None, after: S) -> bool:
+        if before is not None:
+            return True
+        plain = self.State()
+        return all(getattr(after, f.name) == getattr(plain, f.name) for f in fields(after) if f.name not in self.INIT)
+
+    def waiting(self, s: S) -> list[Any]:
+        """What it has read and not answered yet: ``Job`` and ``Answer``. **Each program adds its own.**"""
+        return list(s.answers)
+
+    def room(self, req: dict) -> int:
+        """What is kept free for the answer to ``req``."""
+        return bounds.SMALL + bounds.result()
+
+    def full(self, s: S, req: dict) -> bool:
+        waiting = self.waiting(s)
+        return bool(waiting) and (len(waiting) >= 32 or self.owed(s, req) > bounds.answers()) \
+            or self.taken(s, req) > self.LIMIT()
+
+    def owed(self, s: S, req: dict) -> int:
+        return self.room(req) + sum(self.room(w.req) if isinstance(w, Job) else bounds.size(w.out) for w in self.waiting(s))
+
+    def taken(self, s: S, req: dict) -> int:
+        """What the state comes to with ``req`` and every answer it owes then."""
+        return bounds.size(s.to_value()) + bounds.size(req) + self.owed(s, req)
+
+    def out_of_turn(self, ctx: HandlerContext[S], job: Job) -> bool:
+        """An earlier call of the same caller is unread, and there may be room for one of them only. The earlier
+        goes first: a caller releases no key while one below it is open, so with the later one kept, nothing
+        would ever make room for the earlier."""
+        if type(job.key) is not int or ctx.view.unread(ctx.via) < 2 or self.taken(ctx.state, job.req) <= self.LIMIT() // 2:
+            return False
+        return any(P.is_call(c) and type(c.key) is int and c.key < job.key for c in ctx.view.messages(ctx.via, P.Call))
 
     # ---- what arrives -------------------------------------------------------------------------
     @handle(P.Call)
@@ -89,12 +148,13 @@ class Service(Generic[S]):
         if ctx.owns(ctx.via.dual):          # both ends are ours: nobody waits for the answer
             if mine is not None and (mine.to, mine.req) == (ctx.via.dual, m.req):
                 self.settled(ctx, m.key, P.refused("returned"))     # our own call, that nobody has read
-        elif bounds.size(m.req) > bounds.message() // 2:
+        elif bounds.size(m.req) + self.room(m.req) > min(bounds.message(), self.LIMIT() * 2 // 3):
             self.answer_later(ctx, job, P.refused("too_large"))
         elif m.req["op"] not in self.OPS:
             self.answer_later(ctx, job, P.refused("unknown_op"))
-        elif self.full(ctx.state):
-            ctx.defer()
+        elif self.full(ctx.state, m.req) or any((j.via, j.key) == (job.via, job.key) for j in self.waiting(ctx.state)
+                                                if isinstance(j, Job)) or self.out_of_turn(ctx, job):
+            ctx.defer()                     # no room; or the same call again, while the first is served
         else:
             self.asked(ctx, job)
 
@@ -163,9 +223,19 @@ class Service(Generic[S]):
         ctx.state.answers.append(Answer(job, out))
 
     def send_answers(self, ctx: TransitionContext[S]):
-        for a in ctx.state.answers:
-            self.reply(ctx, a.job, a.out)
-        ctx.state.answers = []
+        """All of them in this commit if they are small, else in as many as they take."""
+        s = ctx.state
+        held = bounds.size(s.to_value())
+        sizes = [bounds.size(a.to_value()) for a in s.answers]
+        if several := sum(2 * (held + n) for n in sizes) > bounds.payload() // 8:
+            ctx.commit()
+        while s.answers:
+            now = bounds.batch(held, sizes) if several else len(sizes)
+            batch, s.answers, sizes = s.answers[:now], s.answers[now:], sizes[now:]
+            for a in batch:
+                self.reply(ctx, a.job, a.out)
+            if several:
+                ctx.commit()
 
     # ---- channels -----------------------------------------------------------------------------
     def needs(self, s) -> set:

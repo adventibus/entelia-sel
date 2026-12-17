@@ -15,6 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from entelia_std import effects, runtime
+from entelia_std import protocol as P
+from entelia_std.keyed import Job
+from entelia_std.record import Kept
 
 END = {"chan": {"init": 1}, "sign": "+"}
 
@@ -28,8 +31,13 @@ def state(ledger_id="", ledger_seq=0):
     return SimpleNamespace(ledger_id=ledger_id, ledger_seq=ledger_seq)
 
 
-def job(key, **req):
-    return {"via": END, "key": key, "req": {"op": "add", **req}}
+def job(key, **req) -> Job:
+    return Job(P.ep(END), key, {"op": "add", **req})
+
+
+def entry(key, **kept) -> dict:
+    """An entry of a Tool's record, as a snapshot has it."""
+    return Kept(job(key), **kept).to_value()
 
 
 def call(key, class_="nonrepeatable", s=None, commit=(7, 1), **declared):

@@ -6,13 +6,12 @@ unanswered. The User executor's own tests are in ``test_session_bounds.py``."""
 from __future__ import annotations
 
 import json
+import string
 from collections import Counter
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from entelia.execution import check
-from entelia.program import translate
-from entelia.wire import Endpoint, Init, Payload, View
 from entelia_agent import harness
 from entelia_interaction import InteractionState, UserInteraction
 from entelia_mcp import Mcp, McpState
@@ -21,7 +20,8 @@ from entelia_model.protocol import result
 from entelia_sandbox.attachment import LISTED, LISTED_BYTES, listed
 from entelia_std import bounds, runtime
 from entelia_std import protocol as P
-from entelia_workspace import Workspace, WorkspaceState
+from entelia_workspace import Scope, Workspace, WorkspaceState
+from inprocess import Bench
 from test_agent import SKILL, calling, make, workspace
 
 LIMIT = 16 << 20
@@ -38,38 +38,27 @@ def sent(c: Any) -> int:
     return len(json.dumps({"steps": [s.to_json() for s in c.steps], "view": "v" * 4096}))
 
 
-class Bench:
-    """A program and the ends it owns; what is written to it stays unread until it reads it."""
+def measured_bench(program: Any, make: Any, callers: int) -> Bench:
+    """Callers ``0``, ``1``, …, ``a``, …; every commit of the service is measured as it is made."""
+    b = Bench(program, make, (string.digits + string.ascii_letters)[:callers])
+    apply = b.s.apply
 
-    def __init__(self, program: Any, state: Any, ends: int) -> None:
-        self.p, self.s, self.n, self.largest = program, state, 1, 0
-        self.ends = [Endpoint(Init(i), "+") for i in range(ends)]
-        self.incoming: dict[Endpoint, Payload] = {e: Payload() for e in self.ends}
-        self.written: list[tuple[Endpoint, Any]] = []
+    def apply_measured(act: Any, steps: Any, after: Any, inputs: Any) -> Any:
+        if act.name == "it":
+            b.largest = max(b.largest, n := sent(SimpleNamespace(steps=steps)))
+            assert n <= LIMIT, f"a commit takes {n} bytes"
+        return apply(act, steps, after, inputs)
+    b.s.apply, b.largest = apply_measured, 0
+    b.got = {n: {} for n in b.out}
+    return b
 
-    def put(self, i: int, m: Any) -> None:
-        self.incoming[self.ends[i]] = self.incoming[self.ends[i]] + m.payload()
 
-    def settle(self, limit: int = 500) -> None:
-        for _ in range(limit):
-            view = View(self.p.typed_state(self.s), self.incoming)
-            c = translate(self.p, view, x=7, n=self.n, trace=True)
-            if c.kind != "step":
-                return
-            size = sent(c)
-            self.largest = max(self.largest, size)
-            assert size <= LIMIT, f"a commit takes {size} bytes"
-            after = check(view, self.n, c.steps)
-            self.n, self.s = self.n + 1, c.states[-1]
-            self.incoming = dict(after.endpoints)
-            for st in c.steps:
-                if type(st).__name__ == "Write":
-                    self.written += [(st.ep, m) for m, n in st.value.items() for _ in range(n)]
-        raise AssertionError("no rest")
-
-    def replies(self, i: int) -> dict:
-        got = [P.Reply.from_bytes(m) for e, m in self.written if e == self.ends[i]]
-        return {r.key: r.out for r in got if type(r) is P.Reply}
+def collect(b: Bench) -> dict[str, dict]:
+    """Runs to rest; every answer so far, by caller and key."""
+    b.s.run()
+    for n in b.out:
+        b.got[n] |= b.ask(n)
+    return b.got
 
 
 class Files:
@@ -96,63 +85,60 @@ class Files:
 
 def files(monkeypatch, size: int, callers: int) -> Bench:
     monkeypatch.setattr("entelia_workspace.targets.resolve", lambda *a, **k: Files(size))
-    b = Bench(Workspace(), None, callers)
-    b.s = WorkspaceState(resource="r", scopes=[[P.ref(e), f"/users/u{i}", "rw"] for i, e in enumerate(b.ends)])
-    return b
+    return measured_bench(Workspace, lambda own: WorkspaceState(resource="r", scopes=[
+        Scope(e, f"/users/u{i}", "rw") for i, e in vars(own).items()]), callers)
 
 
 def test_a_workspace_answers_everyone_who_reads_and_writes_at_once(monkeypatch):
     """One Workspace serves every session: a call with no room for its answer waits unread, and is
     answered once others' results are released."""
     b = files(monkeypatch, 1_000_000, 8)
-    for i in range(8):
-        b.put(i, P.Call(1, {"op": "read", "path": f"/users/u{i}/f"}))
-        b.put(i, P.Call(2, {"op": "write", "path": f"/users/u{i}/g", "text": "w" * 1_000_000}))
+    for i in b.out:
+        b.send(i, (1, {"op": "read", "path": f"/users/u{i}/f"}), (2, {"op": "write", "path": f"/users/u{i}/g", "text": "w" * 1_000_000}))
     for _ in range(40):
-        b.settle()
-        if all(len(b.replies(i)) == 2 for i in range(8)):
+        if all(len(got) == 2 for got in collect(b).values()):
             break
-        for i in range(8):  # each caller releases what it has read
-            done = b.replies(i)
-            b.put(i, P.Release(3 if len(done) == 2 else 2 if 1 in done else 1))
-    assert all(P.outcome(out) == "ok" for i in range(8) for out in b.replies(i).values())
-    assert all(len(b.replies(i)) == 2 for i in range(8))
+        for i, got in b.got.items():  # each caller releases what it has read
+            b.send(i, P.Release(3 if len(got) == 2 else 2 if 1 in got else 1))
+    assert all(P.outcome(got[k]) == "ok" for got in b.got.values() for k in (1, 2))
 
 
 def test_a_read_above_the_bound_is_refused_with_its_size_and_read_in_parts(monkeypatch):
     b = files(monkeypatch, 3_000_000, 1)
-    b.put(0, P.Call(1, {"op": "read", "path": "/users/u0/f"}))
-    b.put(0, P.Call(2, {"op": "list", "path": "/users/u0/d"}))
-    b.settle()
-    why = b.replies(0)[1]["refused"]
+    got = b.ask("0", (1, {"op": "read", "path": "/users/u0/f"}), (2, {"op": "list", "path": "/users/u0/d"}))
+    why = got[1]["refused"]
     assert why.startswith("too_large: 3000000 bytes, at most ") and "offset and length" in why
-    assert b.replies(0)[2] == P.refused("too_large: 20000 names in one directory")
-    at, key, got = 0, 3, 0
+    assert got[2] == P.refused("too_large: 20000 names in one directory")
+    at, key, read = 0, 3, 0
     while at < 3_000_000:
-        b.put(0, P.Release(key))
-        b.put(0, P.Call(key, {"op": "read", "path": "/users/u0/f", "offset": at, "length": 1_000_000}))
-        b.settle()
-        out = b.replies(0)[key]["ok"]
+        b.send("0", P.Release(key))
+        out = b.ask("0", (key, {"op": "read", "path": "/users/u0/f", "offset": at, "length": 1_000_000}))[key]["ok"]
         assert out["size"] == 3_000_000 and out["next"] == at + len(out["text"])
-        at, key, got = out["next"], key + 1, got + len(out["text"])
-    assert got == 3_000_000
+        at, key, read = out["next"], key + 1, read + len(out["text"])
+    assert read == 3_000_000
 
 
-def test_a_models_answer_above_the_bound_is_refused_and_every_caller_is_served(monkeypatch):
-    class Big:
-        def infer(self, model: str, request: dict) -> dict:
-            return result("a" * len(request["messages"][0]["text"]))
-    monkeypatch.setattr("entelia_model.targets.resolve", lambda *a, **k: Big())
-    b = Bench(Model(), ModelState(model="m"), 10)
-    for i in range(10):
-        b.put(i, P.Call(1, {"op": "infer", "messages": [{"role": "user", "text": "q" * (200 << 10)}]}))
-        b.put(i, P.Call(2, {"op": "infer", "messages": [{"role": "user", "text": "q" * (400 << 10)}]}))
+class Echo:
+    """A model whose answer is as long as the question."""
+    effect = "read"
+
+    def __init__(self, cfg: Any, conn: Any) -> None:
+        pass
+
+    def infer(self, model: str, request: dict) -> dict:
+        return result("a" * len(request["messages"][0]["text"]))
+
+
+def test_a_models_answer_above_the_bound_is_refused_and_every_caller_is_served():
+    runtime.configure({**runtime.config(), "model_drivers": {"echo": f"{__name__}:Echo"}})
+    b = measured_bench(Model, lambda own: ModelState(model="m", target={"driver": "echo"}), 10)
+    for i in b.out:
+        b.send(i, *((k, {"op": "infer", "messages": [{"role": "user", "text": "q" * (n << 10)}]}) for k, n in ((1, 200), (2, 400))))
     for _ in range(40):
-        b.settle()
-        for i in range(10):
-            b.put(i, P.Release(min(k for k in (1, 2, 3) if k not in b.replies(i))))
-    for i in range(10):
-        assert P.outcome(b.replies(i)[1]) == "ok" and b.replies(i)[2]["refused"].startswith("result_too_large")
+        for i, got in collect(b).items():
+            b.send(i, P.Release(min(k for k in (1, 2, 3) if k not in got)))
+    for got in b.got.values():
+        assert P.outcome(got[1]) == "ok" and got[2]["refused"].startswith("result_too_large")
 
 
 def test_an_mcp_tools_large_result_is_cut_and_one_outside_the_data_model_told(monkeypatch):
@@ -162,12 +148,10 @@ def test_an_mcp_tools_large_result_is_cut_and_one_outside_the_data_model_told(mo
             return [{"result": {"content": [{"type": "text", "text": "t" * size if size else "\ud800"}]}}]
     monkeypatch.setattr("entelia_mcp.connect", lambda *a, **k: (Client(), None))
     monkeypatch.setattr("entelia_mcp.credentials.resolve", lambda *a, **k: "secret")
-    b = Bench(Mcp(), McpState(server="s", effect="idempotent"), 1)
-    for k, args in ((1, {"size": 3 << 20}), (2, {})):
-        b.put(0, P.Call(k, {"op": "invoke", "operation": "t", "input": args, "cred": {}}))
-    b.settle()
-    assert all(P.outcome(o) == "ok" for o in b.replies(0).values()), {k: str(o)[:200] for k, o in b.replies(0).items()}
-    cut, odd = b.replies(0)[1]["ok"], b.replies(0)[2]["ok"]  # it ran: never told as a refusal
+    b = measured_bench(Mcp, lambda own: McpState(server="s", effect="idempotent"), 1)
+    got = b.ask("0", *((k, {"op": "invoke", "operation": "t", "input": args, "cred": "c"}) for k, args in ((1, {"size": 3 << 20}), (2, {}))))
+    assert all(P.outcome(o) == "ok" for o in got.values()), {k: str(o)[:200] for k, o in got.items()}
+    cut, odd = got[1]["ok"], got[2]["ok"]  # it ran: never told as a refusal
     assert cut["bytes"] > 3 << 20 and len(cut["truncated"]) < bounds.result()
     assert "ud800" in odd["truncated"]
 
@@ -180,15 +164,11 @@ def test_a_sandboxs_file_lists_are_bounded_and_say_how_many_more():
 
 
 def test_a_question_above_its_bound_is_refused_and_many_notices_fit():
-    b = Bench(UserInteraction(), None, 3)
-    b.s = InteractionState(parent=b.ends[0])
-    b.put(1, P.Call(1, {"op": "ask", "question": "q" * (bounds.prompt() + 1)}))
-    for k in range(2, 60):
-        b.put(1, P.Call(k, {"op": "ask", "question": "q" * (bounds.prompt() - 200)}))
-    b.settle()
-    assert b.replies(1)[1] == P.refused("too_long")
-    asked = [m for e, m in b.written if type(P.Prompt.from_bytes(m)) is P.Prompt]
-    assert len(asked) > 30
+    b = measured_bench(UserInteraction, lambda own: InteractionState(parent=vars(own)["0"]), 2)
+    got = b.ask("1", (1, {"op": "ask", "question": "q" * (bounds.prompt() + 1)}),
+                *((k, {"op": "ask", "question": "q" * (bounds.prompt() - 200)}) for k in range(2, 60)))
+    assert got == {1: P.refused("too_long")}
+    assert len(b.s.sent(P.Prompt)) > 30
 
 
 # ---- the Agent -------------------------------------------------------------------------------------

@@ -304,7 +304,7 @@ def test_each_session_has_its_own_sandbox(deployment):
     d.prompted(ALICE, s1)
     sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
     assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
-    runs = [[e for e in x["record"] if e["req"]["op"] == "run"] for x in sandboxes.values()]
+    runs = [[e for e in x["record"] if e["job"]["req"]["op"] == "run"] for x in sandboxes.values()]
     ran = [r for r in runs if r]
     assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"].split()[0] == "3", runs
     assert s2  # the other session's Sandbox ran nothing

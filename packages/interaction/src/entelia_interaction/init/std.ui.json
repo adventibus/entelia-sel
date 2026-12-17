@@ -1,24 +1,5 @@
 {
  "params": {
-  "closing": {
-   "anyOf": [
-    {
-     "type": "string"
-    },
-    {
-     "type": "null"
-    }
-   ]
-  },
-  "ids": {
-   "items": {
-    "type": "endpoint"
-   },
-   "type": "array"
-  },
-  "notices": {
-   "type": "array"
-  },
   "parent": {
    "anyOf": [
     {
@@ -32,11 +13,7 @@
  },
  "public": {},
  "state": {
-  "closing": null,
-  "env": null,
-  "format": 2,
-  "ids": [],
-  "notices": [],
+  "format": 3,
   "parent": null
  },
  "type": "std.ui"

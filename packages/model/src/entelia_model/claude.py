@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from entelia.errors import Transient
 from entelia_std import decimals
 
 from .protocol import result
@@ -18,6 +19,8 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class ClaudeBackend:
+    effect = "read"  # the Messages API, with no tools but the caller's own: a request only answers; it is charged each time
+
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any] | None = None, client: Any = None) -> None:
         self.effort = cfg.get("claude_effort", "medium")
         self.conn = conn or {}
@@ -69,10 +72,10 @@ class ClaudeBackend:
         try:
             response = self._create(client, model, request, tools)
         except anthropic.APIConnectionError as e:  # timeouts included: tried again (finding #6)
-            raise runtime.Transient(type(e).__name__) from None
+            raise Transient(type(e).__name__) from None
         except anthropic.APIStatusError as e:
             if e.status_code in runtime.TRANSIENT_STATUS:
-                raise runtime.Transient(f"HTTP {e.status_code}") from None
+                raise Transient(f"HTTP {e.status_code}") from None
             raise BackendError(f"HTTP {e.status_code}") from None
         try:
             answer = decimals.loads(response)

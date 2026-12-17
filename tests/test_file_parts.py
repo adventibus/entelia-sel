@@ -12,18 +12,20 @@ import time
 from typing import Any
 
 import pytest
+from entelia.raw import Endpoint, Init
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
-from entelia_workspace import Workspace, WorkspaceState, parts, targets
+from entelia_std.keyed import Job
+from entelia_workspace import Scope, Workspace, WorkspaceState, parts, targets
 from entelia_workspace.backend import OutOfScope
 from entelia_workspace.storage import LocalStorage
 
 from fixtures.files import unversioned
 from fixtures.minio import minio, s3_storage  # noqa: F401
-from test_effect_tools import A as END
-from test_effect_tools import ledger, served  # noqa: F401
+from inprocess import Bench
 
 A, B = "/u/alice", "/u/bob"
+END = Endpoint(Init(0), "+")
 PATH = "/u/alice/docs/report.pdf"
 SMALL = {"max_file_bytes": 1 << 20}
 
@@ -226,10 +228,10 @@ def test_what_is_staged_is_no_users_and_no_sandboxs(tmp_path, monkeypatch):
     c = Client(store, b"abcdef", scope="/", path="/a.txt")
     c.part(0, 3)
     [staged] = [f"{parts.STAGE}/{s}" for s in c.staged()]
-    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: ("end", "/", "rw")))
+    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: Scope(END, "/", "rw")))
     ws, s = Workspace(), WorkspaceState(resource="users")
     try:
-        ask = lambda req: ws.invoke(s, {"via": "end", "req": req})  # noqa: E731
+        ask = lambda req: ws.invoke(s, Job(END, 1, req))  # noqa: E731
         store.write("users", "/", "/.entelia/mine", "x")
         assert ask({"op": "list", "path": "/.entelia"}) == P.ok({"names": ["mine"]})
         for path in (parts.STAGE, staged, f"{parts.STAGE}/new"):
@@ -379,74 +381,66 @@ def test_a_reader_of_ranges_can_tell_that_the_file_changed(store):
 # ---- reads need no ledger ---------------------------------------------------------------------------------------
 
 
-def test_reads_are_served_without_a_ledger_and_writes_are_not(served, tmp_path):
-    """The class of the Tool stays one, ``idempotent``; only what changes something is reserved."""
+def workspace() -> Bench:
+    return Bench(Workspace, lambda own: WorkspaceState(resource="users", scopes=[Scope(own.a, A, "rw")]))
+
+
+@pytest.fixture
+def users(tmp_path):
+    """The storage ``users``, and the configuration that names it."""
     (tmp_path / "w").mkdir()
     cfg = {"storage": {"users": str(tmp_path / "w")}}
     local = LocalStorage(cfg)
     targets.stamp(local, "users")
+    yield local, cfg
+    runtime.configure({})
+
+
+def test_reads_are_served_without_a_ledger_and_writes_are_not(users):
+    """The class of the Tool stays one, ``idempotent``; only what changes something is reserved."""
+    local, cfg = users
     local.write("users", A, PATH, "hi")
     runtime.configure(cfg)  # no ``effect_ledger``
-    s = WorkspaceState(resource="users", scopes=[[END.to_json(), A, "rw"]])
+    b = workspace()
     up = {"upload": "u", "size": 1, "sha256": "0" * 64}
-    try:
-        for key, req in enumerate(({"op": "read"}, {"op": "stat"}, {"op": "list", "path": A}, {"op": "write_status", **up}), 1):
-            s, [out] = served(Workspace(), s, key, {"path": PATH, **req}, right=1)
-            assert "ok" in out, (req, out)
-        assert [(e["st"], "call_id" in e) for e in s.record] == [("done", False)] * 4 and not s.ledger_id
-        for req in ({"op": "write", "text": "x"}, {"op": "delete"}, {"op": "write_part", **up, "offset": 0, "data": "eA=="},
-                    {"op": "write_end", **up}, {"op": "write_cancel", **up}, {"op": "attach"}):
-            with pytest.raises(effects.Unusable):
-                served(Workspace(), s, 9, {"path": PATH, **req}, right=1)
-        assert unversioned(local.stat("users", A, PATH)) == {"kind": "file", "size": 2}
-    finally:
-        runtime.configure({})
+    outs = b.ask("a", *((key, {"path": PATH, **req}) for key, req in enumerate(
+        ({"op": "read"}, {"op": "stat"}, {"op": "list", "path": A}, {"op": "write_status", **up}), 1)))
+    assert len(outs) == 4 and all("ok" in out for out in outs.values()), outs
+    assert all((k.st.value, k.call_id) == ("done", None) for k in b.state.record) and not b.state.ledger_id
+    for req in ({"op": "write", "text": "x"}, {"op": "delete"}, {"op": "write_part", **up, "offset": 0, "data": "eA=="},
+                {"op": "write_end", **up}, {"op": "write_cancel", **up}, {"op": "attach"}):
+        b = workspace()
+        b.send("a", (9, {"path": PATH, **req}))
+        with pytest.raises(effects.Unusable):
+            b.s.run()
+    assert unversioned(local.stat("users", A, PATH)) == {"kind": "file", "size": 2}
 
 
-def test_a_read_passes_a_write_only_while_the_ledger_cannot_be_used(served, effect_ledger, tmp_path):
-    (tmp_path / "w").mkdir()
-    cfg = {"storage": {"users": str(tmp_path / "w")}}
-    local = LocalStorage(cfg)
-    targets.stamp(local, "users")
+def test_a_read_passes_a_write_only_while_the_ledger_cannot_be_used(users, effect_ledger):
+    local, cfg = users
     local.write("users", A, PATH, "old")
-    state = lambda: WorkspaceState(resource="users", scopes=[[END.to_json(), A, "rw"]], work=[  # noqa: E731
-        {"via": END.to_json(), "key": 1, "status": "ready", "req": {"op": "write", "path": PATH, "text": "new"}},
-        {"via": END.to_json(), "key": 2, "status": "ready", "req": {"op": "read", "path": PATH}}])
-    try:
-        runtime.configure(cfg)
-        s = state()
-        with pytest.raises(effects.Unusable):  # it answers the read, then stops at the write
-            served(Workspace(), s, right=1)
-        assert local.read_bytes("users", A, PATH) == b"old"
-        runtime.configure({**effect_ledger, **cfg})
-        _, outs = served(Workspace(), state(), right=1)
-        assert ["text" in o["ok"] for o in outs] == [False, True] and outs[1]["ok"]["text"] == "new"
-    finally:
-        runtime.configure({})
-
-
-def test_a_part_is_one_idempotent_effect_and_its_bytes_stay_out_of_the_ledger(served, effect_ledger, ledger, tmp_path):
-    (tmp_path / "w").mkdir()
-    cfg = {"storage": {"users": str(tmp_path / "w")}}
-    targets.stamp(LocalStorage(cfg), "users")
+    calls = (1, {"op": "write", "path": PATH, "text": "new"}), (2, {"op": "read", "path": PATH})
+    runtime.configure(cfg)
+    b = workspace()
+    b.send("a", *calls)
+    for _ in range(2):  # it answers the read, then stops at the write; which is offered first changes with each right
+        with pytest.raises(effects.Unusable):
+            b.s.run()
+    assert [(m.key, m.out["ok"]["text"]) for m in b.me.read(P.Reply)] == [(2, "old")]
+    assert local.read_bytes("users", A, PATH) == b"old"
     runtime.configure({**effect_ledger, **cfg})
-    s = WorkspaceState(resource="users", scopes=[[END.to_json(), A, "rw"]])
+    assert b.ask("a")[1] and local.read_bytes("users", A, PATH) == b"new"
+    outs = workspace().ask("a", *calls)
+    assert outs[2]["ok"]["text"] == "new"  # in order
+
+
+def test_a_part_is_one_idempotent_effect_and_its_bytes_stay_out_of_the_ledger(users, effect_ledger):
+    runtime.configure({**effect_ledger, **users[1]})
+    b = workspace()
     data = b"a part of the file"
-    req = {"op": "write_part", "path": PATH, "upload": "u", "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-           "offset": 0, "data": base64.b64encode(data).decode()}
-    try:
-        s, [out] = served(Workspace(), s, 1, req, right=1)
-        assert out == P.ok({"next": len(data), "size": len(data)})
-        s, [out] = served(Workspace(), s, 2, {k: v for k, v in req.items() if k not in ("offset", "data")} | {"op": "write_end"}, right=1)
-        assert out["ok"]["size"] == len(data)
-    finally:
-        runtime.configure({})
+    up = {"path": PATH, "upload": "u", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    part = {"op": "write_part", **up, "offset": 0, "data": base64.b64encode(data).decode()}
+    assert b.ask("a", (1, part)) == {1: P.ok({"next": len(data), "size": len(data)})}
+    assert b.ask("a", (2, {"op": "write_end", **up}))[2]["ok"]["size"] == len(data)
     raw = open(effect_ledger["effect_ledger"], "rb").read()
-    assert b"write_part" in raw and req["data"].encode() not in raw and data not in raw
-
-
-@pytest.mark.parametrize("effect, reads", [("nonrepeatable", ("a",)), ("configured", ("a",)), ("idempotent", ("b",)), ("idempotent", ("local",))])
-def test_only_invoked_operations_of_a_tool_that_needs_no_intent_may_be_reads(effect, reads):
-    from entelia_std.tool import Tool
-    with pytest.raises(TypeError):
-        Tool(effect, {"a": "invoke", "local": "local"}, (), reads)
+    assert b"write_part" in raw and part["data"].encode() not in raw and data not in raw

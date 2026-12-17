@@ -4,6 +4,7 @@ injected fault."""
 import copy
 
 import pytest
+from entelia.wire import Endpoint, Init
 from entelia_conformance import checks
 
 
@@ -267,28 +268,23 @@ def test_dispatch_target_by_its_descriptor():
     assert any("not its own end" in v for v in checks._declared_init(snap({"a": ("std.agent", a)}, stolen), 1, "a", target))
 
 
-def typed(type_: str, **fields) -> checks.Snapshot:
-    """A snapshot holding one executor ``x`` of ``type_`` with the given state, as committed."""
-    from entelia import packages
-    prog = packages.program(type_)()
-    data = prog.typed_state(prog.State(**fields)).to_json()
-    raw = {"executors": {"x": {"data": data}}, "channels": {}}
-    return checks.Snapshot(raw)
-
-
 def test_declared_contracts():
-    """Contract-driven: a program's declared invariants and keyed edges, read from its code."""
-    via = ref(3, "-")
-    job = {"via": via, "key": 0, "req": {"op": "lookup", "name": "n"}}
-    given = typed("std.registry", work=[{**job, "status": "answered"}])
-    gone = typed("std.registry", work=[])
-    assert checks.declared_contracts([given, gone]) == []  # answered -> ABSENT: declared
-    back = typed("std.registry", work=[{**job, "status": "forwarded"}],
-                 calls=[{"via": ref(4, "+"), "key": 0, "req": {}, "purpose": "forward", "job": checks._k(job)}])
-    found = checks.declared_contracts([given, back])
-    assert any("'answered' -> 'forwarded', along no declared edges" in v for v in found), found
-    orphan = typed("std.registry", work=[{**job, "status": "forwarded"}])  # no outstanding forward
-    assert any("forwards_outstanding does not hold" in v for v in checks.declared_contracts([orphan]))
+    """Contract-driven: what each program itself says of its states (``check``), read from its code."""
+    from entelia import codec
+    from entelia_core.configurator import ConfiguratorState, Phase, Step
+    from entelia_std.keyed import Pending
+
+    def at(st: str, **fields) -> checks.Snapshot:
+        x = ConfiguratorState(phase=Phase.RUNNING, steps={"a": Step(st)}, **fields)
+        return checks.Snapshot({"executors": {"x": {"data": codec.typed("std.configurator", x.to_value()).to_json()}}, "channels": {}})
+    waiting, done = at("waiting"), at("done")
+    assert checks.declared_contracts([waiting, done]) == []
+    assert any("its check refuses" in v for v in checks.declared_contracts([done, waiting]))  # a step goes back
+    sent = at("sent", calls={0: Pending(Endpoint(Init(4), "+"), {"op": "list"}, "step", "a")})
+    assert checks.declared_contracts([waiting, sent, done]) == []
+    assert checks.declared_contracts([waiting, at("sent")]) != []  # sent, and no call outstanding
+    broken = checks.Snapshot({"executors": {"x": {"data": codec.typed("std.configurator", {"format": 4}).to_json()}}, "channels": {}})
+    assert any("does not decode" in v for v in checks.declared_contracts([broken]))
 
 
 def test_capability_flow():

@@ -24,7 +24,7 @@ from entelia_std import protocol as P
 from entelia_std.jcs import sha256
 
 import harness                              # the prompt, the catalog: pure functions, as today
-from keyed import Job, Service, ServiceState, mentioned
+from entelia_std.keyed import Job, Service, ServiceState, mentioned
 
 INFERENCES, PARALLEL, CHILDREN = 50, 8, 4
 UNRESOLVED = 64                             # effects of unknown outcome: at the limit no tool is invoked

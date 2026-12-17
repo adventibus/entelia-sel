@@ -15,6 +15,7 @@ from entelia_session import lanes as L
 from entelia_session.user import prompt_id
 from entelia_std import bounds, runtime
 from entelia_std import protocol as P
+from entelia_std.record import St
 from test_interaction_lifecycle import ALLOW, CTRL, LANE, World, req
 
 LIMIT = 16 << 20
@@ -229,11 +230,11 @@ def test_questions_that_the_service_has_no_room_for_wait_and_are_shown_later():
     runtime.configure({**runtime.config(), "max_request_bytes": 2 << 20})
     w = full()
     first = w.next_key
-    for _ in range(80):
+    for _ in range(200):
         w.ask("q" * (bounds.prompt() - bounds.SMALL))
     w.settle(limit=1000)
-    assert 30 <= len(w.u.prompts) < 80
-    assert bounds.held(w.view("UI")) + len(w.ui.served()) * bounds.prompt() <= bounds.state()
+    assert 30 <= len(w.u.prompts) < 200, len(w.u.prompts)
+    assert bounds.held(w.view("UI")) + sum(k.st is St.INTENT for k in w.ui.record) * bounds.prompt() <= bounds.state()
     answered = 0
     while pending := [p for p in w.u.prompts if p["status"] == "pending"]:
         for p in pending:
@@ -246,7 +247,7 @@ def test_questions_that_the_service_has_no_room_for_wait_and_are_shown_later():
         w.put(w.asker, P.Release(first + answered))  # the asker has read them
         w.submit(req("release", lane=CTRL, below=w.next[CTRL]))
         w.settle(limit=1000)
-    assert answered == 80 and w.largest <= 2 << 20
+    assert answered == 200 and w.largest <= 2 << 20
 
 
 def test_a_file_is_held_once_and_not_after_it_is_dispatched():

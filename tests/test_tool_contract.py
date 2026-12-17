@@ -1,47 +1,32 @@
-"""SEL4 on the Tool base (docs/spec/programs.md §6): one effect class per Tool, and H_NR's items 2
-and 3 on the Worker side — an invocation is started at most once per introducing activation, even
-when it fails or the transition is computed again, and an ended activation starts none."""
+"""What a Tool's class may say (docs/spec/programs.md §6), and when an activation may start an invocation."""
 
 from __future__ import annotations
 
+import types
+
 import pytest
 from entelia_std import runtime
-from entelia_std.tool import ToolService
+from entelia_std.tool import EFFECT_OPS, ToolService, ToolState
+
+OPS = frozenset({"a", "b"})
 
 
-def test_a_tool_has_one_effect_class():
-    with pytest.raises(TypeError, match="EFFECT one of"):
-        type("Bad", (ToolService,), {"type": "test.bad", "EFFECT": "sometimes", "OPS": {"x": "invoke"}})
-    with pytest.raises(TypeError, match="OPS values"):
-        type("Bad2", (ToolService,), {"type": "test.bad2", "EFFECT": "read", "OPS": {"x": "read"}})
+def tool(**said) -> type:
+    return types.new_class("T", (ToolService[ToolState],), {}, lambda ns: ns.update({"type": "t.t", "OPS": OPS, **said}))
 
 
-def test_an_invocation_is_started_at_most_once_per_activation():
-    calls = []
-
-    def invoke():
-        calls.append(1)
-        return {"n": len(calls)}
-
-    assert runtime.once(9001, ["c", 1], invoke) == {"n": 1}
-    assert runtime.once(9001, ["c", 1], invoke) == {"n": 1}  # computed again: the first result
-    assert runtime.once(9002, ["c", 1], invoke) == {"n": 2}  # another right is another activation
-    runtime._forget(9001)
-    runtime._forget(9002)
+@pytest.mark.parametrize("said", [{"effect": "sometimes"}, {"LOCAL": frozenset({"c"})}, {"READS": frozenset({"c"})},
+                                  {"effect": "idempotent", "LOCAL": OPS, "READS": OPS},
+                                  {"effect": "nonrepeatable", "READS": OPS}])  # T2: each of its results comes from an intent
+def test_a_tool_that_contradicts_itself_is_no_class(said):
+    with pytest.raises(TypeError, match="^T: "):
+        tool(**said)
 
 
-def test_a_failed_invocation_is_never_repeated():
-    calls = []
-
-    def invoke():
-        calls.append(1)
-        raise OSError("the effect may have happened")
-
-    for _ in range(3):
-        with pytest.raises(runtime.InvocationFailed):
-            runtime.once(9003, ["c", 2], invoke)
-    assert calls == [1]
-    runtime._forget(9003)
+def test_a_tool_that_says_nothing_is_nonrepeatable_and_every_tool_with_effects_answers_about_them():
+    silent = tool()
+    assert silent.effect == "nonrepeatable" and silent.OPS == OPS | EFFECT_OPS
+    assert tool(effect="read").OPS == OPS
 
 
 def test_an_ended_activation_starts_no_invocation(monkeypatch):
@@ -52,3 +37,4 @@ def test_an_ended_activation_starts_no_invocation(monkeypatch):
         runtime.activation_live()
     monkeypatch.setattr(runtime, "current", lambda: None)
     runtime.activation_live()  # outside any activation: nothing to check
+    runtime.commits_left(9)

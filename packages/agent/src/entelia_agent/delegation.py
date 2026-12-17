@@ -145,9 +145,8 @@ class Delegation(Fragment):
         name, key = harness.child_model(s)
         names = {name: key, **{n: n for n in harness.child_services(s, v["allow"]) if n in s.tools}}
         given = {n: tx.dup(P.ep(s.tools[key])) for n, key in names.items()}
-        table = [[n, P.ref(e), "dup"] for n, e in given.items()]
-        desc = {n: s.services[n] for n in given if n in s.services}
-        rc = tx.spawn("std.registry", lambda ends: {"D": table, "desc": desc, "admins": [P.ref(ends.spawn)]})
+        table = {n: {"end": P.ref(e), "desc": s.services.get(n)} for n, e in given.items()}
+        rc = tx.spawn("std.registry", lambda ends: {"table": table, "admins": [P.ref(ends.spawn)]})
         for e in given.values():
             tx.xfer(e, rc)
         v["reg"] = P.ref(rc)

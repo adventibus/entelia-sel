@@ -582,6 +582,12 @@ def resolving(c: Commit) -> Any:
     return c.type == "std.registry" and next(((e, v) for e, v in c.writes if is_ok(v, "resolve", "lookup")), None)
 
 
+@case("a request read and left for a later commit", BURST, "registry/in-commit")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(read("std.registry", test=is_call))
+    m.state(c.actor, c.i, lambda x: x.update(unserved=[{"via": ref(e), "key": v["key"], "req": v["req"]}]), until=c.i + 1)
+
+
 @case("a binding to another end than the entry's", BURST, "registry/resolve")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(lambda c: resolving(c) if c.dups else None)
@@ -1135,7 +1141,7 @@ def _(m: Mutation) -> None:
 @case("an operation started with no room for its outcome", RESOLVED, "bounds/outcome")
 def _(m: Mutation) -> None:
     c, _ = m.find(lambda c: c.type == "std.sandbox" and c.final is not None
-                  and any(e["st"] == "intent" and e["req"]["op"] == "run" for e in c.final["record"]))
+                  and any(e["st"] == "intent" and e["req"]["op"] == "run" for e in c.final.get("record") or []))
     free = checks.STATE - len(codec.encode({"type": c.type, "state": c.final})) - checks.RESULT // 2
     m.state(c.actor, c.i, lambda x: x.update(padding="d" * free), until=c.i + 1)
 

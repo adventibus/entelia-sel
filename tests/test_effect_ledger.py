@@ -18,7 +18,8 @@ from entelia_core.configurator import ConfiguratorState
 from entelia_std import effects, effects_admin, process, runtime
 from entelia_std.effects import Ledger, NeverAgain, Unusable
 from entelia_std.jcs import jcs, sha256
-from fixtures.effect_process import END, call, job, state, tool
+from entelia_std.record import St
+from fixtures.effect_process import END, call, entry, job, state, tool
 
 HERE = Path(__file__).resolve().parent
 
@@ -294,9 +295,9 @@ def typed(type_: str, s: dict) -> list:
     return codec.typed(type_, s).to_json()
 
 
-def tool_at(ledger_id: str, seq: int, record=(), low=(), ns="") -> dict:
+def tool_at(ledger_id: str, seq: int, record=(), low=None, ns="") -> dict:
     """A snapshot with one Tool (``local``) holding ``END``."""
-    return {"executors": {"local": {"data": typed("test.tool", {"record": list(record), "low": list(low),
+    return {"executors": {"local": {"data": typed("test.tool", {"record": list(record), "low": low or {},
                                                                 "ledger_id": ledger_id, "ledger_seq": seq})},
                           "conf": {"data": typed("std.configurator", {"format": ConfiguratorState().format, "namespace": ns})}},
             "channels": {"init:1": {"+": {"owner": "local"}, "-": {"owner": "x"}}}}
@@ -304,7 +305,7 @@ def tool_at(ledger_id: str, seq: int, record=(), low=(), ns="") -> dict:
 
 def test_a_new_ledger_only_where_nothing_can_be_missing(effect_ledger, tmp_path):
     ns, path = effect_ledger["system_namespace"], tmp_path / "new.sqlite"
-    intent = {**job(1), "st": "intent", "x": 1, "n": 1, "call_id": "c"}
+    intent = entry(1, made=[1, 1], call_id="c")
     for snap in (tool_at("", 0, [intent], ns=ns), tool_at("led-old", 4, ns=ns), tool_at("", 0)):
         with pytest.raises(effects_admin.Refused):
             effects_admin.init(path, None, snap)
@@ -334,7 +335,7 @@ def test_recovery_from_a_gap_is_decided_and_accounted(effect_ledger, tmp_path):
     path.unlink()
     shutil.copy(copy, path)
     assert refused(lambda: held(effect_ledger).usable(fenced=False)) == "ledger_incomplete"
-    open_ = {**late.identity, "via": END, "req": job(2)["req"], "st": "intent", "x": 7, "n": 1, "call_id": late.call_id}
+    open_ = entry(2, made=[7, 1], call_id=late.call_id)
     engine = FakeEngine(states=lambda p: tool_at(s.ledger_id, s.ledger_seq, [open_], ns=ledger.ns))
     with pytest.raises(effects_admin.Refused):  # the file in place proves nothing by itself
         effects_admin.recover(path, path, engine, "op", "disk lost", accept_gap=False)
@@ -342,9 +343,10 @@ def test_recovery_from_a_gap_is_decided_and_accounted(effect_ledger, tmp_path):
     assert out["open_intents_blocked"] == [late.call_id] and out["gap"]["by"] == "op"
     now = held(effect_ledger)
     assert refused(now.usable) == "fenced" and now.meta()["seq"] > s.ledger_seq
-    lost = {**job(9), "st": "done", "out": {"ok": 1}, "x": 7, "n": 9, "call_id": "made-after-the-backup"}
+    lost = entry(9, st=St.DONE, out={"ok": 1}, made=[7, 9], call_id="made-after-the-backup")
     said = effects_admin.report(now, FakeEngine(states=lambda p: tool_at(s.ledger_id, s.ledger_seq, [open_, lost], ns=ledger.ns)))
     assert [(e["call_id"], e["effect"]) for e in said["unknown_in_gaps"]] == [("made-after-the-backup", "unknown")]
+    assert now.row(late.call_id)["intents"] == [[7, 1]]  # the commit the state names
     assert late.call_id in [e["call_id"] for e in said["effects"]] and said["gaps"] == [out["gap"]]
     effects_admin.unfence(now, "op")
     with pytest.raises(NeverAgain):
@@ -369,7 +371,7 @@ def test_ef10_ce_retention(effect_ledger, monkeypatch):
     now = effects.now_ms()
     monkeypatch.setattr(effects_admin, "now_ms", lambda: now + 91 * 86_400_000)
     outcomes = {(1, 1): ("applied", 10), (1, 2): ("applied", 11), (1, 3): ("applied", 12), (1, 4): ("applied", 60)}
-    done = [{**job(k), "st": "done", "out": {"ok": k}} for k in (1,)]  # 2 neither recorded nor released: it may come again
+    done = [entry(1, st=St.DONE, out={"ok": 1})]  # 2 neither recorded nor released: it may come again
     engine = FakeEngine(outcomes, horizon=50, states=lambda p: tool_at(s.ledger_id, 0, done))
     present = lambda: {r["call_id"] for r in ledger.rows()}  # noqa: E731
     assert effects_admin.prune(ledger, FakeEngine(outcomes, horizon=0))["removed"] == 0  # nothing forgotten
@@ -380,6 +382,9 @@ def test_ef10_ce_retention(effect_ledger, monkeypatch):
     assert effects_admin.prune(ledger, engine, audit_days=120)["removed"] == 0
     assert effects_admin.prune(ledger, engine)["removed"] == 1
     assert present() == {kept, unsure, later} and old not in present()
+    below = lambda k: FakeEngine(outcomes, horizon=50, states=lambda p: tool_at(s.ledger_id, 0, done, {json.dumps(END): k}))  # noqa: E731
+    assert effects_admin.prune(ledger, below(2))["removed"] == 0  # key 2 may still come
+    assert effects_admin.prune(ledger, below(5))["removed"] == 1 and present() == {unsure, later}  # released: never again
     assert effects.problem(effects.connect(ledger.path)) is None
     assert held(effect_ledger).usable(s.ledger_id, 0, fenced=False)  # the new chain verifies
 
@@ -496,7 +501,7 @@ def test_ef10_a_hundred_thousand_calls_with_forget_stay_bounded(effect_ledger, m
                     unsure.add(c.call_id)
         clock[0] += day
         last = (r + 1) * per_round
-        engine = Follows(horizon=last, length=last, states=lambda p, low=last + 1: tool_at(s.ledger_id, 0, low=[[END, low]]))
+        engine = Follows(horizon=last, length=last, states=lambda p, low=last + 1: tool_at(s.ledger_id, 0, low={json.dumps(END): low}))
         effects_admin.prune(ledger, engine, audit_days=1.5)
         sizes.append(ledger.path.stat().st_size)
     rows = list(ledger.rows())

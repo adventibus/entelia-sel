@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-from entelia.packages import program
+from entelia.packages import initial_payload
 from entelia_std.effects import new_namespace
 
 
@@ -21,11 +21,10 @@ def init_ref(k: int, sign: str) -> dict:
 def m0() -> dict[str, Any]:
     """``M0 = {u, Root}`` (programs.md §4): the administrator's User executor (exposed as ``admin``)
     holding Root's only admin end; everything else is built by the configurator (``bootstrap``)."""
-    u, root = program("std.admin")(), program("std.registry")()
-    states = [(u, {"ends": {"root": init_ref(1, "+")}}), (root, {"admins": [init_ref(1, "-")]})]
+    made = [("std.admin", {"ends": {"root": init_ref(1, "+")}}), ("std.registry", {"admins": [init_ref(1, "-")]})]
     executors = []
-    for k, (p, params) in enumerate(states):
-        b = p.initial_state(p.initial(**params))[1]
+    for k, (type_, params) in enumerate(made):
+        b = initial_payload(type_, params)
         executors.append({"id": k, "data": [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]})
     return {"executors": executors,
             "channels": [{"id": 1, "plus": {"owner": 0, "payload": []}, "minus": {"owner": 1, "payload": []}}],

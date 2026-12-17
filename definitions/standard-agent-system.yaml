@@ -24,7 +24,7 @@ services:
     description: {kind: model}
   workspace:  # the users' storage; its root scope moves to the Session Provider
     type: std.workspace
-    init: {resource: "${storage}", driver: "${storage_driver}", scopes: [["$self", "/", "rw"]]}
+    init: {resource: "${storage}", driver: "${storage_driver}", scopes: [{end: "$self", prefix: "/", mode: rw}]}
     description: {kind: workspace}
   sandbox:  # one Sandbox per session, made on the Session Provider's request
     type: std.provider

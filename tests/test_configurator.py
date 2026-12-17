@@ -23,13 +23,9 @@ from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
 from entelia_std import protocol as P
 from entelia_std.protocol import state_of
+from inprocess import data
 
 HERE = Path(__file__).resolve().parent
-
-
-def data(program, **params):
-    b = program.initial_state(program.initial(**params))[1]
-    return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
 
 
 def states(server) -> list[tuple[str, str, dict]]:
@@ -130,7 +126,7 @@ def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path)
     until(lambda: step(server, "s1") == "sent", 60, "s1 sent")
     w.kill("C1")  # (i) sent, unanswered
     w.start("R2", "std.registry", "std.provider")
-    until(lambda: any(r[2].get("name") == "model" for x in of(server, "std.registry") for r in x["record"]),
+    until(lambda: any(r["job"]["req"].get("name") == "model" for x in of(server, "std.registry") for r in x["record"]),
           60, "Root answered s1")  # (ii) answered, the answer unread: no configurator Worker
     w.start("C2", "std.configurator", "std.admin")
     until(lambda: step(server, "s3") == "sent", 60, "s3 sent")  # s2's end owned, s3 waits: no model Worker
@@ -143,7 +139,7 @@ def test_configurator_resumes_after_each_kind_of_failure(start_server, tmp_path)
     assert out["ok"]["left"] == {}  # s2's end was given away by s4
     returned(server, out)  # Root's admin end is back with the administrator
     [root] = [x for x in of(server, "std.registry")]
-    assert sorted(d[0] for d in root["D"]) == ["configurator", "model", "model.alias"]  # each once
+    assert sorted(root["table"]) == ["configurator", "model", "model.alias"]  # each once
     assert len(of(server, "std.model")) == 1  # created once
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
@@ -168,7 +164,7 @@ def test_engine_restart_during_configuration(start_server, tmp_path):
     assert out["ok"]["phase"] == "done" and set(out["ok"]["steps"].values()) == {"done"}
     returned(server, out)
     [root] = of(server, "std.registry")
-    assert sorted(d[0] for d in root["D"]) == ["configurator", "model", "model.alias"]
+    assert sorted(root["table"]) == ["configurator", "model", "model.alias"]
     assert len(of(server, "std.model")) == 1
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
@@ -203,7 +199,7 @@ def test_a_failed_plan_drains_its_sent_steps(start_server, tmp_path):
     assert out["steps"] == {"s0": "done", "look": "done", "slow": "done", "bad": "failed", "next": "waiting"}
     assert set(out["left"]) == {"look"}
     returned(server, {"ok": out})
-    assert [d[0] for d in of(server, "std.registry")[0]["D"] if d[0] == "model"] == ["model"]  # not undone
+    assert "model" in of(server, "std.registry")[0]["table"]  # not undone
     logs = w.stop()
     assert "Traceback" not in logs, logs[-4000:]
 
@@ -282,4 +278,4 @@ def test_a_repeated_call_acts_once(repeated):
     # the registry: one child, one entry; the repeat gets the recorded answer
     assert create == [{"ok": {}}, {"ok": {}}]
     [registry] = of(server, "std.registry")
-    assert [d[0] for d in registry["D"]] == ["m"] and len(registry["record"]) == 1
+    assert list(registry["table"]) == ["m"] and len(registry["record"]) == 1

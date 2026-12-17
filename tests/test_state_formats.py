@@ -103,25 +103,26 @@ def test_a_worker_with_the_lock_of_another_format_does_not_start(tmp_path):
 
 @pytest.mark.parametrize("op", ["upgrade", "prepare"])
 def test_an_upgrade_to_code_that_cannot_read_the_states_changes_nothing(op):
-    from entelia.program import translate
-    from entelia.wire import Endpoint, Init, Payload, View
-    from entelia_core.configurator import Configurator, ConfiguratorState
-    conf, a = Configurator(), Endpoint(Init(0), "+")
+    from entelia import codec
+    from entelia.testing.system import System
+    from entelia_core.configurator import Configurator, ConfiguratorState, Phase
+    s = System([Configurator])
+    a, b = s.channel()
+    s.add("conf", Configurator, ConfiguratorState(), [b])
+    u = s.outside("u", [a])
     pkg = packages.spec("std.session")[0]
     locked = {pkg.name: {**lock.entry(pkg.manifest, "d1")}}
     newer = json.loads(json.dumps(pkg.manifest))
     for p in newer["programs"]:
         n = lock.state_version(p)[0] + 1
         p["state"] = {"version": n, "accepts": [n, n]}
-    s = ConfiguratorState(phase="done", lock=locked)
-    req = {"op": op, "package": pkg.name, "manifest": newer, "digest": "d2", "generation": 0}
-    chan, outs = P.Call(1, req).payload(), []
-    while (c := translate(conf, View(conf.typed_state(s), {a: chan}), x=1, n=1)).kind == "step":
-        s, chan = c.states[-1], Payload([])
-        outs += [P.Reply.from_bytes(m).out for st in c.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
-    [out] = outs
+    s.executors["conf"].data = codec.typed("std.configurator", ConfiguratorState(phase=Phase.DONE, lock=locked).to_value())
+    u.send(a, P.Call(1, {"op": op, "package": pkg.name, "manifest": newer, "digest": "d2", "generation": 0}))
+    s.run()
+    [out] = [m.out for m in u.read(P.Reply)]
     assert out["refused"].startswith("incompatible: type std.session") and "not accepted" in out["refused"]
-    assert s.lock == locked and s.generation == 0 and s.uninstalled == {}
+    x = s.state("conf")
+    assert x.lock == locked and x.generation == 0 and x.uninstalled == {}
 
 
 # ---- the ledger -------------------------------------------------------------------------------------------

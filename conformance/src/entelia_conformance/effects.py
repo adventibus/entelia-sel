@@ -36,6 +36,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from .checks import resolution
+
 # the operations that invoke something outside, by Tool type, with the request fields that are not
 # part of the call's identity (a credential reference may be renewed between two deliveries)
 EXTERNAL = {
@@ -157,6 +159,12 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                 if r is None and any((_where(cre, e["via"], e["key"]), as_written(x)) in by_request for x in (e["req"], req)):
                     fail("identity", f"J≤{j} {cre}: {e['key']} is reserved by how its numbers are written, not by value")
                     continue
+                was = (cre, canonical([e["via"], e["key"]]), "uncertain") in seen
+                said = resolution(e.get("out")) if e["st"] == "done" and was else None
+                if said is not None and r is not None and (r.get("resolution") or {}).get("disposition") == said:
+                    continue  # settled as the ledger says, whether it had started or not
+                if said is not None and r is not None:
+                    fail("unauthorized-resolution", f"J≤{j} {cre}: {e['key']} settled as {said}, which the ledger does not say")
                 if r is None or e["st"] == "done" and not r["attempts"]:
                     if not d["pruned"] and _where(cre, e["via"], e["key"]) not in lost.values():
                         fail("unreserved", f"J≤{j} {cre}: {e['req']['op']} {e['key']} {e['st']}, never reserved")

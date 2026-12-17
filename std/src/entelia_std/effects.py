@@ -44,6 +44,7 @@ from typing import Any, Iterator
 from . import bounds, decimals, process, runtime
 from . import protocol as P
 from .jcs import jcs, sha256
+from .keyed import Job
 
 log = logging.getLogger("entelia_std.effects")
 
@@ -563,25 +564,23 @@ def current_call_id() -> str | None:
 def reported() -> Iterator[None]:
     """The Worker's health report says whether the ledger could be used."""
     ctx = runtime.current()
-    worker = ctx.worker if ctx is not None and hasattr(ctx, "worker") else None
     try:
         yield
     except Unusable as e:
-        if worker:
-            runtime.report_health(worker, runtime.config(), "effects", {"why": e.why, "detail": str(e)})
+        if ctx is not None:
+            ctx.report("effects", {"why": e.why, "detail": str(e)})
         raise
-    if worker:
-        runtime.report_health(worker, runtime.config(), "effects", None)
+    if ctx is not None:
+        ctx.report("effects", None)
 
 
-def check_configured(worker: str, cfg: dict) -> None:
+def check_configured(worker: runtime.StdWorker) -> None:
     """A Worker of Tools says at its start whether it will be able to invoke."""
-    trouble = None
     try:
-        ledger(cfg).usable(fenced=False)
+        ledger(worker.cfg).usable(fenced=False)
+        worker.report("effects", None)
     except Unusable as e:
-        trouble = {"why": e.why, "detail": str(e)}
-    runtime.report_health(worker, cfg, "effects", trouble)
+        worker.report("effects", {"why": e.why, "detail": str(e)})
 
 
 def ledger(cfg: dict | None = None) -> Ledger:
@@ -607,21 +606,21 @@ LIMITS = ("client_wait_ms", "effect_deadline_ms", "dedup_ttl_ms")
 class Call:
     """One call of a Tool as the ledger knows it: its identity, and what the Tool declares of it."""
 
-    def __init__(self, tool: Any, s: Any, job: dict, class_: str, commit: list,
+    def __init__(self, tool: Any, s: Any, job: Job, class_: str, commit: list, *, call_id: str | None = None,
                  generation: int | None = None) -> None:
         def declared(name: str) -> Any:
             v = getattr(tool, name, None)
             return v(s) if callable(v) else v
 
-        req = job["req"]
+        req = job.req
         self.ledger = ledger()
         self.ledger_seq = s.ledger_seq
         self.ledger_id = self.ledger.usable(s.ledger_id, s.ledger_seq, fenced=False)
         self.x, self.n = commit  # the commit that intends it
         self.generation = generation
-        self.identity = identity(ns=self.ledger.ns, tool=runtime.executor() or "local", end=job["via"], key=job["key"],
+        self.identity = identity(ns=self.ledger.ns, tool=runtime.executor() or "local", end=P.ref(job.via), key=job.key,
                                  op=req["op"], target=tool.target(s, job), req=tool.identified(req))
-        self.call_id = job.get("call_id") or sha256(self.identity)
+        self.call_id = call_id or sha256(self.identity)
         self.class_ = class_
         self.retain = declared("retain_results") is not False
         self.limits = {k: v for k in LIMITS if (v := declared(k)) is not None}
@@ -680,14 +679,14 @@ class Call:
 DISPOSITIONS = ("happened", "not_happened")
 
 
-def serve(tool: Any, s: Any, job: dict) -> dict:
+def serve(tool: Any, s: Any, job: Job) -> dict:
     """``check_effect`` (whether a resolution may be made, and on what evidence) and
     ``record_resolution`` (the Agent's committed decision, recorded), for the holder of the end the
     call was made through, and nobody else."""
-    req, held = job["req"], ledger()
+    req, held = job.req, ledger()
     held.usable(s.ledger_id, s.ledger_seq, fenced=False)
     row = held.seen(req["call_id"]) if isinstance(req.get("call_id"), str) else None
-    if row is None or row["identity"]["end"] != job["via"] or row["identity"]["tool"] != (runtime.executor() or "local"):
+    if row is None or row["identity"]["end"] != P.ref(job.via) or row["identity"]["tool"] != (runtime.executor() or "local"):
         return P.refused("unknown_call")
     if req["op"] == "check_effect":
         return P.ok({**check(tool, s, row, req.get("disposition"), req.get("evidence")), "at": now_ms()})

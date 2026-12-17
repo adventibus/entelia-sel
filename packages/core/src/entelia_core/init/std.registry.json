@@ -1,70 +1,74 @@
 {
  "params": {
-  "D": {
-   "items": {
-    "type": "array"
-   },
-   "type": "array"
-  },
   "admins": {
    "items": {
     "type": "endpoint"
    },
+   "maxItems": 1,
    "type": "array"
   },
-  "consents": {
+  "environment": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "migration": {
    "items": {
-    "type": "array"
+    "type": "endpoint"
    },
+   "maxItems": 1,
    "type": "array"
   },
-  "desc": {
+  "table": {
+   "additionalProperties": {
+    "additionalProperties": false,
+    "properties": {
+     "desc": {
+      "anyOf": [
+       {
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "end": {
+      "type": "endpoint"
+     }
+    },
+    "required": [
+     "end",
+     "desc"
+    ],
+    "type": "object"
+   },
    "type": "object"
-  },
-  "members": {
-   "items": {
-    "type": "endpoint"
-   },
-   "type": "array"
-  },
-  "mig": {
-   "items": {
-    "type": "endpoint"
-   },
-   "type": "array"
-  },
-  "offers": {
-   "items": {
-    "type": "array"
-   },
-   "type": "array"
-  },
-  "record": {
-   "items": {
-    "type": "array"
-   },
-   "type": "array"
-  },
-  "retired": {
-   "items": {
-    "type": "endpoint"
-   },
-   "type": "array"
   }
  },
  "public": {},
  "state": {
-  "D": [],
   "admins": [],
   "consents": [],
-  "desc": {},
-  "env": null,
-  "format": 2,
+  "environment": null,
+  "format": 3,
+  "forwards": {},
+  "later": [],
   "members": [],
-  "mig": [],
+  "migration": [],
+  "now": [],
   "offers": [],
+  "phase": "open",
   "record": [],
-  "retired": []
+  "retired": [],
+  "stopping": false,
+  "table": {},
+  "upstream": []
  },
  "type": "std.registry"
 }

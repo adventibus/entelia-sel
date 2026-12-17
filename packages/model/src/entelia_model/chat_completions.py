@@ -9,9 +9,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from .protocol import result
+from entelia.errors import Transient
 from entelia_std import decimals, runtime
 
+from .protocol import result
 from .targets import BackendError
 
 # what reading an answer of another shape raises, or one that is no JSON or nested without end
@@ -56,6 +57,8 @@ def _once(arguments: str) -> str:
 
 
 class ChatCompletions:
+    effect = "read"  # the protocol's completions only answer; a service that acts by itself is declared by its operator (``model_services.<name>.effect``)
+
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any]) -> None:
         if not conn.get("endpoint"):
             raise ValueError("an openai-compatible target needs a service or an endpoint")
@@ -142,10 +145,10 @@ class ChatCompletions:
                     raise BackendError(f"the response is not an inference result: {e}") from None
         except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
             if e.code in runtime.TRANSIENT_STATUS:
-                raise runtime.Transient(f"HTTP {e.code}") from None
+                raise Transient(f"HTTP {e.code}") from None
             raise BackendError(f"HTTP {e.code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:  # timeouts included
-            raise runtime.Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
+            raise Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
         try:
             choice = answer["choices"][0]
             msg = choice.get("message") or {}

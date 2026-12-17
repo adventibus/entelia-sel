@@ -30,8 +30,12 @@ from collections.abc import Sequence
 from typing import Any, Callable
 
 from entelia import codec
+from entelia.standard import StandardExecutor
 from entelia_std.protocol import state_of
 
+from .layout import shown
+
+CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
 ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "reading": 2, "dispatched": 3, "done": 4}  # reading: ready, its settings being read
@@ -44,7 +48,7 @@ class Snapshot:
         for cre, e in raw["executors"].items():
             s = state_of(e["data"])
             if s is not None:
-                self.states[cre] = s
+                self.states[cre] = (s[0], shown(*s))
         self.channels = raw["channels"]
 
     def of(self, t: str) -> dict[str, Any]:
@@ -135,13 +139,31 @@ def _below(e: dict, low: dict) -> bool:
     return isinstance(k, int) and not isinstance(k, bool) and k < low.get(json.dumps(e["via"], sort_keys=True), 0)
 
 
+def resolution(out: Any) -> str | None:
+    """The disposition by which an unknown effect was settled, if ``out`` is the answer that says so."""
+    said = (out.get("ok") or {}).get("resolved") if isinstance(out, dict) and isinstance(out.get("ok"), dict) else None
+    if said == "happened":
+        return said
+    refused = out.get("refused") if isinstance(out, dict) else None
+    return refused.removeprefix("resolved: ") if isinstance(refused, str) and refused.startswith("resolved: ") else None
+
+
+def resolved(e: dict, n: dict, now: list[dict]) -> bool:
+    """The entry ``e``, unknown, became ``n`` by a resolution answered in the same state ``now``: ``intent(q)``
+    became ``done(q, r)`` (T0)."""
+    said = resolution(n.get("out"))
+    return said is not None and n["st"] == "done" and {**n, "st": e["st"], "out": e["out"]} == e and any(
+        x["req"].get("op") == "record_resolution" and x["req"].get("call_id") == e.get("call_id") and "ok" in (x.get("out") or {})
+        and x["req"]["resolution"].get("disposition") == said for x in now)
+
+
 def tool_records(h: list[Snapshot]) -> list[str]:
     """SEL4 T0 on the states alone (``tools.ToolContract`` has T0–T3 with the journal): ``low`` per caller end never decreases and rises
     only by reading a ``release`` of exactly the new bound through that end; a ``done`` entry goes
     only below its end's ``low``, or with its closed channel (T0″), as ``low`` then does; an ``intent`` or ``uncertain`` entry never goes (T0: a release ends
     no responsibility for an unsettled invocation); no entry is created below ``low``; a ``done`` or
     ``uncertain`` entry never changes, nor any entry's request; a non-repeatable entry starts as an
-    intent. Each violation is tagged ``[tool/<rule>]``."""
+    intent. An unknown effect becomes ``done`` by its resolution alone. Each violation is tagged ``[tool/<rule>]``."""
     bad = []
 
     def fail(tag: str, text: str) -> None:
@@ -177,7 +199,9 @@ def tool_records(h: list[Snapshot]) -> list[str]:
             if any(v not in low and not closed(v) for v in low0):
                 fail("low-removed", f"J≤{i} {cre}: a low removed")
             if before and before[1].get("effect") != after.get("effect"):
-                fail("effect-changed", f"J≤{i} {cre}: its effect class changed")  # SEL4: one class, fixed
+                was, is_ = before[1].get("effect"), after.get("effect")
+                if not (t == "std.model" and was in CLASSES and is_ in CLASSES and CLASSES.index(is_) > CLASSES.index(was)):
+                    fail("effect-changed", f"J≤{i} {cre}: its effect class changed")  # SEL4: one class; a Model's only ever stricter
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
@@ -186,6 +210,10 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                         fail("entry-removed", f"J≤{i} {cre}: entry {k} removed")
                     elif e["st"] != "done":
                         fail("unsettled-removed", f"J≤{i} {cre}: an {e['st']} entry {k} removed by a release or a close (T0)")
+                elif e["st"] == "uncertain" and n["st"] == "done":  # settled: by whoever may, or by the operator for a caller that is gone
+                    both = [h[i - 1].owner({**e["via"], "sign": sign}) for sign in "+-"]
+                    if not (resolved(e, n, after["record"]) or resolution(n["out"]) and both == [cre, cre]):
+                        fail("entry-changed", f"J≤{i} {cre}: the unknown effect {k} is done, with no resolution")
                 elif e["st"] in ("done", "uncertain") and n != e:
                     fail("entry-changed", f"J≤{i} {cre}: a {e['st']} entry {k} changed")
                 elif e["req"] != n["req"]:
@@ -1040,6 +1068,20 @@ def _program(type_: str) -> Any:
     return _programs[type_]
 
 
+def _typed(prog: Any, data: list) -> Any:
+    from entelia.wire import Payload
+    found = codec.decode_typed(Payload.from_json(data))
+    return prog.State.from_value(found[1]) if found else None
+
+
+def _checked(prog: Any, before: Any, after: Any) -> list[str]:
+    """A ``StandardExecutor`` declares its contract as ``check(before, after)``. It is asked here about whole
+    commits, so a commit of several steps may pass through states it would not name."""
+    if not isinstance(after, prog.State):
+        return [f"committed data its program {prog.type} does not decode"]
+    return [] if before is None or prog.check(before, after) else [f"{prog.type}: its check refuses this change"]
+
+
 def declared_contracts(h: list[Snapshot]) -> list[str]:
     """Contract-driven: each program's own declarations, read from its code, on every committed
     state — every declared invariant holds, and every keyed entry's status changes only along a
@@ -1053,10 +1095,15 @@ def declared_contracts(h: list[Snapshot]) -> list[str]:
         now = {}
         for cre, (t, _) in s.states.items():
             prog = _program(t)
-            if prog is None or not hasattr(prog, "_invariants"):
-                continue
             raw = json.dumps(s.data[cre], sort_keys=True)
             old = typed.get(cre)
+            if isinstance(prog, StandardExecutor):
+                now[cre] = old if old and old[1] == raw else (t, raw, _typed(prog, s.data[cre]))
+                if now[cre] is not old:
+                    bad += [f"J≤{i} {cre}: {why}" for why in _checked(prog, old and old[2], now[cre][2])]
+                continue
+            if prog is None or not hasattr(prog, "_invariants"):
+                continue
             x = old[2] if old and old[1] == raw else prog.state_of(Payload.from_json(s.data[cre]))
             now[cre] = (t, raw, x)
             if old and old[1] == raw:

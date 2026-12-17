@@ -1,115 +1,166 @@
-"""The Configurator as a construction (construction-review.md R3), on the program alone
-(``translate``, no server): admission reserves, replies are read only as answers to their own calls
-in any order, a failure stops new steps and drains the sent ones, and the declared graph is the
-one taken (the SDK refuses any other edge)."""
+"""The Configurator in one process: admission reserves, steps without a dependency are out together and
+answered in any order, a failure sends nothing more and waits for what was sent, every end goes back with the
+answer, and a crash after every commit changes none of it."""
 
 from __future__ import annotations
 
-from entelia.program import translate
-from entelia.wire import Endpoint, Init, Payload, View
-from entelia_core.configurator import Configurator, ConfiguratorState
+import pytest
+from entelia.errors import ProgramError
+from entelia.testing.system import System, crash_everywhere
+from entelia_core.configurator import Configurator, ConfiguratorState, Phase, Step
+from entelia_core.registry import Registry, RegistryState
 from entelia_std import protocol as P
+from inprocess import judged, replies
 
-ADMIN, OTHER, ROOT = Endpoint(Init(0), "+"), Endpoint(Init(1), "+"), Endpoint(Init(2), "+")
 PLAN = [{"id": "a", "to": "root", "req": {"op": "lookup", "name": "x"}},
         {"id": "b", "to": "root", "req": {"op": "lookup", "name": "y"}},
         {"id": "c", "to": "root", "req": {"op": "lookup", "name": "z"}, "after": ["a", "b"]}]
-RUN = {"op": "run", "plan": PLAN, "ep": P.ref(ROOT)}
 
 
-def step(s: ConfiguratorState, **chans: Payload):
-    p = Configurator()
-    view = View(p.typed_state(s), {e: chans.get(n, Payload([])) for n, e in
-                                   (("admin", ADMIN), ("other", OTHER), ("root", ROOT))})
-    return translate(p, view, x=7, n=1, trace=True)
+def system(plan=PLAN, root: type | None = None) -> System:
+    """The configurator, the administrator (``s.u``, through ``s.a``; another end ``s.b``), and Root: the test
+    (``s.root``), or a registry of which ``s.ep`` is an admin end."""
+    s = System([Configurator, Registry])
+    s.keep = True
+    a, b, r = s.channel(), s.channel(), s.channel()
+    s.add("conf", Configurator, ConfiguratorState(), [a[1], b[1]])
+    s.u = s.outside("u", [a[0], b[0], r[0]])
+    s.a, s.b, s.ep, s.far, s.out = a[0], b[0], r[0], r[1], {}
+    if root is None:
+        s.root = s.outside("root", [r[1]])
+    else:
+        s.add("root", root, RegistryState(admins={r[1]}), [r[1]])
+    s.run_ = {"op": "run", "plan": plan, "ep": P.ref(s.ep), "namespace": "ns"}
+    return s
 
 
-def written(commit, to: Endpoint | None = None) -> list:
-    out = []
-    for st in commit.steps:
-        if type(st).__name__ == "Write" and (to is None or st.ep == to):
-            for m, _ in st.value.items():
-                for cls in (P.Reply, P.Call):
-                    v = cls.from_bytes(m)
-                    if type(v) is cls:
-                        out.append(v)
-                        break
-    return out
+def start(s) -> None:
+    s.u.give(s.ep, via=s.a)
+    s.u.send(s.a, P.Call(1, s.run_))
 
 
-def settle(s: ConfiguratorState, **chans: Payload):
-    """Commits until nothing more happens; returns the last state and every commit."""
-    commits = []
-    while True:
-        c = step(s, **chans)
-        chans = {}
-        if c.kind != "step":
-            return s, commits
-        commits.append(c)
-        s = c.states[-1]
+def asked(s) -> dict[str, P.Call]:
+    """What the test, as Root, is asked."""
+    return {m.req["name"]: m for m in s.root.read(P.Call)}
 
 
-def reply_to(call: P.Call, out: dict) -> Payload:
-    return P.Reply(call.key, call.req, out).payload()
+def answer(s, call, out) -> None:
+    s.root.send(s.far, P.Reply(call.key, call.req, out))
 
 
-def test_a_second_run_in_the_same_commit_is_refused_not_overwritten():
-    c = step(ConfiguratorState(), admin=P.Call(1, RUN).payload(), other=P.Call(2, RUN).payload())
-    s = c.states[-1]
-    assert c.rules[:2] == ["start", "refuse_run"]
-    assert s.phase == "running" and s.run["key"] in (1, 2)
-    refusals = [m.out for m in written(c) if isinstance(m, P.Reply)]
-    assert refusals == [P.refused("already_run")]
+def test_a_second_run_is_refused_not_overwritten():
+    s = system()
+    start(s)
+    s.run()
+    s.u.send(s.b, P.Call(2, s.run_))
+    s.run()
+    assert replies(s.u) == {2: P.refused("already_run")} and s.state("conf").run.key == 1
+    assert s.state("conf").phase is Phase.RUNNING
+    judged(s)
 
 
-def test_replies_in_any_order_then_the_dependent_step():
-    s, commits = settle(ConfiguratorState(), admin=P.Call(1, RUN).payload())
-    sent = [m for c in commits for m in written(c, ROOT) if isinstance(m, P.Call)]
-    assert [m.req["name"] for m in sent] == ["x", "y"] and s.phase == "running"
-    a, b = sent
-    s, _ = settle(s, root=reply_to(b, P.ok()))  # b answers first
-    assert {i: v["st"] for i, v in s.steps.items()} == {"a": "sent", "b": "done", "c": "waiting"}
-    s, commits = settle(s, root=reply_to(a, P.ok()))
-    c_call = [m for c in commits for m in written(c, ROOT) if isinstance(m, P.Call)]
-    assert [m.req["name"] for m in c_call] == ["z"]
-    s, commits = settle(s, root=reply_to(c_call[0], P.ok()))
-    assert s.phase == "done" and s.ends == {}
-    [answer] = [m for c in commits for m in written(c, ADMIN)]
-    assert answer.out["ok"]["phase"] == "done" and answer.out["ok"]["ep"] == P.ref(ROOT)
+@pytest.mark.parametrize("first,then", ["ab", "ba"])
+def test_replies_in_any_order_then_the_dependent_step(first, then):
+    s = system()
+    start(s)
+    s.run()
+    sent = dict(zip("ab", (m for _, m in sorted(asked(s).items())), strict=True))
+    answer(s, sent[first], P.ok())
+    s.run()
+    assert {i: v.st for i, v in s.state("conf").steps.items()} == {first: "done", then: "sent", "c": "waiting"}
+    answer(s, sent[then], P.ok())
+    s.run()
+    answer(s, asked(s)["z"], P.ok())
+    s.run()
+    x, out = s.state("conf"), replies(s.u)[1]["ok"]
+    assert x.phase is Phase.DONE and x.ends == {} and x.run is None
+    assert out == {"phase": "done", "failed": None, "steps": dict.fromkeys("abc", "done"), "left": {}, "ep": P.ref(s.ep)}
+    assert s.ep in s.u.endpoints
+    judged(s)
 
 
-def test_a_failure_stops_new_steps_and_drains_the_sent_ones():
-    s, commits = settle(ConfiguratorState(), admin=P.Call(1, RUN).payload())
-    a, b = [m for c in commits for m in written(c, ROOT) if isinstance(m, P.Call)]
-    s, commits = settle(s, root=reply_to(a, P.refused("nope")))
-    assert s.phase == "failing" and s.failed == "a"
-    assert not [m for c in commits for m in written(c, ADMIN)]  # not answered while b is outstanding
-    s, commits = settle(s, root=reply_to(b, P.ok()))  # the sent step settles; c is never sent
-    assert s.phase == "failed" and s.steps["c"]["st"] == "waiting"
-    assert not [m for c in commits for m in written(c, ROOT) if isinstance(m, P.Call)]
-    [answer] = [m for c in commits for m in written(c, ADMIN)]
-    assert answer.out["ok"]["phase"] == "failed" and answer.out["ok"]["steps"] == {"a": "failed", "b": "done",
-                                                                                    "c": "waiting"}
+def test_a_failure_sends_nothing_more_and_waits_for_what_was_sent():
+    s = system()
+    start(s)
+    s.run()
+    sent = asked(s)
+    answer(s, sent["x"], P.refused("nope"))
+    s.run()
+    assert s.state("conf").phase is Phase.FAILING and s.state("conf").failed == "a" and replies(s.u) == {}
+    answer(s, sent["y"], P.ok())
+    s.run()
+    out = replies(s.u)[1]["ok"]
+    assert asked(s) == {} and s.state("conf").phase is Phase.FAILED
+    assert out["phase"] == "failed" and out["failed"] == "a" and out["steps"] == {"a": "failed", "b": "done", "c": "waiting"}
+    judged(s)
 
 
-def test_a_reply_echoing_another_request_is_not_an_answer():
-    s, commits = settle(ConfiguratorState(), admin=P.Call(1, RUN).payload())
-    a, _ = [m for c in commits for m in written(c, ROOT) if isinstance(m, P.Call)]
-    forged = P.Reply(a.key, {"op": "lookup", "name": "other"}, P.ok()).payload()
-    s, _ = settle(s, root=forged)
-    assert s.steps["a"]["st"] == "sent" and s.strays == 1
+def test_a_step_that_can_never_go_fails_the_run_as_blocked():
+    s = system([{"id": "a", "to": "missing", "req": {"op": "list"}}])
+    start(s)
+    s.run()
+    assert replies(s.u)[1]["ok"]["steps"] == {"a": "failed"} and s.state("conf").steps["a"].out == P.refused("blocked")
 
 
-def test_unknown_operations_and_malformed_messages():
-    c = step(ConfiguratorState(), admin=P.Call(1, {"op": "frobnicate"}).payload(), other=Payload([b"\x00junk"]))
-    assert sorted(r for r in c.rules if r) == sorted(["Server.unknown_op", "Invalid.invalid", "Server.send_answers"])
-    assert [m.out for m in written(c, ADMIN)] == [P.refused("unknown_op")] and c.states[-1].strays == 1
+def test_a_reply_that_echoes_another_request_is_no_answer():
+    s = system()
+    start(s)
+    s.run()
+    call = asked(s)["x"]
+    s.root.send(s.far, P.Reply(call.key, {"op": "lookup", "name": "other"}, P.ok()))
+    s.run()
+    assert s.state("conf").steps["a"].st == "sent" and s.state("conf").strays == 1
 
 
-def test_the_declared_construction():
-    d = Configurator.describe()
-    assert d["control"] == {"field": "phase"}
-    assert [f["fragment"] for f in d["fragments"]] == ["Server", "OWN", "Caller", "Invalid"]
-    rules = {r["rule"]: r for r in d["rules"]}
-    assert rules["start"]["source"] == ["'idle'"] and rules["start"]["target"] == ["'running'"]
-    assert rules["finish_failed"]["source"] == ["'failing'"] and rules["finish_failed"]["target"] == ["'failed'"]
+def test_what_it_refuses():
+    s = system()
+    for k, req in enumerate([{"op": "frobnicate"}, {"op": "run", "plan": []}, {"op": "run", "plan": PLAN}, {"op": "uninstall", "package": "x"}]):
+        s.u.send(s.a, P.Call(k, req))
+    s.u.send(s.a, b"\x00junk")
+    s.run()
+    assert [v["refused"] for _, v in sorted(replies(s.u).items())] == ["unknown_op", "bad_plan", "no_admin_end", "not_locked"]
+    assert s.state("conf").strays == 1 and s.state("conf").phase is Phase.IDLE
+
+
+def test_a_whole_plan_on_a_registry_with_a_crash_after_every_commit():
+    """Ends received, used, given and returned: each step takes effect once, and the administrator has its end back."""
+    plan = [{"id": "s1", "to": "root", "req": {"op": "create", "name": "r", "type": "std.registry", "init": {}}},
+            {"id": "s2", "to": "root", "req": {"op": "lookup", "name": "r"}, "after": ["s1"]},
+            {"id": "s3", "to": "s2", "req": {"op": "list"}, "after": ["s2"]},
+            {"id": "s4", "to": "root", "req": {"op": "register", "name": "alias"}, "give": "s2", "after": ["s3"]},
+            {"id": "s5", "to": "root", "req": {"op": "lookup", "name": "r"}, "after": ["s1"]},
+            {"id": "s6", "deliver": True, "to": "s5", "registry": "root", "after": ["s5"]}]
+
+    def build():
+        s = system(plan, Registry)
+        start(s)
+        s.asked = False
+        return s
+
+    def drive(s):
+        s.run()
+        s.out |= replies(s.u)
+        if not s.asked:
+            s.asked = True
+            for k, op in enumerate(("status", "namespace"), 2):
+                s.u.send(s.b, P.Call(k, {"op": op}))
+        s.run()
+        s.out |= replies(s.u)
+
+    def holds(s):
+        out = s.out[1]["ok"]
+        assert out["phase"] == "done" and set(out["steps"].values()) == {"done"} and set(out["left"]) == {"s5"}
+        assert {P.ep(out["ep"]), P.ep(out["left"]["s5"])} <= s.u.endpoints and s.state("conf").ends == {}
+        assert s.out[2]["ok"]["phase"] == "done" and s.out[3] == P.ok({"namespace": "ns"})
+        assert len(s.named("std.registry")) == 2 and sorted(s.state("root").table) == ["alias", "r"]
+        judged(s)
+    assert crash_everywhere(build, drive, holds) > 20
+
+
+def test_a_step_moves_forward_only():
+    conf = Configurator()
+    at = lambda st: ConfiguratorState(phase=Phase.RUNNING, steps={"a": Step(st)})  # noqa: E731
+    assert conf.check(at("waiting"), at("done")) and not conf.check(at("done"), at("failed"))
+    assert not conf.check(at("waiting"), at("sent")), "sent with no call outstanding"
+    with pytest.raises(ProgramError):
+        Configurator.initial(at("waiting"))

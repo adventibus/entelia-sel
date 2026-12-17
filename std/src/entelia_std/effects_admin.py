@@ -74,8 +74,8 @@ class Engine:
 
 
 def tools_of(snapshot: dict) -> dict[str, dict]:
-    """Every executor with a Tool record in a snapshot: its state, by executor. Others keep something
-    else under that name (a provider: what it made, as pairs). Refused if the system's states are
+    """Every executor with a Tool record in a snapshot: its state, by executor, each entry with its call's fields
+    (``via``, ``key``, ``req``) and the commit of its intent (``x``, ``n``), and the released keys as ``(end, below)``. Others keep something else under that name (a registry: no ``st``). Refused if the system's states are
     of a format this code does not read: nothing is decided from them."""
     out = {}
     for name, e in snapshot["executors"].items():
@@ -85,10 +85,10 @@ def tools_of(snapshot: dict) -> dict[str, dict]:
         why = lock.unreadable(*s)
         if why:
             raise Refused(lock.told(why))
-        record = s[1].get("record")
-        if s[1].get("ledger_id") or isinstance(record, list) and record and all(
-                isinstance(r, dict) and {"via", "key", "st"} <= set(r) for r in record):
-            out[name] = s[1]
+        record = s[1].get("record") or []
+        if s[1].get("ledger_id") or record and all(isinstance(r, dict) and {"job", "st"} <= set(r) for r in record):
+            out[name] = {**s[1], "record": [{**r["job"], **r, **dict(zip("xn", r.get("made") or ()))} for r in record],
+                         "low": [(json.loads(end), below) for end, below in (s[1].get("low") or {}).items()]}
     return out
 
 

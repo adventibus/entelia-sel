@@ -358,7 +358,7 @@ def test_ef04_released_reclaimed_and_forgotten(deployment):
     ran = lambda: [r for r in ledger(d).rows() if r["identity"]["op"] == "run"]  # noqa: E731
 
     def entries() -> set:
-        return {json.dumps([e["via"], e["key"]]) for _, t, x, _ in d.states() if t == "std.sandbox" for e in x["record"]}
+        return {json.dumps([e["job"]["via"], e["job"]["key"]]) for _, t, x, _ in d.states() if t == "std.sandbox" for e in x["record"]}
     until(lambda: any(json.dumps([r["identity"]["end"], r["identity"]["key"]]) not in entries() for r in ran()),
           what="a record released")
     said = command(d, "effects", "--all")["effects"]

@@ -21,11 +21,7 @@ from entelia_core.bootstrap import init_ref
 from entelia_core.registry import Registry
 from entelia_model import Model
 from entelia_std.protocol import state_of
-
-
-def data(program, **params):
-    b = program.initial_state(program.initial(**params))[1]
-    return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
+from inprocess import data
 
 
 def m0():
@@ -33,8 +29,8 @@ def m0():
     #           4 root–model (root's entry), 5 u–child (not admin)
     ex = [
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "child": init_ref(2, "+"), "child-user": init_ref(5, "+")}}),
-        (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(4, "+"), "dup"]]}),
-        (Registry(), {"admins": [init_ref(2, "-")], "env": {"endpoint": init_ref(3, "+")}}),
+        (Registry(), {"admins": [init_ref(1, "-")], "table": {"model": {"end": init_ref(4, "+"), "desc": None}}}),
+        (Registry(), {"admins": [init_ref(2, "-")], "environment": init_ref(3, "+")}),
         (Model(), {"model": "echo"}),
     ]
     owners = {1: (0, 1), 2: (0, 2), 3: (2, 1), 4: (1, 3), 5: (0, 2)}

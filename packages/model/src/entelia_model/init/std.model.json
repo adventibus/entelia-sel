@@ -1,5 +1,14 @@
 {
  "params": {
+  "effect": {
+   "enum": [
+    "read",
+    "idempotent",
+    "deduplicated",
+    "nonrepeatable"
+   ],
+   "type": "string"
+  },
   "model": {
    "type": "string"
   },
@@ -102,8 +111,8 @@
   }
  },
  "state": {
-  "env": null,
-  "format": 2,
+  "effect": "read",
+  "format": 3,
   "model": "echo",
   "options": {},
   "target": {

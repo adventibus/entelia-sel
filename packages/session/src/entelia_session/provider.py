@@ -273,13 +273,13 @@ class SessionProvider(Standard):
         p = s.pending.pop(sid)
         principal = p["principal"]
         s.sessions[sid]["status"] = "created"
-        table, moved, scoped, children, closers = [], [], {}, {}, {}
+        table, moved, scoped, children, closers = {}, [], {}, {}, {}
         for svc in allowed(s, p):
             name, kind = svc["name"], svc["kind"]
             if kind == "scoped":
                 scoped[name] = P.ep(p["ends"][name])
             elif kind == "provisioned":
-                table.append([name, p["ends"][name], "dup"])
+                table[name] = {"end": p["ends"][name], "desc": s.descriptions.get(name)}
                 moved.append(P.ep(p["ends"][name]))
                 if svc.get("end") is not None:  # U keeps an end of its own, for the end call
                     closers[name] = {"end": P.ref(tx.dup(P.ep(p["ends"][name]))), "call": svc["end"], "st": "held"}
@@ -292,10 +292,9 @@ class SessionProvider(Standard):
                     f = tx.dup(children[name])
                 else:
                     f = tx.dup(s.grants[svc["grant"]])
-                table.append([name, P.ref(f), "dup"])
+                table[name] = {"end": P.ref(f), "desc": s.descriptions.get(name)}
                 moved.append(f)
-        desc = {n: s.descriptions[n] for n, _, _ in table if n in s.descriptions}
-        q_r = tx.spawn("std.registry", lambda ends: {"D": table, "desc": desc, "admins": [P.ref(ends.spawn)]})
+        q_r = tx.spawn("std.registry", lambda ends: {"table": table, "admins": [P.ref(ends.spawn)]})
         for e in moved:
             tx.xfer(e, q_r)
         # U is a member of R (SEL5.4): its environment is its end toward R, and its first commit

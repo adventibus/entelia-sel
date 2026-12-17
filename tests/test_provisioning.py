@@ -22,11 +22,7 @@ from entelia_core.registry import Registry
 from entelia_model import Model
 from entelia_std.protocol import state_of
 from fixtures.files import unversioned
-
-
-def data(program, **params):
-    b = program.initial_state(program.initial(**params))[1]
-    return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
+from inprocess import data
 
 
 def m0():
@@ -35,17 +31,17 @@ def m0():
     #           5 root–R2 (entry "r2", a migration end on both sides), 6 u–R2 (admin)
     ex = [
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "provider": init_ref(3, "+"), "r2": init_ref(6, "+")}}),
-        (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(2, "+"), "dup"], ["r2", init_ref(5, "+"), "dup"]],
-                      "desc": {"model": {"kind": "model", "text": "echo"}}, "mig": [init_ref(5, "+")]}),
+        (Registry(), {"admins": [init_ref(1, "-")], "table": {
+            "model": {"end": init_ref(2, "+"), "desc": {"kind": "model", "text": "echo"}}, "r2": {"end": init_ref(5, "+"), "desc": None}}, "migration": [init_ref(5, "+")]}),
         (Model(), {"model": "echo"}),
         (ConfiguredProvider(), {"grants": {"model": init_ref(4, "+")}, "policies": {
             "std.agent": {"init": {}, "overrides": {}},
             # InitLinked for a Workspace: its root scope on the handover end; only the mode is the caller's
-            "std.workspace": {"init": {"resource": "files", "scopes": [[{"$ref": "handover"}, "/a", "r"]]},
+            "std.workspace": {"init": {"resource": "files", "scopes": [{"end": {"$ref": "handover"}, "prefix": "/a", "mode": "r"}]},
                               "overrides": {}},
             "std.model": {"init": {"model": "summarize"},
                           "overrides": {"model": {"type": "string", "enum": ["summarize", "echo"]}}}}}),
-        (Registry(), {"admins": [init_ref(6, "-")], "mig": [init_ref(5, "-")]}),
+        (Registry(), {"admins": [init_ref(6, "-")], "migration": [init_ref(5, "-")]}),
     ]
     owners = {1: (0, 1), 2: (1, 2), 3: (0, 3), 4: (3, 2), 5: (1, 4), 6: (0, 4)}
     return {"executors": [{"id": k, "data": data(p, **kw)} for k, (p, kw) in enumerate(ex)],

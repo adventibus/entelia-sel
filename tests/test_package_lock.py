@@ -204,34 +204,39 @@ def test_a_provider_refuses_a_withdrawn_type_from_its_committed_policy(tmp_path)
     """C3: a provider refuses a withdrawn type from its own committed state, whatever any file
     says (a Worker with no lock file, or a stale one, changes nothing). Only its administrative end
     changes the policy, one version at a time; a repeat is acknowledged unchanged."""
-    from types import SimpleNamespace
-
-    from entelia import Endpoint
-    from entelia_core.provider import ConfiguredProvider, ProviderState, policy_change
+    from entelia.testing.system import System
+    from entelia_core.provider import ConfiguredProvider, ProviderState
+    from entelia_core.registry import Registry
+    from entelia_std import protocol as P
     from entelia_std import runtime
-    admin = Endpoint(7, "+")
-    s = ProviderState(policies={"std.sandbox": {"init": {}, "overrides": {}}}, admin=admin)
-    c = SimpleNamespace(state=s)
-    req = {"op": "prov", "type": "std.sandbox", "def": {}}
+    s = System([ConfiguredProvider, Registry])
+    (a, admin), (b, service) = s.channel(), s.channel()
+    s.add("p", ConfiguredProvider, ProviderState(policies={"std.registry": {"init": {}, "overrides": {}}}, admin=admin), [admin, service])
+    u, keys = s.outside("u", [a, b]), iter(range(100))
+
+    def ask(end, op, **fields) -> dict:
+        u.send(end, P.Call(next(keys), {"op": op, **fields}))
+        s.run()
+        [m] = u.read(P.Reply)
+        return m.out
+
+    prov = lambda: P.outcome(out := ask(b, "prov", type="std.registry", **{"def": {}})) == "ok" or out["refused"]  # noqa: E731
     lock = tmp_path / "lock.json"  # a lock file saying the opposite: never read
-    lock.write_text(json.dumps({"entelia/sandbox": {"types": {"std.sandbox": 1}, "withdrawn": False}}))
+    lock.write_text(json.dumps({"entelia/core": {"types": {"std.registry": 1}, "withdrawn": False}}))
     saved = runtime.config()
     runtime.configure({**saved, "package_lock": str(lock)})
     try:
-        assert ConfiguredProvider.refusal(c, req) is None
-        w = {"op": "withdraw", "types": ["std.sandbox"], "version": 1}
-        assert policy_change(s, w, admin=False) == ({"refused": "not_admin"}, False)
-        assert s.withdrawn == [] and s.policy_version == 0
-        assert policy_change(s, {**w, "version": 2}, admin=True) == ({"refused": "version_gap"}, False)
-        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, True)
-        assert ConfiguredProvider.refusal(c, req) == "withdrawn"
-        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, False)
+        assert prov() is True
+        w = {"types": ["std.registry"], "version": 1}
+        assert ask(b, "withdraw", **w) == {"refused": "not_admin"} and s.state("p").policy_version == 0
+        assert ask(a, "withdraw", **{**w, "version": 2}) == {"refused": "version_gap"}
+        for _ in range(2):  # the second: a repeat, acknowledged as it stands
+            assert ask(a, "withdraw", **w) == {"ok": {"version": 1, "withdrawn": ["std.registry"]}}
+        assert prov() == "withdrawn"
         lock.unlink()  # no file at all: still refused
-        assert ConfiguredProvider.refusal(c, req) == "withdrawn"
-        a = {"op": "allow", "types": ["std.sandbox"], "version": 2}
-        assert policy_change(s, a, admin=True)[0] == {"ok": {"version": 2, "withdrawn": []}}
-        assert ConfiguredProvider.refusal(c, req) is None
-        assert policy_change(s, {"op": "policy"}, admin=True)[0] == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
-        assert s.policy_log == [[1, "withdraw", ["std.sandbox"]], [2, "allow", ["std.sandbox"]]]
+        assert prov() == "withdrawn"
+        assert ask(a, "allow", **{**w, "version": 2}) == {"ok": {"version": 2, "withdrawn": []}}
+        assert prov() is True and ask(a, "policy") == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
+        assert [(c.version, c.op) for c in s.state("p").changes] == [(1, "withdraw"), (2, "allow")]
     finally:
         runtime.configure(saved)

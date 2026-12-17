@@ -207,15 +207,18 @@ def test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it(mi
 def test_the_identity_entry_is_never_a_users_file(monkeypatch, tmp_path):
     """The root scope's holder neither sees, reads, writes nor deletes the identity entry."""
     from entelia_std import runtime
+    from entelia.wire import Endpoint, Init
+    from entelia_std.keyed import Job
+    from types import SimpleNamespace
     from entelia_workspace import WorkspaceState
     (tmp_path / "w").mkdir()
     (tmp_path / "w" / ".entelia-resource").write_text('{"resource": "users"}')
     (tmp_path / "w" / "a.txt").write_text("a")
     runtime.configure({"storage": {"users": str(tmp_path / "w")}})
-    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: ("end", "/", "rw")))  # the root scope
+    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: SimpleNamespace(prefix="/", mode="rw")))  # the root scope
     try:
         ws, s = Workspace(), WorkspaceState(resource="users", driver="filesystem")
-        call = lambda req: ws.invoke(s, {"via": "end", "req": req})  # noqa: E731
+        call = lambda req: ws.invoke(s, Job(Endpoint(Init(0), "+"), 1, req))  # noqa: E731
         assert call({"op": "list", "path": "/"}) == P.ok({"names": ["a.txt"]})
         for req in ({"op": "read", "path": "/.entelia-resource"}, {"op": "write", "path": "/.entelia-resource", "text": "x"},
                     {"op": "delete", "path": "/.entelia-resource"}, {"op": "stat", "path": "/.entelia-resource/x"}):

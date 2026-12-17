@@ -696,7 +696,7 @@ class UserSession(Standard):
 
     @staticmethod
     def ask_derive(tx: Any, key: str, r: dict) -> None:
-        now = bounds.batch(tx.view, [L.ENTRY] * len(r["todo"])) if r["todo"] else 0
+        now = bounds.batch(bounds.held(tx.view), [L.ENTRY] * len(r["todo"])) if r["todo"] else 0
         for name in r["todo"][:now]:
             Caller.send(tx, tx.state.scoped[name], {"op": "derive"}, "derive", request=key, derive=name)
         r["todo"] = r["todo"][now:]

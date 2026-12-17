@@ -8,6 +8,7 @@ import json
 from collections import Counter
 
 import pytest
+from entelia import codec
 from entelia_agent import harness
 from entelia_agent.resolution import ACKED_KEPT
 from entelia_mcp import Mcp, McpState
@@ -15,9 +16,10 @@ from entelia_model.protocol import result
 from entelia_std import bounds, effects, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
+from entelia_std.keyed import Job
+from entelia_std.record import Kept, St
 from test_agent import make, service
-from test_commit_bounds import Bench, measured
-from test_effect_tools import Activation
+from test_commit_bounds import Bench, collect, measured, measured_bench
 from test_session_bounds import full, worker  # noqa: F401 — the User executor's configuration
 
 BIG = 250 << 10  # bytes of a result just below its bound
@@ -36,21 +38,14 @@ def tool(effect_ledger, monkeypatch, worker):  # noqa: F811
             return [{"result": says.get(n, {"content": [{"type": "text", "text": "t" * BIG}]})}]
     monkeypatch.setattr("entelia_mcp.connect", lambda *a, **k: (Client(), None))
     monkeypatch.setattr("entelia_mcp.credentials.resolve", lambda *a, **k: "s")
-    monkeypatch.setattr(runtime, "_invoked", {})
 
-    def bench(effect: str, callers: int = 1, **state) -> Bench:
-        b = Bench(Mcp(), McpState(server="s", effect=effect, **state), callers)
-        monkeypatch.setattr(runtime, "current", lambda: Activation(7, b.n))
-        return b
+    def bench(effect: str, callers: int = 1, record=lambda own: []) -> Bench:
+        return measured_bench(Mcp, lambda own: McpState(server="s", effect=effect, record=record(own)), callers)
     return bench, says, ran, Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
 
 
 def invoke(n: int, **more) -> dict:
     return {"op": "invoke", "operation": "t", "input": {"n": n, **more}}
-
-
-def size(b: Bench) -> int:
-    return bounds.weight(b.p.typed_state(b.s))
 
 
 @pytest.mark.parametrize("effect", ["nonrepeatable", "idempotent"])
@@ -59,33 +54,32 @@ def test_every_operation_that_starts_has_room_for_its_outcome(tool, effect):
     state has room for, and the rest are served once results are released."""
     bench, _, ran, ledger = tool
     b = bench(effect, 30)
-    for i in range(30):
-        b.put(i, P.Call(1, invoke(i)))
+    for i, name in enumerate(b.out):
+        b.send(name, (1, invoke(i)))
     for _ in range(30):
-        b.settle()
-        assert size(b) <= bounds.state()
-        assert sum(r["state"] == "finished" for r in ledger.rows()) == sum(ran.values())
-        done = [i for i in range(30) if b.replies(i)]
-        assert b.s is not None and len(done) == sum(ran.values()), "what ran is answered"
+        done = [n for n, got in collect(b).items() if got]
+        assert bounds.size(b.state.to_value()) <= bounds.state()
+        assert sum(r["state"] == "finished" for r in ledger.rows()) == sum(ran.values()) == len(done), "what ran is answered"
         if len(done) == 30:
             break
-        for i in done:
-            b.put(i, P.Release(2))
+        for n in done:
+            b.send(n, P.Release(2))
     assert len(done) == 30 and set(ran.values()) == {1}
 
 
 def test_a_call_with_no_room_for_its_outcome_is_not_started(tool):
     """The state is full of what may not go (uncertain effects): the call is not read, so nothing is
-    reserved or invoked; with the room, the same call runs."""
+    reserved or invoked; once some are settled, the same call runs."""
     bench, _, ran, ledger = tool
-    kept = {"via": P.ref(Bench(Mcp(), None, 1).ends[0]), "req": invoke(0, pad="p" * (100 << 10)), "st": "uncertain", "out": None, "x": 1}
-    b = bench("nonrepeatable", record=[{**kept, "key": 1000 + k} for k in range(26)])
-    b.put(0, P.Call(1, invoke(1)))
-    b.settle()
-    assert not ran and list(ledger.rows()) == [] and b.replies(0) == {} and len(b.incoming[b.ends[0]]) == 1
-    b.s.record = b.s.record[:20]
-    b.settle()
-    assert ran == {1: 1} and P.outcome(b.replies(0)[1]) == "ok"
+    unsure = lambda own: [Kept(Job(vars(own)["1"], 1000 + k, invoke(0, pad="p" * (100 << 10))), St.UNCERTAIN, P.UNCERTAIN)  # noqa: E731
+                          for k in range(26)]
+    b = bench("nonrepeatable", 2, unsure)
+    assert b.ask("0", (1, invoke(1))) == {} and not ran and list(ledger.rows()) == []
+    assert len(b.s.incoming[b.own["0"]]) == 1
+    fewer = b.state
+    fewer.record = fewer.record[:20]
+    b.s.executors["it"].data, b.s.executors["it"].declared = codec.typed("std.mcp", fewer.to_value()), None
+    assert P.outcome(b.ask("0")[1]) == "ok" and ran == {1: 1}
 
 
 @pytest.mark.parametrize("effect", ["nonrepeatable", "idempotent"])
@@ -96,21 +90,14 @@ def test_a_result_above_its_bound_is_recorded_whole_by_digest_and_told_cut(tool,
     bench, says, ran, ledger = tool
     says[1] = {"content": [{"type": "text", "text": "t" * (2 << 20)}]}
     b = bench(effect)
-    b.put(0, P.Call(1, invoke(1)))
-    b.settle()
-    out = b.replies(0)[1]
-    assert P.outcome(out) == "ok" and out["ok"]["bytes"] > 2 << 20 and b.s.record[0]["st"] == "done"
+    out = b.ask("0", (1, invoke(1)))[1]
+    assert P.outcome(out) == "ok" and out["ok"]["bytes"] > 2 << 20 and b.kept() == [(1, "done")]
     [row] = ledger.rows()
     assert row["state"] == "finished" and [r[0] for r in row["results"]] == ["done"] and row["body"] is None
     assert row["result"] == {k: effects.bounded(P.ok({"content": ["t" * (2 << 20)]}))[k] for k in ("digest", "size")} and row["result"]["size"] > 2 << 20
     assert not effects.repeatable(row, effects.now_ms()) or effect == "idempotent"
     if effect == "nonrepeatable":  # restored to before the call: it may have taken effect, so it is never run again
-        again = bench(effect)
-        monkey = Activation(8, 1)
-        runtime.current = lambda: monkey
-        again.put(0, P.Call(1, invoke(1)))
-        again.settle()
-        assert ran == {1: 1} and P.outcome(again.replies(0)[1]) == "uncertain"
+        assert P.outcome(bench(effect).ask("0", (1, invoke(1)))[1]) == "uncertain" and ran == {1: 1}
 
 
 def nested(n: int) -> list:
@@ -142,9 +129,8 @@ def test_a_result_that_no_commit_can_hold_is_recorded_all_the_same(tool, odd, ef
     bench, says, ran, ledger = tool
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: ran.update([1]) or P.ok(odd))
     b = bench(effect)
-    b.put(0, P.Call(1, invoke(1)))
-    b.settle()
-    assert P.outcome(b.replies(0)[1]) == "ok" and "truncated" in b.replies(0)[1]["ok"]
+    out = b.ask("0", (1, invoke(1)))[1]
+    assert P.outcome(out) == "ok" and "truncated" in out["ok"]
     [row] = ledger.rows()
     assert row["state"] == "finished" and [r[0] for r in row["results"]] == ["done"] and ran == {1: 1}
 
@@ -156,12 +142,12 @@ def test_what_a_call_said_is_told_and_recorded_whatever_it_said_it_with(tool, od
     said = iter([{"uncertain": odd}, {"refused": odd}, odd])
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: next(said))
     b = bench("nonrepeatable")
+    got = {}
     for key in (1, 2, 3):
-        b.put(0, P.Call(key, invoke(key)))
-    b.settle()
+        got |= b.ask("0", (key, invoke(key)))
     rows = {r["identity"]["key"]: r for r in ledger.rows()}
-    assert b.replies(0)[1] == P.uncertain(rows[1]["call_id"]) and P.outcome(b.replies(0)[2]) == "refused"
-    assert b.replies(0)[3] == P.uncertain(rows[3]["call_id"])
+    assert got[1] == P.uncertain(rows[1]["call_id"]) and P.outcome(got[2]) == "refused"
+    assert got[3] == P.uncertain(rows[3]["call_id"])
     assert [(rows[k]["state"], rows[k]["results"][-1][0]) for k in (1, 2, 3)] \
         == [("finished", "uncertain"), ("finished", "done"), ("failed", "uncertain")]
 
@@ -174,15 +160,11 @@ def test_a_results_numbers_are_kept_as_they_came(tool, monkeypatch):
     said = iter([P.ok(came), {"uncertain": came}])
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: next(said))
     b = bench("nonrepeatable")
-    for key in (1, 2):
-        b.put(0, P.Call(key, invoke(key)))
-    b.settle()
+    first, _ = (b.ask("0", (key, invoke(key))) for key in (1, 2))
     done, unsure = sorted(ledger.rows(), key=lambda r: r["identity"]["key"])
-    assert b.replies(0)[1] == json.loads(done["body"]) == P.ok(carried)
+    assert first[1] == json.loads(done["body"]) == P.ok(carried)
     assert done["result"]["digest"] == effects.sha256(P.ok(carried))
-    b.put(0, P.Call(3, {"op": "check_effect", "call_id": unsure["call_id"], "disposition": "happened"}))
-    b.settle()
-    assert b.replies(0)[3]["ok"]["result"] == {"uncertain": carried}
+    assert b.ask("0", (3, {"op": "check_effect", "call_id": unsure["call_id"], "disposition": "happened"}))[3]["ok"]["result"] == {"uncertain": carried}
 
 
 def test_what_the_tool_says_survives_the_cut():
@@ -199,18 +181,14 @@ def test_what_is_asked_about_an_effect_fits_whatever_its_result_was(tool, monkey
     bench, _, _, ledger = tool
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: {"uncertain": {"half": 0.5, "text": "r" * (60 << 10)}})
     b = bench("nonrepeatable")
-    b.put(0, P.Call(1, invoke(1)))
-    b.settle()
+    out = b.ask("0", (1, invoke(1)))[1]
     [row] = ledger.rows()
-    assert b.replies(0)[1] == P.uncertain(row["call_id"]) and len(row["body"]) > 60 << 10
-    b.put(0, P.Call(2, {"op": "check_effect", "call_id": row["call_id"], "disposition": "happened"}))
-    b.settle()
-    got = b.replies(0)[2]["ok"]
+    assert out == P.uncertain(row["call_id"]) and len(row["body"]) > 60 << 10
+    got = b.ask("0", (2, {"op": "check_effect", "call_id": row["call_id"], "disposition": "happened"}))[2]["ok"]
     assert got["allowed"] and "rrr" in got["result"]["truncated"] and bounds.size(got) < bounds.RESOLUTION
     long = {"resolution_id": "r", "disposition": "happened", "note": "n" * bounds.RESOLUTION}
-    b.put(0, P.Call(3, {"op": "record_resolution", "call_id": row["call_id"], "resolution": long}))
-    b.settle()
-    assert b.replies(0)[3] == P.refused("bad_request") and ledger.row(row["call_id"])["resolution"] is None
+    out = b.ask("0", (3, {"op": "record_resolution", "call_id": row["call_id"], "resolution": long}))
+    assert out == {3: P.refused("bad_request")} and ledger.row(row["call_id"])["resolution"] is None
 
 
 # ---- the Agent and the session ----------------------------------------------------------------------------

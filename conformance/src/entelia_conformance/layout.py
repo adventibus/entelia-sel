@@ -1,0 +1,91 @@
+"""Which committed fact is which of the contracts'. The checkers are written from the Lean statements and read
+a state in one form; a type that keeps its state in another is shown to them here, field by field. Nothing is
+judged here, and nothing is left out that a contract asks about."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+def _job(j: dict, **more: Any) -> dict:
+    return {"via": j["via"], "key": j["key"], "req": j["req"], **more}
+
+
+def _id(j: dict) -> str:
+    return json.dumps([j["via"], j["key"]], sort_keys=True)
+
+
+def _calls(x: dict, **more: Any) -> list[dict]:
+    """The calls of a ``keyed.Service``; ``more``: what those of one purpose say besides."""
+    return [{"via": c["to"], "key": int(k), "req": c["req"], "purpose": c["purpose"], **more.get(c["purpose"], lambda k, c: {})(k, c)}
+            for k, c in x["calls"].items()]
+
+
+def service(x: dict) -> dict:
+    """What every ``keyed.Service`` has; its own fields stay as they are."""
+    out = {**x, "calls": _calls(x), "answers": [_job(a["job"], out=a["out"]) for a in x["answers"]]}
+    if "record" in x:  # of what was answered; a Tool's, which has intents, is shown by its own form
+        out["record"] = [[a["job"]["via"], a["job"]["key"], a["job"]["req"], a["out"]] for a in x["record"]]
+    return out
+
+
+def registry(x: dict) -> dict:
+    env = x["environment"]
+    return {"D": [[n, e["end"], "dup"] for n, e in x["table"].items()],
+            "desc": {n: e["desc"] for n, e in x["table"].items() if e["desc"] is not None},
+            "admins": x["admins"], "members": x["members"], "mig": x["migration"], "env": {"endpoint": env} if env else None,
+            "offers": [[o["mu"], o["member"], o["to"], _id(o["job"])] for o in x["offers"]],
+            "consents": [[c["mu"], c["member"], c["to"], "sent" if c["sent"] else "due"] for c in x["consents"]],
+            "work": [_job(j) for j in [*x["now"], *x["later"], *x["forwards"].values()]],
+            "answers": [_job(a["job"], out=a["out"]) for a in x["answers"]],
+            "calls": _calls(x, forward=lambda k, c: {"job": _id(x["forwards"][k])}),
+            "unserved": [_job(j) for j in [*x["now"], *(a["job"] for a in x["upstream"])]]}
+
+
+def _record(x: dict) -> list[dict]:
+    """A ``record.Recorded``'s entries; ``x`` and ``n``: the commit of the intent."""
+    return [_job(k["job"], st=k["st"], out=k["out"], **({"call_id": k["call_id"]} if k["call_id"] else {}),
+                 **dict(zip(("x", "n"), k["made"])), **({"attached": k["given"]} if k["given"] else {})) for k in x["record"]]
+
+
+def _pairs(m: dict) -> list[list]:
+    return [[json.loads(e), v] for e, v in m.items()]
+
+
+def tool(x: dict) -> dict:
+    x = {"calls": {}, "answers": [], "record": [], "low": {}, **x}      # a third party's: its defaults are not known here
+    return {**x, "calls": _calls(x), "answers": [_job(a["job"], out=a["out"]) for a in x["answers"]],
+            "record": _record(x), "low": _pairs(x["low"])}
+
+
+def auth(x: dict) -> dict:
+    return {**tool(x), "bound": [[b["end"], b["principal"], *([b["resources"]] if b["resources"] is not None else [])]
+                                 for b in x["bound"]]}
+
+
+def workspace(x: dict) -> dict:
+    return {**tool(x), "scopes": [[s["end"], s["prefix"], s["mode"]] for s in x["scopes"]]}
+
+
+def sandbox(x: dict) -> dict:
+    asked = {a["asked"]: _id(a["job"]) for a in x["attaching"]}
+    return {**tool(x), "calls": _calls(x, attach=lambda k, c: {"job": asked[int(k)]}), "closing": "ended" if x["ended"] else None}
+
+
+def interaction(x: dict) -> dict:
+    iota = {_id(q): json.loads(e) for e, q in x["questions"].items()}
+    return {**tool(x), "record": [{**r, "iota": iota.get(_id(r))} for r in _record(x)], "ids": [json.loads(e) for e in x["questions"]],
+            "notices": [{"iota": n["iota"], "request": n["request"], "st": "queued", **n["said"]} for n in x["notices"]],
+            "closing": None if x["phase"] == "open" else x["phase"]}
+
+
+# By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
+FORMS = {("std.registry", 3): registry, ("std.provider", 3): service, ("std.admin", 3): service, ("std.configurator", 4): service,
+         ("std.model", 3): tool, ("std.mcp", 4): tool, ("std.auth", 4): auth, ("std.workspace", 4): workspace,
+         ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("acme.echo", 3): tool}
+
+
+def shown(type_: str, state: Any) -> Any:
+    form = FORMS.get((type_, state.get("format"))) if isinstance(state, dict) else None
+    return state if form is None else form(state)

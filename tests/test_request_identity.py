@@ -14,7 +14,7 @@ import pytest
 from entelia_session.session import SessionState, UserSession
 from entelia_std import authz, runtime
 
-from test_contract_regressions import settle_user
+from translated import settle_user
 
 
 LANE, OTHER, CTRL = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "c" * 32

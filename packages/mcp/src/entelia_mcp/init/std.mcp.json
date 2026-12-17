@@ -19,8 +19,7 @@
  "public": {},
  "state": {
   "effect": "nonrepeatable",
-  "env": null,
-  "format": 3,
+  "format": 4,
   "resource": "mcp",
   "server": ""
  },

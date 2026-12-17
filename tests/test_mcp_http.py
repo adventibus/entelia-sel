@@ -15,10 +15,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from entelia.wire import Endpoint, Init
 from entelia_mcp import Mcp, McpState, connect
 from entelia_mcp.backend import Uncertain, Unresolvable
 from entelia_mcp.http import HttpClient
 from entelia_std import protocol as P
+from entelia_std.keyed import Job
 from entelia_std import runtime
 
 HERE = Path(__file__).resolve().parent
@@ -95,7 +97,7 @@ def test_the_program_answers_over_http(server, monkeypatch):
     runtime.configure(cfg(url, secrets))
     try:
         s, mcp = McpState(server="tools"), Mcp()
-        job = lambda req: {"via": {"chan": {"init": 0}, "sign": "+"}, "key": 1, "req": req}  # noqa: E731
+        job = lambda req: Job(Endpoint(Init(0), "+"), 1, req)  # noqa: E731
         assert [t["name"] for t in mcp.invoke(s, job({"op": "list"}))["ok"]["tools"]] == ["word_stats"]
         ok = mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {"text": "x y"}, "cred": "cred-ok"}))
         assert ok == P.ok({"content": ["words: 2"]})

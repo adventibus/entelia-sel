@@ -24,11 +24,7 @@ from entelia_core.bootstrap import init_ref
 from entelia_core.registry import Registry
 from entelia_model import Model
 from entelia_std.protocol import state_of
-
-
-def data(program, **params):
-    b = program.initial_state(program.initial(**params))[1]
-    return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
+from inprocess import data
 
 
 def m0():
@@ -39,13 +35,13 @@ def m0():
     ex = [
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "middle": init_ref(2, "+"), "leaf": init_ref(3, "+"),
                                 "r2": init_ref(4, "+"), "user": init_ref(10, "+"), "agent": init_ref(11, "+")}}),
-        (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(7, "+"), "dup"]],
-                      "desc": {"model": {"kind": "model", "tier": "small"}}}),
-        (Registry(), {"admins": [init_ref(2, "-")], "env": {"endpoint": init_ref(5, "+")}}),
-        (Registry(), {"admins": [init_ref(3, "-")], "env": {"endpoint": init_ref(6, "+")}, "mig": [init_ref(8, "+")],
-                      "D": [["r2", init_ref(8, "+"), "dup"]]}),
+        (Registry(), {"admins": [init_ref(1, "-")], "table": {"model": {"end": init_ref(7, "+"),
+                                                                           "desc": {"kind": "model", "tier": "small"}}}}),
+        (Registry(), {"admins": [init_ref(2, "-")], "environment": init_ref(5, "+")}),
+        (Registry(), {"admins": [init_ref(3, "-")], "environment": init_ref(6, "+"), "migration": [init_ref(8, "+")],
+                      "table": {"r2": {"end": init_ref(8, "+"), "desc": None}}}),
         (Model(), {"model": "echo"}),
-        (Registry(), {"admins": [init_ref(4, "-")], "mig": [init_ref(8, "-")]}),
+        (Registry(), {"admins": [init_ref(4, "-")], "migration": [init_ref(8, "-")]}),
         (Agent(), {"env": {"endpoint": init_ref(9, "+")}}),
     ]
     owners = {1: (0, 1), 2: (0, 2), 3: (0, 3), 4: (0, 5), 5: (2, 1), 6: (3, 2), 7: (1, 4), 8: (3, 5), 9: (6, 3),
@@ -84,7 +80,7 @@ class System:
         return state_of(httpx.get(f"{self.server.url}/v1/external/admin/data", headers=self.auth).json()["data"])[1]
 
     def sent(self, *keys: str) -> None:
-        until(lambda: all(self.admin()["pending"].get(k, {}).get("status") == "sent" for k in keys), 60, keys)
+        until(lambda: all(k in {c["about"] for c in self.admin()["calls"].values()} for k in keys), 60, keys)
 
     def result(self, key: str) -> dict:
         return until(lambda: self.admin()["results"].get(key), 60, key)

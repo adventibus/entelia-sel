@@ -25,6 +25,8 @@ from entelia_model.protocol import result
 from entelia_model.targets import BackendError
 from entelia_session import user as U
 from entelia_session.gateway import Gateway
+from entelia_std.keyed import Job
+from entelia.wire import Endpoint, Init
 from entelia_std import bounds, decimals, runtime
 from entelia_std import protocol as P
 from test_agent import UI, approving, asks, calling, make, model, registry, service, workspace
@@ -192,8 +194,8 @@ def exact(text: str) -> Any:
     return json.loads(text, parse_float=str)
 
 
-def job(req: dict) -> dict:
-    return {"via": {"chan": {"init": 0}, "sign": "+"}, "key": 1, "req": req}
+def job(req: dict) -> Job:
+    return Job(Endpoint(Init(0), "+"), 1, req)
 
 
 @pytest.fixture

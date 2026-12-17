@@ -3,17 +3,14 @@ Agent's decision and its outbox, against a scripted Tool; the Tool's side, again
 
 from __future__ import annotations
 
-import json
-
 import pytest
-from entelia.program import translate
-from entelia.wire import Endpoint, Init, Payload, View
 from entelia_agent import harness
 from entelia_model.protocol import result
 from entelia_std import effects
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 
+from inprocess import Bench
 from test_agent import make, service
 
 REQ = {"op": "resolve", "call_id": "call-1", "disposition": "not_happened", "by": "alice", "under": "principal",
@@ -177,56 +174,35 @@ def test_an_agent_closes_only_once_its_resolutions_are_told(unsure):
 # ---- the Tool's side --------------------------------------------------------------------------------------
 
 
-A, B, WS = (Endpoint(Init(i), "+") for i in range(3))
-
-
 def test_only_the_end_that_made_a_call_checks_or_resolves_it(effect_ledger, monkeypatch):
     """The Tool's operations, against the ledger: a resolution is recorded once per ``resolution_id``;
     another end of the same Tool gets ``unknown_call``; while the ledger is fenced, no answer."""
-    from entelia_sandbox import Sandbox, SandboxState
+    from entelia_mcp import Mcp, McpState
     from entelia_std import effects_admin, runtime
 
     ledger = Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
-    sb = Sandbox()
-    monkeypatch.setattr(Sandbox, "gone", lambda self, s, row: True)
-    s = SandboxState(ws=WS, runtime={"id": "sbx-1", "status": "bound"},
-                     work=[{"via": A.to_json(), "key": 1, "req": {"op": "run", "argv": ["true"]}, "status": "ready", "attached": {}}])
-
-    def step(s, x=5, **calls):
-        chans = {{"a": A, "b": B}[n]: P.Call(*c).payload() for n, c in calls.items()}
-        c = translate(sb, View(sb.typed_state(s), {e: chans.get(e, Payload([])) for e in (A, B, WS)}), x=x, n=1, trace=True)
-        outs = [P.Reply.from_bytes(m).out for st in c.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
-        return c.states[-1], outs
-
-    s, _ = step(s)  # the intent
-    s, [told] = step(s)  # read without its right (no activation here): uncertain, never started
+    runtime.configure({**effect_ledger, "mcp_servers": {"tools": {"command": ["true"]}}})
+    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: P.UNCERTAIN)
+    monkeypatch.setattr(Mcp, "gone", lambda self, s, row: True)
+    b = Bench(Mcp, lambda own: McpState(server="tools"))
+    [told] = b.ask("a", (1, {"op": "invoke", "operation": "t", "input": {}, "cred": "c"})).values()
     call_id = P.uncertain_call(told)
-    row = ledger.row(call_id)
-    assert row["never_started"] and row["results"][-1][0] == "uncertain"
-    def asked(s, **call):
-        s, outs = step(s, **call)  # its intent first (T2), with no answer yet
-        assert outs == [] and s.record[-1]["st"] == "intent" and s.record[-1]["x"] is None
-        return step(s)
-
-    check = {"op": "check_effect", "call_id": call_id, "disposition": "not_happened", "evidence": None}
-    s, [out] = asked(s, b=(1, check))
-    assert out == P.refused("unknown_call")
-    s, [out] = asked(s, a=(2, check))
-    assert out["ok"].pop("at") and out == P.ok({"allowed": True, "basis": "never_started"})
+    check = {"op": "check_effect", "call_id": call_id, "disposition": "not_happened", "evidence": "looked"}
+    assert b.ask("b", (1, check)) == {1: P.refused("unknown_call")}
+    out = b.ask("a", (2, check))[2]
+    assert out["ok"].pop("at") and out == P.ok({"allowed": True, "basis": "process_gone"})
     kept = {"resolution_id": "r1", "disposition": "not_happened", "by": "alice"}
     record = {"op": "record_resolution", "call_id": call_id, "resolution": kept}
-    s, [out] = asked(s, b=(2, record))
-    assert out == P.refused("unknown_call") and ledger.row(call_id)["resolution"] is None
+    assert b.ask("b", (2, record)) == {2: P.refused("unknown_call")} and ledger.row(call_id)["resolution"] is None
     effects_admin.fence(ledger, "op", "test")
+    b.send("a", (3, record))
     with pytest.raises(effects.Unusable):
-        asked(s, a=(3, record))
+        b.s.run()
+    assert b.me.read(P.Reply) == []
     effects_admin.unfence(ledger, "op")
-    lost = s
-    for before in (s, lost):  # delivered, and delivered again by a Worker that lost the first commit
-        s, [out] = asked(before, a=(3, record))
-        assert out == P.ok({"recorded": "r1"})
-    s, [out] = asked(s, a=(4, {**record, "resolution": {**kept, "resolution_id": "r2", "disposition": "happened"}}))
-    assert out == P.refused("already_resolved") and ledger.row(call_id)["resolution"] == kept
+    assert b.ask("a", (4, record)) == {3: P.ok({"recorded": "r1"}), 4: P.ok({"recorded": "r1"})}
+    assert ledger.row(call_id)["resolution"]["resolution_id"] == "r1" and (1, "done") in b.kept()
+    other = {**record, "resolution": {**kept, "resolution_id": "r2", "disposition": "happened"}}
+    assert b.ask("a", (5, other)) == {5: P.refused("already_resolved")} and ledger.row(call_id)["resolution"] == kept
     db = effects.connect(effect_ledger["effect_ledger"])
     assert [k for (k,) in db.execute("SELECT kind FROM log WHERE call_id = ?", (call_id,))].count("resolved") == 1
-    assert json.loads(json.dumps(kept)) == kept and runtime.config()["effect_ledger"]

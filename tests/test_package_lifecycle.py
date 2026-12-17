@@ -84,7 +84,7 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
     assert "ok" in d.admin("prov-adm-2", ADMIN_END, prov)  # prov through the admin end as well
     assert "ok" in d.admin("prov-svc-2", "svc", prov)
     p = sandbox_provider(d)
-    assert p["made"] == made + 2 and p["policy_log"] == [[1, "withdraw", SANDBOX], [2, "allow", SANDBOX]]
+    assert p["made"] == made + 2 and [(c["version"], c["op"], c["types"]) for c in p["changes"]] == [(1, "withdraw", SANDBOX), (2, "allow", SANDBOX)]
 
 
 SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],

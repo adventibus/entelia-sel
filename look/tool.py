@@ -23,7 +23,7 @@ from entelia.standard import HandlerContext, StandardExecutor, State, Transition
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
 
-from keyed import Job, Service, ServiceState, mentioned
+from entelia_std.keyed import Job, Service, ServiceState, mentioned
 
 
 UNRESOLVED = 64

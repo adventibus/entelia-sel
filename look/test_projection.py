@@ -13,7 +13,7 @@ import agent as A
 import registry as R
 import tool as T
 from agent import AgentState
-from keyed import Answer, Job
+from entelia_std.keyed import Answer, Job
 from projection import violations
 from registry import RegistryState
 from test_look import Files, build, ledger, types  # noqa: F401

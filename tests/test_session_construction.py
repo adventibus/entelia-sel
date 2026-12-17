@@ -13,7 +13,7 @@ from entelia_session.session import SessionProvider, SessionsState, SessionState
 from entelia_std import authz, runtime
 from entelia_std import protocol as P
 
-from test_core_construction import written
+from translated import written
 from test_request_identity import CTRL, ask, reserve
 
 G1, G2, E1, E2 = (Endpoint(Init(i), "+") for i in range(4))

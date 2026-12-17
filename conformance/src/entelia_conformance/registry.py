@@ -77,6 +77,8 @@ class RegistryContract(Contract):
         self.forward(c)
         self.migration(c)
         if c.final is not None:
+            if c.final.get("unserved"):     # SEL5.2, SEL5.3: what a read gives is served in its commit
+                self.fail("in-commit", c, f"read, and not acted on in that commit: {c.final['unserved']}")
             self.admin(c)
             self.obligation(c)
             self.members(c)

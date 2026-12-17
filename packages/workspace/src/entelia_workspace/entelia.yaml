@@ -7,7 +7,7 @@ programs:
   - type: std.workspace
     entrypoint: "entelia_workspace:Workspace"
     init: init/std.workspace.json
-    state: {version: 3, accepts: [3, 3]}
+    state: {version: 4, accepts: [4, 4]}
     description:  # what a caller sees (SEL8): grants nothing; the service checks scope and input
       kind: workspace
       operations:

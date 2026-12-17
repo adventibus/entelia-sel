@@ -4,10 +4,10 @@ metadata: {name: entelia/core, version: 0.1.0}
 compatibility: {api: v1, sdk: ">=0.1"}  # the Engine API; the Python SDK's range
 interop: {sel: v1}  # the SEL call protocol (read by SEL, not by the SDK)
 programs:
-  - {type: std.registry, entrypoint: "entelia_core.registry:Registry", init: init/std.registry.json, state: {version: 2, accepts: [2, 2]}, provides: [registry/v1]}
-  - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider", init: init/std.provider.json, state: {version: 2, accepts: [2, 2]}, provides: [provider/v1]}
-  - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser", init: init/std.admin.json, state: {version: 2, accepts: [2, 2]}, provides: [admin/v1]}
-  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, state: {version: 3, accepts: [3, 3]}, provides: [configurator/v1]}
+  - {type: std.registry, entrypoint: "entelia_core.registry:Registry", init: init/std.registry.json, state: {version: 3, accepts: [3, 3]}, provides: [registry/v1]}
+  - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider", init: init/std.provider.json, state: {version: 3, accepts: [3, 3]}, provides: [provider/v1]}
+  - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser", init: init/std.admin.json, state: {version: 3, accepts: [3, 3]}, provides: [admin/v1]}
+  - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, state: {version: 4, accepts: [4, 4]}, provides: [configurator/v1]}
 provides: []  # per program above
 requires: []
 permissions: []  # requested, not granted

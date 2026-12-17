@@ -10,24 +10,11 @@
     }
    ]
   },
-  "closing": {
-   "anyOf": [
-    {
-     "type": "string"
-    },
-    {
-     "type": "null"
-    }
-   ]
-  },
   "grants": {
    "additionalProperties": {
     "type": "endpoint"
    },
    "type": "object"
-  },
-  "made": {
-   "type": "integer"
   },
   "parent": {
    "anyOf": [
@@ -45,12 +32,6 @@
   "policy_version": {
    "type": "integer"
   },
-  "record": {
-   "items": {
-    "type": "array"
-   },
-   "type": "array"
-  },
   "withdrawn": {
    "items": {
     "type": "string"
@@ -61,15 +42,14 @@
  "public": {},
  "state": {
   "admin": null,
-  "closing": null,
-  "env": null,
-  "format": 2,
+  "format": 3,
   "grants": {},
   "made": 0,
   "parent": null,
+  "phase": "open",
   "policies": {},
   "policy_version": 0,
-  "record": [],
+  "stopping": false,
   "withdrawn": []
  },
  "type": "std.provider"

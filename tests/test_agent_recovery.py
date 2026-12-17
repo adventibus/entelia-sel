@@ -33,8 +33,8 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
 
     def sandbox_done() -> set[str]:
         """The runs recorded done, by end and key (an ended Agent's go with its channels, T0″)."""
-        return {json.dumps([e["via"], e["key"]]) for _, t, x, _ in d.states() if t == "std.sandbox"
-                for e in x["record"] if e["st"] == "done" and e["req"]["op"] == "run"}
+        return {json.dumps([e["job"]["via"], e["job"]["key"]]) for _, t, x, _ in d.states() if t == "std.sandbox"
+                for e in x["record"] if e["st"] == "done" and e["job"]["req"]["op"] == "run"}
 
     def submit(key: str) -> None:
         status, body = d.post(ALICE, sid, key, {"text": TASK})

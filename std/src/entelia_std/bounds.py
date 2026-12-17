@@ -19,6 +19,9 @@ bound                   share of payload    default  holds
 ======================  ==================  =======  ===================================================
 ``state()``             9/40                2.7 MiB  a state, with the room reserved for the answers it
                                                      still waits for
+``service()``           1/8                 1.5 MiB  the state of a program that answers a request in the commit
+                                                     that reads it (``keyed.Service``)
+``answers()``           1/12                1 MiB    the answers such a program still owes, together
 ``message()``           1/8                 1.5 MiB  one message
 ``content()``           1/11                1.1 MiB  a file's content in one request or answer
 ``result()``            1/48                255 KiB  any other answer of a service
@@ -60,16 +63,29 @@ RESOLUTION = 16 << 10  # a resolution: its evidence and its note (1024 character
 DEPTH = 64  # containers in each other in a value from outside; the codec allows 100 of a state or a message
 
 
+def commit_bytes(cfg: dict | None = None) -> int:
+    """The body of the largest commit the Engine takes (``max_request_bytes``)."""
+    limit = int((runtime.config() if cfg is None else cfg).get("max_request_bytes") or MAX_REQUEST_BYTES)
+    return min(limit, MAX_REQUEST_BYTES - 1)
+
+
 def payload(cfg: dict | None = None) -> int:
     """The bytes of data one commit can carry: the deployment's ``max_request_bytes`` (the same value
     as the Engine's) without the envelope and the encoding. ``cfg``: the Worker's configuration, or
     the gateway's."""
-    limit = int((runtime.config() if cfg is None else cfg).get("max_request_bytes") or MAX_REQUEST_BYTES)
-    return max(limit - ENVELOPE, 0) * 3 // 4
+    return max(commit_bytes(cfg) - ENVELOPE, 0) * 3 // 4
 
 
 def state(cfg: dict | None = None) -> int:
     return payload(cfg) * 9 // 40
+
+
+def service(cfg: dict | None = None) -> int:
+    return payload(cfg) // 8
+
+
+def answers(cfg: dict | None = None) -> int:
+    return payload(cfg) // 12
 
 
 def message(cfg: dict | None = None) -> int:
@@ -164,10 +180,10 @@ def transition(s: int) -> int:
     return 4 * s + 2 * message()
 
 
-def batch(view: Any, sizes: list[int]) -> int:
-    """How many of the messages of ``sizes`` one transition may write, at least one: no more than
-    ``transition`` counts for it. The others wait for the next transition."""
-    s, spent, n = held(view), 0, 0
+def batch(s: int, sizes: list[int]) -> int:
+    """How many of the messages of ``sizes`` one transition may write on a state of ``s`` bytes, at least
+    one: no more than ``transition`` counts for it. The others wait for the next transition."""
+    spent, n = 0, 0
     for m in sizes:
         spent += 2 * s + 2 * m
         if n and spent + s > transition(s):

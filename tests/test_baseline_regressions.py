@@ -18,7 +18,8 @@ from entelia_conformance import checks
 from entelia_session.session import SessionState, UserSession
 from entelia_std import authz, runtime
 
-from test_contract_regressions import _snap, settle_user
+from test_contract_regressions import _snap
+from translated import settle_user
 
 
 

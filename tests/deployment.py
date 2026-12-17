@@ -588,6 +588,7 @@ def deployment(request, start_server, tmp_path: Path):
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
     dep.gateway = gw
+    request.addfinalizer(lambda: [p.kill() for p in dep.workers.values() if p.poll() is None])  # also if the setup fails later
 
     def submit(alias: str, body: dict, generation: int | None = None) -> int:
         """The gateway's submit, recording each input to a ``U`` for the checker (§7 evidence)."""

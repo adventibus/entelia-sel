@@ -136,7 +136,7 @@ class Answers(Fragment):
 
     @transition(when=lambda g: bool(g.state.answers))
     def send_answers(self, tx: Any) -> None:
-        now = bounds.batch(tx.view, [bounds.size(a) for a in tx.state.answers])
+        now = bounds.batch(bounds.held(tx.view), [bounds.size(a) for a in tx.state.answers])
         for a in tx.state.answers[:now]:
             Answers.reply(tx, a, a["out"])
         tx.state.answers = tx.state.answers[now:]
