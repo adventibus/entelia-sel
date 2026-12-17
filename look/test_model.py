@@ -9,6 +9,7 @@ import real_programs as RP
 from model import Model, ModelState
 from test_real import ALL, TOOLS, finish, system  # noqa: F401
 
+pytest_plugins = ["entelia.testing"]
 MODEL = "openai/gpt-oss-20b"
 pytestmark = pytest.mark.skipif(not (os.environ.get("ENTELIA_REAL_MODEL") == "1" and os.environ.get("OPENROUTER_KEY")), reason="a real-model run")
 
