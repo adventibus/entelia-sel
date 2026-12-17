@@ -114,14 +114,18 @@ class Sandbox(ToolService):
         return int(float(runtime.config().get("sandbox_timeout_s", 30)) * 1000)
 
     # No deadline and no check by a service: a command is not bounded by anything but its process. What
-    # can be proven is that nothing of it runs any more.
+    # can be proven is that nothing of it runs any more, and that nothing it changed is still to be
+    # written to the storage (the next command would: the call could then still take effect).
 
     def target(self, s: SandboxState, job: dict) -> dict:
         return {"driver": s.driver, "runtime": s.runtime["id"]}
 
     def gone(self, s: SandboxState, row: dict) -> bool | None:
-        ended = getattr(resolve(s.driver), "ended", None)
-        return ended(s.runtime["id"], row["call_id"]) if ended is not None else None
+        rt, rid = resolve(s.driver), s.runtime["id"]
+        if not hasattr(rt, "ended") or not hasattr(rt, "unwritten"):
+            return None  # a driver that cannot tell
+        ended = rt.ended(rid, row["call_id"])
+        return not rt.unwritten(rid) if ended else ended
 
     # ---- its own ending (F.4): once nobody can reach it -------------------------------------------
     # At its session's end the session disposes it, then every end that led to it comes back and is

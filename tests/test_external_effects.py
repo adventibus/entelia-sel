@@ -119,6 +119,31 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
 
 
 @CHAT
+def test_ca_a_lost_commands_files_can_still_reach_the_workspace(deployment):
+    """C-a: the command wrote a file and was killed with its Worker. Its process is gone, but the file
+    waits in the Sandbox's copy and the next command writes it back: until then ``not_happened`` is
+    refused, and afterwards the user can see that it happened."""
+    d = deployment
+    sid = d.session(ALICE)
+    opened(d, sid, "c1")
+    made = d.dir / "ws" / "users" / "alice" / "late.txt"
+    d.post(ALICE, sid, "m1", {"op": "message", "conversation": "c1", "text": "sh echo once >> late.txt; sleep 60"})
+    until(lambda: list((d.dir / "sandboxes").glob("*/work/late.txt")), what="the command wrote")
+    name, pool = tools_worker(d)
+    d.kill_worker(name)
+    d.start_worker(f"{pool}-2", pool)
+    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["uncertain"]
+    assert not made.exists()
+    for n in range(8):  # the process may be a moment in ending; the file stays
+        assert resolve(d, sid, f"r{n}", u["call_id"], "not_happened", "late.txt is not there") == {"refused": "may_still_complete"}
+        time.sleep(0.5)
+    assert "ok" in post(d, sid, "m2", op="message", conversation="c1", text="sh true")
+    assert made.read_text() == "once\n"
+    assert resolve(d, sid, "h1", u["call_id"], "happened")["ok"]["resolution"]["basis"] == "statement"
+    assert listed(d, sid)["unresolved"] == []
+
+
+@CHAT
 def test_cc_the_decision_survives_every_worker_and_reaches_the_ledger_once(deployment):
     """C-c: while the ledger takes no write (fenced) the decision is committed and answered; then every
     Worker of the Agent and of the Tool is killed. Their replacements send it again: the ledger has

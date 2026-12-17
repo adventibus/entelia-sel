@@ -342,10 +342,15 @@ host. Exactly-once execution and external rollback are not claimed.
 | `effect_deadline_ms` | after it the **backend** guarantees the call cannot complete | — | — | — | `mcp_servers.<s>.effect_deadline_ms`, if the operator states it |
 | `dedup_ttl_ms` | how long the **backend** recognizes a key | — | — | — | `mcp_servers.<s>.dedup_ttl_ms`, if stated |
 | `reconcile` | an authoritative check by the service | — | — | — | — (MCP has none) |
-| `gone` | whether every local process of the call is proven ended | — | — | `bwrap`: yes; `container`: only once it is stopped; `process`: never | — |
+| `gone` | whether every local process of the call is proven ended, and nothing it changed is still to be written outside | — | — | `bwrap`: yes; `container`: only once it is stopped; `process`: never | — |
 | `retain_results` | bodies kept in the ledger (64 KiB), else digests | no | no | yes | yes |
 
   Model is `read`: nothing is recorded.
+- **A lost command's files.** A Sandbox runtime keeps its own copy of the Workspace, and each command's changes are
+  written back after it. What a killed command changed stays in the copy, and the next command's write-back takes it
+  along. So while the copy differs from what was last agreed with the storage, whatever made it differ,
+  `not_happened` is refused `may_still_complete`. After another command the changes are in the Workspace, where the
+  user sees that it happened. A file in conflict (changed on both sides) keeps the copy different.
 - **Two operations more,** for the end that made a call: `check_effect {call_id, disposition, evidence}`
   says whether a resolution is allowed, `record_resolution {call_id, resolution}` records the Agent's
   committed one, once per `resolution_id`. Neither invokes anything. T2 holds for them too: at a

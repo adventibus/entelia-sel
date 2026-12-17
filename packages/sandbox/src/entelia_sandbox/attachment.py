@@ -428,6 +428,16 @@ def refresh(cfg: dict[str, Any], attached: dict, work: str, manifest: str, max_b
     return {"pulled": listed(pulled), "conflicts": listed(conflicts)}
 
 
+def unwritten(work: str, manifest: str) -> bool:
+    """The runtime's copy holds a change (since the manifest) that the next ``write_back`` would make in
+    the storage. What cannot be read now counts as one."""
+    try:
+        m, local = _load(Path(manifest)), _local_files(Path(work))
+        return set(local) != set(m) or any(digest(p.read_bytes()) != m[rel] for rel, p in local.items())
+    except (OSError, ValueError):
+        return True
+
+
 @_guard
 def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) -> dict:
     """Writes the run's changes (since the manifest) to the storage where it is unchanged."""

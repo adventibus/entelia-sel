@@ -39,6 +39,10 @@ class SandboxBackend(Protocol):
         Its processes carry ``ENTELIA_CALL=<call_id>`` in their environment."""
         ...
 
+    def unwritten(self, rid: str) -> bool:
+        """Whether the runtime holds changes a later command would write to the storage."""
+        ...
+
     def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
         """One-shot, nothing kept: ``{exit, stdout, stderr}``."""
         ...

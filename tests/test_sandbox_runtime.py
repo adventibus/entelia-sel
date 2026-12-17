@@ -34,6 +34,28 @@ def test_bwrap_isolates(store):
     assert LocalRuntime({"storage": {"r": str(store)}}).run(["cat", secret], attached)["stdout"] == "host secret"
 
 
+def test_a_lost_commands_changes_are_unwritten_until_the_next_command(store, monkeypatch):
+    """The call could still take effect: the next command's write-back takes them along. Each kind of
+    change counts; a runtime in step with the storage has none."""
+    from entelia_sandbox import runtimes
+    rt = LocalRuntime({"storage": {"r": str(store)}, "sandbox_root": str(store / "boxes")})
+    attached = {"resource": "r", "prefix": "/scope", "mode": "rw"}
+    assert rt.unwritten("box") is False  # none yet
+    rt.ensure("box", attached)
+    assert rt.unwritten("box") is False
+    for command in ("echo new > g.txt", "echo c >> f.txt", "rm f.txt"):
+        with monkeypatch.context() as m:
+            def lost(*a):
+                raise KeyboardInterrupt
+            m.setattr(runtimes, "write_back", lost)  # the Worker dies right before it
+            with pytest.raises(KeyboardInterrupt):
+                rt.exec("box", ["sh", "-c", command], "", attached)
+        assert rt.unwritten("box") is True, command
+        assert rt.exec("box", ["true"], "", attached)["synced"] != {"written": [], "deleted": []}
+        assert rt.unwritten("box") is False, command
+    assert (store / "scope" / "g.txt").read_text() == "new\n" and not (store / "scope" / "f.txt").exists()
+
+
 def test_a_storage_that_is_not_the_attached_resource_is_not_attached(store, tmp_path_factory):
     """Gate 42 at the Sandbox: it reaches the storage by its own Worker's binding, and attaches only
     a storage that says it is the attached resource; the identity entry is never synchronized."""

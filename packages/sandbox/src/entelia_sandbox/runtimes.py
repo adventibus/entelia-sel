@@ -39,7 +39,7 @@ from entelia_std import runtime as activation
 from entelia_std.process import process_identity
 
 from . import bounded
-from .attachment import NotAttachable, filesystem_source, materialize, refresh, write_back
+from .attachment import NotAttachable, filesystem_source, materialize, refresh, unwritten, write_back
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 CALL = "ENTELIA_CALL"  # in the environment of everything an invocation starts: its call_id, to find it again
@@ -289,6 +289,12 @@ class LocalRuntime:
 
     def stop(self, rid: str) -> None:
         """The driver's removal of a runtime's processes."""
+
+    def unwritten(self, rid: str) -> bool:
+        """A lost command's changes stay in the runtime's copy, and the next command's write-back takes
+        them along."""
+        home = self._home(rid)
+        return (home / "ready").exists() and unwritten(str(home / "work"), str(home / "manifest.json"))
 
     def ended(self, rid: str, call_id: str) -> bool | None:
         """Whether every process of the call is proven ended. Here it never is: without isolation a

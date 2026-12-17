@@ -204,8 +204,8 @@ repeats it, and does not make the same call again, until a person says what beca
 | Result | Meaning |
 |---|---|
 | `ok {resolution}` | decided, once. `resolution` is `{resolution_id, call_id, disposition, by, under, at, evidence, note, basis, retry}`; `under` is `principal` or `delegation`; `retry` is `new_call_allowed` (`not_happened`) or `none`. The Model is told what the person said, as a statement. A new call is the Model's own, under a new `call_id` |
-| `refused("may_still_complete")` | `not_happened` cannot be accepted: nothing shows that the call can no longer complete. The effect stays uncertain; ask again later, or say `happened` |
-| `refused("evidence_required")` | `not_happened` is possible: the processes of the call are gone. Say in `evidence` what was looked at |
+| `refused("may_still_complete")` | `not_happened` cannot be accepted: nothing shows that the call can no longer complete. The effect stays uncertain; ask again later, or say `happened`. For a sandbox command this is also the answer while files it changed wait in the sandbox: the next command in it writes them to the Workspace, where they can be looked at |
+| `refused("evidence_required")` | `not_happened` is possible: the processes of the call are gone and left nothing to be written. Say in `evidence` what was looked at |
 | `refused("contradicted")` | the service itself says otherwise |
 | `refused("already_resolved")` | it has a resolution; the first stands |
 | `refused("unknown_effect")` | no such unresolved effect (never, or settled before the conversation's last 64) |

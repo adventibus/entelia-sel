@@ -108,7 +108,8 @@ The operator helps with what is known: `E evidence <call_id>`, with `--bodies` f
 `not_happened` is accepted only when the call can no longer complete:
 - the service's own check says so, where the Tool has one;
 - the backend's declared deadline has passed since the Worker's call ended;
-- or every process of it on this host is gone, and the user says what was looked at.
+- or every process of it on this host is gone, the Sandbox's copy holds no change that the next command
+  would write to the Workspace, and the user says what was looked at.
 
 A dead Worker, a timeout or `failed` is not enough. An MCP server that states neither a deadline nor a
 check can therefore be settled only as `happened`.
