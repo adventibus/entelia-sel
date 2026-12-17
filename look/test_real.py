@@ -284,6 +284,29 @@ def test_n06_the_worker_of_a_call_is_killed(system, at, made):
     s.judge()
 
 
+def test_an_effect_of_an_ended_subagent_is_settled_by_its_parent(system):
+    """The Worker of a subagent's call is killed in the call. The subagent answers, gives the right to settle it, and
+    ends; then the user decides, through the parent."""
+    s = system()
+    (s.points / "hold.made").write_text("")
+    s.worker("rest", OTHERS)
+    s.worker("t1", TOOLS)
+    k = s.ask(op="message", text="child x")
+    until((s.points / "at.made").exists, what="the call is made")
+    s.kill("t1")
+    (s.points / "hold.made").unlink()
+    s.worker("t2", TOOLS)
+    (u,) = s.answer(k)["ok"]["uncertain"]
+    s.restful()
+    assert s.state("gen:1").children == {}, "it has ended"
+    yes = s.answer(s.ask(op="resolve", call_id=u["call_id"], disposition="happened", by="u"))
+    assert yes["ok"]["resolution"]["basis"] == "statement"
+    s.restful()
+    assert s.state("gen:1").uncertain == [] and s.ledger.row(u["call_id"])["resolution"]["disposition"] == "happened"
+    assert len(s.effects()) == 1
+    s.judge()
+
+
 # ---- §4.4: the right ends between the reservation and the call -------------------------------------------------------
 
 @pytest.mark.parametrize("ends_by", ["expiry", "revoke", "restore"])

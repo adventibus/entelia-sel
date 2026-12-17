@@ -147,10 +147,14 @@ class Service(Generic[S]):
     # ---- answers ------------------------------------------------------------------------------
     def reply(self, ctx: TransitionContext[S], job, out) -> bool:
         """Sends ``out`` as it is: whoever records it has bounded it before (``bounded``). Whether it was sent."""
-        there = ctx.owns(job.via) and not ctx.owns(job.via.dual)        # else nobody is there to read it
+        there = self.there(ctx, job.via)
         if there:
             ctx.send(job.via, P.Reply(job.key, job.req, out))
         return there
+
+    def there(self, ctx: TransitionContext[S], e) -> bool:
+        """Whether someone else has the other end, and so can read what is sent."""
+        return ctx.owns(e) and not ctx.owns(e.dual)
 
     def bounded(self, out, ran=True) -> dict:
         return bounds.fit(out, bounds.result(), ran=ran)

@@ -406,6 +406,224 @@ def test_at_the_limit_of_unknown_effects_no_tool_is_invoked(monkeypatch):
     assert CALLS.count("a") <= 1 and (refused or CALLS == ["a", "b", "boom"])
 
 
+# ---- who may settle an effect of unknown outcome, after its Agent has ended ------------------------------------------
+
+def unknowns(*paths):
+    """A Tool that has been called through ``s.a``, and cannot say what became of each of ``paths``."""
+    s = one_tool()
+    for k, path in enumerate(paths):
+        s.u.send(s.a, P.Call(k, {"op": "write", "path": "boom", "n": path}))
+    s.run()
+    got = replies(s.u)
+    s.key = itertools.count(100)
+
+    def ask(end, op, **req):
+        k = next(s.key)
+        s.u.send(end, P.Call(k, {"op": op, **req}))
+        s.run()
+        return replies(s.u)[k]
+    s.ask = ask
+    return s, [P.uncertain_call(got[k]) for k in range(len(paths))]
+
+
+SAYS = {"disposition": "happened", "by": "u"}
+
+
+def settle(s, end, cid):
+    return s.ask(end, "record_resolution", call_id=cid, resolution={"resolution_id": "r" + cid, "call_id": cid, **SAYS})
+
+
+def test_a_resolver_checks_and_settles_the_calls_it_names_and_does_nothing_else():
+    s, (a, b) = unknowns("a", "b")
+    made = len(CALLS)
+    end = P.ep(P.ok_end(s.ask(s.a, "resolver", calls=[a], rights=["check", "settle"])))
+    assert end in s.u.endpoints
+    for op, req in (("write", {"path": "x"}), ("narrow", {"prefix": "/"})):
+        assert s.ask(end, op, **req) == P.refused("not_permitted")
+    for op, req in (("check_effect", SAYS), ("record_resolution", {"resolution": {"resolution_id": "r", **SAYS}})):
+        assert s.ask(end, op, call_id=b, **req) == s.ask(end, op, call_id="no such call", **req) == P.refused("unknown_call"), "nor does it learn of it"
+    assert len(CALLS) == made
+    assert s.ask(end, "check_effect", call_id=a, **SAYS)["ok"]["allowed"]
+    assert settle(s, end, a) == P.ok({"recorded": "r" + a})
+    assert effects.ledger().row(a)["resolution"]["disposition"] == "happened" and effects.ledger().row(b)["resolution"] is None
+    s.run()
+    assert end in s.u.endpoints and end.dual in s.u.endpoints and s.state("t").resolvers == {}, "used up: it comes back to its holder"
+
+
+def test_a_resolver_gives_on_no_more_than_it_has():
+    s, (a, b) = unknowns("a", "b")
+    both = P.ep(P.ok_end(s.ask(s.a, "resolver", calls=[a, b], rights=["check"])))
+    ask = lambda end, calls, *rights: s.ask(end, "resolver", calls=calls, rights=list(rights))  # noqa: E731
+    assert ask(both, [a], "check", "settle") == ask(both, [a], "settle") == P.refused("not_permitted")
+    one = P.ep(P.ok_end(ask(both, [a], "check")))
+    assert ask(one, [a, b], "check") == ask(one, [b], "check") == P.refused("unknown_call")
+    for end in (both, one):
+        assert s.ask(end, "check_effect", call_id=a, **SAYS)["ok"]["allowed"]
+        assert settle(s, end, a) == P.refused("not_permitted"), "a monitor decides nothing"
+    assert effects.ledger().row(a)["resolution"] is None
+    for calls, rights in (([], ["check"]), ([a], []), ([a, a], ["check"]), ([a], ["invoke"]), (a, ["check"]), ([[a]], ["check"])):
+        assert s.ask(s.a, "resolver", calls=calls, rights=rights) == P.refused("bad_request")
+
+
+def test_asking_for_the_same_resolver_again_makes_no_other_channel(monkeypatch):
+    s, (a, b) = unknowns("a", "b")
+    req = {"op": "resolver", "calls": [a, b], "rights": ["check", "settle"]}
+    s.u.send(s.a, P.Call(50, req))
+    s.run()
+    (first,) = replies(s.u).values()
+    s.u.send(s.a, P.Call(50, req))          # the same call: the same answer
+    s.run()
+    assert replies(s.u) == {50: first}
+    assert s.ask(s.a, "resolver", calls=[b], rights=["check"]) == P.refused("already_given")
+    assert len(s.state("t").resolvers) == 1
+    monkeypatch.setattr(T, "RESOLVERS", 1)
+    assert s.ask(P.ep(P.ok_end(first)), "resolver", calls=[b], rights=["check"]) == P.refused("too_many_resolvers")
+    s.u.give(P.ep(P.ok_end(first)), via=P.ep(P.ok_end(first)))      # given back: the right is gone, the effect is not
+    s.run()
+    assert s.state("t").resolvers == {} and len([k for k in s.state("t").record if k.st is T.St.UNCERTAIN]) == 2
+
+
+def test_a_resolver_is_made_whole_or_not_at_all():
+    """A crash after every commit: whoever has the channel can use it, and there is one."""
+    def b():
+        s, s.ids = unknowns("a")
+        s.got, s.end = {}, None
+        s.u.send(s.a, P.Call(50, {"op": "resolver", "calls": s.ids, "rights": ["check", "settle"]}))
+        return s
+
+    def drive(s):
+        s.run()
+        s.got |= replies(s.u)
+        if s.end is None:
+            s.end = P.ep(P.ok_end(s.got[50]))
+            assert s.end in s.u.endpoints and list(s.state("t").resolvers) == [s.end.dual]
+            s.u.send(s.end, P.Call(51, {"op": "record_resolution", "call_id": s.ids[0], "resolution": {"resolution_id": "r", "call_id": s.ids[0], **SAYS}}))
+            s.run()
+            s.got |= replies(s.u)
+
+    def holds(s):
+        assert s.got[51] == P.ok({"recorded": "r"}) and {s.end, s.end.dual} <= s.u.endpoints and s.state("t").resolvers == {}
+    crash_everywhere(b, drive, holds)
+
+
+@pytest.mark.parametrize("through", ["the parent", "whoever closed it"])
+def test_what_an_ended_agent_did_not_know_can_still_be_settled(through):
+    """A subagent's effect, after it has ended; and an Agent's own, and its subagent's, after that one has. A crash after
+    every commit."""
+    def b():
+        s, _ = build("child:boom", "hello" if through == "the parent" else "boom too", close=False)
+        s.got, s.step = {}, 0
+        return s
+
+    def send(s, at, end, req):
+        if s.step == at:
+            s.step += 1
+            s.u.send(end, P.Call(100 + at, req))
+        s.run()
+        s.got |= replies(s.u)
+
+    def drive(s):
+        s.run()
+        s.got |= replies(s.u)
+        ids = [u["call_id"] for k in (0, 1) for u in s.got[k]["ok"].get("uncertain", [])]
+        if through == "the parent":
+            assert s.step or s.named("std.agent") == ["agent"], "the subagent has ended"
+            send(s, 0, s.e, {"op": "resolve", "call_id": ids[0], **SAYS})
+            send(s, 1, s.e, {"op": "close"})
+        else:
+            send(s, 0, s.e, {"op": "close"})
+            s.ends = {c: P.ep(r["ep"]) for r in s.got[100]["ok"]["resolvers"] for c in r["calls"]}
+            for at, cid in enumerate(sorted(ids), 1):
+                send(s, at, s.ends[cid], {"op": "record_resolution", "call_id": cid, "resolution": {"resolution_id": "r" + cid, "call_id": cid, **SAYS}})
+
+    def holds(s):
+        ids = [u["call_id"] for k in (0, 1) for u in s.got[k]["ok"].get("uncertain", [])]
+        assert len(ids) == len(set(ids)) == (1 if through == "the parent" else 2)
+        assert all("ok" in out for out in s.got.values()), s.got
+        assert s.named("std.agent") == [] and len(CALLS) == len(set(CALLS))
+        for cid in ids:
+            assert effects.ledger().row(cid)["resolution"]["disposition"] == "happened"
+        assert s.state("workspace").resolvers == {} and all(k.st is T.St.DONE for k in s.state("workspace").record)
+        judged(s)
+    crash_everywhere(b, drive, holds)
+
+
+def test_a_parent_takes_over_everything_its_subagent_did_not_know(monkeypatch):
+    """More than the subagent's one answer holds: the parent asks for the rest before it lets it end."""
+    monkeypatch.setattr(bounds, "result", lambda cfg=None: 1_200)
+
+    def b():
+        s, _ = build("child:booms", close=False)
+        s.got = {}
+        return s
+
+    def drive(s):
+        s.run()
+        s.got |= replies(s.u)
+
+    def holds(s):
+        unknown = s.state("agent").uncertain
+        assert s.named("std.agent") == ["agent"] and {u.req["op"] for u in unknown} == {"write"}
+        assert len({u.call_id for u in unknown}) == 9 and all(u.end in s.executors["agent"].endpoints for u in unknown)
+        assert sum(m.req["op"] == "unresolved" for m in s.sent(P.Call)) >= 2
+        judged(s)
+    crash_everywhere(b, drive, holds)
+
+
+@pytest.mark.parametrize("listens", [True, False])
+def test_an_agent_does_not_end_before_every_unknown_effect_is_told_and_given(monkeypatch, caplog, listens):
+    """More than one answer holds: it stays, and is asked for the rest. With nobody there any more it ends, and says so."""
+    n, kept = 40, bounds.result
+    made = []
+
+    def b():
+        s, _ = build(close=False)
+        s.run()
+        tools = s.state("agent").tools
+        made[:] = [f"{i:064}" for i in range(n)]
+        agent, files = s.state("agent"), s.state("workspace")
+        agent.uncertain = [A.Unknown("workspace", {"op": "write", "path": c}, "d" * 64, c) for c in made]
+        files.record = [T.Kept(T.Job(tools["workspace"].dual, f"k{c}", {"op": "write"}), T.St.UNCERTAIN, P.uncertain(c), c) for c in made]
+        s.executors["agent"].data, s.executors["workspace"].data = Agent.initial(agent), Files.initial(files)
+        s.got = {}
+        s.u.send(s.e, P.Call(0, {"op": "close"}))
+        return s
+
+    def drive(s):
+        monkeypatch.setattr(bounds, "result", lambda cfg=None: 4_000)
+        try:
+            s.run()
+            s.got |= replies(s.u)
+            if not listens:
+                if s.e.dual not in s.u.endpoints and s.e in s.u.endpoints:
+                    assert s.named("std.agent") == ["agent"]
+                    s.u.give(s.e, via=s.e)
+                return s.run()
+            while s.got[max(s.got)]["ok"].get("more"):
+                assert s.named("std.agent") == ["agent"], "it has more to tell"
+                s.u.send(s.e, P.Call(max(s.got) + 1, {"op": "unresolved"}))
+                s.run()
+                s.got |= replies(s.u)
+            s.run()
+        finally:
+            monkeypatch.setattr(bounds, "result", kept)
+
+    def holds(s):
+        assert s.named("std.agent") == []
+        told = [u["call_id"] for k in sorted(s.got) for u in s.got[k]["ok"].get("uncertain", [])]
+        given = [c for k in sorted(s.got) for r in s.got[k]["ok"].get("resolvers", []) for c in r["calls"]]
+        assert told == given == made[:len(told)] and len(told) == len(set(told))
+        assert (len(told) == n and len(s.got) > 2) if listens else len(told) < n
+        if not listens:
+            assert any("nobody is there to tell of" in r.getMessage() for r in caplog.records)
+    if listens:
+        crash_everywhere(b, drive, holds)
+    else:
+        s = b()
+        drive(s)
+        holds(s)
+
+
 # ---- N09, N10: channels and growth -------------------------------------------------------------------------------
 
 def test_n09_needs_names_everything_the_state_names(caplog):

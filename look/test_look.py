@@ -53,7 +53,7 @@ class Files(T.ToolService):
     type = "t.files"; OPS = frozenset({"write", "narrow"}); effect = "nonrepeatable"; LOCAL = frozenset({"narrow"})
     def invoke(self, s, req):
         CALLS.append(req["path"])
-        if req["path"] == "boom": raise OSError("gone")
+        if req["path"].startswith("boom"): raise OSError("gone")
         return P.ok({"written": req["path"]})
     def local(self, ctx, job):
         mine = ctx.duplicate(job.via)
@@ -78,7 +78,9 @@ class Script(Model):
         def calls(*c): return P.ok({"text": "", "calls": [{"id": str(i), "name": a, "input": b} for i, (a, b) in enumerate(c)], "stop": "tool"})
         if first == "two" and n == 0: return calls(("workspace__write", {"path": "a"}), ("workspace__write", {"path": "b"}))
         if first == "sub" and n == 0: return calls(("workspace__write", {"path": "c"}))
-        if first == "boom" and n == 0: return calls(("workspace__write", {"path": "boom"}))
+        if first == "booms" and n == 0: return calls(*(("workspace__write", {"path": f"boom{i}"}) for i in range(9)))
+        if first.startswith("boom") and n == 0: return calls(("workspace__write", {"path": first}))
+        if first.startswith("child:") and n == 0: return calls(("agents__delegate", {"task": first[6:], "prefix": "/x", "write": True}))
         if first == "child" and n == 0: return calls(("agents__delegate", {"task": "sub", "prefix": "/x", "write": True}))
         return P.ok({"text": f"done {first} {n}", "calls": [], "stop": "end"})
 
@@ -108,9 +110,11 @@ def build(*texts, approve=(), close=True, files="files"):
 def test_agent(text, answer, calls):
     def b(): s, b.drive = build(text, approve=["workspace__write"] if text == "two" else []); return s
     def holds(s):
-        texts = [o["ok"]["text"] for o in s.out if o.get("ok")]
-        assert texts in ([answer], ), s.out
-        assert s.out[-1] == {"ok": {}}, s.out
+        answered, closed = s.out
+        assert answered["ok"]["text"] == answer, s.out
+        given = [c for r in closed["ok"].pop("resolvers", []) if P.ep(r["ep"]) in s.u.endpoints for c in r["calls"]]
+        assert closed == {"ok": {}}, s.out
+        assert sorted(given) == sorted(u["call_id"] for u in answered["ok"].get("uncertain", [])), "each can still be settled, once"
         assert len(CALLS) == len(set(CALLS)) and set(CALLS) <= set(calls), CALLS   # never twice
         told = [c for c in calls if c not in CALLS]
         unsure = s.out[0]['ok'].get('uncertain', [])

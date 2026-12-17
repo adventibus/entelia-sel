@@ -8,7 +8,7 @@ from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_std import protocol as P
 
-PURPOSE = {"model": "reasoning.infer", "tool": "tool.invoke", "approval": "tool.approve", "child": "dlg", "told": "dlg.ack", "check": "effect.check", "record": "effect.record",
+PURPOSE = {"model": "reasoning.infer", "tool": "tool.invoke", "approval": "tool.approve", "child": "dlg", "told": "dlg.ack", "check": "effect.check", "record": "effect.record", "resolver": "effect.resolver", "rest": "dlg.rest",
            "setup": "boot", "forward": "forward"}
 
 

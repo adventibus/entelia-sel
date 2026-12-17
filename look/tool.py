@@ -11,7 +11,10 @@ A result enters the record in one of two ways:
 - ``read``, ``idempotent``, ``deduplicated``: invoked and recorded in one commit;
 - ``nonrepeatable``: first the intent alone, committed; then the invocation, in the same activation; then the result.
 
-Every effect but a read is also reserved in SEL's ledger before it starts (external-effects.md)."""
+Every effect but a read is also reserved in SEL's ledger before it starts (external-effects.md).
+
+Who may say what happened is who holds the channel of the call. With ``resolver`` a holder gets a channel that
+can do only that, for the calls and the rights it names: to keep it, or to give it to someone else."""
 import enum
 import logging
 
@@ -24,6 +27,9 @@ from keyed import Job, Service, ServiceState, mentioned
 
 
 UNRESOLVED = 64
+RESOLVERS = 256                             # live resolver channels; at the limit no new one is made
+RIGHTS = {"check_effect": "check", "record_resolution": "settle"}
+EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver"})     # about an effect, not one
 
 
 class St(enum.Enum):
@@ -40,10 +46,18 @@ class Kept(State):
     made: list = []                         # [right, commit] of the intent
 
 
+class Resolver(State):                      # what the holder of the other end may do: this, and nothing else
+    of: Endpoint                            # the channel the calls were made through
+    by: Endpoint                            # and the one this was asked for through
+    calls: list[str]                        # not settled yet
+    rights: list[str]
+
+
 class ToolState(ServiceState):
     format: int = 3
     work: list[Job] = []
     record: list[Kept] = []
+    resolvers: dict[Endpoint, Resolver] = {}    # by our end
     low: dict[Endpoint, int] = {}           # the caller behind it sends no key below this again
     ledger_id: str = ""
     ledger_seq: int = 0
@@ -57,7 +71,7 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
     """A Tool gives ``OPS``, its one ``effect`` class and ``invoke``; ``LOCAL`` operations act on its own state."""
     effect = "nonrepeatable"                # a Tool that does not say is taken as the most demanding
     LOCAL: frozenset[str] = frozenset()
-    HISTORY = ("links", "record", "low")
+    HISTORY = ("links", "record", "low", "resolvers")
     # what it declares to the ledger (external-effects.md X1, C-a, C-g)
     client_wait_ms = effect_deadline_ms = dedup_ttl_ms = reconcile = gone = None
     retain_results = True
@@ -65,7 +79,7 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
     def __init_subclass__(cls, **kw):
         super().__init_subclass__(**kw)
         if cls.effect != "read":
-            cls.OPS, cls.LOCAL = cls.OPS | set(P.EFFECT_OPS), cls.LOCAL | set(P.EFFECT_OPS)
+            cls.OPS, cls.LOCAL = cls.OPS | EFFECT_OPS, cls.LOCAL | EFFECT_OPS
 
     def invoke(self, s, req: dict) -> dict: raise NotImplementedError
     def local(self, ctx: TransitionContext[ToolState], job: Job) -> dict: raise NotImplementedError
@@ -86,6 +100,8 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
         s = ctx.state
         if type(job.key) is int and job.key < s.low.get(job.via, 0):
             return self.answer_later(ctx, job, P.refused("released"))
+        if (r := s.resolvers.get(job.via)) is not None and (why := self.beyond(r, job.req)):
+            return self.answer_later(ctx, job, P.refused(why))
         if any((j.via, j.key) == (job.via, job.key) for j in s.work):
             return ctx.defer()
         s.work.append(job)
@@ -114,6 +130,7 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
         while s.work:
             self.serve_call(ctx, s.work.pop(0))
             ctx.commit()
+        self.end_resolvers(ctx)
         self.release_keys(ctx)
         self.close_returned(ctx)
 
@@ -156,16 +173,59 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
         self.reply(ctx, k.job, k.out)
 
     def act_local(self, ctx: TransitionContext[ToolState], job):
-        if job.req["op"] in P.EFFECT_OPS:   # about an effect, not one
-            with effects.reported():
-                out = effects.serve(self, ctx.state, asdict(job))
+        if job.req["op"] == "resolver":
+            return self.make_resolver(ctx, job)
+        if job.req["op"] in P.EFFECT_OPS:
+            r = ctx.state.resolvers.get(job.via)
+            with effects.reported():        # the ledger knows the channel of the call; ``asked`` has checked this one
+                out = effects.serve(self, ctx.state, {**asdict(job), **({"via": P.ref(r.of)} if r else {})})
             if job.req["op"] == "record_resolution" and P.outcome(out) == "ok":
+                for r in ctx.state.resolvers.values():
+                    r.calls = [c for c in r.calls if c != job.req["call_id"]]
                 for k in ctx.state.record:
                     if k.call_id == job.req["call_id"] and k.st is St.UNCERTAIN:
                         said = job.req["resolution"]["disposition"]     # what the same call is answered from now on
                         k.st, k.out = St.DONE, P.ok({"resolved": said}) if said == "happened" else P.refused("resolved: " + said)
             return out
         return self.local(ctx, job)
+
+    # ---- who may say what happened to an effect -----------------------------------------------
+    def beyond(self, r: Resolver, req) -> str | None:
+        """Why the holder of this resolver may not ask this. A call it was not given is as one that never was."""
+        if req["op"] == "resolver":
+            return None                     # ``make_resolver`` gives no more than ``r`` has
+        if RIGHTS.get(req["op"]) not in r.rights:
+            return "not_permitted"
+        return None if req.get("call_id") in r.calls else "unknown_call"
+
+    def make_resolver(self, ctx: TransitionContext[ToolState], job):
+        """A new channel for some of the calls of the one asked through, and some of its rights. The channel,
+        what it may do and the answer that gives it are one commit."""
+        s, calls, rights = ctx.state, job.req.get("calls"), job.req.get("rights")
+        if not all(isinstance(x, list) and x and all(isinstance(y, str) for y in x) and len(set(x)) == len(x) for x in (calls, rights)) \
+                or not {*rights} <= {*RIGHTS.values()}:
+            return P.refused("bad_request")
+        r = s.resolvers.get(job.via)
+        of = r.of if r else job.via
+        if not {*calls} <= ({*r.calls} if r else {k.call_id for k in s.record if k.job.via == of and k.st is St.UNCERTAIN}):
+            return P.refused("unknown_call")
+        if r and not {*rights} <= {*r.rights}:
+            return P.refused("not_permitted")
+        if any(o.by == job.via and {*calls} <= {*o.calls} and {*rights} <= {*o.rights} for o in s.resolvers.values()):
+            return P.refused("already_given")
+        if len(s.resolvers) >= RESOLVERS:
+            return P.refused("too_many_resolvers")
+        mine = ctx.duplicate(job.via)
+        s.resolvers[mine] = Resolver(of, job.via, calls, rights)
+        return P.ok({"ep": P.ref(mine.dual)})
+
+    def end_resolvers(self, ctx: TransitionContext[ToolState]):
+        """One whose calls are all settled goes back to its holder, who closes it."""
+        s = ctx.state
+        for e, r in list(s.resolvers.items()):
+            if not r.calls and not ctx.view.unread(e) and self.there(ctx, e):
+                ctx.transfer(e, via=e)
+                del s.resolvers[e]
 
     # ---- invocations --------------------------------------------------------------------------
     def ledger_call(self, s, k):
@@ -239,3 +299,4 @@ class ToolService(Service[ToolState], StandardExecutor[ToolState]):
         super().closed(s, ends)
         s.record = [k for k in s.record if k.job.via not in ends or k.st is not St.DONE]
         s.low = {e: b for e, b in s.low.items() if e not in ends}
+        s.resolvers = {e: r for e, r in s.resolvers.items() if e not in ends}

@@ -6,8 +6,12 @@ them on in every control state until they are settled.
 
 What comes back late stays with the turn that asked: its event carries that ``turn`` and ``late``, and nothing
 of the present turn changes. An effect nobody can vouch for is told to the user with the next answer,
-whichever that is, the answer to ``close`` included."""
+whichever that is, the answer to ``close`` included.
+
+With its last answer an Agent also gives the right to settle them: for each Tool a channel that can do only that. It
+does not end before every one is told and every right given, in as many answers as that takes (``unresolved``)."""
 import enum
+import logging
 
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
@@ -42,6 +46,8 @@ class For:                                  # why we asked someone
     TOLD = "told"
     CHECK = "check"
     RECORD = "record"
+    RESOLVER = "resolver"
+    REST = "rest"
 
 
 class Status(enum.Enum):
@@ -66,6 +72,7 @@ class Step(enum.Enum):
     NARROW = "narrow"
     START = "start"
     RUN = "run"
+    REST = "rest"                           # it answered, and has more unknown effects to tell
     RETURN = "return"                       # it answered, or was told to end: its end comes back
 
 
@@ -100,6 +107,9 @@ class Unknown(State):
     reported: bool = False
     asked: Job | None = None                # the ``resolve`` being looked at
     decision: dict | None = None            # ours, once committed; then the ledger is told
+    end: Endpoint | None = None             # a resolver of its Tool; without one, the Tool's own channel
+    asked_end: bool = False
+    given: bool = False                     # ``end``, with our last answer: it is not ours to settle any more
 
 
 class AgentState(ServiceState):
@@ -121,6 +131,8 @@ class AgentState(ServiceState):
     children: dict[str, Child] = {}
     uncertain: list[Unknown] = []
     closer: Job | None = None
+    askers: list[Job] = []                  # ``unresolved``, not answered yet
+    heir: Endpoint | None = None            # who got the last answer
 
     @property
     def running(self) -> Turn:
@@ -131,7 +143,8 @@ class AgentState(ServiceState):
 class Agent(Service[AgentState], StandardExecutor[AgentState]):
     type = "std.agent"
     control_field = "phase"
-    OPS = frozenset({"message", "task", "stop", "close", "resolve"})
+    OPS = frozenset({"message", "task", "stop", "close", "resolve", "unresolved"})
+    HISTORY = ("links", "heir")
 
     # ---- the conversation ---------------------------------------------------------------------
     def asked(self, ctx: HandlerContext[AgentState], job):
@@ -142,6 +155,8 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
                 self.answer_later(ctx, job, P.ok({"stopped": self.stop_turn(s, "stopped")}))
             case "resolve":
                 self.resolve_asked(ctx, job)
+            case "unresolved":
+                s.askers.append(job)
             case "close" if not closing:
                 s.closer = job              # answered last
                 self.stop_turn(s, "closed")
@@ -195,11 +210,13 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
     def answer_turn(self, ctx: TransitionContext[AgentState]):
         s = ctx.state
         if s.once and s.work:
-            return                          # a subagent answers once: with what became of everything it had sent
+            return                          # a subagent answers once: with what became of everything it had sent,
+        if s.once and not self.resolvers_here(ctx):
+            return                          # and with the right to settle what nobody knows
         if s.running.stopped:
             ctx.commit()                    # the Model may have answered in the same commit: the stop came first, on record
         self.tell(s, "answer", text=s.running.end)
-        self.tell_user(ctx, s.running.job, {"text": s.running.end})
+        self.tell_user(ctx, s.running.job, {"text": s.running.end}, last=s.once)
         s.turn = None
         ctx.enter(Phase.IDLE)
 
@@ -207,26 +224,73 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         s.events.append({"seq": s.next_event, "kind": kind, **what})
         s.next_event += 1
 
-    def tell_user(self, ctx: TransitionContext[AgentState], job, ok):
-        """Answers, and names the effects of unknown outcome not told yet. They have their place first: the text is
-        what is shortened. Told is only what is in a message that is sent, in the same commit."""
-        limit, new = bounds.result() - 256, [u for u in ctx.state.uncertain if not u.reported]
-        named = []
-        for u in new:                       # each at least by its name; ``digest`` stands for a request left out
-            named.append({"op": u.req["op"], "service": u.service, "call_id": u.call_id, "digest": u.digest})
-            if bounds.size(named) > limit:
-                named.pop()
+    def untold(self, s, last) -> list[Unknown]:
+        return [u for u in s.uncertain if not u.reported or last and u.end is not None and not u.given]
+
+    def tell_user(self, ctx: TransitionContext[AgentState], job, ok, last=False):
+        """Answers, and names the effects of unknown outcome not told yet; the ``last`` answer also gives the
+        channels to settle them. They may take half of it, and the text is shortened to the rest. What does not fit
+        is counted (``more``). Told and given is only what is in a message that is sent, in the same commit."""
+        s, limit = ctx.state, bounds.result() - 256
+        if not self.there(ctx, job.via):
+            return
+        page, named, spent = [], [], 0
+        ends: dict[Endpoint, list] = {}
+        untold = self.untold(s, last)
+        for u in untold:                    # each at least by its name; ``digest`` stands for a request left out
+            name = None if u.reported else {"op": u.req["op"], "service": u.service, "call_id": u.call_id, "digest": u.digest}
+            end = u.end if last and not u.given else None
+            cost = (bounds.size(name) if name else 0) + (bounds.size([u.call_id, P.ref(end)]) + 16 if end else 0)
+            if spent + cost > limit // 2:
                 break
-        for i, u in enumerate(new[:len(named)]):
+            spent += cost
+            page.append(u)
+            if name:
+                named.append((u, name))
+            if end:
+                ends.setdefault(end, []).append(u.call_id)
+        for i, (u, name) in enumerate(named):
             whole = {**u.req, "service": u.service, "call_id": u.call_id}
-            if bounds.size(named) + bounds.size(whole) <= limit // 2:
-                named[i] = whole
-        out = bounds.fit(P.ok(ok), limit - bounds.size(named), ran=True)
-        if named:
-            out = P.ok({**out["ok"], "uncertain": named})
-        if self.reply(ctx, job, out):
-            for u in new[:len(named)]:
-                u.reported = True
+            if spent + bounds.size(whole) <= limit // 2:
+                named[i], spent = (u, whole), spent + bounds.size(whole) - bounds.size(name)
+        more = len(untold) - len(page) if last else 0
+        rest = {**({"uncertain": [n for _, n in named]} if named else {}), **({"more": more} if more else {}),
+                **({"resolvers": [{"ep": P.ref(e), "calls": c} for e, c in ends.items()]} if ends else {})}
+        out = bounds.fit(P.ok(ok), limit - spent, ran=True)
+        for end in ends:
+            if ctx.owns(end):               # else an answer before gave it, for others of its calls
+                ctx.transfer(end, via=job.via)
+        self.reply(ctx, job, P.ok({**out["ok"], **rest}) if rest else out)
+        for u in page:
+            u.reported, u.given = True, u.given or last and u.end is not None
+        if last:
+            s.heir = job.via
+
+    def resolvers_here(self, ctx: TransitionContext[AgentState]) -> bool:
+        """Asks each Tool for a channel that can only check and settle our unknown effects there. ``True``: there is
+        nothing to wait for. One that a subagent gave us is given on as it is. A Tool that refuses leaves the effect to
+        the operator, as the ledger has it."""
+        s = ctx.state
+        due: dict[str, list[Unknown]] = {}
+        for u in s.uncertain:
+            if u.end is None and not u.asked_end and u.call_id and u.service in s.tools:
+                due.setdefault(u.service, []).append(u)
+        for service, us in due.items():
+            self.call(ctx, s.tools[service], {"op": "resolver", "calls": [u.call_id for u in us], "rights": ["check", "settle"]}, For.RESOLVER)
+            for u in us:
+                u.asked_end = True
+        return all(c.purpose != For.RESOLVER for c in s.calls.values())
+
+    def inherit(self, ctx: HandlerContext[AgentState], out) -> bool:
+        """A subagent's unknown effects, and the channels to settle them, are ours now. Whether it has more."""
+        ok = out.get("ok") or {}
+        ends = {c: end for r in ok.get("resolvers", []) if ctx.owns(end := P.ep(r["ep"])) for c in r["calls"]}
+        for u in ok.get("uncertain", []):
+            req = {k: v for k, v in u.items() if k not in ("service", "call_id", "digest")}
+            ctx.state.uncertain.append(Unknown(u["service"], req, u.get("digest") or effect_digest(u["service"], req), u["call_id"]))
+        for u in ctx.state.uncertain:
+            u.end = ends.get(u.call_id, u.end)
+        return bool(ok.get("more"))
 
     # ---- what happened to an effect of unknown outcome (external-effects.md X4) ------------------
     def unknown(self, s, call_id) -> Unknown | None:
@@ -237,8 +301,8 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         u = self.unknown(s, req.get("call_id"))
         if req.get("disposition") not in RETRY or not isinstance(req.get("by"), str) or bounds.size(req) > 8192:
             return self.answer_later(ctx, job, P.refused("bad_request"))
-        if u is None or u.decision is not None:
-            return self.answer_later(ctx, job, P.refused("already_resolved" if u else "unknown_effect"))
+        if u is None or u.decision is not None or u.given:
+            return self.answer_later(ctx, job, P.refused("unknown_effect" if u is None else "handed_over" if u.given else "already_resolved"))
         if u.asked is not None:
             return ctx.defer()              # it waits for the decision being made
         u.asked = job
@@ -247,11 +311,11 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         s, out = ctx.state, {(c.purpose, c.about) for c in ctx.state.calls.values()}
         for u in s.uncertain:
             if u.decision is not None and (For.RECORD, u.call_id) not in out:
-                self.call(ctx, s.tools[u.service], {"op": "record_resolution", "call_id": u.call_id, "resolution": u.decision},
+                self.call(ctx, u.end or s.tools[u.service], {"op": "record_resolution", "call_id": u.call_id, "resolution": u.decision},
                           For.RECORD, u.call_id)
             elif u.asked is not None and u.decision is None and (For.CHECK, u.call_id) not in out:
                 q = u.asked.req
-                self.call(ctx, s.tools[u.service], {"op": "check_effect", "call_id": u.call_id, "disposition": q["disposition"],
+                self.call(ctx, u.end or s.tools[u.service], {"op": "check_effect", "call_id": u.call_id, "disposition": q["disposition"],
                                                     "evidence": q.get("evidence")}, For.CHECK, u.call_id)
 
     def checked(self, ctx: HandlerContext[AgentState], u, out):
@@ -297,10 +361,21 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
                 self.result(s, call.about, out)
             case For.CHILD:
                 self.child_answered(ctx, call.about, out)
+            case For.REST:
+                c = s.children[call.about]
+                c.waiting, c.step = False, Step.REST if self.inherit(ctx, out) else Step.RETURN
             case For.CHECK:
                 self.checked(ctx, self.unknown(s, call.about), out)
-            case For.RECORD if P.outcome(out) == "ok":      # refused: it stays, and the same call stays blocked
+            case For.RECORD if P.outcome(out) == "ok" or out == P.refused("already_resolved"):     # by the operator, then
                 s.uncertain = [u for u in s.uncertain if u is not self.unknown(s, call.about)]
+            case For.RECORD:                # it stays, the same call stays blocked, and it may be resolved again
+                for u in s.uncertain:
+                    if u.call_id == call.about:
+                        u.decision = None
+            case For.RESOLVER if ctx.owns(end := P.ep(P.ok_end(out))):
+                for u in s.uncertain:
+                    if u.call_id in call.req["calls"]:
+                        u.end = end
 
     def model_answered(self, ctx: HandlerContext[AgentState], out):
         s = ctx.state
@@ -323,9 +398,12 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         s.work[c["id"]] = w
         if tool is None:
             return self.result(s, w.cid, P.refused("unknown_tool"))
+        full = len(s.uncertain) >= UNRESOLVED       # a subagent may bring its own
         if tool["service"] == "agents":
             if not isinstance(inp, dict) or not isinstance(inp.get("task"), str) or not isinstance(inp.get("prefix"), str):
                 return self.result(s, w.cid, P.refused("bad_request"))
+            if full:
+                return self.result(s, w.cid, P.refused("unresolved_effects"))
             if len(s.children) >= CHILDREN:
                 return self.result(s, w.cid, P.refused("too_many_subagents"))
             s.children[w.cid] = Child(inp["task"], inp["prefix"], inp.get("write") is True)
@@ -336,7 +414,7 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         w.service, w.req = tool["service"], {**inp, "op": tool["op"]}
         if any(u.digest == effect_digest(w.service, w.req) for u in s.uncertain):
             return self.result(s, w.cid, P.refused("uncertain_not_repeated"))
-        if len(s.uncertain) >= UNRESOLVED:
+        if full:
             return self.result(s, w.cid, P.refused("unresolved_effects"))
         if harness.named(s.approve, w.tool):
             w.status = Status.UNAPPROVED
@@ -388,6 +466,9 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
             case Step.RUN if c.stop:
                 self.call(ctx, c.end, {"op": "stop"}, For.TOLD)
                 c.stop = False
+            case Step.REST if not c.waiting:
+                self.call(ctx, c.end, {"op": "unresolved"}, For.REST, cid)
+                c.waiting = True
             case Step.RETURN if ctx.owns(c.end.dual):   # it has ended
                 if c.registry is not None:
                     ctx.send(c.registry, P.Stop())
@@ -425,10 +506,9 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
                 c.stop = True               # it exists already: it is told to close
                 self.result(s, cid, out)
             case Step.RUN:
-                c.step = Step.RETURN        # its answer is the tool's result, and its unknown effects are ours to tell
-                for u in (out.get("ok") or {}).get("uncertain", []):
-                    req = {k: v for k, v in u.items() if k not in ("service", "call_id", "digest")}
-                    s.uncertain.append(Unknown(u["service"], req, u.get("digest") or effect_digest(u["service"], req), u["call_id"]))
+                c.step = Step.REST if self.inherit(ctx, out) else Step.RETURN
+                if "ok" in out:             # the tool's result: the channels are for us, not for the Model
+                    out = P.ok({k: v for k, v in out["ok"].items() if k not in ("resolvers", "more")})
                 self.result(s, cid, out)
 
     # ---- the beginning and the end ------------------------------------------------------------
@@ -473,10 +553,16 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
         for job in s.inbox:
             self.reply(ctx, job, P.refused("closed"))
         s.inbox = []
-        if s.work or s.children or not self.quiet(ctx):
+        if s.work or s.children or not self.quiet(ctx) or not self.resolvers_here(ctx):
             return
-        if s.closer is not None:
-            self.tell_user(ctx, s.closer, {})
+        for job in [*([s.closer] if s.closer else []), *s.askers]:
+            self.tell_user(ctx, job, {}, last=True)
+        s.closer, s.askers = None, []
+        if left := self.untold(s, last=True):
+            if s.heir is not None and self.there(ctx, s.heir):
+                return                      # it asks for them; until then they are kept here
+            logging.getLogger("entelia_std").warning("%s: nobody is there to tell of %d effects of unknown outcome; the operator has them in the ledger: %s",
+                                                     self.type, len(left), [u.call_id for u in left])
         if s.listed and s.env is not None:
             ctx.send(s.env, P.Leave())
         self.give_back(ctx)
@@ -488,15 +574,24 @@ class Agent(Service[AgentState], StandardExecutor[AgentState]):
             ctx.terminate()
 
     def needs(self, s):
-        jobs = [*s.inbox, *(j for j in (s.turn and s.turn.job, s.closer, *(u.asked for u in s.uncertain)) if j)]
+        jobs = [*s.inbox, *(j for j in (s.turn and s.turn.job, s.closer, *s.askers, *(u.asked for u in s.uncertain)) if j)]
         return super().needs(s) | {s.env, s.env_from} | set(s.tools.values()) | {j.via for j in jobs} \
-            | mentioned([j.req for j in jobs]) | {e for c in s.children.values() for e in (c.end, c.files, c.registry)}
+            | mentioned([j.req for j in jobs]) | {u.end for u in s.uncertain} | {e for c in s.children.values() for e in (c.end, c.files, c.registry)}
 
     def waiting(self, s):
-        return [*s.answers, *s.inbox]
+        return [*s.answers, *s.inbox, *s.askers]
+
+    def closed(self, s, ends):
+        super().closed(s, ends)
+        if s.heir in ends:
+            s.heir = None
 
     def tend(self, ctx: TransitionContext[AgentState]):
         for cid in list(ctx.state.children):
             self.advance_child(ctx, cid, ctx.state.children[cid])
         self.resolve_effects(ctx)
+        if ctx.control is not Phase.CLOSING and ctx.state.heir is None:     # after the last answer ``closing`` does it, with the channels
+            for job in ctx.state.askers:
+                self.tell_user(ctx, job, {})
+            ctx.state.askers = []
         super().tend(ctx)

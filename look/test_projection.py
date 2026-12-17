@@ -156,11 +156,13 @@ UNSHOWN = {
                     "strays": "a counter", "phase": "the end is judged by the steps (xfer, term)", "stopping": "noted only; it gives nothing up",
                     "retired": "ends still owned, which no rule speaks of", "record": "repeated answers are judged by the replies written"},
     T.ToolState: {"format": "a number", "next_key": "as above", "links": "as above", "strays": "a counter",
-                  "answers": "refusals sent in the next commit; judged when written", "ledger_id": "the ledger's checker", "ledger_seq": "the ledger's checker"},
+                  "answers": "refusals sent in the next commit; judged when written", "ledger_id": "the ledger's checker", "ledger_seq": "the ledger's checker",
+                  "resolvers": "no contract of theirs speaks of them: test_rules.py, what a resolver can do"},
     AgentState: {"format": "a number", "next_key": "as above", "links": "as above", "strays": "a counter", "answers": "judged when written",
                  "env_from": "until the environment is there", "listed": "the notice is judged when written", "services": "descriptions",
                  "tools": "ends; calls are judged when written", "approve": "the operator's setting", "once": "a subagent's setting", "turns": "a counter",
-                 "children": "subagents are judged by the spawn, the messages and the ends", "closer": "its answer is judged when written"},
+                 "children": "subagents are judged by the spawn, the messages and the ends", "closer": "its answer is judged when written",
+                 "askers": "their answers are judged when written", "heir": "test_rules.py: nothing is left untold at the end"},
 }
 
 
