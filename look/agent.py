@@ -1,0 +1,393 @@
+"""The Agent (SEL13): a conversation, and the work it has others do.
+
+The **control state** is the conversation's. **Work** and **children** live in tables of their own, because they
+outlast it: a turn may end (Stop, Close) while a Tool still runs or a subagent is being made. ``tend`` moves
+them on in every control state until they are settled.
+
+What comes back late stays with the turn that asked: its event carries that ``turn`` and ``late``, and nothing
+of the present turn changes. An effect nobody can vouch for is told to the user with the next answer,
+whichever that is, the answer to ``close`` included."""
+import enum
+
+from entelia.raw import Endpoint
+from entelia.standard import StandardExecutor, State, handle, state
+from entelia_agent.harness import APPROVED, UNCERTAIN_NOTE, answer as read_answer, effect_digest
+from entelia_std import protocol as P
+
+import harness                              # the prompt, the catalog: pure functions, as today
+from keyed import Job, Service, ServiceState
+
+INFERENCES, PARALLEL, CHILDREN = 50, 8, 4
+
+
+class Phase(enum.Enum):                     # of the conversation; what runs at once is in tables
+    STARTING = "starting"
+    IDLE = "idle"
+    THINKING = "thinking"                   # the Model's turn
+    ACTING = "acting"                       # the tools'
+    CLOSING = "closing"
+    ENDED = "ended"
+
+
+class For:                                  # why we asked someone
+    SETUP = "setup"
+    MODEL = "model"
+    APPROVAL = "approval"
+    TOOL = "tool"
+    CHILD = "child"
+    TOLD = "told"
+
+
+class Status(enum.Enum):
+    UNAPPROVED = "unapproved"
+    ASKED = "asked"
+    READY = "ready"
+    SENT = "sent"
+    DELEGATED = "delegated"
+
+
+class Work(State):                          # one call the Model made, until its result
+    cid: str
+    turn: int
+    tool: str
+    service: str
+    req: dict
+    status: Status
+
+
+class Step(enum.Enum):
+    PROVISION = "provision"
+    NARROW = "narrow"
+    START = "start"
+    RUN = "run"
+    RETURN = "return"                       # it answered, or was told to end: its end comes back
+
+
+class Child(State):
+    task: str
+    prefix: str
+    write: bool
+    step: Step = Step.PROVISION
+    waiting: bool = False                   # for the answer that moves ``step`` on
+    stop: bool = False
+    end: Endpoint | None = None
+    files: Endpoint | None = None
+    registry: Endpoint | None = None
+
+
+class Turn(State):
+    seq: int
+    job: Job
+    inferences: int = 0
+    asked: bool = False
+    stopped: bool = False
+    end: str | None = None
+
+
+class AgentState(ServiceState):
+    format: int = 3
+    phase: Phase = Phase.STARTING
+    env_from: Endpoint | None = None        # the creator's channel, until it gave the environment
+    env: Endpoint | None = None
+    listed: bool = False
+    services: dict = {}
+    tools: dict[str, Endpoint] = {}
+    approve: list[str] = []
+    once: bool = False
+    inbox: list[Job] = []
+    turn: Turn | None = None
+    turns: int = 0
+    events: list[dict] = []
+    next_event: int = 0
+    work: dict[str, Work] = {}
+    children: dict[str, Child] = {}
+    uncertain: list[dict] = []
+    closer: Job | None = None
+
+
+class Agent(Service, StandardExecutor[AgentState]):
+    type = "std.agent"
+    control_field = "phase"
+    OPS = frozenset({"message", "task", "stop", "close"})
+
+    # ---- the conversation ---------------------------------------------------------------------
+    def asked(self, ctx, job):
+        s, req = ctx.state, job.req
+        closing = s.closer is not None or ctx.control in (Phase.CLOSING, Phase.ENDED)
+        match req["op"]:
+            case "stop":
+                self.answer_later(ctx, job, P.ok({"stopped": self.stop_turn(s, "stopped")}))
+            case "close" if not closing:
+                s.closer = job              # answered last
+                self.stop_turn(s, "closed")
+            case _ if closing:
+                self.answer_later(ctx, job, P.refused("closed"))
+            case _ if not isinstance(req.get("text"), str):
+                self.answer_later(ctx, job, P.refused("bad_request"))
+            case _:
+                if req["op"] == "task":
+                    s.once = True
+                    s.tools |= {n: P.ep(r) for n, r in req.get("tools", {}).items() if ctx.owns(P.ep(r))}
+                s.inbox.append(job)         # served in the order they were accepted, which need not be that of sending
+
+    @state(Phase.IDLE)
+    def idle(self, ctx):
+        s = ctx.state
+        self.tend(ctx)
+        if s.closer is not None or s.once and s.turns and not s.inbox:
+            return ctx.enter(Phase.CLOSING)
+        if s.inbox:
+            s.turn, s.turns = Turn(s.turns, s.inbox.pop(0)), s.turns + 1
+            self.tell(s, "user", text=s.turn.job.req["text"])
+            ctx.enter(Phase.THINKING)
+
+    @state(Phase.THINKING)
+    def think(self, ctx):
+        s = ctx.state
+        self.tend(ctx)
+        if s.turn.end is None and s.turn.inferences == INFERENCES and not s.turn.asked:
+            s.turn.end = f"stopped after {INFERENCES} inference steps"
+        if s.turn.end is not None:
+            return self.answer_turn(ctx)
+        if not s.turn.asked:
+            s.turn.asked = True
+            s.turn.inferences += 1
+            self.call(ctx, s.tools["model"], harness.request(s), For.MODEL, str(s.turn.seq))
+
+    @state(Phase.ACTING)
+    def act(self, ctx):
+        s = ctx.state
+        self.tend(ctx)
+        if s.turn.end is not None:
+            return self.answer_turn(ctx)
+        for wid in list(s.work):
+            self.advance(ctx, wid, s.work[wid])
+        if not any(w.turn == s.turn.seq for w in s.work.values()):
+            ctx.enter(Phase.THINKING)
+
+    def answer_turn(self, ctx):
+        s = ctx.state
+        self.tell(s, "answer", text=s.turn.end)
+        self.reply(ctx, s.turn.job, self.bounded(P.ok({"text": s.turn.end, **self.unreported(s)})))
+        s.turn = None
+        ctx.enter(Phase.IDLE)
+
+    def tell(self, s, kind, **what):
+        s.events.append({"seq": s.next_event, "kind": kind, **what})
+        s.next_event += 1
+
+    def unreported(self, s) -> dict:
+        """The effects of unknown outcome the user has not been told of."""
+        new = [u["req"] for u in s.uncertain if not u["reported"]]
+        s.uncertain = [{**u, "reported": True} for u in s.uncertain]
+        return {"uncertain": new} if new else {}
+
+    def stop_turn(self, s, why) -> bool:
+        """Nothing new is started; what was already sent is still waited for, and recorded."""
+        if s.turn is None or s.turn.end is not None:
+            return False
+        s.turn.end, s.turn.stopped = why, True
+        for wid, w in list(s.work.items()):
+            if w.status in (Status.UNAPPROVED, Status.ASKED, Status.READY):
+                self.result(s, wid, P.refused("stopped"))
+        for c in s.children.values():
+            c.stop = True
+        return True
+
+    # ---- answers, by what was asked -----------------------------------------------------------
+    def answered(self, ctx, key, call, out):
+        s = ctx.state
+        match call.purpose:
+            case For.SETUP:
+                self.set_up(ctx, call.about, out)
+            case For.MODEL if s.turn is not None and str(s.turn.seq) == call.about and s.turn.end is None:
+                self.model_answered(ctx, out)
+            case For.APPROVAL if call.about in s.work:
+                said = str((out.get("ok") or {}).get("answer", "")).strip().lower()
+                if said in APPROVED:
+                    s.work[call.about].status = Status.READY
+                else:
+                    self.result(s, call.about, P.refused("not_approved"))
+            case For.TOOL:
+                self.result(s, call.about, out)
+            case For.CHILD:
+                self.child_answered(ctx, call.about, out)
+
+    def model_answered(self, ctx, out):
+        s = ctx.state
+        s.turn.asked = False
+        a = read_answer(out)
+        if "end" in a:
+            s.turn.end = a["end"]
+            return
+        calls = [{**c, "id": f"c{s.next_event}_{i}"} for i, c in enumerate(a["calls"])]
+        self.tell(s, "assistant", text=a["text"], calls=calls)
+        for c in calls:
+            self.plan(s, c)
+        ctx.enter(Phase.ACTING)
+
+    # ---- tools --------------------------------------------------------------------------------
+    def plan(self, s, c):
+        """One call of the Model becomes a piece of work, or at once a result."""
+        tool, inp = harness.catalog(s).get(c["name"]), c["input"]
+        w = Work(c["id"], s.turn.seq, c["name"], "", {}, Status.READY)
+        s.work[c["id"]] = w
+        if tool is None:
+            return self.result(s, w.cid, P.refused("unknown_tool"))
+        if tool["service"] == "agents":
+            if len(s.children) >= CHILDREN:
+                return self.result(s, w.cid, P.refused("too_many_subagents"))
+            s.children[w.cid] = Child(inp["task"], inp["prefix"], inp.get("write") is True)
+            w.status = Status.DELEGATED
+            return
+        w.service, w.req = tool["service"], {**inp, "op": tool["op"]}
+        if any(u["digest"] == effect_digest(w.service, w.req) for u in s.uncertain):
+            return self.result(s, w.cid, P.refused("uncertain_not_repeated"))
+        if harness.named(s.approve, w.tool):
+            w.status = Status.UNAPPROVED
+
+    def advance(self, ctx, wid, w):
+        s = ctx.state
+        match w.status:
+            case Status.UNAPPROVED if "ui" not in s.tools:
+                self.result(s, wid, P.refused("not_approved: no one to ask"))
+            case Status.UNAPPROVED:
+                self.call(ctx, s.tools["ui"], {"op": "ask", "question": f"Run {w.tool}?", "about": w.req},
+                          For.APPROVAL, wid)
+                w.status = Status.ASKED     # for a minute or a month; no Worker is held
+                ctx.commit()
+            case Status.READY if sum(x.status is Status.SENT for x in s.work.values()) < PARALLEL:
+                self.call(ctx, s.tools[w.service], w.req, For.TOOL, wid)
+                w.status = Status.SENT
+                ctx.commit()                # after a crash, none is sent twice
+
+    def result(self, s, wid, out):
+        w = s.work.pop(wid)
+        if P.outcome(out) == "uncertain":   # never repeated, and told to the user
+            s.uncertain.append({"digest": effect_digest(w.service, w.req), "req": w.req, "reported": False})
+            out = {"uncertain": UNCERTAIN_NOTE}
+        late = s.turn is None or s.turn.seq != w.turn or s.turn.end is not None
+        self.tell(s, "result", cid=w.cid, turn=w.turn, content=self.bounded(out), **({"late": True} if late else {}))
+
+    # ---- subagents ----------------------------------------------------------------------------
+    def advance_child(self, ctx, cid, c):
+        s = ctx.state
+        if c.stop and not c.waiting and c.step in (Step.PROVISION, Step.NARROW, Step.START):
+            if cid in s.work:
+                self.result(s, cid, P.refused("stopped"))
+            if c.end is None:
+                del s.children[cid]
+                return
+            self.call(ctx, c.end, {"op": "close"}, For.TOLD)
+            c.step = Step.RETURN
+        match c.step:
+            case Step.PROVISION if not c.waiting:
+                self.call(ctx, s.tools["agents"], {"op": "prov", "type": "std.agent", "def": {"once": True}}, For.CHILD, cid)
+                c.waiting = True
+            case Step.NARROW if not c.waiting:          # a new end, limited by the Workspace itself
+                self.call(ctx, s.tools["workspace"], {"op": "narrow", "prefix": c.prefix, "mode": "rw" if c.write else "r"},
+                          For.CHILD, cid)
+                c.waiting = True
+            case Step.START:
+                self.start_child(ctx, cid, c)
+            case Step.RUN if c.stop:
+                self.call(ctx, c.end, {"op": "stop"}, For.TOLD)
+                c.stop = False
+            case Step.RETURN if ctx.owns(c.end.dual):   # it has ended
+                if c.registry is not None:
+                    ctx.send(c.registry, P.Stop())
+                del s.children[cid]                     # housekeeping closes the channels
+
+    def start_child(self, ctx, cid, c):
+        """One commit: its own registry with new ends to what it may use, its environment, its
+        files, and its task. From here on it exists whatever happens to us."""
+        s = ctx.state
+        given = {n: ctx.duplicate(e) for n, e in s.tools.items() if n not in ("workspace", "ui", "agents")}
+        c.registry = ctx.spawn("std.registry", lambda me: {
+            "table": {n: {"end": P.ref(e), "desc": s.services.get(n)} for n, e in given.items()}, "admins": [P.ref(me)]})
+        for e in given.values():
+            ctx.transfer(e, via=c.registry)
+        env = ctx.duplicate(c.registry)
+        ctx.transfer(env, via=c.end)
+        ctx.send(c.end, P.Env(P.ref(env)))
+        ctx.transfer(c.files, via=c.end)
+        self.call(ctx, c.end, {"op": "task", "text": c.task, "tools": {"workspace": P.ref(c.files)}}, For.CHILD, cid)
+        c.step, c.waiting = Step.RUN, True
+
+    def child_answered(self, ctx, cid, out):
+        s = ctx.state
+        c, end = s.children[cid], P.ep(P.ok_end(out))
+        c.waiting = False
+        match c.step:
+            case Step.PROVISION if ctx.owns(end):
+                c.end, c.step = end, Step.NARROW
+            case Step.PROVISION:
+                del s.children[cid]
+                self.result(s, cid, out)
+            case Step.NARROW if ctx.owns(end):
+                c.files, c.step = end, Step.START
+            case Step.NARROW:
+                c.stop = True               # it exists already: it is told to close
+                self.result(s, cid, out)
+            case Step.RUN:
+                c.step = Step.RETURN        # its answer is the tool's result
+                self.result(s, cid, out)
+
+    # ---- the beginning and the end ------------------------------------------------------------
+    @handle(P.Env)
+    def on_env(self, ctx, m):
+        if ctx.via != ctx.state.env_from or not ctx.owns(P.ep(m.ep)):
+            return ctx.defer()
+        ctx.state.env = P.ep(m.ep)
+
+    @state(Phase.STARTING)
+    def start(self, ctx):
+        s = ctx.state
+        self.tend(ctx)
+        ctx.commit()                        # SEL5.4: the notice goes through a committed environment
+        if s.env is None:
+            return
+        if not s.listed:
+            s.listed = True
+            ctx.send(s.env, P.Member())
+            self.call(ctx, s.env, {"op": "list"}, For.SETUP, "list")
+        for n in s.services:
+            if n not in s.tools and all(c.about != n for c in s.calls.values()):
+                self.call(ctx, s.env, {"op": "resolve", "name": n, "budget": 3}, For.SETUP, n)
+        if not s.calls:
+            ctx.enter(Phase.IDLE)
+
+    def set_up(self, ctx, about, out):
+        s = ctx.state
+        if about == "list":
+            s.services = dict(out["ok"]["entries"]) if P.outcome(out) == "ok" else {}
+        elif ctx.owns(end := P.ep(P.ok_end(out))):
+            s.tools[about] = end
+        else:
+            del s.services[about]
+
+    @state(Phase.CLOSING)
+    def closing(self, ctx):
+        s = ctx.state
+        self.tend(ctx)
+        for job in s.inbox:
+            self.reply(ctx, job, P.refused("closed"))
+        s.inbox = []
+        if s.work or s.children or not self.quiet(ctx):
+            return
+        if s.closer is not None:
+            self.reply(ctx, s.closer, P.ok(self.unreported(s)))
+        if s.env is not None:
+            ctx.send(s.env, P.Leave())
+        self.give_back(ctx)
+        ctx.enter(Phase.ENDED)
+
+    @state(Phase.ENDED)
+    def ended(self, ctx):
+        if not ctx.view.endpoints:
+            ctx.terminate()
+
+    def tend(self, ctx):
+        for cid in list(ctx.state.children):
+            self.advance_child(ctx, cid, ctx.state.children[cid])
+        super().tend(ctx)

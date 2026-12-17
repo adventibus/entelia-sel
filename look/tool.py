@@ -1,0 +1,224 @@
+"""A Tool (SEL4): each call is recorded with its answer, so that asking again has no second effect.
+
+``St`` as Formal's record: ``DONE`` is ``done(q, r)``. ``INTENT`` **and** ``UNCERTAIN`` are both ``intent(q)``: it
+may have run and its effect is not known. Neither is ever removed, by a release or by a closed channel;
+``UNCERTAIN`` only says that the caller has been told.
+
+A result enters the record in one of two ways:
+
+- ``read``, ``idempotent``, ``deduplicated``: invoked and recorded in one commit;
+- ``nonrepeatable``: first the intent alone, committed; then the invocation, in the same activation; then the result.
+
+Every effect but a read is also reserved in SEL's ledger before it starts (external-effects.md)."""
+import enum
+import logging
+
+from entelia.raw import Endpoint
+from entelia.standard import StandardExecutor, State, handle, state
+from entelia_std import effects, runtime
+from entelia_std import protocol as P
+
+from keyed import Job, Service, ServiceState
+
+
+class St(enum.Enum):
+    INTENT = "intent"
+    DONE = "done"
+    UNCERTAIN = "uncertain"
+
+
+class Kept(State):
+    job: Job
+    st: St = St.INTENT
+    out: dict | None = None
+    call_id: str | None = None              # the ledger's name for it
+    made: list = []                         # [right, commit] of the intent
+
+
+class ToolState(ServiceState):
+    format: int = 3
+    work: list[Job] = []
+    record: list[Kept] = []
+    low: dict[Endpoint, int] = {}           # the caller behind it sends no key below this again
+    ledger_id: str = ""
+    ledger_seq: int = 0
+
+
+def asdict(job: Job) -> dict:               # as the ledger takes it
+    return {"via": P.ref(job.via), "key": job.key, "req": job.req}
+
+
+class ToolService(Service, StandardExecutor[ToolState]):
+    """A Tool gives ``OPS``, its one ``effect`` class and ``invoke``; ``LOCAL`` operations act on its own state."""
+    effect = "nonrepeatable"                # a Tool that does not say is taken as the most demanding
+    LOCAL: frozenset[str] = frozenset()
+    HISTORY = ("links", "record", "low")
+    # what it declares to the ledger (external-effects.md X1, C-a, C-g)
+    client_wait_ms = effect_deadline_ms = dedup_ttl_ms = reconcile = gone = None
+    retain_results = True
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        if cls.effect != "read":
+            cls.OPS, cls.LOCAL = cls.OPS | set(P.EFFECT_OPS), cls.LOCAL | set(P.EFFECT_OPS)
+
+    def invoke(self, s, req: dict) -> dict: raise NotImplementedError
+    def local(self, ctx, job: Job) -> dict: raise NotImplementedError
+    def reachable(self, s, req: dict) -> None: pass     # raises if this Worker cannot serve it
+    def target(self, s, job: dict): return {"tool": self.type}
+    def identified(self, req: dict) -> dict: return req
+    def shown(self, req: dict): return self.identified(req)
+
+    # ---- what arrives -------------------------------------------------------------------------
+    def full(self, s):
+        return len(s.work) + len(s.answers) >= 32
+
+    def asked(self, ctx, job):
+        s = ctx.state
+        if type(job.key) is int and job.key < s.low.get(job.via, 0):
+            return self.answer_later(ctx, job, P.refused("released"))
+        if any((j.via, j.key) == (job.via, job.key) for j in s.work):
+            return ctx.defer()
+        s.work.append(job)
+
+    @handle(P.Release)
+    def on_release(self, ctx, m):
+        s, via = ctx.state, ctx.via
+        if not P.is_release(m):
+            s.strays += 1
+            return
+        below = max(m.below, s.low.get(via, 0))
+        if any(j.via == via and type(j.key) is int and j.key < below for j in s.work):
+            return ctx.defer()              # one of them is still to be served
+        s.low[via] = below
+        s.record = [k for k in s.record if not (k.st is St.DONE and k.job.via == via
+                                                and type(k.job.key) is int and k.job.key < below)]
+
+    # ---- what it does -------------------------------------------------------------------------
+    @state
+    def serve(self, ctx):
+        s = ctx.state
+        self.send_answers(ctx)
+        for k in [k for k in s.record if k.st is St.INTENT]:
+            self.recover(ctx, k)            # an earlier activation's: this one has made none yet
+            ctx.commit()
+        while s.work:
+            self.serve_call(ctx, s.work.pop(0))
+            ctx.commit()
+        self.release_keys(ctx)
+        self.close_returned(ctx)
+
+    def serve_call(self, ctx, job):
+        s, local = ctx.state, job.req["op"] in self.LOCAL
+        before = next((k for k in s.record if (k.job.via, k.job.key) == (job.via, job.key)), None)
+        if before is not None:
+            return self.reply(ctx, job, before.out if before.job == job else P.refused("conflict"))
+        if self.effect == "nonrepeatable":
+            return self.serve_once(ctx, job, local)
+        k = Kept(job)
+        s.record.append(k)
+        out = self.act_local(ctx, job) if local else self.invoke_again(ctx, k)
+        if out is None or P.outcome(out) == "uncertain":
+            ctx.commit()                    # ``uncertain`` is said only of an intent already committed
+            return self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
+        self.settle(ctx, k, out)
+
+    def serve_once(self, ctx, job, local):
+        s = ctx.state
+        if not local:
+            self.reachable(s, job.req)
+            runtime.activation_live()       # the right is ending: no intent, and the next one serves it
+        k = Kept(job, made=list(runtime.current_commit()))
+        if not local:
+            with effects.reported():        # a ledger that cannot be used: no intent, no answer
+                call = self.ledger_call(s, k)
+                call.unfenced()
+            s.ledger_id, k.call_id = call.ledger_id, call.call_id
+        s.record.append(k)
+        ctx.commit()                        # from here on, it may have happened
+        self.settle(ctx, k, self.act_local(ctx, job) if local else self.invoke_once(ctx, k))
+
+    def settle(self, ctx, k, out):
+        """The answer recorded is the answer sent."""
+        k.out = self.bounded(out)
+        k.st = St.UNCERTAIN if P.outcome(k.out) == "uncertain" else St.DONE
+        self.reply(ctx, k.job, k.out)
+
+    def act_local(self, ctx, job):
+        if job.req["op"] in P.EFFECT_OPS:   # about an effect, not one
+            with effects.reported():
+                return effects.serve(self, ctx.state, asdict(job))
+        return self.local(ctx, job)
+
+    # ---- invocations --------------------------------------------------------------------------
+    def ledger_call(self, s, k):
+        return effects.Call(self, s, {**asdict(k.job), **({"call_id": k.call_id} if k.call_id else {})}, self.effect,
+                            k.made or list(runtime.current_commit()))
+
+    def reserve(self, s, call) -> bool:
+        """The ledger decides: it reserves a call that may not be repeated once, or never."""
+        with effects.reported():
+            try:
+                s.ledger_seq, s.ledger_id = max(s.ledger_seq, call.reserve()), call.ledger_id
+                return True
+            except effects.NeverAgain:
+                return False
+
+    def invoke_once(self, ctx, k):
+        s, now = ctx.state, list(runtime.current_commit())
+        call = self.ledger_call(s, k)
+        call.generation = runtime.committed_generation(*k.made)     # none, if a restore took the intent back
+        runtime.activation_live()
+        if not self.reserve(s, call):       # the next activation was here first and has closed it
+            return P.uncertain(k.call_id)
+        try:
+            return call.run(lambda: self.invoke(s, k.job.req), now)
+        except Exception:                   # it started: never repeated
+            logging.getLogger("entelia_std").warning("%s: an invocation failed", self.type, exc_info=True)
+            call.told("uncertain", now)
+            return P.uncertain(k.call_id)
+
+    def invoke_again(self, ctx, k) -> dict | None:
+        """For the classes that may be repeated. ``None``: not any more (its idempotency key has expired)."""
+        s, job, now = ctx.state, k.job, list(runtime.current_commit())
+        self.reachable(s, job.req)
+        name, call = [self.type, P.ref(job.via), job.key], None
+        try:
+            if self.effect == "read":
+                out = self.invoke(s, job.req)
+            else:
+                call = self.ledger_call(s, k)
+                k.call_id = call.call_id
+                if not self.reserve(s, call):
+                    return None
+                out = call.run(lambda: self.invoke(s, job.req), now)
+        except runtime.NotHere:
+            raise                           # another Worker serves it
+        except Exception as e:
+            if runtime.transient(e):
+                runtime.wait_transient(name, e)
+                raise
+            if runtime.failed_again(name, e):
+                raise
+            out = P.refused("program_error")
+            if call is not None:
+                call.told("done", now)
+        runtime.succeeded(name)
+        return out
+
+    def recover(self, ctx, k):
+        """An intent this activation did not make. A local operation is simply done now; an invocation may
+        have happened. Telling the ledger so also stops a Worker that has lost its right and not started."""
+        if k.job.req["op"] in self.LOCAL:
+            return self.settle(ctx, k, self.act_local(ctx, k.job))
+        with effects.reported():
+            self.ledger_call(ctx.state, k).unsettled(list(runtime.current_commit()))
+        self.settle(ctx, k, P.uncertain(k.call_id))
+
+    def wanted(self, s):
+        return super().wanted(s) | {k.job.via for k in s.record if k.st is St.INTENT}
+
+    def closed(self, s, ends):
+        super().closed(s, ends)
+        s.record = [k for k in s.record if k.job.via not in ends or k.st is not St.DONE]
+        s.low = {e: b for e, b in s.low.items() if e not in ends}
