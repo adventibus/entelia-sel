@@ -10,47 +10,46 @@
    "type": "object"
   },
   "closers": {
-   "type": "object"
-  },
-  "closing": {
-   "anyOf": [
-    {
-     "type": "string"
+   "additionalProperties": {
+    "additionalProperties": false,
+    "properties": {
+     "call": {
+      "type": "object"
+     },
+     "end": {
+      "type": "endpoint"
+     },
+     "out": {
+      "anyOf": [
+       {
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "retry": {
+      "type": "boolean"
+     },
+     "st": {
+      "type": "string"
+     }
     },
-    {
-     "type": "null"
-    }
-   ]
-  },
-  "conflicts": {
-   "type": "array"
-  },
-  "conversations": {
+    "required": [
+     "end",
+     "call",
+     "st"
+    ],
+    "type": "object"
+   },
    "type": "object"
-  },
-  "delegations": {
-   "type": "array"
   },
   "descs": {
    "type": "object"
   },
-  "ending": {
-   "type": "boolean"
-  },
-  "fresh": {
-   "type": "array"
-  },
-  "lanes": {
-   "type": "object"
-  },
-  "next_seq": {
-   "type": "integer"
-  },
   "principal": {
    "type": "string"
-  },
-  "prompts": {
-   "type": "array"
   },
   "r": {
    "anyOf": [
@@ -62,12 +61,6 @@
     }
    ]
   },
-  "refused": {
-   "type": "integer"
-  },
-  "requests": {
-   "type": "object"
-  },
   "scoped": {
    "additionalProperties": {
     "type": "endpoint"
@@ -76,12 +69,6 @@
   },
   "session": {
    "type": "string"
-  },
-  "settled": {
-   "type": "integer"
-  },
-  "spawned": {
-   "type": "array"
   },
   "target": {
    "type": "object"
@@ -92,17 +79,15 @@
   "alias": "",
   "children": {},
   "closers": {},
-  "closing": null,
   "conflicts": [],
   "conversations": {},
   "delegations": [],
   "descs": {},
-  "ending": false,
-  "env": null,
-  "format": 3,
-  "fresh": [],
+  "format": 4,
+  "joined": false,
   "lanes": {},
   "next_seq": 0,
+  "phase": "open",
   "principal": "",
   "prompts": [],
   "r": null,

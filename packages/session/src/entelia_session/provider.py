@@ -1,55 +1,84 @@
-"""The Session Provider (SEL7, SEL9; docs/spec/programs.md §8).
+"""The Session Provider (SEL7, SEL9; docs/spec/programs.md §8), exposed as ``sessions``: it makes sessions.
 
-**Session Provider** (exposed, alias ``sessions``) takes ``createSession`` inputs, verifies the
-ingress assertion (VerifiedAuth) and ``Allow(principal, createSession)``, and builds the session from
-its configuration (``services``, set by the system definition; nothing about any service is written
-here). Each service the principal is allowed (``Allow(principal, use:<name>)``) is one of:
+A ``createSession`` input is recorded if its assertion verifies (VerifiedAuth) and ``Allow(principal,
+createSession)`` holds. With it is recorded, once, which services the principal may use (``A(u, c, Λ)``, SEL7.2):
+every later step reads that record and never the policy, so a policy changed meanwhile cannot change which ends
+are waited for, or which names the table gets. That the decision still holds when the session is made is an
+external hypothesis on the policy (C3.7).
 
-- ``shared``: the table entry is a new end to the service the Provider holds a grant for;
+Each service of the configuration (``services``; nothing about any service is written here) is one of:
+
+- ``shared``: the session's table gets a new end to the service the Provider holds a grant for;
 - ``scoped``: a keyed call to the grant (``call``, ``{principal}`` filled in) answers an end the
   service made for this principal (a Workspace scope, an Auth binding). It goes to ``U``, never to
   the table: scoped access is made by the service and passed on by its holder (SEL11, SEL18 item 9);
 - ``provisioned``: a keyed call to a provider grant answers a new executor's handover end, the table
-  entry; with ``bind``, a second call obtains an end from another grant and the handover end
-  carries it to the new executor (``{op, <field>: end}``), so it is bound to that end alone;
-- ``session``: a new executor of ``type`` made for this session, with ``init`` if given, whose
-  ``parent`` is ``U`` (``U`` keeps its spawn end; the table gets a new end to it). Made in the
-  session's creation commit, it is a session member, and so is every executor it spawns (SEL19):
-  e.g. the session's own provider of subagents.
+  entry. With ``bind``, a second call obtains an end from another grant and the handover end carries it to the
+  new executor (``{op, <field>: end}``), so it is bound to that end alone;
+- ``session``: a new executor of ``type`` made for this session, with ``init`` if given, whose ``parent`` is ``U``
+  (``U`` keeps its spawn end; the table gets a new end to it). Made in the session's creation commit, it is a
+  session member, and so is every executor it spawns (SEL19): e.g. the session's own provider of subagents.
 
-When every end has come, one commit creates ``R`` — the table (TableGranted), the descriptions of
-those names (``Δ_SP`` restricted to them) and its first admin end, its own spawn end
-(AdminInitial: ``R`` keeps ``e⁻``, ``U`` gets ``e⁺``) — and ``U``, given ``e⁺``, the scoped ends and
-the task ``target``. The Provider keeps none of the session's ends. The assertion is verified,
-never committed."""
+A session goes ``asking → created``, or ``failed`` when a service refuses. When every end has come, one commit
+makes ``R``, with exactly the allowed names, their descriptions and its first admin end, its own spawn end
+(TableGranted, AdminInitial), and ``U``, given ``R``'s other end, the scoped ends and the ``target`` of tasks. The
+Provider keeps none of the session's ends. Those a failed session had obtained stay with the Provider, unused, and
+are named in its record (``left``). The assertion is verified, never committed."""
 
 from __future__ import annotations
 
+import enum
 import re
 from typing import Any
 
-from entelia import (
-    ABSENT,
-    OWN,
-    Endpoint,
-    Idle,
-    Keyed,
-    handle,
-    invariant,
-    on_input,
-    transition,
-)
-from entelia import initial as initial_predicate
-from entelia_std import authz
+from entelia.raw import Endpoint
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, on_input, state
+from entelia_std import authz, bounds
 from entelia_std import protocol as P
-from entelia_std.base import Standard, StdState, json_input
-from entelia_std.fragments import Caller, Invalid, Server
+from entelia_std.inputs import json_input
+from entelia_std.keyed import Pending, Service, ServiceState
 
-from .user import SessionState, UserSession
+from .state import Closer, SessionState
+from .user import UserSession
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
 KINDS = ("shared", "scoped", "provisioned", "session")
+END, BIND_END, BIND = "session.end", "session.bind_end", "session.bind"      # what a call of ours is for
+
+
+class Stage(enum.Enum):
+    ASKING = "asking"
+    CREATED = "created"
+    DENIED = "denied"
+    FAILED = "failed"
+
+
+class Session(State):
+    omit_defaults = ("left",)
+    status: Stage
+    principal: str
+    allowed: list[str] = []                 # the decision
+    left: list[str] | None = None           # failed: the services whose ends had come
+
+
+class Making(State):
+    """What a session in ``asking`` has so far, by service."""
+    ends: dict[str, Endpoint] = {}
+    to_bind: dict[str, Endpoint] = {}       # what is to be bound to the new executor
+    bound: list[str] = []
+
+
+class SessionsState(ServiceState):
+    omit_defaults = (*ServiceState.omit_defaults, "making")
+    format: int = 3
+    grants: dict[str, Endpoint] = {}        # the ends the definition gives it, by name
+    services: list[dict] = []               # [{name, kind, grant?, call?, bind?, end?, type?, init?}]
+    descriptions: dict = {}                 # Δ_SP: a description per service name
+    target: dict = {"type": "std.agent"}    # what a session's tasks go to
+    sessions: dict[str, Session] = {}
+    making: dict[str, Making] = {}
+    refused: int = 0
 
 
 def fill(v: Any, principal: str) -> Any:
@@ -65,11 +94,9 @@ def fill(v: Any, principal: str) -> Any:
 
 def services_error(services: Any, grants: dict) -> str | None:
     """Why a services configuration is not one, or ``None``."""
-    if not isinstance(services, list):
-        return "services: a list"
     names = set()
     for svc in services:
-        if not isinstance(svc, dict) or not isinstance(svc.get("name"), str) or svc.get("kind") not in KINDS:
+        if not isinstance(svc.get("name"), str) or svc.get("kind") not in KINDS:
             return f"service {svc!r}: a name and a kind of {KINDS}"
         if svc["name"] in names:
             return f"service {svc['name']!r}: twice"
@@ -93,219 +120,123 @@ def services_error(services: Any, grants: dict) -> str | None:
     return None
 
 
-class SessionsState(StdState):
-    format: int = 2
-    grants: dict[str, Endpoint] = {}  # the ends the definition gives it, by name
-    services: list = []  # [{name, kind, grant?, call?, bind?, type?}], see the module
-    descriptions: dict = {}  # Δ_SP: a description per service name
-    target: dict = {"type": "std.agent"}  # what a session's tasks go to
-    sessions: dict = {}  # id → {status, principal}
-    pending: dict = {}  # id → {principal, asked, ends: {name: end}, binds: {name: "wait"|"sent"|"done"}}
-    refused: int = 0
-
-
-def decide(s: SessionsState, principal: str) -> list[str]:
-    """``A(u, c, Λ)`` (SEL7.2): the names the principal may use, decided once, at intake, by the
-    Worker's policy, and recorded in the pending session. Every later step reads the record, never
-    the policy (construction-review.md F4): a policy change during the construction cannot change
-    which ends it waits for or which names the table gets. That the decision still holds at the
-    spawn is an external hypothesis on the policy (C3.7), stated in docs/verification."""
-    return [svc["name"] for svc in s.services if authz.allow(principal, "use:" + svc["name"])]
-
-
-def allowed(s: SessionsState, p: dict) -> list[dict]:
-    """The services of a pending session's recorded decision."""
-    return [svc for svc in s.services if svc["name"] in p["allowed"]]
-
-
-def waiting_for(s: SessionsState, p: dict) -> list[str]:
-    """The ends a pending session still waits for."""
-    want = []
-    for svc in allowed(s, p):
-        if svc["kind"] in ("scoped", "provisioned"):
-            want.append(svc["name"])
-        if svc.get("bind") and p["binds"].get(svc["name"]) == "wait":  # its end goes with the bind
-            want.append(svc["name"] + ":bind")
-    return [w for w in want if w not in p["ends"]]
-
-
-def in_status(g: Any, status: str, also: Any = None) -> str | None:
-    """The first session in ``status`` (and satisfying ``also(p)`` on its pending record)."""
-    s = g.state
-    return next((sid for sid, v in s.sessions.items() if v["status"] == status
-                 and (also is None or also(s, s.pending[sid]))), None)
-
-
-def complete(s: SessionsState, p: dict) -> bool:
-    """Every end has come and every bind is done."""
-    return not waiting_for(s, p) and all(v == "done" for v in p["binds"].values())
-
-
-def to_bind(p: dict) -> str | None:
-    """A provisioned service whose handover end and bind end have both come, with no bind sent."""
-    return next((n for n, st in p["binds"].items() if st == "wait" and n in p["ends"] and n + ":bind" in p["ends"]),
-                None)
-
-
-def end_replies(ok: bool) -> Any:
-    """The guard of a reply to one of a session's end calls, ``ok`` or not."""
-    def also(c: Any, call: dict, m: Any) -> bool:
-        good = P.outcome(m.out) == "ok" and (call["purpose"] == "session.bind" or c.owns(P.ep(P.ok_end(m.out))))
-        return call["session"] in c.state.pending and good == ok
-    return also
-
-
-SESSION_EDGES = {"sessions": [(ABSENT, "pending"), (ABSENT, "denied")]}
-
-
-class SessionProvider(Standard):
-    """**Construction** (construction-review.md R3): one keyed machine per session, over
-    ``sessions[sid].status``: ``ABSENT → pending | denied`` at intake (an input the assertion does
-    not authenticate is counted and changes nothing else); ``pending → asking`` when its calls are
-    sent; ``asking → created`` in the commit that makes ``R`` and ``U``; ``asking → failed`` when a
-    call is refused (the ends already obtained stay with the Provider, unused). Its decision
-    ``A(u,c,Λ)`` is recorded at intake (``decide``). Replies are read only as answers to the
-    session's own calls (``Caller``)."""
-
+class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
     type = "std.sessions"
-    State = SessionsState
-    idle = Idle.RELEASE  # exposed: never rests (K4)
-    uses_env = False
-    keyed = (Keyed("sessions", status="status"),)
-    fragments = (Server(set()), OWN, Caller, Invalid)
+    INIT = ("grants", "services", "descriptions", "target")
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
-        return "sessions"  # bound by its Worker when created at run time (user-api.md §2.2)
+        return "sessions"                   # bound by its Worker when created at run time (user-api.md §2.2)
 
-    @initial_predicate
-    def configured(self, s: SessionsState) -> bool:
-        """Its configuration is one (a ``create`` with a bad one is refused ``bad_init``)."""
-        return services_error(s.services, s.grants) is None
+    @classmethod
+    def descriptor(cls) -> None:
+        """None: whether its configuration is one is more than a schema can say, so it is created where its code is."""
 
-    @invariant
-    def pending_exactly_in_progress(self, s: SessionsState) -> bool:
-        return set(s.pending) == {sid for sid, v in s.sessions.items() if v["status"] in ("pending", "asking")} \
-            and all(s.sessions[sid]["allowed"] == p["allowed"] for sid, p in s.pending.items())
+    def check(self, before: SessionsState | None, after: SessionsState) -> bool:
+        if before is None:
+            return super().check(None, after) and services_error(after.services, after.grants) is None
+        return all(sid in after.sessions and (x.principal, x.allowed) == ((y := after.sessions[sid]).principal, y.allowed)
+                   and (x.status is y.status or x.status is Stage.ASKING) for sid, x in before.sessions.items())
 
-    @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=SESSION_EDGES)
-    def take_input(self, c: Any, body: bytes) -> None:
-        value, s = json_input(body), c.state
+    def needs(self, s: SessionsState) -> set:
+        return super().needs(s) | {*s.grants.values()} | {e for m in s.making.values() for e in (*m.ends.values(), *m.to_bind.values())}
+
+    @on_input()
+    def take_input(self, ctx: HandlerContext[SessionsState], body: bytes) -> None:
+        value, s = json_input(body) or {}, ctx.state
         sid = value.get("session")
-        claims = authz.verify_assertion(value.get("assertion"), "sessions")
-        if value.get("op") != "createSession" or claims is None or not isinstance(sid, str) \
-                or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid:
+        claims = authz.verify_assertion(value.get("assertion"), "sessions") if value.get("op") == "createSession" else None
+        if claims is None or not isinstance(sid, str) or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid \
+                or bounds.size(s.to_value()) > self.LIMIT():
             s.refused += 1
             return
         sub = claims["sub"]
         # a principal fills call templates (a Workspace scope /users/{principal}): one path segment
         if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not authz.allow(sub, "createSession"):
-            s.sessions[sid] = {"status": "denied", "principal": sub}
+            s.sessions[sid] = Session(Stage.DENIED, str(sub))
             return
-        decision = decide(s, sub)  # A(u, c, Λ), recorded with the session and never re-read from the policy
-        s.sessions[sid] = {"status": "pending", "principal": sub, "allowed": decision}
-        s.pending[sid] = {"principal": sub, "allowed": decision, "ends": {}, "binds": {}}
+        s.sessions[sid] = Session(Stage.ASKING, sub, [svc["name"] for svc in s.services if authz.allow(sub, "use:" + svc["name"])])
+        s.making[sid] = Making()
 
-    @transition(moves={"sessions": [("pending", "asking")]}, when=lambda g: in_status(g, "pending") is not None)
-    def ask(self, tx: Any) -> None:
-        """The keyed calls for a session's scoped and provisioned services."""
-        s = tx.state
-        sid = in_status(tx, "pending")
-        p = s.pending[sid]
-        s.sessions[sid]["status"] = "asking"
-        for svc in allowed(s, p):
-            if svc["kind"] in ("scoped", "provisioned"):
-                Caller.send(tx, s.grants[svc["grant"]], fill(svc["call"], p["principal"]), "session.end",
-                            session=sid, what=svc["name"])
-            if svc.get("bind"):
-                p["binds"][svc["name"]] = "wait"
-                b = svc["bind"]
-                Caller.send(tx, s.grants[b["grant"]], fill(b["call"], p["principal"]), "session.end",
-                            session=sid, what=svc["name"] + ":bind")
+    def answered(self, ctx: HandlerContext[SessionsState], key: int, call: Pending, out: dict) -> None:
+        s = ctx.state
+        sid, name = call.about.split(" ", 1)
+        m = s.making.get(sid)
+        if m is None:
+            return                          # it has failed already: its call is settled, and nothing else changes
+        end = P.ep(P.ok_end(out)) if P.outcome(out) == "ok" else None
+        if P.outcome(out) != "ok" or call.purpose != BIND and not ctx.owns(end):
+            x = s.sessions[sid]
+            x.status, x.left = Stage.FAILED, sorted(m.ends)
+            del s.making[sid]
+        elif call.purpose == BIND:
+            m.bound.append(name)
+        else:
+            (m.ends if call.purpose == END else m.to_bind)[name] = end
 
-    @transition(when=lambda g: in_status(g, "asking", lambda s, p: to_bind(p) is not None) is not None)
-    def bind(self, tx: Any) -> None:
-        """Binds a new executor to its end: the end goes through the handover end ``g``, which only
-        this executor holds, so the new executor is bound to it alone."""
-        sid = in_status(tx, "asking", lambda s, p: to_bind(p) is not None)
-        p = tx.state.pending[sid]
-        name = to_bind(p)
-        b = next(svc["bind"] for svc in tx.state.services if svc["name"] == name)
-        p["binds"][name] = "sent"
-        g, e = P.ep(p["ends"][name]), P.ep(p["ends"].pop(name + ":bind"))
-        Caller.send(tx, g, {"op": b.get("op", "bind"), b["field"]: P.ref(e)}, "session.bind", session=sid, what=name)
-        tx.xfer(e, g)
+    @state()
+    def serve(self, ctx: TransitionContext[SessionsState]) -> None:
+        s = ctx.state
+        self.tend(ctx)
+        for sid, m in list(s.making.items()):
+            asked = {(c.purpose, c.about) for c in s.calls.values()}
+            waits = False
+            for svc in self.allowed(s, sid):
+                name, bind, principal = svc["name"], svc.get("bind"), s.sessions[sid].principal
+                if svc["kind"] in ("scoped", "provisioned") and name not in m.ends:
+                    waits = True
+                    if (END, f"{sid} {name}") not in asked:
+                        self.call(ctx, s.grants[svc["grant"]], fill(svc["call"], principal), END, f"{sid} {name}")
+                if not bind or name in m.bound:
+                    continue
+                waits = True
+                if name in m.ends and name in m.to_bind:
+                    # through the handover end, which only this executor holds: the new one is bound to that end alone
+                    given = m.to_bind.pop(name)
+                    self.call(ctx, m.ends[name], {"op": bind.get("op", "bind"), bind["field"]: P.ref(given)}, BIND, f"{sid} {name}")
+                    ctx.transfer(given, via=m.ends[name])
+                elif name not in m.to_bind and not asked & {(BIND_END, f"{sid} {name}"), (BIND, f"{sid} {name}")}:
+                    self.call(ctx, s.grants[bind["grant"]], fill(bind["call"], principal), BIND_END, f"{sid} {name}")
+            ctx.commit()
+            if not waits:
+                self.create(ctx, sid, m)
+                ctx.commit()
 
-    @transition(moves={"sessions": [("asking", "created")]},
-                when=lambda g: in_status(g, "asking", complete) is not None)
-    def create_session(self, tx: Any) -> None:
-        self.create(tx, in_status(tx, "asking", complete))
+    @staticmethod
+    def allowed(s: SessionsState, sid: str) -> list[dict]:
+        return [svc for svc in s.services if svc["name"] in s.sessions[sid].allowed]
 
-    @handle(P.Reply, when=Caller.replies("session.end", end_replies(True)))
-    def end_came(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.pending[call["session"]]["ends"][call["what"]] = P.ok_end(m.out)
-
-    @handle(P.Reply, when=Caller.replies("session.bind", end_replies(True)))
-    def bound(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.pending[call["session"]]["binds"][call["what"]] = "done"
-
-    @handle(P.Reply, moves={"sessions": [("asking", "failed")]},
-            when=lambda c, m: Caller.replies("session.end", end_replies(False))(c, m)
-            or Caller.replies("session.bind", end_replies(False))(c, m))
-    def call_failed(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        p = c.state.pending.pop(call["session"])
-        # the ends it obtained stay with the Provider, unused, and are recorded with the session
-        c.state.sessions[call["session"]].update(status="failed", left=sorted(p["ends"]))
-
-    @handle(P.Reply, when=lambda c, m: (call := Caller.matched(c, m)) is not None
-            and call["purpose"].startswith("session.") and call["session"] not in c.state.pending)
-    def late_reply(self, c: Any, m: P.Reply) -> None:
-        """A reply for a session that already failed: its call is settled, nothing else changes."""
-        Caller.take(c, m)
-
-    def create(self, tx: Any, sid: str) -> None:
-        """One commit: the session's own executors, then ``R`` with exactly the allowed names, then
-        ``U``; this executor keeps none of the session's ends."""
-        s = tx.state
-        p = s.pending.pop(sid)
-        principal = p["principal"]
-        s.sessions[sid]["status"] = "created"
-        table, moved, scoped, children, closers = {}, [], {}, {}, {}
-        for svc in allowed(s, p):
-            name, kind = svc["name"], svc["kind"]
-            if kind == "scoped":
-                scoped[name] = P.ep(p["ends"][name])
-            elif kind == "provisioned":
-                table[name] = {"end": p["ends"][name], "desc": s.descriptions.get(name)}
-                moved.append(P.ep(p["ends"][name]))
-                if svc.get("end") is not None:  # U keeps an end of its own, for the end call
-                    closers[name] = {"end": P.ref(tx.dup(P.ep(p["ends"][name]))), "call": svc["end"], "st": "held"}
-            else:
-                if kind == "session":  # its parent is U: U keeps the spawn end, the table a new end
-                    # another package's type, by name, from its descriptor (worker-package.md §5);
-                    # its declared init, if any (a session's own provider: its policies)
-                    children[name] = tx.spawn(svc["type"], lambda ends, svc=svc: {**svc.get("init", {}),
-                                                                                  "parent": P.ref(ends.spawn)})
-                    f = tx.dup(children[name])
-                else:
-                    f = tx.dup(s.grants[svc["grant"]])
-                table[name] = {"end": P.ref(f), "desc": s.descriptions.get(name)}
-                moved.append(f)
-        q_r = tx.spawn("std.registry", lambda ends: {"table": table, "admins": [P.ref(ends.spawn)]})
-        for e in moved:
-            tx.xfer(e, q_r)
-        # U is a member of R (SEL5.4): its environment is its end toward R, and its first commit
-        # writes the member notice through it, which R records
-        q_u = tx.spawn(UserSession, SessionState(principal=principal, session=sid, alias=f"session.{sid}",
-                                                 r=q_r, scoped=scoped, children=children,
-                                                 target=fill(dict(s.target), principal),
-                                                 descs={n: s.descriptions[n] for n in scoped if n in s.descriptions},
-                                                 closers=closers,
-                                                 env=P.endpoint_env(P.ref(q_r)), member="due"))
-        tx.xfer(q_r, q_u)
-        for e in [*scoped.values(), *children.values(), *(P.ep(c["end"]) for c in closers.values())]:
-            tx.xfer(e, q_u)
-        tx.xfer(q_u, q_u)
+    def create(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> None:
+        """One commit: the session's own executors, then ``R`` with exactly the allowed names, then ``U``; this
+        executor keeps none of the session's ends."""
+        s, principal = ctx.state, ctx.state.sessions[sid].principal
+        table: dict[str, Endpoint] = {}
+        scoped: dict[str, Endpoint] = {}
+        children: dict[str, Endpoint] = {}
+        closers: dict[str, Closer] = {}
+        for svc in self.allowed(s, sid):
+            name = svc["name"]
+            match svc["kind"]:
+                case "scoped":
+                    scoped[name] = m.ends[name]
+                case "provisioned":
+                    table[name] = m.ends[name]
+                    if svc.get("end") is not None:      # ``U`` keeps an end of its own, for the end call
+                        closers[name] = Closer(ctx.duplicate(m.ends[name]), svc["end"])
+                case "session":             # another package's type, by name, from its descriptor (worker-package.md §5)
+                    children[name] = ctx.spawn(svc["type"], lambda me, svc=svc: {**svc.get("init", {}), "parent": P.ref(me)})
+                    table[name] = ctx.duplicate(children[name])
+                case "shared":
+                    table[name] = ctx.duplicate(s.grants[svc["grant"]])
+        entries = {n: {"end": P.ref(e), "desc": s.descriptions.get(n)} for n, e in table.items()}
+        r = ctx.spawn("std.registry", lambda me: {"table": entries, "admins": [P.ref(me)]})
+        for e in table.values():
+            ctx.transfer(e, via=r)
+        u = ctx.spawn(UserSession, SessionState(
+            principal=principal, session=sid, alias=f"session.{sid}", r=r, scoped=scoped, children=children, closers=closers,
+            descs={n: s.descriptions[n] for n in scoped if n in s.descriptions}, target=fill(s.target, principal)))
+        for e in (r, *scoped.values(), *children.values(), *(c.end for c in closers.values())):
+            ctx.transfer(e, via=u)
+        ctx.transfer(u, via=u)
+        s.sessions[sid].status = Stage.CREATED
+        del s.making[sid]

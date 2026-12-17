@@ -22,7 +22,8 @@ from entelia.wire import Close, Dup, Endpoint, Init, Payload, Read, Term, View, 
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_interaction import InteractionState, Phase, UserInteraction
-from entelia_session.session import SessionState, UserSession
+from entelia_session.state import SessionState, Stage, prompt_id
+from entelia_session.user import UserSession
 from entelia_std import authz, runtime
 from entelia_std import protocol as P
 from entelia_std.record import St
@@ -129,7 +130,7 @@ class World:
             return None
         self.x += 1
         inputs = list(enumerate(self.inputs)) if name == "U" else []
-        c = translate(self.prog[name], self.view(name), x=self.x, n=0, inputs=inputs, trace=True)
+        c = translate(self.prog[name], self.view(name), x=self.x, n=0, inputs=inputs)
         if c.kind != "step":
             self.dirty.discard(name)
             return None
@@ -254,7 +255,7 @@ class World:
     def seen(self, seq: int, who: str = "alice") -> dict:
         """What the User API shows ``who`` of request ``seq`` (``status``, ``result``, ``observation``)."""
         from entelia_session.gateway import request_view
-        return request_view(self.snapshot().states["U"][1], str(seq), who)
+        return request_view(self.u, str(seq), who)
 
 
 def world(*delegate: str) -> World:
@@ -275,20 +276,19 @@ def world(*delegate: str) -> World:
 
 
 def respond(seq: int, answer, who: str = "alice", prompt: str | None = None, lane: str = CTRL, w: World | None = None) -> bytes:
-    pid = prompt if prompt is not None else checks.key(w.prompt()["iota"]["chan"])
+    pid = prompt if prompt is not None else checks.key(P.ref(w.prompt().iota)["chan"])
     return req("respond", who=who, lane=lane, seq=seq, key=f"r{seq}", prompt=pid, answer=answer)
 
 
 def pid_of(w: World) -> str:
-    from entelia_session.session import prompt_id
-    return prompt_id(w.prompt()["iota"])
+    return prompt_id(w.prompt().iota)
 
 
 def asked(*delegate: str) -> World:
     w = world(*delegate)
     w.ask()
     w.settle()
-    assert w.prompt()["status"] == "pending"
+    assert w.prompt().status == "pending"
     return w
 
 
@@ -299,14 +299,14 @@ def test_i01_a_response_is_dispatched_then_done_from_the_services_resolution():
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle("U")
     r = w.by_seq(1024)
-    assert r["status"] == "dispatched" and w.prompt()["status"] == "pending"  # U resolved nothing itself
+    assert r.status is Stage.DISPATCHED and w.prompt().status == "pending"  # U resolved nothing itself
     assert [(m.answer, m.principal) for m in w.written(P.Respond)] == [("yes", "alice")]
     assert w.ui.record[0].st is St.INTENT
     w.settle("UI")  # the service's resolving commit
-    assert w.ui.record[0].st is St.DONE and w.by_seq(1024)["status"] == "dispatched"
+    assert w.ui.record[0].st is St.DONE and w.by_seq(1024).status is Stage.DISPATCHED
     w.settle()
-    assert w.by_seq(1024)["out"] == P.ok({"answer": "yes", "by": "alice"})
-    assert w.prompt()["status"] == "resolved" and (w.prompt()["answer"], w.prompt()["by"]) == ("yes", "alice")
+    assert w.by_seq(1024).out == P.ok({"answer": "yes", "by": "alice"})
+    assert w.prompt().status == "resolved" and (w.prompt().answer, w.prompt().by) == ("yes", "alice")
     assert [r.out for r in w.replies()] == [P.ok({"answer": "yes", "by": "alice"})]
     assert len(w.written(P.Resolved)) == 1
     assert w.violations() == []
@@ -320,7 +320,7 @@ def test_i02_the_same_request_retried_writes_nothing_more():
     w.submit(body, body)
     w.settle()
     assert len(w.written(P.Respond)) == 1 and w.u.conflicts == []
-    assert w.by_seq(1024)["out"] == P.ok({"answer": "yes", "by": "alice"})
+    assert w.by_seq(1024).out == P.ok({"answer": "yes", "by": "alice"})
     assert w.violations() == []
 
 
@@ -332,9 +332,9 @@ def test_i03_approve_and_refuse_at_once_have_one_resolution():
     w.settle()
     assert len(w.written(P.Respond)) == 1  # the first in U's input order
     one = P.ok({"answer": "yes", "by": "alice"})
-    assert w.by_seq(1024)["status"] == "done" and w.by_seq(1024)["out"] == one
+    assert w.by_seq(1024).status is Stage.DONE and w.by_seq(1024).out == one
     # bob's was never dispatched: it has no result, and stays accepted (I0); what it sees is apart
-    assert w.by_seq(2048)["status"] == "accepted" and w.by_seq(2048)["out"] is None
+    assert w.by_seq(2048).status is Stage.ACCEPTED and w.by_seq(2048).out is None
     assert w.seen(2048, "bob") == {"status": "accepted", "observation": {
         "status": "already_resolved", "resolution": {"answer": "yes", "by": "alice"}}}
     assert w.seen(1024) == {"status": "done", "result": one}
@@ -348,7 +348,7 @@ def test_i03_a_later_response_is_never_dispatched_and_observes_the_resolution():
     w.settle()
     w.submit(req("respond", lane=CTRL, seq=1025, key="b", prompt=pid_of(w), answer="no"))
     w.settle()
-    assert w.by_seq(1025)["status"] == "accepted" and w.by_seq(1025)["out"] is None
+    assert w.by_seq(1025).status is Stage.ACCEPTED and w.by_seq(1025).out is None
     assert w.seen(1025)["observation"] == {"status": "already_resolved", "resolution": {"answer": "yes", "by": "alice"}}
     assert len(w.written(P.Respond)) == 1
     assert w.violations() == []
@@ -363,7 +363,7 @@ def test_a_response_to_a_pending_prompt_is_not_released():
     w.settle("U")
     w.submit(req("release", lane=CTRL, below=1025))
     w.settle("U")
-    assert w.by_seq(1024)["status"] == "dispatched" and w.u.refused >= 1 and w.violations() == []
+    assert w.by_seq(1024).status is Stage.DISPATCHED and w.u.refused >= 1 and w.violations() == []
 
 
 def test_i04_an_unauthorized_response_changes_nothing_and_writes_nothing():
@@ -389,20 +389,20 @@ def test_i04_a_delegate_added_after_the_prompt_is_not_its_responder():
     w.settle("U")
     w.submit(req("respond", who="bob", lane=BOBS, seq=w.u.next_seq - 1024, key="b", prompt=pid_of(w), answer="no"))
     w.settle()
-    [r] = [r for r in w.u.requests.values() if r["op"] == "respond"]
-    assert r["out"] == P.refused("not_authorized") and w.written(P.Respond) == []
-    assert w.prompt()["status"] == "pending" and w.prompt()["allowed"] == ["alice"]
+    [r] = [r for r in w.u.requests.values() if r.op == "respond"]
+    assert r.out == P.refused("not_authorized") and w.written(P.Respond) == []
+    assert w.prompt().status == "pending" and w.prompt().allowed == ["alice"]
     assert w.violations() == []
 
 
 def test_i05_a_delegate_in_a_responds_and_is_recorded_as_the_responder():
     w = asked("bob")
-    assert w.prompt()["allowed"] == ["alice", "bob"] and w.prompt()["responders"] is None
+    assert w.prompt().allowed == ["alice", "bob"] and w.prompt().responders is None
     w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="from bob"))
     w.settle()
     out = P.ok({"answer": "from bob", "by": "bob"})
-    assert w.by_seq(2048)["by"] == "bob" and w.by_seq(2048)["out"] == out
-    assert w.prompt()["by"] == "bob" and w.ui.record[0].out == out  # I-14: the delegate, not the principal
+    assert w.by_seq(2048).by == "bob" and w.by_seq(2048).out == out
+    assert w.prompt().by == "bob" and w.ui.record[0].out == out  # I-14: the delegate, not the principal
     assert w.violations() == []
 
 
@@ -413,16 +413,16 @@ def test_i04_the_askers_restriction_and_us_policy_both_apply():
     w = world("bob")
     w.ask(responders=["bob", "carol"])
     w.settle()
-    assert w.prompt()["responders"] == ["bob", "carol"] and w.prompt()["allowed"] == ["alice", "bob"]
+    assert w.prompt().responders == ["bob", "carol"] and w.prompt().allowed == ["alice", "bob"]
     w.submit(req("respond", lane=CTRL, seq=1024, key="a", prompt=pid_of(w), answer="no"))
     w.settle()
-    assert w.by_seq(1024)["out"] == P.refused("not_responder") and w.written(P.Respond) == []
+    assert w.by_seq(1024).out == P.refused("not_responder") and w.written(P.Respond) == []
     w.submit(req("reserve", who="carol", lane="d" * 32, at=w.u.next_seq, kind="control"))
     w.settle()
     assert w.u.refused >= 1  # carol: no delegation, so not even a lane (BoundAuthorized)
     w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="yes"))
     w.settle()
-    assert w.by_seq(2048)["out"] == P.ok({"answer": "yes", "by": "bob"})
+    assert w.by_seq(2048).out == P.ok({"answer": "yes", "by": "bob"})
     assert w.violations() == []
 
 
@@ -439,10 +439,10 @@ def test_i06_the_service_ending_withdraws_its_pending_prompt():
     w.settle("UI")
     assert "UI" not in w.prog or w.ui.phase is Phase.ENDED
     w.settle()
-    assert w.prompt()["status"] == "withdrawn"
+    assert w.prompt().status == "withdrawn"
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
-    assert w.by_seq(1024)["status"] == "accepted" and w.by_seq(1024)["out"] is None
+    assert w.by_seq(1024).status is Stage.ACCEPTED and w.by_seq(1024).out is None
     assert w.seen(1024) == {"status": "accepted", "observation": {"status": "withdrawn"}}
     assert w.written(P.Respond) == []
     assert w.violations() == []
@@ -455,13 +455,13 @@ def test_i06_a_dispatched_response_has_no_result_when_the_prompt_is_withdrawn():
     w = asked()
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle("U")
-    iota = P.ep(w.prompt()["iota"])
+    iota = w.prompt().iota
     w.own[iota.dual] = "U"  # the service handed its end over, the Respond unread on it
     w.dirty.add("U")
     w.history[-1] = w.snapshot()
     w.settle("U")
-    assert w.prompt()["status"] == "withdrawn"
-    assert w.by_seq(1024)["status"] == "dispatched" and w.by_seq(1024)["out"] is None
+    assert w.prompt().status == "withdrawn"
+    assert w.by_seq(1024).status is Stage.DISPATCHED and w.by_seq(1024).out is None
     assert w.seen(1024) == {"status": "dispatched", "observation": {"status": "withdrawn"}}
     w.submit(req("release", lane=CTRL, below=1025))
     w.settle("U")
@@ -488,7 +488,7 @@ def test_i07_a_lost_commit_changes_no_outcome(lost):
         if not stepped:
             break
     assert len(w.written(P.Respond)) == 1 and len(w.written(P.Resolved)) == 1
-    assert w.by_seq(1024)["out"] == P.ok({"answer": "yes", "by": "alice"}) and len(w.replies()) == 1
+    assert w.by_seq(1024).out == P.ok({"answer": "yes", "by": "alice"}) and len(w.replies()) == 1
     assert w.violations() == []
 
 
@@ -499,14 +499,14 @@ def test_i08_a_response_restored_away_is_never_taken_and_a_new_one_resolves():
     before = len(w.records)
     w.submit(req("respond", lane=CTRL, seq=1024, key="old", prompt=pid_of(w), answer="old"))
     w.settle()
-    assert w.prompt()["status"] == "resolved"
+    assert w.prompt().status == "resolved"
     w.restore(before)
-    assert w.prompt()["status"] == "pending" and "1024" not in w.u.requests and w.ui.record[0].st is St.INTENT
+    assert w.prompt().status == "pending" and "1024" not in w.u.requests and w.ui.record[0].st is St.INTENT
     w.settle()
-    assert w.prompt()["status"] == "pending"  # the old response is gone with its commits
+    assert w.prompt().status == "pending"  # the old response is gone with its commits
     w.submit(req("respond", lane=CTRL, seq=1024, key="new", prompt=pid_of(w), answer="new"))
     w.settle()
-    assert w.prompt()["answer"] == "new" and w.by_seq(1024)["out"] == P.ok({"answer": "new", "by": "alice"})
+    assert w.prompt().answer == "new" and w.by_seq(1024).out == P.ok({"answer": "new", "by": "alice"})
     assert w.violations() == []  # I-14: monotone within the retained history
 
 
@@ -514,15 +514,14 @@ def test_i09_a_release_removes_no_pending_prompt_and_no_intent():
     w = asked()
     w.ask("again?")
     w.settle()
-    first = [p for p in w.u.prompts if p["question"] == "ok?"][0]
-    from entelia_session.session import prompt_id
-    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=prompt_id(first["iota"]), answer="yes"))
+    first = [p for p in w.u.prompts if p.question == "ok?"][0]
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=prompt_id(first.iota), answer="yes"))
     w.settle()
     w.submit(req("release", lane=CTRL, below=1025))
     w.put(w.asker, P.Release(10))
     w.settle()
     assert "1024" not in w.u.requests
-    assert [p["status"] for p in w.u.prompts] == ["resolved", "pending"]  # within settled_prompts: kept
+    assert [p.status for p in w.u.prompts] == ["resolved", "pending"]  # within settled_prompts: kept
     assert [k.st.value for k in w.ui.record] == ["intent"]  # the done one released (T0), the intent kept
     assert w.violations() == []
 
@@ -532,7 +531,6 @@ def test_i09_a_release_removes_no_pending_prompt_and_no_intent():
 def _bounded_run(w: World, rounds: int, keep: int, batch: int = 1) -> int:
     """``rounds × batch`` prompts asked, answered and released, ``batch`` at a time; the state
     stays bounded throughout. Returns the largest number of prompts U held."""
-    from entelia_session.session import prompt_id
     lane, at, n_lane = CTRL, 1024, 0
     seq = at
     most = 0
@@ -550,13 +548,13 @@ def _bounded_run(w: World, rounds: int, keep: int, batch: int = 1) -> int:
         for k in range(batch):
             w.ask(f"q{n}.{k}")
         w.settle()
-        pending = [p for p in w.u.prompts if p["status"] == "pending"]
+        pending = [p for p in w.u.prompts if p.status == "pending"]
         assert len(pending) == batch, (n, len(pending))
         for p in pending:
-            w.submit(req("respond", lane=lane, seq=seq, key=f"r{seq}", prompt=prompt_id(p["iota"]), answer="yes"))
+            w.submit(req("respond", lane=lane, seq=seq, key=f"r{seq}", prompt=prompt_id(p.iota), answer="yes"))
             seq += 1
         w.settle()
-        assert not [p for p in w.u.prompts if p["status"] == "pending"], n
+        assert not [p for p in w.u.prompts if p.status == "pending"], n
         most = max(most, len(w.u.prompts))
         w.submit(req("release", lane=lane, below=seq))
         w.put(w.asker, P.Release(w.next_key))
@@ -565,7 +563,7 @@ def _bounded_run(w: World, rounds: int, keep: int, batch: int = 1) -> int:
         assert len(w.u.prompts) <= keep, (n, len(w.u.prompts))  # nothing unreleased names one
         assert not w.ui.record and len(w.ui.questions) <= keep and not w.ui.notices, n
         assert len(w.own) <= 2 * keep + 4, n  # the channels: ι of kept prompts, parent, asker
-        assert not [r for r in w.u.requests.values() if r["op"] == "respond"], n
+        assert not [r for r in w.u.requests.values() if r.op == "respond"], n
     return most
 
 
@@ -624,7 +622,7 @@ def resolved_not_delivered(program=ReadsFirst) -> World:
 def delivered(w: World) -> None:
     w.settle()
     assert [(m.answer, m.by) for m in w.written(P.Resolved)] == [("yes", "alice")]
-    assert w.prompt()["status"] == "resolved" and w.by_seq(1024)["out"] == P.ok({"answer": "yes", "by": "alice"})
+    assert w.prompt().status == "resolved" and w.by_seq(1024).out == P.ok({"answer": "yes", "by": "alice"})
     assert w.violations() == []
 
 
@@ -679,7 +677,7 @@ def test_an_ended_askers_channel_takes_its_told_results_and_no_other():
     asker_ended(w)
     w.settle()
     assert w.asker not in w.own and [(k.job.key, k.st.value) for k in w.ui.record] == [(2, "uncertain")]
-    assert w.ui.low == {} and [p["status"] for p in w.u.prompts] == ["resolved", "withdrawn"]
+    assert w.ui.low == {} and [p.status for p in w.u.prompts] == ["resolved", "withdrawn"]
     w.put(w.ui.parent.dual, P.Stop())
     w.settle()
     assert "UI" not in w.prog and w.violations() == []
@@ -690,7 +688,7 @@ def test_an_asker_that_ends_without_withdrawing_leaves_no_prompt_pending():
     w = asked()
     asker_ended(w)
     w.settle()
-    assert w.prompt()["status"] == "withdrawn" and w.asker not in w.own and w.written(P.Reply) == []
+    assert w.prompt().status == "withdrawn" and w.asker not in w.own and w.written(P.Reply) == []
     w.put(w.ui.parent.dual, P.Stop())
     w.settle()
     assert "UI" not in w.prog and w.violations() == []
@@ -700,7 +698,6 @@ def test_the_record_stays_bounded_over_askers_that_release_nothing():
     """Each asker asks, is answered and ends, releasing nothing: its told results go with its channel
     (T0″), their identities with ι, which U gives up with its prompt (R5). With T0's release alone
     the record would hold one entry for each call ever answered."""
-    from entelia_session.session import prompt_id
     runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 2}})
     w = world()
     w.keep_history = False
@@ -710,7 +707,7 @@ def test_the_record_stays_bounded_over_askers_that_release_nothing():
             w.own[e], w.inc[e] = o, Payload()
         w.ask(f"q{n}")
         w.settle()
-        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="yes"))
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1].iota), answer="yes"))
         w.settle()
         assert [k.st.value for k in w.ui.record] == ["done"], n
         w.inc[w.asker], w.own[w.asker] = Payload(), "UI"  # it read its answer, and ended
@@ -730,9 +727,9 @@ def test_i13_the_asker_withdraws_its_prompt():
     w.settle()
     assert [r.out for r in w.replies()] == [P.UNCERTAIN]  # T3
     assert w.ui.record[0].st is St.UNCERTAIN  # T0: kept (Formal's intent), its outcome settled
-    assert w.prompt()["status"] == "withdrawn"
-    assert w.by_seq(1024)["status"] == "dispatched" and w.by_seq(1024)["out"] is None
-    assert w.seen(1024) == {"status": "dispatched", "observation": {"status": "withdrawn"}}
+    assert w.prompt().status == "withdrawn"
+    assert w.by_seq(1024).status is Stage.ACCEPTED and w.by_seq(1024).out is None  # withdrawn first: nobody to send it to
+    assert w.seen(1024) == {"status": "accepted", "observation": {"status": "withdrawn"}}
     assert w.violations() == []
 
 
@@ -744,24 +741,23 @@ def test_i13_a_response_read_before_the_withdrawal_resolves_it():
     w.put(w.asker, P.Withdraw(key=key))
     w.settle()
     assert [r.out for r in w.replies()] == [P.ok({"answer": "yes", "by": "alice"})]
-    assert w.prompt()["status"] == "resolved"
+    assert w.prompt().status == "resolved"
     assert w.violations() == []
 
 
 def test_i14_settled_prompts_are_kept_then_reclaimed_with_their_channel():
     runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 1}})
     w = world()
-    from entelia_session.session import prompt_id
     for n in range(3):
         w.ask(f"q{n}")
         w.settle()
-        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="y"))
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1].iota), answer="y"))
         w.settle()
     assert len(w.u.prompts) == 3  # each named by an unreleased response
     w.submit(req("release", lane=CTRL, below=1027))
     w.put(w.asker, P.Release(10))
     w.settle()
-    assert [p["question"] for p in w.u.prompts] == ["q2"]  # the last settled prompt is kept (R5)
+    assert [p.question for p in w.u.prompts] == ["q2"]  # the last settled prompt is kept (R5)
     assert len(w.ui.questions) == 1 and w.ui.record == []  # the others' ι closed by the service, dropped from ids
     assert len(w.own) == 2 + 2 + 2  # parent, asker, and q2's ι
     assert w.violations(settled=1) == []
@@ -772,11 +768,10 @@ def test_i14_closing_iota_removes_no_entry_and_no_identity():
     every ``done`` entry and its identity stay, until T0's release."""
     runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 1}})
     w = world()
-    from entelia_session.session import prompt_id
     for n in range(3):
         w.ask(f"q{n}")
         w.settle()
-        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="y"))
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1].iota), answer="y"))
         w.settle()
     w.submit(req("release", lane=CTRL, below=1027))
     w.settle()
@@ -793,7 +788,7 @@ def test_i14_closing_iota_removes_no_entry_and_no_identity():
 
 def test_a_response_and_its_resolution_name_the_question_and_the_request():
     w = asked()
-    iota = w.prompt()["iota"]["chan"]
+    iota = P.ref(w.prompt().iota)["chan"]
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
     assert [(m.iota, m.request, m.principal, m.answer) for m in w.written(P.Respond)] == [(iota, 1024, "alice", "yes")]
@@ -804,9 +799,9 @@ def test_the_service_refuses_a_response_naming_another_question():
     w = asked()
     w.ask("other?")
     w.settle()
-    one, two = (p["iota"] for p in w.u.prompts)
+    one, two = (p.iota for p in w.u.prompts)
     before = copy.deepcopy(w.ui.record)
-    w.put(P.ep(one), P.Respond(iota=two["chan"], request=1, answer="yes", principal="alice"))
+    w.put(one, P.Respond(iota=P.ref(two)["chan"], request=1, answer="yes", principal="alice"))
     w.settle("UI")
     assert w.ui.record == before and w.ui.notices == [] and w.written(P.Resolved) == [] and w.ui.strays == 1
 
@@ -815,10 +810,10 @@ def test_u_refuses_a_resolution_naming_another_question():
     w = asked()
     w.ask("other?")
     w.settle()
-    one, two = (p["iota"] for p in w.u.prompts)
-    w.put(P.ep(one).dual, P.Resolved(iota=two["chan"], request=1, answer="yes", by="alice"))
+    one, two = (p.iota for p in w.u.prompts)
+    w.put(one.dual, P.Resolved(iota=P.ref(two)["chan"], request=1, answer="yes", by="alice"))
     w.settle("U")
-    assert [p["status"] for p in w.u.prompts] == ["pending", "pending"] and w.u.strays == 1
+    assert [p.status for p in w.u.prompts] == ["pending", "pending"] and w.u.strays == 1
 
 
 # ---- announced before removed (Announced; T0 allows the removal, it does not hurry it) --------------
@@ -839,7 +834,7 @@ def test_a_released_result_is_announced_before_it_is_removed(beside):
     w.settle()
     assert [(m.answer, m.by) for m in w.written(P.Resolved)] == [("yes", "alice")]
     told = next(i for i, r in enumerate(w.records) if any(isinstance(m, P.Resolved) for _, m in checks.written(r)))
-    iota = w.u.prompts[0]["iota"]["chan"]
+    iota = P.ref(w.u.prompts[0].iota)["chan"]
     held = [e for s in w.history[told:told + 2] for e in s.states["UI"][1]["record"]
             if e["iota"]["chan"] == iota and e["st"] == "done"]
     assert held, "the resolution was told when neither the view nor the final state recorded it"
@@ -857,7 +852,7 @@ def test_a_release_read_before_the_response_still_removes_the_result():
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
     assert w.ui.record == [] and [r.out for r in w.replies()] == [P.ok({"answer": "yes", "by": "alice"})]
-    assert w.prompt()["status"] == "resolved" and w.violations() == []
+    assert w.prompt().status == "resolved" and w.violations() == []
 
 
 # ---- the question says who may answer and who may observe (mayRespond, mayObserve) ------------------
@@ -866,17 +861,17 @@ def test_the_service_itself_refuses_a_responder_the_question_excludes():
     w = world("bob")
     w.ask(responders=["bob"])
     w.settle()
-    iota = w.prompt()["iota"]
+    iota = w.prompt().iota
     before = copy.deepcopy(w.ui.record)
-    w.put(P.ep(iota), P.Respond(iota=iota["chan"], request=7, answer="yes", principal="alice"))  # past U's check
+    w.put(iota, P.Respond(iota=P.ref(iota)["chan"], request=7, answer="yes", principal="alice"))  # past U's check
     w.settle("UI")
     assert w.ui.record == before and w.replies() == [] and w.written(P.Resolved) == []
     [no] = w.written(P.NotAdmitted)
-    assert (no.iota, no.request, no.why) == (iota["chan"], 7, "not_responder")  # and nothing more
+    assert (no.iota, no.request, no.why) == (P.ref(iota)["chan"], 7, "not_responder")  # and nothing more
     w.settle()
     w.submit(req("respond", who="bob", lane=BOBS[:-1] + "0", seq=2048, key="b", prompt=pid_of(w), answer="yes"))
     w.settle()
-    assert w.by_seq(2048)["out"] == P.ok({"answer": "yes", "by": "bob"})  # the question still open to bob
+    assert w.by_seq(2048).out == P.ok({"answer": "yes", "by": "bob"})  # the question still open to bob
 
 
 def test_a_question_is_shown_only_to_its_observers():
@@ -1106,11 +1101,10 @@ def test_i11_reclaim_a_settled_prompt_dropped_within_the_limit():
 def test_i11_reclaim_a_removed_identity_recorded_again():
     runtime.configure({**runtime.config(), "session_limits": {"settled_prompts": 1}})
     w = world()
-    from entelia_session.session import prompt_id
     for n in range(2):
         w.ask(f"q{n}")
         w.settle()
-        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1]["iota"]), answer="y"))
+        w.submit(req("respond", lane=CTRL, seq=1024 + n, key=f"r{n}", prompt=prompt_id(w.u.prompts[-1].iota), answer="y"))
         w.settle()
     w.submit(req("release", lane=CTRL, below=1026))
     w.put(w.asker, P.Release(10))
@@ -1237,7 +1231,7 @@ def test_i11_announced_the_result_removed_before_it_is_told():
     w.settle()
     i = _where(w, lambda s: _ui_of(s).get("low"))  # the release read: from here T0 lets the entry go
     j = next(n for n, r in enumerate(w.records) if any(isinstance(m, P.Resolved) for _, m in checks.written(r)))
-    iota = w.prompt()["iota"]["chan"]
+    iota = P.ref(w.prompt().iota)["chan"]
 
     def change(h, rec):
         # as if the release had been read, and the entry removed, in the commit before the telling
@@ -1264,10 +1258,10 @@ def test_i11_announced_and_admitted_on_programs_that_break_them(monkeypatch):
     w = world("bob")
     w.ask(responders=["bob"])
     w.settle()
-    iota = w.prompt()["iota"]
+    iota = w.prompt().iota
     with monkeypatch.context() as broken:
         broken.setattr(P, "may_respond", lambda q, u: True)
-        w.put(P.ep(iota), P.Respond(iota=iota["chan"], request=7, answer="yes", principal="alice"))
+        w.put(iota, P.Respond(iota=P.ref(iota)["chan"], request=7, answer="yes", principal="alice"))
         w.settle("UI")
     assert "admitted" in _tags(checks.interaction(w.history, w.records))
 
@@ -1395,7 +1389,7 @@ def test_a_question_keeps_its_kind_its_fields_and_its_conversation_to_the_user_a
     w.ask("which?")
     w.settle()
     g = object.__new__(Gateway)
-    g.session_state = lambda sid, principal: ({"generation": 0}, w.snapshot().states["U"][1])
+    g.session_state = lambda sid, principal: ({"generation": 0}, w.u)
     shown = [{k: v for k, v in p.items() if k not in ("prompt", "status")} for p in g.get_prompts("alice", "cccccccc")[1]["prompts"]]
     assert sorted(shown, key=lambda p: p["question"]) == [
         {"kind": "approve", "conversation": "alloc.1.2.3", "question": "Allow t?", "tool": "t", "input": {"a": "b"}},

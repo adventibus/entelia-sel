@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 from entelia import codec
 from entelia_agent import harness
-from entelia_agent.resolution import ACKED_KEPT
+from entelia_agent.effects import SETTLED_KEPT, room
 from entelia_mcp import Mcp, McpState
 from entelia_model.protocol import result
 from entelia_std import bounds, effects, runtime
@@ -18,7 +19,10 @@ from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from test_agent import make, service
+from entelia_session import lanes
+from entelia_session.state import SessionState
+from entelia_session.user import UserSession
+from test_agent import U, make, service
 from test_commit_bounds import Bench, collect, measured, measured_bench
 from test_session_bounds import full, worker  # noqa: F401 — the User executor's configuration
 
@@ -232,26 +236,25 @@ def test_an_answer_names_every_uncertain_effect_within_its_bound():
     out = sim.replies[-1]["out"]
     told = out["ok"]["uncertain"]
     assert len(runs) >= 64 and len(sim.s.uncertain) == len(runs)
-    assert len(runs) * harness.REFERENCE <= bounds.answer() // 5, "none started beyond what an answer can name"
-    assert {u["call_id"] for u in told} == {u["call_id"] for u in sim.s.uncertain}
+    assert len(runs) * harness.REFERENCE <= room(), "none started beyond what an answer can name"
+    assert {u["call_id"] for u in told} == {u.call_id for u in sim.s.uncertain}
     assert bounds.size(out) <= bounds.answer() and 0 < sum("req" in u for u in told) < len(told)
     measured(sim)
 
-    from entelia_session.user import answer_most, note_uncertain
-    r = {"op": "message", "status": "dispatched", "conversation": "alloc.1.2.3", "out": out}
-    s = type("S", (), {"effects": []})()
-    note_uncertain(s, r, answer_most(r), out)
-    assert {e["call_id"] for e in s.effects} == {u["call_id"] for u in told}
-    assert bounds.size(out) + bounds.size(s.effects) <= answer_most(r) + bounds.SMALL
+    most = lanes.reserved("message", True)
+    ctx = SimpleNamespace(state=SessionState(), owns=lambda e: False)
+    UserSession.note_effects(ctx, "alloc.1.2.3", U, out, most - bounds.size(out))
+    assert {e.call_id for e in ctx.state.effects} == {u["call_id"] for u in told}
+    assert bounds.size(out) + bounds.size([e.to_value() for e in ctx.state.effects]) <= most + bounds.SMALL
 
 
 def test_resolutions_do_not_fill_the_agent():
     """Every uncertain effect resolved at once, with the longest texts: each is decided, the commits
-    fit, and what stays of a settled one is small, for the last ``ACKED_KEPT`` only."""
+    fit, and what stays of a settled one is small, for the last ``SETTLED_KEPT`` only."""
     sim, runs = uncertain_agent(200, 10)
     sim.user(1, {"op": "message", "text": "go"})
     sim.settle(5000)
-    known = [u["call_id"] for u in sim.s.uncertain]
+    known = [u.call_id for u in sim.s.uncertain]
     before = bounds.size(sim.s.to_value())
     for k, call_id in enumerate(known):
         sim.user(10 + k, {"op": "resolve", "call_id": call_id, "disposition": "happened", "by": "alice", "under": "principal",
@@ -259,8 +262,7 @@ def test_resolutions_do_not_fill_the_agent():
     sim.settle(5000)
     outs = {r["key"]: r["out"] for r in sim.replies}
     assert all(outs[10 + k]["ok"]["resolution"]["evidence"] == WIDE for k in range(len(known)))
-    assert sim.s.uncertain == [] and {r["st"] for r in sim.s.resolutions} == {"acked"}
-    assert len(sim.s.resolutions) == min(len(known), ACKED_KEPT) and bounds.size(sim.s.resolutions) < ACKED_KEPT << 10
+    assert sim.s.uncertain == [] and len(sim.s.settled) == min(len(known), SETTLED_KEPT) and set(sim.s.settled) <= set(known)
     assert bounds.size(sim.s.to_value()) < before + (300 << 10)
     measured(sim)
 
@@ -273,7 +275,7 @@ def test_a_session_lists_the_effects_of_an_answer_it_could_not_keep(worker):  # 
     named = [{"tool": "sandbox", "req": {"op": "run", "argv": ["a" * 400]}, "call_id": f"{k:064}"} for k in range(60)]
     w.finish(said=P.ok({"text": "z" * (200 << 10), "uncertain": named}))
     assert w.told(n)["result"] == P.refused("result_too_large")
-    assert [e["call_id"] for e in w.u.effects] == [u["call_id"] for u in named]
+    assert [e.call_id for e in w.u.effects] == [u["call_id"] for u in named]
     assert w.violations() == []
 
 
@@ -285,7 +287,7 @@ def test_a_resolution_with_the_longest_texts_is_kept_by_the_session(worker, monk
     w.finish(said=P.ok({"text": "ok", "uncertain": [{"tool": "t", "req": {}, "call_id": "c" * 64}]}))
     k = w.send("resolve", CTRL, conversation="c1", call_id="c" * 64, disposition="happened", evidence=WIDE, note=WIDE)
     w.settle()
-    assert "sha256" in w.u.requests[str(k)]["resolve"]["evidence"], "held once, in the outstanding call"
+    assert "sha256" in w.u.requests[str(k)].resolve["evidence"], "held once, in the outstanding call"
     said = {"resolution": {"resolution_id": "r" * 64, "call_id": "c" * 64, "disposition": "happened", "by": "alice", "evidence": WIDE, "note": WIDE}}
     w.finish(said=P.ok(said))
     assert w.told(k)["result"] == P.ok(said) and w.u.effects == []

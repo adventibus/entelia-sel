@@ -187,7 +187,7 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
     brief: set[str] = set()  # those first seen in the history after the Agent dropped their texts
     asked: set = set()
     for j in range(len(h)):
-        for s in h[j].of("std.agent").values():
+        for s in (*h[j].of("std.agent").values(), *h[j].of("std.session").values()):
             for x in s.get("resolutions", []):
                 if x.get("resolution") and x["call_id"] not in decided:
                     decided[x["call_id"]] = x["resolution"]

@@ -1,15 +1,13 @@
-"""One commit of a program on a given view: what a Worker that dies right after it leaves. Also for programs that are
-still written on the declarative SDK (``translate``)."""
+"""One commit of a program on a given view: what a Worker that dies right after it leaves."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
 
-from entelia import codec, errors, program
+from entelia import codec, errors
 from entelia.budget import Budget, effective
 from entelia.execution import check
-from entelia.standard import StandardExecutor
 from entelia.wire import Endpoint, Input, Payload, Right, View
 from entelia_std import bounds
 from entelia_std import protocol as P
@@ -37,10 +35,8 @@ class _Once:
         raise errors.ActivationOver("the Worker dies here")
 
 
-def translate(p: Any, view: View, *, x: int = 7, n: int = 1, inputs: Any = (), trace: bool = True) -> Any:
+def translate(p: Any, view: View, *, x: int = 7, n: int = 1, inputs: Any = ()) -> Any:
     """``kind`` (``step``, or another word at rest), ``steps`` and ``states[-1]``."""
-    if not isinstance(p, StandardExecutor):
-        return program.translate(p, view, x=x, n=n, inputs=inputs, trace=trace)
     # the budget as ``runtime.worker`` gives it: ``bounds`` counts on it
     act = _Once(view, x, n, Budget(bytes=bounds.commit_bytes()), [i if isinstance(i, Input) else Input(*i, submitted_ms=0) for i in inputs])
     try:
@@ -56,7 +52,7 @@ def translate(p: Any, view: View, *, x: int = 7, n: int = 1, inputs: Any = (), t
 
 def typed(p: Any, s: Any) -> Payload:
     """``s`` as an executor of ``p`` has it."""
-    return codec.typed(p.type, s.to_value()) if isinstance(p, StandardExecutor) else p.typed_state(s)
+    return codec.typed(p.type, s.to_value())
 
 
 def settle_user(program: Any, s: Any, inputs: Any = ()) -> tuple[Any, list]:

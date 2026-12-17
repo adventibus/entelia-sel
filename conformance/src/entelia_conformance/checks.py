@@ -1062,7 +1062,8 @@ def _program(type_: str) -> Any:
     if type_ not in _programs:
         from entelia import packages
         try:
-            _programs[type_] = packages.program(type_)()
+            found = packages.program(type_)()
+            _programs[type_] = found if isinstance(found, StandardExecutor) else None
         except Exception:  # noqa: BLE001
             _programs[type_] = None
     return _programs[type_]
@@ -1083,72 +1084,22 @@ def _checked(prog: Any, before: Any, after: Any) -> list[str]:
 
 
 def declared_contracts(h: list[Snapshot]) -> list[str]:
-    """Contract-driven: each program's own declarations, read from its code, on every committed
-    state — every declared invariant holds, and every keyed entry's status changes only along a
-    path of edges the program's rules declare (a commit may apply several rules). Nothing here is
-    specific to a program: a third-party package is checked by what it declares."""
-    from entelia.program import NOT_DECODED
-    from entelia.rules import ABSENT
-    from entelia.wire import Payload
-    bad, typed = [], {}
+    """Each program's own contract, ``check(before, after)``, on every change of a committed state. Nothing
+    here is specific to a program: a third-party package is checked by what it declares."""
+    bad: list[str] = []
+    typed: dict[str, tuple[str, Any]] = {}
     for i, s in enumerate(h):
         now = {}
         for cre, (t, _) in s.states.items():
             prog = _program(t)
-            raw = json.dumps(s.data[cre], sort_keys=True)
-            old = typed.get(cre)
-            if isinstance(prog, StandardExecutor):
-                now[cre] = old if old and old[1] == raw else (t, raw, _typed(prog, s.data[cre]))
-                if now[cre] is not old:
-                    bad += [f"J≤{i} {cre}: {why}" for why in _checked(prog, old and old[2], now[cre][2])]
+            if prog is None:
                 continue
-            if prog is None or not hasattr(prog, "_invariants"):
-                continue
-            x = old[2] if old and old[1] == raw else prog.state_of(Payload.from_json(s.data[cre]))
-            now[cre] = (t, raw, x)
-            if old and old[1] == raw:
-                continue
-            if x is NOT_DECODED:
-                bad.append(f"J≤{i} {cre}: committed data its program {t} does not decode")
-                continue
-            for p in prog.predicates():
-                if p.kind != "invariant":
-                    continue
-                name = p.name
-                try:
-                    holds = p.holds(x)
-                except Exception as e:  # noqa: BLE001 — a committed state the invariant cannot read
-                    holds, name = False, f"{name} ({type(e).__name__}: {e})"
-                if not holds:
-                    bad.append(f"J≤{i} {cre}: invariant {t}.{name} does not hold")
-            if old is None or old[0] != t:
-                continue
-            for k in prog.keyed:
-                before, after = k.statuses(old[2]), k.statuses(x)
-                edges = {(a, b) for r in prog._rules for a, b in r.edges(k.field)}
-                for key_ in set(before) | set(after):
-                    a, b = before.get(key_, ABSENT), after.get(key_, ABSENT)
-                    if a != b and not _reachable(edges, a, b, ABSENT):
-                        bad.append(f"J≤{i} {cre}: {t}.{k.field}[{key_!r}] {a!r} -> {b!r}, along no declared edges")
+            raw, old = json.dumps(s.data[cre], sort_keys=True), typed.get(cre)
+            now[cre] = old if old and old[0] == raw else (raw, _typed(prog, s.data[cre]))
+            if now[cre] is not old:
+                bad += [f"J≤{i} {cre}: {why}" for why in _checked(prog, old and old[1], now[cre][1])]
         typed = now
     return bad
-
-
-def _reachable(edges: set, a: Any, b: Any, absent: Any) -> bool:
-    """A path of declared edges from ``a`` to ``b`` that passes through ``absent`` only at its ends:
-    an entry removed and added again under the same key in one commit is not one entry's move
-    (keys are never reused)."""
-    seen, todo = {a}, [a]
-    while todo:
-        c = todo.pop()
-        for x, y in edges:
-            if x == c and y not in seen:
-                if y == b:
-                    return True
-                if y != absent:
-                    seen.add(y)
-                    todo.append(y)
-    return False
 
 
 def journal(get: Callable[[int, int], dict], length: int) -> Sequence[dict]:
@@ -1299,9 +1250,9 @@ SETTLED_PROMPTS = 64
 OWN_ANSWERS = {  # what U may answer to a request it dispatched to nobody, by operation (user-api.md)
     "respond": {"unknown_prompt", "not_authorized", "not_responder"},
     "delegate": {"denied", "bad_request"},
-    "task": {"bad_target", "bad_request"},
-    "open": {"bad_target"},
-    "message": {"unknown_conversation", "closed", "bad_request"},
+    "task": {"bad_target", "bad_request", "unresolved_effects"},
+    "open": {"bad_target", "unresolved_effects"},
+    "message": {"unknown_conversation", "closed", "bad_request", "unresolved_effects"},
     "stop": {"unknown_conversation", "already_stopped", "closed"},
     "close": {"unknown_conversation", "closed"},
     "refresh": {"unknown_conversation", "closed"},
@@ -1327,6 +1278,8 @@ def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
         return ok == {}
     if op == "open":
         return isinstance(ok, dict) and set(ok) == {"conversation"} and ok["conversation"] in conversations
+    if op == "resolve":                     # of an effect whose Agent has ended: the decision is U's
+        return isinstance(ok, dict) and set(ok) == {"resolution"}
     return op == "end" and isinstance(ok, dict) and set(ok) <= {"cleanup_required"}
 
 

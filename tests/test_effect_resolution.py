@@ -74,7 +74,7 @@ def test_the_agents_commit_decides_then_the_ledger_is_told_then_a_new_call_may_b
         and r["basis"] == "process_gone" and r["retry"] == "new_call_allowed" and r["evidence"] == "no such file"
     assert tool.told == [r] and sim.s.uncertain == [] and tool.runs == 1  # nothing repeated by itself
     say(sim, 4, "rm")
-    assert tool.runs == 2 and [u["call_id"] for u in sim.s.uncertain] == ["call-2"]  # a new call, a new id
+    assert tool.runs == 2 and [u.call_id for u in sim.s.uncertain] == ["call-2"]  # a new call, a new id
     [note] = [e["text"] for e in sim.s.events if e.get("resolves") == "call-1"]
     assert "Statement by alice" in note and "did not happen" in note
 
@@ -86,10 +86,10 @@ def test_until_the_ledger_acknowledges_the_call_stays_blocked(unsure):
     sim.answer["sandbox"] = lambda req, force=False: kept(req) if force or req["op"] != "record_resolution" else None
     assert "ok" in ask(sim, 3)
     say(sim, 4, "rm")
-    assert tool.runs == 1 and sim.s.resolutions[0]["st"] == "recording" and tool.told == []
+    assert tool.runs == 1 and sim.s.uncertain[0].decision is not None and tool.told == []
     sim.release()
     sim.settle()
-    assert len(tool.told) == 1 and sim.s.uncertain == [] and sim.s.resolutions[0]["st"] == "acked"
+    assert len(tool.told) == 1 and sim.s.uncertain == [] and sim.s.settled == ["call-1"]
 
 
 @pytest.mark.parametrize("second", ["not_happened", "happened"])
@@ -98,7 +98,7 @@ def test_ef07_one_resolution_per_call(unsure, second):
     sim, tool = unsure
     assert "ok" in ask(sim, 3)
     assert ask(sim, 4, disposition=second) == P.refused("already_resolved")
-    assert len(tool.told) == 1 and sim.s.resolutions[0]["resolution"]["disposition"] == "not_happened"
+    assert [r["disposition"] for r in tool.told] == ["not_happened"]
 
 
 def test_a_refused_resolution_changes_nothing(unsure):
@@ -107,7 +107,7 @@ def test_a_refused_resolution_changes_nothing(unsure):
     sim, tool = unsure
     tool.check = {"allowed": False, "why": "may_still_complete"}
     assert ask(sim, 3) == P.refused("may_still_complete")
-    assert [u["call_id"] for u in sim.s.uncertain] == ["call-1"] and sim.s.resolutions == [] and tool.told == []
+    assert [u.call_id for u in sim.s.uncertain] == ["call-1"] and sim.s.uncertain[0].asked is None and sim.s.settled == [] and tool.told == []
     say(sim, 4, "rm")
     assert tool.runs == 1
     asked = len(sim.sent)
@@ -120,13 +120,13 @@ def test_a_refused_resolution_changes_nothing(unsure):
 
 
 def test_a_resolution_of_a_history_a_restore_removed_stands(unsure):
-    """The ledger has a resolution this Agent's state does not: it is adopted, and the request is
+    """The ledger has a resolution this Agent's state does not: it stands, and the request is
     refused ``already_resolved``."""
     sim, tool = unsure
     earlier = {"resolution_id": "r0", "disposition": "happened", "by": "alice"}
     tool.check = {"allowed": False, "why": "already_resolved", "resolution": earlier}
     assert ask(sim, 3) == P.refused("already_resolved")
-    assert sim.s.uncertain == [] and sim.s.resolutions[0]["resolution"] == earlier and tool.told == []
+    assert sim.s.uncertain == [] and sim.s.settled == ["call-1"] and tool.told == []
 
 
 def test_happened_is_a_statement_never_the_tools_answer(unsure):
@@ -142,7 +142,7 @@ def test_happened_is_a_statement_never_the_tools_answer(unsure):
 
 def test_the_models_note_has_plain_numbers(unsure):
     sim, tool = unsure
-    sim.s.uncertain[0]["req"] = {"op": "run", "factor": {"$number": "0.50"}}
+    sim.s.uncertain[0].req = {"op": "run", "factor": {"$number": "0.50"}}
     tool.check = {"allowed": True, "basis": "statement", "result": {"ok": {"scaled": {"$number": "1e400"}}}}
     assert "ok" in ask(sim, 3, disposition="happened")
     [note] = [e["text"] for e in sim.s.events if e.get("resolves")]

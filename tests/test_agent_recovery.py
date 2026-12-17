@@ -29,7 +29,7 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
     def waiting(what: str) -> bool:
         """The Agent has a call outstanding for ``what`` (an inference, a tool call)."""
         purpose = {"infer": "reasoning.infer", "tool": "tool.invoke"}[what]
-        return any(c["purpose"] == purpose for _, t, x, _ in d.states() if t == "std.agent" for c in x.get("calls", []))
+        return any(c["purpose"] == purpose for _, t, x, _ in d.states() if t == "std.agent" for c in x.get("calls", {}).values())
 
     def sandbox_done() -> set[str]:
         """The runs recorded done, by end and key (an ended Agent's go with its channels, T0″)."""

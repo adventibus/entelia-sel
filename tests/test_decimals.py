@@ -25,8 +25,8 @@ from entelia_model.protocol import result
 from entelia_model.targets import BackendError
 from entelia_session import user as U
 from entelia_session.gateway import Gateway
-from entelia_std.keyed import Job
 from entelia.wire import Endpoint, Init
+from entelia_std.keyed import Job
 from entelia_std import bounds, decimals, runtime
 from entelia_std import protocol as P
 from test_agent import UI, approving, asks, calling, make, model, registry, service, workspace
@@ -321,7 +321,7 @@ def test_an_answer_nested_too_deep_is_refused_or_cut(n):
 
 @pytest.mark.parametrize("n", [*DEEP, FAR])
 def test_an_exposed_programs_input_nested_too_deep_is_no_input(n):
-    from entelia_std.base import json_input
+    from entelia_std.inputs import json_input
     assert json_input(f'{{"op": "x", "v": {lists(n)}}}'.encode()) is None
     assert json_input(f'{{"op": "x", "v": {lists(bounds.DEPTH - 1)}}}'.encode()) is not None
     assert U.user_settings({"overrides": {"v": {"type": "array"}}}, P.ok({"text": f'{{"v": {lists(n)}}}'})) == {}
@@ -475,7 +475,7 @@ def test_a_users_settings_may_hold_fractions_where_the_target_says_number():
 
 
 def test_a_models_temperature_is_set_by_a_definition_and_checked():
-    from entelia_std.base import json_input
+    from entelia_std.inputs import json_input
     req = json_input(json.dumps({"op": "create", "init": {"options": {"temperature": 0.2, "maxTokens": 10}}}).encode())
     init = req["init"]["options"]
     codec.encode(init)

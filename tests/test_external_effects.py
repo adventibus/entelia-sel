@@ -158,7 +158,8 @@ def test_cc_the_decision_survives_every_worker_and_reaches_the_ledger_once(deplo
 
     def outbox() -> str:
         [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-        return a["resolutions"][0]["st"]
+        [u] = a.get("uncertain") or [{}]
+        return "acked" if not u else "recording" if u.get("decision") and not u.get("unrecorded") else "?"
     until(lambda: outbox() == "recording", what="the outbox sent")
     for name in list(d.workers):
         d.kill_worker(name)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import fields
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, ClassVar, Generic, TypeVar
 
 from entelia import initialization
@@ -49,7 +50,7 @@ class Link(State):                          # what the server behind an endpoint
 
 
 class ServiceState(State):
-    omit_defaults = ("next_key", "calls", "links", "answers", "strays")     # bookkeeping: in no descriptor
+    omit_defaults: ClassVar[tuple[str, ...]] = ("next_key", "calls", "links", "answers", "strays")     # bookkeeping: in no descriptor
     format: int = 1                         # of this type's state (docs/operations/formats.md); each type sets its own
     next_key: int = 0
     calls: dict[int, Pending] = {}
@@ -82,6 +83,7 @@ def well_formed(b: bytes) -> bool:
 
 
 S = TypeVar("S", bound=ServiceState)
+X = TypeVar("X")
 
 
 class Service(Generic[S]):
@@ -191,6 +193,22 @@ class Service(Generic[S]):
         s.links.setdefault(to, Link(0, 0)).next = key + 1
         ctx.send(to, P.Call(key, req))
         return key
+
+    @staticmethod
+    def paced(ctx: TransitionContext[S], items: Iterable[X], size: Callable[[X], int]) -> Iterator[X]:
+        """``items``, for each of which one message of at most ``size`` is sent, in as few commits as they take: one at the
+        end of what has room, and one at the end of all if together they were large."""
+        spent = 0
+        for x in items:
+            held = bounds.size(ctx.state.to_value())
+            cost = 2 * (held + size(x))
+            if spent and spent + cost + held > bounds.transition(held):
+                ctx.commit()
+                spent = 0
+            spent += cost
+            yield x
+        if spent > bounds.payload() // 16:
+            ctx.commit()
 
     def release_keys(self, ctx: TransitionContext[S]):
         s = ctx.state

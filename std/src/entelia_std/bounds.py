@@ -37,11 +37,9 @@ value from outside inside others: a model's tool input is nine levels down in th
 is asking the next inference. So such a value (a service's answer, a request, a setting) has at most
 ``DEPTH`` levels of its own, which leaves 36 for what is put around it.
 
-``Bounded`` is every standard program's schedule: it takes as many messages and inputs in a commit as
-fit, at least one, and a transition only if it fits beside them. It leaves a call unread while the
-state has no room for it, its answer and those of the calls already being served
-(``Standard.owing``): the caller waits, and nothing is lost. So an external operation starts only once its
-outcome, whatever it is, can be committed."""
+A program that serves calls leaves one unread while its state has no room for it, its answer and those of
+the calls already being served (``keyed.Service``): the caller waits, and nothing is lost. So an external
+operation starts only once its outcome, whatever it is, can be committed."""
 
 from __future__ import annotations
 
@@ -49,7 +47,6 @@ from functools import partial
 from typing import Any
 
 from entelia import codec
-from entelia.program import ChannelEvent
 from entelia.wire import Payload
 
 from . import decimals, runtime
@@ -190,63 +187,3 @@ def batch(s: int, sizes: list[int]) -> int:
             break
         n += 1
     return n
-
-
-class Bounded:
-    """The schedule of one commit (an SDK ``Schedule``, made anew for each): the default order,
-    within the limit. While a transition would not fit beside a message, transitions go first, each
-    in a commit of its own, then one message a commit: neither can keep the other waiting for ever."""
-
-    def __init__(self, program: Any) -> None:
-        self.program = program
-        self.limit = payload()
-        self.spent = 0
-        self.taken = 0
-        self.offered: tuple[Any, int] | None = None  # the last event offered, and what reading it restates
-        self.alone = False  # a transition of the view goes first
-
-    def next_event(self, view: Any, x: Any, external: Any, declined: Any) -> Any:
-        s = held(view)
-        if self.offered is not None and self.offered[0] not in declined:  # it was taken
-            self.spent += self.offered[1] + s + STEP
-            self.taken += 1
-        elif self.offered is None and 4 * s + transition(s) > self.limit:
-            self.alone = self.program.transition(view, x) is not None
-        self.offered = None
-        if self.alone:
-            return None
-        for event, unread, m in self.events(view, external):
-            if event in declined:
-                continue
-            cost = self.spent + unread + 2 * (s + m) + STEP
-            if cost + (transition(s + m) if self.taken else 0) > self.limit or self.waits(x, s, event, m):
-                continue
-            self.offered = (event, unread)
-            return event
-        return None
-
-    @staticmethod
-    def events(view: Any, external: Any) -> Any:
-        for ep, incoming in view.endpoints.items():
-            unread = weight(incoming)
-            for m, _ in incoming.items():  # noqa: PERF102 — a Payload, not a dict
-                yield ChannelEvent(ep, Payload([m])), unread, len(m)
-        for event in external:  # its body is not in the commit; what is kept of it is at most a message
-            yield event, 0, min(len(getattr(event.value, "body", b"")), message())
-
-    def waits(self, x: Any, s: int, event: Any, m: int) -> bool:
-        """A call for which the state has no room now, with its answer and those of the calls
-        already being served."""
-        if not isinstance(event, ChannelEvent):
-            return False
-        call = P.Call.from_bytes(next(iter(event.value)))
-        if not isinstance(call, P.Call) or not P.is_call(call):
-            return False
-        return s + m + self.program.room(call.req) + self.program.owing(x) > state()
-
-    def take_transition(self, view: Any, x: Any, events_taken: int) -> bool:
-        s = held(view)
-        return not events_taken or self.spent + transition(s) <= self.limit
-
-    def prefer_rest(self, view: Any, x: Any) -> bool:
-        return False

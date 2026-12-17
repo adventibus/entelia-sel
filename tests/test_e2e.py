@@ -197,7 +197,7 @@ def test_delegation(deployment):
     direct(d, "bob", sid, placed(d, BOB, sid, "b4", {"op": "task", "text": "hi"}))
     until(lambda: user_state(d, sid)["refused"] == 2, what="Bob's task and delegation refused")
     assert not {"b3", "b4"} & {e.get("key") for e in user_state(d, sid)["requests"].values()}
-    assert user_state(d, sid)["delegations"] == [["bob", ["reserve", "respond"]]]
+    assert user_state(d, sid)["delegations"] == [{"to": "bob", "scope": ["reserve", "respond"]}]
     assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404
 
 
@@ -341,7 +341,7 @@ def test_create_session_needs_an_assertion_for_that_session(deployment):
 
 
 def test_principals_are_one_path_segment():
-    from entelia_session.session import PRINCIPAL
+    from entelia_session.provider import PRINCIPAL
     assert all(PRINCIPAL.match(p) for p in ("alice", "a.b", "alice@example.com", "x-1"))
     assert not any(PRINCIPAL.match(p) for p in ("..", ".", "", "alice/x", "a b", "x" * 129))
 

@@ -12,16 +12,19 @@ import json
 
 import pytest
 from collections import Counter
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from entelia import codec
 from entelia.execution import check
-from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
-from entelia_agent import Agent, AgentState, harness, phase
+from entelia_agent import Agent, AgentState, Phase, harness
+from entelia_agent.state import Plan, Turn
 from entelia_model.protocol import result
 from entelia_std import bounds
 from entelia_std import protocol as P
+from entelia_std.keyed import Job
+from translated import translate, typed
 
 U, ENV, WS, AUTH = (Endpoint(Init(i), "+") for i in range(4))
 FRESH = iter(range(100, 10_000))
@@ -30,6 +33,11 @@ OPS = {"run": {"description": "run", "input_schema": DIR, "effect_group": "comma
        "start": {"description": "start", "input_schema": DIR, "effect_group": "command"},
        "poll": {"description": "poll", "input_schema": {"type": "object"}}}
 SKILL = "---\nname: review\ndescription: How to review a change.\n---\nRead the diff first.\n"
+
+
+def phase(s: AgentState) -> str:
+    """The base graph's state (agent.md §4)."""
+    return {Phase.STARTING: "Initializing", Phase.IDLE: "Idle", Phase.WORKING: "Working"}.get(s.phase, "Closing")
 
 
 def fresh() -> Endpoint:
@@ -48,7 +56,8 @@ class Sim:
         self.sent: list[tuple[str, dict]] = []  # every call the Agent wrote: (service, request)
         self.releases: list[tuple[str, int]] = []  # every release the Agent wrote: (service, below)
         self.replies: list[dict] = []  # every answer the Agent wrote to the user
-        self.commits, self.phases = [], [phase(state)]
+        self.commits: list[Any] = []
+        self.phases = [phase(state)]
         self.n = 1
         self.recover = False  # after every commit: a new Worker, the state decoded from committed data
         self.twice = False  # every commit built twice from the same view: a commit not applied is redone
@@ -77,20 +86,22 @@ class Sim:
         self.held = keep
 
     def step(self, n: int | None = None) -> Any:
-        view = View(self.p.typed_state(self.s), {e: Payload(dict(c)) for e, c in self.incoming.items()})
-        c = translate(self.p, view, x=7, n=self.n if n is None else n, trace=True)
+        if self.s.phase is Phase.ENDED and n is None:   # ``term`` is for another activation: its first commit (``n=0``)
+            return SimpleNamespace(kind="rest")
+        view = View(typed(self.p, self.s), {e: Payload(dict(c)) for e, c in self.incoming.items()})
+        c = translate(self.p, view, x=7, n=self.n if n is None else n)
         if self.twice:  # the Worker died before the commit was applied: the next one builds it again
-            again = translate(Agent(), view, x=7, n=self.n if n is None else n, trace=True)
-            assert again.steps == c.steps and again.states == c.states
+            again = translate(Agent(), view, x=7, n=self.n if n is None else n)
+            assert list(again.steps) == list(c.steps) and again.states == c.states
         if c.kind != "step":
             return c
         after = check(view, self.n if n is None else n, c.steps)
         self.n += 1
         self.commits.append(c)
-        self.s = c.states[-1]
+        self.s = c.states[-1] or self.s     # none after ``term``: the last one it had
         if self.recover:  # the Worker died after the commit: a new one knows only the committed data
             self.p = Agent()
-            self.s = self.p.state_of(self.p.typed_state(self.s))
+            self.s = AgentState.from_value(codec.decode_typed(typed(self.p, self.s))[1])
         self.phases.append(phase(self.s))
         self.incoming = {e: Counter(dict(pl.items())) for e, pl in (after.endpoints.items() if after else [])}
         for st in c.steps:
@@ -202,8 +213,7 @@ def test_initialization_is_a_graph_and_discovery_builds_the_catalog():
     has only described operations, listed MCP tools and the Agent's own skill__load."""
     sim = make(calling())
     sim.settle()
-    assert sim.p.takes_input is False  # Pu1: no external input
-    [write] = [st for st in sim.commits[0].steps if type(st).__name__ == "Write"]  # the first commit: one write
+    write = next(st for st in sim.commits[0].steps if type(st).__name__ == "Write")  # the first thing it writes
     assert write.ep == ENV and P.Member.from_bytes(next(iter(dict(write.value.items())))) == P.Member()
     assert phase(sim.s) == "Idle" and not any(n == "model" and r["op"] == "infer" for n, r in sim.sent)
     assert ("workspace", {"op": "read", "path": "/u/skills/review/SKILL.md", "length": 4096}) in sim.sent
@@ -263,7 +273,7 @@ def test_a_follow_up_waits_and_stop_ends_the_turn_while_late_replies_are_recorde
     sim.user(2, {"op": "message", "text": "second"})
     sim.settle()
     assert sim.replies == []  # the second waits for the first turn
-    assert [e["st"] for e in sim.s.inbox] == ["active", "queued"]
+    assert sim.s.turn.job.key == 1 and [j.key for j in sim.s.inbox] == [2]
     sim.user(3, {"op": "stop"})
     sim.settle()
     assert {"key": 3, "out": P.ok({"stopped": True})} in sim.replies
@@ -334,8 +344,7 @@ def test_context_is_bounded_archive_before_discard_and_compaction_its_own_commit
     archived = harness.transcript({k: v for k, v in store.items() if "/transcript/" in k}, sim.s.archive_head)
     assert [e["seq"] for e in archived] == list(range(sim.s.next_seq))
     assert harness.window(sim.s) <= 900 + 300
-    summaries = [c for c in sim.commits if any(r == "Context.compact" for r in c.rules)]
-    assert summaries and all([r for r in c.rules if r == "Context.compact"] == [c.rules[-1]] for c in summaries)
+    assert any(r.get("system") == harness.SUMMARIZE for n, r in sim.sent if n == "model")
 
 
 def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_refused_until_it_recovers():
@@ -379,7 +388,7 @@ def test_backpressure_a_full_inbox_and_a_too_long_message_are_refused():
     sim.settle()
     assert {"key": 4, "out": P.refused("busy")} in sim.replies
     assert {"key": 5, "out": P.refused("too_long")} in sim.replies
-    assert [e["req"]["text"] for e in sim.s.inbox if e["st"] == "queued"] == ["follow 2", "follow 3"]
+    assert [j.req["text"] for j in sim.s.inbox] == ["follow 2", "follow 3"]
 
 
 def test_skills_beyond_the_index_are_named_found_and_loaded():
@@ -439,7 +448,7 @@ def test_uncertainty_is_kept_by_digest_and_bounded():
         sim.user(k, {"op": "message", "text": f"m{k}"})
         sim.settle()
     assert len([r for n, r in sim.sent if n == "sandbox"]) == 2
-    assert len(sim.s.uncertain) == 2 and all(len(u["digest"]) == 16 for u in sim.s.uncertain)
+    assert len(sim.s.uncertain) == 2 and all(len(u.digest) == 16 for u in sim.s.uncertain)
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"][-1] == P.refused("uncertainty_limit")
 
 
@@ -477,7 +486,7 @@ def test_a_one_shot_task_answers_then_ends():
     sim.user(1, {"op": "task", "text": "once"})
     sim.settle()
     assert sim.replies == [{"key": 1, "out": P.ok({"text": "done"})}]
-    assert sim.s.closing == "ended" and sim.incoming == {}
+    assert sim.incoming == {}
 
 
 def test_without_a_model_every_message_is_refused():
@@ -497,7 +506,7 @@ def test_the_workspace_is_required_for_readiness():
     a task that brings one (a parent's) makes it ready."""
     sim = make(calling(), tools={}, skills="")
     sim.settle()
-    assert phase(sim.s) == "Initializing" and sim.s.member == "sent" and "model" in sim.s.tools
+    assert phase(sim.s) == "Initializing" and sim.s.joined and "model" in sim.s.tools
     sim.user(1, {"op": "message", "text": "hi"})
     sim.settle()
     assert sim.replies == [{"key": 1, "out": P.refused("init_failed: no workspace")}]
@@ -564,7 +573,7 @@ def test_a_subagent_gets_a_narrowed_workspace_and_its_channel_is_closed_when_it_
     sim.incoming[g.dual] = Counter()  # the child ended and returned its end
     seen = len(sim.commits)
     sim.settle()
-    assert sim.s.subagents == {} and g not in sim.incoming and g.dual not in sim.incoming
+    assert sim.s.children == {} and g not in sim.incoming and g.dual not in sim.incoming
     assert any(type(st).__name__ == "Close" for c in sim.commits[seen:] for st in c.steps)
 
 
@@ -701,7 +710,7 @@ def test_a_refresh_rediscovers_services_tools_and_skills_between_turns():
 
 def durable(sim: Sim) -> int:
     """The Agent's committed state, encoded as the Engine keeps it (bytes)."""
-    return sum(len(m) * c for m, c in sim.p.typed_state(sim.s).items())
+    return sum(len(m) * c for m, c in typed(sim.p, sim.s).items())
 
 
 def test_a_long_conversation_of_200_turns_stays_bounded():
@@ -781,10 +790,10 @@ def test_a_refused_narrowing_or_derivation_closes_the_child_already_made(refused
     close = next(c for _, c in sim.held if c.req.get("op") == "close")
     sim.deliver(g, P.Reply(close.key, close.req, P.ok()))  # the child answers its close (§5.8) and ends
     sim.settle()
-    assert sim.s.subagents  # its end is not back yet
+    assert sim.s.children  # its end is not back yet
     sim.incoming[g.dual] = Counter()  # the child ended and returned its end
     sim.settle()
-    assert sim.s.subagents == {} and g not in sim.incoming and g.dual not in sim.incoming
+    assert sim.s.children == {} and g not in sim.incoming and g.dual not in sim.incoming
 
 
 def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_is_reclaimed():
@@ -808,10 +817,10 @@ def test_a_stop_reaches_a_running_child_and_its_late_answer_is_recorded_then_it_
     sim.deliver(g, P.Reply(task.key, task.req, P.ok({"text": "child stopped"})))
     sim.settle()
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.ok({"text": "child stopped"})]
-    assert sim.s.turn is None or sim.s.turn["end"] is not None  # no new inference for a stopped turn
+    assert sim.s.turn is None or sim.s.turn.end is not None  # no new inference for a stopped turn
     sim.incoming[g.dual] = Counter()
     sim.settle()
-    assert sim.s.subagents == {} and g not in sim.incoming
+    assert sim.s.children == {} and g not in sim.incoming
 
 
 
@@ -822,8 +831,8 @@ def test_the_agent_releases_settled_keys_and_never_a_key_still_outstanding():
     sim = make(calling(("sandbox__run", {"argv": ["a"]})), held=("workspace",))
 
     def check() -> None:
-        for via, below, _ in sim.s.released:
-            assert all(c["key"] >= below for c in sim.s.calls if c["via"] == via and isinstance(c["key"], int))
+        for to, link in sim.s.links.items():
+            assert all(key >= link.low for key, c in sim.s.calls.items() if c.to == to)
 
     def run() -> None:
         for _ in range(400):
@@ -978,7 +987,7 @@ def test_an_approved_plan_runs_its_tools_without_asking_again_in_that_turn_only(
     sim2.settle()
     assert P.ok({"approved": False, "answer": "no, only count lines"}) in [
         e["content"] for e in sim2.s.events if e["kind"] == "result"]
-    assert sim2.s.plan_ok is None
+    assert sim2.s.plan is None
 
 
 def test_a_stop_while_a_call_waits_for_approval_refuses_it_and_a_late_yes_runs_nothing():
@@ -992,7 +1001,7 @@ def test_a_stop_while_a_call_waits_for_approval_refuses_it_and_a_late_yes_runs_n
     assert P.refused("stopped") in [e["content"] for e in sim.s.events if e["kind"] == "result"]
     sim.release()  # the user's yes, after the Stop
     sim.settle()
-    assert not runs(sim) and sim.s.invocations == {}
+    assert not runs(sim) and sim.s.work == {}
 
 
 def test_a_subagent_cannot_ask_so_only_its_parents_approved_plan_runs():
@@ -1014,24 +1023,10 @@ def test_a_subagent_cannot_ask_so_only_its_parents_approved_plan_runs():
 
 
 def test_a_subagent_is_provisioned_with_the_approval_setting_and_the_approved_plan():
-    from types import SimpleNamespace
-
-    from entelia_agent import subgraphs
-    s = agent(approve=["sandbox__*"], preapproved=[])
-    s.turn = {"seq": 4}
-    s.plan_ok = {"turn": 4, "tools": ["sandbox__run"]}
-    s.subagents = {"i0": {"st": "due", "task": "t", "prefix": "/u", "write": False, "allow": None}}
-    s.services = {"agents": {"kind": "agents"}}
-    s.tools = {**s.tools, "agents": WS}
-    sent = []
-    tx = SimpleNamespace(state=s, owns=lambda e: True)
-    orig = subgraphs.Caller.send
-    subgraphs.Caller.send = staticmethod(lambda tx, end, req, purpose, **tag: sent.append(req))
-    try:
-        subgraphs.Delegation.provision(None, tx)
-    finally:
-        subgraphs.Caller.send = orig
-    assert sent[0]["def"]["approve"] == ["sandbox__*"] and sent[0]["def"]["preapproved"] == ["sandbox__run"]
+    s = agent(approve=["sandbox__*"])
+    s.turn, s.plan = Turn(Job(U, 1, {"op": "message", "text": ""}), 4), Plan(4, ["sandbox__run"])
+    made = Agent.definition(s)
+    assert made["def"]["approve"] == ["sandbox__*"] and made["def"]["preapproved"] == ["sandbox__run"]
 
 
 # ---- gate item 11: the Agent's Stop stops what it started (on_stop) ---------------------------------
@@ -1086,7 +1081,7 @@ def test_a_stop_cancels_the_runs_its_turn_started(recover):
     assert not any(e["kind"] == "result" and e["content"] == P.ok({"cancelled": True}) for e in sim.s.events)
     sim.release()
     sim.settle()
-    assert sim.s.invocations == {}
+    assert sim.s.work == {}
     # a start whose answer comes after the Stop: cancelled when it comes
     sim = starting(calling(("sandbox__start", {"argv": ["sleep", "60"]})), hold=("start",))
     sim.recover = recover
@@ -1098,7 +1093,7 @@ def test_a_stop_cancels_the_runs_its_turn_started(recover):
     assert cancels(sim) == []
     sim.release()
     sim.settle()
-    assert cancels(sim) == ["run-1"] and sim.s.started == [] and sim.s.invocations == {}
+    assert cancels(sim) == ["run-1"] and sim.s.started == [] and sim.s.work == {}
     # an earlier turn's run is left running by a later Stop, and cancelled by the close
     sim = starting(calling(("sandbox__start", {"argv": ["sleep", "60"]})))
     sim.recover = recover

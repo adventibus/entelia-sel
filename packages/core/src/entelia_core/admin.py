@@ -14,7 +14,7 @@ from __future__ import annotations
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, on_input, state
 from entelia_std import protocol as P
-from entelia_std.base import json_input
+from entelia_std.inputs import json_input
 from entelia_std.keyed import Service, ServiceState
 
 

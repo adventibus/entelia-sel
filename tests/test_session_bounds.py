@@ -12,7 +12,7 @@ from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_interaction import UserInteraction  # noqa: F401 — the service of the world
 from entelia_session import lanes as L
-from entelia_session.user import prompt_id
+from entelia_session.state import Conversation, Stage, prompt_id
 from entelia_std import bounds, runtime
 from entelia_std import protocol as P
 from entelia_std.record import St
@@ -34,7 +34,7 @@ class Full(World):
             self.own[e], self.inc[e], self.own[e.dual], self.inc[e.dual] = "U", Payload(), o, Payload()
         self.u.scoped["workspace"] = self.files
         self.u.descs["workspace"] = {"kind": "workspace"}
-        self.u.conversations["c1"] = {"status": "open", "end": P.ref(self.agent)}
+        self.u.conversations["c1"] = Conversation(self.agent)
         self.history, self.records, self.saved = [self.snapshot()], [], []
         self.next = {LANE: 0, CTRL: 1024}
 
@@ -81,7 +81,7 @@ class Full(World):
 
     def told(self, seq: int) -> dict:
         """What GET says of a request of its lane: its status, or that it was refused."""
-        lane = next(ln for ln in self.u.lanes.values() if ln["from"] <= seq < ln["to"])
+        lane = next(ln for ln in self.u.lanes.values() if ln.start <= seq < ln.to)
         return self.seen(seq) if str(seq) in self.u.requests else \
             {"status": "refused"} if L.marked(lane, seq) else {"status": "unknown"}
 
@@ -147,7 +147,7 @@ def answers_beyond_their_room(w: Full) -> None:
         w.send("message", conversation="c1", text="hi")
         w.send("file", action="write", path=f"/f{n}", text="a")
     w.finish(files=P.ok({"text": "y" * (200 << 10)}), said=P.ok({"text": "z" * (200 << 10)}))
-    assert {str(r["out"]) for r in w.u.requests.values()} == {str(P.refused("result_too_large"))}
+    assert {str(r.out) for r in w.u.requests.values()} == {str(P.refused("result_too_large"))}
 
 
 def many_small(w: Full) -> None:
@@ -181,7 +181,7 @@ def test_a_full_session_still_responds_stops_releases_and_ends(way):
     w = full()
     w.ask("ok?")
     w.settle()
-    asked = prompt_id(w.prompt()["iota"])
+    asked = prompt_id(w.prompt().iota)
     way(w)
     work = range(w.next[LANE])
     assert all(w.told(s)["status"] in ("accepted", "dispatched", "done", "refused") for s in work), "nothing silent"
@@ -192,11 +192,11 @@ def test_a_full_session_still_responds_stops_releases_and_ends(way):
     assert w.told(r)["status"] == "done" and P.outcome(w.told(r)["result"]) == "ok", w.told(r)
     assert w.told(stop)["status"] in ("dispatched", "done")
     w.finish()
-    assert all(x["status"] == "done" for x in w.u.requests.values())
+    assert all(x.status is Stage.DONE for x in w.u.requests.values())
 
     w.submit(req("release", lane=LANE, below=w.next[LANE]))
     w.settle(limit=1000)
-    assert w.u.lanes[LANE]["low"] == w.next[LANE]
+    assert w.u.lanes[LANE].low == w.next[LANE]
     again = w.send("file", action="write", path="/again", text=BIG)  # usable again
     w.finish()
     if way is questions:  # the questions not answered yet hold the room
@@ -236,9 +236,9 @@ def test_questions_that_the_service_has_no_room_for_wait_and_are_shown_later():
     assert 30 <= len(w.u.prompts) < 200, len(w.u.prompts)
     assert bounds.held(w.view("UI")) + sum(k.st is St.INTENT for k in w.ui.record) * bounds.prompt() <= bounds.state()
     answered = 0
-    while pending := [p for p in w.u.prompts if p["status"] == "pending"]:
+    while pending := [p for p in w.u.prompts if p.status == "pending"]:
         for p in pending:
-            n = w.send("respond", CTRL, prompt=prompt_id(p["iota"]), answer="a" * (bounds.prompt() // 2 - bounds.SMALL))
+            n = w.send("respond", CTRL, prompt=prompt_id(p.iota), answer="a" * (bounds.prompt() // 2 - bounds.SMALL))
             w.settle(limit=1000)
             assert P.outcome(w.told(n)["result"]) == "ok", w.told(n)
             assert bounds.held(w.view("UI")) <= bounds.state()
@@ -254,7 +254,7 @@ def test_a_file_is_held_once_and_not_after_it_is_dispatched():
     w = full()
     s = w.send("file", action="write", path="/f", text=BIG)
     w.settle()
-    assert w.u.requests[str(s)]["file"]["text"]["chars"] == len(BIG)
+    assert w.u.requests[str(s)].file["text"]["chars"] == len(BIG)
     assert bounds.held(w.view("U")) < len(BIG) + (64 << 10)  # in the outstanding call only
     w.finish()
     assert bounds.held(w.view("U")) < 64 << 10

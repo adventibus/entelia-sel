@@ -80,10 +80,48 @@ def interaction(x: dict) -> dict:
             "closing": None if x["phase"] == "open" else x["phase"]}
 
 
+def sessions(x: dict) -> dict:
+    return {**service(x), "sessions": {k: {f: v for f, v in s.items() if v is not None} for k, s in x["sessions"].items()}}
+
+
+def user(x: dict) -> dict:
+    """A request being made is ``deriving``; what the call for an end is for is the service it goes to. The session's registry is its
+    environment; the end of its resolver goes with an effect, and the decisions of ``U`` are shown as an Agent's are."""
+    asked = {json.dumps(e, sort_keys=True): n for n, e in x["scoped"].items()}
+    calls = [{"via": c["to"], "key": int(k), "req": c["req"], "purpose": c["purpose"],
+              **({"request": c["about"]} if c["purpose"] in ("derive", "settings", "task", "conv", "file") else {}),
+              **({"derive": asked.get(json.dumps(c["to"], sort_keys=True))} if c["purpose"] == "derive" else {})} for k, c in x["calls"].items()]
+    return {**x, "calls": calls, "answers": [_job(a["job"], out=a["out"]) for a in x["answers"]],
+            "requests": {k: {**r, "status": {"making": "deriving"}.get(r["status"], r["status"])} for k, r in x["requests"].items()},
+            "delegations": [[d["to"], d["scope"]] for d in x["delegations"]],
+            "lanes": {n: {**{f: v for f, v in ln.items() if f != "start"}, "from": ln["start"]} for n, ln in x["lanes"].items()},
+            "env": {"endpoint": x["r"]} if x["r"] else None, "ending": x["phase"] != "open",
+            "member": "left" if x["phase"] not in ("open", "ending") else "sent" if x["joined"] else "due",
+            "resolutions": [{"call_id": e["call_id"], "st": "decided", "resolution": e["decision"]} for e in x["effects"] if e.get("decision")]}
+
+
+def agent(x: dict) -> dict:
+    """The message of the turn is the inbox's active one; work is an invocation; an effect's ``resolve`` and its decision
+    are a resolution."""
+    named = {"ctx.summarize": ("through", int), "effect.check": ("call_id", str),
+             **dict.fromkeys(("tool.invoke", "tool.approve", "tool.authorize"), ("inv", str)), **dict.fromkeys(("dlg.task",), ("sub", str))}
+    more = {p: lambda k, c, f=f, of=of: {f: of(c["about"])} for p, (f, of) in named.items()}
+    turn, phase = x.get("turn"), x["phase"]
+    return {**x, "calls": _calls({"calls": {}, **x}, **more),
+            "answers": [_job(a["job"], out=a["out"]) for a in x.get("answers", [])],
+            "inbox": [*([_job(turn["job"], st="active")] if turn else []), *(_job(j, st="queued") for j in x.get("inbox", []))],
+            "turn": {k: turn[k] for k in ("seq", "end", "stopped")} if turn else None,
+            "invocations": x.get("work", {}),
+            "member": "sent" if x.get("joined") else "due", "closing": phase if phase in ("closing", "ended") else None,
+            "resolutions": [{"call_id": u["call_id"], "st": "checking", "job": u["asked"]} if u.get("asked") else
+                            {"call_id": u["call_id"], "st": "refused" if u.get("unrecorded") else "decided", "resolution": u["decision"]}
+                            for u in x.get("uncertain", []) if u.get("asked") or u.get("decision")]}
+
+
 # By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
 FORMS = {("std.registry", 3): registry, ("std.provider", 3): service, ("std.admin", 3): service, ("std.configurator", 4): service,
          ("std.model", 3): tool, ("std.mcp", 4): tool, ("std.auth", 4): auth, ("std.workspace", 4): workspace,
-         ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("acme.echo", 3): tool}
+         ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.session", 4): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

@@ -223,6 +223,11 @@ def ok_end(out: dict) -> Any:
 # ---- RegistryRef (C6.0) ------------------------------------------------------------------------
 
 SELF = {"self": True}
+ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [SELF]},
+                        {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
+                         "required": ["endpoint"], "additionalProperties": False},
+                        {"type": "object", "properties": {"pending": {"type": "endpoint"}},
+                         "required": ["pending"], "additionalProperties": False}]}
 
 
 def endpoint_env(e: Ref) -> dict:

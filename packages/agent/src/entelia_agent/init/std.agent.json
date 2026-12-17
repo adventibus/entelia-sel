@@ -225,7 +225,7 @@
   "approve": [],
   "descs": {},
   "env": null,
-  "format": 3,
+  "format": 4,
   "home": "",
   "limits": {},
   "model_source": {
@@ -233,6 +233,7 @@
    "name": "model"
   },
   "once": false,
+  "phase": "starting",
   "preapproved": [],
   "skills": "",
   "stream": "",

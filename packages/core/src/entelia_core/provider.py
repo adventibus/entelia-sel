@@ -43,7 +43,6 @@ from entelia.raw import Alloc, Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
 from entelia_std import bounds
 from entelia_std import protocol as P
-from entelia_std.base import init_info
 from entelia_std.keyed import Answer, Job, Service, ServiceState
 
 from entelia_core import policy
@@ -87,11 +86,16 @@ class ProviderState(ServiceState):
 
 
 def info_of(type_: str) -> dict | None:
-    """``init_info`` of a type known here."""
+    """What a creator needs of a type known here: ``{"params": {field: schema}, "public": {…}, "env": bool}``. From its
+    descriptor, without its code when it has one."""
     try:
-        return init_info(type_)
+        d = packages.descriptor(type_)
+        if d is None:
+            program = packages.program(type_)
+            d = program.descriptor() if issubclass(program, Service) else {"params": program.State.field_schemas()}
     except (InitError, packages.PackageError):
         return None
+    return {"params": d["params"], "public": d.get("public", {}), "env": "env" in d["params"]}
 
 
 def next_channel(e: Endpoint, after: int) -> Endpoint:

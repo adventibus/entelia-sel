@@ -16,7 +16,7 @@ import httpx
 import pytest
 import retained
 from deployment import until
-from entelia import Idle, Program, State, handle, transition
+from entelia import StandardExecutor, State, codec, handle, state
 from entelia.worker import Worker
 from entelia_core.bootstrap import bootstrap, init_ref, m0
 from entelia_core.provider import ConfiguredProvider
@@ -211,38 +211,35 @@ class RepeaterState(State):
     replies: list = []
 
 
-class Repeater(Program[RepeaterState]):
+class Repeater(StandardExecutor[RepeaterState]):
     """Sends calls under one key more than once (a caller breaking SEL3's discipline, or a resend):
     ``prov`` twice with one request and once with another, ``create`` twice."""
 
     type = "test.repeater"
-    State = RepeaterState
-    idle = Idle.REST
 
-    @transition(when=lambda g: not g.state.sent)
-    def send(self, tx) -> None:
-        s = tx.state
+    @state
+    def send(self, ctx) -> None:
+        s = ctx.state
+        if s.sent:
+            return
         s.sent = True
         a = {"op": "prov", "type": "std.model", "def": {}}
         b = {"op": "prov", "type": "std.model", "def": {"model": "echo"}}
         c = {"op": "create", "name": "m", "type": "std.model", "init": {"model": "echo"}}
         for req, to in ((a, s.provider), (a, s.provider), (b, s.provider), (c, s.registry), (c, s.registry)):
-            tx.send(P.ep(to), P.Call("k", req))
+            ctx.send(P.ep(to), P.Call(1, req))
 
     @handle(P.Reply)
-    def reply(self, c, m: P.Reply) -> None:
-        c.state.replies.append([P.ref(c.via), m.req, m.out])
+    def reply(self, ctx, m: P.Reply) -> None:
+        ctx.state.replies.append([P.ref(ctx.via), m.req, m.out])
 
 
 @pytest.fixture
 def repeated(start_server, tmp_path):
     pol = {"std.model": {"init": {"model": "summarize"},
                          "overrides": {"model": {"type": "string", "enum": ["summarize", "echo"]}}}}
-    rep = Repeater()
-    x = RepeaterState.from_value({**RepeaterState().to_value(), "provider": init_ref(1, "+"),
-                                  "registry": init_ref(2, "+")})
-    ex = [{"id": 0, "data": [{"msg": base64.b64encode(m).decode(), "count": n}
-                             for m, n in rep.initial_state(x)[1].items()]},
+    ex = [{"id": 0, "data": codec.typed(Repeater.type, RepeaterState(
+                provider=init_ref(1, "+"), registry=init_ref(2, "+")).to_value()).to_json()},
           {"id": 1, "data": data(ConfiguredProvider(), policies=pol)},
           {"id": 2, "data": data(Registry(), admins=[init_ref(2, "-")])}]
     m = {"executors": ex, "exposure": {},
