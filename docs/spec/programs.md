@@ -1,7 +1,7 @@
 # Production Core and SEL programs
 
 **Status:** the implementation specification of the standard packages and `entelia-sel` as built (PR #47, packages: M2-A), for maintainer
-approval. Formal baseline `entelia-formal` `v0.1.2` (`1912d7b`): `core.md` C3–C7, C9, C11 and
+approval. Formal baseline `entelia-formal` `v0.1.2` (`b43a0f2`): `core.md` C3–C7, C9, C11 and
 `sel.md` SEL1–SEL19. Review and decisions D1–D10: [`integration-review.md`](integration-review.md).
 Security obligations: [`security.md`](security.md). User-facing integration:
 [`user-api.md`](user-api.md). What the Phase 0 design had and this implementation does not: §16.

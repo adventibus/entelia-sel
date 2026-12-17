@@ -1,6 +1,6 @@
 # SEL conformance: every property and how it holds
 
-This document says, for every property of Formal's SEL (`entelia-formal` `v0.1.2`, `1912d7b`:
+This document says, for every property of Formal's SEL (`entelia-formal` `v0.1.2`, `b43a0f2`; the labels are those of `1912d7b`, mapped to its names in `reports/naming/labels.tsv`:
 `spec/sel.md` and `lean/Entelia/SEL/`) and every hypothesis its theorems rest on, how this
 implementation stands to it. Each is in exactly one class:
 

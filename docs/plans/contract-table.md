@@ -1,6 +1,6 @@
 # Production contract table (F-03)
 
-**Pinned to:** `entelia-formal` `v0.1.2` (`1912d7b`, final release of 2026-12-16): `spec/sel.md` and
+**Pinned to:** `entelia-formal` `v0.1.2` (labels of `1912d7b`; the final `b43a0f2` has the same contracts under names, `reports/naming/labels.tsv`): `spec/sel.md` and
 `lean/Entelia/SEL/`. Moved on 2026-12-16 from the preliminary release `a2ff65c`, which
 `1912d7b` replaces: the SEL10, SEL11, SEL-6 and SEL-18 contracts change, so those two rows do; every
 other contract of this table is unchanged. Directive F.7 G0, item F-03.
