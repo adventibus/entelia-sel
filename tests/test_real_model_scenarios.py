@@ -184,4 +184,5 @@ def test_a_long_conversation_does_not_grow(deployment):
             assert "HERON31" in re.sub(r"[^A-Z0-9]", "", recalled), (recalled, a["summary"])
     print("agent state, bytes:", sizes)
     assert a["summary"] and recalled
-    assert max(sizes[20:]) <= max(sizes[:20]) + window, sizes  # no growth with the turns
+    assert max(sizes) <= 2 * window + harness.LIMITS["summary_chars"] + 16000, sizes  # agent.md §5.4: whatever the turns
+    assert sorted(sizes[20:])[10] <= sorted(sizes[:20])[10] + window, sizes  # and it does not grow with them

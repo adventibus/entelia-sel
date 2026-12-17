@@ -79,14 +79,15 @@ class Context(Service[AgentState]):
         s = ctx.state
         if not outstanding(s, For.SUMMARY) and ctx.owns(s.tools.get("model")) and compactable(s):
             gone = s.events[:harness.cut(s)]
-            self.call(ctx, s.tools["model"], harness.summarize_request(s.summary, gone), For.SUMMARY, str(gone[-1]["seq"]))
+            self.call(ctx, s.tools["model"], harness.summarize_request(s.summary, gone, limits(s)["summary_chars"] * 3 // 4),
+                      For.SUMMARY, str(gone[-1]["seq"]))
 
     @staticmethod
     def summarized(s: AgentState, through: int, out: dict) -> None:
-        a, most = harness.answer(out), limits(s)["summary_chars"]
-        if not a.get("end") or P.outcome(out) != "ok":
-            s.compact_failed = turn_seq(s)
+        text, most = harness.summary_of(out), limits(s)["summary_chars"]
+        if text is None:
+            s.compact_failed = turn_seq(s)  # nothing is removed; tried again at the next turn
             return
-        s.summary = a["end"] if len(a["end"]) <= most else a["end"][:most] + " …(summary truncated)"
+        s.summary = text if len(text) <= most else text[:most] + " …(summary truncated)"
         s.events = [e for e in s.events if e["seq"] > through]
         s.summary_through = through

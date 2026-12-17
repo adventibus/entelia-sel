@@ -260,9 +260,10 @@ class Agent(Discovery, Context, Tools, Children, Effects, Service[AgentState], S
             elif overfull(s) and freeing(s):
                 return                      # nothing more can be held until it has
             else:
-                for e in s.events:          # an archive the Workspace refused is tried again
+                for e in s.events:          # an archive the Workspace refused is tried again, and so is a summary
                     if e["arch"] == "failed":
                         e["arch"] = "new"
+                s.compact_failed = -2
                 if not overfull(s):
                     s.turn = Turn(s.inbox.pop(0), s.next_seq)
                     tell(s, "user", text=job.req["text"])

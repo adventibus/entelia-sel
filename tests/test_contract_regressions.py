@@ -554,3 +554,12 @@ def test_rule10_a_request_of_someone_neither_principal_nor_delegated_is_found():
 
 def test_rule10_a_delegation_without_the_principals_request_is_found():
     assert _finds("existing", _ingress(_u({}, _ln()), _u({}, _ln(), delegations=[["bob", ["task"]]])))
+
+
+@pytest.mark.parametrize("stop, whole", [("end", "all of it"), ("max_tokens", None), ("refusal", None), ("tool", None)])
+def test_only_a_whole_answer_is_a_summary(stop, whole):
+    """Seen with a real model: an answer cut off at its length became the conversation's summary."""
+    from entelia_agent import harness
+    from entelia_conformance.agent import summary_text
+    out = {"ok": {"text": "all of it", "calls": [], "stop": stop}}
+    assert summary_text(out) == harness.summary_of(out) == whole

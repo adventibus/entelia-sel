@@ -197,8 +197,9 @@ operations (C9).
   discarded. Each new message first sets failed events back to `new` (they are tried again); while
   the window exceeds twice `context_chars` a message waits for the archives and the summary under
   way; with none, it is refused `context_full`, so nothing more is held until archiving recovers and
-  compaction frees the window. A refused summary →
-  compaction is retried at the next turn.
+  compaction frees the window. A summary that was refused or cut off (`stop` is not `end`)
+  stands for nothing: the events stay, and compaction is retried in the next turn, or at the next message between turns. The Model is told
+  to stay under three quarters of `summary_chars`, or each summary of a summary would grow.
 - **Bounds:** the complete Model request (system instructions, skills index, tool schemas,
   summary, window) is measured before every inference (`harness.fits`): within `request_chars −
   output_chars`, each lowered by the Model's declared `context_tokens` / `output_tokens` (its

@@ -205,7 +205,7 @@ class AgentState(ServiceState):
     summary_through: int = -1
     archived_through: int = -1
     archive_head: str = ""                  # the digest of the latest archived event: this execution's chain
-    compact_failed: int = -2                # the turn in which a summary was refused (tried again at the next)
+    compact_failed: int = -2                # the turn (-1: between turns) in which a summary failed; tried again in the next, or at the next message
 
     # ---- what others do for it
     work: dict[str, Work] = {}

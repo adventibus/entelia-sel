@@ -42,6 +42,12 @@ def model_text(out: Any) -> str | None:
     return r.get("text") if isinstance(r, dict) else None
 
 
+def summary_text(out: Any) -> str | None:
+    """The text of a Model's answer that is whole: one cut off or refused stands for nothing."""
+    r = ok(out)
+    return r.get("text") if isinstance(r, dict) and r.get("stop") == "end" else None
+
+
 class Ends:
     """The texts a turn's end may have; ``None``: a reason of the harness's own, any."""
 
@@ -93,7 +99,7 @@ class AgentContract(Contract):
             self.met["stuttering"] += 1
         else:
             self.met["advancing"] += 1
-        through = [k.get("through") for k, out in answered if k["purpose"] == "ctx.summarize" and model_text(out)]
+        through = [k.get("through") for k, out in answered if k["purpose"] == "ctx.summarize" and summary_text(out)]
         for s, e in e0.items():
             if s not in e1:
                 if not (through and s <= max(through)):
@@ -106,7 +112,7 @@ class AgentContract(Contract):
         if x1.get("summary", "") != x0.get("summary", ""):
             self.met["summary"] += 1
             new = x1["summary"].split(" …(summary truncated)")[0]
-            if not new or not any(k["purpose"] == "ctx.summarize" and (model_text(out) or "").startswith(new) for k, out in answered):
+            if not new or not any(k["purpose"] == "ctx.summarize" and (summary_text(out) or "").startswith(new) for k, out in answered):
                 self.fail("A1/summary", c, "the summary is not an answer read in this commit to a summary request")
         calls = {k["id"]: k for e in [*e0.values(), *e1.values()] if e["kind"] == "assistant" for k in e["calls"]}
         for s in range(n0, n1):

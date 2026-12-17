@@ -347,9 +347,16 @@ def transcript_text(summary: str, events: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
-def summarize_request(summary: str, events: list[dict]) -> dict:
-    return {"op": "infer", "system": SUMMARIZE, "tools": [],
+def summarize_request(summary: str, events: list[dict], chars: int) -> dict:
+    return {"op": "infer", "system": f"{SUMMARIZE} Use at most {chars} characters.", "tools": [],
             "messages": [{"role": "user", "text": transcript_text(summary, events)}]}
+
+
+def summary_of(out: Any) -> str | None:
+    """The summary a Model's answer gives. ``None``: it gives none, or not all of it (refused, cut off, calls)."""
+    r = out.get("ok") if isinstance(out, dict) else None
+    whole = isinstance(r, dict) and r.get("stop") == "end" and not r.get("calls") and isinstance(r.get("text"), str)
+    return r["text"] or None if whole else None
 
 
 # ---- Reasoning ----------------------------------------------------------------------------------------

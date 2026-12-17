@@ -344,7 +344,26 @@ def test_context_is_bounded_archive_before_discard_and_compaction_its_own_commit
     archived = harness.transcript({k: v for k, v in store.items() if "/transcript/" in k}, sim.s.archive_head)
     assert [e["seq"] for e in archived] == list(range(sim.s.next_seq))
     assert harness.window(sim.s) <= 900 + 300
-    assert any(r.get("system") == harness.SUMMARIZE for n, r in sim.sent if n == "model")
+    assert any(r.get("system", "").startswith(harness.SUMMARIZE) for n, r in sim.sent if n == "model")
+
+
+@pytest.mark.parametrize("bad", [P.ok({"stop": "max_tokens", "text": "half of a summ", "calls": []}), P.ok({"stop": "refusal", "text": "", "calls": []}),
+                                 P.ok({"stop": "end", "text": "", "calls": []}), P.refused("backend_error")])
+def test_a_summary_cut_off_or_refused_removes_nothing_and_is_asked_for_again(bad):
+    store: dict = {}
+    sim = make(calling(("sandbox__run", {"argv": ["x" * 40]})), store=store, limits={"context_chars": 900, "keep_chars": 300}, skills="")
+    model = sim.answer["model"]
+    sim.answer["model"] = lambda r: bad if r.get("system", "").startswith(harness.SUMMARIZE) else model(r)
+    sim.settle()
+    for k in range(5):
+        sim.user(k, {"op": "message", "text": f"turn {k} " + "y" * 60})
+        sim.settle()
+    assert sim.s.compact_failed == -1 and sim.s.summary == "" and sim.s.events[0]["seq"] == 0
+    sim.answer["model"] = model
+    for k in (5, 6):  # the first may still be refused: there is no room
+        sim.user(k, {"op": "message", "text": "again"})
+        sim.settle()
+    assert sim.s.summary == "SUMMARY" and sim.replies[-1]["out"] == P.ok({"text": "done"})
 
 
 def test_an_event_whose_archive_is_refused_is_never_discarded_and_messages_are_refused_until_it_recovers():
@@ -426,7 +445,7 @@ def test_the_complete_request_is_bounded_including_tool_schemas_and_the_models_o
     sim.settle()
     assert sim.replies == [{"key": 1, "out": P.ok({"text": "the context is full"})}]
     # compaction was tried first; no reasoning request beyond the budget was sent
-    assert not any(n == "model" and r.get("op") == "infer" and r["system"] != harness.SUMMARIZE for n, r in sim.sent)
+    assert not any(n == "model" and r.get("op") == "infer" and not r["system"].startswith(harness.SUMMARIZE) for n, r in sim.sent)
 
 
 def test_uncertainty_is_kept_by_digest_and_bounded():
