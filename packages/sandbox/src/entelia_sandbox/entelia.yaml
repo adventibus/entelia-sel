@@ -7,7 +7,7 @@ programs:
   - type: std.sandbox
     entrypoint: "entelia_sandbox:Sandbox"
     init: init/std.sandbox.json
-    state: {version: 2, accepts: [1, 2]}  # 2: the effect ledger's identity, and the calls' (external-effects.md)
+    state: {version: 3, accepts: [3, 3]}
     description:
       kind: sandbox
       operations:

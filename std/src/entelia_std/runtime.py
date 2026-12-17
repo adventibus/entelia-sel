@@ -34,6 +34,8 @@ from entelia.codec import decode_typed
 from entelia.errors import EnteliaError
 from entelia.worker import ActivationOver, Backoff, Worker, current
 
+from . import lock
+
 log = logging.getLogger("entelia_std")
 
 _default: dict[str, Any] = {}  # outside any Worker's activation (tools, tests)
@@ -234,6 +236,10 @@ def report_health(worker: str, cfg: dict[str, Any], part: str, trouble: dict | N
 _STARTED = object()
 
 
+class OtherFormat(Exception):
+    """A state this code does not read: its system is not touched."""
+
+
 def activation_live() -> None:
     """Returns if the calling activation still holds its right with enough of its lease left,
     else raises the SDK's ``ActivationOver``: an ended activation starts no invocation (H_NR 3).
@@ -298,7 +304,12 @@ class StdWorker(Worker):
     """An SDK Worker with the standard runtime, through the SDK's lifecycle hooks: its own
     configuration for the activations it runs, exposure of run-time executors before their program
     runs (a failure is the activation's: the right is released with the failure hint), and the
-    per-right invocation cache dropped when the activation ends."""
+    per-right invocation cache dropped when the activation ends.
+
+    **Another format** (docs/operations/formats.md). The first state it is offered that this code does not
+    read, or that says no format, ends its work: it takes no executor any more and commits nothing,
+    says so in its log and health report, and waits to be stopped (a Worker that exited would be
+    started again, and ask again, without end)."""
 
     def __init__(self, engine: str, programs: Sequence[Any], cfg: dict[str, Any] | None = None, **kw: Any) -> None:
         super().__init__(engine, programs, **kw)
@@ -306,12 +317,36 @@ class StdWorker(Worker):
         self._bound: set[str] = set()
         token_file = self.cfg.get("exposure_token_file")
         self._exposure = ExposureClient(engine, Path(token_file).read_text().strip()) if token_file else None
+        self._refused: str | None = None  # why it hosts nothing
+        self._told_to_stop = threading.Event()
+
+    def stop(self) -> None:
+        self._told_to_stop.set()
+        super().stop()
+
+    def run(self) -> None:
+        super().run()
+        if self._refused is not None:
+            self._told_to_stop.wait()
+
+    def _hold_to_format(self, type_: str, state: Any) -> None:
+        if self._refused is not None:
+            raise OtherFormat(self._refused)
+        why = lock.unreadable(type_, state)
+        if why is None:
+            return report_health(self.worker_id, self.cfg, "state_format", None)
+        self._refused = lock.told(why)
+        report_health(self.worker_id, self.cfg, "state_format", {**why, "executor": current().executor, "detail": self._refused})
+        super().stop()
+        raise OtherFormat(self._refused)
 
     def on_activation(self, program: Any, data: Any) -> None:
         _worker_config.set(self.cfg)
         _client.set(self.client)
-        alias_of = getattr(program, "alias_of", None)
         decoded = decode_typed(data)
+        if decoded:
+            self._hold_to_format(*decoded)
+        alias_of = getattr(program, "alias_of", None)
         alias = alias_of(decoded[1]) if alias_of is not None and decoded else None
         if not alias or alias in self._bound or self._exposure is None:
             return
@@ -336,7 +371,7 @@ def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] 
     kw.setdefault("idle_retry_ms", 300)
     kw.setdefault("error_retry_ms", 300)
     if (cfg or {}).get("package_lock"):  # the system's lock (proposals/package-lifecycle.md §1)
-        _hold_to_lock(cfg["package_lock"], programs, float(cfg.get("package_lock_check_s", 2.0)))
+        _hold_to_lock(cfg, programs, kw.get("worker_id") or "worker")
     worker = StdWorker(engine, programs, cfg, token=token, **kw)
     if any(getattr(f, "reserves", False) for p in programs for f in getattr(p, "fragments", ())):  # said at once, not at the first call
         from . import effects
@@ -344,7 +379,7 @@ def serve(engine: str, token: str, programs: Sequence[Any], cfg: dict[str, Any] 
     return worker
 
 
-def _hold_to_lock(path: str, programs: Sequence[Any], every_s: float) -> None:
+def _hold_to_lock(cfg: dict[str, Any], programs: Sequence[Any], worker: str) -> None:
     """A Worker hosts only locked packages: refused at start, and it exits once the lock no longer
     holds its packages (an upgrade moved it). Its executors then go to Workers of the locked
     version, as after any Worker's loss (their states are committed; nothing is lost)."""
@@ -353,16 +388,17 @@ def _hold_to_lock(path: str, programs: Sequence[Any], every_s: float) -> None:
 
     from entelia import packages as pk
 
-    from . import lock as L
+    path, every_s = cfg["package_lock"], float(cfg.get("package_lock_check_s", 2.0))
     types = {getattr(p, "type", None) for p in programs}
     mine = [p for p in pk.installed().values() if p.code and types & set(p.programs)]
 
     def problems() -> list[str]:
         try:
-            return L.hosting_problems(json.loads(Path(path).read_text()), mine)
+            return lock.hosting_problems(json.loads(Path(path).read_text()), mine)
         except (OSError, ValueError) as e:
             return [f"the package lock {path}: {e}"]
     bad = problems()
+    report_health(worker, cfg, "package_lock", {"detail": "; ".join(bad)} if bad else None)
     if bad:
         sys.exit("entelia-worker: not the system's locked packages: " + "; ".join(bad))
 

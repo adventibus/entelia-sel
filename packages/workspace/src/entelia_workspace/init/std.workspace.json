@@ -17,6 +17,7 @@
  "state": {
   "driver": "filesystem",
   "env": null,
+  "format": 3,
   "resource": "",
   "scopes": []
  },

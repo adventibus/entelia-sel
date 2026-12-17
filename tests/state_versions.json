@@ -1,0 +1,47 @@
+{
+ "acme.echo": {
+  "2": "67d4e9bab02b155f4a9689c192ed36a46e2b9355c8d14f9faaf9b4415097b92a"
+ },
+ "std.admin": {
+  "2": "6e8e9a29739cd8877e7c32b7bb739751bd51213271f02eece74534f0d548dfce"
+ },
+ "std.agent": {
+  "3": "c7476484ff4b0f49c8f019b8026648c0a6271b19759a2f323374c66d91cd629b"
+ },
+ "std.auth": {
+  "3": "4744e330bd279217a5cf5a4b236a7dc30bc36e27e50909abc0a85efd91b1c369"
+ },
+ "std.configurator": {
+  "3": "5685fa997650a8735a9286a1868e8436062e1680564a4b5d5c1a4809b57b46c6"
+ },
+ "std.mcp": {
+  "3": "e2628691629998999a5fc5cbbaa70070f02b01181ab7e5592d0f59e384b23596"
+ },
+ "std.model": {
+  "2": "d7ef45c50450271d7fedc334640c32ff26f754faa9d347c501bb37138b723220"
+ },
+ "std.provider": {
+  "2": "73b655dd863840cb85f8e91dda742bf7e0810b345b1993dd28d29ed44ee2f4b9"
+ },
+ "std.registry": {
+  "2": "43a1b95aefd182ef721b1064f6d3ca693c1dafeaec36cdfba12a70a1b41ad7e9"
+ },
+ "std.sandbox": {
+  "3": "9f47a07575f76f4995172c92be68faebc59ee02893d8a625eec411888871e6d7"
+ },
+ "std.session": {
+  "3": "852425f68886a2a953a0b72f32221635ec2817cb3eee65873ad4aa0b7f5306cc"
+ },
+ "std.sessions": {
+  "2": "1e907bdf49614ca46929137312cfe4261c994df338df7a6edc2d3c8e0a35bfec"
+ },
+ "std.ui": {
+  "2": "05459624065cb6f03c2fbff177cf44a1fb2a3eeeb14e0e227c41ef46cdd2e15b"
+ },
+ "std.workspace": {
+  "3": "75f650f8485646946966ff7dc2867b492a33d863a3cb6854853a11aba3ce5882"
+ },
+ "effect ledger": {
+  "1": "5e14154756c3989c5b1bbc300c691e35e319edbdc124b181b1e959834dc3d742"
+ }
+}

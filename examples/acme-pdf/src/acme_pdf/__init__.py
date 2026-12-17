@@ -23,9 +23,13 @@ MAX_BYTES = 20 * 1024 * 1024
 PDFIUM = threading.Lock()  # one PDFium call at a time in this process
 
 
+class PdfState(ToolState):
+    format: int = 2
+
+
 class Pdf(ToolService):
     type = "acme.pdf"
-    State = ToolState
+    State = PdfState
     EFFECT = "read"
     OPS = {"text": "invoke"}
 

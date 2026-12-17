@@ -62,6 +62,9 @@ CREATE TABLE attempts (call_id TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT
 """
 
 
+FORMAT = 1  # of the ledger, said in its own record; raised with every change of what it keeps. No other is read
+
+
 class Unusable(runtime.NotHere):
     """Nothing may be invoked: ``why`` is ``ledger_unavailable``, ``ledger_incomplete`` or ``fenced``."""
 
@@ -244,6 +247,18 @@ def chain_problem(db: sqlite3.Connection, after: tuple | None = None) -> tuple[s
     return (None, head) if head else ("its chain is empty", (0, ""))
 
 
+def other_format(db: sqlite3.Connection) -> str | None:
+    """Why this code does not read the ledger; None if it does, or if nothing in it can be read
+    (``problem`` says what is wrong then)."""
+    try:
+        found = json.loads(db.execute("SELECT doc FROM meta").fetchone()[0]).get("format")
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        return None
+    if found == FORMAT:
+        return None
+    return f"it is of {'no recorded format' if found is None else f'format {found}'}, this code reads {FORMAT}; it is not changed"
+
+
 def problem(db: sqlite3.Connection) -> str | None:
     """Verifies the whole ledger: the file, the chain, and that the rows are the ones it records."""
     try:
@@ -307,6 +322,9 @@ class Ledger:
 
     def _verified(self, db: sqlite3.Connection) -> tuple:
         """The head, once this file is this system's, sound, and complete (inside a transaction)."""
+        why = other_format(db)
+        if why:
+            raise Unusable("ledger_unavailable", why)
         kept = self._seen and db.execute("SELECT hash FROM log WHERE seq = ?", (self._seen[0],)).fetchone()
         if kept and kept[0] == self._seen[1]:
             bad, head = chain_problem(db, self._seen)

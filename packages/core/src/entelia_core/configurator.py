@@ -40,7 +40,7 @@ as ``blocked``. A sent step that is never answered keeps the run open: ``status`
 **The system's namespace** (proposals/external-effects.md X1): ``run`` carries ``namespace``, a random
 id made at bootstrap. It is committed here once and never changed; every Worker's configuration
 names it (``system_namespace``), and it is part of the identity of every external call.
-``namespace`` (read) answers it, and sets it in a system bootstrapped before there was one.
+``namespace`` (read) answers it.
 
 **The package lock** (proposals/package-lifecycle.md §1, package-switch.md C2–C5;
 ``entelia_std.lock``). ``run`` may carry ``lock``: one entry per package, ``{name, version, digest,
@@ -94,6 +94,7 @@ from entelia_std.fragments import Answers, Caller, Invalid, Server
 
 class ConfiguratorState(StdState):
     omit_defaults = (*StdState.omit_defaults, "namespace")
+    format: int = 3
     phase: str = "idle"  # idle, running, failing (draining sent steps), done, failed
     plan: list = []
     steps: dict = {}  # id → {"st": waiting | sent | done | failed, "out": answer}
@@ -369,11 +370,7 @@ class Configurator(Standard):
 
     @handle(P.Call, when=is_op("namespace"))
     def name_system(self, c: Any, m: P.Call) -> None:
-        """Answers the namespace. A system bootstrapped without one is given ``set``, once."""
-        s, new = c.state, m.req.get("set")
-        if not s.namespace and isinstance(new, str) and new:
-            s.namespace = new
-        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"namespace": s.namespace}))
+        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"namespace": c.state.namespace}))
 
     @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in LOCK_OPS))
     def change_lock(self, c: Any, m: P.Call) -> None:

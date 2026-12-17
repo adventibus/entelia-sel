@@ -39,6 +39,7 @@
   "closing": null,
   "driver": "bwrap",
   "env": null,
+  "format": 3,
   "spawn": null,
   "ws": null
  },

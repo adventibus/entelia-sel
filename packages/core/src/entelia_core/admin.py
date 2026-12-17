@@ -30,6 +30,7 @@ from entelia_std.fragments import Caller, Invalid, Server
 
 
 class AdminState(StdState):
+    format: int = 2
     ends: dict[str, Endpoint] = {}  # the ends it calls through, by name
     pending: dict = {}  # key → {status, to, req, give} or {status, deliver, to, registry}
     results: dict = {}  # key → out

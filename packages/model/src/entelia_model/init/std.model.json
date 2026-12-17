@@ -103,6 +103,7 @@
  },
  "state": {
   "env": null,
+  "format": 2,
   "model": "echo",
   "options": {},
   "target": {

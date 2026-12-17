@@ -47,6 +47,7 @@ PURPOSES = ("lookup", "env.model", "disc.list", "disc.mcp", "disc.skills", "disc
 class AgentState(StdState):
     omit_defaults = (*INTERNAL, *AGENT_INTERNAL)
 
+    format: int = 3
     # initialization parameters
     model_source: dict = {"mode": "service", "name": "model"}
     tools: dict[str, Endpoint] = {}  # by service name: given at creation, then looked up or provisioned

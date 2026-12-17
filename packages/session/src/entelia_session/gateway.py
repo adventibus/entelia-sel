@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -32,7 +33,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 import httpx
-from entelia_std import authz, bounds, decimals, effects
+from entelia_std import authz, bounds, decimals, effects, lock
 from entelia_std import protocol as P
 from entelia_std.protocol import state_of
 
@@ -65,6 +66,18 @@ def request_view(x: dict, seq: str, principal: str) -> dict:
             **({"result": r["out"]} if r["status"] == "done" and (may or r["by"] == principal) else {}),
             **({"own": True} if r.get("own") else {}),
             **({"observation": seen} if seen is not None else {})}
+
+
+log = logging.getLogger("entelia_session")
+
+
+class OtherFormat(Exception):
+    """The system's states are of a format this code does not read (docs/operations/formats.md): nothing is
+    answered from them, and nothing is submitted."""
+
+    def __init__(self, why: dict) -> None:
+        super().__init__(lock.told(why))
+        self.why = why
 
 
 class Gateway:
@@ -141,6 +154,9 @@ class Gateway:
             return None
         body = r.json()
         decoded = state_of(body["data"])
+        why = lock.unreadable(*decoded) if decoded else None
+        if why:
+            raise OtherFormat(why)
         if decoded and alias != "sessions" and isinstance(decoded[1], dict):  # R9 counts the state as it is committed
             decoded[1][HELD] = sum(len(base64.b64decode(m["msg"])) * m["count"] for m in body["data"])
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
@@ -181,6 +197,7 @@ class Gateway:
     def create_session(self, principal: str) -> tuple[int, dict]:
         if not self.policy.allow(principal, "createSession"):  # the Provider refuses it regardless
             return 403, {"error": "forbidden"}
+        self.data("sessions")  # of a format this code reads, or nothing is submitted
         sid = secrets.token_hex(8)
         assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
@@ -655,6 +672,9 @@ class Gateway:
                         status, out = gateway.route(method, self.path, bearer, body)
                     except httpx.HTTPError as e:
                         status, out = 502, {"error": str(e)}
+                    except OtherFormat as e:
+                        log.error("refused: %s", e)
+                        status, out = 503, {"error": "state_format", **e.why}
                 raw = decimals.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -669,15 +689,12 @@ class Gateway:
                     start, wait = int(q.get("from", ["0"])[0]), min(float(q.get("wait", ["0"])[0]), 30.0)
                 except ValueError:
                     start, wait = -1, 0.0
-                events = gateway.stream_events(principal, sid, start, wait) if principal and start >= 0 else None
+                try:
+                    events = gateway.stream_events(principal, sid, start, wait) if principal and start >= 0 else None
+                except OtherFormat as e:
+                    return self._reply(503, {"error": "state_format", **e.why})
                 if events is None:
-                    raw = json.dumps({"error": "not_found"}).encode()
-                    self.send_response(404)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
+                    return self._reply(404, {"error": "not_found"})
                 raw = "".join(f"id: {e['id']}\ndata: {decimals.dumps(e)}\n\n" for e in events).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -704,7 +721,6 @@ def main(argv: list[str] | None = None) -> None:
     """``python -m entelia_session.gateway <config.json> [host:port]``: the gateway as a process (the
     reference deployment); it grants itself the ``sessions`` alias and serves until stopped."""
     import argparse
-    import logging
     a = argparse.ArgumentParser(prog="entelia-gateway", description=main.__doc__)
     a.add_argument("config", type=Path)
     a.add_argument("listen", nargs="?", default="127.0.0.1:8090")
@@ -714,7 +730,7 @@ def main(argv: list[str] | None = None) -> None:
     gw.alias_token("sessions")
     host, _, port = args.listen.rpartition(":")
     http = gw.server(host or "127.0.0.1", int(port))
-    logging.getLogger("entelia_session").info("gateway on http://%s:%s", *http.server_address[:2])
+    log.info("gateway on http://%s:%s", *http.server_address[:2])
     http.serve_forever()
 
 

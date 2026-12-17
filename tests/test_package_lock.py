@@ -39,6 +39,10 @@ def version_2(tmp: Path, artifacts: Path, change) -> tuple[Path, dict]:
     manifest["metadata"]["version"] = "0.2.0"
     change(manifest)
     mf.write_text(yaml.safe_dump(manifest))
+    n = manifest["programs"][0]["state"]["version"]  # the states its code writes say the version it declares
+    code, init = project / "src" / "acme_pdf" / "__init__.py", project / "src" / "acme_pdf" / "init" / "acme.pdf.json"
+    code.write_text(code.read_text().replace("format: int = 2", f"format: int = {n}"))
+    init.write_text(init.read_text().replace('"format": 2', f'"format": {n}'))
     out = tmp / "artifacts-2"
     (out / "wheels").mkdir(parents=True)
     for w in (artifacts / "wheels").glob("entelia*.whl"):
@@ -90,9 +94,9 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     assert d.admin("x2", lookup, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "in_plan"}
     assert d.admin("a1", lookup, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf", "policy": 2}}
 
-    # compatible: a new operation, states of version 1 still read (accepts [1, 2])
+    # compatible: a new operation, states of version 2 still read (accepts [2, 3])
     def widen(m):
-        m["programs"][0]["state"] = {"version": 2, "accepts": [1, 2]}
+        m["programs"][0]["state"] = {"version": 3, "accepts": [2, 3]}
         m["programs"][0]["description"]["operations"]["pages"] = {
             "description": "The number of pages of a PDF document.",
             "input_schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "string"}}}}
@@ -100,7 +104,7 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     got = upgrade(d, "u2", manifest, out2)
     assert got == {"ok": {"upgraded": "acme/pdf", "version": "0.2.0"}}, got
     lock = d.export_lock()
-    assert lock["acme/pdf"]["version"] == "0.2.0" and lock["acme/pdf"]["types"] == {"acme.pdf": 2}
+    assert lock["acme/pdf"]["version"] == "0.2.0" and lock["acme/pdf"]["types"] == {"acme.pdf": 3}
     old = d.workers["acme-pdf-1"]
     until(lambda: old.poll() is not None, 30, "the 0.1.0 Worker leaves")  # its package left the lock
     assert old.returncode == 3
@@ -132,7 +136,7 @@ def test_withdraw_allow_and_uninstall_are_separate_decisions():
     upgrade keeps a withdrawal; allow undoes it. Nothing is ever deleted: the entry moves to
     ``uninstalled``."""
     from entelia_core.configurator import ConfiguratorState, lock_change
-    entry = {"name": "acme/pdf", "version": "0.1.0", "digest": "d", "types": {"acme.pdf": 1}, "ops": {}}
+    entry = {"name": "acme/pdf", "version": "0.1.0", "digest": "d", "types": {"acme.pdf": 2}, "ops": {}}
     s = ConfiguratorState(lock={"acme/pdf": entry}, plan=[])
     gone = {"op": "uninstall", "package": "acme/pdf", "disabled": ["pkg-acme-pdf-0.1.0-d-x"]}
     assert lock_change(s, gone) == {"refused": "not_withdrawn"}

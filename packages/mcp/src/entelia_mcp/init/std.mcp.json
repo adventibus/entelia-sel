@@ -20,6 +20,7 @@
  "state": {
   "effect": "nonrepeatable",
   "env": null,
+  "format": 3,
   "resource": "mcp",
   "server": ""
  },

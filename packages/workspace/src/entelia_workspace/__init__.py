@@ -20,6 +20,7 @@ from .backend import OutOfScope, StorageBackend, Unavailable
 
 
 class WorkspaceState(ToolState):
+    format: int = 3
     resource: str = ""  # the storage's identity, the same for every Worker serving it (targets)
     driver: str = "filesystem"  # which backend: "filesystem", "s3", or a Worker's own (targets)
     scopes: list[list] = []  # [end, prefix, mode]

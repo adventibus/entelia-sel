@@ -152,19 +152,6 @@ def test_nothing_secret_reaches_the_ledger(server, served, ledger):
     assert ws.retain_results is False and Auth().retain_results is False
 
 
-def test_a_state_written_before_the_ledger_is_served(served, effect_ledger, ledger, monkeypatch):
-    """State version 1: no ``ledger_id``, an open intent without its commit or ``call_id``. The intent
-    is of an earlier right: ``uncertain``, with a ``call_id`` to resolve it by."""
-    ran = []
-    monkeypatch.setattr(Sandbox, "invoke", lambda self, s, job: ran.append(1) or P.ok())
-    sb, req = Sandbox(), {"op": "run", "argv": ["true"]}
-    old = {"ws": Endpoint(Init(1), "+"), "runtime": {"id": "sbx-1", "status": "bound"},
-           "record": [{"via": A.to_json(), "key": 1, "req": req, "st": "intent", "out": None, "x": 3}]}
-    s = sb.state_of(sb.typed_state(SandboxState(**old)))
-    s, [out] = served(sb, s, right=9)
-    assert ran == [] and P.uncertain_call(out) == s.record[0]["call_id"] == next(iter(ledger.rows()))["call_id"]
-
-
 def test_what_each_tool_declares():
     """No guarantee that a backend does not give: no existing Tool has a deadline, a deduplication
     window or an authoritative check by itself; the MCP server's are the operator's to state."""

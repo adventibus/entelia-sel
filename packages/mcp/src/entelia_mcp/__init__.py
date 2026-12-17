@@ -60,6 +60,7 @@ def listing(tools: list[dict]) -> dict:
 
 
 class McpState(ToolState):
+    format: int = 3
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"
     # The server's effect class (SEL4), fixed at initialization: nonrepeatable unless the definition

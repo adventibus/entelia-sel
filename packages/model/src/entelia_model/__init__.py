@@ -40,6 +40,7 @@ def poster(stream: Any) -> Any:
 
 
 class ModelState(ToolState):
+    format: int = 2
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
     options: dict = {}  # maxTokens, temperature (a backend without one refuses it)

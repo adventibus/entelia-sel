@@ -6,6 +6,7 @@
   "ends": {},
   "env": null,
   "failed": null,
+  "format": 3,
   "generation": 0,
   "lock": {},
   "phase": "idle",

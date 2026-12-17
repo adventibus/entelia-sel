@@ -304,13 +304,13 @@ def store_with(tmp: Path, *wheels: Path) -> Path:
 
 
 def acme_v2(tmp: Path) -> tuple[Path, Path, dict, str]:
-    """acme-pdf 0.2.0, compatible (a new operation, version-1 states read): its artifacts, wheel,
+    """acme-pdf 0.2.0, compatible (a new operation, version-2 states read): its artifacts, wheel,
     manifest and digest."""
     from entelia_packages import wheel_manifest
     from test_package_lock import version_2
 
     def widen(m):
-        m["programs"][0]["state"] = {"version": 2, "accepts": [1, 2]}
+        m["programs"][0]["state"] = {"version": 3, "accepts": [2, 3]}
         m["programs"][0]["description"]["operations"]["pages"] = {
             "description": "The number of pages of a PDF document.",
             "input_schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "string"}}}}

@@ -8,7 +8,7 @@ its own graph: its handlers and transitions, its keyed machines, and the fragmen
 
 **Initialization** (worker-package.md §5): a standard type's initialization parameters are its
 state's fields except the internal ones (``ctr``, ``calls``, ``work``, ``member``, ``answers``,
-``strays``; ``env`` only
+``strays``) and ``format``; ``env`` only
 for a program with ``uses_env``), each with the schema its codec gives (``env``: exactly the
 RegistryRef forms). Its initial state is the default state with the given fields. For a type with
 no initial predicate beyond ``Std``'s, every state so built from schema-valid parameters is
@@ -50,6 +50,12 @@ class StdState(State):
     package's descriptor (production.md A4)."""
 
     omit_defaults = INTERNAL
+
+    # The format of this state: which version of the type's state it is (its manifest's ``state:
+    # {version, accepts}``). Every state says it, always, so that code of another version refuses the
+    # system before it does anything (``lock.unreadable``). Each type sets its own, and raises it
+    # with every change of its state, or of what a map in it holds (docs/operations/formats.md).
+    format: int = 1
 
     env: dict | None = None  # RegistryRef: None (Self), {"endpoint": d} or {"pending": h}
     ctr: int = 0  # the next call key
@@ -112,7 +118,7 @@ class Standard(Program[StdState]):
 
     @classmethod
     def init_fields(cls) -> set[str]:
-        fields = set(cls.State.field_schemas()) - set(INTERNAL) - set(cls.State.omit_defaults)
+        fields = set(cls.State.field_schemas()) - {"format"} - set(INTERNAL) - set(cls.State.omit_defaults)
         return fields if cls.INIT is None else set(cls.INIT) & fields
 
     @classmethod
@@ -198,7 +204,7 @@ def init_info(type_: str) -> dict:
     if d is not None:
         return {"params": sorted(d["params"]), "public": d.get("public", {}), "env": "env" in d["params"]}
     cls = packages.program(type_)  # programmatic: its code must be installed here
-    params = set(cls.State.field_schemas()) - set(INTERNAL) - set(cls.State.omit_defaults) \
+    params = set(cls.State.field_schemas()) - {"format"} - set(INTERNAL) - set(cls.State.omit_defaults) \
         if getattr(cls, "INIT", None) is None \
         else set(cls.INIT) | ({"env"} if getattr(cls, "uses_env", False) else set())
     return {"params": sorted(params), "public": dict(getattr(cls, "PARAMS", {})),

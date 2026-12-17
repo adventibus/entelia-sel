@@ -1,0 +1,60 @@
+# Formats: which systems this code runs
+
+A system's data is its committed states (in the Engine's store), its effect ledger and its files. SEL
+converts none of it. Code runs a system whose format it reads, and refuses any other without touching it.
+
+## 1. The first supported format
+
+Each committed state says its own version in the field `format`. A package's manifest says which one its code
+writes and which ones it reads, `state: {version, accepts}`. The first supported versions are:
+
+| Version | Types |
+|---|---|
+| 3 | `std.session`, `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace` |
+| 2 | `std.sessions`, `std.registry`, `std.provider`, `std.admin`, `std.ui`, `std.model` |
+
+Each reads that version only. The effect ledger says its format in its own record; the first is 1. States and ledgers made
+before say no format. They are of development builds, and no later code reads them.
+
+## 2. What a refusal looks like
+
+| Who | When | What it does |
+|---|---|---|
+| a Worker with `package_lock` | at its start, before it asks the Engine for anything: the lock's versions are not among those it reads | exits; the reason is in its log and, as `package_lock`, in its health report |
+| a Worker without it | at the first state it is offered that says another version, or none | hosts nothing from then on and commits nothing; `state_format` in its health report and its log; the process stays until it is stopped |
+| the gateway | at each request that reads or would write the system | `503 {"error": "state_format", "type", "found", "accepts"}`; nothing is submitted |
+| the Configurator | `upgrade` and `prepare` to a package that does not read the locked versions | `refused("incompatible: type …: state version N not accepted …")`; the lock stays |
+| a Tool, and `entelia-effects`, at the ledger | at each use of a ledger of another format | `ledger_unavailable`: `it is of format N, this code reads 1; it is not changed` |
+| `entelia-packages` | a command that asks the Configurator | stops with the reason; nothing is sent |
+| `entelia-effects` | a command that reads the system's states | `… its states are of no recorded format …`; no ledger is made |
+
+In the log and in `<health_dir>/<worker>.json`:
+
+```json
+{"worker": "control", "ok": false, "state_format": {"type": "std.admin", "found": null, "accepts": [2, 2],
+ "executor": "gen:0", "detail": "std.admin: its states are of no recorded format, this code reads 2; the data is unchanged (docs/operations/formats.md)"}}
+```
+
+`found: null` means that the state says no format. A Worker that is offered no executor reports nothing: a system
+that waits offers only the executors users reach. Nothing is lost by a refusal: the journal, the states, the files and the
+ledger are what they were. The Engine only counts the right it offered.
+
+**Without a lock** a Worker knows what it is offered, not the whole system. If a later release changes some types only, a
+Worker without `package_lock` can serve the others before it meets one it does not read. A state is never
+read by code that does not accept its version. Give the Workers the lock to have every package
+checked before any work.
+
+## 3. What an operator can do
+
+- **Keep the system** with the build that made it: start that build again on the same store. It goes on where it was.
+- **Start a new system** with this build: another store, another namespace, another effect ledger, another
+  `sandbox_root` and another `vault_dir`. Files of the Workspace are not of any SEL format and can be used again.
+
+Do not edit a state, a manifest, a lock or a ledger to get past a refusal.
+
+## 4. Changing a state
+
+Who changes a state class, or what a map in one of its fields holds, raises `format` in the class and `state` in the
+manifest, runs `scripts/descriptors.py`, and adds the new digest to `tests/state_versions.json`.
+`tests/test_state_formats.py` fails when a class changes and its version does not. It cannot see a change inside an untyped
+map. `accepts` names an earlier version only if the code really reads it and a test shows it on a system made by that version.

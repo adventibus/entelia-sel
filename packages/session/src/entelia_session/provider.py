@@ -94,6 +94,7 @@ def services_error(services: Any, grants: dict) -> str | None:
 
 
 class SessionsState(StdState):
+    format: int = 2
     grants: dict[str, Endpoint] = {}  # the ends the definition gives it, by name
     services: list = []  # [{name, kind, grant?, call?, bind?, type?}], see the module
     descriptions: dict = {}  # Δ_SP: a description per service name

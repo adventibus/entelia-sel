@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import decimals, effects, process
+from . import decimals, effects, lock, process
 from .effects import Ledger, _Txn, chain_head, connect, head_path, now_ms, read_head, row_digest, write_head
 from .jcs import jcs, sha256
 from .protocol import state_of
@@ -75,12 +75,16 @@ class Engine:
 
 def tools_of(snapshot: dict) -> dict[str, dict]:
     """Every executor with a Tool record in a snapshot: its state, by executor. Others keep something
-    else under that name (a provider: what it made, as pairs)."""
+    else under that name (a provider: what it made, as pairs). Refused if the system's states are
+    of a format this code does not read: nothing is decided from them."""
     out = {}
     for name, e in snapshot["executors"].items():
         s = state_of(e["data"])
         if s is None or not isinstance(s[1], dict):
             continue
+        why = lock.unreadable(*s)
+        if why:
+            raise Refused(lock.told(why))
         record = s[1].get("record")
         if s[1].get("ledger_id") or isinstance(record, list) and record and all(
                 isinstance(r, dict) and {"via", "key", "st"} <= set(r) for r in record):
@@ -89,11 +93,10 @@ def tools_of(snapshot: dict) -> dict[str, dict]:
 
 
 def open_intents(tools: dict[str, dict]) -> list[tuple[str, dict]]:
-    """Intents of external effects not yet settled: those with a ``call_id``, or, from before there
-    was a ledger, with the right ``x`` they were committed under. The intent of a ``local`` operation
-    (a question to a person, a binding) has neither: it invokes nothing."""
+    """Intents of external effects not yet settled: those with a ``call_id``. The intent of a ``local``
+    operation (a question to a person, a binding) has none: it invokes nothing."""
     return [(name, e) for name, s in tools.items() for e in s.get("record", [])
-            if e["st"] == "intent" and (e.get("call_id") or e.get("x") is not None)]
+            if e["st"] == "intent" and e.get("call_id")]
 
 
 def namespace_of(snapshot: dict) -> str:
@@ -116,7 +119,7 @@ def now_of(engine: Engine) -> dict:
 def _empty(path: Path, ledger_id: str, ns: str) -> None:
     db = sqlite3.connect(path, isolation_level=None)
     db.executescript(effects.SCHEMA)
-    meta = {"ledger_id": ledger_id, "ns": ns, "created_at": now_ms(), "fence": None, "ranges": [], "gaps": [], "decisions": []}
+    meta = {"format": effects.FORMAT, "ledger_id": ledger_id, "ns": ns, "created_at": now_ms(), "fence": None, "ranges": [], "gaps": [], "decisions": []}
     db.execute("BEGIN")
     db.execute("INSERT INTO meta VALUES (1, ?)", (jcs(meta),))
     _Txn(db, (0, "")).append("created", "", sha256(meta))
@@ -145,16 +148,14 @@ def create(path: Path, ns: str) -> dict:
 
 def init(path: Path, ns: str | None, snapshot: dict) -> dict:
     """``create`` for the system ``ns`` (by default the namespace its Configurator committed), unless
-    something could be missing from an empty ledger. Intents from before the system had a ledger
-    (no ``call_id``) were in none: their right has ended with their Worker, so they become
-    ``uncertain`` and are never invoked (H_NR)."""
+    something could be missing from an empty ledger."""
     committed, tools = namespace_of(snapshot), tools_of(snapshot)
     if ns and committed and ns != committed:
         raise Refused(f"this system's namespace is {committed}")
     ns = ns or committed
     if not ns:
         raise Refused("the system has no namespace yet: give --namespace")
-    lost = [e for _, e in open_intents(tools) if e.get("call_id")]
+    lost = open_intents(tools)
     if lost:
         raise Refused(f"{len(lost)} intents are open: what became of them is in the ledger that is "
                       "missing. Use recover")
@@ -358,7 +359,7 @@ def recover(path: Path, source: Path | None, engine: Engine, by: str, reason: st
     range_ = None
     if source is not None:
         db = connect(source)
-        why = effects.problem(db)
+        why = effects.other_format(db) or effects.problem(db)
         if why:
             raise Refused(f"{source} cannot be used: {why}")
         meta, head = json.loads(db.execute("SELECT doc FROM meta").fetchone()[0]), chain_head(db)
@@ -392,7 +393,7 @@ def recover(path: Path, source: Path | None, engine: Engine, by: str, reason: st
     t.put_meta(seq=max(last, t.head[0]) + 1, kind="recovered")
     blocked = []
     for name, e in open_intents(tools):
-        call_id = e.get("call_id") or sha256(["open intent", name, e["via"], e["key"]])
+        call_id = e["call_id"]
         if t.row(call_id) is None:
             t.put("reserve", _blocked(call_id, name, e, t.meta["ns"]))
         blocked.append(call_id)

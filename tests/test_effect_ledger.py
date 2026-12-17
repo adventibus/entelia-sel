@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from entelia_core.configurator import ConfiguratorState
 from entelia_std import effects, effects_admin, process, runtime
 from entelia_std.effects import Ledger, NeverAgain, Unusable
 from entelia_std.jcs import jcs, sha256
@@ -297,22 +298,8 @@ def tool_at(ledger_id: str, seq: int, record=(), low=(), ns="") -> dict:
     """A snapshot with one Tool (``local``) holding ``END``."""
     return {"executors": {"local": {"data": typed("test.tool", {"record": list(record), "low": list(low),
                                                                 "ledger_id": ledger_id, "ledger_seq": seq})},
-                          "conf": {"data": typed("std.configurator", {"namespace": ns})}},
+                          "conf": {"data": typed("std.configurator", {"format": ConfiguratorState().format, "namespace": ns})}},
             "channels": {"init:1": {"+": {"owner": "local"}, "-": {"owner": "x"}}}}
-
-
-def test_a_system_built_before_there_was_a_ledger_is_given_its_namespace_once():
-    from entelia.program import translate
-    from entelia.wire import Endpoint, Init, Payload, View
-    from entelia_core.configurator import Configurator, ConfiguratorState
-    from entelia_std import protocol as P
-    conf, a, s, outs = Configurator(), Endpoint(Init(0), "+"), ConfiguratorState(phase="done"), []
-    for k, req in enumerate(({}, {"set": "ns-1"}, {"set": "ns-2"}, {}), 1):
-        chan = P.Call(k, {"op": "namespace", **req}).payload()
-        while (c := translate(conf, View(conf.typed_state(s), {a: chan}), x=1, n=1, trace=True)).kind == "step":
-            s, chan = c.states[-1], Payload([])
-            outs += [P.Reply.from_bytes(m).out for st in c.steps if type(st).__name__ == "Write" for m, _ in st.value.items()]
-    assert [o["ok"]["namespace"] for o in outs] == ["", "ns-1", "ns-1", "ns-1"]
 
 
 def test_a_new_ledger_only_where_nothing_can_be_missing(effect_ledger, tmp_path):
@@ -322,8 +309,7 @@ def test_a_new_ledger_only_where_nothing_can_be_missing(effect_ledger, tmp_path)
         with pytest.raises(effects_admin.Refused):
             effects_admin.init(path, None, snap)
         assert not path.exists()
-    before = {**job(1), "st": "intent", "out": None, "x": 1}  # a run cut off in a system that had no ledger yet
-    assert effects_admin.init(path, None, tool_at("", 0, [before], ns=ns))["namespace"] == ns
+    assert effects_admin.init(path, None, tool_at("", 0, ns=ns))["namespace"] == ns
     with pytest.raises(effects_admin.Refused):  # never over another
         effects_admin.init(path, None, tool_at("", 0, ns=ns))
 

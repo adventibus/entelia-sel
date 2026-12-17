@@ -16,6 +16,7 @@ from entelia_std.tool import ToolService, ToolState, first
 
 
 class AuthState(ToolState):
+    format: int = 3
     # The trust domain (M2-E): its issuer, policy and credential store, as the Worker's
     # configuration names them (``trust_domains``); "" is the Worker's own. Fixed at initialization.
     domain: str = ""

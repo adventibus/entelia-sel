@@ -354,8 +354,7 @@ def listed(names: list[str]) -> list[str]:
 
 
 def _load(manifest: Path) -> dict[str, str]:
-    """The manifest, without what an earlier version had copied of ``.entelia``."""
-    return {rel: d for rel, d in json.loads(manifest.read_text()).items() if not private(rel)} if manifest.exists() else {}
+    return json.loads(manifest.read_text()) if manifest.exists() else {}
 
 
 def _save(manifest: Path, m: dict[str, str]) -> None:

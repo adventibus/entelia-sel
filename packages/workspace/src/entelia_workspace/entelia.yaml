@@ -7,7 +7,7 @@ programs:
   - type: std.workspace
     entrypoint: "entelia_workspace:Workspace"
     init: init/std.workspace.json
-    state: {version: 2, accepts: [1, 2]}  # 2: the effect ledger's identity, and the calls' (external-effects.md)
+    state: {version: 3, accepts: [3, 3]}
     description:  # what a caller sees (SEL8): grants nothing; the service checks scope and input
       kind: workspace
       operations:

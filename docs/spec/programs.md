@@ -76,7 +76,9 @@ is deployment configuration; nothing in the programs depends on it.
 A standard program is a `Std`: a program declared with the SDK's Program API
 (`entelia.declarative`, `sdk.md` §7) whose state class extends `StdState`. Its fixed fields: `env`
 (RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
-counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`.
+counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`, and `format`, the
+version of the type's state, which every state says. Code that does not read it refuses the system
+([`../operations/formats.md`](../operations/formats.md)).
 `Std` declares the intake handlers (calls, replies, `env`, and one that reads and drops any other
 message) and the transitions that send the member notice and take the head of `work`. A subclass
 gives `accept(ctx, req)` ($\operatorname{Acc}$: `None` or a refusal reason), `serve(tx, job)` (one
@@ -341,7 +343,7 @@ host. Exactly-once execution and external rollback are not claimed.
 - **Reservation.** One durable write transaction checks the fence and inserts; the invocation starts only
   after it. A `nonrepeatable` call has at most one attempt, ever. A restored state that comes to a
   call already reserved answers it `uncertain`.
-- **Fail closed.** With no ledger configured, or one that is missing, foreign, damaged, older than what the
+- **Fail closed.** With no ledger configured, or one that is missing, foreign, damaged, of another format, older than what the
   Tool committed (`ledger_id`, `ledger_seq`) or not ending where its head file `<ledger>.head` says, nothing is
   invoked or answered and an intent stays open. The Worker's health report says `ledger_unavailable`,
   `ledger_incomplete` or `fenced`. No ledger is ever made or repaired by a Worker.
@@ -383,7 +385,7 @@ host. Exactly-once execution and external rollback are not claimed.
 |---|---|
 | `effect_ledger` | the ledger file's absolute path: the same file for every Worker of the pool, on a local file system |
 | `system_namespace` | the system's namespace, as given to `bootstrap(plan, lock, namespace)` |
-| `health_dir` | optional: each Worker writes `<worker>.json` there (a `/` of its name as `_`), `{worker, ok, effects: null \| {why, detail}}` |
+| `health_dir` | optional: each Worker writes `<worker>.json` there (a `/` of its name as `_`), `{worker, ok, effects, state_format, package_lock}`, each absent, `null`, or what is wrong ([`../operations/formats.md`](../operations/formats.md)) |
 
 The gateway takes the same first two, optionally: with them it can tell a user the effects a
 restore abandoned. The operator's side is [`../operations/restore.md`](../operations/restore.md).

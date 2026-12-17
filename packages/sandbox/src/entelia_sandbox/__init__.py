@@ -42,6 +42,7 @@ def resolve(driver: str) -> SandboxBackend:
 
 
 class SandboxState(ToolState):
+    format: int = 3
     ws: Endpoint | None = None  # the Workspace end it runs over, bound once by its provisioner
     driver: str = "bwrap"  # the runtime the executor selects (process, bwrap, container, a Worker's own)
     runtime: dict | None = None  # {id, status}: committed at bind, before any external effect

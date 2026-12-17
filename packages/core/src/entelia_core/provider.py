@@ -79,6 +79,7 @@ PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of t
 
 
 class ProviderState(StdState):
+    format: int = 2
     admin: Endpoint | None = None  # the administrative end (C3): withdraw, allow and policy only through it
     withdrawn: list[str] = []  # types refused at intake (committed: never read from a file)
     policy_version: int = 0  # the version of ``withdrawn``

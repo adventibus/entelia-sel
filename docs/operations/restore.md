@@ -29,17 +29,8 @@ stderr); 2 when the ledger cannot be used.
    gateway too, if it is to show abandoned effects.
 4. `bootstrap(plan, lock, namespace)`.
 
-**A system built before there was a ledger** keeps its state. Until it is given one, its Tools answer
-no call of a class other than `read`: conversations wait at their first use of the Workspace, the Sandbox, a tool server or
-a credential, and the Workers report `ledger_unavailable`. To give it one:
-1. Stop the Workers of the Tools. Leave those of the Configurator and the Engine running.
-2. As the Admin User, send `{"op": "call", "key": "effects:namespace", "to": "bootstrap:lookup", "req": {"op": "namespace",
-   "set": "<ns>"}}`. The answer, `{"ok": {"namespace": …}}`, is the namespace to use: it may have one already.
-3. `E init` (it takes the committed namespace). What a stopped Worker left open is answered `uncertain` and never run again.
-4. Put both settings in the configuration, and start the Workers.
-
-Do this only for a system that never had a ledger, and not after restoring one to a point before it had: then use
-`recover` from the last ledger.
+**A system made before there was a ledger** is of a format this code does not run
+([`formats.md`](formats.md)), so it is given none.
 
 The file and `<ledger>.head` belong on a local disk of the one host the pool runs on, never on a
 network file system. **Never make a missing ledger again in a start script.** A Worker without it refuses to
@@ -121,6 +112,7 @@ The Workers say why in their health report and log (`health_dir`). Nothing is in
 | | Meaning | What to do |
 |---|---|---|
 | `ledger_unavailable` | missing, another system's, damaged, or older than what a Tool has committed | put the right file back; else recover |
+| `ledger_unavailable`, "it is of format …" | made by another build; not changed | [`formats.md`](formats.md): do not recover over it |
 | `ledger_incomplete` | it does not end where its head file says: effects may be missing from it | recover |
 | `fenced` | an operator fenced it | `E unfence`, when done |
 

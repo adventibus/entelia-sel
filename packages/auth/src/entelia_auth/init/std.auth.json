@@ -21,7 +21,8 @@
   "admins": [],
   "bound": [],
   "domain": "",
-  "env": null
+  "env": null,
+  "format": 3
  },
  "type": "std.auth"
 }

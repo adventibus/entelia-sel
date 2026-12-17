@@ -240,6 +240,7 @@ def prompt_id(iota: P.Ref) -> str:
 
 class SessionState(StdState):
     omit_defaults = (*StdState.omit_defaults, "effects")
+    format: int = 3
     principal: str = ""
     session: str = ""
     alias: str = ""

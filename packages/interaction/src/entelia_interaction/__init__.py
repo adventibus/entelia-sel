@@ -13,6 +13,7 @@ from entelia_std.tool import KEYED, ReturnedEnds, Tool, ToolState, answer, call_
 
 
 class InteractionState(ToolState):
+    format: int = 2
     parent: Endpoint | None = None  # the end toward the User executor
     ids: list[Endpoint] = []  # the ι made and still open (an ι closed after its call settled goes)
     closing: str | None = None  # stopped by its User executor at the session's end: stopping, ended

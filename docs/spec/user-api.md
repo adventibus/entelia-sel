@@ -121,6 +121,10 @@ spawn channel, never reused, so a restore never writes over an older transcript 
 `offset`, `length`) are integers, written without a fraction or exponent. `NaN` and the infinities are
 no JSON: `400 bad_body`.
 
+**Another format.** `503 {error: "state_format", type, found, accepts}` to a request about sessions: the
+system's states are of a version this gateway's code does not read. Nothing is submitted, and repeating
+the request does not help: the operator has to act ([`../operations/formats.md`](../operations/formats.md)).
+
 **Settings.** `<home>/settings.json` in the principal's workspace, written with `file`. When `U`
 dispatches a task or opens a conversation, it reads the file through its workspace end. It keeps
 only the fields the target's `overrides` names, with their JSON types (the standard definition:

@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from entelia_std import lock
 from entelia_std.protocol import state_of
 
 
@@ -131,6 +132,9 @@ class AdminUser:
         r = self.http.get("/v1/external/admin/data")
         r.raise_for_status()
         body = r.json()
+        why = lock.unreadable(*state_of(body["data"]))
+        if why:  # another build's system: nothing is asked of it
+            raise ToolError(lock.told(why))
         return state_of(body["data"])[1], body["journal_length"], body["generation"]
 
     def ends(self) -> dict:
@@ -140,6 +144,7 @@ class AdminUser:
         """One keyed call through the end ``to``; its answer. A key is never sent twice."""
         key = key or f"{self.prefix}:{req['op']}:{os.urandom(6).hex()}"
         c = {"op": "call", "key": key, "to": to, "req": req}
+        self.data()  # of a format this code reads, or nothing is sent
         r = self.http.post("/v1/external/admin/inputs", json={"input": base64.b64encode(json.dumps(c).encode()).decode()})
         r.raise_for_status()
         until = time.monotonic() + timeout

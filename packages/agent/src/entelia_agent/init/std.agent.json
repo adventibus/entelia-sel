@@ -225,6 +225,7 @@
   "approve": [],
   "descs": {},
   "env": null,
+  "format": 3,
   "home": "",
   "limits": {},
   "model_source": {

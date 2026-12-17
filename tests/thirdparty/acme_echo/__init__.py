@@ -6,9 +6,13 @@ from entelia_std import protocol as P
 from entelia_std.tool import ToolService, ToolState
 
 
+class EchoState(ToolState):
+    format: int = 2
+
+
 class Echo(ToolService):
     type = "acme.echo"
-    State = ToolState
+    State = EchoState
     EFFECT = "read"
     OPS = {"echo": "invoke"}
 

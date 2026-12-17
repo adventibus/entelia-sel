@@ -9,7 +9,8 @@ Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` cha
   run.
 - **State version.** Each program's manifest entry may declare ``state: {version: N, accepts: [M,
   N]}``: the version of the states its code writes, and the range it reads. Without it, version 1
-  and accepts [1, 1].
+  and accepts [1, 1]. Each committed state says its own version too (``format``), so code that is
+  given no lock finds out from the first state it reads (``unreadable``).
 - **Compatible upgrade.** For every type of the locked package, the new manifest still has the
   type, and its ``accepts`` contains the locked state version (existing states keep their
   meaning). It keeps every operation, and each new input schema requires no field the old one did
@@ -25,6 +26,7 @@ import hashlib
 import importlib.metadata as md
 import importlib.util
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,43 @@ def state_version(program: dict) -> tuple[int, list[int]]:
     version = st.get("version", 1)
     accepts = st.get("accepts", [version, version])
     return version, accepts
+
+
+@lru_cache(maxsize=None)
+def _reads(type_: str) -> tuple[int, int] | None:
+    """The state versions the installed code of ``type_`` reads; None: not a type whose states say
+    theirs, or its code is not here."""
+    from entelia import packages
+    try:
+        package, _ = packages.spec(type_)
+        state = packages.program(type_).State
+        if "format" not in state.field_schemas():
+            return None
+    except (packages.PackageError, AttributeError):
+        return None
+    lo, hi = state_version(next(p for p in package.manifest["programs"] if p["type"] == type_))[1]
+    return lo, hi
+
+
+def unreadable(type_: str, state: Any) -> dict | None:
+    """``{type, found, accepts}`` if the code here does not read this committed state of ``type_``: it
+    is of another version, or says none (``found``: None). ``None`` if it does, or if this is not
+    known here."""
+    reads = _reads(type_)
+    if reads is None:
+        return None
+    found = state.get("format") if isinstance(state, dict) else None
+    if type(found) is int and reads[0] <= found <= reads[1]:
+        return None
+    return {"type": type_, "found": found, "accepts": list(reads)}
+
+
+def told(why: dict) -> str:
+    """``unreadable``'s answer in words."""
+    lo, hi = why["accepts"]
+    found = "of no recorded format" if why["found"] is None else f"of format {why['found']}"
+    return (f"{why['type']}: its states are {found}, this code reads {lo if lo == hi else f'{lo} to {hi}'}; "
+            "the data is unchanged (docs/operations/formats.md)")
 
 
 def entry(manifest: dict, digest: str) -> dict:
@@ -177,6 +216,10 @@ def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
         if want is None:
             bad.append(f"{p.name}: not in the system's lock")
             continue
+        for t, sp in ((sp["type"], sp) for sp in p.manifest.get("programs", [])):
+            (lo, hi), v = state_version(sp)[1], want["types"].get(t)
+            if v is not None and not lo <= v <= hi:
+                bad.append(told({"type": t, "found": v, "accepts": [lo, hi]}))
         if str(p.version) != want["version"]:
             bad.append(f"{p.name}: version {p.version}, locked {want['version']}")
             continue

@@ -155,6 +155,7 @@ def _subst(v: Any, given: dict, me: Any) -> Any:
 
 
 class RegistryState(StdState):
+    format: int = 2
     D: list[list] = []  # [name, end, "dup"]
     admins: list[Endpoint] = []
     desc: dict = {}  # Δ: name → description
