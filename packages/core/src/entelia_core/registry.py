@@ -187,10 +187,11 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     @handle(P.Offer)
     def on_offer(self, ctx: HandlerContext[RegistryState], m):
         s = ctx.state
-        if ctx.via not in s.migration or P.ep(m.ep) is None:
+        member = P.ep(m.ep)
+        if ctx.via not in s.migration or member is None:
             return ctx.defer()
         if all(k.mu != m.mu for k in s.consents):
-            s.consents.append(Consent(m.mu, P.ep(m.ep), ctx.via))
+            s.consents.append(Consent(m.mu, member, ctx.via))
 
     @handle(P.Consent)
     def on_consent(self, ctx: HandlerContext[RegistryState], m):
@@ -273,7 +274,7 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
 
     def pass_on(self, ctx: TransitionContext[RegistryState], job, out):
         end = P.ep(P.ok_end(out))
-        if ctx.owns(end) and ctx.owns(job.via):
+        if end is not None and ctx.owns(end) and ctx.owns(job.via):
             ctx.transfer(end, via=job.via)
             out = P.ok({"ep": P.ref(end)})
         elif out == P.refused("not_found"):
@@ -299,7 +300,7 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
 
     def do_register(self, ctx: TransitionContext[RegistryState], job):
         name, end = job.req.get("name"), P.ep(job.req.get("ep"))
-        if not isinstance(name, str) or name in ctx.state.table or not ctx.owns(end):
+        if not isinstance(name, str) or name in ctx.state.table or end is None or not ctx.owns(end):
             return P.refused("bad_register")
         ctx.state.table[name] = Entry(end, job.req.get("desc"))
         return P.ok()

@@ -45,7 +45,7 @@ R = TypeVar("R", bound=RecordState)
 
 class Recorded(Service[R], Generic[R]):
     """The calls it reads go to ``work``. Whoever serves one asks ``repeated`` first, and ends with ``settle``."""
-    HISTORY = ("links", "record", "low")
+    HISTORY: tuple[str, ...] = ("links", "record", "low")
     LIMIT = staticmethod(bounds.state)      # each call is answered in a commit of its own
 
     def waiting(self, s):

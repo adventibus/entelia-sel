@@ -25,6 +25,7 @@ log = logging.getLogger("entelia_model")
 class ModelBackend(Protocol):
     effect: str  # what a request sent again may do (``targets.Promise``)
 
+    def __init__(self, cfg: dict[str, Any], conn: dict[str, Any]) -> None: ...  # as ``targets.resolve`` makes one
     def infer(self, model: str, request: dict) -> dict: ...
     # optional: the same result, its text given to ``on_delta`` as it is generated
     # def infer_stream(self, model: str, request: dict, on_delta: Callable[[str], None]) -> dict: ...
@@ -112,9 +113,10 @@ class Model(ToolService[ModelState]):
         backend: ModelBackend = targets.resolve(s.target, runtime.config())
         body = {"system": req.get("system", ""), "messages": req["messages"], "tools": req.get("tools", []),
                 "options": s.options}
-        live = poster(req.get("stream")) if hasattr(backend, "infer_stream") else None
+        stream = getattr(backend, "infer_stream", None)  # optional (``ModelBackend``)
+        live = poster(req.get("stream")) if stream is not None else None
         try:
-            out = backend.infer_stream(s.model, body, live.delta) if live else backend.infer(s.model, body)
+            out = stream(s.model, body, live.delta) if stream is not None and live else backend.infer(s.model, body)
         except targets.BackendError as e:
             log.warning("backend error (%s): %s", s.model, str(e)[:500])
             return P.refused("backend_error")

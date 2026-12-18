@@ -48,10 +48,13 @@ import importlib
 import json
 import threading
 import urllib.parse
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from entelia_std import credentials
 from entelia_std.tool import CLASSES, stricter
+
+if TYPE_CHECKING:
+    from . import ModelBackend
 
 DRIVERS = {
     "scripted": "entelia_model.scripted:ScriptedBackend",
@@ -123,7 +126,7 @@ def connection(target: dict, cfg: dict[str, Any]) -> dict[str, Any]:
     return {"endpoint": None, "secret": None, "ambient": False}
 
 
-def load(driver: Any, cfg: dict[str, Any]) -> type:
+def load(driver: Any, cfg: dict[str, Any]) -> type[ModelBackend]:
     spec = {**DRIVERS, **(cfg.get("model_drivers") or {})}.get(driver)
     if spec is None:
         raise Unresolvable(f"this Worker has no model driver {driver!r}")

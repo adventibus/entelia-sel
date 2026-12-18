@@ -20,11 +20,11 @@ from typing import Any
 from .commits import Commit, Contract, dual, end, ok, outcome
 
 
-def table(x: dict) -> dict[str, str]:
+def table(x: dict) -> dict[str, str | None]:
     return {n: end(e) for n, e, *_ in x.get("D") or []}
 
 
-def ends(xs: Any) -> set[str]:
+def ends(xs: Any) -> set[str | None]:
     return {end(e) for e in xs or []}
 
 
@@ -89,6 +89,7 @@ class RegistryContract(Contract):
     # ---- SEL5.2 -----------------------------------------------------------------------------------
 
     def admin(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         a0 = ends(c.view.get("admins"))
         for e in ends(c.final.get("admins")) - a0:
             self.met["admin end added"] += 1
@@ -100,9 +101,10 @@ class RegistryContract(Contract):
         """The effect obligation for the table and the administrators: a change is the effect of a request accepted in
         this commit (answered ok through an administrator's end, where it was read in this commit or an earlier one), or
         maintenance: the end is not owned any more."""
+        assert c.final is not None  # ``step`` calls it only with a final state
         a0, a1 = ends(c.view.get("admins")), ends(c.final.get("admins"))
         asked = [m["req"] for e, m in c.writes if m["p"] == "reply" and outcome(m["out"]) == "ok" and e in a0 | a1
-                 and c.call_read(e, m["key"], lambda q, r=m["req"]: q == r)]
+                 and c.call_read(e, m["key"], lambda q: q == m["req"])]
         made = {e for e, _ in c.spawns}
         owned = {e for e in {*a0, *table(c.view).values()} if c.owns(e)}
         d0, d1 = table(c.view), table(c.final)
@@ -160,7 +162,7 @@ class RegistryContract(Contract):
                     self.fail("members", c, f"members answered through {e}, not an admin end of the view")
                 listed = [end(x) for x in ok(out)["members"]]
                 if set(listed) != ends(c.view.get("members")):
-                    self.fail("members", c, f"members answered {sorted(listed)}, the view has {sorted(ends(c.view.get('members')))}")
+                    self.fail("members", c, f"members answered {sorted(listed, key=str)}, the view has {sorted(ends(c.view.get('members')), key=str)}")
 
     def listing(self, c: Commit, q: dict, r: dict) -> None:
         """D1: sound and complete for the table and the descriptions at the end of the commit."""
@@ -238,6 +240,7 @@ class RegistryContract(Contract):
     # ---- SEL5.4 -----------------------------------------------------------------------------------
 
     def members(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         m0, m1 = ends(c.view.get("members")), ends(c.final.get("members"))
         consents = by_id(c.view.get("consents"))
         for e in m1 - m0:
@@ -265,6 +268,7 @@ class RegistryContract(Contract):
             e, u = end(m["ep"]), mu(m)
             if m["p"] == "offer":
                 self.met["offer"] += 1
+                assert e is not None  # an offer names its end; indexing would fail on None
                 far = c.before.channels.get(e[:-1], {}).get(dual(e)[-1], {}).get("owner")
                 why = ("not a migration end" if q not in mig else "not a member end" if e not in m0
                        else "a registry's end" if c.before.states.get(far, ("",))[0] == "std.registry"
@@ -292,9 +296,9 @@ class RegistryContract(Contract):
             if e not in m0:
                 continue
             self.met["member end transferred"] += 1
-            u = next((u for u, v in offered.items() if v == (e, q)), None)
-            if u is None or not self.seen(c, "consent", q, u, e) \
-                    or not any(p == q and m["p"] == "moved" and mu(m) == u and end(m["ep"]) == e for p, m in c.writes):
+            who = next((u for u, v in offered.items() if v == (e, q)), None)
+            if who is None or not self.seen(c, "consent", q, who, e) \
+                    or not any(p == q and m["p"] == "moved" and mu(m) == who and end(m["ep"]) == e for p, m in c.writes):
                 self.fail("detach", c, f"the member end {e} transferred over {q} with no offer, consent and moved of one migration")
             if x1 is None:
                 continue

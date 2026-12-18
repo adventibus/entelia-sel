@@ -327,7 +327,7 @@ class Ledger:
         if why:
             raise Unusable("ledger_unavailable", why)
         kept = self._seen and db.execute("SELECT hash FROM log WHERE seq = ?", (self._seen[0],)).fetchone()
-        if kept and kept[0] == self._seen[1]:
+        if kept and self._seen is not None and kept[0] == self._seen[1]:
             bad, head = chain_problem(db, self._seen)
         else:
             bad = problem(db)
@@ -420,7 +420,7 @@ class Ledger:
             self._open(t)
             row = t.row(call.call_id)
             new = row is None
-            if new:
+            if row is None:
                 row = call.new_row()
             elif not repeatable(row, now_ms()):
                 raise NeverAgain(row["state"])
@@ -441,7 +441,7 @@ class Ledger:
             self._open(t)
             row = t.row(call.call_id)
             new = row is None
-            if new:
+            if row is None:
                 row = {**call.new_row(), "state": "failed", "never_started": True}
             lose(row)
             self._result(row, "uncertain", told)

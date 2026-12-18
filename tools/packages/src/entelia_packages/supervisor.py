@@ -234,7 +234,9 @@ class Supervisor:
                     str(manifest["metadata"]["version"]), digest):
                 raise ToolError(f"{package}: switch {sw['id']} to {sw['to']['version']} is in progress")
             out = self.drive(package, sw["id"])
-            pol = self.configurator()["policy"]
+            st = self.configurator()
+            assert st is not None  # found above; a Configurator is never removed
+            pol = st["policy"]
             if pol["complete"] < pol["version"]:  # a withdrawn package's new version added types
                 out["policy"] = self.sync_policy()
             return out
@@ -315,6 +317,7 @@ class Supervisor:
         """Every managed provider brought to the Configurator's policy, in version order, then its
         acknowledgements committed: the withdrawal is complete only once all acknowledged."""
         st = self.configurator()
+        assert st is not None  # its callers run on a system with its Configurator
         pol = st["policy"]
         acked = []
         for name, end in sorted(self.managed_providers().items()):
@@ -366,7 +369,9 @@ class Supervisor:
             self.point("uninstall:fenced")
             out = self.call({"op": "uninstall", "package": package, "disabled": disabled})
             if "ok" not in out:  # the lock changed meanwhile: it still hosts the package, so it is served
-                now = self.configurator()["lock"].get(package)
+                conf = self.configurator()
+                assert conf is not None  # it has just answered the call
+                now = conf["lock"].get(package)
                 if now is not None and now.get("version") is not None and not now.get("switch"):
                     self.issue(package, now["version"], now.get("digest"), list(now["types"]))
                 raise ToolError(f"uninstall {package}: {out}")
@@ -517,7 +522,7 @@ class Supervisor:
                 else:
                     loose.add(t)
 
-        empty = {"lock": {}, "uninstalled": {}, "changes": []}
+        empty: dict[str, Any] = {"lock": {}, "uninstalled": {}, "changes": []}
         now = self.configurator() or empty
         point(now, [e["type"] for e in self.engine.executors()])
         then, types = empty, []
@@ -547,6 +552,7 @@ class Supervisor:
 
     def unstage(self) -> list[str]:
         """The wheels a purge set aside and did not finish with, put back (a killed run)."""
+        assert self.cfg.artifacts is not None  # purge, its only caller, has checked it
         staged = Path(self.cfg.artifacts) / ".purging"
         back = sorted(staged.glob("*.whl")) if staged.exists() else []
         for w in back:

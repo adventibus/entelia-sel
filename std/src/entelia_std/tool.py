@@ -70,7 +70,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     effect: ClassVar[str] = "nonrepeatable"         # a Tool that does not say is taken as the most demanding
     LOCAL: frozenset[str] = frozenset()
     READS: frozenset[str] = frozenset()
-    HISTORY = (*Recorded.HISTORY, "resolvers")
+    HISTORY: tuple[str, ...] = (*Recorded.HISTORY, "resolvers")
 
     # What it declares of its effects (external-effects.md X1, C-a, C-g): a value, or a method of the state.
     # None: the backend guarantees nothing, and nothing is assumed.
@@ -240,6 +240,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def told_by_the_operator(self, ctx: TransitionContext[T]):
         """An effect whose caller is gone can be settled only in the ledger, by an operator: it is looked up here."""
         for k in [k for k in ctx.state.record if k.st is St.UNCERTAIN and k.call_id and not self.there(ctx, k.job.via)]:
+            assert k.call_id is not None    # kept by the filter above
             try:
                 row = effects.ledger().row(k.call_id)
             except effects.Unusable:

@@ -53,11 +53,14 @@ def _lines(proc: subprocess.Popen) -> queue.Queue:
     if got is None:
         got = queue.Queue(maxsize=1024)
 
+        out = proc.stdout
+        assert out is not None  # opened with stdout=PIPE
+
         def read() -> None:
-            for line in iter(proc.stdout.readline, ""):
+            for line in iter(out.readline, ""):
                 got.put(line)
             got.put("")
-        proc.entelia_lines = got
+        setattr(proc, "entelia_lines", got)  # kept on the process itself, read back with getattr above
         threading.Thread(target=read, daemon=True).start()
     return got
 
@@ -131,7 +134,7 @@ class StdioClient:
                     _POOL.setdefault(key, p)
                     pooled = _POOL[key] is p
         try:
-            out = []
+            out: list[dict] = []
             for r in requests:
                 m = self._call(p.proc, p.next_id, r["method"], r.get("params", {}), deadline)
                 p.next_id += 1
@@ -161,6 +164,7 @@ class StdioClient:
 
     @staticmethod
     def _send(proc: subprocess.Popen, message: dict) -> None:
+        assert proc.stdin is not None  # opened with stdin=PIPE
         proc.stdin.write(decimals.dumps(message) + "\n")
         proc.stdin.flush()
 

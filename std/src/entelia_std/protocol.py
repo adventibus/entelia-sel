@@ -267,8 +267,10 @@ def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
         cls = packages.program(type_)
     except Exception:  # noqa: BLE001 — a type whose code is not installed here: as it is
         return got
-    state = getattr(cls, "State", None)
-    omitted = state._omitted() if state is not None and hasattr(state, "_omitted") else {}
+    state = getattr(cls, "State", None)  # any program class: it may have no State
+    if state is None or not hasattr(state, "_omitted"):
+        return got
+    omitted = state._omitted()
     codecs = state._field_codecs() if omitted else {}
     if not omitted or "format" in codecs and value.get("format") != state().format:
         return got  # nothing left out; or of another format, whose defaults this code does not know

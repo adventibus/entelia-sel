@@ -27,7 +27,7 @@ import sqlite3
 import zlib
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Any, Callable
+from typing import Any, Callable, TypeGuard
 
 from entelia import codec
 from entelia.standard import StandardExecutor
@@ -252,8 +252,9 @@ def room_of(r: dict) -> int:
         return CONTENT
     if op == "respond":
         return 2 * len(codec.encode(r.get("answer"))) + SMALL
-    return {"task": OPENING + ANSWER, "message": ANSWER, "refresh": ANSWER, "open": OPENING,
-            "resolve": RESOLUTION + SMALL}.get(op, SMALL)
+    rooms: dict[str | None, int] = {"task": OPENING + ANSWER, "message": ANSWER, "refresh": ANSWER, "open": OPENING,
+                                    "resolve": RESOLUTION + SMALL}
+    return rooms.get(op, SMALL)
 
 
 def reserved_bytes(x: dict) -> int:
@@ -401,7 +402,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
     return bad
 
 
-def _lanes(x: dict) -> dict:
+def _lanes(x: dict) -> dict[str, Any]:
     return x.get("lanes") or {}
 
 
@@ -420,7 +421,7 @@ def _kind(op: Any) -> str:
     return "control" if op in CONTROL else "work"
 
 
-def _int(v: Any) -> bool:
+def _int(v: Any) -> TypeGuard[int]:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
@@ -434,7 +435,7 @@ def _retired(x: dict, seq: int) -> bool:
     return seq < x.get("next_seq", 0) and _holding(_lanes(x), seq) is None
 
 
-def _may(b: dict, allow: Callable[[str, str], bool], u: Any, scope: str) -> bool:
+def _may(b: dict, allow: Callable[[str, str], bool], u: Any, scope: str | None) -> bool:
     """``u`` may use ``scope`` in the session, by Allow and the earlier state's delegations (R7)."""
     return allow(u, f"session:{scope}") and (
         u == b["principal"] or any(d == u and scope in sc for d, sc in b.get("delegations", [])))
@@ -661,7 +662,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
     count = len(R0)
     size = held_bytes(b) + reserved_bytes(b)  # with what the requests taken so far in this commit may need
 
-    def lanes_of(u: str) -> list[tuple[str, bool]]:
+    def lanes_of(u: str | None) -> list[tuple[str, bool]]:
         return [(l["kind"], open_[n]) for n, l in [*L0.items(), *granted.items()] if l["owner"] == u]
 
     for x in inputs:
@@ -701,7 +702,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
             if n not in L0 or not _on_lane(b, allow, u, L0[n], "release") or not _int(below) \
                     or not low[n] < below <= L0[n]["to"]:
                 continue
-            under = [k for k in R0 if k not in gone and _seq(k) is not None and low[n] <= _seq(k) < below]
+            under = [k for k in R0 if k not in gone and (at := _seq(k)) is not None and low[n] <= at < below]
             if any(R0[k].get("status") != "done" and not _question_settled(b, R0[k]) or _names(b.get("calls", []), k) for k in under) \
                     or any(m == n and low[n] <= int(q) < below for q, m in pending.items()):
                 continue  # not settled in the view, named by a call, or taken in this very commit
@@ -800,9 +801,11 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     """The executor at the other end of ``via`` is of the target type, in this session's registry,
     with the declared initialization."""
     agent = s.peer(via)
-    env = s.states.get(agent, ("", {}))[1].get("env") if agent in s.states else None
     reg = s.peer(x["r"]) if x["r"] else None
-    if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
+    if agent not in s.states:  # no executor of a standard state there: no target
+        return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
+    env = s.states[agent][1].get("env")
+    if s.states[agent][0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
     if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}:{(_chan(via) or '').replace(':', '.')}"):
@@ -859,8 +862,8 @@ def session_members(s: Snapshot, u: str) -> set[str]:
     members.add(r)
     kinds = service_kinds(s)
     for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
-        if kinds.get(name, {}).get("kind") in ("session", "provisioned") and s.peer(end) is not None:
-            members.add(s.peer(end))
+        if kinds.get(name, {}).get("kind") in ("session", "provisioned") and (p := s.peer(end)) is not None:
+            members.add(p)
     for a, (_, y) in s.states.items():
         env = y.get("env") if isinstance(y, dict) else None
         d = env.get("endpoint") if isinstance(env, dict) else None
@@ -924,7 +927,7 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
                     bad.append(f"J≤{i} {r}: entry {name!r} not owned by the registry")
                 elif v["kind"] == "shared" and holder != s.peer(sp["grants"][v["grant"]]):
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the granted service")
-                elif v["kind"] == "session" and s.states.get(holder, ("",))[0] != v["type"]:
+                elif v["kind"] == "session" and (s.states[holder][0] if holder in s.states else "") != v["type"]:
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a {v['type']}")
                 elif v["kind"] == "provisioned" and not _joined(s, holder, s.peer(sp["grants"][v["grant"]])):
                     # provenance: the provider the grant leads to made it (it keeps the spawn end)
@@ -932,7 +935,7 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             for name, cl in (x.get("closers") or {}).items():  # U's own end for a configured end call
                 v = want.get(name)
                 if v is None or v["kind"] != "provisioned" or cl["call"] != v.get("end") \
-                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or s.peer(cl["end"]) != s.peer(table.get(name)))):
+                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or name not in table or s.peer(cl["end"]) != s.peer(table[name]))):
                     bad.append(f"J≤{i} {u}: closer {name!r} is not its own end to the provisioned service with its configured call")
             if {n for n, v in want.items() if v.get("end") is not None} != set(x.get("closers") or {}):
                 bad.append(f"J≤{i} {u}: closers are not exactly the provisioned services with an end call")
@@ -967,7 +970,9 @@ def registered_members(h: list[Snapshot]) -> list[str]:
     for i, s in enumerate(h):
         for u, x in s.of("std.session").items():
             d = (x.get("env") or {}).get("endpoint")
-            r = s.peer(d) if d else None
+            if not d:
+                continue
+            r = s.peer(d)
             if r not in s.states or x.get("member") != "sent" or _unread(s, d):
                 continue
             dual = {"chan": d["chan"], "sign": "-" if d["sign"] == "+" else "+"}
@@ -998,12 +1003,14 @@ def confinement(h: list[Snapshot]) -> list[str]:
                 bad.append(f"J≤{i} channel {name} joins sessions of {a} and {b}")
         for _, x in s.of("std.workspace").items():
             for ref, prefix, _ in x["scopes"]:
-                p = member.get(s.peer(ref))
+                o = s.peer(ref)
+                p = member.get(o) if o is not None else None
                 if p is not None and not (prefix == f"/users/{p}" or prefix.startswith(f"/users/{p}/")):
                     bad.append(f"J≤{i} scope {prefix} reachable from {p}'s session")
         for _, x in s.of("std.auth").items():
             for ref, principal, *_ in x["bound"]:  # [end, principal(, resources)]
-                p = member.get(s.peer(ref))
+                o = s.peer(ref)
+                p = member.get(o) if o is not None else None
                 if p is not None and p != principal:
                     bad.append(f"J≤{i} an Auth end bound to {principal} held in {p}'s session")
     return bad
@@ -1181,7 +1188,17 @@ def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
     return [f"session {u} of {us[u]}: {b}" for u in sorted(us) for b in found[u]]
 
 
-def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Callable[[int], list[dict]]:
+class Evidence:
+    """The inputs each commit took (``taken(i)``), and the ``U`` whose every input's fate is known (``aliases``)."""
+
+    def __init__(self, by_record: dict[int, list[tuple[Any, dict]]], aliases: set) -> None:
+        self.by_record, self.aliases = by_record, aliases
+
+    def __call__(self, i: int) -> list[dict]:
+        return [x for _, x in sorted(self.by_record.get(i, []), key=lambda t: t[0])]
+
+
+def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Evidence:
     """The input evidence ``ingress`` takes (request-identity.md §7), from what a test deployment
     recorded for each input it submitted: ``{alias, id, by, body}``, the body without its
     assertion, ``by`` the principal its token was minted for, ``id`` the Engine's input id.
@@ -1206,10 +1223,7 @@ def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Calla
             body = {k: v for k, v in item["body"].items() if k != "assertion"}
             by_record.setdefault(st["record"], []).append((item["id"], {**body, "by": item["by"], "alias": item["alias"]}))
 
-    def taken(i: int) -> list[dict]:
-        return [x for _, x in sorted(by_record.get(i, []), key=lambda t: t[0])]
-    taken.aliases = known - unknown  # the U whose every input's fate is known: only these are checked with it
-    return taken
+    return Evidence(by_record, known - unknown)  # only the U whose every input's fate is known are checked with it
 
 
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None,
@@ -1375,7 +1389,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
 
     for i in range(1, min(len(h), len(records) + 1)):
         a, b, rec = h[i - 1], h[i], records[i - 1]
-        actor, steps = rec.get("actor"), rec.get("steps") or []
+        actor, steps = rec["actor"], rec.get("steps") or []  # every record names its actor (as ``Commit`` reads it)
         reads, writes = _moved(rec, "read"), _moved(rec, "write")
 
         def state(s: Snapshot, cre: str, type_: str) -> dict | None:
@@ -1395,12 +1409,12 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                 if any(q == m.request for _, q in told):
                     fail("service", i, actor, f"a second Resolved for request {m.request} written on ι {ck}")
                 told.append((i, m.request))
-                got = resolved_by_service.get(ck)
+                known = resolved_by_service.get(ck)
                 # the resolving commit may be this one: the final state is looked at below
                 if not any(_chan(e.get("iota")) == ck and e.get("st") == "done"
                            and e.get("out") == P.ok({"answer": m.answer, "by": m.by}) for y in ui for e in y["record"]):
                     fail("announced", i, actor, f"Resolved on ι {ck}, recorded neither in the view nor at the end")
-                if got is not None and (got[1], got[2]) != (m.answer, m.by):
+                if known is not None and (known[1], known[2]) != (m.answer, m.by):
                     fail("service", i, actor, f"Resolved on ι {ck} is not the service's committed resolution")
             if isinstance(m, P.Prompt) and ui and not any(
                     _chan(e.get("iota")) == ck and e["req"].get("question") == m.question
@@ -1482,7 +1496,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                 was, now = (r0 or {}).get("status"), r.get("status")
                 responding = r.get("op") == "respond"
                 pk = _chan_of_prompt(r.get("prompt")) if responding else None
-                p = P1.get(pk)
+                p = P1.get(pk) if pk is not None else None
                 if p is not None and r.get("by") not in (p.get("allowed") or []):
                     fail("responder", i, cre, f"response {rk} by {r.get('by')}, not allowed by U's policy for prompt {r['prompt']}")
                 if p is not None and not _may_respond(p, r.get("by")):
@@ -1522,10 +1536,10 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
 
                 if now == "dispatched" and was != "dispatched":
                     if responding:
-                        mine = [m for ck, m in writes if ck == pk and isinstance(m, P.Respond)]
-                        if actor != cre or len(mine) != 1 or (str(mine[0].request), mine[0].answer, mine[0].principal) != (rk, r.get("answer"), r.get("by")):
+                        ours = [m for ck, m in writes if ck == pk and isinstance(m, P.Respond)]
+                        if actor != cre or len(ours) != 1 or (str(ours[0].request), ours[0].answer, ours[0].principal) != (rk, r.get("answer"), r.get("by")):
                             fail("respond", i, cre, f"response {rk} dispatched without its one Respond on ι")
-                        if P0.get(pk, {}).get("status", "pending") != "pending":
+                        if pk is not None and P0.get(pk, {}).get("status", "pending") != "pending":
                             fail("respond", i, cre, f"response {rk} written for prompt {r['prompt']}, {P0[pk]['status']} in the view")
                     else:
                         for c in x1.get("calls", []):

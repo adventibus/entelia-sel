@@ -124,6 +124,7 @@ class Sandbox(ToolService[SandboxState]):
     def gone(self, s: SandboxState, row: dict) -> bool | None:
         if any((a["owner"] or {}).get("host") != process.host_id() for a in row["attempts"]):
             return None  # its processes and its copy of the files are, or were, on another host
+        assert s.runtime is not None  # a call in the ledger ran on its bound runtime ("unbound" otherwise)
         rt, rid = resolve(s.driver), s.runtime.id
         if not hasattr(rt, "ended") or not hasattr(rt, "unwritten"):
             return None  # a driver that cannot tell
@@ -208,9 +209,11 @@ class Sandbox(ToolService[SandboxState]):
 
     def prepare(self, s: SandboxState, job: Job) -> dict:
         if job.req["op"] == "dispose":
+            assert s.runtime is not None  # refused as "unbound" otherwise
             s.runtime.disposing = True
             return {}
         a = next(a for a in s.attaching if a.job == job)
+        assert a.answer is not None  # a run is in ``work`` again only once its attachment is read
         s.attaching.remove(a)
         return a.answer
 
@@ -231,17 +234,22 @@ class Sandbox(ToolService[SandboxState]):
     def settle(self, ctx: TransitionContext[SandboxState], k: Kept, out: dict) -> None:
         """What the run found of the runtime is recorded with its answer."""
         super().settle(ctx, k, out)
+        assert k.out is not None  # recorded by super().settle
         rt, found = ctx.state.runtime, k.out["ok"].get("runtime") if P.outcome(k.out) == "ok" and k.job.req["op"] in ("run", "start") else None
         if found in ("created", "recreated"):
+            assert rt is not None  # a run is served only on a bound runtime
             rt.provisioned = True
-        if found == "recreated":
-            rt.lost, rt.last_lost = rt.lost + 1, Call(k.job.via, k.job.key)
+            if found == "recreated":
+                rt.lost, rt.last_lost = rt.lost + 1, Call(k.job.via, k.job.key)
 
     def invoke(self, s: SandboxState, job: Job) -> dict:
+        assert s.runtime is not None  # refused as "unbound" otherwise
         rt, rid, op = resolve(s.driver), s.runtime.id, job.req["op"]
         if op == "dispose":
             return P.ok({"disposed": rt.dispose(rid)})
-        attached, where = self.entry(s, job).given, job.req.get("dir") or None  # "" is no directory given
+        kept = self.entry(s, job)
+        assert kept is not None  # it is invoked for its record
+        attached, where = kept.given, job.req.get("dir") or None  # "" is no directory given
         rel = ""
         if where is not None:  # a directory of the bound scope
             where = S.norm(where)

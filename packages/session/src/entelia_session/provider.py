@@ -172,6 +172,7 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
         elif call.purpose == BIND:
             m.bound.append(name)
         else:
+            assert end is not None  # owned: checked above
             (m.ends if call.purpose == END else m.to_bind)[name] = end
 
     @state()

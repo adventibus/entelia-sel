@@ -67,6 +67,7 @@ class SandboxContract(Contract):
                 self.fail("attached", c, f"{q['op']}({k}) in {q['dir']!r}, outside {got.get('prefix')!r}")
 
     def binding(self, c: Commit, ws: str | None) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         ws1 = end(c.final.get("ws"))
         id0, id1 = ((x.get("runtime") or {}).get("id") for x in (c.view, c.final))
         if ws is None and ws1 is not None:

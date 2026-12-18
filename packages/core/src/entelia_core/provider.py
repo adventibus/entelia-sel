@@ -92,9 +92,15 @@ def info_of(type_: str) -> dict | None:
         d = packages.descriptor(type_)
         if d is None:
             program = packages.program(type_)
-            d = program.descriptor() if issubclass(program, Service) else {"params": program.State.field_schemas()}
+            if issubclass(program, Service):
+                d = program.descriptor()
+            elif issubclass(program, StandardExecutor):
+                d = {"params": program.State.field_schemas()}
+            else:
+                return None  # a raw program without a descriptor: nothing says what a creator gives it
     except (InitError, packages.PackageError):
         return None
+    assert d is not None  # Service.descriptor always gives one (typed dict | None in entelia_std)
     return {"params": d["params"], "public": d.get("public", {}), "env": "env" in d["params"]}
 
 
@@ -217,7 +223,9 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
             return P.refused("not_granted")     # the provider's own configuration
 
         manages = type_ == self.type
-        waits = info_of(type_)["env"]
+        info = info_of(type_)
+        assert info is not None  # the refusal above found it
+        waits = info["env"]
 
         def initial(ends: dict[str, Any], handover: Any, admin: Any) -> dict:
             fields = {**policy.fill({**template, **job.req["def"]}, {**ends, "handover": handover}),

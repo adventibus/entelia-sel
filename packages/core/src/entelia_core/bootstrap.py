@@ -21,7 +21,7 @@ def init_ref(k: int, sign: str) -> dict:
 def m0() -> dict[str, Any]:
     """``M0 = {u, Root}`` (programs.md §4): the administrator's User executor (exposed as ``admin``)
     holding Root's only admin end; everything else is built by the configurator (``bootstrap``)."""
-    made = [("std.admin", {"ends": {"root": init_ref(1, "+")}}), ("std.registry", {"admins": [init_ref(1, "-")]})]
+    made: list[tuple[str, dict[str, Any]]] = [("std.admin", {"ends": {"root": init_ref(1, "+")}}), ("std.registry", {"admins": [init_ref(1, "-")]})]
     executors = []
     for k, (type_, params) in enumerate(made):
         b = initial_payload(type_, params)

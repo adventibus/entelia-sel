@@ -28,10 +28,10 @@ def is_tool(type_: str | None, x: Any) -> bool:
         isinstance(e, dict) and {"via", "key", "st"} <= set(e) for e in x.get("record") or []))
 
 
-def effect_class(type_: str, x: dict) -> str | None:
+def effect_class(type_: str | None, x: dict) -> str | None:
     """The Tool's one class; ``None`` for another package's Tool that has it only in its code. T2
     claims nothing of that one's results, and ``met`` counts them apart (``undeclared``)."""
-    return x.get("effect") or CLASS.get(type_)
+    return x.get("effect") or (CLASS.get(type_) if type_ is not None else None)
 
 
 def record(x: dict) -> dict[tuple, tuple]:
@@ -43,11 +43,11 @@ def record(x: dict) -> dict[tuple, tuple]:
     return out
 
 
-def bounds(x: dict) -> dict[str, int]:
+def bounds(x: dict) -> dict[str | None, int]:
     return {end(v): b for v, b in x.get("low") or []}
 
 
-def is_released(low: dict[str, int], e: str, k: Any) -> bool:
+def is_released(low: dict[str | None, int], e: str, k: Any) -> bool:
     return isinstance(k, int) and not isinstance(k, bool) and k < low.get(e, 0)
 
 
@@ -66,7 +66,7 @@ class ToolContract(Contract):
     def step(self, c: Commit) -> None:
         for _, child in c.spawns:
             t, x = c.after.states.get(child, (None, None))
-            if is_tool(t, x) and (x.get("record") or x.get("low")):
+            if isinstance(x, dict) and is_tool(t, x) and (x.get("record") or x.get("low")):
                 self.fail("decode", c, f"{child} created with a record that is not empty")
         if not is_tool(c.type, c.view) and not is_tool(c.type, c.final):  # another package's Tool shows itself by its record
             return
@@ -75,6 +75,7 @@ class ToolContract(Contract):
         self.replies(c)
 
     def kept(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` keeps only a commit with a final state
         r0, r1 = record(c.view), record(c.final)
         low0, low1 = bounds(c.view), bounds(c.final)
         if len(r1) != len(c.final.get("record") or []):
@@ -82,6 +83,7 @@ class ToolContract(Contract):
         for e in {*low0, *low1}:
             b0, b1 = low0.get(e, 0), low1.get(e, 0)
             if b1 < b0:
+                assert e is not None  # a bound's end, as the state holds it; ``closed_by`` fails on None
                 if c.closed_by(e):
                     self.met["bound dropped, end closed"] += 1
                 else:
@@ -146,8 +148,8 @@ class ToolContract(Contract):
                     self.fail("reply", c, f"reply({k}, ok) through {e} with no such call read")
             elif kind == "uncertain":
                 self.met["uncertain reply"] += 1
-                v = r0.get((e, k))
-                if v is None or v[0] != "intent" or v[1] != m["req"]:
+                w = r0.get((e, k))
+                if w is None or w[0] != "intent" or w[1] != m["req"]:
                     self.fail("uncertain", c, f"reply({k}, uncertain) through {e} with no intent in the view")
             elif (e, k) in r1 and r1[e, k][0] == "done" and r1[e, k][1] == m["req"] and r1[e, k][2] != out:
                 self.fail("reply", c, f"reply({k}) through {e} refuses a call recorded with another outcome")

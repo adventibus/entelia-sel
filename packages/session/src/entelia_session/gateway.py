@@ -101,6 +101,7 @@ class Gateway:
         self.stream_seq: dict[str, int] = {}  # session → the next delta's sequence number (never reused)
         self.stream_known: dict[str, float] = {}  # session → when its existence was last read from the Engine
         self.stream_last: dict[str, float] = {}  # session → when its last delta came
+        self._stream_key: tuple[str | None, float] | None = None  # the key and when it was read (stream_key)
         self.stream_swept = time.monotonic()
         self.stream_cv = threading.Condition()
         # finding #10: bounded requests (body size, how many at once)
@@ -375,7 +376,9 @@ class Gateway:
             return refused
         if op == "release":
             return self.release_lane(principal, meta, x, sid, body)
-        ln = x.lanes.get(body.get("lane")) if isinstance(body.get("lane"), str) else None
+        assert isinstance(seq, int)  # checked above for every op but release
+        lane = body.get("lane")
+        ln = x.lanes.get(lane) if isinstance(lane, str) else None
         if ln is None or ln.owner != principal or seq >= ln.to or seq < ln.start \
                 or ln.kind != L.kind_of(op):
             return 409, {"error": "lane"}
@@ -521,8 +524,11 @@ class Gateway:
             with self.stream_cv:
                 if now - self.stream_last.get(sid, now) <= self.STREAM_IDLE_S:
                     continue  # a delta came meanwhile
-                for m in (self.streams, self.stream_known, self.stream_last, *((self.stream_seq,) if ended else ())):
-                    m.pop(sid, None)
+                self.streams.pop(sid, None)
+                self.stream_known.pop(sid, None)
+                self.stream_last.pop(sid, None)
+                if ended:
+                    self.stream_seq.pop(sid, None)
 
     STREAM_KEY_S = 30.0
 
@@ -543,11 +549,12 @@ class Gateway:
         from entelia_std import credentials, stream
         ref, key = body.get("ref"), self.stream_key(credentials)
         sid = stream.session_of(ref)
-        if key and sid is not None and bearer and not hmac.compare_digest(bearer, stream.credential(key, ref)) \
-                and time.monotonic() - self._stream_key[1] > 1.0:  # perhaps rotated: read again, once a second at most
+        # a session is only named by a text reference: isinstance(ref, str) holds whenever sid is not None
+        if key and sid is not None and isinstance(ref, str) and bearer and not hmac.compare_digest(bearer, stream.credential(key, ref)) \
+                and (read := self._stream_key) is not None and time.monotonic() - read[1] > 1.0:  # perhaps rotated: read again, once a second at most
             self._stream_key = None
             key = self.stream_key(credentials)
-        if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
+        if not key or sid is None or not isinstance(ref, str) or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
             return 401, {"error": "unauthorized"}
         self.stream_sweep()
         if time.monotonic() - self.stream_known.get(sid, -1e9) > self.STREAM_RECHECK_S:

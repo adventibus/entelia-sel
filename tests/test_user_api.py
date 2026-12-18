@@ -316,7 +316,8 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
                                  d.done(ALICE, s, key)["result"])[1]
     post = poster(sid)
     c1 = d.open(ALICE, sid, "c1")
-    assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] == ""
+    assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] \
+        == "the model gave no answer"  # the script answers the command's output: none
     assert file(d, ALICE, sid, "w1", action="write", path="/users/alice/notes/kept.md", text="from the api")["ok"] is not None
     assert post("e1", op="end") == {"ok": {}}
     status, got = d.call("GET", f"/v1/sessions/{sid}", ALICE)

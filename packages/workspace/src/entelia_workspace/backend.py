@@ -27,6 +27,7 @@ not the only one, and it does so without a separate check before the use (no TOC
 
 from __future__ import annotations
 
+import builtins
 from typing import Iterator, Protocol
 
 
@@ -67,7 +68,7 @@ class StorageBackend(Protocol):
         """The whole file, atomically, in place of what is there (``exclusive``: only where nothing is;
         False if something is). Anything temporary goes into the directory ``stage``."""
         ...
-    def tree(self, resource: str, path: str) -> list[tuple[str, int, float]]:
+    def tree(self, resource: str, path: str) -> builtins.list[tuple[str, int, float]]:  # ``list`` is the method above
         """Every file below ``path``: its relative name, bytes, and age in seconds by the storage's clock."""
         ...
     def remove(self, resource: str, path: str) -> None:

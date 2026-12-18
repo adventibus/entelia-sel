@@ -147,6 +147,7 @@ class AgentContract(Contract):
             self.fail("A1/changed", c, f"event {e['seq']} of an unknown kind {kind!r}")
 
     def resolution(self, c: Commit, x0: dict, e: dict, answered: list) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         def of(x: dict, st: tuple) -> dict:
             return next((r for r in x.get("resolutions") or [] if r["call_id"] == e["resolves"] and r["st"] in st), {})
         job = of(x0, ("checking",)).get("job")

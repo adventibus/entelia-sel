@@ -68,7 +68,9 @@ def installed_digest(module: str) -> str:
 
 
 def state_version(program: dict) -> tuple[int, list[int]]:
-    st = program.get("state") if isinstance(program.get("state"), dict) else {}
+    st = program.get("state")
+    if not isinstance(st, dict):
+        st = {}
     version = st.get("version", 1)
     accepts = st.get("accepts", [version, version])
     return version, accepts
@@ -81,7 +83,7 @@ def _reads(type_: str) -> tuple[int, int] | None:
     from entelia import packages
     try:
         package, _ = packages.spec(type_)
-        state = packages.program(type_).State
+        state = getattr(packages.program(type_), "State")  # any program class: one without a State is caught below
         if "format" not in state.field_schemas():
             return None
     except (packages.PackageError, AttributeError):

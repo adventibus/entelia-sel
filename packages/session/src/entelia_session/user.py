@@ -229,8 +229,11 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         numbered request (R3): placed in a lane of the view, authorized by the view's delegations,
         within R9's limits; otherwise nothing but the ``refused`` count changes."""
         value, s = json_input(body), ctx.state
-        op = value.get("op") if value is not None else None
-        u = admitted(s, authz.verify_assertion(value.get("assertion"), s.alias), op) if value is not None else None
+        if value is None:                   # not BoundAuthorized (R3, R7)
+            s.refused += 1
+            return
+        op = value["op"]                    # json_input gives a text op
+        u = admitted(s, authz.verify_assertion(value.get("assertion"), s.alias), op)
         if u is None:                       # not BoundAuthorized (R3, R7)
             s.refused += 1
         elif op in ("reserve", "lane_close", "release"):
@@ -253,6 +256,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 or not L.placed(s, u, lane, seq, op):
             s.refused += 1                  # unsequenced, or outside the requester's lane (R3, R6)
             return
+        assert isinstance(lane, str) and isinstance(seq, int)  # placed: a lane of the view, a number in it
         k, d = str(seq), digest(value)
         if k in s.requests:                 # I2: a retry changes nothing; a different request is a conflict
             if s.requests[k].digest != d and k not in s.conflicts:
@@ -384,7 +388,8 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             return ctx.defer()
         may = sorted({s.principal, *(d.to for d in L.viewed_delegations(s) if "respond" in d.scope)})
         s.prompts.append(Prompt(ctx.via, m.question, m.kind, m.about, m.conversation, may,
-                                *(us if P.is_users(us) else [] for us in (m.responders, m.observers))))
+                                m.responders if P.is_users(m.responders) else [],
+                                m.observers if P.is_users(m.observers) else []))
 
     def named(self, ctx: HandlerContext[SessionState], m: Any) -> Prompt | None:
         """The prompt whose ι the message names and came on; any other such message is refused."""
@@ -469,8 +474,10 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             r.status, r.out = Stage.DONE, out
         s.fresh.append(L.seq_mark(r.seq))
         if r.op == "close":
+            assert r.conversation is not None   # a close is taken only for an open conversation
             s.conversations[r.conversation].status = "closed"
         if r.op == "resolve" and (P.outcome(out) == "ok" or out == P.refused("already_resolved")):
+            assert r.resolve is not None        # a resolve is taken only with one
             s.effects = [e for e in s.effects if e.call_id != r.resolve["call_id"]]
         if call.purpose != For.FILE:
             self.note_effects(ctx, r.conversation, call.to, out, room - bounds.size(r.out))
@@ -510,9 +517,11 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     def checked(self, s: SessionState, e: Unresolved, out: dict) -> None:
         """Whether it may be said. The commit that answers the user is the decision (C-c)."""
+        assert e.asked is not None          # set when the check was asked
         r, e.asked = s.requests[e.asked], None
         got = resolution.looked_up(out)
         if got.get("allowed"):
+            assert r.resolve is not None    # the request is a resolve
             e.decision = resolution.decide([e.call_id, s.session, r.seq], {**r.resolve, **self.who(s, r)}, got)
             self.say(r, P.ok({"resolution": e.decision}))
         else:
@@ -543,7 +552,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         s.fresh = []                        # no input of this commit is left
         if bounds.size(s.to_value()) > bounds.payload() // 16:
             ctx.commit()                    # what came has a commit of its own
-        if not s.joined and ctx.owns(s.r):  # SEL5.4: the registry is its environment
+        if not s.joined and s.r is not None and ctx.owns(s.r):  # SEL5.4: the registry is its environment
             ctx.send(s.r, P.Member())
             s.joined = True
         self.tend(ctx)
@@ -571,7 +580,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 left = {n: c.out for n, c in sorted(s.closers.items()) if c.st != "settled"}
                 self.say(asked[0][1], P.ok({"cleanup_required": left} if left else {}))
         if not s.requests and not s.spawned and not s.untold and self.quiet(ctx) and all(c.status == "closed" for c in s.conversations.values()):
-            if ctx.owns(s.r):
+            if s.r is not None and ctx.owns(s.r):
                 ctx.send(s.r, P.Leave())
                 ctx.send(s.r, P.Stop())
             ctx.enter(Phase.LEAVING)
@@ -668,7 +677,10 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         closed here, or U's end given back through ι so that the service closes it. Those kept take no more than half the
         bytes headroom holds, but always the last one is."""
         s = ctx.state
-        settled = sorted((p for p in s.prompts if p.status != "pending"), key=lambda p: -p.settled)
+        def latest_first(p: Prompt) -> int:
+            assert p.settled is not None    # set together with its status (``respond``)
+            return -p.settled
+        settled = sorted((p for p in s.prompts if p.status != "pending"), key=latest_first)
         left, kept = L.limits()["bytes_headroom"] // 2, 0
         for p in settled[:settled_prompts()]:
             left -= bounds.size(p.to_value())
@@ -704,9 +716,10 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             if end is None:
                 self.say(r, P.refused("no_files"))
                 continue
+            assert r.file is not None       # a file request is taken only with one
             if r.file["op"] in L.READS and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.content() \
                     > lim["bytes"] - lim["bytes_headroom"]:
-                if any(x.op == "file" and x.status is Stage.DISPATCHED and x.file["op"] in L.READS for x in s.requests.values()):
+                if any(x.op == "file" and x.status is Stage.DISPATCHED and x.file is not None and x.file["op"] in L.READS for x in s.requests.values()):
                     return
                 self.say(r, P.refused("quota"))
                 continue
@@ -727,7 +740,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         for k, r in self.each(s, Stage.MAKING, *STARTS):
             asked = {(c.purpose, c.to) for c in s.calls.values() if c.about == k}
             # a new end of the same scope, made by the service (SEL11 W1)
-            due = [(For.DERIVE, e, {"op": "derive"}) for n, e in s.scoped.items() if n not in r.ends and ctx.owns(e)]
+            due: list[tuple[str, Endpoint, dict[str, Any]]] = [(For.DERIVE, e, {"op": "derive"}) for n, e in s.scoped.items() if n not in r.ends and ctx.owns(e)]
             if (path := settings_path(s.target)) and r.settings is None and (files := self.files(ctx)):
                 due.append((For.SETTINGS, files, {"op": "read", "path": path, "length": 4 * SETTINGS_MAX}))
             for purpose, to, req in self.paced(ctx, [d for d in due if d[:2] not in asked], lambda _: L.ENTRY):
@@ -742,7 +755,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         included."""
         s = ctx.state
         target, given = s.target["type"], {**agent_init(s, "", r.op), **(r.settings or {})}
-        tools = {n: e for n, e in r.ends.items() if ctx.owns(e)}
+        tools = {n: e for n, e in r.ends.items() if e is not None and ctx.owns(e)}
         r.ends = {}
         try:                                # the target's own initialization contract decides; nothing is done if it refuses
             packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE), "tools": dict.fromkeys(tools, PROBE)})
@@ -750,6 +763,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             for e in tools.values():
                 ctx.transfer(e, via=e)
             return self.say(r, P.refused("bad_target"))
+        assert s.r is not None              # make_agents checked that it is owned
         registry = ctx.duplicate(s.r)
 
         def params(me: Endpoint) -> dict:
@@ -772,7 +786,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         """To the conversation's Agent; answered with its answer. A decision on an effect whose Agent has ended is ours."""
         s = ctx.state
         for k, r in self.each(s, Stage.ACCEPTED, *RELAYED):
-            c = s.conversations.get(r.conversation)
+            c = s.conversations.get(r.conversation) if r.conversation is not None else None
             if c is None and r.op == "resolve":
                 continue                    # ``settle_effects``
             if c is None or c.status != "open" or not self.there(ctx, c.end):
@@ -780,7 +794,12 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 continue
             if r.op == "close":
                 c.status = "closing"
-            said = {"text": r.text} if r.op == "message" else {**r.resolve, **self.who(s, r)} if r.op == "resolve" else {}
+            said: dict[str, Any] = {}
+            if r.op == "message":
+                said = {"text": r.text}
+            elif r.op == "resolve":
+                assert r.resolve is not None    # a resolve is taken only with one
+                said = {**r.resolve, **self.who(s, r)}
             r.status = Stage.DISPATCHED
             self.call(ctx, c.end, {"op": r.op, **said}, For.CONVERSATION, k)
             r.text, r.resolve = brief(r.text), brief(r.resolve)
@@ -789,6 +808,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def settle_effects(self, ctx: TransitionContext[SessionState]) -> None:
         s = ctx.state
         for k, r in self.each(s, Stage.ACCEPTED, "resolve"):
+            assert r.resolve is not None    # a resolve is taken only with one
             e = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
             if e is None or e.decision is not None:
                 self.say(r, P.refused("already_resolved"))

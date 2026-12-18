@@ -48,7 +48,7 @@ class BoundsContract(Contract):
         carried = sum(_payload(s[f]) for s in c.steps for f in ("data", "init", "rest", "value") if isinstance(s.get(f), list))
         if carried > PAYLOAD:
             self.fail("commit", c, f"a commit carries {carried} bytes of data, more than {PAYLOAD}")
-        if c.final is None or not str(c.type).startswith("std."):
+        if c.final is None or c.type is None or not c.type.startswith("std."):
             return
         size = len(codec.encode({"type": c.type, "state": c.final}))
         if size > STATE // 2:
@@ -65,6 +65,7 @@ class BoundsContract(Contract):
             self.session(c, size)
 
     def session(self, c: Commit, size: int) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         requests = c.final.get("requests") or {}
         ending = any(r["op"] == "end" for r in requests.values())
         reserved = reserved_bytes(c.final)

@@ -223,8 +223,10 @@ class StdWorker(Worker):
 
     def _hold_to_format(self, type_: str, state: Any) -> None:
         why, ctx = lock.unreadable(type_, state), current()
+        assert ctx is not None              # called in on_activation, where the SDK has set it
         if why is None:
-            return ctx.report("state_format", None)
+            ctx.report("state_format", None)
+            return
         ctx.report("state_format", {**why, "executor": ctx.executor, "detail": lock.told(why)})
         raise StopWorker(lock.told(why))
 
@@ -238,6 +240,7 @@ class StdWorker(Worker):
         if not alias or alias in self._bound or self._exposure is None:
             return
         ctx = current()
+        assert ctx is not None              # the SDK sets it for on_activation
         self._exposure.claim(alias, ctx.executor, ctx.worker, ctx.right)
         self._bound.add(alias)
         log.info("bound alias %s to %s", alias, ctx.executor)

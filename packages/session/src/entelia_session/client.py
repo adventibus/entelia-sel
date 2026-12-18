@@ -57,7 +57,8 @@ class SessionClient:
         held = self.lanes.get(name)
         if held is not None and held[1] < held[2]:
             return held
-        deadline, asked = time.monotonic() + self.lane_timeout_s, {}
+        deadline = time.monotonic() + self.lane_timeout_s
+        asked: dict[str, Any] = {}  # the reserve repeated: its lane id and body
         while True:
             if not asked:
                 status, view = self.view()
@@ -194,7 +195,7 @@ class SessionClient:
         """Writes ``data`` in parts; the file appears whole, at the end. Given the same ``upload`` id and
         data again (after a failure, also by another client), it continues where the storage stands.
         ``part``: the bytes in one part, if fewer than the largest allowed."""
-        said = {"upload": upload or secrets.token_hex(16), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        said: dict[str, Any] = {"upload": upload or secrets.token_hex(16), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         at = self.file("write_status", path, **said)
         size = min(part or len(data), at["ok"]["part_bytes"]) if "ok" in at else 0
         while "ok" in at and at["ok"]["next"] < len(data):

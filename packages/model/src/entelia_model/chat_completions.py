@@ -92,7 +92,8 @@ class ChatCompletions:
 
     @staticmethod
     def _assembled(lines: Any, on_delta: Callable[[str], None]) -> dict:
-        text, calls, finish, done = [], {}, None, False
+        calls: dict[int, list[dict[str, Any]]] = {}  # tool call fragments by their index in the stream
+        text, finish, done = [], None, False
         for raw in lines:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
             done = done or line == "data: [DONE]"

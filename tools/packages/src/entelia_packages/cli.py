@@ -138,6 +138,7 @@ def main(argv: list[str] | None = None) -> None:
             subprocess.run(args.on_handoff, shell=True, check=True,
                            env={**os.environ, "ENTELIA_HANDOFF": str(Path(cfg.home) / "handoff" / f"{h['package'].replace('/', '.')}.json")})
     sup = Supervisor(cfg, on_handoff=handed, log=lambda m: print(m, file=sys.stderr))
+    out: dict | list[dict]  # what the command answers, printed as JSON
     try:
         if args.cmd == "status":
             out = sup.status()

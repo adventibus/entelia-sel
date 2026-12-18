@@ -33,7 +33,7 @@ import json
 import logging
 import re
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, TypeGuard
 
 from entelia_std import bounds
 from entelia_std import protocol as P
@@ -69,7 +69,7 @@ def scope_dir(prefix: str) -> str:
     return f"{STAGE}/{hashlib.sha256(prefix.encode()).hexdigest()[:24]}"
 
 
-def natural(v: Any) -> bool:
+def natural(v: Any) -> TypeGuard[int]:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 

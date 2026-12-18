@@ -132,10 +132,12 @@ class AdminUser:
         r = self.http.get("/v1/external/admin/data")
         r.raise_for_status()
         body = r.json()
-        why = lock.unreadable(*state_of(body["data"]))
+        s = state_of(body["data"])
+        assert s is not None  # the Admin User is a standard executor: its data is a typed state
+        why = lock.unreadable(*s)
         if why:  # another build's system: nothing is asked of it
             raise ToolError(lock.told(why))
-        return state_of(body["data"])[1], body["journal_length"], body["generation"]
+        return s[1], body["journal_length"], body["generation"]
 
     def ends(self) -> dict:
         return self.data()[0]["ends"]

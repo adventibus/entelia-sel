@@ -49,7 +49,9 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
     @on_input()
     def on_order(self, ctx: HandlerContext[AdminState], body: bytes):
         s, x = ctx.state, json_input(body)
-        key = x.get("key") if x is not None else None
+        if x is None:
+            return
+        key = x.get("key")
         if not isinstance(key, str) or key in s.results or key in [o.key for o in s.orders] + [c.about for c in s.calls.values()]:
             return
         name = lambda field: x[field] if isinstance(x.get(field), str) else None    # noqa: E731
@@ -65,8 +67,8 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         ok = out["ok"] if P.outcome(out) == "ok" and isinstance(out["ok"], dict) else {}
         left = ok["left"] if isinstance(ok.get("left"), dict) else {}       # other ends given back with the answer
         for name, r in [(call.about, ok.get("ep")), *((f"{call.about}:{n}", r) for n, r in left.items())]:
-            if ctx.owns(P.ep(r)):
-                s.ends[name] = P.ep(r)
+            if (end := P.ep(r)) is not None and ctx.owns(end):
+                s.ends[name] = end
 
     @state
     def serve(self, ctx: TransitionContext[AdminState]):
@@ -81,9 +83,10 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         s = ctx.state
         to, registry, gift = (s.ends.get(n) for n in (order.to, order.registry, order.give))
         wanted = [to, *([registry] if order.req is None else []), *([gift] if order.give else [])]
-        if not all(ctx.owns(e) for e in wanted) or gift is not None and gift == to:
+        if to is None or not all(ctx.owns(e) for e in wanted) or gift is not None and gift == to:
             s.results[order.key] = P.refused("no_such_end")
         elif order.req is None:
+            assert registry is not None     # in wanted, so owned
             new = ctx.duplicate(registry)
             ctx.transfer(new, via=to)
             ctx.send(to, P.Env(P.ref(new)))

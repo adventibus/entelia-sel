@@ -103,6 +103,7 @@ class _Session:
         r, err = self.post(init, sent_matters=False)
         if err is not None:
             return err
+        assert r is not None  # post has a response whenever it has no error
         answer = _answer(r, 0) if r.status_code < 400 else None
         if answer is None or "result" not in answer:
             return answer or {"error": {"message": f"initialize: HTTP {r.status_code}"}}
@@ -121,6 +122,7 @@ class _Session:
             r, err = self.post(msg, sent_matters=True)
             if err is not None:
                 return err
+            assert r is not None  # post has a response whenever it has no error
             if r.status_code == 404 and "Mcp-Session-Id" in self.headers and not attempt:
                 # the server ended the session; it did not process the request: open it again
                 self.open = False

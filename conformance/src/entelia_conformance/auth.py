@@ -29,7 +29,7 @@ from .tools import introduced
 REFERENCE = re.compile(r"cred-[0-9a-f]{24}")
 
 
-def bindings(x: dict) -> dict[str, tuple]:
+def bindings(x: dict) -> dict[str | None, tuple]:
     """``end → (principal, resources or None for every one)``."""
     return {end(b[0]): (b[1], tuple(b[2]) if len(b) > 2 else None) for b in x.get("bound") or []}
 
@@ -43,8 +43,9 @@ class AuthContract(Contract):
 
     def step(self, c: Commit) -> None:
         for _, child in c.spawns:
-            t, x = c.after.states.get(child, (None, None))
+            t, x = c.after.states.get(child, (None, {}))
             for e in bindings(x) if t == "std.auth" else ():
+                assert e is not None  # an end the state holds; indexing fails on None
                 ch = c.after.channels.get(e[:-1])
                 if ch is None or ch[e[-1]]["owner"] != child:
                     self.fail("initial", c, f"{child} created with a binding of {e}, not an end of its own")
@@ -54,6 +55,7 @@ class AuthContract(Contract):
         for e, b in b0.items():
             if e not in b1:
                 self.met["binding removed"] += 1
+                assert e is not None  # an end the state holds; ``closed_by`` fails on None
                 if not c.closed_by(e):
                     self.fail("binding", c, f"the binding of {e} removed, its channel not closed")
             elif b1[e] != b:
@@ -64,7 +66,7 @@ class AuthContract(Contract):
             if e in b0:
                 continue
             self.met["binding new"] += 1
-            if not any((via, e) in c.dups and end((ok(out) or {}).get("ep")) == dual(e)
+            if not any((via, e) in c.dups and e is not None and end((ok(out) or {}).get("ep")) == dual(e)
                        and self.given(b1[e], q, b0.get(via), via in admins) for via, _, q, out in results):
                 self.fail("binding", c, f"{e} bound to {b1[e]} by no session or derive that gives it")
         for via, k, q, out in results:

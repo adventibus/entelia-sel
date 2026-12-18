@@ -164,7 +164,9 @@ def normal(v: Any) -> Any:
     have one digest: an integer of the codec's range as an integer (``1.0``, ``10e-1`` → ``1``), any
     other as its digits and a power of ten (``0.5``, ``5e-1``, ``0.50`` → ``5e-1``)."""
     if is_number(v):
-        sign, whole, fraction, power = NUMBER.fullmatch(v[KEY]).groups()
+        m = NUMBER.fullmatch(v[KEY])
+        assert m is not None                # is_number(v)
+        sign, whole, fraction, power = m.groups()
         digits = (whole + (fraction or "")).lstrip("0")
         e = int(power or 0) - len(fraction or "")
         kept = digits.rstrip("0")

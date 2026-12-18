@@ -87,6 +87,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             if k.st is St.INTENT:
                 k.st, k.out = St.DONE, P.ok({"answer": m.answer, "by": m.principal})
                 self.answer_later(ctx, k.job, k.out)
+            assert k.out is not None    # every state but INTENT has its answer
             said = k.out["ok"] if P.outcome(k.out) == "ok" else {"why": "withdrawn"}
         s.notices.append(Notice(ctx.via, m.request, said))
 
@@ -149,9 +150,12 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         only = {f: req.get(f) for f in ("responders", "observers")}
         if not isinstance(question, str) or not ctx.owns(s.parent) or not all(map(P.is_users, only.values())) \
                 or not P.is_about(kind, about) or not isinstance(conversation, str | None):
-            return self.reply(ctx, job, P.refused("bad_request"))
+            self.reply(ctx, job, P.refused("bad_request"))
+            return
         if bounds.size(req) > bounds.prompt():
-            return self.reply(ctx, job, P.refused("too_long"))
+            self.reply(ctx, job, P.refused("too_long"))
+            return
+        assert s.parent is not None         # ctx.owns(s.parent) above
         iota = ctx.duplicate(s.parent)
         ctx.send(iota, P.Prompt(question, **{f: None if us is None else sorted(set(us)) for f, us in only.items()},
                                 kind=kind, about=about, conversation=conversation))

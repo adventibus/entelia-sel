@@ -355,8 +355,9 @@ def summarize_request(summary: str, events: list[dict], chars: int) -> dict:
 def summary_of(out: Any) -> str | None:
     """The summary a Model's answer gives. ``None``: it gives none, or not all of it (refused, cut off, calls)."""
     r = out.get("ok") if isinstance(out, dict) else None
-    whole = isinstance(r, dict) and r.get("stop") == "end" and not r.get("calls") and isinstance(r.get("text"), str)
-    return r["text"] or None if whole else None
+    if not (isinstance(r, dict) and r.get("stop") == "end" and not r.get("calls") and isinstance(r.get("text"), str)):
+        return None
+    return r["text"] or None
 
 
 # ---- Reasoning ----------------------------------------------------------------------------------------

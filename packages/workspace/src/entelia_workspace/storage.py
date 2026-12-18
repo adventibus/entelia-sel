@@ -23,6 +23,7 @@ directory is outside this contract."""
 
 from __future__ import annotations
 
+import builtins
 import errno
 import fcntl
 import os
@@ -63,7 +64,7 @@ class _Walk:
         for fd in self.fds:
             os.close(fd)
 
-    def open(self, name: str, at: int | None, create: bool = False) -> int | None:
+    def open(self, name: str, at: int, create: bool = False) -> int | None:
         """The directory ``name`` under ``at`` (never through a link); None if absent or not a
         directory (a file in the way), unless ``create``."""
         try:
@@ -112,11 +113,12 @@ class LocalStorage:
         return fd
 
     def _dir(self, w: _Walk, resource: str, comps: list[str], create: bool = False) -> int | None:
-        fd: int | None = self._root(w, resource)
+        fd = self._root(w, resource)
         for c in comps:
-            fd = w.open(c, fd, create)
-            if fd is None:
+            inner = w.open(c, fd, create)
+            if inner is None:
                 return None
+            fd = inner
         return fd
 
     def _split(self, prefix: str, path: str) -> tuple[list[str], str | None]:
@@ -304,7 +306,7 @@ class LocalStorage:
                 except FileNotFoundError:
                     pass
 
-    def tree(self, resource: str, path: str) -> list[tuple[str, int, float]]:
+    def tree(self, resource: str, path: str) -> builtins.list[tuple[str, int, float]]:  # ``list`` is the method above
         now, out = time.time(), []
         with _Walk() as w:
             top = self._dir(w, resource, _parts("/", path)[1])

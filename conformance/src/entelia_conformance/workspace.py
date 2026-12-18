@@ -54,7 +54,7 @@ def below(a: tuple, b: tuple) -> bool:
     return inside(a[0], b[0]) and (a[1] == b[1] or (a[1], b[1]) == ("r", "rw"))
 
 
-def scopes(x: dict) -> dict[str, tuple]:
+def scopes(x: dict) -> dict[str | None, tuple]:
     return {end(e): (prefix, mode) for e, prefix, mode in x.get("scopes") or []}
 
 
@@ -67,9 +67,10 @@ class WorkspaceContract(Contract):
 
     def step(self, c: Commit) -> None:
         for e, child in c.spawns:
-            t, x = c.after.states.get(child, (None, None))
+            t, x = c.after.states.get(child, (None, {}))
             for s in scopes(x) if t == "std.workspace" else ():  # InitialScopes
                 self.met["initial scope"] += 1
+                assert s is not None  # an end the state holds; indexing fails on None
                 ch = c.after.channels.get(s[:-1])
                 if ch is None or ch[s[-1]]["owner"] != child:
                     self.fail("W0/initial", c, f"{child} created with a scope for {s}, not an end of its own")
@@ -85,10 +86,12 @@ class WorkspaceContract(Contract):
 
     def kept(self, c: Commit) -> None:
         """W0."""
+        assert c.final is not None  # ``step`` calls it only with a final state
         s0, s1 = scopes(c.view), scopes(c.final)
         for e, s in s0.items():
             if e not in s1:
                 self.met["W0 entry removed"] += 1
+                assert e is not None  # an end the state holds; ``closed_by`` fails on None
                 if not c.closed_by(e):
                     self.fail("W0/removed", c, f"the scope of {e} removed, its channel not closed")
             elif s1[e] != s:
@@ -98,6 +101,7 @@ class WorkspaceContract(Contract):
         new = [e for e in s1 if e not in s0]
         for e in new:
             self.met["W0 entry new"] += 1
+            assert e is not None  # an end the state holds; ``closed_before`` fails on None
             if c.closed_before(e):
                 self.fail("W0/new", c, f"a scope for {e}, whose channel an earlier commit closed")
             across = [a for a, f in c.dups if f == e]
@@ -121,6 +125,7 @@ class WorkspaceContract(Contract):
         return ("/" + "/".join(p), q.get("mode", parent[1])) if p is not None else None
 
     def results(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         s0, s1 = scopes(c.view), scopes(c.final)
         for via, k, q, out in introduced(c):
             scope, op = s0.get(via), q["op"]

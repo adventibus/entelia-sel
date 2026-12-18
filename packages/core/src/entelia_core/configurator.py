@@ -206,6 +206,7 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
         return _prepare(s, req, name, locked)
     if locked is None:
         return P.refused("not_locked")
+    assert isinstance(name, str)  # locked is only found under a text name
     sw = locked.get("switch")
     if op in ("withdraw", "allow"):  # provisioning only; nothing is ended or removed
         if bool(locked.get("withdrawn")) == (op == "withdraw"):  # already so: no new version
@@ -236,6 +237,7 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
     why, new = _compatible(locked, req)
     if why is not None:
         return why
+    assert new is not None  # _compatible gives one of the two
     new = _keep_withdrawn(s, locked, new)
     s.lock = {**s.lock, name: new}
     return P.ok({"upgraded": name, "version": new["version"]})
@@ -331,6 +333,7 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
             else None if ctx.owns(root) else "no_admin_end"
         if why is not None:
             return self.answer_later(ctx, job, P.refused(why))
+        assert root is not None  # owned, or why is set
         s.run, s.plan, s.ends = job, req["plan"], {"root": root}
         s.steps = {st["id"]: Step() for st in s.plan}
         s.lock = req["lock"] if isinstance(req.get("lock"), dict) else {}
@@ -359,7 +362,7 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         ok = P.outcome(out) == "ok"
         s.steps[id_] = Step("done" if ok else "failed", out)
         end = P.ep(P.ok_end(out))
-        if ok and ctx.owns(end):
+        if ok and end is not None and ctx.owns(end):
             s.ends[id_] = end
             if next(st for st in s.plan if st["id"] == id_).get("pair") and ctx.owns(end.dual):
                 s.ends[f"{id_}:peer"] = end.dual    # a channel to itself: both ends kept (C3)
@@ -430,6 +433,7 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
     def answer_run(self, ctx: TransitionContext[ConfiguratorState], phase):
         """The run has ended: its answer, and every end held goes back with it (§8.2 (6))."""
         s = ctx.state
+        assert s.run is not None  # set by start, before RUNNING
         held = {n: e for n, e in s.ends.items() if ctx.owns(e)}
         root = held.pop("root", None)
         result = {"phase": phase.value, "failed": s.failed, "steps": {i: v.st for i, v in s.steps.items()},

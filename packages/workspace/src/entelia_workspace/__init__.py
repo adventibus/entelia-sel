@@ -73,9 +73,10 @@ class Workspace(ToolService[WorkspaceState]):
             return P.refused("no_scope")
         prefix, mode = by.prefix, by.mode
         if req["op"] == "narrow":
-            prefix, mode = S.norm(req.get("prefix")), req.get("mode", by.mode)
-            if prefix is None or not S.within(prefix, by.prefix) or mode not in ("r", "rw") or (mode == "rw" and by.mode != "rw"):
+            asked, mode = S.norm(req.get("prefix")), req.get("mode", by.mode)
+            if asked is None or not S.within(asked, by.prefix) or mode not in ("r", "rw") or (mode == "rw" and by.mode != "rw"):
                 return P.refused("beyond_scope")
+            prefix = asked
         mine = ctx.duplicate(job.via)
         s.scopes.append(Scope(mine, prefix, mode))
         return P.ok({"ep": P.ref(mine.dual)})

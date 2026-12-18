@@ -14,6 +14,7 @@ PUT is atomic); "directories" are key prefixes."""
 
 from __future__ import annotations
 
+import builtins
 import os
 import posixpath
 import tempfile
@@ -115,11 +116,13 @@ class S3Storage:
         if offset >= st["size"] or not length:
             return b"", st["size"], st["version"]
         got = self._object(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
-        return got and (got["Body"].read(), int(got["ContentRange"].rpartition("/")[2]), got["ETag"].strip('"'))
+        if got is None:
+            return None
+        return got["Body"].read(), int(got["ContentRange"].rpartition("/")[2]), got["ETag"].strip('"')
 
     def _get(self, resource: str, prefix: str, path: str, **ranged: str) -> bytes | None:
         got = self._object(resource, prefix, path, **ranged)
-        return got and got["Body"].read()
+        return None if got is None else got["Body"].read()
 
     def _object(self, resource: str, prefix: str, path: str, **ranged: str) -> dict | None:
         client, bucket, root = self._target(resource)
@@ -218,11 +221,11 @@ class S3Storage:
             client.put_object(Bucket=bucket, Key=self._key(root, p), Body=f)
             return True
 
-    def _below(self, resource: str, path: str) -> tuple[Any, str, str, list[tuple[dict, datetime]]]:
+    def _below(self, resource: str, path: str) -> tuple[Any, str, str, builtins.list[tuple[dict, datetime]]]:  # ``list`` is the method above
         """The objects below ``path``, each with the service's time when it was listed."""
         client, bucket, root = self._target(resource)
         base = self._key(root, _scoped("/", path)) + "/"
-        out: list[tuple[dict, datetime]] = []
+        out: builtins.list[tuple[dict, datetime]] = []
         for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=base):
             said = page["ResponseMetadata"]["HTTPHeaders"].get("date")
             now = parsedate_to_datetime(said) if said else datetime.now(timezone.utc)
@@ -230,7 +233,7 @@ class S3Storage:
         return client, bucket, base, out
 
     @_guarded
-    def tree(self, resource: str, path: str) -> list[tuple[str, int, float]]:
+    def tree(self, resource: str, path: str) -> builtins.list[tuple[str, int, float]]:
         _, _, base, found = self._below(resource, path)
         return [(o["Key"][len(base):], o["Size"], (now - o["LastModified"]).total_seconds()) for o, now in found]
 

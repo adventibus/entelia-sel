@@ -202,8 +202,8 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                         asked.add((r["resolve"].get("call_id"), r["resolve"].get("disposition"), r["by"]))
     told = {cid: r["resolution"] for cid, r in rows.items() if r.get("resolution")}
     for cid, x in {**decided, **told}.items():
-        said = {k: v for k, v in x.items() if k not in ("evidence", "note")} if cid in brief else x
-        if cid in told and decided.get(cid) != said:
+        given = {k: v for k, v in x.items() if k not in ("evidence", "note")} if cid in brief else x
+        if cid in told and decided.get(cid) != given:
             if cid in decided or not restored:
                 fail("unauthorized-resolution", f"{cid}: the ledger's resolution is not one an Agent committed")
             continue
@@ -214,8 +214,9 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
 
     # ---- unfounded-abandoned ----------------------------------------------------------------------------------
     claimed = {cid for cid, r in rows.items() if (r.get("provenance") or {}).get("intent") == "rolled_back"} | set(abandoned)
-    for cid in claimed if outcome is not None else ():
-        r = rows.get(cid)
-        if r is None or not any(outcome(x, n) == "rolled_back" for x, n in r["intents"] if x is not None and n is not None):
-            fail("unfounded-abandoned", f"{cid} called abandoned; the Engine does not say its intent was rolled back")
+    if outcome is not None:
+        for cid in claimed:
+            r = rows.get(cid)
+            if r is None or not any(outcome(x, n) == "rolled_back" for x, n in r["intents"] if x is not None and n is not None):
+                fail("unfounded-abandoned", f"{cid} called abandoned; the Engine does not say its intent was rolled back")
     return bad

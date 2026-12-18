@@ -12,6 +12,7 @@ sender waits, and nothing is lost.
 of an initial state has its default (``check``), so a type's descriptor says all there is to know."""
 from __future__ import annotations
 
+import builtins
 import logging
 from dataclasses import fields
 from collections.abc import Callable, Iterable, Iterator
@@ -89,6 +90,7 @@ X = TypeVar("X")
 class Service(Generic[S]):
     """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
     type: ClassVar[str]
+    State: ClassVar[builtins.type[State]]   # set by StandardExecutor, which every program also is (``type`` is ours)
     OPS: frozenset[str] = frozenset()
     INIT: tuple[str, ...] = ()              # the fields a creator may set
     PARAMS: ClassVar[dict[str, dict]] = {}          # of these, what a provider's policy may let a requester choose, with its schema

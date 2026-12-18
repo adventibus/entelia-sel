@@ -145,6 +145,8 @@ class FsScope:
         """``data`` written only if the stored file's digest (None: absent) is in ``allowed``,
         compared and replaced under the writers' lock: "done" or "conflict"."""
         d, name = self._locked_dir(rel, create=True), rel.rsplit("/", 1)[-1]
+        if d is None:  # created just above and removed meanwhile by another writer: not what was compared
+            return "conflict"
         try:
             if self._current(d, name) not in allowed:
                 return "conflict"
@@ -288,7 +290,7 @@ def filesystem_source(cfg: dict[str, Any], attached: dict) -> Path:
     return Path(src)
 
 
-SCOPES = {"filesystem": FsScope, "s3": S3Scope}
+SCOPES: dict[str, type[FsScope] | type[S3Scope]] = {"filesystem": FsScope, "s3": S3Scope}
 
 
 def scope(cfg: dict[str, Any], attached: dict) -> Any:
@@ -421,6 +423,7 @@ def refresh(cfg: dict[str, Any], attached: dict, work: str, manifest: str, max_b
             p = top / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
+            assert theirs is not None  # the digest of data
             m[rel] = theirs
         pulled.append(rel)
     _save(man, m)
@@ -463,6 +466,7 @@ def write_back(cfg: dict[str, Any], attached: dict, work: str, manifest: str) ->
             m.pop(rel, None)
             deleted.append(rel)
         else:
+            assert mine is not None  # the digest of data
             m[rel] = mine
             written.append(rel)
     _save(man, m)
