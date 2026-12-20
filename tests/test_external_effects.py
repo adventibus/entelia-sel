@@ -12,6 +12,7 @@ from deployment import until
 from entelia_std import effects, effects_admin
 from entelia_std.effects import Ledger
 
+from invocations import invoked_once, same_command
 from test_conversations import ALICE, BOB, opened, post
 
 CHAT = pytest.mark.definition(lambda doc: None, {"model": "chat"})
@@ -116,6 +117,7 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
     assert (d.dir / "ws" / "users" / "alice" / "made.txt").read_text() == "once\n"
     made = [r for r in ledger(d).rows() if r["identity"]["op"] == "run"]
     assert len(made) == 2 == len({r["call_id"] for r in made}) and len(runs(d)) == 2
+    assert same_command(invoked_once(d)) == 1  # the uncertain call never ran again; the new call for it did
 
 
 @CHAT
@@ -248,6 +250,7 @@ def test_a_restore_never_repeats_what_ran(deployment, point):
     out = d.done(ALICE, sid, "m1")["result"]["ok"]
     assert [u["call_id"] for u in out["uncertain"]] == [call_id]
     assert len(runs(d)) == 1 and count.read_text() == "once\n"
+    invoked_once(d)
     # the principal knows it happened: what the ledger kept goes with the statement
     assert resolve(d, sid, "r1", call_id, "happened")["ok"]["resolution"]["basis"] == "statement"
 

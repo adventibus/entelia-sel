@@ -223,8 +223,13 @@ def test_a_conversation_runs_on_s3_storage_with_no_local_fallback(deployment):
     assert post(d, sid, "m2", op="message", conversation="c1", text="hello")["ok"]["text"].startswith("echo: hello")
     s3 = S3Storage({"s3": d.storage["s3"]})
     root = f"/users/alice/.entelia/conversations/{sid}/{c1}/transcript"
-    until(lambda: len(s3.list("users", "/", root)) >= 4, 30, "the transcript archived in the bucket")
-    events = harness.transcript({n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)})
+
+    def archived() -> list[dict]:
+        files = {n: s3.read("users", "/", f"{root}/{n}") for n in s3.list("users", "/", root)}
+        return harness.transcript(files) if files else []
+    # the archive is written by calls of its own, after the answer: both turns, each ended by its answer
+    until(lambda: sum(e["kind"] == "answer" for e in archived()) >= 2, 30, "the transcript archived in the bucket")
+    events = archived()
     assert [e["text"] for e in events if e["kind"] == "user"] == [f"read {PLAN}", "hello"]
     assert not (d.dir / "ws" / "users" / "alice" / ".entelia").exists()  # nothing on the local disk
 

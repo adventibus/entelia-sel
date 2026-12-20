@@ -56,6 +56,7 @@ class Discovery(Service[AgentState]):
     @handle(P.Env)
     def on_env(self, ctx: HandlerContext[AgentState], m: P.Env) -> None:
         s = ctx.state
+        assert ctx.via is not None  # a message came through an end
         if s.env == P.pending_env(P.ref(ctx.via)) and ctx.owns(P.ep(m.ep)):
             s.env = P.endpoint_env(m.ep)
         else:

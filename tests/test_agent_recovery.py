@@ -2,13 +2,15 @@
 Agent runs alone in its pool (``agent``); its Worker is killed while the Agent waits for the
 model, while it waits for a tool, and after the tool has answered but before the Agent read the
 answer. Each time a new Agent Worker resumes from the committed state and the task completes, with
-the tool's external effect made once."""
+the tool's external effect made once: each call invoked at most once (``invocations.py``), while every task asks
+for the same command anew, a call of its own that runs."""
 
 from __future__ import annotations
 
 import json
 
 from deployment import until
+from invocations import invoked_once, same_command
 
 ALICE = "tok-alice"
 TASK = "summarize /users/alice/notes/plan.md"
@@ -89,3 +91,5 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
     assert "lines: 3" in finished("t3")
     assert lines(sandbox_log) == runs + 1
     assert all(json.loads(r)["tag"] for r in sandbox_log.read_text().splitlines())
+    made = invoked_once(d)  # no call of the three invoked twice
+    assert len(made) == 3 and same_command(made) == 2  # one command, asked for by three calls: each ran

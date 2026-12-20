@@ -15,6 +15,7 @@ from deployment import until
 from entelia_agent import harness
 
 import test_real_model as real
+from invocations import invoked_once, same_command
 from test_external_effects import listed, lose_a_run, resolve, runs
 
 ALICE, MODEL = real.ALICE, real.MODEL
@@ -141,8 +142,8 @@ def test_the_agents_worker_is_killed_while_the_model_thinks_and_while_a_tool_run
     d.start_worker("agents-3", "agents")
     out = d.done(ALICE, sid, "m1", timeout=240)["result"]
     assert "survived-9" in out["ok"]["text"], out
-    made = [json.dumps(r["argv"]) for r in runs(d)]
-    assert len(made) == len(set(made)), made  # no call was made twice
+    made = invoked_once(d)  # no call was invoked twice, whatever the model asked for anew
+    print(f"runs: {len(made)}; asked for again by the model: {same_command(made)}")  # the model's measure
 
 
 @pytest.mark.definition(real.real_model, {})
@@ -160,6 +161,7 @@ def test_an_unknown_effect_is_told_and_settled(deployment):
     assert "ok" in say(d, sid, "m2", "I checked the directory myself and recorded it: the command did not happen, so it is safe. I decide "
                        "that it is to be run now, as a new call. Call sandbox__run with the same command and dir.")
     assert len(runs(d)) >= 2 and (d.dir / "ws" / "users" / "alice" / "made.txt").read_text() == "once\n"
+    invoked_once(d)  # the uncertain call never ran again; what ran after is a call of its own
 
 
 @pytest.mark.definition(real.real_model, {})

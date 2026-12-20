@@ -178,6 +178,7 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
 
     @handle(P.Member)
     def on_member(self, ctx: HandlerContext[RegistryState], m):
+        assert ctx.via is not None  # a message came through an end
         ctx.state.members.add(ctx.via)
 
     @handle(P.Leave)

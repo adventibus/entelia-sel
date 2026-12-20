@@ -74,8 +74,10 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
     def on_respond(self, ctx: HandlerContext[InteractionState], m: P.Respond) -> None:
         """SEL10's admission (``ResponseAdmitted``): the call recorded under ι is pending and its
         question admits the responder. Then its ``intent`` becomes ``done``."""
-        s, q = ctx.state, ctx.state.questions.get(ctx.via)
-        if q is None or not P.names_channel(ctx.via, m) or not P.is_key(m.request):
+        via = ctx.via
+        assert via is not None  # a message came through an end
+        s, q = ctx.state, ctx.state.questions.get(via)
+        if q is None or not P.names_channel(via, m) or not P.is_key(m.request):
             s.strays += 1
             return
         k = self.under(s, q)
@@ -89,7 +91,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
                 self.answer_later(ctx, k.job, k.out)
             assert k.out is not None    # every state but INTENT has its answer
             said = k.out["ok"] if P.outcome(k.out) == "ok" else {"why": "withdrawn"}
-        s.notices.append(Notice(ctx.via, m.request, said))
+        s.notices.append(Notice(via, m.request, said))
 
     @handle(P.Withdraw)
     def on_withdraw(self, ctx: HandlerContext[InteractionState], m: P.Withdraw) -> None:

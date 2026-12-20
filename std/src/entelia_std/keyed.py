@@ -90,7 +90,7 @@ X = TypeVar("X")
 class Service(Generic[S]):
     """A program says what it serves (``OPS``), and what a request and an answer mean to it."""
     type: ClassVar[str]
-    State: ClassVar[builtins.type[State]]   # set by StandardExecutor, which every program also is (``type`` is ours)
+    State: builtins.type[S]   # set by StandardExecutor, which every program also is (``type`` is ours)
     OPS: frozenset[str] = frozenset()
     INIT: tuple[str, ...] = ()              # the fields a creator may set
     PARAMS: ClassVar[dict[str, dict]] = {}          # of these, what a provider's policy may let a requester choose, with its schema
@@ -138,19 +138,21 @@ class Service(Generic[S]):
         """An earlier call of the same caller is unread, and there may be room for one of them only. The earlier
         goes first: a caller releases no key while one below it is open, so with the later one kept, nothing
         would ever make room for the earlier."""
-        if type(job.key) is not int or ctx.view.unread(ctx.via) < 2 or self.taken(ctx.state, job.req) <= self.LIMIT() // 2:
+        if type(job.key) is not int or ctx.view.unread(job.via) < 2 or self.taken(ctx.state, job.req) <= self.LIMIT() // 2:
             return False
-        return any(P.is_call(c) and type(c.key) is int and c.key < job.key for c in ctx.view.messages(ctx.via, P.Call))
+        return any(P.is_call(c) and type(c.key) is int and c.key < job.key for c in ctx.view.messages(job.via, P.Call))
 
     # ---- what arrives -------------------------------------------------------------------------
     @handle(P.Call)
     def on_call(self, ctx: HandlerContext[S], m):
+        via = ctx.via
+        assert via is not None  # a message came through an end
         if not P.is_call(m):
             ctx.state.strays += 1
             return
-        job, mine = Job(ctx.via, m.key, m.req), ctx.state.calls.get(m.key)
-        if ctx.owns(ctx.via.dual):          # both ends are ours: nobody waits for the answer
-            if mine is not None and (mine.to, mine.req) == (ctx.via.dual, m.req):
+        job, mine = Job(via, m.key, m.req), ctx.state.calls.get(m.key)
+        if ctx.owns(via.dual):              # both ends are ours: nobody waits for the answer
+            if mine is not None and (mine.to, mine.req) == (via.dual, m.req):
                 self.settled(ctx, m.key, P.refused("returned"))     # our own call, that nobody has read
         elif bounds.size(m.req) + self.room(m.req) > min(bounds.message(), self.LIMIT() * 2 // 3):
             self.answer_later(ctx, job, P.refused("too_large"))
@@ -164,10 +166,11 @@ class Service(Generic[S]):
 
     @handle(P.Reply)
     def on_reply(self, ctx: HandlerContext[S], m):
-        s = ctx.state
+        s, via = ctx.state, ctx.via
+        assert via is not None  # a message came through an end
         call = s.calls.get(m.key) if P.is_reply(m) else None
-        if call is None or call.to != ctx.via or call.req != m.req:
-            s.strays += not ctx.owns(ctx.via.dual)
+        if call is None or call.to != via or call.req != m.req:
+            s.strays += not ctx.owns(via.dual)
             return
         self.settled(ctx, m.key, m.out)
 

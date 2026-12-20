@@ -380,6 +380,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         ``responders``: the asker's. It is taken when there is room for it, beyond what work may use (at the
         session's end, beyond what questions may); until then it stays unread, and is shown later."""
         s, lim = ctx.state, L.limits()
+        assert ctx.via is not None  # a message came through an end
         if any(p.iota == ctx.via for p in s.prompts):
             s.strays += 1
             return
@@ -393,7 +394,9 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     def named(self, ctx: HandlerContext[SessionState], m: Any) -> Prompt | None:
         """The prompt whose ι the message names and came on; any other such message is refused."""
-        p = next((p for p in ctx.state.prompts if p.iota == ctx.via), None) if P.names_channel(ctx.via, m) else None
+        via = ctx.via
+        assert via is not None  # a message came through an end
+        p = next((p for p in ctx.state.prompts if p.iota == via), None) if P.names_channel(via, m) else None
         ctx.state.strays += p is None
         return p
 
@@ -423,6 +426,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     @handle(P.Respond)
     def on_respond(self, ctx: HandlerContext[SessionState], m: P.Respond) -> None:
         """R4: U's own, unread when the service gave its end of ι back: it resolved nothing."""
+        assert ctx.via is not None  # a message came through an end
         if all(p.iota != ctx.via.dual for p in ctx.state.prompts):
             ctx.defer()
 

@@ -69,6 +69,7 @@ class Recorded(Service[R], Generic[R]):
     @handle(P.Release)
     def on_release(self, ctx: HandlerContext[R], m):
         s, via = ctx.state, ctx.via
+        assert via is not None  # a message came through an end
         if not P.is_release(m):
             s.strays += 1
             return
