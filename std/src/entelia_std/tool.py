@@ -5,8 +5,9 @@ differ takes the most demanding) and ``invoke``. ``LOCAL`` operations change onl
 nothing (``local``); ``READS`` are invoked but change nothing outside, so they are not in the ledger.
 
 An unsettled effect (``St.INTENT``, ``St.UNCERTAIN``) ends when someone with the right to it says what happened
-(``record_resolution``): then it is settled, and goes like any other. At ``UNRESOLVED`` of them the Tool
-takes no new one.
+(``record_resolution``): then it is settled, and goes like any other. At ``UNRESOLVED`` of them from one calling
+end the Tool takes no new effect through that end; other callers are still served. All of them together are
+bounded by the state's size (``full``), like every entry of the record.
 
 A result enters the record in one of two ways:
 
@@ -37,12 +38,17 @@ from .keyed import Job
 from .record import Kept, Recorded, RecordState, St
 
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")       # least to most demanding
-UNRESOLVED = 64
+UNRESOLVED = 64                             # per calling end
 RESOLVERS = 256                             # live resolver channels; at the limit no new one is made
 RIGHTS = {"check_effect": "check", "record_resolution": "settle"}
 EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver"})     # about an effect, not one
 
 log = logging.getLogger("entelia_std")
+
+
+def unresolved(s: Any, via: Endpoint) -> int:
+    """The unsettled effects of the calls made through ``via``: one caller's unknown outcomes stop only its own."""
+    return sum(k.st is not St.DONE and k.job.via == via for k in s.record)
 
 
 class Resolver(State):                      # what the holder of the other end may do: this, and nothing else
@@ -193,7 +199,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def serve_once(self, ctx: TransitionContext[T], job, local):
         s = ctx.state
         if not local:
-            why = self.unfit(s, job) or ("unresolved_effects" if sum(k.st is not St.DONE for k in s.record) >= UNRESOLVED else None)
+            why = self.unfit(s, job) or ("unresolved_effects" if unresolved(s, job.via) >= UNRESOLVED else None)
             if why:
                 return self.reply(ctx, job, P.refused(why))
             self.reachable(s, job)

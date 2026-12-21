@@ -112,6 +112,28 @@ def brief(value: Any) -> Any:
     return value
 
 
+def asked_of(value: dict) -> tuple[Any, Any] | None:
+    """A ``task``'s or ``message``'s ``(text, input)``: a text, a structured input (a JSON object, for the target to
+    read), or both; ``None`` if neither is given as such. U forwards them unchanged and reads neither."""
+    text, given = value.get("text"), value.get("input")
+    if text is not None and not isinstance(text, str) or given is not None and not isinstance(given, dict):
+        return None
+    return (text, given) if text is not None or given is not None else None
+
+
+def said_of(r: Any) -> dict:
+    """What a ``task`` or ``message`` gives its target: the text and the structured input, those given."""
+    return {**({"text": r.text} if r.text is not None else {}), **({"input": r.input} if r.input is not None else {})}
+
+
+def digest_of(value: Any) -> Any:
+    """What is kept of a structured input once it is dispatched: its digest and size."""
+    if value is None:
+        return None
+    b = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
+
+
 def admitted(s: SessionState, claims: dict | None, op: Any) -> str | None:
     """``BoundAuthorized_{u0,Del}`` (SEL7.3): the principal ``u`` the assertion authenticates
     (``Auth(k) = (u, c)``), if ``Allow(u, c, q)`` and either ``u = u0`` or a recorded delegation
@@ -292,13 +314,13 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     def take(self, s: SessionState, r: Request, value: dict) -> dict | None:
         """What an admitted request asks (I1), kept in ``r``; or ``U``'s own answer to it."""
-        op, text = r.op, value.get("text")
+        op = r.op
         if len(s.effects) >= EFFECTS and op in (*STARTS, "message"):
             return P.refused("unresolved_effects")      # none is ever forgotten: they are settled first
         if op == "open" or op == "end" and r.by == s.principal:
             return None
-        if op == "task" and isinstance(text, str):
-            r.text = text
+        if op == "task" and (given := asked_of(value)) is not None:
+            r.text, r.input = given
             return None
         if op == "file" and (asked := file_request(value)) is not None:     # the principal's own (not delegable)
             r.file = asked
@@ -331,9 +353,9 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         if c.status != "open":
             return P.refused("already_stopped" if r.op == "stop" else "closed")
         if r.op == "message":
-            if not isinstance(value.get("text"), str):
+            if (given := asked_of(value)) is None:
                 return P.refused("bad_request")
-            r.text = value["text"]
+            r.text, r.input = given
         r.conversation = conversation
         return None
 
@@ -783,8 +805,8 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             s.conversations[r.conversation] = Conversation(agent)
             return self.say(r, P.ok({"conversation": r.conversation}))
         r.status = Stage.DISPATCHED
-        self.call(ctx, agent, {"op": "task", "text": r.text}, For.TASK, k)
-        r.text = brief(r.text)
+        self.call(ctx, agent, {"op": "task", **said_of(r)}, For.TASK, k)
+        r.text, r.input = brief(r.text), digest_of(r.input)
 
     def relay(self, ctx: TransitionContext[SessionState]) -> None:
         """To the conversation's Agent; answered with its answer. A decision on an effect whose Agent has ended is ours."""
@@ -800,13 +822,13 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 c.status = "closing"
             said: dict[str, Any] = {}
             if r.op == "message":
-                said = {"text": r.text}
+                said = said_of(r)
             elif r.op == "resolve":
                 assert r.resolve is not None    # a resolve is taken only with one
                 said = {**r.resolve, **self.who(s, r)}
             r.status = Stage.DISPATCHED
             self.call(ctx, c.end, {"op": r.op, **said}, For.CONVERSATION, k)
-            r.text, r.resolve = brief(r.text), brief(r.resolve)
+            r.text, r.input, r.resolve = brief(r.text), digest_of(r.input), brief(r.resolve)
             ctx.commit()
 
     def settle_effects(self, ctx: TransitionContext[SessionState]) -> None:

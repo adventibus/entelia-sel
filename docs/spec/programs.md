@@ -161,10 +161,22 @@ naming an endpoint it hands over is written in the commit that transfers it.
 | `{"p":"member"}`, `{"p":"leave"}` | member notice / leave notice through the environment end | SEL5.4 |
 | `{"p":"give","ep":e,"as":role}` | a notice naming an endpoint transferred in the same commit | C3.3 |
 | `{"p":"offer"/"consent"/"moved","mu":μ,"ep":ē}` | member migration between registries | SEL5.5 |
-| `{"p":"prompt","question":q}`, `{"p":"respond","answer":a,"principal":u}` | a question on its identity channel ι, and its response | SEL10 |
+| `{"p":"prompt","question":q,"responders"?,"observers"?,"kind","about"?,"conversation"?}` | a question on its identity channel ι (`kind`: `question`, `approve {tool, input, cut?}`, `plan {plan: [{tool, reason}]}`, `authorize {service, url}`) | SEL10 |
+| `{"p":"respond","iota":ι,"request":κ,"answer":a,"principal":u}` | a response on ι, naming ι and the request in its sender's ingress record | SEL10 |
+| `{"p":"resolved","iota":ι,"request":κ,"answer":a,"by":u}` | ι's resolution, told on ι to the responder `κ` came from | SEL10, SEL7.3 |
+| `{"p":"not_admitted","iota":ι,"request":κ,"why":w}` | a response refused: nothing changed, nothing revealed | SEL10 |
+| `{"p":"withdraw","key":κ}` | the asker no longer waits for its call κ; no reply. A question withdrawn is `uncertain` | SEL-03 R4 |
+| `{"p":"stop"}` | the writer asks the reader to end itself (a registry, a session's provider, a User Interaction, an Agent's children) | C3.5 X2 |
+| `{"p":"release","below":b}` | the caller will never send a key below `b` on this end: the service may forget its answers below `b` | SEL3, SEL4 T0′ |
 
 `q` is a map with a text field `"op"`. Refusals and `uncertain` are not ok-replies and carry no
 claim. An ok-result that names an endpoint transfers it to the caller in the replying commit.
+
+**A caller's duties.** A service keeps every answer until it may forget it, so a client that is not written
+with `entelia_std` must do what `keyed` does: send `release {below}` once its answers below `below` are read (it
+does at 8 keys or 4 KiB), and give an end back (`transfer(e, e)`) when it is done with the service. The answers
+of a caller that does neither stay in the service's state, which all its callers share; when it is full, the
+service reads no new call from anyone until room is made. Neither removes an unsettled effect (§5).
 
 ### 2.2 Keys, retries and conflicts
 
@@ -192,18 +204,26 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | | `members` (admin) | — | `{"members": [ē…]}` | SEL5.2, SEL5.4 |
 | | `migrateOut` (admin) | `ep, to` | `{}` | SEL5.5 |
 | Configured provider | `prov` | `type, def` (only the policy's override fields; no end) | `{"ep": g}` (the handover) | C4.1, SEL6 |
+| | `withdraw`, `allow` (admin) | `types, version` (applied only as the next version) | `{"version", "withdrawn"}` | proposals/package-switch.md C3 |
+| | `policy` (admin) | — | `{"version", "withdrawn", "subs"}` (the versions the providers below acknowledged) | — |
 | Configurator | `run` (once) | `plan, ep` (Root's admin end, transferred with the call) | `{"phase": "done"\|"failed", "failed", "steps": {id: status}, "ep", "left"}` once ended; `ep` and `left` are transferred back | SEL18 |
 | | `status` | — | `{"phase", "steps", "failed"}` | — |
-| Model | `infer` | `transcript` | the next action | SEL16 |
+| | `lock`, `namespace`; `upgrade`, `uninstall`, `withdraw`, `allow`, `prepare`, `advance`, `abandon`, `acknowledged` | the package lock and its switches ([`../operations/formats.md`](../operations/formats.md), proposals/package-switch.md) | the lock, or the change made | — |
+| Model | `infer` | `system` (text), `messages` (`{role: user, text}`, `{role: assistant, text?, calls}`, `{role: tool, id, content}`), `tools` (`{name, description, input_schema}`) | `{"text", "calls": [{id, name, input}…], "stop"}`, `stop` one of `end`, `tool`, `refusal`, `max_tokens` | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write` (with `exclusive: true`: created once, the same text again ok, other text `refused(exists)`), `delete`; `write_part`, `write_end`, `write_status`, `write_cancel` (§10.1); `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text", "version"}`, `{"names"}`, `{"kind", "size"?, "version"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
 | Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| | `start` (non-repeatable), `poll`, `cancel` | `argv, dir?` / `run` / `run` | `{"run", "runtime"}` / `{"status": running\|exited\|cancelled\|lost\|unknown, …, "runtime"}` (ended: `exit, stdout, stderr`, written back) / `{"cancelled"}` | SEL12 |
+| | `status` (local), `dispose` (by its session's closer) | — | `{"driver", "runtime", "running"}` / `{"disposed"}` | — |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (the server's configured class) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
-| Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / — / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
+| Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / `resources?` (a subset of the scope's) / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
 | User Interaction | `ask` | `question` | `{"answer": a, "by": u}` | SEL10 |
-| Agent | `task` | `text` | `{"text": answer}` | SEL13 A2 |
+| Every Tool | `check_effect`, `record_resolution` (§5.1) | `call_id, disposition, evidence` / `call_id, resolution` | `{"allowed": true, "basis", "at", "result"?}` or `{"allowed": false, "why", …}` / `{"recorded": resolution_id}` | external-effects.md X4 |
+| | `resolver` (§5.1) | `calls, rights` (`check`, `settle`) | `{"ep": ē}` | — |
+| Agent | `task` | `text`, or `input` (a JSON object) as `U` forwards it; from a parent Agent also `tools, descs, allow` | `{"text": answer, "uncertain"?, "resolvers"?, "more"?}` | SEL13 A2 |
+| | `message`; `refresh`, `stop`, `close`; `resolve`, `unresolved` | `text` / — / `call_id, …` / — | [`agent.md`](agent.md) §5.2, §5.6a | SEL13 |
 | Session Provider (external input) | `createSession` | `assertion, session` | — (external) | SEL7.2 |
-| User executor (external input) | `task`, `respond`, `delegate` | `key, assertion, …` | recorded in `U`'s data | SEL7.3 |
+| User executor (external input) | `task`, `open`, `message`, `stop`, `close`, `refresh`, `resolve`, `respond`, `delegate`, `file`, `end`; `reserve`, `release`, `lane_close` | `key, assertion, lane, seq, …`; `task` and `message` carry `text`, `input` (a JSON object) or both, forwarded unchanged to the target ([`user-api.md`](user-api.md)) | recorded in `U`'s data | SEL7.3 |
 
 Descriptions δ are maps chosen by the registrant (`kind`, `text`, …); `list` filters by equality on
 their fields.
@@ -273,8 +293,10 @@ and records `Endpoint(d)`. It writes its `member` notice in a later commit, whos
 `record` entries `{via, key, req, st, out, x, n, call_id}` (`x`, `n`: the intent's commit; `call_id`: §5.1) with `st ∈ {intent, done, uncertain}` (T0). A `done`
 entry goes when its caller releases the key, or with its end's closed channel (`ReturnedEnds`: the
 end's results and bound go in the commit that closes it; T0″): in both cases only once nothing queued
-still tells its result (`Announced`). An `intent` or `uncertain` entry never
-goes, and a channel with an open intent is not closed before its outcome. Replies only from the record
+still tells its result (`Announced`). An `intent` or `uncertain` entry does not go by a release or a
+closed channel, and a channel with an open intent is not closed before its outcome. Only a resolution
+(`record_resolution`, §5.1) settles an `uncertain` entry: it becomes `done`, answered with the resolution
+from then on, and goes like any other `done` entry; its ledger row stays. Replies only from the record
 (T1). **One effect class per Tool** (SEL4 `Tool.effectClass`):
 `EFFECT`, the most demanding of its operations', and every invocation runs under it. `OPS` names each
 operation `invoke` (an invocation of `F_T`) or `local` (a change of the service's own state that
@@ -282,7 +304,8 @@ invokes nothing — narrowing, binding, asking a person — served by the subcla
 
 | Tool | `EFFECT` | `local` ops |
 |---|---|---|
-| Model, acme echo | read | — |
+| Model | per executor: `read` unless its target's driver promises less, then the strictest it has had (the type itself is declared `nonrepeatable`, the most any driver may need) | — |
+| acme echo | read | — |
 | Workspace | idempotent (writes, deletes, parts; `READS` below) | `narrow`, `derive` |
 | Auth | idempotent | `session`, `derive` |
 | MCP | `configured`: the executor's `effect` (initialization parameter, default `nonrepeatable`; the definition's `mcp_effect`); `list` takes the same class | — |
@@ -296,7 +319,11 @@ operation. `READS` names those of its operations that change nothing outside: `r
 `write_status`. They are invoked, recorded and answered exactly as the class says. Only the effect ledger
 (§5.1) leaves them out. The ledger is not in SEL4: it is how this implementation keeps the hypotheses
 $H_{\mathcal F_T}$ and $H_{\mathrm{NR}}$ for effects across a restore. An invocation with no external
-effect meets "repeating an invocation gives the same effect as once" without it. `READS` is refused, when the
+effect meets "repeating an invocation gives the same effect as once" without it.
+**For package authors:** an external effect gets the record, the ledger and $H_{\mathrm{NR}}$ only through a
+Tool (`ToolService`, or a service that keeps the same protocol). An executor that reaches the outside world by
+itself, in a state function, gets none of them: the SDK repeats a step after a lost commit, so its effect may
+happen twice or be lost to a restore, and nothing records which. `READS` is refused, when the
 class is made, for a Tool that is or can be configured `nonrepeatable`: there T2 asks an intent before every
 result. So the Sandbox's `poll` and an MCP server's `list` keep their Tool's class; Auth's
 `acquireCredential` mints something and is no read.
@@ -361,7 +388,8 @@ host. Exactly-once execution and external rollback are not claimed.
 | `gone` | whether every local process of the call is proven ended, and nothing it changed is still to be written outside | — | — | `bwrap`: yes; `container`: only once it is stopped; `process`: never | — |
 | `retain_results` | bodies kept in the ledger (64 KiB), else digests | no | no | yes | yes |
 
-  Model is `read`: nothing is recorded.
+  A Model executor's class is its own (above): `read` for a target whose driver promises it, and nothing is
+  recorded then.
 - **A lost command's files.** A Sandbox runtime keeps its own copy of the Workspace, and each command's changes are
   written back after it. What a killed command changed stays in the copy, and the next command's write-back takes it
   along. So while the copy differs from what was last agreed with the storage, whatever made it differ,
@@ -378,7 +406,8 @@ host. Exactly-once execution and external rollback are not claimed.
   all settled goes back to its holder, who closes it. It is how an Agent that ends leaves its unknown effects to someone
   who can settle them ([`agent.md`](agent.md) §5.6a). It reaches no other operation of the Tool.
 - **With the record's releases (T0′, T0″).** A `done` entry goes with its released key or its closed channel; its row
-  stays, so a restored state that comes to the call again does not make it. An `uncertain` entry stays, resolved or not.
+  stays, so a restored state that comes to the call again does not make it. An `uncertain` entry stays until it is
+  resolved; then it is `done` and goes like one.
   While the ledger cannot be used an intent stays open, so its channel is not closed and nothing is
   released unanswered.
 - **Cost.** Several synced writes for each recorded invocation. Polls of the Sandbox take their Tool's one
@@ -523,6 +552,32 @@ committed by `U` under BoundAuthorized (§7.2).
   replaced or changed. On S3 it is the object's ETag (the same bytes written again can keep it); on a filesystem it
   is made of the inode, the times and the size. A ranged `read` takes the bytes, the size and the version from
   one open file, or one answer of S3.
+
+### 10.0 Workspace files and committed state [I]
+
+The Workspace is outside the model: its files are not part of any commit. What an application can rely on:
+
+- **A restore leaves the Workspace ahead.** Restoring the Engine takes back commits, not files: a file written
+  after the restored point stays (SEL11, SEL12, [`security.md`](security.md)).
+- **A plain `write` is last-writer-wins.** Writes are idempotent, so a write is made again after a commit that
+  failed, or sent again after a restore under the same `call_id` (§5.1). Such a repeat can overwrite a later
+  write by another holder of the same scope.
+- **`version` is an observation, not a condition.** `read` and `stat` tell it; `write` does not check it. There
+  is no compare-and-set.
+
+So the pattern for files a program's state depends on, which the Agent's transcript uses
+([`agent.md`](agent.md) §3): write each file once, under a name made from its content, with
+`exclusive: true` (the same text again is ok, another text `refused(exists)`), and commit only its name or
+digest in the executor's state. A restored state then names files that still exist and still say what they said;
+newer files are unreferenced, never wrong. Mutable files shared by several writers are the application's to
+coordinate.
+
+**A narrower scope per application** needs no change: a second `scoped` service in `sessions.services` (for
+example `{name: appfiles, kind: scoped, grant: workspace, call: {op: narrow, prefix: "/users/{principal}/apps/x",
+mode: rw}}`), which `U` derives per task and gives the target as `tools.appfiles`; or `provisioned` with
+`bind.call: {op: narrow, …}`; or `narrow` at run time by any holder. Two rules to know: `U` serves the user's
+`file` requests through the first scoped service, in name order, whose description has `kind: workspace`, so give
+an application's own scope no such description; and `std.agent` uses only the tool named `workspace`.
 
 ### 10.1 Files in parts [I]
 
@@ -740,8 +795,10 @@ ledger, no invocation. So no limit leaves an effect without its record.
 - What is counted for a call is 1 KiB for its record and the most it can answer: `result()`, `content()`
   for a Workspace `read` or `list`, `prompt()` for a question, and 16 KiB (`RESOLUTION`) for `check_effect` and
   `record_resolution`, whatever `result()` is.
-- An `uncertain` entry never leaves the record (T0), so its request takes room for good. A Tool executor
-  full of them reads no further call; it loses nothing, and another executor has to serve.
+- An unsettled entry (`intent`, `uncertain`) leaves the record only once it is resolved (T0), so until then its
+  request takes room. With `UNRESOLVED` (64) of them from one calling end, a Tool refuses a new effect through
+  that end `unresolved_effects`; other callers are served. Together they are bounded by the state's size: a
+  Tool executor full of them reads no further call; it loses nothing, and another executor has to serve.
 - The ledger is a file, not a commit: its rows do not count toward the limit. What a Tool commits of
   it is `ledger_id`, `ledger_seq`, and a `call_id` in each entry.
 

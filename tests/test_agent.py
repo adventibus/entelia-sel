@@ -1165,3 +1165,15 @@ def test_a_stop_cancels_the_runs_its_turn_started(recover):
     sim.user(3, {"op": "close"})
     sim.settle()
     assert cancels(sim) == ["run-1"]
+
+
+def test_a_subagent_is_of_the_type_the_agents_description_names():
+    """The operator names the subagents' type in the ``agents`` description; ``std.agent`` without one. The provider's
+    policy still decides whether it makes one."""
+    from entelia_agent.children import Children
+    plain = AgentState(services={"agents": {"kind": "agents"}, "workspace": {"kind": "workspace"}})
+    custom = AgentState(services={"agents": {"kind": "agents", "type": "app.agent"}})
+    assert harness.subagent_type(plain) == Children.definition(plain)["type"] == "std.agent"
+    assert harness.subagent_type(custom) == Children.definition(custom)["type"] == "app.agent"
+    assert harness.subagent_type(AgentState()) == "std.agent"
+    assert harness.subagent_type(AgentState(services={"agents": {"kind": "agents", "type": 3}})) == "std.agent"

@@ -77,6 +77,8 @@ class BoundsContract(Contract):
                     self.met["request dispatched"] += f in r
                     if brief(r.get(f)) != r.get(f):
                         self.fail("content", c, f"request {k} ({r['op']}) keeps its {f} once dispatched")
+                if "input" in r and (not isinstance(r["input"], dict) or set(r["input"]) != {"sha256", "bytes"}):
+                    self.fail("content", c, f"request {k} ({r['op']}) keeps its structured input once dispatched")
             if r.get("out") is not None and not r.get("own") and r["op"] != "respond":
                 n = len(codec.encode(r["out"]))
                 if n > room_of({**r, "status": "dispatched"}):

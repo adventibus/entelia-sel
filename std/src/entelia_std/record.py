@@ -1,8 +1,9 @@
 """What a service has answered, kept so that asking again has no second effect (SEL4, T0–T3).
 
 ``St`` is Formal's record: ``DONE`` is ``done(q, r)``. ``INTENT`` **and** ``UNCERTAIN`` are both ``intent(q)``:
-begun, and how it ended is not known. Neither is ever removed, by a release or by a closed channel;
-``UNCERTAIN`` only says that the caller has been told."""
+begun, and how it ended is not known. Neither is removed by a release or by a closed channel; ``UNCERTAIN``
+only says that the caller has been told. A resolution (``tool.ToolService``, ``record_resolution``) makes an
+``UNCERTAIN`` entry ``DONE``, answered with it, and then it goes like any other."""
 
 from __future__ import annotations
 

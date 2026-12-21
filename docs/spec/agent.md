@@ -325,7 +325,8 @@ its effects are unknown. It may not end with one untold, and whoever is told mus
 
 - **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's tool names,
   `prefix` inside the parent's workspace scope).
-- **Steps** (purposes `dlg.*`): provision `std.agent` from the provider whose description is
+- **Steps** (purposes `dlg.*`): provision the subagent type (the `agents` description's `type`, which the
+  operator writes, `std.agent` by default; the provider's policy still decides) from the provider whose description is
   `kind: agents` with `{model_source, limits: {…, depth: depth − 1}, once: true}`; `narrow` the
   parent's workspace to `prefix` (`r`, or `rw` with `write`) for the child; then one commit: `dup`
   across `env` an end to `R` delivered as the child's environment (C6.1, `env` through the handover
@@ -341,6 +342,10 @@ its effects are unknown. It may not end with one untold, and whoever is told mus
   it spawns are session members (SEL19: spawned within H), so the registry end the parent gives a
   child never leaves the session (SEL-21). A provider shared by every session would put the child
   outside H; the session checker (`session_flows`) refuses that transfer.
+- **A custom subagent type** (`agents: {kind: agents, type: app.agent}`, with an `app.agent` policy on that provider)
+  takes the same `def` fields (`model_source, limits, once, approve, preapproved`) and the same child protocol:
+  `env` on the handover, `task {text, tools, descs, allow}`, the answer `ok {text, uncertain?, resolvers?, more?}`,
+  `close` and `unresolved`, and every end given back at its end.
 - **Authority:** the child holds only what was transferred to it and what its registry gives;
   never the parent's ends themselves. At most `limits.subagents` at once; `depth = 0` has no
   delegate tool. **What is narrowed, at which level (stated 2026-12-13):**

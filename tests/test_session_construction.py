@@ -12,6 +12,7 @@ from entelia.wire import Endpoint, Init, Payload, View
 from entelia_session import provider as sessions
 from entelia_session.provider import SessionProvider, SessionsState
 from entelia_session.state import Closer, SessionState, Stage, Unresolved
+from entelia_session import user
 from entelia_session.user import UserSession
 from entelia_std import authz, bounds, runtime
 from entelia_std import protocol as P
@@ -96,6 +97,23 @@ def test_ingress_record_conflict_and_bad_requests(worker):
     assert s.requests["0"].status is Stage.ACCEPTED  # waits for R: nothing else does
     assert s.conflicts == ["0"]
     assert s.requests["1024"] == replace(s.requests["1024"], status=Stage.DONE, out=P.refused("unknown_prompt"))
+
+
+def test_a_task_may_carry_a_structured_input_for_its_target(worker):
+    """A ``task`` gives its target a text, a structured input (a JSON object), or both, unchanged; U reads neither.
+    Once dispatched only their digests are kept (``brief``, ``digest_of``)."""
+    us = UserSession()
+    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
+    given = {"graph": "g1", "nodes": [{"id": "a"}, {"id": "b"}], "depth": 2}
+    s, _ = settle(us, s, [ask(0, "k1", text=None, input=given), ask(1, "k2", input=given), ask(2, "k3", text=None, input=[1]),
+                          ask(3, "k4", text=None), ask(4, "k5", text=7)])
+    assert (s.requests["0"].text, s.requests["0"].input, s.requests["0"].status) == (None, given, Stage.ACCEPTED)
+    assert (s.requests["1"].text, s.requests["1"].input) == ("hi", given)
+    for k in ("2", "3", "4"):                       # an input not an object, neither given, a text not a text
+        assert s.requests[k].out == P.refused("bad_request"), k
+    assert user.said_of(s.requests["0"]) == {"input": given} and user.said_of(s.requests["1"]) == {"text": "hi", "input": given}
+    d = user.digest_of(given)
+    assert set(d) == {"sha256", "bytes"} and d == user.digest_of(json.loads(json.dumps(given)))
 
 
 def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker):

@@ -40,7 +40,7 @@ def translate(p: Any, view: View, *, x: int = 7, n: int = 1, inputs: Any = ()) -
     # the budget as ``runtime.worker`` gives it: ``bounds`` counts on it
     act = _Once(view, x, n, Budget(bytes=bounds.commit_bytes()), [i if isinstance(i, Input) else Input(*i, submitted_ms=0) for i in inputs])
     try:
-        p.run(act)
+        p._run(act)  # the Worker's adapter, as the Worker calls it
     except errors.ActivationOver:
         if not act.ended:
             raise

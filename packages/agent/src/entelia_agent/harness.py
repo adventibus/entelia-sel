@@ -211,6 +211,15 @@ def agents_provider(s: AgentState) -> str | None:
     return next((n for n, d in sorted(s.services.items()) if isinstance(d, dict) and d.get("kind") == "agents"), None)
 
 
+def subagent_type(s: AgentState) -> str:
+    """The type of the subagents asked of the registry's ``agents`` provider: its description's ``type``, which the
+    operator writes (``agents: {kind: agents, type: app.agent}``), ``std.agent`` by default. The provider's policy
+    still decides whether it makes one; the type takes the child protocol of agent.md §5.7."""
+    name = agents_provider(s)
+    t = s.services[name].get("type") if name is not None else None
+    return t if isinstance(t, str) and t else "std.agent"
+
+
 def catalog(s: AgentState) -> dict[str, dict]:
     """The Model's tools, by name: one per operation a description declares (``<service>__<op>``),
     one per MCP tool the server listed (``<service>__<tool>``), and the Agent's own ``skill__load``

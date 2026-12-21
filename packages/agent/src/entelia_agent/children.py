@@ -15,7 +15,7 @@ from entelia_std.keyed import Service
 
 from . import harness
 from .discovery import result_of
-from .harness import limits
+from .harness import limits, subagent_type
 from .state import AgentState, Child, For, Stage, Unknown, number
 from .tools import result, roomy
 
@@ -91,7 +91,7 @@ class Children(Service[AgentState]):
         """A one-shot Agent, one level shallower. Its calls stay gated: it cannot ask, so only an approved plan's run."""
         lim = limits(s)
         planned = s.plan.tools if s.plan is not None and s.turn is not None and s.plan.turn == s.turn.seq else []
-        return {"op": "prov", "type": "std.agent", "def": {
+        return {"op": "prov", "type": subagent_type(s), "def": {
             "model_source": s.model_source, "limits": {**lim, "depth": max(lim["depth"] - 1, 0)}, "once": True,
             **({"approve": s.approve, "preapproved": sorted({*s.preapproved, *planned})} if s.approve else {})}}
 

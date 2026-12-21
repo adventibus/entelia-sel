@@ -110,10 +110,17 @@ def test_a_worker_that_dies_after_any_commit(program, effect_ledger):
 
 def test_refusals_that_record_nothing(effect_ledger):
     """An operation it has not, and more unknown effects than it keeps room for."""
-    unknown = [Kept(Job(None, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(UNRESOLVED)]
-    b = Bench(Once, lambda own: ToolState(record=[Kept(Job(own.b, k.job.key, do()), k.st, k.out, k.call_id) for k in unknown]))
+    unknown = [Kept(Job(None, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(100, 100 + UNRESOLVED)]  # not the keys asked
+    b = Bench(Once, lambda own: ToolState(record=[Kept(Job(own.a, k.job.key, do()), k.st, k.out, k.call_id) for k in unknown]))  # all a's
     assert b.ask("a", (1, {"op": "other"}), (2, do())) == {1: P.refused("unknown_op"), 2: P.refused("unresolved_effects")}
     assert RAN == [] and len(b.state.record) == UNRESOLVED
+
+
+def test_unknown_effects_of_one_caller_stop_only_that_caller(effect_ledger):
+    """``UNRESOLVED`` counts per calling end: a session full of unknown outcomes does not stop the others."""
+    b = Bench(Once, lambda own: ToolState(record=[Kept(Job(own.a, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(100, 100 + UNRESOLVED)]))
+    assert b.ask("a", (1, do())) == {1: P.refused("unresolved_effects")} and RAN == []
+    assert b.ask("b", (1, do())) == {1: P.ok({"n": 1})} and RAN == [1]
 
 
 # ---- when an invocation may start ----------------------------------------------------------------------------

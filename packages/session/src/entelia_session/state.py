@@ -32,7 +32,7 @@ class Stage(enum.Enum):                     # of a request; only forward
 
 class Request(State):
     """An entry of the ingress record (I0–I4), under the decimal form of its number."""
-    omit_defaults = ("key", "own", "text", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings")
+    omit_defaults = ("key", "own", "text", "input", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings")
     op: str
     by: str
     digest: str                             # of what was asked (R3)
@@ -43,6 +43,7 @@ class Request(State):
     key: str | None = None                  # the client's name for it
     own: bool = False                       # ``out`` is U's own answer, and no task result
     text: Any = None                        # what it asks, by ``op``. Once dispatched, only the outstanding call
+    input: Any = None                       # a task's or message's structured input (a JSON object), for the target as given
     file: dict | None = None                # has its long texts (``brief``)
     resolve: dict | None = None
     prompt: str | None = None
