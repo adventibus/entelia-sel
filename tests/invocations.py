@@ -3,7 +3,9 @@ logical call, the end it came through and its key, and the ledger's ``call_id`` 
 for the same command is a call of its own and may run; the same call run again breaks recovery.
 
 The invocations are the Sandbox's own record (``sandbox.log``, one line per process started), each with the call's
-``tag`` (end and key) and ``call_id``; the ledger has the call's identity and its attempts."""
+``tag`` (end and key) and ``call_id``; the ledger has the call's identity and its attempts. An invocation needs exactly
+one attempt reserved for it: a row without one is no reservation (``Ledger.unsettled`` makes such a row for a call
+that never started). A call not invoked may have none, or one whose outcome is not known."""
 
 from __future__ import annotations
 
@@ -36,10 +38,12 @@ def once(runs: list[dict], rows: list[dict]) -> list[str]:
             continue
         if row["class"] != "nonrepeatable":
             wrong.append(f"call_id {r['call_id']} was invoked as a {row['class']} call")
+        if len(row["attempts"]) != 1:  # a row alone is no reservation: ``unsettled`` makes one for a call never started
+            wrong.append(f"call_id {r['call_id']} was invoked with {len(row['attempts'])} attempts reserved")
         mine = json.dumps([row["identity"]["end"], row["identity"]["key"]], sort_keys=True)
         if mine != call(r):
             wrong.append(f"call_id {r['call_id']} is the ledger's call {mine}, invoked as {call(r)}")
-    for row in rows:
+    for row in rows:  # not invoked: none, or one attempt whose outcome may be unknown
         if row["class"] == "nonrepeatable" and len(row["attempts"]) > 1:
             wrong.append(f"call_id {row['call_id']} has {len(row['attempts'])} attempts")
     return wrong
