@@ -10,10 +10,12 @@ writes and which ones it reads, `state: {version, accepts}`. The first supported
 
 | Version | Types |
 |---|---|
-| 4 | `std.session`, `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace` |
+| 5 | `std.session` (2026-12-22: a request keeps its structured `input`) |
+| 4 | `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace` |
 | 3 | `std.sessions`, `std.registry`, `std.provider`, `std.admin`, `std.ui`, `std.model` |
 
-Each reads that version only. The effect ledger says its format in its own record; the first is 1. States and ledgers made
+Each reads that version only. A `std.session` state of format 4 (before 2026-12-22) is refused like any other:
+it is of a development build, and no code converts it. The effect ledger says its format in its own record; the first is 1. States and ledgers made
 before say no format, or a lower one. They are of development builds, and no later code reads them.
 
 ## 2. What a refusal looks like

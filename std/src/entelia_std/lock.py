@@ -3,6 +3,10 @@
 A lock entry is ``{version, digest, types: {type: state_version}}`` for each package. The
 Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` change it.
 
+The rules of the package standard (digest, state versions, compatible replacement) are entelia's
+(``entelia.artifacts``, worker-package.md §9); this module adds SEL's lock and what SEL requires of a
+replacement on top (its protocol, effect classes and operations).
+
 - **Digest.** The package's own files, as ``path,sha256=…`` lines (a wheel's RECORD format), sorted
   and hashed. From a wheel, it is read from the wheel. From an installed package, every file is
   hashed again from disk and must equal its RECORD entry, so the digest names the code that would
@@ -21,59 +25,16 @@ Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` cha
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import importlib.metadata as md
-import importlib.util
-import zipfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from entelia import artifacts
+from entelia.artifacts import ArtifactError as LockError  # an installed package whose files differ from its record
+from entelia.artifacts import installed_digest, state_version, wheel_digest
 
-def _digest(lines: list[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
-
-
-def wheel_digest(wheel: Path, module: str) -> str:
-    with zipfile.ZipFile(wheel) as z:
-        record = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
-        lines = [ln for ln in z.read(record).decode().splitlines() if ln.startswith(f"{module}/") and ",sha256=" in ln]
-    return _digest([ln.rsplit(",", 1)[0] for ln in lines])
-
-
-class LockError(Exception):
-    """An installed package whose files differ from its record, or that is not the locked one."""
-
-
-def installed_digest(module: str) -> str:
-    """The digest of an installed package's files as they are on disk (each checked against its
-    RECORD entry)."""
-    spec = importlib.util.find_spec(module)
-    origin = Path(spec.origin).resolve() if spec is not None and spec.origin else None
-    dists = [d for d in md.distributions()
-             if any(str(f) == f"{module}/__init__.py" and Path(f.locate()).resolve() == origin for f in d.files or [])]
-    if len(dists) != 1:  # the distribution whose record has the module that would be imported
-        raise LockError(f"{module}: not one installed distribution for {origin} ({[d.metadata['Name'] for d in dists]})")
-    dist = dists[0]
-    lines = []
-    for f in dist.files or []:
-        if not str(f).startswith(f"{module}/") or f.hash is None or f.hash.mode != "sha256":
-            continue
-        actual = base64.urlsafe_b64encode(hashlib.sha256(Path(f.locate()).read_bytes()).digest()).rstrip(b"=").decode()
-        if actual != f.hash.value:
-            raise LockError(f"{module}: {f} differs from its record")
-        lines.append(f"{f},sha256={actual}")
-    return _digest(lines)
-
-
-def state_version(program: dict) -> tuple[int, list[int]]:
-    st = program.get("state")
-    if not isinstance(st, dict):
-        st = {}
-    version = st.get("version", 1)
-    accepts = st.get("accepts", [version, version])
-    return version, accepts
+__all__ = ["LockError", "entry", "hosting_problems", "incompatible", "installed_digest", "restore_problems",
+           "state_version", "told", "unreadable", "wheel_digest"]
 
 
 @lru_cache(maxsize=None)
@@ -116,8 +77,7 @@ def told(why: dict) -> str:
 def entry(manifest: dict, digest: str) -> dict:
     """A package's lock entry: its version, digest, each type's state version and operations'
     input schemas (what an upgrade must keep)."""
-    return {"name": manifest["metadata"]["name"], "version": str(manifest["metadata"]["version"]), "digest": digest,
-            "types": {p["type"]: state_version(p)[0] for p in manifest.get("programs", [])},
+    return {**artifacts.entry(manifest, digest),
             "ops": {p["type"]: {op: spec.get("input_schema") or {}
                                 for op, spec in ((p.get("description") or {}).get("operations") or {}).items()}
                     for p in manifest.get("programs", [])},
@@ -185,17 +145,10 @@ def incompatible(locked: dict, new_manifest: dict) -> str | None:
     """Why ``new_manifest`` cannot replace the locked package; None if it can. Conservative: what
     cannot be shown compatible from the manifests (state versions, the SEL protocol, each type's
     declared effect class, each operation and its input schema) is refused."""
-    if new_manifest.get("metadata", {}).get("name") != locked["name"]:
-        return "another package"
+    if why := artifacts.incompatible(locked, new_manifest):  # the package standard's rule: types and state versions
+        return why
     if "interop" in locked and (new_manifest.get("interop") or {}) != locked["interop"]:
         return "its protocol (interop) changed"
-    programs = {p["type"]: p for p in new_manifest.get("programs", [])}
-    for t, v in locked["types"].items():
-        if t not in programs:
-            return f"type {t} removed"
-        lo, hi = state_version(programs[t])[1]
-        if not lo <= v <= hi:
-            return f"type {t}: state version {v} not accepted ({lo}..{hi})"
     for t, effect in (locked.get("effects") or {}).items():
         if effect != entry(new_manifest, "")["effects"].get(t):
             return f"type {t}: its effect class changed"

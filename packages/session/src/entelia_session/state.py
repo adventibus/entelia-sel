@@ -116,7 +116,7 @@ class Untold(State):
 
 class SessionState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "effects", "untold", "fresh")
-    format: int = 4
+    format: int = 5
     phase: Phase = Phase.OPEN
     principal: str = ""
     session: str = ""

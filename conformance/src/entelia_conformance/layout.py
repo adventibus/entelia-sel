@@ -121,7 +121,7 @@ def agent(x: dict) -> dict:
 # By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
 FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {("std.registry", 3): registry, ("std.provider", 3): service, ("std.admin", 3): service, ("std.configurator", 4): service,
          ("std.model", 3): tool, ("std.mcp", 4): tool, ("std.auth", 4): auth, ("std.workspace", 4): workspace,
-         ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.session", 4): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
+         ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 
 def shown(type_: str, state: Any) -> Any:
