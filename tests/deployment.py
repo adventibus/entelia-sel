@@ -94,12 +94,16 @@ class Deployment:
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
         package by its metadata only (a copy of its manifest and descriptor, ENTELIA_CATALOG)."""
+        # A Worker on the tests' interpreter imports what the tests import (their PYTHONPATH: the SDK and SEL under
+        # test), never whatever that interpreter has installed; one in a package's environment imports only that.
+        inherited = [os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else []
         if pool in THIRD_PARTY:
-            return {**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"}
-        if self.envs is not None:  # the package's own environment; the tests' fixtures only from here
+            return {**os.environ, "PYTHONPATH": os.pathsep.join([str(HERE), str(HERE / "thirdparty"), *inherited])}
+        if self.envs is not None and (self.envs / pool).is_dir():  # the package's own environment; the tests' fixtures only from here
             env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
             return {**env, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": self.catalogs()}
-        return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
+        catalog = self.catalogs() if self.envs is not None else str(self.dir / "catalog" / "acme_echo")
+        return {**os.environ, "PYTHONPATH": os.pathsep.join([str(HERE), *inherited]), "ENTELIA_CATALOG": catalog}
 
     def worker_cfg(self, pool: str) -> Path:
         """The Worker configuration; a Worker from an artifact environment also gets the system's
@@ -124,7 +128,7 @@ class Deployment:
         return os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])
 
     def python(self, pool: str) -> str:
-        if self.envs is not None and pool in self.pools:  # every pool of an artifacts deployment
+        if self.envs is not None and (self.envs / pool).is_dir():  # every pool of an artifacts deployment
             return str(self.envs / pool / "bin" / "python")
         return sys.executable
 
