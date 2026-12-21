@@ -53,3 +53,72 @@ providers and the sessions.
   Tool's state, which all callers share.
 - **Subagents** are of the type the `agents` description names (`std.agent` by default); the type must take the
   child protocol ([`spec/agent.md`](spec/agent.md) §5.7).
+
+## A session target of your own
+
+`sessions.target: {type: app.agent, init: {...}}` makes every task of the system's sessions go to your type. `U`
+spawns one per `task` (a one-shot conversation) and one per `open` (a conversation that lasts until `close`), with:
+
+| Field | What it is |
+|---|---|
+| `env` | `{endpoint: e}`: a new end to the session's registry `R`, delivered with the spawn. Look services up there by name (`lookup`, `list`) |
+| `tools` | `{name: end}`: one derived end per `scoped` service of the session (for example `workspace`, `auth`), already within the user's scope |
+| the target's `init` | whatever the definition's `target.init` sets |
+| `home`, `descs`, `once`, `stream` | only for a type that takes `home` (an Agent): its archive folder, the scoped services' descriptions, whether the conversation is a one-shot `task`, and the gateway stream reference |
+
+`U`'s initialization check (`packages.initial_payload`) runs against your type's descriptor: declare `env` and
+`tools` there. Then `U` sends `{"op": "task", "text"?, "input"?}` (or `message` in an open conversation) as a keyed
+call, and records your reply's `out` as the request's result.
+
+Your type owes `U`, as every caller of SEL owes a service (`spec/programs.md` §2.1):
+
+- answer each call once, with a `reply` echoing its key and request; take `stop`, `close` and `refresh` too
+  (answer `ok {}` if they mean nothing to you);
+- after a `task` is answered, end: give every end back (`transfer(e, e)`), then `terminate` in a later activation
+  (`terminate` is taken only by an activation's first commit, from a view with no channel to anyone). After `close`
+  do the same. An executor that waits after its answer stays forever;
+- send `release {below}` to each service you call once you have read its answers, and give the service ends back
+  when you are done.
+
+`std.agent` is the reference for all of it (`spec/agent.md` §5.2, §5.8).
+
+## The library: `entelia_std`
+
+A package built on SEL may use these modules; they are the code the standard packages use:
+
+| Module | What it gives |
+|---|---|
+| `entelia_std.protocol` | the messages of `spec/programs.md` §2.1 (`Call`, `Reply`, `Release`, `Stop`, …) and the helpers `ok(r)`, `refused(why)`, `UNCERTAIN`, `ref(end)` (an end in a message), `outcome(out)` |
+| `entelia_std.tool` | `ToolService[ToolState]`: a Tool with `OPS`, `LOCAL`, `READS`, one `effect` class and `invoke(state, job)`; the record, the ledger and H_NR come with it (`examples/acme-pdf`) |
+| `entelia_std.keyed` | `Job` (`via`, `key`, `req`): a request read and not answered yet |
+| `entelia_std.runtime` | `serve`: the Worker runtime a SEL package names in `runtime.worker`; `config()`: the Worker's configuration |
+
+A Tool's answer reaches a model as it is: a tool message's `content` is `{"ok": r}`, `{"refused": why}` or
+`{"uncertain": null}`.
+
+## Running a system
+
+The reference deployment (`deploy/reference/launch.py`, `deploy/reference/README.md`) is the worked example of
+every setting. In short:
+
+- **Workers** of SEL packages read one JSON configuration: `assertion_key_file` (the key the gateway signs
+  ingress assertions with), `policy` (`Allow`), `exposure_token_file` (the Engine's exposure token, for `U`),
+  `effect_ledger` and `system_namespace` (needed by every Tool of a class other than `read`, §5.1), `health_dir`,
+  `package_lock`, and each package's backend settings (the Workspace's `root` with its `.entelia-resource`
+  identity file, `vault_dir`, `mcp_servers`, `sandbox_root`, `model_scripts`, …). `lease_ms` and the other Worker
+  options are `entelia.worker_cli`'s.
+- **The gateway** (`python -m entelia_session.gateway <config.json> <host:port>`): `engine`, `alias_dir` (the
+  Engine's external token directory), `assertion_key_file`, one identity provider (`oidc {issuer, audience,
+  principal_claim}`, or `users_file`: `{bearer token: principal}` for tests), optionally `policy`, and
+  `effect_ledger` with `system_namespace` to report abandoned effects.
+- **A package of your own** is installed with `entelia.host` like any package (entelia `worker-package.md` §11);
+  if it depends on `entelia-std`, give the host where its wheels are (`index=["--find-links", <dir>]`). Workers that
+  create your types without hosting them (the Configurator, providers) find their descriptors through
+  `ENTELIA_CATALOG` (a directory holding your `entelia.yaml` and `init/`).
+- **Tests without a paid model:** the Model's `scripted` driver answers from scripts: `model_scripts: [module]` in
+  the Model Worker's configuration, each module with `SCRIPTS = {name: function(request) -> result}`, where
+  `request` and `result` are the `infer` shapes of `spec/programs.md` §2.3; a Model executor made with `{model:
+  <script name>, target: {driver: scripted}}` uses one. `echo` is built in.
+- **Inspecting a running system** for tests: read the admin snapshot through the Engine directly, not through the
+  oracle's recorder (`entelia.testing` `Server.direct_url`), or the recorded history grows past what the oracle
+  accepts.
