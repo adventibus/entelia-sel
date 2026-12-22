@@ -177,10 +177,13 @@ class Supervisor:
         h = {"package": package, "version": version, "digest": digest, "credential": name,
              "token_file": str(self.token_path(name)), "worker": name}
         path = self.handoff_path(package)
-        if not path.exists() or json.loads(path.read_text()) != h:
+        before = json.loads(path.read_text()) if path.exists() else None
+        if before != h:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(h, indent=1))
             tmp.replace(path)
+        if before is not None and before["credential"] != name:
+            self.token_path(before["credential"]).unlink(missing_ok=True)  # replaced: never handed again
         if self.on_handoff is not None:
             self.on_handoff(h)
         self.point("handoff")
@@ -191,6 +194,8 @@ class Supervisor:
         if path.exists():
             h = json.loads(path.read_text())
             path.unlink()
+            if h["credential"] not in {c["name"] for c in self.credential_list() if c["state"] == "enabled"}:
+                self.token_path(h["credential"]).unlink(missing_ok=True)
             if self.on_withdrawn is not None:
                 self.on_withdrawn(h)
 
@@ -203,13 +208,16 @@ class Supervisor:
         bad = [n for n in names if listed.get(n, {}).get("state") != "disabled" or listed[n].get("rights")]
         if bad:
             raise ToolError(f"the Engine does not show these disabled without rights: {bad}")
+        handed = {json.loads(f.read_text())["credential"] for f in (self.home / "handoff").glob("*.json")}
         for n in names:
-            self.token_path(n).unlink(missing_ok=True)
+            if n not in handed:     # a hand-off keeps its token until it is replaced or withdrawn: a Worker
+                self.token_path(n).unlink(missing_ok=True)  # started from it again is refused and gives up
         return names
 
     def fence(self, package: str, keep: str | None = None) -> list[str]:
         """Every credential of ``package`` but those of prefix ``keep`` disabled; their names (the
-        ones disabled before included)."""
+        ones disabled before included). The fence is the credential: a Worker still running under one
+        is refused by the Engine from the disable on, whatever it does, and gives up (worker.md §4.4)."""
         mine = [c for c in self.credential_list() if c["name"].startswith(package_prefix(package))
                 and (keep is None or not c["name"].startswith(keep))]
         self.disable([c["name"] for c in mine if c["state"] == "enabled"])
