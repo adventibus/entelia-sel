@@ -270,12 +270,15 @@ def gave_up(d, worker: str, credential: str) -> None:
 
 
 def after_the_fence(d, old: str) -> tuple[list, list]:
-    """What the Engine answered Workers of the credential ``old`` once its disable was answered:
-    the requests it accepted, and the ones it refused."""
+    """What the Engine answered Workers of the credential ``old``: the requests it accepted once the
+    disable was answered, and the ones it refused because the credential is disabled. A refusal as
+    ``disabled`` can only follow the disable's commit, which may come before its answer is recorded;
+    a Worker refused so gives up (worker.md §4.4), so its refusals may all fall in that gap."""
     rows = recorded(d)
     [at] = [r[0] for r in rows if r[1] == f"/v1/admin/worker-credentials/{old}/disable" and r[3] == 200][:1]
-    mine = [r for r in rows if str(r[2].get("worker", "")).startswith(old) and r[0] > at]
-    return [r for r in mine if r[3] < 300], [r for r in mine if r[3] == 403]
+    mine = [r for r in rows if str(r[2].get("worker", "")).startswith(old)]
+    return ([r for r in mine if r[3] < 300 and r[0] > at],
+            [r for r in mine if r[3] == 403 and isinstance(r[4], dict) and r[4].get("reason") == "disabled"])
 
 
 def bump(d, tmp: Path, package: str) -> tuple[Path, dict, str]:
