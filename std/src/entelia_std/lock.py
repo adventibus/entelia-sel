@@ -1,6 +1,8 @@
 """The system's package lock (proposals/package-lifecycle.md §1).
 
-A lock entry is ``{version, digest, types: {type: state_version}}`` for each package. The
+A lock entry is ``{version, digest, types: {type: state_version}, states: {type: [state_version]}, …}`` for
+each package: ``types`` the locked version's, ``states`` every version its executors may still hold (each version
+locked before: an executor that has not run since keeps its state). The
 Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` change it.
 
 The rules of the package standard (digest, state versions, compatible replacement) are entelia's
@@ -16,11 +18,11 @@ replacement on top (its protocol, effect classes and operations).
   and accepts [1, 1]. Each committed state says its own version too (``format``), so code that is
   given no lock finds out from the first state it reads (``unreadable``).
 - **Compatible upgrade.** For every type of the locked package, the new manifest still has the
-  type, and its ``accepts`` contains the locked state version (existing states keep their
-  meaning). It keeps every operation, and each new input schema requires no field the old one did
+  type, and its ``accepts`` contains every state version in ``states`` (existing states keep their
+  meaning); the new entry keeps them (``successor``). It keeps every operation, and each new input schema requires no field the old one did
   not and keeps every old property with the same type (pending operations keep their meaning).
 - **Hosting.** A Worker given a lock hosts a package only if its installed version and digest are
-  the locked ones.
+  the locked ones and its code reads every state version in ``states``.
 """
 
 from __future__ import annotations
@@ -31,10 +33,10 @@ from typing import Any
 
 from entelia import artifacts
 from entelia.artifacts import ArtifactError as LockError  # an installed package whose files differ from its record
-from entelia.artifacts import installed_digest, state_version, wheel_digest
+from entelia.artifacts import installed_digest, state_version, successor, wheel_digest
 
 __all__ = ["LockError", "entry", "hosting_problems", "incompatible", "installed_digest", "restore_problems",
-           "state_version", "told", "unreadable", "wheel_digest"]
+           "state_version", "successor", "told", "unreadable", "wheel_digest"]
 
 
 @lru_cache(maxsize=None)
@@ -171,10 +173,14 @@ def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
         if want is None:
             bad.append(f"{p.name}: not in the system's lock")
             continue
+        held = want.get("states")
+        if not isinstance(held, dict):
+            bad.append(f"{p.name}: its lock entry records no state versions (an earlier lock format: lock it again)")
+            continue
         for t, sp in ((sp["type"], sp) for sp in p.manifest.get("programs", [])):
-            (lo, hi), v = state_version(sp)[1], want["types"].get(t)
-            if v is not None and not lo <= v <= hi:
-                bad.append(told({"type": t, "found": v, "accepts": [lo, hi]}))
+            (lo, hi) = state_version(sp)[1]
+            if stranded := [v for v in held.get(t, []) if not lo <= v <= hi]:
+                bad.append(told({"type": t, "found": stranded[0], "accepts": [lo, hi]}))
         if str(p.version) != want["version"]:
             bad.append(f"{p.name}: version {p.version}, locked {want['version']}")
             continue

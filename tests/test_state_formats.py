@@ -88,6 +88,7 @@ def test_a_worker_with_the_lock_of_another_format_does_not_start(tmp_path):
     pkg = packages.spec("std.session")[0]
     locked = lock.entry(pkg.manifest, "")
     locked["types"]["std.session"] = 1
+    locked["states"]["std.session"] = [1]  # an executor still holds a state of format 1
     (tmp_path / "lock.json").write_text(json.dumps({pkg.name: locked}))
     with pytest.raises(SystemExit) as e:
         runtime.serve("http://127.0.0.1:9", "t", [cls()], {"package_lock": str(tmp_path / "lock.json"),
@@ -359,3 +360,66 @@ def test_a_system_of_this_format_starts_again(deployment):
     assert "style: yes" in d.done(ALICE, sid, "t")["result"]["ok"]["text"]
     for f in (d.dir / "health").glob("*-2.json"):
         assert not json.loads(f.read_text()).get("state_format"), f.read_text()
+
+
+def _conf(lock_: dict, uninstalled: dict | None = None):
+    from entelia import codec
+    from entelia.testing.system import System
+    from entelia_core.configurator import Configurator, ConfiguratorState, Phase
+    s = System([Configurator])
+    a, b = s.channel()
+    s.add("conf", Configurator, ConfiguratorState(), [b])
+    u = s.outside("u", [a])
+    s.executors["conf"].data = codec.typed("std.configurator", ConfiguratorState(
+        phase=Phase.DONE, lock=lock_, uninstalled=uninstalled or {}).to_value())
+    calls = iter(range(1, 100))
+
+    def ask(req: dict) -> dict:
+        u.send(a, P.Call(next(calls), req))
+        s.run()
+        return [m.out for m in u.read(P.Reply)][-1]
+    return s, ask
+
+
+def _shifted(manifest: dict, version: str, by: int, reads_back: int) -> dict:
+    """``manifest`` as ``version``: each type writes its state version + ``by`` and reads ``reads_back`` back."""
+    m = json.loads(json.dumps(manifest))
+    m["metadata"]["version"] = version
+    for p in m["programs"]:
+        v = lock.state_version(p)[0] + by
+        p["state"] = {"version": v, "accepts": [v - reads_back, v]}
+    return m
+
+
+def test_successive_upgrades_cannot_strand_a_state_an_earlier_version_left():
+    """1 → 2 (reads 1, 2) and then 3 (reads 2, 3): each step looks compatible with the last, but an executor that
+    has not run since version 1 still holds a state of format 1. The lock keeps it in ``states`` and refuses 3."""
+    pkg = packages.spec("std.session")[0]
+    n = lock.state_version(next(p for p in pkg.manifest["programs"] if p["type"] == "std.session"))[0]
+    s, ask = _conf({pkg.name: lock.entry(pkg.manifest, "d1")})
+    out = ask({"op": "upgrade", "package": pkg.name, "manifest": _shifted(pkg.manifest, "9.1", 1, 1),
+               "digest": "d2", "generation": 0})
+    assert out == {"ok": {"upgraded": pkg.name, "version": "9.1"}}
+    assert s.state("conf").lock[pkg.name]["states"]["std.session"] == [n, n + 1]
+    out = ask({"op": "upgrade", "package": pkg.name, "manifest": _shifted(pkg.manifest, "9.2", 2, 1),
+               "digest": "d3", "generation": 1})
+    assert out["refused"].startswith("incompatible: type ") and "not accepted" in out["refused"], out
+    last_only = {**s.state("conf").lock[pkg.name]}
+    last_only["states"] = {t: [v] for t, v in last_only["types"].items()}
+    assert lock.incompatible(last_only, _shifted(pkg.manifest, "9.2", 2, 1)) is None  # against 9.1 alone: accepted
+    assert s.state("conf").lock[pkg.name]["version"] == "9.1"
+
+
+@pytest.mark.parametrize("where", ["lock", "uninstalled"])
+def test_no_package_brings_a_type_of_another(where):
+    """One type, one implementation: a package that would bring a type another package provides, locked or
+    uninstalled (its executors stay), is refused, and nothing changes."""
+    pkg = packages.spec("std.session")[0]
+    theirs = {**lock.entry(pkg.manifest, "d1"), "name": "acme/clone"}
+    stealer = json.loads(json.dumps(pkg.manifest))
+    stealer["metadata"] = {**stealer["metadata"], "name": "acme/stealer", "version": "1.0"}
+    s, ask = _conf({"acme/clone": theirs} if where == "lock" else {},
+                   {"acme/clone": theirs} if where == "uninstalled" else None)
+    out = ask({"op": "prepare", "package": "acme/stealer", "manifest": stealer, "digest": "d9", "generation": 0})
+    assert out["refused"].startswith("incompatible: types of another package: ") and "std.session" in out["refused"]
+    assert "acme/stealer" not in s.state("conf").lock and s.state("conf").generation == 0

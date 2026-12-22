@@ -59,7 +59,9 @@ artifacts a restore to that point needs), refusals included.
   to, phase}``. ``prepare {package, manifest, digest, generation}`` starts it, only at the
   ``generation`` the supervisor read and with no switch of the package in progress, and only if the
   new manifest is compatible (``lock.incompatible``, against the locked entry or, for a package
-  installed again, its last entry). ``advance {package, id, phase, evidence?}`` moves it ``prepared
+  installed again, its last entry: every state version its executors may hold, the entry's ``states``) and
+  brings no type of another package, locked or uninstalled (their executors stay). The new entry keeps
+  those ``states`` (``lock.successor``). ``advance {package, id, phase, evidence?}`` moves it ``prepared
   → fencing`` (the entry becomes ``to``), ``fencing → activating`` (``evidence``: the ``from``
   credentials the Engine shows disabled) and ``activating → active`` (the switch ends). Advancing
   to the phase already reached answers it again (the supervisor is idempotent per phase).
@@ -143,9 +145,17 @@ OPS = {"run", "status", "lock", "namespace", *LOCK_OPS}
 PHASES = ("prepared", "fencing", "activating", "active")
 
 
-def _compatible(locked: dict | None, req: dict) -> tuple[dict | None, dict | None]:
+def _others_types(s: ConfiguratorState, name: str) -> set[str]:
+    """The types of every other package the system has recorded, locked (and switching to) or uninstalled: their
+    executors stay, so none of these may become another package's (one type, one implementation)."""
+    entries = [e for n, e in s.lock.items() if n != name] + [e for n, e in s.uninstalled.items() if n != name]
+    entries += [e["switch"]["to"] for e in entries if isinstance(e.get("switch"), dict) and e["switch"].get("to")]
+    return {t for e in entries for t in e.get("types") or {}}
+
+
+def _compatible(s: ConfiguratorState, locked: dict | None, req: dict) -> tuple[dict | None, dict | None]:
     """``(refusal, new entry)`` for ``req``'s manifest and digest over ``locked`` (None: nothing to
-    keep compatible with)."""
+    keep compatible with). The new entry keeps every state version ``locked``'s executors may hold."""
     from entelia_std import lock as L
     manifest, digest = req.get("manifest"), req.get("digest")
     if not isinstance(manifest, dict) or not isinstance(digest, str):
@@ -157,9 +167,11 @@ def _compatible(locked: dict | None, req: dict) -> tuple[dict | None, dict | Non
         return P.refused("bad_manifest"), None
     if new["name"] != req.get("package"):
         return P.refused("incompatible: another package"), None
+    if clash := sorted(set(new["types"]) & _others_types(s, new["name"])):
+        return P.refused(f"incompatible: types of another package: {clash}"), None
     if why is not None:
         return P.refused(f"incompatible: {why}"), None
-    return None, new
+    return None, new if locked is None else L.successor(locked, new)
 
 
 def _policy(s: ConfiguratorState, op: str, types: list[str]) -> int:
@@ -234,7 +246,7 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
     # upgrade: no fencing (a deployment without per-version credentials)
     if sw is not None:
         return P.refused("switch_in_progress")
-    why, new = _compatible(locked, req)
+    why, new = _compatible(s, locked, req)
     if why is not None:
         return why
     assert new is not None  # _compatible gives one of the two
@@ -250,7 +262,7 @@ def _prepare(s: ConfiguratorState, req: dict, name: Any, locked: dict | None) ->
         return P.refused("stale_generation")  # another change since the supervisor read the lock
     if locked is not None and locked.get("switch") is not None:
         return P.refused("switch_in_progress")
-    why, new = _compatible(locked if locked is not None else s.uninstalled.get(name), req)
+    why, new = _compatible(s, locked if locked is not None else s.uninstalled.get(name), req)
     if why is not None:
         return why
     sw = {"id": s.generation + 1, "phase": "prepared", "to": new,
