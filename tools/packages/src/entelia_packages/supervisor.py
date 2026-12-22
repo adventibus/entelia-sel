@@ -7,6 +7,11 @@ purges artifacts only inside a verified quiesced boundary (C4), and reconciles a
 disaster recovery with new credentials only (C5). It holds no state of its own that matters: every
 decision is read back from the Configurator and the Engine, so a crashed run is simply run again.
 
+This is SEL's package lifecycle, not the package standard's: installing and hosting a package needs no SEL
+(``entelia.host``, entelia ``worker-package.md`` §11, with the rules of ``entelia.artifacts``). What this supervisor
+adds is SEL's: the lock the Configurator commits, switches by its phases, and the withdrawal policy of SEL's
+providers. Without a Configurator it refuses (``no Configurator``); a system without SEL uses ``entelia.host``.
+
 **Credentials** (C1). One per ``(package, version, digest)``, named
 ``pkg-<package>@<version>@<digest8>@<epoch>`` (``/`` written ``.``; ``<epoch>`` random, so a name is
 never used twice) with the package's program types as its classes. Its token is generated here,
