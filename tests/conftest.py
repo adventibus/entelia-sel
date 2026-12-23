@@ -33,3 +33,18 @@ def pytest_runtest_setup(item):
     if item.get_closest_marker("artifacts") and not os.environ.get("ENTELIA_ARTIFACTS"):
         import pytest
         pytest.skip("artifacts: set ENTELIA_ARTIFACTS to scripts/artifacts.py's output")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _memory_back_after_each_file():
+    """After each test file the memory its in-process states used is given back to the system. Freed memory stays
+    with the allocator otherwise: `test_commit_bounds.py` builds states near the commit bound in this process and
+    left about 4.7 GB held (with no more live objects than before), which killed a whole-suite run at its cap."""
+    yield
+    import ctypes
+    import gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):     # not glibc: nothing to give back this way
+        pass
