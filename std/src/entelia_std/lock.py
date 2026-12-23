@@ -196,15 +196,22 @@ def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
 
 def restore_problems(lock: dict, wheels: Path) -> list[str]:
     """Before Workers resume on a restored generation: every package its lock names must be
-    available as a wheel with the locked digest (``wheels``: the operator's artifacts)."""
+    available as a wheel with the locked digest (``wheels``: the operator's artifacts). A wheel is a
+    package's when the manifest it carries names that package and version: its file name is its
+    distribution's, which need not follow the package's name (``ge/graph`` may come as
+    ``graph_engineering-….whl``)."""
+    carried: dict[tuple[str, str], list[Path]] = {}
+    for w in sorted(wheels.glob("*.whl")):
+        try:
+            meta = artifacts.wheel_manifest(w).get("metadata") or {}
+        except LockError:
+            continue                        # not a Worker Package: the SDK, the library
+        carried.setdefault((str(meta.get("name")), str(meta.get("version"))), []).append(w)
     bad = []
     for name, want in sorted(lock.items()):
-        dist = name.split("/", 1)[1] if name.startswith("entelia/") else name.replace("/", "-")
-        dist = f"entelia-{dist}" if name.startswith("entelia/") else dist
-        module = dist.replace("-", "_")
-        found = [w for w in sorted(wheels.glob(f"{module}-{want['version']}-*.whl"))]
+        found = carried.get((name, str(want["version"])), [])
         if not found:
             bad.append(f"{name} {want['version']}: no wheel")
-        elif want.get("digest") and all(wheel_digest(w, module) != want["digest"] for w in found):
+        elif want.get("digest") and all(wheel_digest(w) != want["digest"] for w in found):
             bad.append(f"{name} {want['version']}: no wheel with the locked digest")
     return bad

@@ -423,3 +423,33 @@ def test_no_package_brings_a_type_of_another(where):
     out = ask({"op": "prepare", "package": "acme/stealer", "manifest": stealer, "digest": "d9", "generation": 0})
     assert out["refused"].startswith("incompatible: types of another package: ") and "std.session" in out["refused"]
     assert "acme/stealer" not in s.state("conf").lock and s.state("conf").generation == 0
+
+
+def test_a_packages_wheel_is_found_by_the_manifest_it_carries_not_by_its_name(tmp_path):
+    """The restore check finds a package's wheel by the manifest the wheel carries: an outside package named
+    ``acme/graph`` may be built as the distribution ``graph_kit`` (its file ``graph_kit-1.0.0-….whl``), and its
+    digest is of that module's files. A wheel that is no Worker Package (the SDK, the library) is not one."""
+    import base64
+    import hashlib
+    import zipfile
+
+    from entelia.artifacts import wheel_digest
+    from entelia_std.lock import restore_problems
+
+    def wheel(dist: str, files: dict[str, bytes]) -> Path:
+        path = tmp_path / f"{dist}-1.0.0-py3-none-any.whl"
+        sha = {n: base64.urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode() for n, b in files.items()}
+        record = "".join(f"{n},sha256={sha[n]},{len(b)}\n" for n, b in files.items()) + f"{dist}-1.0.0.dist-info/RECORD,,\n"
+        with zipfile.ZipFile(path, "w") as z:
+            for n, b in files.items():
+                z.writestr(n, b)
+            z.writestr(f"{dist}-1.0.0.dist-info/RECORD", record)
+        return path
+    manifest = b"apiVersion: entelia.adventibus.com/v1\nkind: WorkerPackage\nmetadata: {name: acme/graph, version: 1.0.0}\n"
+    graph = wheel("graph_kit", {"graph_kit/__init__.py": b"", "graph_kit/entelia.yaml": manifest})
+    wheel("some_library", {"some_library/__init__.py": b""})
+    digest = wheel_digest(graph)
+    assert restore_problems({"acme/graph": {"version": "1.0.0", "digest": digest}}, tmp_path) == []
+    assert restore_problems({"acme/graph": {"version": "1.0.0", "digest": "0" * 64}}, tmp_path) \
+        == ["acme/graph 1.0.0: no wheel with the locked digest"]
+    assert restore_problems({"acme/graph": {"version": "2.0.0", "digest": digest}}, tmp_path) == ["acme/graph 2.0.0: no wheel"]

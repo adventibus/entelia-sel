@@ -112,13 +112,49 @@ every setting. In short:
   principal_claim}`, or `users_file`: `{bearer token: principal}` for tests), optionally `policy`, and
   `effect_ledger` with `system_namespace` to report abandoned effects.
 - **A package of your own** is installed with `entelia.host` like any package (entelia `worker-package.md` §11);
-  if it depends on `entelia-std`, give the host where its wheels are (`index=["--find-links", <dir>]`). Workers that
+  if it depends on `entelia-std`, give the host where its wheels are (`index=["--find-links", <dir>]`). Or it goes
+  through SEL's own package lifecycle with the standard packages (below). Workers that
   create your types without hosting them (the Configurator, providers) find their descriptors through
   `ENTELIA_CATALOG` (a directory holding your `entelia.yaml` and `init/`).
 - **Tests without a paid model:** the Model's `scripted` driver answers from scripts: `model_scripts: [module]` in
   the Model Worker's configuration, each module with `SCRIPTS = {name: function(request) -> result}`, where
   `request` and `result` are the `infer` shapes of `spec/programs.md` §2.3; a Model executor made with `{model:
   <script name>, target: {driver: scripted}}` uses one. `echo` is built in.
+- **Right after bootstrap** the gateway answers a new session `502 {"error": "submit_failed"}` until the Session
+  Provider has bound the alias `sessions` (it then appears in the Engine's exposure): wait for that alias before
+  the first `POST /v1/sessions`.
 - **Inspecting a running system** for tests: read the admin snapshot through the Engine directly, not through the
   oracle's recorder (`entelia.testing` `Server.direct_url`), or the recorded history grows past what the oracle
   accepts.
+
+## Your package in SEL's package lifecycle
+
+The operator's path for an outside package, as for SEL's own: artifacts, then the platform tool
+(`entelia-packages --help` names every command and option), then the Configurator. Graph Engineering's
+`tests/test_sel_lifecycle.py` is a worked example on real Engines.
+
+- **Artifacts.** `python scripts/artifacts.py all <out>`, then `python scripts/artifacts.py add <out> <project>`:
+  the package's wheel (named by its distribution, whatever the package's name), its environment, its catalog
+  entry and its entry in `<out>/lock.json`. A wheel is a package's by the manifest it carries.
+- **A supervised system.** The Engine runs with `server.unrestricted_worker_token = false`, so every Worker runs
+  under a scoped credential. `entelia-packages --artifacts <out> restore-reconcile --lock <lock.json>` brings up a
+  new system from a lock: it makes each package's credential and writes one hand-off file per package into
+  `--home`; `--on-handoff CMD` is run for each (the deployment starts or replaces that package's Workers). A
+  Worker is started from a hand-off as `<env>/bin/python -m entelia.worker_cli --packages <package> <engine>
+  <token file> <config> <credential>/<n>`; a Worker whose credential is disabled exits with code 75 (its
+  replacement is under the new hand-off).
+- **Install and upgrade.** `entelia-packages switch <package> --wheel <wheel>`: a package not yet in the lock is
+  installed, one in it replaced; the switch goes `prepared → fencing → activating → active`, each phase committed,
+  so `switch <package>` with no wheel continues one interrupted. A replacement must be the same package, keep
+  every type and read every state version its executors may hold; else it is refused with nothing changed.
+- **Uninstall.** `withdraw <package>` (the Configurator stops making its types, every managed provider
+  acknowledges), then `uninstall <package>` (`--dry-run` lists the executors that would wait): its credentials are
+  disabled and hosting ends; nothing is deleted and no executor ends. **A package the system's plan names cannot
+  be uninstalled** (`in_plan`, nothing disabled): that includes the package of the sessions' target type, so an
+  application whose own type is the target is withdrawn or upgraded, not uninstalled. `unhostable` lists the
+  executors that wait, with `executable: true` for one that has something to take; a call sent to it waits in its
+  channel (it is not listed among its tasks until read). Installing the package again (`switch --wheel`) lets them
+  go on from their committed state; `allow <package>` ends the withdrawal.
+- **Tests with the unrestricted token off.** `entelia.testing` settles a commit whose answer was lost with
+  `worker.token`; add that token as a credential of its own before the test ends, as SEL's `tests/deployment.py`
+  does.

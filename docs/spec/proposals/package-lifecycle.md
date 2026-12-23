@@ -133,7 +133,7 @@ polls the committed answer.
     without the disabled list: a package that is not withdrawn, not acknowledged, in a switch, or
     named by the system's plan (`in_plan`) is refused before anything is disabled. `--dry-run`
     shows the executors that would wait.
-  - `unhostable` lists the executors of uninstalled types, with their pending calls.
+  - `unhostable` lists the executors of uninstalled types, with the requests they have read and the calls they made (`tasks`), and `executable: true` for one with something to take: a call sent to it waits in its channel, unread, so it is not among its `tasks`.
   - `purge` refuses outside a quiesced boundary: an enabled credential, or the unrestricted
     `worker_token_file` accepted (E10-08). Inside it, it stages the candidates, checks the
     boundary, the credential names and the executor types again, then deletes. A change seen
