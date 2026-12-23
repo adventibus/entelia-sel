@@ -2,6 +2,9 @@
  "acme.echo": {
   "3": "48f8d44ce49b0c9c2cb2d9d12f34870c41d4407350c7a1c6403313bccae9f763"
  },
+ "effect ledger": {
+  "1": "5e14154756c3989c5b1bbc300c691e35e319edbdc124b181b1e959834dc3d742"
+ },
  "std.admin": {
   "3": "06c245f55577dd2f65d1222020b66fd20bf6e91a61033f516b912b2938d8a703"
  },
@@ -30,18 +33,15 @@
   "4": "46e18e36cfc34012806e0318c740500e0490145b249d3bfd1d42e3f0aab1fce8"
  },
  "std.session": {
-  "5": "f7374084a946cd144deff54c0e079f2a97711bfa0cd3d6f66a59b49e8ae3d510"
+  "6": "08dc8a3a9b5ca82c38db903e6ef2b0a527f1ce525795e9d1f71ba6ae4caf7bcc"
  },
  "std.sessions": {
-  "3": "6aa94239d522024c7a48ce695254fc3b548d84616e20adbbec09a702e4da605e"
+  "4": "08a3b0f2dde9ddfd019c949dcbde6ec477bf7fdfa9853e3d50a9a452cd5c4ec7"
  },
  "std.ui": {
   "3": "30fee2d9baae95252da9a445489301c7fa8221db72018c7b42ed53bcda77a61c"
  },
  "std.workspace": {
   "4": "509d8e01790f850e6dc2df1fc3ad3379b0232ce08776e20909b1e265322520ec"
- },
- "effect ledger": {
-  "1": "5e14154756c3989c5b1bbc300c691e35e319edbdc124b181b1e959834dc3d742"
  }
 }

@@ -118,7 +118,7 @@ class Tools(Service[AgentState]):
     def unfinished(s: AgentState) -> int:
         """Background calls that may leave something to stop: those started and still running, and those asked
         for and not yet answered (each may add one). Every one is kept until it is stopped or its conversation
-        closes; at ``STARTED_LIMIT`` no new one is begun."""
+        closes, or until the Model makes its stop call itself; at ``STARTED_LIMIT`` no new one is begun."""
         return sum(not x.due for x in s.started) + sum(w.on_stop is not None for w in s.work.values())
 
     @staticmethod
@@ -284,6 +284,10 @@ class Tools(Service[AgentState]):
         if P.outcome(out) == "uncertain" and key not in s.withdrawn:    # a question we withdrew is no effect
             s.uncertain.append(Unknown(w.service, harness.clip(w.req, 500), w.digest, P.uncertain_call(out)))
         said = result_of(out)
+        if not w.mcp and P.outcome(out) == "ok":
+            # the Model made a started run's stop call itself: that run is stopped, its entry done
+            s.started = [x for x in s.started
+                         if not (x.service == w.service and all(w.req.get(k) == v for k, v in x.req.items()))]
         if w.on_stop is not None and isinstance(said.get(w.on_stop["field"]), str):
             # its turn was stopped: so is this, at once
             s.started.append(Started(w.turn, w.service, {"op": w.on_stop["op"], w.on_stop["field"]: said[w.on_stop["field"]]}, over(s, w)))

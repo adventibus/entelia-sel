@@ -466,3 +466,9 @@ def test_a_packages_wheel_is_found_by_the_manifest_it_carries_not_by_its_name(tm
                           str(tmp_path / "home"), "switch", "acme/graph", "--wheel", str(graph)],
                          capture_output=True, text=True, timeout=60)
     assert run.returncode == 1 and "differs from its record" in json.loads(run.stdout)["refused"], run.stdout + run.stderr
+    # a truncated wheel, or one whose manifest is no YAML: reported, not raised
+    (tmp_path / "graph_kit-1.0.0-py3-none-any.whl").write_bytes(b"PK\x03\x04 cut short")
+    with zipfile.ZipFile(tmp_path / "other_kit-1.0.0-py3-none-any.whl", "w") as z:
+        z.writestr("other_kit/entelia.yaml", "metadata: [unclosed")
+    [problem] = restore_problems({"acme/graph": {"version": "1.0.0", "digest": digest}}, tmp_path)
+    assert problem.startswith("acme/graph 1.0.0: no wheel (unreadable: ") and "BadZipFile" in problem and "other_kit-1.0.0-py3-none-any.whl: ParserError" in problem, problem

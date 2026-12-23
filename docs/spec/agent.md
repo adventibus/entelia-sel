@@ -260,7 +260,9 @@ operations (C9).
 answered `ok` with `field`, the Agent keeps `{turn, service, req: {op, field: value}}` in `started`
 until it is stopped: none is ever dropped. At most 32 such calls are unfinished at once (those in
 `started` and not yet stopped, and those asked for and not yet answered, each of which may add one);
-a new one is refused `too_many_started` before it is sent. A Stop makes that call for every entry
+a new one is refused `too_many_started` before it is sent. An entry is also done when the Model makes
+its stop call itself and it is answered `ok` (a cancel of a run already ended is a no-op): that is
+how a long conversation whose background runs ended makes room again. A Stop makes that call for every entry
 of its turn; a close makes it for every entry. The call has a purpose of its own (`tool.stop`) and is no entry of `work`. Its answer is never
 given to the Model. A start answered after its turn was stopped is
 stopped when the answer comes: a turn ends with calls outstanding only by a Stop. Runs of earlier

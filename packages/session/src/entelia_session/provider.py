@@ -71,7 +71,7 @@ class Making(State):
 
 class SessionsState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "making")
-    format: int = 3
+    format: int = 4
     grants: dict[str, Endpoint] = {}        # the ends the definition gives it, by name
     services: list[dict] = []               # [{name, kind, grant?, call?, bind?, end?, type?, init?}]
     descriptions: dict = {}                 # Δ_SP: a description per service name

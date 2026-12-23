@@ -1192,6 +1192,29 @@ def test_at_the_limit_a_new_background_run_is_refused_and_none_is_forgotten():
     assert sorted(cancels(sim)) == sorted(f"run-{k}" for k in range(1, STARTED_LIMIT + 1)) and sim.s.started == []
 
 
+def test_at_the_limit_the_model_makes_room_by_cancelling_its_own_runs():
+    """Runs that ended on their own stay entries until stopped. At the limit, the Model's own cancel of one
+    (answered ``ok``) makes it done, and a new background run is begun; the close cancels only what is left."""
+    from entelia_agent.tools import STARTED_LIMIT
+    calls = iter([[{"id": f"x{i}", "name": "sandbox__start", "input": {"argv": ["true"]}} for i in range(STARTED_LIMIT)],
+                  [{"id": "c1", "name": "sandbox__cancel", "input": {"run": "run-1"}},
+                   {"id": "c2", "name": "sandbox__cancel", "input": {"run": "run-2"}}],
+                  [{"id": "y", "name": "sandbox__start", "input": {"argv": ["true"]}}]])
+
+    def script(req: dict) -> dict:
+        return result(calls=next(calls)) if req["messages"][-1]["role"] == "user" else result("done")
+    sim = starting(script)
+    sim.settle()
+    for k in (1, 2, 3):
+        sim.user(k, {"op": "message", "text": "go"})
+        sim.settle()
+    assert not [e for e in sim.s.events if e["kind"] == "result" and e["content"] == P.refused("too_many_started")]
+    assert len(sim.s.started) == STARTED_LIMIT - 1 and {x.req["run"] for x in sim.s.started}.isdisjoint({"run-1", "run-2"})
+    sim.user(4, {"op": "close"})
+    sim.settle()
+    assert sorted(cancels(sim)) == sorted(["run-1", "run-2"] + [f"run-{k}" for k in range(3, STARTED_LIMIT + 2)])
+
+
 def test_a_subagent_is_of_the_type_the_agents_description_names():
     """The operator names the subagents' type in the ``agents`` description; ``std.agent`` without one. The provider's
     policy still decides whether it makes one."""
