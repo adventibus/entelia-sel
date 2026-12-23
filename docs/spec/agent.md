@@ -258,8 +258,10 @@ operations (C9).
 **What calls started is stopped (gate item 11, C3).** An operation's description may declare
 `on_stop: {op, field}` (the Sandbox's `start`: `{op: cancel, field: run}`). When such a call is
 answered `ok` with `field`, the Agent keeps `{turn, service, req: {op, field: value}}` in `started`
-(the last 32). A Stop makes that call for every entry of its turn; a close makes it for every
-entry. The call has a purpose of its own (`tool.stop`) and is no entry of `work`. Its answer is never
+until it is stopped: none is ever dropped. At most 32 such calls are unfinished at once (those in
+`started` and not yet stopped, and those asked for and not yet answered, each of which may add one);
+a new one is refused `too_many_started` before it is sent. A Stop makes that call for every entry
+of its turn; a close makes it for every entry. The call has a purpose of its own (`tool.stop`) and is no entry of `work`. Its answer is never
 given to the Model. A start answered after its turn was stopped is
 stopped when the answer comes: a turn ends with calls outstanding only by a Stop. Runs of earlier
 turns are left to run by a later Stop (they were the Model's deliberate background work), and are

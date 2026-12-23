@@ -20,7 +20,7 @@ from .discovery import result_of
 from .harness import limits
 from .state import ASKS, AgentState, Child, For, Plan, Started, Status, Unknown, Work, number
 
-STARTED_KEPT = 32                           # what calls started, kept to be stopped (the oldest forgotten beyond it)
+STARTED_LIMIT = 32                          # background calls unfinished at once (started, or asked for): a new one is refused
 CONSENTS = 2                                # rounds of consent a call waits through before it is refused ``not_authorized``
 NO = ("no", "n", "refuse", "cancel")
 
@@ -107,10 +107,19 @@ class Tools(Service[AgentState]):
         if self.too_unsure(s):
             return "uncertainty_limit"
         w.on_stop = tool.get("on_stop")
+        if w.on_stop is not None and self.unfinished(s) > STARTED_LIMIT:
+            return "too_many_started"       # refused before anything is sent: no obligation to stop it is ever dropped
         if harness.needs_approval(s, w.tool):
             shown = harness.readable(given)
             w.status, w.shown = Status.UNAPPROVED, {"tool": w.tool, "input": shown, **({"cut": True} if shown != given else {})}
         return None
+
+    @staticmethod
+    def unfinished(s: AgentState) -> int:
+        """Background calls that may leave something to stop: those started and still running, and those asked
+        for and not yet answered (each may add one). Every one is kept until it is stopped or its conversation
+        closes; at ``STARTED_LIMIT`` no new one is begun."""
+        return sum(not x.due for x in s.started) + sum(w.on_stop is not None for w in s.work.values())
 
     @staticmethod
     def too_unsure(s: AgentState) -> bool:
@@ -278,8 +287,6 @@ class Tools(Service[AgentState]):
         if w.on_stop is not None and isinstance(said.get(w.on_stop["field"]), str):
             # its turn was stopped: so is this, at once
             s.started.append(Started(w.turn, w.service, {"op": w.on_stop["op"], w.on_stop["field"]: said[w.on_stop["field"]]}, over(s, w)))
-            for x in [x for x in s.started if not x.due][:-STARTED_KEPT]:
-                s.started.remove(x)
         if w.only is not None and P.outcome(out) == "ok":
             names = said.get("names")
             out = P.ok({"names": [n for n in names if isinstance(n, str) and w.only in n.lower()][:50] if isinstance(names, list) else []})

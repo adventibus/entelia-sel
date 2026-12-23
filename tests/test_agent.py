@@ -1167,6 +1167,31 @@ def test_a_stop_cancels_the_runs_its_turn_started(recover):
     assert cancels(sim) == ["run-1"]
 
 
+def test_at_the_limit_a_new_background_run_is_refused_and_none_is_forgotten():
+    """C-08: what is started is stopped, every one. At ``STARTED_LIMIT`` unfinished background calls (started and
+    running, or asked for) a new one is refused ``too_many_started`` before anything is sent; none is dropped, and
+    the conversation's close cancels them all."""
+    from entelia_agent.tools import STARTED_LIMIT
+    turns = iter([20, STARTED_LIMIT - 20 + 1])
+
+    def script(req: dict) -> dict:
+        if req["messages"][-1]["role"] == "user":
+            return result(calls=[{"id": f"x{i}", "name": "sandbox__start", "input": {"argv": ["sleep", "60"]}}
+                                 for i in range(next(turns))])
+        return result("done")
+    sim = starting(script)
+    sim.settle()
+    for k in (1, 2):
+        sim.user(k, {"op": "message", "text": "go"})
+        sim.settle()
+    starts = [r for n, r in sim.sent if n == "sandbox" and r["op"] == "start"]
+    refused = [e for e in sim.s.events if e["kind"] == "result" and e["content"] == P.refused("too_many_started")]
+    assert len(starts) == len(sim.s.started) == STARTED_LIMIT and len(refused) == 1
+    sim.user(3, {"op": "close"})
+    sim.settle()
+    assert sorted(cancels(sim)) == sorted(f"run-{k}" for k in range(1, STARTED_LIMIT + 1)) and sim.s.started == []
+
+
 def test_a_subagent_is_of_the_type_the_agents_description_names():
     """The operator names the subagents' type in the ``agents`` description; ``std.agent`` without one. The provider's
     policy still decides whether it makes one."""
