@@ -385,3 +385,23 @@ def test_a_user_finds_who_they_are_and_their_own_sessions(deployment):
     while a1 in listed(ALICE) and time.monotonic() < deadline:
         time.sleep(0.5)
     assert listed(ALICE) == {a2: (True, False)}
+
+
+def test_the_session_adds_to_a_targets_initialization_only_what_its_definition_names():
+    """A target is given ``home``, ``descs``, ``once`` and ``stream`` only if its definition names them in
+    ``session_fields``: never because its ``init`` has a field called ``home``. A type of one's own with a ``home``
+    of its own gets it unchanged, and no user settings file is looked for under it."""
+    from entelia_session.state import SessionState
+    from entelia_session.user import agent_init, settings_path
+    own = {"type": "app.agent", "init": {"home": "/data/app", "root": "/r"}, "overrides": {"limits": {"type": "object"}}}
+    s = SessionState(session="s1", descs={"workspace": {"kind": "workspace"}}, target=own)
+    assert agent_init(s, "c1", "task") == {"home": "/data/app", "root": "/r"}
+    assert settings_path(own) is None
+    standard = {**own, "type": "std.agent", "session_fields": ["home", "descs", "once", "stream"]}
+    s.target = standard
+    assert agent_init(s, "c1", "task") == {"home": "/data/app/conversations/s1/c1", "root": "/r",
+                                           "descs": {"workspace": {"kind": "workspace"}}, "once": True,
+                                           "stream": "stream:s1:c1"}
+    assert settings_path(standard) == "/data/app/settings.json"
+    s.target = {"type": "app.agent", "init": {"root": "/r"}, "session_fields": ["descs", "home"]}
+    assert agent_init(s, "c1", "open") == {"root": "/r", "descs": {"workspace": {"kind": "workspace"}}}  # no home to put it under

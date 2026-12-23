@@ -476,7 +476,9 @@ over 200 turns.
 `open`, `message`, `stop`, `close`). A conversation's id is its `open` request's key.
 `conversations[cid].status`: `ABSENT → open → closing → closed`. `open` derives the scoped ends and
 spawns the Agent with `home = <target home>/conversations/<session>/<cid>` (the target's `{principal}` filled
-in by the Session Provider), `descs`, `once = false`; it is answered `ok {conversation}`.
+in by the Session Provider), `descs`, `once = false`, each because the target's definition names it in
+`session_fields` (the standard definition names `home`, `descs`, `once` and `stream`; nothing is inferred from a
+field's name); it is answered `ok {conversation}`.
 `message`, `stop` and `close` are relayed to that Agent (`relay`) and answered with its answer.
 `task` is a one-shot conversation (`once = true`). `end` closes every open conversation, then
 refuses everything new (`ended`). The User API carries these as ordinary requests

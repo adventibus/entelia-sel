@@ -334,10 +334,14 @@ def test_each_session_is_its_own_capability_flow_segment():
 
 
 def test_settings_reach_an_agent_only_as_the_target_allows_and_as_recorded():
-    target = {"type": "std.agent", "init": {"home": "/users/alice/.entelia"}, "overrides": {"limits": {"type": "object"}}}
+    target = {"type": "std.agent", "init": {"home": "/users/alice/.entelia"}, "overrides": {"limits": {"type": "object"}},
+              "session_fields": ["home", "descs", "once", "stream"]}
     agent = {"home": "/users/alice/.entelia/conversations/k", "limits": {"turn_tool_calls": 0}, "tools": {}}
     s = snap({"a": ("std.agent", agent)})
     assert checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 0}}) == []
+    # a conversation's own home is the session's to give only when the definition names it
+    unnamed = {k: v for k, v in target.items() if k != "session_fields"}
+    assert any("home" in v for v in checks._declared_init(s, 0, "a", unnamed, {"limits": {"turn_tool_calls": 0}}))
     assert any("setting 'limits'" in v for v in checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 5}}))
     assert any("setting 'home'" in v for v in checks._declared_init(s, 0, "a", target, {"home": "/users/alice/.entelia/conversations/k"}))
     assert any("initialization parameter 'limits'" in v or "setting" in v

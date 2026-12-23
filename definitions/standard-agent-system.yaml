@@ -79,5 +79,6 @@ services:
       target:
         type: std.agent
         init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}
+        session_fields: [home, descs, once, stream]  # what the session adds for each conversation (building-on-sel.md)
         overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
     move: [workspace, auth]

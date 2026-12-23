@@ -64,7 +64,7 @@ spawns one per `task` (a one-shot conversation) and one per `open` (a conversati
 | `env` | `{endpoint: e}`: a new end to the session's registry `R`, delivered with the spawn. Look services up there by name (`lookup`, `list`) |
 | `tools` | `{name: end}`: one derived end per `scoped` service of the session (for example `workspace`, `auth`), already within the user's scope |
 | the target's `init` | whatever the definition's `target.init` sets |
-| `home`, `descs`, `once`, `stream` | only for a type that takes `home` (an Agent): its archive folder, the scoped services' descriptions, whether the conversation is a one-shot `task`, and the gateway stream reference |
+| `home`, `descs`, `once`, `stream` | only those the definition names in `target.session_fields` (none by default): `home`, the conversation's folder under `target.init.home`; `descs`, the scoped services' descriptions; `once`, whether the conversation is a one-shot `task`; `stream`, the gateway stream reference. `std.agent` takes all four; the session never infers them from a field's name |
 
 `U`'s initialization check (`packages.initial_payload`) runs against your type's descriptor: declare `env` and
 `tools` there. Then `U` sends `{"op": "task", "text"?, "input"?}` (or `message` in an open conversation) as a keyed

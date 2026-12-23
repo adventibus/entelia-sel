@@ -190,20 +190,35 @@ def user_settings(target: dict, out: Any) -> dict:
         if isinstance(doc, dict) else {}
 
 
+SESSION_FIELDS = ("home", "descs", "once", "stream")     # what a target may ask the session to add (``session_fields``)
+
+
+def session_fields(target: dict) -> list[str]:
+    """What the target's definition asks the session to add to its initialization (``session_fields``): only the
+    fields it names, never inferred from its other fields. ``home`` needs a ``home`` in its ``init``."""
+    named = target.get("session_fields")
+    return [f for f in SESSION_FIELDS if isinstance(named, list) and f in named
+            and (f != "home" or isinstance((target.get("init") or {}).get("home"), str))]
+
+
 def settings_path(target: dict) -> str | None:
+    """A user's settings file, under the target's ``home``: only for a target given ``home`` that lets a user set
+    something (``overrides``)."""
     home = (target.get("init") or {}).get("home")
-    return f"{home.rstrip('/')}/settings.json" if isinstance(home, str) and target.get("overrides") else None
+    return f"{home.rstrip('/')}/settings.json" if isinstance(home, str) and "home" in session_fields(target) \
+        and target.get("overrides") else None
 
 
 def agent_init(s: SessionState, conversation: str, op: str) -> dict:
-    """The target's initialization: the configured fields; for an Agent (a type taking ``home``), its
-    conversation's archive under the configured ``home`` (by session, then conversation), the scoped
-    services' descriptions, and ``once`` for a one-shot task."""
+    """The target's initialization: the configured fields, and those its definition asks for (``session_fields``):
+    ``home``, its conversation's archive under the configured ``home`` (by session, then conversation); ``descs``, the
+    scoped services' descriptions; ``once``, whether it is a one-shot task; ``stream``, the gateway stream reference
+    (the conversation's, not a secret)."""
     given = dict(s.target.get("init") or {})
-    if "home" in given:
-        given |= {"home": f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}", "descs": dict(s.descs),
-                  "once": op == "task", "stream": stream.reference(s.session, conversation)}   # the conversation's, not a secret
-    return given
+    added = {"home": lambda: f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}",
+             "descs": lambda: dict(s.descs), "once": lambda: op == "task",
+             "stream": lambda: stream.reference(s.session, conversation)}
+    return given | {f: added[f]() for f in session_fields(s.target)}
 
 
 def settled_prompts() -> int:
@@ -794,7 +809,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
         def params(me: Endpoint) -> dict:
             named = agent_init(s, prompt_id(me), r.op)
-            return {**given, **({f: named[f] for f in ("home", "stream")} if "home" in named else {}),
+            return {**given, **{f: named[f] for f in ("home", "stream") if f in session_fields(s.target)},
                     "env": P.endpoint_env(P.ref(registry)), "tools": {n: P.ref(e) for n, e in tools.items()}}
         agent = ctx.spawn(target, params)
         for e in (registry, *tools.values()):

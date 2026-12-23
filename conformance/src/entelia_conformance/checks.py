@@ -834,7 +834,7 @@ def _declared_init(s: Snapshot, i: int, agent: str, target: dict, settings: dict
     for n, v in (target.get("init") or {}).items():
         if n in settings:
             continue
-        if n == "home" and isinstance(v, str) and isinstance(x.get(n), str) \
+        if n == "home" and "home" in (target.get("session_fields") or []) and isinstance(v, str) and isinstance(x.get(n), str) \
                 and x[n].startswith(v.rstrip("/") + "/conversations/"):
             continue  # the session gives each conversation its own directory under the target's home
         if n in params and x.get(n) != v:
