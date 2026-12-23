@@ -57,6 +57,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from entelia.artifacts import ArtifactError
+
 from .engine import ToolError
 from .supervisor import Config, Supervisor, wheel_manifest
 
@@ -169,7 +171,7 @@ def main(argv: list[str] | None = None) -> None:
             out = sup.restore_reconcile(args.prefix, args.expected_generation, args.lock)
         else:
             out = sup.recover(args.lock)
-    except ToolError as e:
+    except (ToolError, ArtifactError) as e:     # ArtifactError: a wheel that is not what its RECORD says
         print(json.dumps({"refused": str(e)}))
         sys.exit(1)
     print(json.dumps(out, indent=1, default=str))

@@ -212,6 +212,14 @@ def restore_problems(lock: dict, wheels: Path) -> list[str]:
         found = carried.get((name, str(want["version"])), [])
         if not found:
             bad.append(f"{name} {want['version']}: no wheel")
-        elif want.get("digest") and all(wheel_digest(w) != want["digest"] for w in found):
-            bad.append(f"{name} {want['version']}: no wheel with the locked digest")
+            continue
+        digests, broken = [], []
+        for w in found:
+            try:
+                digests.append(wheel_digest(w))
+            except LockError as e:          # a file differs from the wheel's own RECORD, or none is there
+                broken.append(str(e))
+        if want.get("digest") and want["digest"] not in digests:
+            bad.append(f"{name} {want['version']}: no wheel with the locked digest"
+                       + (f" ({'; '.join(broken)})" if broken else ""))
     return bad

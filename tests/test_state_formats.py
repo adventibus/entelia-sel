@@ -453,3 +453,16 @@ def test_a_packages_wheel_is_found_by_the_manifest_it_carries_not_by_its_name(tm
     assert restore_problems({"acme/graph": {"version": "1.0.0", "digest": "0" * 64}}, tmp_path) \
         == ["acme/graph 1.0.0: no wheel with the locked digest"]
     assert restore_problems({"acme/graph": {"version": "2.0.0", "digest": digest}}, tmp_path) == ["acme/graph 2.0.0: no wheel"]
+    # a file changed after the wheel was built, its RECORD not: reported, not raised
+    with zipfile.ZipFile(graph) as z:
+        kept = {n: z.read(n) for n in z.namelist()}
+    with zipfile.ZipFile(graph, "w") as z:
+        for n, data in kept.items():
+            z.writestr(n, b"changed" if n == "graph_kit/__init__.py" else data)
+    [problem] = restore_problems({"acme/graph": {"version": "1.0.0", "digest": digest}}, tmp_path)
+    assert problem.startswith("acme/graph 1.0.0: no wheel with the locked digest (") and "differs from its record" in problem
+    # the platform tool refuses such a wheel as a switch's new version, before it reaches the Engine
+    run = subprocess.run([sys.executable, "-m", "entelia_packages", "--engine", "http://127.0.0.1:9", "--home",
+                          str(tmp_path / "home"), "switch", "acme/graph", "--wheel", str(graph)],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 1 and "differs from its record" in json.loads(run.stdout)["refused"], run.stdout + run.stderr
