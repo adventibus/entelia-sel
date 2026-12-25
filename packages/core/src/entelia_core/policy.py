@@ -16,7 +16,7 @@ A policy for one type is ``{"init": template, "overrides": {field: schema}, "all
   refused when loaded (``malformed``), and a provider holding it refuses every ``prov`` for that
   type (``bad_policy``) — a schema is never partly applied.
 
-A caller's ``def`` is refused if it has a field outside ``overrides``, a field the program does not
+A caller's ``def`` is refused (``bad_def: <field>``) if it has a field outside ``overrides``, a field the program does not
 declare public (its ``PARAMS``: the program's own initialization schema; internal and authority
 fields — ``env``, ``ctr``, ``calls``, ``work``, ``record``, ``admins``, ``grants``, ``scopes``, … —
 are never in it), a value either schema refuses, an end token (object or text), or anything shaped
@@ -104,24 +104,22 @@ def malformed(pol: Any) -> str | None:
 
 def refusal(definition: Any, policy: Any, params: dict[str, Any]) -> str | None:
     """Why a caller's ``def`` is refused under ``policy`` for a program whose public initialization
-    parameters are ``params``, or ``None``."""
-    if not isinstance(definition, dict) or not isinstance(policy, dict):
-        return "not_allowed"
-    if malformed(policy) is not None:
+    parameters are ``params``, or ``None``: ``bad_policy`` for the operator's policy, ``bad_def: <field>`` naming the
+    field of ``def`` that is refused (``bad_def: all`` for the policy's rule across fields)."""
+    if not isinstance(policy, dict) or malformed(policy) is not None:
         return "bad_policy"
+    if not isinstance(definition, dict):
+        return "bad_def: def"
     overrides = policy.get("overrides") or {}
-    if has_token(definition):
-        return "not_allowed"
-    for field, value in definition.items():
-        if field not in overrides or field not in params:
-            return "not_allowed"
-        if not valid(value, overrides[field]) or not valid(value, params[field]):
-            return "not_allowed"
+    for field, value in sorted(definition.items()):
+        if has_token(value) or field not in overrides or field not in params \
+                or not valid(value, overrides[field]) or not valid(value, params[field]):
+            return f"bad_def: {field}"
     if "all" in policy:  # over the final parameters: the template with the def over it
         template = policy.get("init") or {}
         merged = fill({**template, **definition}, {t: PROBE for t in tokens(template)})
         if not valid(merged, policy["all"]):
-            return "not_allowed"
+            return "bad_def: all"
     return None
 
 

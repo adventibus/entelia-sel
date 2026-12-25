@@ -18,9 +18,9 @@ parameters:
   mcp_effect: {type: string, default: nonrepeatable}
 
 services:
-  model:
+  model:  # its management end (model.md §2) is its end of Root's entry: lookups and grants are calling ends
     type: std.model
-    init: {model: "${model}"}
+    init: {model: "${model}", manage: "$self"}
     description: {kind: model}
   workspace:  # the users' storage; its root scope moves to the Session Provider
     type: std.workspace
@@ -35,7 +35,7 @@ services:
         std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}, overrides: {}}
   mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session and the Agent pass it derived ends (scoped)
     type: std.mcp
-    init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open}
+    init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open, manage: "$self"}
     description: {kind: mcp}
   auth:  # its admin end moves to the Session Provider
     type: std.auth

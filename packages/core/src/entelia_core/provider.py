@@ -1,37 +1,49 @@
 """The configured provider (SEL6; Core C4.1 with the E3 environment clause): it makes executors for others.
 
-**``prov(type, def)``**, through any end, is allowed (``Ok``) if ``type`` has a policy here, is known here (its
-descriptor, or its code) and is not withdrawn, and ``def`` sets only fields the policy's ``overrides`` allow
-and the type declares public, each valid under both schemas, with no end in it (``entelia_core.policy``). One
-commit spawns the child in the policy's template with those fields, hands the requester a new end ``g`` toward
-it, and records the answer. The template, never the caller, names the child's initial ends:
+**``prov(type, def?)``**, through any end, is allowed if ``type`` has a policy here and is not withdrawn (both
+committed state, so every Worker judges alike: registry.md and provider.md D2), and ``def`` sets only fields the
+policy's ``overrides`` allow and the type declares public, each valid under both schemas, with no end in it
+(``entelia_core.policy``; a ``def`` problem is ``bad_def: <field>``). The type's descriptor is read here: a Worker
+without it raises ``NotHere`` before anything is committed, and another serves the request. One commit spawns the
+child in the policy's template with those fields, hands the requester a new end ``g`` toward it, and records the
+answer. The template, never the caller, names the child's initial ends:
 
 - ``{"$ref": "self"}``: the child's end of its channel to this provider;
 - ``{"$ref": "grant:<name>"}``: the child's end of a new channel to the grant ``name``;
 - ``{"$ref": "handover"}``: the dual of ``g``.
 
-A child that takes an environment starts waiting for it on the handover end (E3), and accepts the registry its
-requester delivers there (C6.1).
+A child whose type takes a management end (``manage``: a Model, an MCP executor, a Configurator) and whose template
+names none gets ``self``: its creator, this provider, keeps the other end (model.md §2-3: ending a Model is its
+creator's business), so ``g`` stays an ordinary calling end and no requester can stop what others share. A
+child that takes an environment starts waiting for it on the handover end (E3), and accepts the registry its
+requester delivers there (C6.1). ``describe`` (any end) lists, paged, what can be made now and what a caller may set.
 
 **Repeats.** Every ``prov`` served is recorded by ``(end, key)`` until the key is released: the same request
 again gets the recorded answer, with no second child; another request under that key, ``conflict``.
 
 **Withdrawal** (proposals/package-switch.md C3). The withdrawn types are a policy with a version, changed only
-through the administrative end ``admin``, whose dual the Admin User keeps:
+through the administrative end ``admin`` (through any other, ``not_permitted``):
 
 - ``withdraw {types, version}`` and ``allow {types, version}`` apply only as the next version. An older or equal
-  one is acknowledged unchanged (a repeat); a later one is refused ``version_gap``: the caller reads ``policy``
-  and sends what is missing;
-- ``policy``: the version, the withdrawn types, and the versions the providers below have acknowledged.
+  one is acknowledged unchanged (a repeat); a later one is refused ``version_gap``; one more than 32 versions
+  ahead of a provider below is refused ``lagging_below {ids}`` before anything is applied;
+- ``policy``: the version, the withdrawn types, and the providers below, paged by their ids.
 
 It is committed state, never a file: a restore brings the end and the policy back together. A ``prov`` is
 judged by it when it is read, and again when it is served.
 
-**Providers below.** A ``prov`` of a ``std.provider`` makes one that inherits this policy, with an administrative
-end whose dual this one keeps (``below``). Each later change is passed on in version order, and is acknowledged
-here only once every provider below still held has acknowledged it: an acknowledgement covers the whole tree.
+**Providers below** (D3). A ``prov`` of a ``std.provider`` makes one that inherits this policy, with an
+administrative end whose dual this one keeps (``below``), and an id that is never reused. Each later change is
+passed on in version order, one at a time. A change is answered once every provider below has answered it or is
+being detached: ``ok {version, withdrawn, complete, not_applied?, more?}``, never ``refused`` once applied here.
+``complete`` counts only providers below that applied it wholly; one that refused, is silent or is detaching keeps
+it ``false``, and ``not_applied`` names each by its path of ids. A refusing provider below is sent nothing more
+until ``retry {version}`` or the next change; ``detach {id}`` sends it ``Stop`` (which is not revocation: it is
+``detaching`` until its end has come back, and then cut off).
 
-A provider made for one session (``parent``) ends when that session's User executor tells it to stop."""
+**Ending.** The ``Stop`` notice through the parent or the admin end, or either of them given back, ends a provider
+once no change is passing; from any other end it is read and means nothing."""
+
 from __future__ import annotations
 
 import enum
@@ -44,10 +56,25 @@ from entelia.standard import HandlerContext, StandardExecutor, State, Transition
 from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, Service, ServiceState
+from entelia_std.runtime import NotHere
 
 from entelia_core import policy
+from entelia_core import requests as Q
 
-POLICY_OPS = frozenset({"withdraw", "allow", "policy"})
+POLICY_OPS = frozenset({"withdraw", "allow", "policy", "retry", "detach"})
+CHANGES = frozenset({"withdraw", "allow", "retry"})             # answered once the tree below has answered
+AHEAD, PASSING, NOT_APPLIED, PATH = 32, 32, 64, 16              # policy defaults (README §8a; provider.md §9)
+REVISIONS = {op: "1" for op in ("prov", "describe", "withdraw", "allow", "policy", "retry", "detach")}
+
+SCHEMAS: dict[str, tuple[dict, dict]] = {                       # each request's fields: required, optional (P5)
+    "prov": ({"type": Q.text}, {"def": Q.mapping}),
+    "describe": ({}, Q.PAGE),
+    "withdraw": ({"types": Q.texts(), "version": Q.integer(1)}, {}),
+    "allow": ({"types": Q.texts(), "version": Q.integer(1)}, {}),
+    "retry": ({"version": Q.integer(1)}, {}),
+    "detach": ({"id": Q.integer(0)}, {}),
+    "policy": ({}, Q.PAGE),
+}
 
 
 class Phase(enum.Enum):
@@ -61,33 +88,44 @@ class Change(State):                        # of the withdrawal policy
     types: list[str]
 
 
-class Passing(State):                       # a change applied here, not yet acknowledged by all below
+class Passing(State):                       # a change (or a retry) taken here, answered once the tree below has answered
     job: Job
     version: int
 
 
+class Below(State):                         # a provider made here, and still held (D3)
+    id: int                                 # from ``next_id``: never reused
+    version: int                            # the highest version it applied, as it answered
+    refused: dict | None = None             # {version, reason}: it refused a change; sent nothing more until retry or the next change
+    partial: dict | None = None             # {version, not_applied, more}: its answer was not complete
+    retry_due: int = 0                      # a retry to send it, of this version (0: none)
+    detaching: str | None = None            # None, "due" (Stop to send) or "sent"
+    detach_job: Job | None = None           # the detach request, answered in the commit that sends Stop
+
+
 class ProviderState(ServiceState):
-    omit_defaults = (*ServiceState.omit_defaults, "provs", "passing", "record", "changes", "below")
-    format: int = 3
+    omit_defaults = (*ServiceState.omit_defaults, "provs", "passing", "record", "changes", "below", "next_id")
+    format: int = 4
     phase: Phase = Phase.OPEN
     stopping: bool = False
     grants: dict[str, Endpoint] = {}
     policies: dict = {}                     # type -> {"init": template, "overrides": {field: schema}, "all"?: schema}
-    parent: Endpoint | None = None          # the User executor of the one session it was made for
+    parent: Endpoint | None = None          # the end ``Stop`` is accepted from besides ``admin``
     admin: Endpoint | None = None           # the administrative end
     withdrawn: list[str] = []
     policy_version: int = 0
-    changes: list[Change] = []              # every change applied here
-    below: dict[Endpoint, int] = {}         # the providers made here -> the version each acknowledged
+    changes: list[Change] = []              # the changes some provider below, not detaching, still lacks (at most AHEAD)
+    below: dict[Endpoint, Below] = {}       # the providers made here, by the end this one holds toward each
+    next_id: int = 0
     provs: list[Job] = []                   # allowed, and not made yet
-    passing: list[Passing] = []
+    passing: list[Passing] = []             # at most PASSING; not among the requests waiting (keyed's 32)
     record: list[Answer] = []               # the provs served, until their key is released
     made: int = 0
 
 
 def info_of(type_: str) -> dict | None:
     """What a creator needs of a type known here: ``{"params": {field: schema}, "public": {…}, "env": bool}``. From its
-    descriptor, without its code when it has one."""
+    descriptor, without its code when it has one. ``None``: no descriptor here."""
     try:
         d = packages.descriptor(type_)
         if d is None:
@@ -111,68 +149,195 @@ def next_channel(e: Endpoint, after: int) -> Endpoint:
     return Endpoint(Alloc(e.chan.x, e.chan.n, e.chan.i + after), e.sign)
 
 
+def reason(out: dict) -> str:
+    """A refusal's reason, as text."""
+    r = out.get("refused") if isinstance(out, dict) else None
+    return r if isinstance(r, str) else r.get("why", "refused") if isinstance(r, dict) and isinstance(r.get("why"), str) \
+        else P.outcome(out) if P.is_answer(out) else "malformed"
+
+
+def cut_entries(entries: Any) -> tuple[list[dict], bool]:
+    """A ``not_applied`` list from below, within the bounds kept here (64 entries, paths of 16 ids)."""
+    if not isinstance(entries, list):
+        return [], False
+    out, more = [], False
+    for x in entries:
+        if not isinstance(x, dict) or not isinstance(x.get("path"), list) or not all(type(i) is int for i in x["path"]):
+            continue
+        if len(out) == NOT_APPLIED:
+            return out, True
+        more |= len(x["path"]) > PATH
+        out.append({"path": x["path"][:PATH], "version": x["version"] if type(x.get("version")) is int else 0,
+                    "reason": x["reason"][:256] if isinstance(x.get("reason"), str) else "refused"})
+    return out, more
+
+
+def trim(s) -> None:
+    """``changes``: only the versions some provider below, not detaching, still lacks (a detaching one is sent nothing
+    more, and a new one starts from the current ``withdrawn``)."""
+    lowest = min((b.version for b in s.below.values() if b.detaching is None), default=s.policy_version)
+    s.changes = [c for c in s.changes if c.version > lowest]
+
+
 class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]):
     type = "std.provider"
     control_field = "phase"
-    OPS = frozenset({"prov"} | POLICY_OPS)
+    OPS = frozenset({"prov", "describe"} | POLICY_OPS)
     INIT = ("grants", "policies", "parent", "admin", "withdrawn", "policy_version")
     HISTORY = ("links", "record", "below")
 
     def waiting(self, s):
-        return [*s.answers, *s.provs, *(p.job for p in s.passing)]
+        return [*s.answers, *s.provs]       # the changes passing have a bound of their own (P11)
 
-    def room(self, req):                    # an end, or a version and the withdrawn names
-        return 8 * bounds.SMALL
+    def room(self, req):                    # an end, or a version and the withdrawn names, or a page
+        return bounds.SMALL + bounds.result() if req["op"] in ("describe", "policy") else 8 * bounds.SMALL
 
     def needs(self, s):
-        return super().needs(s) | {j.via for j in self.waiting(s) if isinstance(j, Job)} | {*s.grants.values(), s.parent, s.admin}
+        return super().needs(s) | {j.via for j in self.waiting(s) if isinstance(j, Job)} | {p.job.via for p in s.passing} \
+            | {b.detach_job.via for b in s.below.values() if b.detach_job} | {*s.grants.values(), s.parent, s.admin}
+
+    def check(self, before, after):
+        lowest = min((b.version for b in after.below.values() if b.detaching is None), default=after.policy_version)
+        return super().check(before, after) and len(after.passing) <= PASSING and len(after.changes) <= AHEAD \
+            and [c.version for c in after.changes] == list(range(lowest + 1, after.policy_version + 1))
 
     # ---- what arrives -------------------------------------------------------------------------
     def asked(self, ctx: HandlerContext[ProviderState], job):
-        s = ctx.state
-        if job.req["op"] == "prov":
+        s, op = ctx.state, job.req["op"]
+        if op in POLICY_OPS and (s.admin is None or ctx.via != s.admin):
+            return self.answer_later(ctx, job, P.refused("not_permitted"))
+        if not Q.well_formed(job.req, *SCHEMAS[op]):
+            return self.answer_later(ctx, job, P.refused("bad_request"))
+        if op == "prov":
             before = next((a for a in s.record if (a.job.via, a.job.key) == (job.via, job.key)), None)
-            why = self.refusal(s, job.req)
             if before is not None:          # no second child
-                self.answer_later(ctx, job, before.out if before.job == job else P.refused("conflict"))
-            elif why is not None:
-                self.answer_later(ctx, job, P.refused(why))
-            else:
-                s.provs.append(job)
-        elif s.admin is None or ctx.via != s.admin:
-            self.answer_later(ctx, job, P.refused("not_admin"))
-        elif job.req["op"] == "policy":
-            self.answer_later(ctx, job, P.ok({"version": s.policy_version, "withdrawn": s.withdrawn, "subs": list(s.below.values())}))
-        else:
-            self.change_policy(ctx, job)
+                return self.answer_later(ctx, job, before.out if before.job == job else P.refused("conflict"))
+            why = self.refusal(s, job.req, here=False)
+            return self.answer_later(ctx, job, P.refused(why)) if why is not None else s.provs.append(job)
+        if op == "describe":
+            return self.answer_later(ctx, job, self.describe(s, job.req))
+        if op == "policy":
+            return self.answer_later(ctx, job, self.policy_page(s, job.req))
+        if op == "detach":
+            return self.detach(ctx, job)
+        if len(s.passing) >= PASSING:       # until one is answered: once the tree below has answered it (P11)
+            return ctx.defer()
+        if op == "retry":
+            return self.retry(ctx, job)
+        self.change_policy(ctx, job)
 
-    def refusal(self, s, req) -> str | None:
-        """``Ok``: ``None`` allows."""
-        type_ = req.get("type")
-        allowed = s.policies.get(type_) if isinstance(type_, str) else None
-        info = info_of(type_) if allowed is not None else None
-        if info is None:
+    def refusal(self, s, req, here: bool = True) -> str | None:
+        """Why ``prov`` is refused (``None``: allowed), judged by committed state. Its ``def`` is checked against the
+        type's descriptor: ``here`` (serving), a Worker without it raises ``NotHere``; when read, it waits for that."""
+        type_ = req["type"]
+        allowed = s.policies.get(type_)
+        if allowed is None:
             return "not_allowed"
-        return "withdrawn" if type_ in s.withdrawn else policy.refusal(req.get("def"), allowed, info["public"])
+        if type_ in s.withdrawn:
+            return "withdrawn"
+        info = info_of(type_)
+        if info is None:
+            if here:
+                raise NotHere(f"no descriptor of {type_} here")
+            return None
+        return policy.refusal(req.get("def", {}), allowed, info["public"])
+
+    def describe(self, s, req) -> dict:
+        """One page of what can be made now and what a caller may set, in type order (P1)."""
+        after = ""
+        if "cursor" in req:
+            version, _, after = req["cursor"].partition(":")
+            if not version.isdigit():
+                return P.refused("bad_request")
+            if int(version) != s.policy_version:
+                return P.refused("cursor_stale")
+        found = [(t, {"overrides": (p.get("overrides") or {}) if isinstance(p, dict) else {}})
+                 for t, p in sorted(s.policies.items()) if t > after and t not in s.withdrawn]
+        n = Q.page(found, req.get("limit", 256), bounds.result() // 2)
+        head = {"withdrawn": s.withdrawn, "version": s.policy_version, "ops": {op: {"revision": r} for op, r in REVISIONS.items()}}
+        return P.ok({"types": dict(found[:n]), **head, **({"next": f"{s.policy_version}:{found[n - 1][0]}"} if n < len(found) else {})})
+
+    def policy_page(self, s, req) -> dict:
+        """The version, the withdrawn types, the highest version applied wholly below, and one page of the providers
+        below by id."""
+        mark, after = f"{s.next_id}.{len(s.below)}", -1
+        if "cursor" in req:
+            at, _, last = req["cursor"].rpartition(".")
+            if not last.lstrip("-").isdigit() or at.count(".") != 1:
+                return P.refused("bad_request")
+            if at != mark:
+                return P.refused("cursor_stale")
+            after = int(last)
+        subs = [self.sub(b) for b in sorted(s.below.values(), key=lambda b: b.id) if b.id > after]
+        n = Q.page(subs, req.get("limit", 256), bounds.result() // 2)
+        return P.ok({"version": s.policy_version, "withdrawn": s.withdrawn, "complete": self.complete(s), "subs": subs[:n],
+                     **({"next": f"{mark}.{subs[n - 1]['id']}"} if n < len(subs) else {})})
+
+    @staticmethod
+    def sub(b: Below) -> dict:
+        return {"id": b.id, "version": b.version, **({"refused": b.refused} if b.refused else {}),
+                **({"partial": b.partial} if b.partial else {}), **({"detaching": True} if b.detaching else {})}
+
+    @staticmethod
+    def complete(s) -> int:
+        """The highest version every provider below (one detaching too) has applied wholly, as they last answered."""
+        whole = [b.version if b.partial is None else min(b.version, b.partial["version"] - 1) for b in s.below.values()]
+        return min([s.policy_version, *whole])
 
     def change_policy(self, ctx: HandlerContext[ProviderState], job):
-        s, types, version = ctx.state, job.req.get("types"), job.req.get("version")
-        if not isinstance(types, list) or not all(isinstance(t, str) for t in types) or type(version) is not int or version < 1:
-            return self.answer_later(ctx, job, P.refused("bad_request"))
+        s, types, version = ctx.state, job.req["types"], job.req["version"]
         if version > s.policy_version + 1:
             return self.answer_later(ctx, job, P.refused("version_gap"))
         if version == s.policy_version + 1:
+            behind = sorted(b.id for b in s.below.values() if b.detaching is None and version - b.version > AHEAD)
+            if behind:                      # nothing applied: retry or detach those first
+                return self.answer_later(ctx, job, {"refused": {"why": "lagging_below", "ids": behind}})
             now = set(s.withdrawn)
             s.withdrawn = sorted(now | set(types) if job.req["op"] == "withdraw" else now - set(types))
             s.policy_version = version
             s.changes.append(Change(version, job.req["op"], sorted(set(types))))
+            for b in s.below.values():      # the next change resends what each lacks
+                b.refused = None
+            trim(s)
         s.passing.append(Passing(job, version))
 
+    def retry(self, ctx: HandlerContext[ProviderState], job):
+        s, version = ctx.state, job.req["version"]
+        if version > s.policy_version:
+            return self.answer_later(ctx, job, P.refused("bad_request"))
+        for b in s.below.values():
+            if b.detaching is not None:
+                continue
+            if b.refused is not None and b.refused["version"] <= version:
+                b.refused = None            # its missing changes are sent again, in order
+            if b.partial is not None and b.partial["version"] <= version:
+                b.retry_due = min(version, b.version)
+        s.passing.append(Passing(job, version))
+
+    def detach(self, ctx: HandlerContext[ProviderState], job):
+        b = next((b for b in ctx.state.below.values() if b.id == job.req["id"] and b.detaching is None), None)
+        if b is None:
+            return self.answer_later(ctx, job, P.refused("no_such_provider"))
+        b.detaching, b.detach_job = "due", job      # Stop and the answer, in one commit of ``serve``
+        trim(ctx.state)
+
     def answered(self, ctx: HandlerContext[ProviderState], key, call, out):
-        s = ctx.state                       # only a change passed on is ever asked
+        s = ctx.state                       # only a change or a retry passed down is ever asked
+        b = s.below.get(call.to)
+        if b is None or out == P.refused("returned"):
+            return                          # our own call came back: sent again while it is behind and there
         said = out["ok"].get("version") if P.outcome(out) == "ok" and isinstance(out["ok"], dict) else None
-        if call.to in s.below and type(said) is int:
-            s.below[call.to] = max(s.below[call.to], min(said, s.policy_version))
+        if type(said) is not int:
+            b.refused = {"version": call.req["version"], "reason": reason(out)}
+            return
+        b.version = max(b.version, min(said, s.policy_version))
+        b.refused = None
+        trim(s)
+        if out["ok"].get("complete", True) is False:
+            entries, more = cut_entries(out["ok"].get("not_applied"))
+            b.partial = {"version": min(said, s.policy_version), "not_applied": entries, "more": more or out["ok"].get("more") is True}
+        else:
+            b.partial = None
 
     @handle(P.Release)
     def on_release(self, ctx: HandlerContext[ProviderState], m):
@@ -182,9 +347,11 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
 
     @handle(P.Stop)
     def on_stop(self, ctx: HandlerContext[ProviderState], m):
-        if ctx.state.parent is None or ctx.via != ctx.state.parent:
-            return ctx.defer()
-        ctx.state.stopping = True
+        s = ctx.state
+        if ctx.via is None or ctx.via not in (s.parent, s.admin):  # P4: from a use end it is read and means nothing
+            s.strays += 1
+            return
+        s.stopping = True
 
     # ---- what it does -------------------------------------------------------------------------
     @state(Phase.OPEN)
@@ -198,6 +365,11 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
                 s.record.append(Answer(job, out))
                 self.reply(ctx, job, out)
             ctx.commit()
+        for field in ("parent", "admin"):   # given back: its holder ends the relation (P4); its channel then closes
+            e = getattr(s, field)
+            if e is not None and ctx.owns(e) and ctx.owns(e.dual):
+                s.stopping = True
+                setattr(s, field, None)
         self.pass_on(ctx)
         self.release_keys(ctx)
         self.close_returned(ctx)
@@ -213,7 +385,7 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
     def provide(self, ctx: TransitionContext[ProviderState], job) -> dict:
         """The child, the ends it is given and the requester's end toward it (``InitLinked``), or why not."""
         s, type_ = ctx.state, job.req["type"]
-        why = self.refusal(s, job.req)      # again: withdrawn since it was read, say
+        why = self.refusal(s, job.req)      # again: withdrawn since it was read, say; NotHere without its descriptor
         if why is not None:
             return P.refused(why)
         template = s.policies[type_].get("init") or {}
@@ -224,12 +396,13 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
 
         manages = type_ == self.type
         info = info_of(type_)
-        assert info is not None  # the refusal above found it
+        assert info is not None  # refusal raised NotHere otherwise
         waits = info["env"]
+        managed = "manage" in info["params"] and "manage" not in template  # its management end: ``self``, the creator's
 
         def initial(ends: dict[str, Any], handover: Any, admin: Any) -> dict:
-            fields = {**policy.fill({**template, **job.req["def"]}, {**ends, "handover": handover}),
-                      **({"env": P.pending_env(handover)} if waits else {})}
+            fields = {**policy.fill({**template, **job.req.get("def", {})}, {**ends, "handover": handover}),
+                      **({"env": P.pending_env(handover)} if waits else {}), **({"manage": ends.get("self", policy.PROBE)} if managed else {})}
             return {**fields, "withdrawn": s.withdrawn, "policy_version": s.policy_version, "admin": admin} if manages else fields
 
         try:
@@ -244,7 +417,8 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         if manages:                         # and then the administrative one
             below = ctx.duplicate(child)
             assert below == next_channel(child, 2)
-            s.below[below] = s.policy_version
+            s.below[below] = Below(s.next_id, s.policy_version)
+            s.next_id += 1
         for e in given.values():
             ctx.transfer(e, via=child)
         ctx.transfer(toward, via=job.via)
@@ -252,19 +426,59 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         return P.ok({"ep": P.ref(toward)})
 
     def pass_on(self, ctx: TransitionContext[ProviderState]):
-        """The next change to each provider below that is behind; the answer to a change all of them have."""
+        """Providers below (provider.md II.5 ``pass_on``): the gone forgotten, detaches sent, what is due sent, each
+        change answered once every provider below is settled, and ``changes`` trimmed."""
         s = ctx.state
         asked = {c.to for c in s.calls.values()}
-        s.below = {e: v for e, v in s.below.items() if ctx.owns(e) or e in asked}   # one that ended is not waited for
-        for e, version in s.below.items():
-            if version < s.policy_version and e not in asked and self.there(ctx, e):
-                c = next(c for c in s.changes if c.version == version + 1)
+        s.below = {e: b for e, b in s.below.items() if self.there(ctx, e) or e in asked}     # 1. gone: cut off
+        trim(s)
+        for e, b in s.below.items():                                                        # 2. detach
+            if b.detaching == "due":
+                if self.there(ctx, e):
+                    ctx.send(e, P.Stop())
+                b.detaching = "sent"
+                assert b.detach_job is not None  # set with "due"
+                self.reply(ctx, b.detach_job, P.ok({"detached": b.id}))
+                b.detach_job = None
+        for e, b in s.below.items():                                                        # 3. what is due
+            if b.detaching is not None or e in asked or not self.there(ctx, e):
+                continue
+            if b.retry_due:
+                self.call(ctx, e, {"op": "retry", "version": b.retry_due}, "retry")
+                b.retry_due = 0
+            elif b.version < s.policy_version and b.refused is None:
+                c = next(c for c in s.changes if c.version == b.version + 1)
                 self.call(ctx, e, {"op": c.op, "types": c.types, "version": c.version}, "policy")
-        for p in [p for p in s.passing if all(v >= p.version for v in s.below.values())]:
-            s.passing.remove(p)
-            self.reply(ctx, p.job, P.ok({"version": s.policy_version, "withdrawn": s.withdrawn}))
+        asked = {c.to for c in s.calls.values()}
+        if all(b.detaching is not None or e not in asked and not b.retry_due for e, b in s.below.items()):
+            for p in list(s.passing):                                                       # 4. answers
+                s.passing.remove(p)
+                self.reply(ctx, p.job, P.ok({"version": s.policy_version, "withdrawn": s.withdrawn, **self.outcome(s, p.version)}))
+        trim(s)                                                                             # 5. trim
+
+    @staticmethod
+    def outcome(s, version: int) -> dict:
+        """``complete`` and ``not_applied`` for a change of ``version``, from every provider below as it stands."""
+        entries: list[dict] = []
+        more = False
+        for b in sorted(s.below.values(), key=lambda b: b.id):
+            if b.detaching is not None:
+                entries.append({"path": [b.id], "version": b.version, "reason": "detaching"})
+            elif b.refused is not None:
+                entries.append({"path": [b.id], "version": b.version, "reason": b.refused["reason"]})
+            elif b.version < version:
+                entries.append({"path": [b.id], "version": b.version, "reason": "behind"})
+            if b.partial is not None and b.detaching is None:
+                more |= b.partial["more"]
+                entries += [{**x, "path": [b.id, *x["path"]][:PATH]} for x in b.partial["not_applied"]]
+                more |= any(len(x["path"]) >= PATH for x in b.partial["not_applied"])
+        if not entries:
+            return {"complete": True}
+        more |= len(entries) > NOT_APPLIED
+        return {"complete": False, "not_applied": entries[:NOT_APPLIED], **({"more": True} if more else {})}
 
     def closed(self, s, ends):
         super().closed(s, ends)
         s.record = [a for a in s.record if a.job.via not in ends]
-        s.below = {e: v for e, v in s.below.items() if e not in ends}
+        s.below = {e: b for e, b in s.below.items() if e not in ends}
+        trim(s)
