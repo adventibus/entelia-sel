@@ -33,10 +33,11 @@ services:
         # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then);
         # handover: its management end (sandbox.md §2), which the Session Provider binds it through
         std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}, overrides: {}}
-  mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session passes it derived ends (scoped); the Agent
-    # already passes a helper a derived end of a bound server, and a duplicate of an open one (delegation same)
+  mcp:  # ends: bound (mcp.md §3): its one bound end, every tool, moves to the Session Provider; each session and
+    # each target gets an end derived from it (session.md §4.4), never a plain duplicate, which carries nothing.
+    # No management end (mcp.md §2: the creator's, or none): the bound end is the creator's only end of it.
     type: std.mcp
-    init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open, manage: "$self"}
+    init: {server: "${mcp_server}", effect: "${mcp_effect}", narrowed: [{end: "$self"}]}
     description: {kind: mcp}
   auth:  # its admin end moves to the Session Provider
     type: std.auth
@@ -49,7 +50,10 @@ services:
       # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
       services:
         - {name: model, kind: shared, grant: model}
-        - {name: mcp, kind: shared, grant: mcp}
+        - name: mcp  # the session's own end of the server, derived from the Session Provider's (ends: bound)
+          kind: scoped
+          grant: mcp
+          call: {op: derive}
         - name: workspace  # the principal's own scope, held by the User executor
           kind: scoped
           grant: workspace
@@ -85,4 +89,4 @@ services:
         init: {home: "/users/{principal}/.entelia", skills: ["/users/{principal}/.entelia/skills"]}
         session_fields: [home, descs, once, stream]  # what the session adds for each conversation (building-on-sel.md)
         overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
-    move: [workspace, auth]
+    move: [workspace, auth, mcp]
