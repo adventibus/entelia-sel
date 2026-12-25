@@ -24,7 +24,7 @@ from entelia_conformance.contracts import checked
 from entelia_interaction import InteractionState, Phase, UserInteraction
 from entelia_session.state import SessionState, Stage, prompt_id
 from entelia_session.user import UserSession
-from entelia_std import authz, runtime
+from entelia_std import authz, jcs, runtime
 from entelia_std import protocol as P
 from entelia_std.record import St
 from translated import translate, typed
@@ -1407,7 +1407,9 @@ def test_i11_mirror_a_question_recorded_as_another_kind_or_of_another_conversati
 def test_a_question_keeps_its_kind_its_fields_and_its_conversation_to_the_user_api():
     from entelia_session.gateway import Gateway
     w = world()
-    w.ask("Allow t?", kind="approve", about={"tool": "t", "input": {"a": "b"}}, conversation="alloc.1.2.3")
+    approval = {"tool": "t", "binding": "tools#1", "operation": "run", "revision": "1", "input": {"a": "b"},
+                "input_digest": "sha256:" + jcs.sha256({"a": "b"}), "scope": None}
+    w.ask("Allow t?", kind="approve", about=approval, conversation="alloc.1.2.3")
     w.ask("Open it", kind="authorize", about={"service": "mcp", "url": "https://idp.example/c"}, conversation="alloc.1.2.4")
     w.ask("which?")
     w.settle()
@@ -1415,7 +1417,7 @@ def test_a_question_keeps_its_kind_its_fields_and_its_conversation_to_the_user_a
     g.session_state = lambda sid, principal: ({"generation": 0}, w.u)
     shown = [{k: v for k, v in p.items() if k not in ("prompt", "status")} for p in g.get_prompts("alice", "cccccccc")[1]["prompts"]]
     assert sorted(shown, key=lambda p: p["question"]) == [
-        {"kind": "approve", "conversation": "alloc.1.2.3", "question": "Allow t?", "tool": "t", "input": {"a": "b"}},
+        {"kind": "approve", "conversation": "alloc.1.2.3", "question": "Allow t?", **approval},
         {"kind": "authorize", "conversation": "alloc.1.2.4", "question": "Open it", "service": "mcp", "url": "https://idp.example/c"},
         {"kind": "question", "conversation": None, "question": "which?"}]
     assert w.violations() == []

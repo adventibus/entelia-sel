@@ -15,7 +15,7 @@ import pytest
 from entelia import errors
 from entelia.testing.system import Crash, crash_everywhere
 from entelia_interaction import InteractionState, UserInteraction
-from entelia_std import effects, effects_admin, runtime, tool
+from entelia_std import effects, effects_admin, jcs, runtime, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -351,7 +351,7 @@ ASK = {"op": "ask", "question": "ok?"}
 def test_interaction_asks_once_and_answers_through_iota():
     b = asking()
     assert b.ask("a", (1, ASK)) == {} and b.kept() == [(1, "intent")]
-    assert b.ask("a", (1, ASK)) == {1: P.UNCERTAIN}  # asked again: from the record
+    assert b.ask("a", (1, ASK)) == {}  # asked again while pending: its one answer comes with the resolution (H4)
     [iota] = b.state.questions
     assert [m.question for m in b.me.read(P.Prompt)] == ["ok?"]
     b.send(iota.dual, P.Respond(P.ref(iota)["chan"], 5, "yes", "alice"))
@@ -365,12 +365,17 @@ def test_interaction_refuses_without_a_parent_and_records_nothing():
     assert b.ask("a", (1, ASK)) == {1: P.refused("bad_request")} and b.state.record == []
 
 
-GOOD = [{}, {"kind": "approve", "about": {"tool": "t", "input": {"a": [1]}}, "conversation": "alloc.1.2.3"},
-        {"kind": "plan", "about": {"plan": [{"tool": "t", "reason": "because"}]}},
+APPROVAL = {"tool": "t", "binding": "tools#1", "operation": "run", "revision": "3", "input": {"a": [1]},
+            "input_digest": "sha256:" + jcs.sha256({"a": [1]}), "scope": None, "expires": {"uses": 1}}
+STEP = {"tool": "t", "reason": "because", "binding": "tools#1", "operation": "run", "revision": "3", "scope": None,
+        "range": {"a": {"is": [1]}}}
+GOOD = [{}, {"kind": "approve", "about": APPROVAL, "conversation": "alloc.1.2.3"},
+        {"kind": "plan", "about": {"plan": [STEP], "expires": {"uses": 2, "until": "turn:4"}}},
         {"kind": "authorize", "about": {"service": "mcp", "url": "https://idp.example/consent"}}]
 BAD = [{"kind": "other"}, {"kind": "question", "about": {"tool": "t", "input": {}}}, {"kind": "approve"},
-       {"kind": "plan", "about": {"plan": []}}, {"kind": "authorize", "about": {"service": "mcp", "url": "javascript:alert(1)"}},
-       {"conversation": 3}]
+       {"kind": "approve", "about": {"tool": "t", "input": {}}}, {"kind": "approve", "about": {**APPROVAL, "cut": True}},
+       {"kind": "plan", "about": {"plan": []}}, {"kind": "plan", "about": {"plan": [{"tool": "t", "reason": "because"}]}},
+       {"kind": "authorize", "about": {"service": "mcp", "url": "javascript:alert(1)"}}, {"conversation": 3}]
 
 
 @pytest.mark.parametrize("what", GOOD)
