@@ -33,7 +33,8 @@ services:
         # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then);
         # handover: its management end (sandbox.md §2), which the Session Provider binds it through
         std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}, overrides: {}}
-  mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session and the Agent pass it derived ends (scoped)
+  mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session passes it derived ends (scoped); the Agent
+    # already passes a helper a derived end of a bound server, and a duplicate of an open one (delegation same)
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open, manage: "$self"}
     description: {kind: mcp}
@@ -74,15 +75,14 @@ services:
             policies:
               std.agent:
                 init: {}
-                overrides: {model_source: {type: object}, limits: {type: object}, once: {type: boolean},
-                            approve: {type: array}, preapproved: {type: array}}
+                overrides: {limits: {type: object}, once: {type: boolean}, features: {type: object}}
       # each over its type's own description (its package's operations), filled in by the loader
       descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: sandbox}, ui: {kind: interaction},
                      workspace: {kind: workspace}, agents: {kind: agents}}
       # one Agent per conversation; its transcript archive and the principal's skills in the workspace
       target:
         type: std.agent
-        init: {home: "/users/{principal}/.entelia", skills: "/users/{principal}/.entelia/skills"}
+        init: {home: "/users/{principal}/.entelia", skills: ["/users/{principal}/.entelia/skills"]}
         session_fields: [home, descs, once, stream]  # what the session adds for each conversation (building-on-sel.md)
         overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
     move: [workspace, auth]

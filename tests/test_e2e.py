@@ -220,7 +220,7 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     answer(d, ALICE, sid, "r1", "no")
     ok = d.done(ALICE, sid, "t1")["result"]["ok"]
     assert "lines: ?" in ok["text"], ok
-    assert [u["tool"] for u in ok["uncertain"]] == ["sandbox"] and ok["uncertain"][0]["req"]["op"] == "run", ok
+    assert [u["what"]["tool"] for u in ok["unknown"]] == ["sandbox__run"] and ok["unknown"][0]["what"]["op"] == "run", ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
     assert len(runs) == 1, runs  # started once, never again
     from entelia_agent.harness import UNCERTAIN_NOTE
@@ -306,7 +306,7 @@ def test_each_session_has_its_own_sandbox(deployment):
     assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
     runs = [[e for e in x["record"] if e["job"]["req"]["op"] == "run"] for x in sandboxes.values()]
     ran = [r for r in runs if r]
-    assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"].split()[0] == "3", runs
+    assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"]["text"].split()[0] == "3", runs
     assert s2  # the other session's Sandbox ran nothing
     admin_call(d, {"op": "call", "key": "lk", "to": "root", "req": {"op": "lookup", "name": "sandbox"}})
     made = admin_call(d, {"op": "call", "key": "sb", "to": "lk", "req": {"op": "prov", "type": "std.sandbox", "def": {}}})
@@ -410,7 +410,7 @@ def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_c
     assert (ask["kind"], ask["service"], ask["url"]) == ("authorize", "mcp", url), ask
     r = httpx.get(url, follow_redirects=True, timeout=10)  # the user's browser: consent, then the callback
     assert r.status_code == 200 and "authorized" in r.text, r.text
-    assert d.respond(ALICE, sid, ask['prompt'], "a1", "done")[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", {"choice": "done"})[0] == 202
     summarize = _prompt(d, sid, "Summarize")
     assert d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")[0] == 202
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
@@ -441,7 +441,7 @@ def test_oauth_with_openbao_keeps_every_token_out_of_the_hosts_files(deployment)
     ask = _prompt(d, sid, "Authorize access to mcp")
     url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
     assert httpx.get(url, follow_redirects=True, timeout=10).status_code == 200
-    d.respond(ALICE, sid, ask['prompt'], "a1", "done")
+    d.respond(ALICE, sid, ask['prompt'], "a1", {"choice": "done"})
     summarize = _prompt(d, sid, "Summarize")
     d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     assert f"words: {len(PLAN.split())}" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
@@ -455,7 +455,7 @@ def test_refusing_the_authorization_refuses_the_call(deployment):
     sid = d.session(ALICE)
     d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Authorize access to mcp")
-    assert d.respond(ALICE, sid, ask['prompt'], "a1", "no")[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", {"choice": "deny"})[0] == 202
     summarize = _prompt(d, sid, "Summarize")
     d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
@@ -486,13 +486,13 @@ def test_a_delegation_never_crosses_a_tenant(deployment):
 
 def require_run_approval(doc: dict) -> None:
     """The operator's setting (gate item 10): every sandbox run waits for the user's yes."""
-    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["sandbox__run"]
+    doc["services"]["sessions"]["init"]["target"]["init"]["approval"] = ["sandbox__run"]
 
 
 @pytest.mark.definition(require_run_approval, {})
 @pytest.mark.parametrize("said", ["yes", "no"])
 def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployment, said):
-    """Gate item 10, per-tool approval, end to end: the operator's ``approve`` names
+    """Gate item 10, per-tool approval, end to end: the operator's ``approval`` names
     ``sandbox__run``; the user sees the question among the session's prompts and answers it
     through the gateway. On yes the command runs once; on no it never runs and the answer says
     so."""
@@ -504,7 +504,7 @@ def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployme
     assert (ask["kind"], ask["tool"], ask["input"]["argv"]) == ("approve", "sandbox__run", ["wc", "-l", "plan.md"]), ask
     assert ask["conversation"] == d.request(ALICE, sid, "t1")["conversation"]
     assert not (d.dir / "sandbox.log").exists()  # nothing ran before the answer
-    assert d.respond(ALICE, sid, ask['prompt'], "a1", said)[0] == 202
+    assert d.respond(ALICE, sid, ask['prompt'], "a1", {"choice": "approve" if said == "yes" else "deny"})[0] == 202
     summarize = _prompt(d, sid, "Summarize")
     d.respond(ALICE, sid, summarize['prompt'], "r1", "yes")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]

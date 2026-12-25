@@ -137,6 +137,44 @@ def agent(x: dict) -> dict:
                             for u in x.get("uncertain", []) if u.get("asked") or u.get("decision")]}
 
 
+AGENT5 = {"infer": "reasoning.infer", "summary": "ctx.summarize", "invoke": "tool.invoke", "approve": "tool.approve",
+          "plan": "tool.approve", "authorize": "tool.authorize", "check": "effect.check", "helper": "dlg.task",
+          "skill_body": "skill.load"}
+
+
+def agent5(x: dict) -> dict:
+    """Format 5 (agent.md Part II) read as the checkers read the Agent: a call's purpose by its ``pending`` entry, the work
+    it is for as its invocation; a ``task`` answered last (B3) is the turn until its last answer."""
+    pending, compaction = x.get("pending", {}), x.get("compaction") or {}
+
+    def call(k: str, c: dict) -> dict:
+        p = pending.get(k) or pending.get(int(k)) or {}
+        out = {"via": c["to"], "key": int(k), "req": c["req"], "purpose": AGENT5.get(c["purpose"], c["purpose"])}
+        if p.get("work") is not None:
+            out["sub" if c["purpose"] == "helper" else "inv"] = p["work"]
+        if c["purpose"] == "summary" and compaction.get("id") == p.get("gen"):
+            out["through"] = compaction.get("through")
+        if c["purpose"] == "check":
+            out["call_id"] = p.get("effect")
+        return out
+    turn, closer, phase = x.get("turn"), x.get("closer") or {}, x["phase"]
+    if turn is not None:
+        shown, active = {"seq": turn["seq"], "end": None, "stopped": bool(turn.get("stopped"))}, turn["job"]
+    elif closer.get("task") is not None and not x.get("last_sent"):
+        result = closer.get("result") or {}
+        shown, active = {"seq": closer.get("seq"), "end": closer.get("text"), "stopped": result.get("status") == "stopped"}, closer["task"]
+    else:
+        shown, active = None, None
+    return {**x, "calls": [call(k, c) for k, c in x.get("calls", {}).items()],
+            "answers": [_job(a["job"], out=a["out"]) for a in x.get("answers", [])],
+            "inbox": [*([_job(active, st="active")] if active else []), *(_job(j, st="queued") for j in x.get("inbox", []))],
+            "turn": shown, "invocations": x.get("work", {}),
+            "member": "sent" if x.get("joined") else "due", "closing": phase if phase in ("closing", "ended") else None,
+            "resolutions": [{"call_id": u["call_id"], "st": "decided", "resolution": u["decision"]} if u.get("decision") else
+                            {"call_id": u["call_id"], "st": "checking", "job": u["resolving"]}
+                            for u in x.get("unsettled", []) if u.get("decision") or u.get("resolving")]}
+
+
 # What a ``Tool`` (``record.RecordState``, ``tool.ToolState``) leaves out when it is at its default.
 TOOL = {**KEYED, "work": [], "record": [], "low": {}, "resolvers": {}, "ledger_id": "", "ledger_seq": 0}
 
@@ -162,7 +200,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}), ("std.sandbox", 5): sandbox,
     ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions,
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user,
-    ("std.agent", 4): agent, ("acme.echo", 3): tool}
+    ("std.agent", 4): agent, ("std.agent", 5): agent5, ("acme.echo", 3): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

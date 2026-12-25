@@ -617,7 +617,7 @@ README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which cal
   ```
   agent__plan {reason: str (≤ 1 KiB),
                steps: [{tool: str, reason: str (≤ 512 chars),
-                        input: {field: {is: v} | {one_of: [v]} | {under: path} | {any: true}}}],   # 1 to 16 steps
+                        input: {field: {is: v} | {one_of: [v]} | {under: path} | {any: true}}}],   # 1 to 20 steps
                uses?: int}                    # calls each step allows, default 1, at most `turn_tool_calls`
   ```
 
@@ -627,8 +627,9 @@ README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which cal
   that would be sent (the entry's `fixed` fields as `{is}`, `paths` mapped, the step's `binding`, `operation`,
   `revision` and `scope` as of that moment) and records it as the one plan candidate; a proposal that fails a check
   is the tool's result `bad_plan: <why>`, and a second one while a candidate is out is `plan_pending`. Then it sends
-  Interaction one `ask {kind: plan}` with every step whole. Only `choice == "approve"` on exactly those steps approves
-  them, as plan steps with `expires {uses, until: "turn:<seq>"}`; the tool's result is `{approved: bool, steps: int}`
+  Interaction one `ask {kind: plan, about: {plan: [step], expires: {uses, until: "turn:<seq>"}}}` with every step
+  whole, each exactly `{tool, reason, binding, operation, revision, scope, range}` (`interaction.md` §4.2: at most 20
+  steps). Only `choice == "approve"` on exactly those steps approves them, as plan steps with that `expires`; the tool's result is `{approved: bool, steps: int}`
   either way. Each later call is compared with the approved steps before it is sent (the re-check above); a call
   outside every step is asked on its own. **The Agent never asks a plan by itself**, and never because an input is
   large: a request too large for one question that no approved step covers is `refused(not_approved: too_long)` as its
@@ -787,7 +788,7 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
 - **Limits** ([now] defaults; each has a ceiling): tool calls per
   turn 32, inferences per turn 40, calls in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1;
   [new] offers 16, tools 128, sources 64, Skills listed 64, Skills loaded 8, ends to the Agent 64 (these three names
-  approved, E4), disabled Skill names 64, plan steps 16 with one plan candidate at a time. At a limit, the new request is
+  approved, E4), disabled Skill names 64, plan steps 20 (`interaction.md`'s limit) with one plan candidate at a time. At a limit, the new request is
   refused; nothing held is forgotten.
 - **Time policies** [new, 28 December; numbers approved 26 December], the only waits the Agent measures: a helper's
   `close` (3 sends; waits 10 s, 30 s, 60 s) and a refused `resolver` (60 s, doubling, at most 1 h). These numbers, like
@@ -949,7 +950,7 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 | `skills` | `dict[str, Skill]` | `{}` | the Skill index and loaded bodies | `SKILL_*` answer handlers; invalidation | II.5.10 | ≤ 64 listed, ≤ 8 loaded |
 | `skill_notes` | `list[str]` | `[]` | Skills dropped, unloaded or disabled since the last inference, to be told to the Model | Skill handlers, binding change (drop, unload), H10 (`disabled_skills`); PREPARE row 14 (cleared in the `infer` commit) | cleared when shown | ≤ 64 (beyond: one note "and others") |
 | `approvals` | `list[Approval]` | `[]` | granted approvals with uses left; plan steps are approvals with `range` | approval and plan answer handler H40; ACT (use); invalidation | removed when used up, its turn ends or its binding is not active | ≤ 64 |
-| `plan` | `Plan \| None` | `None` | the one plan candidate the Model proposed (E3) | INFER guard 8 (made, `CANDIDATE`); ACT guard 5 (`ASKED`, with the `ask`); H40 (answered: steps to `approvals`, removed); stop and turn end (removed, its question to `withdrawals`) | removed when answered, its work gone or its turn over | ≤ 16 steps; set ⇒ one `agent__plan` work names it |
+| `plan` | `Plan \| None` | `None` | the one plan candidate the Model proposed (E3) | INFER guard 8 (made, `CANDIDATE`); ACT guard 5 (`ASKED`, with the `ask`); H40 (answered: steps to `approvals`, removed); stop and turn end (removed, its question to `withdrawals`) | removed when answered, its work gone or its turn over | ≤ 20 steps; set ⇒ one `agent__plan` work names it |
 | `credentials` | `dict[(str, str), CredRef]` | `{}` | credential references obtained, by `(resource, scope)` | H42 (kept); binding change of `auth` (all removed) | removed with the `auth` binding; beyond the max the oldest not named by unsent work | ≤ 32 |
 | `inbox` | `list[Job]` | `[]` | `task`, `message`, `refresh` accepted, in order | handlers; IDLE (head taken); CLOSING (refused) | – | ≤ `limits.inbox` |
 | `refresh` | `{job: Job, stopped: bool} \| None` | `None` | the `refresh` being served; `stopped`: a `stop` arrived while it is served | IDLE (made); stop handler (`stopped`); PREPARE rows 1, 9 (removed) | – | set only in `PREPARE` without `turn` |

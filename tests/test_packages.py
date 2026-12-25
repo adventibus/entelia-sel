@@ -92,7 +92,7 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     prompt = d.prompted(ALICE, sid)["prompts"][0]["prompt"]  # the agents pool asks the user
     d.respond(ALICE, sid, prompt, "r1", "yes")
     ok = d.done(ALICE, sid, "t1")["result"]["ok"]
-    assert "lines: ?" in ok["text"] and [u["tool"] for u in ok["uncertain"]] == ["sandbox"], ok
+    assert "lines: ?" in ok["text"] and [u["what"]["tool"] for u in ok["unknown"]] == ["sandbox__run"], ok
     runs = [json.loads(r) for r in log.read_text().splitlines()]
     assert len(runs) == 1, runs  # started once, never again
     assert [e["st"] for e in sandbox_runs()] == ["uncertain"]
