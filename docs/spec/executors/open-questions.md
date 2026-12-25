@@ -47,6 +47,48 @@ model do not change.
   S3 `search`/`move` only where supported; `.entelia` excluded by default; `direct` mounts do not overstate conditional
   guarantees under concurrency; OpenSandbox trial checks duplicate creation and recovery; images wait.
 
+## Owner decisions of 27 December (on `ef52bac`)
+
+- **A1** `inspected` needs a fence and evidence that decides the call's contractual effect. **A2** `superseded` only
+  through the same end, same resource and scope, with the result showing the requested effect achieved, and only where
+  the operation's specification says superseding is safe (README §5). **A3** Workspace class by the backend's real
+  guarantees; version fences are permanent only where versions never recur.
+- **B1** plan range `"any"` forbidden by default; narrow named exceptions only, never justified by repeat safety.
+  **B2** a cut input is approved only after the whole input was seen. **B3** MCP `expect` applied by default to approved
+  dynamic tool calls; its non-atomic limit stays stated; no re-listing for tools guaranteed not to change.
+- **C1** MCP `bound` by default, `open` an explicit choice. **C2** a User Session that makes an Agent passes a separate
+  admin end to the managing party, who calls `instruct` through it; user session rights and system administration are
+  never mixed. **C3** Sandbox `bind` only through the management end, once. **C4** trusted-Worker filesystem limits are
+  allowed, named apart from physical isolation. **C5** no real secret in commits, journal or messages, however short-lived
+  (Formal `H_cred`); opaque references only. **C6** Auth scope discovery by `describe`, within the end's authority.
+  **C7** OAuth token revoke at the provider only when explicitly asked. **C8** Model budgets by Provider and backend
+  policy; the Agent manages its own task budget; per-end Model limits only when a shared Model needs them; no SDK budget
+  system.
+- **D** a manifest's optional operations are reference information; the runtime public contract decides.
+- **E1** Auth admin hand-over supported. **E2** a withdrawn Interaction question lives per conversation by default.
+  **E3** SEL prevents session-id reuse and handles repeated creation requests (the Engine's alias `bind()` in
+  `crates/entelia-engine/src/external/exposures.rs` can re-point an alias, so it gives no such guarantee), without
+  keeping every past id forever. **E4** a lost standalone runtime answers `runtime_lost`; never re-created by itself.
+- **F1** `NotHere` (this Worker unfit) kept apart from `unsupported_policy` (the guarantee is known impossible).
+  **F2** runtimes per user limited by the backend. **F3** no non-atomic S3 `move` in the first version. **F4** a shorter
+  per-request Model wait, optional.
+- **Approved:** `superseded` and `inspected` under the conditions above; dropping an unauthorised `Stop`; passing a
+  bound MCP end explicitly; the Agent's `relay` and `instruct` (relay through the parent must not become the required
+  common path).
+- **Mismatches to fix:** agent.md II.3.5 Auth calls lack `scope`; agent.md/mcp.md ListingRule must pass `expect` to the
+  call; README/agent.md digest vs credential-reference exclusion (README now: only the reference is left out);
+  workspace.md filesystem versions may recur; auth.md OAuth refresh and whole-principal revoke are not idempotent by
+  assumption (a replayed revoke could kill a newer credential); agent.md II.3.9 waiting for no calls in flight before a
+  configuration change conflicts with dynamic binding changes.
+- **Outside this folder, to update with the implementation:** `docs/spec/user-api.md` (gateway) must read the session
+  alias `session.<id>-<n>` from the Session Provider's record, and `verify_assertion` must return `exp` (session.md E3).
+- **Names introduced to carry out these decisions (owner to confirm):** `supersedable`, `tools_fixed`, `expect_field`,
+  `wait_s`, `grantAdmin` (max 8 admin ends), `revoke {outside}`, the credential generation cap, `versions_return`,
+  `admin: "separate"` / `managed`, `{any: reason}` / `any_fields`, the `relay` feature (off by default), `retired_exp`.
+- **Then tidy:** Part I a public contract usable alone; Part II state, handlers, transitions, invariants, recovery;
+  shared rules once in README; remove repetition, never guarantees or failure conditions. Shortening is not the goal.
+  After this, no further design expansion.
+
 **Further corrections required before the contracts are final:**
 1. Sandbox `poll` is not a plain read: the first poll of a finished background command writes back to the Workspace;
    its repeat safety needs the sync and recovery steps verified.

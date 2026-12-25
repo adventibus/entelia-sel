@@ -30,20 +30,25 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 
 - **Authority at the server comes from the credential, never from the end.** A call carries `cred`, a reference that
   Auth issued for this executor's `resource` (default `"mcp"`) [now, `__init__.py:138-145`]. The MCP Worker resolves it
-  to the principal's secret; the secret is never in a state, a message or the ledger [now, `backend.py:10-13`]. Holding
+  to the principal's secret; the secret is never in a state, a commit, the journal, a message or the ledger, however
+  short-lived (Formal `H_cred`, decision C5 of 27 December): only the opaque reference travels [now,
+  `backend.py:10-13`]. Holding
   an MCP end without a valid reference lets a caller `list` only what the connection itself may see.
-- **Which tools an end may use** depends on `ends`, fixed at creation [new]:
-  - `open` (default, today's behaviour): every end, a plain duplicate or a Registry `lookup` included, may `list` and
-    `invoke` every tool. `narrow` is `refused(unsupported)`. Such an executor is passed to a helper only under
-    `delegation: same`, and only if every tool of the server reaches nothing the helper's scope would not (decision C1).
-  - `bound`: only ends the executor recorded carry rights: those its creator named, and those it made by `derive`
-    (the same tools) or `narrow {tools}` (a subset). A plain duplicate, including a Registry `lookup`, carries nothing:
-    `refused(unbound)`, as a Workspace's (README §1). So a duplicate of a narrowed end never regains the full set.
+- **Which tools an end may use** depends on `ends`, fixed at creation [new] (decision C1 of 27 December):
+  - `bound` (**the default**): only ends the executor recorded carry rights: those its creator named, and those it
+    made by `derive` (the same tools) or `narrow {tools}` (a subset). A plain duplicate, including a Registry `lookup`,
+    carries nothing: `refused(unbound)`, as a Workspace's (README §1). So a duplicate of a narrowed end never regains
+    the full set. A bound end is passed explicitly by its holder.
+  - `open` (today's behaviour, **only when the creator chooses it explicitly**): every end, a plain duplicate or a
+    Registry `lookup` included, may `list` and `invoke` every tool. `narrow` is `refused(unsupported)`. Such an
+    executor is passed to a helper only under `delegation: same`, and only if every tool of the server reaches nothing
+    the helper's scope would not (decision C1 of 26 December).
 - **What narrowing limits:** which tools an end may name, never what a tool reaches. A tool that reads files or runs
   commands at the server reaches what the server and the credential allow. No isolation beyond that is claimed.
 - **Trust boundary:** the tool list of an end is kept by this executor's own Worker code; the server sees only the
   credential and enforces only what that credential allows.
-- **How one is obtained:** from a Provider or the executor's creator; an `open` one also from a Registry `lookup`. The
+- **How one is obtained:** from a Provider or the executor's creator, passed explicitly; an `open` one also from a
+  Registry `lookup`. The
   tool list needs no Registry: `list` on the end is enough. **A `bound` one is never usable through a Registry**: a
   `lookup` gives a plain duplicate, which carries nothing. Its holder passes ends it made by `derive` or `narrow`; in
   a session it is a `scoped` service, and each target gets a `derive`d end ([`session.md`](session.md) §3.4). A
@@ -87,7 +92,9 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 
 - **Request:** `{op: "invoke", operation: str, input?: object (default {}), cred?: str}`.
   - `operation`: the tool's name, as listed.
-  - `expect?: str` [new]: the tool's `digest` from the caller's last `list` (below).
+  - `expect?: str` [new]: the tool's `digest` from the caller's last `list` (below). A caller that had the call
+    approved sends it by default (decision B3 of 27 December); a client driven by `describe.listing` puts the entry's
+    `digest` there (`expect_field`, §3.3).
   - `cred` and the call's identity: a renewed reference for the **same principal, resource and scope** leaves the same
     call [now, `__init__.py:118-119`, where any `cred` does]. [new] The identity includes the principal and scope the
     reference stands for (read from the store before the intent, never the secret): the same key with a reference of
@@ -110,7 +117,7 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 | `unavailable` | the server could not be started or reached, or `initialize` failed; nothing sent | [new]; today `tool_error` |
 | `invalid_params: <message>` | JSON-RPC error -32602 (unknown tool, or arguments the server rejects): the tool did not run | [new]; today `tool_error` |
 | `unsupported` | JSON-RPC error -32601: the server has no `tools/call` | [new]; today `tool_error` |
-| `tool_changed {digest}` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs; `tools/call` not sent | [new] |
+| `tool_changed {digest}` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs (or, with `tools_fixed`, the tool is not one recorded at creation with that digest); `tools/call` not sent | [new] |
 | `not_permitted` / `unbound` | the end may not name this tool, or (with `ends: bound`) carries nothing | [new] |
 | `tool_error` | [now] `isError`, or any JSON-RPC error (`__init__.py:151-152`) | removed: see `error: true`, the rows above, and below |
 
@@ -119,8 +126,12 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
   ended the call and reported a failure. It says nothing about what the tool changed before failing (decision A5): the
   call is not unsettled, because it has its result, but the caller must not read it as "nothing happened".
 - **What `expect` guarantees, and what not** (decision B3): the tool was unchanged at a listing made just before the
-  call, in the same session. It does not close the window inside the server: MCP has no atomic check of a revision,
-  so a server that changes the tool between the two requests is not caught. It costs one `tools/list` per call.
+  call, in the same session. **It is not atomic:** it does not close the window inside the server, because MCP has no
+  atomic check of a revision, so a server that changes the tool between the two requests is not caught. It costs one
+  `tools/list` per call, **except** where the executor's definition states `tools_fixed: true` (the operator
+  guarantees the server's tools never change): then the executor checks `expect` against the digests fixed in its
+  state at creation and sends no `tools/list` (decision B3 of 27 December). A server whose tools may change is never
+  declared `tools_fixed`.
 - **`uncertain`:** the request was sent and no usable answer came: the connection dropped, the server process died, the
   wait (`mcp_timeout_s`, default 30 s) ran out, or the answer could not be read [now, `backend.py:18-21`]. The tool may
   have run. It is never sent again by itself.
@@ -135,18 +146,21 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 ### 3.3 `describe` [new]
 
 - **Request:** `{op: "describe"}`.
-- **Result:** `ok {server: str, resource: str, list_needs_cred: bool, ends: "open" | "bound", effects: Effects, listing: ListingRule, narrowed?: [str]}`.
+- **Result:** `ok {server: str, resource: str, list_needs_cred: bool, ends: "open" | "bound", tools_fixed: bool, effects: Effects, listing: ListingRule, narrowed?: [str]}`.
+  - `tools_fixed`: as fixed at creation (§3.2, `expect`).
   - `resource`: what Auth must grant for `cred`.
   - `list_needs_cred`: whether the connection has no credential of its own, so `list` without `cred` shows nothing.
   - `effects`: as [`tool.md`](tool.md) §4; `effect_free: ["list"]`; `repeat_safe` is `["list"]`, plus `invoke` only as
-    the definition states; `reconcile` is always `false` (MCP has no way to ask what became of a call [now,
+    the definition states; `supersedable` is empty, plus `invoke` only if the definition states superseding is safe
+    for this server (§3.5); `reconcile` is always `false` (MCP has no way to ask what became of a call [now,
     `__init__.py:92-94`]); `fences` holds `deadline` only if the operator states that the server refuses requests older
     than `effect_deadline_ms`, and `process_gone` only for a stdio server.
   - No `ops` revisions: the server's tools change per principal and over time, so each tool's revision is its
     `digest` in `list`.
   - `listing` [new]: what a client needs to make one tool entry per listed tool, as data (`agent.md` I.3,
-    "Listings"): `{list_op: "list", operation: "invoke", name_field: "operation", input_field: "input", answer:
-    "content", credential: {resource: <resource>, field: "cred"}}`. Fixed for every MCP executor.
+    "Listings"): `{list_op: "list", operation: "invoke", name_field: "operation", input_field: "input",
+    expect_field: "expect", answer: "content", credential: {resource: <resource>, field: "cred"}}`. Fixed for every MCP
+    executor. `expect_field` names where a client puts the listed entry's `digest` on an approved call.
   - `narrowed`: the tools this end is limited to, if it is narrowed.
 - **Class:** local; no server call.
 
@@ -160,8 +174,11 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 ### 3.5 Settlement operations
 
 Where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, `unsettled`, exactly as
-[`tool.md`](tool.md) §3.2. For `list`: `no_effect`. For `invoke`: `never_started`, `inspected` while fenced, or
-`superseded {by}` while fenced; otherwise `may_still_complete`, and the caller may still close it `happened`.
+[`tool.md`](tool.md) §3.2. For `list`: `no_effect`. For `invoke`: `never_started`; `inspected` only while fenced, with
+evidence from the server's side that decides what the tool did (the executor cannot judge it; the caller's evidence is
+recorded); or `superseded {by}` only while fenced, where the definition states superseding is safe for this server,
+`by` went through the same end with the same `operation`, `input`, principal and scope, and `by`'s result is
+`ok {error: false}` with no `rpc_error`. Otherwise `may_still_complete`, and the caller may still close it `happened`.
 
 ## 4. Capabilities
 
@@ -170,7 +187,7 @@ Where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, 
   (`{operation, input}` after fixed fields, without `cred`), and `scope`: the principal and scope of `cred` and, for a
   narrowed end, its tool list. A renewed reference of the same principal and scope keeps the approval; another
   principal or scope does not. `expires` is the asker's. To have the executor check the digest at the call, send it as
-  `expect` (§3.2), with the limits stated there.
+  `expect` (§3.2), with the limits stated there; an approved dynamic call carries it by default.
 - **What differs by server:** its tools and their schemas, per principal; the class; `dedup_ttl_ms` and
   `effect_deadline_ms` if the operator states them [now, `__init__.py:104-108`]; the transport (stdio or HTTP), which
   callers never see.
@@ -250,9 +267,10 @@ elif "uncertain" in out:                        # keep P.uncertain_call(out), or
 | `server` | `str` | `""` | the server's name in the Worker's `mcp_servers` |
 | `resource` | `str` | `"mcp"` | what a `cred` must be issued for |
 | `effect` | `str` | `"nonrepeatable"` | the class, fixed at creation |
-| `ends` | `"open" \| "bound"` | `"open"` | [new] fixed at creation |
+| `ends` | `"open" \| "bound"` | `"bound"` | [new] fixed at creation; `open` only when the creator asks for it |
 | `narrowed` | `dict[Endpoint, list[str] \| None]` | the creator's ends, `None` | [new] (`bound` only) by the executor's end: its tools; `None` is every tool |
-| `limits` | `{effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke: bool}` | from the definition | [new] fixed at creation (F1); [now] read from the Worker's configuration (`__init__.py:104-108`) |
+| `limits` | `{effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke: bool, supersedable_invoke: bool}` | from the definition | [new] fixed at creation (F1); [now] read from the Worker's configuration (`__init__.py:104-108`) |
+| `fixed_tools` | `dict[str, str] \| None` | `None` | [new] with `tools_fixed: true`, each tool's name and `digest`, given in the definition at creation; `expect` is checked against it |
 
 **Invariants.** `effect` never changes after creation (`__init__.py:89-90`). No secret or URL credential in the state.
 [new] Each end in `narrowed` is a live end of this executor; a narrowed end's list is a subset of the list of the end
@@ -280,7 +298,8 @@ in the handler, with nothing recorded; a `list` through it answers only its tool
 [new] Step 2 starts from the server cursor carried in `cursor`, follows `nextCursor` within the same session until
 `limit` or the answer's room is used, takes `cred`, and adds `digest` and `fingerprint`. Step 3 reads the reference's
 principal and scope from the store before the intent and puts them in the identity; with `expect`, it sends
-`tools/list` in the same session first and stops with `tool_changed` if the digest differs. Step 4 maps as §3.2 and §5
+`tools/list` in the same session first and stops with `tool_changed` if the digest differs (with `fixed_tools`, it
+compares with that instead and sends no `tools/list`). Step 4 maps as §3.2 and §5
 of Part I.
 
 ## 4. Ends held, lent and given back
@@ -341,9 +360,9 @@ another error code), or `Unknown` (sent, no usable answer). Any exception from t
 | 13 | an `uncertain` `list` can only be settled `happened` by statement | `list` `effect_free`: closed with basis `no_effect` |
 | 8 | no revision of a tool or a list | `digest` per tool, `fingerprint` per answer |
 | 9 | no `describe` | `describe` |
-| 10 | every end may call every tool | `ends: open` keeps that; `ends: bound` with `narrow`/`derive`, plain duplicates unbound |
+| 10 | every end may call every tool | `ends: bound` by default, with `narrow`/`derive`, plain duplicates unbound; `ends: open` keeps today's behaviour when chosen explicitly |
 | 14 | `cred` is left out of the identity, whatever principal it stands for (`__init__.py:118-119`) | principal and scope in the identity |
-| 15 | no check of a tool's digest at the call | `expect` → `tool_changed` |
+| 15 | no check of a tool's digest at the call | `expect` → `tool_changed`, sent by default on approved calls; no re-list with `tools_fixed` |
 | 16 | `effect_deadline_ms`, `dedup_ttl_ms` from the Worker's configuration (`__init__.py:104-108`) | in state at creation |
 | 11 | `invoke` input not checked: a non-object `input` goes to the server | `refused(bad_request)` |
 | 12 | `backend.py:10-12` says the connection's secret is used when a call carries no credential; the code refuses `invoke` without one (`__init__.py:144-145`) | the code's behaviour, and the comment corrected |
@@ -359,7 +378,9 @@ another error code), or `Unknown` (sent, no usable answer). Any exception from t
 - **Narrowing:** a narrowed end cannot invoke or see other tools; a narrowed end of a narrowed end is never wider; a
   plain duplicate of a narrowed end (and a Registry `lookup` of a `bound` executor) is `unbound`.
 - **Identity:** the same key with a renewed reference of the same principal gets the recorded answer; with another
-  principal's, `conflict`. `expect` with a changed tool sends no `tools/call`.
+  principal's, `conflict`. `expect` with a changed tool sends no `tools/call`; with `tools_fixed`, no `tools/list` is
+  sent and an unknown digest is `tool_changed`.
+- **Defaults:** an executor created without `ends` is `bound`; a Registry `lookup` of it is `unbound`.
 - **Worker lost** after each commit of `invoke` and of `list`: one answer per key, one `tools/call` at most.
 - **Isolation:**
   - from Part I alone: an executor written from Part I only (like `word_count.py`) calls a tool and handles every answer;
@@ -375,13 +396,12 @@ another error code), or `Unknown` (sent, no usable answer). Any exception from t
 
 Settled 26 December and written in above: C1 (`narrow` with `ends: bound`), B3 (`expect`), A5 (other JSON-RPC errors
 are `ok {error: true}`, apart from settlement), A2 (`list` stays under the executor's one class), the credential rule.
-Images and binary parts wait (decided earlier).
+Images and binary parts wait (decided earlier). Settled 27 December and written in above: C1 (`bound` by default,
+`open` an explicit choice), B3 (`expect` by default on approved dynamic calls, not atomic, no re-list with
+`tools_fixed`; `expect_field` in `listing`), C5 (no secret in commits, journal or messages), A1/A2 (`inspected` and
+`superseded` for `invoke`).
 
-1. **`open` or `bound` by default.** A `bound` server is passed by its holder, never found by name (§2). Is `open`
-   (findable, `same` under its strict condition) acceptable for servers that reach nothing, or should every MCP be
-   `bound`? (Concerns `agent.md` and `registry.md`.)
-2. **`expect` cost.** One more `tools/list` per call. Should the Agent send it on every approved call, or only where
-   the server is known to change tools?
+None open.
 
 ## Gaps found in the code
 

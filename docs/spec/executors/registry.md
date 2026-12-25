@@ -149,7 +149,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 |---|---|---|
 | `release {below}` | any caller | the caller will not use keys below `below`; recorded answers below it go [now, `registry.py:167-171`] |
 | `member`, `leave` | a member, through its environment end | join or leave the member record [now, `registry.py:179-186`] |
-| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | an admin end only (the management right) | end this Registry once no member, forward or migration is left [now, `registry.py:173-177`]. From another end it means nothing: [now] it stays unread; [new] it is counted in `strays` and dropped, so the channel can close |
+| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | an admin end only (the management right) | end this Registry once no member, forward or migration is left [now, `registry.py:173-177`]. From another end it means nothing: [now] it stays unread; [new, approved 27 December] it is counted in `strays` and dropped, so the channel can close |
 | `offer`, `consent`, `moved` | registries, through migration ends | member migration (SEL5.5) |
 
 ## 4. Capabilities
@@ -262,7 +262,7 @@ Registry is involved (`examples/compositions/analyst.py` works that way).
 | `call`, in `asked` (`registry.py:154-162`) | lookups, resolves, lists, changes → `now`; `members`, `migrateOut` → `later` | `not_permitted` [new; now `not_admin`] for a change or record operation through a non-admin end; `bad_request` for a bad `budget` | a second change while one is already in `now` (one change per commit) |
 | `reply` (`keyed.py:168-175`, `registry.py:164-165`) | the matching forward → `upstream` | — (an answer to nothing is counted in `strays`) | — |
 | `release` | drops recorded answers of that end below `below` | — | — |
-| `Stop` | from an admin end: `stopping = True` | [new] from any other end: counted in `strays`, dropped | [now] from any other end: left unread |
+| `Stop` | from an admin end: `stopping = True` | [new, approved 27 December] from any other end: counted in `strays`, dropped | [now] from any other end: left unread |
 | `member` / `leave` | add / remove the sending end | — | — |
 | `offer` | through a migration end, with a member end: a `Consent` (once per `mu`) | — | otherwise left unread |
 | `consent` | marks the matching offer `agreed` | — | — |
@@ -348,7 +348,7 @@ recovered
 | R1 | `list` answers every match; too large is cut into `{truncated, bytes}` (`registry.py:292-297`, `keyed.py:242`) | `limit`, `cursor`; `next` iff cut (§3.3, README §7) |
 | R2 | refusal reasons are checked in code paths; requests are not typed | a schema per operation, checked in `asked`; unknown fields refused `bad_request` |
 | R3 | `programs.md` §2.3 lists `register {mode?}`; the code ignores `mode` (`registry.py:302-307`) | drop `mode` from `programs.md`, or define it; this spec drops it |
-| R4 | `Stop` from a non-admin end stays unread forever (`registry.py:175-176`) | count it in `strays` and drop it, so the channel can close |
+| R4 | `Stop` from a non-admin end stays unread forever (`registry.py:175-176`) | count it in `strays` and drop it, so the channel can close (approved 27 December) |
 | R5 | a repeat `lookup` makes another end | unchanged, documented (§3.1) as README §1 allows |
 | R6 | a change through a use end is `refused(not_admin)` (`registry.py:157`) | `not_permitted`, the shared name (README §6) |
 | R7 | `retired` ends kept for the Registry's life (`registry.py:315`) | given back once nothing depends on them (§3.5) |
@@ -382,7 +382,7 @@ moves no member; only an admin stops; `members` answers its view; a request with
 
 ## Open questions
 
-None left by the 26 December decisions.
+None left by the 26 and 27 December decisions (dropping an unauthorised `Stop`, R4, approved 27 December).
 
 ## Gaps found in the code
 

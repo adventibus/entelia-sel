@@ -244,7 +244,7 @@ Compile rules [now, `definitions.py:125-188`]:
 | `refused(stale_generation)` | read `lock`, decide again with the new generation |
 | `refused(not_disabled)`, `not_acknowledged`, `no_evidence` | do the supervisor's step first (disable credentials, sync the Providers, read the Engine's list), then ask again |
 | `refused(in_plan)` | the system's own plan needs the package: withdraw or upgrade it, do not uninstall |
-| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key, unless the operation is `repeat_safe` and the call fenced (`tool.md` §6) |
+| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key, unless the operation is `repeat_safe` and the call fenced (`tool.md` §6). A repeat's `ok` does not settle the first call: it closes as `superseded {by}` only when the repeat went through the same end, to the same resource and scope, its result shows the effect achieved, and that service's specification says superseding is safe for the operation (README §5); otherwise the first entry stays until decided from evidence |
 | no result yet | the call is outstanding; wait. A lost Worker never loses a result: the reply stays in the channel |
 
 ## 7. Endpoint rules
@@ -256,7 +256,8 @@ Compile rules [now, `definitions.py:125-188`]:
   run's answer, Root's end as `ep` and the rest in `left` [now, `configurator.py:372-383`, `configurator.py:445-459`].
 - **Ending.** [now] neither ever ends. [new] Both may live for the system's lifetime, and each has a normal ending
   for a system that is taken down:
-  - **Configurator:** the `Stop` notice through the run end (the management right; from another end dropped, counted).
+  - **Configurator:** the `Stop` notice through the run end (the management right; from another end dropped and
+    counted, approved 27 December).
     It then refuses lifecycle changes `ending`, waits until no run step is `sent` and no switch is between `fencing`
     and `active` (an unfinished `prepared` switch is abandoned), gives back every end and terminates.
   - **Admin User:** the operator's input `{op: "end", key}`: no new order is taken; once no call is outstanding, every
@@ -472,7 +473,7 @@ switch; in-plan uninstall refused); `tests/test_lock.py`, `tests/test_package_lo
 
 ## Open questions
 
-None left by the 26 December decisions. (Later plans, beyond the one plan per system, wait for a need.)
+None left by the 26 and 27 December decisions. (Later plans, beyond the one plan per system, wait for a need.)
 
 ## Gaps found in the code
 

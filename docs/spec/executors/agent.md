@@ -4,7 +4,7 @@
 (Part C, sections 5.5, 6, 7, 10, 12). **[now]** is the code at `entelia-sel` `2534320` (`packages/agent/src/entelia_agent`,
 cited as `agent.py:N`, `tools.py:N` and so on). **[new]** is proposed. `docs/spec/agent.md` describes today's Agent and
 stays as the record of what was built. This file says what the Agent becomes and how a caller uses it. Formal and the
-Engine are not changed. Revised 26 December with the owner's decisions (`open-questions.md`, top).
+Engine are not changed. Revised 26 and 27 December with the owner's decisions (`open-questions.md`, top).
 
 ---
 
@@ -54,9 +54,17 @@ Engine are not changed. Revised 26 December with the owner's decisions (`open-qu
 | `admin` | `instruct` (system instructions) |
 | `relay` | `ask` (a helper's question to its parent, I.7) |
 
-The owner end holds the first six. `admin` is held by the owner end only when the creation parameters say `admin:
-true`; its holder may `narrow` an end with only `admin` for the system's administrator. A User Session never relays
-`admin` (I.3, "As a session target"). `relay` is held only by the end a parent makes for its own helper.
+The owner end holds the first six. `admin` comes from the creation parameter `admin` [new]:
+- `false` (the default): no end holds it; the system instructions are those of creation.
+- `true`: the owner end also holds it, for a creator that is itself the administrator (a plain executor, I.8).
+- `"separate"`: the owner end does **not** hold it. In its first commit the Agent makes one new end with only
+  `admin` and transfers it to its creator in an `admin_end {end}` notice on the creation channel. The creator passes
+  it on unused to whoever manages the Agent's system instructions. A User Session creates its Agents this way and
+  hands the end to the managing party (`session.md` §3.4, "Administration"); the managing party calls `instruct`
+  through it. User session rights and system administration are never held by one end.
+
+The `admin` end cannot `narrow` (it lacks `manage`), and a plain duplicate of it carries nothing. `relay` is held
+only by the end a parent makes for its own helper, and only when the parent gives its helpers one (I.7).
 
 ### I.2.2 Ends the Agent uses (bindings)
 
@@ -209,10 +217,12 @@ ToolEntry = {
   answer:        "result" | "content",
   effect_group?: str,             # operations that are one effect for the same input
   stop?:         {op: str, field: str},      # how something a call starts is stopped
-  credential?:   {resource: str, field: str},# a credential reference is put in this field
+  credential?:   {resource: str, scope?: str, field: str},  # a credential reference for (resource, scope) is put in this field
   paths?:        [str],           # input fields that are paths: resolved against the working directory
   files?:        "none" | "changes",         # whether a call may change files of the working Workspace
-  revision?:     str              # the Tool's own revision of this operation: describe.ops[op].revision (README §6)
+  revision?:     str,             # the Tool's own revision of this operation: describe.ops[op].revision (README §6)
+  expect_field?: str,             # the request field that carries `revision` on an approved call (for MCP, "expect")
+  any_fields?:   {field: reason}  # fields the operation's specification lets a plan range leave open (I.5)
 }
 ```
 
@@ -224,8 +234,8 @@ tool revision. The **tool revision** the Agent shows (in `inspect`) and binds ap
   the input schema, the answer representation, and how it is stopped or credentialed. Nothing else about the service is
   assumed. There is no transformation language and no workflow in an entry: a tool that needs more is its own
   executor.
-- **The Model's input never overrides the entry.** `op`, the `fixed` fields, the `credential` field and the
-  `input_field` are set by the entry. An input that names any of them (when merged into `req`) is
+- **The Model's input never overrides the entry.** `op`, the `fixed` fields, the `credential` field, the
+  `expect_field` and the `input_field` are set by the entry. An input that names any of them (when merged into `req`) is
   `refused(bad_request)` as the call's result, never silently replaced.
 - **Answer representations:**
   - `result`: the `ok` value is shown to the Model as JSON, cut to `result_chars`.
@@ -265,18 +275,27 @@ ListingRule = {
   name_field:  str,                        # the listed tool's name goes into this request field, e.g. "operation"
   input_field?: str,                       # the Model's input goes under this field, e.g. "input"
   answer:      "result" | "content",
-  credential?: {resource: str, field: str},# put on list and on every call, e.g. {resource: <MCP describe.resource>, field: "cred"}
+  credential?: {resource: str, scope?: str, field: str},  # put on list and on every call, e.g. {resource: <MCP describe.resource>, field: "cred"}
+  expect_field?: str,                      # where an approved call carries the listed item's revision, e.g. "expect"
   delegation?: "none" | "same" | {narrow: {op, fields}},   # as in Offer; default "none"
   prefix?:     str                         # Model-visible names are "<prefix>__<listed name>"; default "<name>"
 }
 ```
 
 - Each listed item `{name, description, input_schema, digest?}` becomes a `ToolEntry` with `operation`,
-  `fixed: {<name_field>: <listed name>}`, `input_field`, `answer`, `credential` from the rule, and `revision` from the
-  item's own revision field (for MCP, its per-tool `digest`, `mcp.md` §3.1).
+  `fixed: {<name_field>: <listed name>}`, `input_field`, `answer`, `credential`, `expect_field` from the rule, and
+  `revision` from the item's own revision field (for MCP, its per-tool `digest`, `mcp.md` §3.1).
 - For an MCP server the published rule is `{list_op: "list", operation: "invoke", name_field: "operation",
-  input_field: "input", answer: "content", credential: {resource: <describe.resource, default "mcp">, field:
-  "cred"}}`.
+  input_field: "input", expect_field: "expect", answer: "content", credential: {resource: <describe.resource, default
+  "mcp">, field: "cred"}}` (`mcp.md` §3.3).
+- **`expect` by default on approved calls** [new, decision B3 of 27 December]. When an entry has `expect_field` and a
+  call to it needs approval, the Agent puts in that field the revision the approval was given for (the item's
+  `revision`, which the approval's tool revision contains). The source then refuses the call if the tool changed
+  (`tool_changed`, shown to the Model like the Agent's own `tool_changed`); the approval is not used. The check has
+  the source's stated limits: for MCP it is not atomic, one listing made just before the call (`mcp.md` §3.2). For a
+  server whose tools are guaranteed not to change (`tools_fixed`), MCP checks the field against its fixed digests
+  and lists nothing again, so the Agent sends it the same way at no extra cost. A call that needs no approval is sent
+  without it.
 - Entries are registered by the Agent's own transition, as source `listing:<name>`, with the same checks as an offer
   (`name_taken` and `bad_contract` items are listed in `inspect`, never shown). The registered call data is kept in
   the Agent's state (`ToolRec`), so every Worker sends the same request.
@@ -361,9 +380,10 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
 | `tools.<name>` (derived ends) | the binding of the role `<name>` (`workspace`, `auth`, …); its tool entries, if any, from `descs.<name>` (I.3, "Listings") |
 | `once: true` | task mode: the conversation is the one `task` and the Agent closes after answering it |
 | `home`, `descs`, `stream` | the archive location, the services' descriptions, the stream reference for inference deltas |
-| the target's `init` | creation parameters (system instructions, features, limits, `approval`) |
+| the target's `init` | creation parameters (system instructions, features, limits, `approval`); `admin: "separate"` when `U` has a managing party (I.2.1) |
+| (Agent → `U`) `admin_end {end}` | the separate `admin` end, which `U` passes unused to the managing party (`session.md` §3.4, "Administration") |
 | `task`, `message`, `steer` with `{text?, input?}` | as I.3; `steer` without `apply` is `"next"` |
-| `configure {settings}` | `configure` with the fields of `settings`; only the user-settable fields (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `apply`). `bindings` inside `settings` is `refused(bad_request)`: bindings come only from `U`'s creation and from the owner end. `U` has no operation that reaches `instruct` |
+| `configure {settings}` | `configure` with the fields of `settings`; only the user-settable fields (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `apply`). `bindings` inside `settings` is `refused(bad_request)`: bindings come only from `U`'s creation and from the owner end. `U`'s owner end never holds `admin`: no user request reaches `instruct` |
 | `inspect {}` | as I.3; the answer includes `progress` |
 | `resolve {…, by, under}` | as I.3; `under` accepted |
 | `stop`, `close`, `refresh`, `unresolved` | as I.3 |
@@ -386,6 +406,7 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
 | `listings` | `listing:<name>` | Tools read from listing sources through their listing rule (C.7 calls this "MCP") |
 | `sandbox` | `sandbox` or a `provider` | Commands; a Sandbox of its own on first need |
 | `helpers` | a `provider` for Agents | Delegating a task to a helper Agent |
+| `relay` | `helpers` and `interaction` | Helpers may ask the user through the parent (I.7); off by default |
 | `archive` | `archive` | The full transcript kept outside state |
 | `compaction` | `model` | Old conversation replaced by a summary |
 
@@ -431,26 +452,41 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
 - **Approvals bind to what they approve** [new], with Interaction's fields (`interaction.md` §3.5, README §6):
   - `binding` (`"<role>#<binding rev>"`), `operation`, `revision` (the tool revision string of I.3, so a changed offer
     or a changed Tool both ask again), `scope` (the authority of the binding's end, including its principal, as its
-    service states it, or `null`);
-  - `input_digest`: `sha256:` + hex of the JCS form of the **request actually sent**: `{op, fixed fields, input}`
-    after `paths` are mapped. Only the credential field is left out: its reference is obtained after the approval and
-    may be renewed; its principal is bound by `scope`;
+    service states it, or `null`; for an entry with `credential`, also the credential's `{principal, resource,
+    scope}`, so a reference for another principal or scope is not covered);
+  - `input_digest`: `sha256:` + hex of the JCS form of the **whole request actually sent**, exactly as README §6
+    says: every field (`op`, the `fixed` fields, the input, the `expect_field`) after `paths` are mapped. The only
+    field left out is the credential reference, which is obtained after the approval and may be renewed; its
+    principal, resource and scope are bound through `scope`;
   - `expires {uses, until?}`: a number of calls (default 1) and, optionally, `"turn:<seq>"`. There is no expiry by time
     until a committed time input exists.
 
   Which calls need approval is the owner's `approval` list. Only `choice == "approve"` is a yes; `deny`, any other
   choice, `refused` and `uncertain` are no. Before a call is sent, the Agent re-checks every bound field against the
-  request it is about to send; any difference means asking again. An input cut for display cannot be approved by
-  digest: the person sees all of it, or approves a plan step.
+  request it is about to send; any difference means asking again.
+- **A cut input is never approved** [decision B2 of 27 December]. The Agent always sends Interaction the whole
+  request (`input`, never `cut`), and Interaction admits `approve` only from a person shown all of it
+  (`interaction.md` §3.5). A request too large for one question (`too_long`) cannot be approved by digest: it is
+  covered only by a plan step whose `range` contains it, or the call is `refused(not_approved: too_long)` as its
+  result.
 - **Plan approvals carry an explicit input range** [new]. A plan step (`kind: plan`) names `binding`, `operation`,
-  `revision` and `range` instead of `input_digest`. `range` names **every** field of the request to be sent (except
-  `op` and the credential field) with one of `{is: value}`, `{one_of: [value]}` (≤ 16), `{under: path}` (a mapped
-  path field) or `"any"`; the person sees each one, `"any"` included (`interaction.md` §3.5). A request with a
-  field the range does not name, or outside it, is not covered and is asked again. A plan step lasts
-  `expires {uses, until: "turn:<seq>"}`, both shown.
+  `revision`, `scope` and `range` instead of `input_digest`. `range` names **every** field of the request to be sent
+  (except `op`, the credential reference and the `expect_field`, which `revision` fixes) with one of `{is: value}`,
+  `{one_of: [value]}` (≤ 16) or `{under: path}` (a mapped path field). The person sees each one
+  (`interaction.md` §3.5). A request with a field the range does not name, or outside it, is not covered and is
+  asked again. A plan step lasts `expires {uses, until: "turn:<seq>"}`, both shown.
+- **No open field by default** [decision B1 of 27 December]. A range never leaves a field open unless the entry's
+  `any_fields` names that field, with the reason its operation's specification gives (from the service's published
+  offer or the offerer's contract). Only then may the step use `{any: <reason>}` for it, shown with the reason.
+  Repeat safety is never such a reason, and the Agent refuses an offer or published entry whose `any_fields` gives
+  none (`bad_contract: any_fields`).
 - **Budgets are in the Model's units** [new]: the request is filled up to the Model's `describe` `context_tokens` less
   `output_tokens` (`model.md` §3.2), estimated per text; `limits.request_chars` is used only when `describe` gives
   `null`. Character limits (`message_chars`, `result_chars`) bound only what one message or result may be.
+- **The Agent manages only its own task budget** [decision C8 of 27 December]: the per-turn limits and the context
+  fill, both above. Spending across Agents is the Provider's and the Model backend's policy (`model.md`); the Agent
+  keeps no per-end Model limit and no budget of another executor, and the SDK has no budget system. A helper's
+  budget is its own Agent's, under the same rule.
 - **Unknown effects and sending again** [new: README §5, "Three things are kept apart"].
   - The Agent never sends a call again by itself. An `uncertain` answer is recorded as an unsettled entry and shown to
     the Model as "may have happened; not repeated".
@@ -459,9 +495,22 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
     reported the first call **fenced** (`fenced` not `null`, `tool.md` §3.2). Then it is sent under a new key; the
     first entry stays.
   - An entry is closed only by evidence about that call (the Tool's `reconcile` or `check_effect`, or a person's
-    `resolve`), or, when it is fenced and a later call with the same request was answered `ok`, by the Agent recording
-    `superseded {by: <later call_id>}` through its resolver (`check_effect` basis `superseded`, then
-    `record_resolution`, `tool.md` §3.2). A passed deadline, a gone process or a later success alone closes nothing.
+    `resolve`), or by `superseded` under all of README §5's conditions. A passed deadline, a gone process or a later
+    success alone closes nothing.
+  - **`inspected`, as the Agent uses it** [decision A1 of 27 December]: the Agent never claims an inspection of its
+    own. What the Model saw (a file that looks unchanged, a listing) is not evidence that decides a call's effect. A
+    person's `resolve {disposition: not_happened, evidence}` is passed to the Tool's `check_effect`, which allows it
+    with basis `inspected` only while the call is fenced and only if the evidence decides the effect by the
+    operation's own rule; otherwise the Tool's refusal (`may_still_complete`, `evidence_required`, …) is the answer.
+  - **`superseded`, as the Agent uses it** [decision A2 of 27 December]: the Agent asks `check_effect {disposition:
+    superseded, by}` through the entry's resolver only when **all** hold: (1) the Tool reported the first call fenced;
+    (2) the later call went to the **same end**: the same binding at the same binding `rev` (after a binding change
+    the new end's calls never supersede the old end's), with the same `scope` and the same request (equal
+    `input_digest`); (3) the operation is in the Tool's `describe.effects.supersedable`; (4) the later call's result
+    is `ok` and not a reported failure (`error: true`, a non-zero exit, a partial result). The Tool judges (4) by the
+    operation's rule and may still answer `not_superseding`; then the entry stays. On `allowed`, the Agent records
+    it with `record_resolution` (`tool.md` §3.2). `superseded` says the effect is covered, not that the first call
+    did not happen.
   - At the bound (64 unsettled), new calls that may have an effect are refused `unresolved_effects`; nothing is
     forgotten.
 - **Lifetime and clean-up** [new]. What leaves state, and when; nothing in flight, pending or owed leaves:
@@ -519,8 +568,11 @@ A Worker lost at any point changes nothing a caller sees: the next Worker contin
 - **Helpers** [new as a contract; Sandbox route closed now]: a helper never receives the parent's Sandbox or
   Interaction end. It gets the Model, a narrowed Workspace end, a derived Auth end, and any binding whose
   `delegation` allows it. A helper that must run commands gets its own Sandbox, bound to its narrowed Workspace end.
-- **Helpers ask through the parent** [new]. The helper's `interaction` binding is an end to the parent Agent with only
-  the `relay` right. The parent takes the helper's `ask` (Interaction's request, unchanged), sends it through its own
+- **Helpers may ask through the parent** [new; optional, not the common path]. A helper gets no `interaction`
+  binding by default: its calls that need approval are `refused(not_approved: no one to ask)`, and work that needs
+  the user's decisions stays with the parent. Only with the `relay` feature on (I.4) is the helper's `interaction`
+  binding an end to the parent Agent with only the `relay` right, for an occasional question. The parent takes the
+  helper's `ask` (Interaction's request, unchanged), sends it through its own
   `interaction` end with `tool` prefixed `"<helper>/"`, and answers the helper with Interaction's answer unchanged.
   The parent approves nothing itself; the helper checks its own approvals. A relayed `ask` is withdrawn when the
   helper withdraws it or ends; at most `parallel_calls` are open per helper. Without an `interaction` binding the
@@ -566,7 +618,7 @@ The caller handles three answers to `task`: `ok` with a `status`, `refused` (not
 | Field | Type | Meaning and invariant |
 |---|---|---|
 | `phase` | `Phase` | `IDLE PREPARE INFER ACT COMPACT CLOSING ENDED` |
-| `rights` | `dict[Endpoint, set[Right]]` | Ends to the Agent and their rights. The creation end has the six use rights, and `admin` if the parameters say so. Only `narrow` and a helper's `relay` end add an entry |
+| `rights` | `dict[Endpoint, set[Right]]` | Ends to the Agent and their rights. The creation end has the six use rights, and `admin` only with `admin: true`. Only `narrow`, the separate `admin` end (`admin: "separate"`, made in the first commit) and a helper's `relay` end add an entry. No end holds both `admin` and a use right unless `admin: true` |
 | `features` | `dict[Feature, bool]` | `model` always true |
 | `bindings` | `dict[Role, Binding]` | One end per role; a `listing:<name>` binding also holds its `ListingRule` |
 | `instructions` | `{system: Text, user: Text, apply_now: bool}` | `Text = {text: str, rev: int}`. `system` from the creation parameters and `instruct` only |
@@ -609,12 +661,14 @@ Turn      = {job: Job, seq: int, calls: int, inferences: int, stopped: bool, end
 Work      = {cid: str, turn: int, tool: str, role: Role, binding_rev: int, tool_rev: int, req: dict,
              digest: str, input_digest: str, status: WorkStatus, approval: Approval | None, consents: int}
              # digest: the repeat guard of (role, operation, fixed, input) [now harness.py:482];
-             # input_digest: "sha256:" + hex of JCS(whole input sent), bound by approvals
+             # input_digest: "sha256:" + hex of JCS(the whole request sent, without only the credential reference), bound by approvals
 WorkStatus = CHECKED | ASKING | APPROVED | CREDENTIAL | CONSENT | SENT
 Approval  = {binding: str, operation: str, revision: str, input_digest: str | None, range: Range | None,
              scope: object | str | null, expires: {uses: int, until?: str}, used: int}
              # exactly one of input_digest (a single call) and range (a plan step, I.5)
-Range     = {field: {is: v} | {one_of: [v]} | {under: path} | "any"}      # every field of the request but op, credential
+Range     = {field: {is: v} | {one_of: [v]} | {under: path} | {any: reason}}
+             # every field of the request but op, the credential reference and expect_field;
+             # {any: reason} only for a field the entry's any_fields names, with its reason (I.5)
 Unsettled = as [now] state.py `uncertain` entries, plus  fenced: bool, superseded_by: str | None
 Source    = {kind: str, supplier: Role, version: str | None, status: due|asked|held|stale|failed,
              required: bool, limit: int, asked_rev: int}
@@ -666,7 +720,8 @@ everything.
 ### II.1.5 Initial state, rest and termination
 
 - **Initial:** `phase = IDLE`; `bindings` from the creation parameters; `sources` all `due`; `features` from the
-  parameters, `model` true. No Workspace is required.
+  parameters, `model` true. No Workspace is required. With `admin: "separate"`, the first commit makes the `admin`
+  end, enters it in `rights` and transfers it to the creator in `admin_end {end}` (I.2.1).
 - **Rest:** an activation ends with nothing to send. The Agent holds no Worker in any phase while it waits for answers.
 - **Termination:** in `ENDED` with no ends, `terminate` [now `agent.py:368`]. `ENDED` is reached from `close`, a
   one-shot `task`'s answer or `Stop`, only with no call open and every resolver handed over (I.5, "Lifetime").
@@ -684,7 +739,7 @@ same call being served → defer. Then, per operation, after the rights check (`
 | `task`, `message` | well formed (`text` or `input`), not closing, inbox has room → `inbox` | `bad_request`, `too_long`, `closed`, `busy`, `bad_binding` | state over half full |
 | `steer` | a turn exists → `turn.steer`; with `now` in `INFER`: `inference.obsolete = true` | `no_turn`, `too_long`, `closed` | — |
 | `stop` | always: `ok {stopped}` queued; `stop_turn` (II.3.8) | — | — |
-| `configure` | valid; ends named are owned → recorded as pending change (II.3.9) | as I.3; ends given back | another `configure` is being applied |
+| `configure` | valid; ends named are owned → applied in the next transition's commit (II.3.9), whatever is in flight | as I.3; ends given back | another `configure` read in the same activation and not yet applied |
 | `instruct` | → `instr.system` new `rev`; with `now` in `INFER`: `inference.obsolete` | `too_long`, `closed` | — |
 | `ask` (`relay` end) | the helper exists, room → `relayed`, sent in the next transition | `unavailable` (no `interaction`), `busy` | — |
 | `inspect` | always → answered in the next transition | `bad_request` | — |
@@ -809,26 +864,29 @@ parallel up to `parallel_calls`.
 4. `paths` fields resolved against `working_dir`; the Workspace still checks scope;
 5. `digest` of `(role, operation, fixed, canonical input)`, or of the `effect_group` [now `harness.py:482`]; a digest
    of an unsettled entry → `refused(uncertain_not_repeated)` [now `tools.py:105`], unless the operation is in the
-   Tool's `describe.effects.repeat_safe` and the entry is `fenced` [new] (I.5); `input_digest` of the request to be
-   sent without its credential field (after `paths` are mapped), for approvals;
+   Tool's `describe.effects.repeat_safe` and the entry is `fenced` [new] (I.5); `input_digest` of the whole request
+   to be sent (after `paths` are mapped, with the `expect_field` if the call needs approval), without only the
+   credential reference, for approvals;
 6. approval needed (the owner's `approval` names it) and no `Approval` matching `binding`, `operation`, `revision`,
    `scope`, and `input_digest` (or the request within `range`), with a use left and `until` current → `ASKING`.
 
 | Transition | Guard | Sends | Commit | Post |
 |---|---|---|---|---|
-| ask | `CHECKED` needing approval, `interaction` bound | `ask {kind: approve, tool, binding, operation, revision, input, input_digest, scope, expires}` (`interaction.md` §3.5); `input` is the request to be sent, never cut | `ASKING`; the asked fields kept | — |
+| ask | `CHECKED` needing approval, `interaction` bound, the request fits one question | `ask {kind: approve, tool, binding, operation, revision, input, input_digest, scope, expires}` (`interaction.md` §3.5); `input` is the whole request to be sent, never cut | `ASKING`; the asked fields kept | — |
+| too long to approve | needing approval, the request larger than one question, no plan step covers it | — | `refused(not_approved: too_long)` as the call's result | — |
 | no one to ask | needing approval, no `interaction` | — | `refused(not_approved: no one to ask)` | — |
 | approved | `ok {answer: {choice: "approve"}}`, and the work's current fields equal those asked | — | `Approval` recorded from the asked fields; `APPROVED` | — |
 | not approved | any other choice, `refused`, `uncertain` | — | `refused(not_approved)` as the call's result | — |
-| credential | entry has `credential`, none held | `acquireCredential {resource}` to `auth` | `CREDENTIAL` | — |
-| consent | `CREDENTIAL` answered `ok {authorize: url}`, `consents < 2` [now `tools.py:24`], `interaction` bound | `ask {kind: authorize, about: {service, url}}` | `CONSENT`; `consents += 1` | on `done`: `acquireCredential` again under a new key (`auth.md` §6) |
+| credential | entry has `credential`, none held for its `(resource, scope)` | `acquireCredential {resource, scope}` to `auth` (`scope` from the entry; absent: Auth's default for the resource, `auth.md` §3.2) | `CREDENTIAL` | — |
+| consent | `CREDENTIAL` answered `ok {authorize: url, pending}`, `consents < 2` [now `tools.py:24`], `interaction` bound | `ask {kind: authorize, about: {service, url}}` | `CONSENT`; `consents += 1` | on `done`: `resolveAuthorization {pending}` under a new key (`auth.md` §3.3); the reference must be for exactly the asked `(resource, scope)` |
 | not authorized | `ok {authorize}` with no `interaction`, or `consents` used up, or the consent answer is not `done` | — | `refused(not_authorized)` as the call's result [now `tools.py:154`] | — |
-| send | `CHECKED`/`APPROVED` ready, every bound field of the approval re-checked and a use left (`used += 1`), binding owned, room | the call to the binding's end | `SENT`; `open += 1` | — |
-| result | answer to a `SENT` work | — | result event; `uncertain` recorded if so; `stop` entry kept if the answer has the field; files marked stale if `files: changes`; an `ok` for a repeat of a fenced entry → `superseded_by` set and a `superseded {by}` resolution due | — |
+| send | `CHECKED`/`APPROVED` ready, every bound field of the approval re-checked (the credential's principal, resource and scope among `scope`) and a use left (`used += 1`), binding owned, room | the call to the binding's end | `SENT`; `open += 1` | — |
+| result | answer to a `SENT` work | — | result event; `uncertain` recorded if so; `stop` entry kept if the answer has the field; files marked stale if `files: changes`; a `tool_changed` refusal from the source (`expect`) shown as the Agent's own; an `ok` that is not a reported failure, for a repeat of a fenced entry through the same binding rev with the same `scope` and `input_digest`, of a `supersedable` operation → `superseded_by` set and a `superseded {by}` check due (I.5) | — |
 | round settled | no work of the turn left | — | — | enter `PREPARE` |
 
-The request sent is `{op: entry.operation, **entry.fixed, <input or input_field: input>, <credential.field>: ref}`. The
-Agent adds nothing else. Results are recorded in the order they arrive and shown to the Model in call order.
+The request sent is `{op: entry.operation, **entry.fixed, <input or input_field: input>, <credential.field>: ref,
+<expect_field>: entry.revision (approved calls only)}`. The Agent adds nothing else. Results are recorded in the
+order they arrive and shown to the Model in call order.
 
 ### II.3.6 `COMPACT`
 
@@ -861,7 +919,18 @@ Agent answers only when every call it sent is answered and every resolver is her
 
 ### II.3.9 `configure` applied
 
-In one commit when nothing in flight depends on what changes:
+In one commit, at once: a change **never waits for calls in flight to end** [decision of 27 December, a mismatch
+fixed]. It is a dynamic binding change, as in I.5:
+- **calls already sent keep their old binding and revision.** Each was recorded with its role, `binding_rev` and
+  `tool_rev` (`Work`), and its end stays held (`releasing`) until its last answer; its answer is matched by that
+  revision (II.2.3): shown `late` if the binding moved on, its `uncertain` recorded against the old binding, its
+  resolver kept. An old call is never re-sent on the new end and never supersedes, or is superseded by, a call on it;
+- **new calls use the new binding** from the commit on: they are checked against the new `rev` and need approvals
+  naming it;
+- the only wait is for the end itself: the old end goes back once its open count is 0 (`tend` step 8), and an owned
+  Sandbox is disposed of once its own commands have ended. Neither delays the change.
+
+What changes, in that commit:
 - **user instructions:** `instr.user` new `rev`; with `apply: now` in `INFER`, `inference.obsolete`;
 - **features:** guards of that feature become false; its tools `hidden`; its sources leave the next request;
 - **bindings:** the six steps of I.5 "A binding changes", in this one commit: `rev + 1`; old end `releasing`;
@@ -902,7 +971,7 @@ holds is decided per binding by its `delegation`, not by a list in the Agent's c
 | `workspace` | `narrow {prefix, mode}` by the Workspace |
 | `auth` | `derive {resources}` by Auth |
 | `sandbox` | never; a helper that needs commands gets its own Sandbox bound to its narrowed Workspace end [new, later] |
-| `interaction` | an end to the parent with only `relay` (I.7) [new; now never] |
+| `interaction` | none by default; with the `relay` feature on, an end to the parent with only `relay` (I.7) [new; now never] |
 | an offer or listing | its `delegation`; default `none` |
 
 [now] every MCP service is passed as a plain duplicate (`harness.py:199`). `2534320` closed only the Sandbox route; an
@@ -1015,11 +1084,14 @@ recorded; the next request has no such tools.
 | Consent | `ui` asks with `authorize`, 2 rounds (`tools.py:24`, `:153-162`) | the same through the `interaction` binding, as `CONSENT` |
 | Interaction | special case for `ask` (`tools.py:98`) | a binding; the Model's question is an offered tool |
 | Offering | none | `offer_tool`, `withdraw_tool` |
-| Approval | by tool name pattern (`harness.py:63`); answer read as free text (`tools.py:241`); a plan binds tool names for the turn (`tools.py:242-244`) | Interaction's fields `binding`, `operation`, `revision`, `input_digest` of the request sent, `scope`, `expires {uses, until: turn}`; plan steps with an explicit `range`; answer `{choice}`; re-checked before sending |
+| Approval | by tool name pattern (`harness.py:63`); answer read as free text (`tools.py:241`); a plan binds tool names for the turn (`tools.py:242-244`) | Interaction's fields `binding`, `operation`, `revision`, `input_digest` of the whole request sent (only the credential reference left out), `scope` (with the credential's principal, resource and scope), `expires {uses, until: turn}`; plan steps with an explicit `range`, no open field unless `any_fields` names it; never a cut input; answer `{choice}`; re-checked before sending; `expect` on approved listing calls |
 | Steer, configure, inspect, instruct | `unknown_op` | operations; `steer` never lost to the final answer; `instruct` under `admin` |
 | Same effect again | always `uncertain_not_repeated` while unsettled (`tools.py:105`) | also sent when `repeat_safe` and fenced; closed by evidence or `superseded` |
 | `Stop` | no handler (`agent.py:98-112`) | taken from a `manage` end as `close`; `ended` notice with `leftovers` |
-| Helper questions | none: a helper has no Interaction | relayed through the parent (`relay`) |
+| Helper questions | none: a helper has no Interaction | optional: relayed through the parent with the `relay` feature on; none by default |
+| Changing system instructions | impossible: one constant text (`harness.py:41`) | `instruct` through a separate `admin` end (`admin: "separate"`), passed by a User Session to the managing party |
+| Credentials | `acquireCredential {resource: <service>}`, no scope (`tools.py:203`) | `{resource, scope}`; consent completed by `resolveAuthorization` |
+| Configuration change | none | at once, never waiting for calls in flight; old calls keep their binding and revision (II.3.9) |
 | Binding change | none | one commit invalidating tools, `follows` offers, sources and approvals (I.5) |
 | Late answers | turn seq check for inference only (`agent.py:178`) | revision on every call (II.2.3) |
 | Compaction | in `tend` in any phase (`context.py:77`) | the `COMPACT` state |
@@ -1039,13 +1111,19 @@ back only when unused; the Model cannot add a tool.
 
 **Approvals:** an approval for one request does not cover another, including one that differs only after path mapping
 or in a `fixed` field; a tool revised after approval asks again; a plan step covers only requests inside its `range`
-and only for its turn. Only `choice == "approve"` is a yes; a changed `scope` or a used-up `expires` asks again.
+and only for its turn. Only `choice == "approve"` is a yes; a changed `scope` (including a credential for another
+principal or scope) or a used-up `expires` asks again; a renewed reference of the same principal and scope does not. A
+range with an open field not named in `any_fields` is never sent; a request too large for one question is not asked
+by digest. An approved listing call carries `expect`; a tool changed at the source is refused `tool_changed` there.
 
 **Unknown effects:** an `uncertain` call is never sent again by the Agent; a repeat is refused unless `repeat_safe`
-and fenced; a later `ok` closes the first only as `superseded`; a deadline alone closes nothing.
+and fenced; a later `ok` closes the first only as `superseded`, and never when it went through another end (a binding
+changed in between), with another `scope`, for an operation not `supersedable`, or reported a failure; a deadline
+alone closes nothing; the Agent never records `inspected` without a person's evidence and the Tool's `allowed`.
 
 **Binding change and ending:** a Workspace switch with an open call, a `follows` offer, an approval and a helper
-(T8); a Model input naming `op` or a `fixed` field is refused; `Stop` with an open call and a failed dispose (T10);
+(T8), applied in one commit while the call is open, the call answered on the old end afterwards; a Model input
+naming `op` or a `fixed` field is refused; `Stop` with an open call and a failed dispose (T10);
 `steer` racing the final answer (T11); a Worker lost after each of these commits.
 
 **Session target and listings:** a User Session runs the Agent from `session.md` §3.4 alone (`env` lookup of `model`,
@@ -1081,11 +1159,13 @@ Settled on 26 December and now contract text: plan approvals with a range (I.5),
 asking through the parent and `delegation: same` conditions (I.7), `steer` and `apply` default `next` (I.3), the
 Sandbox disposed of on a Workspace switch (I.5), `instruct` under `admin` (I.3), `Stop` (I.3, "Ending words").
 
-1. **How the `admin` end reaches a session's Agent.** A User Session creates the Agent and holds the owner end, but
-   has no operation for `instruct`. Should the session's creation hand an `admin` end to the Admin User, or should
-   system instructions of session Agents change only through the target's `init` for new conversations?
-2. **`"any"` in a plan range.** Allowed for every field, shown to the person, or refused for an operation that is not
-   `repeat_safe`?
+Settled on 27 December and now contract text: the separate `admin` end a User Session passes to the managing party
+(C2, I.2.1); no open plan field by default (B1, I.5); a cut input never approved (B2, I.5); `expect` on approved
+listing calls (B3, I.3 "Listings"); `inspected` and `superseded` as the Agent uses them (A1, A2, I.5); the Agent's
+own task budget only (C8, I.5); `relay` optional (I.7); the digest over the whole request without only the credential
+reference, Auth calls with `scope`, and configuration changes that never wait for calls in flight (II.3.5, II.3.9).
+
+None left.
 
 ## Gaps found in the code
 

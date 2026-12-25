@@ -33,8 +33,10 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
   it).
 - **How one is obtained:** from a Provider (`prov(std.model, def)`, within that Provider's policy), from a Registry
   `lookup`, or from the executor that made it. Holding an end is enough to use it.
-- **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model keeps no budget [now];
-  limiting spend is a Provider's policy or the backend account's, never this executor's.
+- **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model keeps no budget [now] and
+  binds none to an end (decision C8 of 27 December): limiting spend is the Provider's policy (at creation) or the
+  backend account's; an Agent manages its own task budget from the `usage` it is answered. There is no budget system
+  in the SDK. A per-end Model limit is added only when a shared Model is shown to need one; none exists now.
 
 ## 3. Operations
 
@@ -49,6 +51,7 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 | `messages` | `[Message]`, at least one | yes | the conversation so far, oldest first |
 | `tools` | `[Tool]` | no, default `[]` | the tools the model may ask for |
 | `stream` | `{ref: str, turn?: any}` | no | where text is shown while it is generated; a hint, not part of the call's identity [now, `__init__.py:97-98`] |
+| `wait_s` | `int`, 1..`retry_s` | no, default `retry_s` | [new] a shorter bound on the retries of passing failures for this request (§5); part of the call's identity (decision F4 of 27 December) |
 
 `Message` is one of [now, `protocol.py:25-42`]:
 - `{role: "user", text: str}`; [new] or `{role: "user", parts: [Part]}`;
@@ -81,7 +84,7 @@ model's refusal to answer is `ok` with `stop: "refusal"`, not a refusal of the c
 
 | `why` | When | Status |
 |---|---|---|
-| `bad_request` | `system` not text, `messages` empty or not a list, `tools` not a list | [now, `protocol.py:27-29`] |
+| `bad_request` | `system` not text, `messages` empty or not a list, `tools` not a list | [now, `protocol.py:27-29`]; [new] also `wait_s` not an integer in 1..`retry_s` |
 | `bad_message` | a message of none of the three forms | [now, `protocol.py:30-39`] |
 | `bad_tool` | a tool without a text `name` | [now, `protocol.py:40-41`] |
 | `unsupported: <what>` | a part type, a message flag or an option this backend does not take (`describe` says which) | [new] |
@@ -128,7 +131,8 @@ request (a stored response, an assistant thread, an upload) is not `read`, and i
   - `input_parts`: always contains `"text"`.
   - `options`: what this executor sends with every request.
   - `effects`: as [`tool.md`](tool.md) §4; `repeat_safe` is `["infer"]` for class `read` (a second charge excluded, as
-    above), and otherwise only if the driver or operator states that a repeat is safe under concurrent callers.
+    above), and otherwise only if the driver or operator states that a repeat is safe under concurrent callers;
+    `supersedable` is empty unless so stated (§3.3).
   - `ops.infer.revision` (README §6): a string, a digest of what `infer` takes and does: `model`, the limits,
     `input_parts`, `tools`, `streaming`, `options` and the class. It changes exactly when one of them changes.
 - **Refusals:** the envelope ones only.
@@ -140,6 +144,9 @@ request (a stored response, an assistant thread, an upload) is not `read`, and i
 
 Only where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, and [new] `unsettled`, exactly as
 [`tool.md`](tool.md) §3.2. A `read` Model refuses them `unknown_call` [now, `std/src/entelia_std/tool.py:225-226`].
+`infer` is not `supersedable` unless the driver or operator states that superseding is safe for the backend; then `by`
+must be a call of the same end with the same request, answered `ok`. `inspected` needs a fence and evidence from the
+backend that decides what the request did.
 
 ## 4. Capabilities
 
@@ -155,8 +162,9 @@ class. The request and result forms are the same for every backend [now, `protoc
 - **Passing failures are retried, within a bound.** [now] a timeout, a lost connection or a status 408, 425, 429, 5xx,
   529 is retried after a growing pause, with no bound; the caller waits (`targets.py:32-35`,
   `std/src/entelia_std/runtime.py:125`). [new] Retried until `retry_s` (in state, set at creation, default 600) has
-  passed since the first attempt; then `refused(rate_limited)` for 429, else `refused(unavailable)` for `read` and
-  `uncertain` for other classes.
+  passed since the first attempt, or the request's `wait_s` if it gave a shorter one; then `refused(rate_limited)` for
+  429, else `refused(unavailable)` for `read` and `uncertain` for other classes. `wait_s` is in the request, so every
+  Worker applies the same bound to the call.
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger one is
   `refused(result_too_large: …)` for `read` and cut to `ok {truncated, bytes}` for other classes [now,
   `std/src/entelia_std/bounds.py:151-173`, `std/src/entelia_std/tool.py:222`].
@@ -330,6 +338,7 @@ Only those of `ToolService`: calling ends and resolver ends. The Model calls no 
 | 8 | a tool result has no error flag | `error?: bool` |
 | 9 | the anthropic driver asks the provider for a fallback model and does not say which model answered (`claude.py:96-97`) | fallback only with `fallback: true`; `model` in the result always |
 | 12 | limits and the retry wait would come from the Worker's configuration | `limits`, `retry_s` in state at creation (F1) |
+| 13 | no way to wait less than the retry bound for one request | optional `wait_s` ≤ `retry_s`, in the call's identity (F4) |
 | 10 | a `temperature` option on an anthropic target fails every call with `backend_error` (`claude.py:70-71`) | `unsupported: temperature`, and `describe.options` so a Provider policy can refuse it at creation |
 | 11 | `docs/spec/programs.md` §11 calls the Model "a read-only Tool" | a Tool of the executor's own class, `read` by default |
 
@@ -339,7 +348,8 @@ Only those of `ToolService`: calling ends and resolver ends. The Model calls no 
 - **Backend faults** (a fake driver for each row of the §5 table): before sending, rejected with each kind, lost after
   sending, unreadable after 200, each under `read` and `idempotent`; check the answer and that `refused` never follows
   a possible effect in a non-read class.
-- **Retry bound:** a driver that always answers 503 gets `refused(unavailable)` after `retry_s`.
+- **Retry bound:** a driver that always answers 503 gets `refused(unavailable)` after `retry_s`, or after `wait_s` when
+  the request gives one; `wait_s` above `retry_s` is `bad_request`; the same key with another `wait_s` is `conflict`.
 - **Same meaning on every Worker:** two Workers with different configuration give the same `describe` and the same
   retry outcome for one executor.
 - **Class only grows:** a Worker whose driver promises `nonrepeatable` makes a `read` executor `nonrepeatable` for good.
@@ -358,12 +368,11 @@ Only those of `ToolService`: calling ends and resolver ends. The Model calls no 
 ## Open questions
 
 Settled 26 December and written in above: F1 (`limits`, `retry_s` in state), F2 (bounded retries; `model` and
-`usage` in every answer; fallback only when the creator allows it), what class `read` covers.
+`usage` in every answer; fallback only when the creator allows it), what class `read` covers. Settled 27 December and
+written in above: C8 (budgets by Provider and backend policy, no per-end limits for now, no SDK budget system), F4
+(optional `wait_s`).
 
-1. **Per-end budgets:** should a Model ever bind a budget to an end (like Workspace scopes), or is cost a Provider
-   policy only?
-2. **A shorter wait per request:** may a caller ask for less than `retry_s` in one request (which would put the wait
-   in the call's identity)?
+None open.
 
 ## Gaps found in the code
 

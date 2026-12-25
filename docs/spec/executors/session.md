@@ -4,7 +4,7 @@
 contract). **[now]** is the code at `entelia-sel` `2534320` (state formats: `std.sessions` 4, `std.session` 6);
 **[new]** is proposed. Code references are to `packages/session/src/entelia_session/` unless another path is given.
 Formal reference: `entelia-formal/spec/sel.md`, "Session and the User executor". Nothing here changes Formal or the
-Engine. Revised 26 December with the owner's decisions (`open-questions.md`, top).
+Engine. Revised 26 and 27 December with the owner's decisions (`open-questions.md`, top).
 
 Two executors, one file, because one makes the other:
 
@@ -116,12 +116,28 @@ createSession { op: "createSession", session: str /^[a-z0-9]{8,32}$/, assertion:
 | not recorded (`refused` count + 1) | assertion invalid or not for `sessions`, `session` malformed, already used, or the claims name another session; or `SP`'s record is at its bound (`provider.py:149-152`) | nothing was asked of any service |
 | `denied` | the principal is not one path segment, or `Allow(u, createSession)` fails (`provider.py:155-157`) | nothing was asked of any service |
 | `asking` | admitted; `allowed` is fixed now: the services with `Allow(u, use:<name>)` (`provider.py:158`) | the session will become `created` or `failed` |
-| `created` | every end came and every bind was answered `ok` | `R` and `U` exist; `U` will expose `session.<id>` |
+| `created` | every end came and every bind was answered `ok` | `R` and `U` exist; `U` will expose the record's `alias` ([now] `session.<id>`; [new] `session.<id>-<n>`, below) |
 | `failed` | a service's answer was not `ok` with an owned end (`provider.py:168-171`) | no `R` or `U` was made. `left` names the services whose ends had come. **[now]** those ends stay with `SP`, unused. **[new]** they are given back (Part II §3.1) |
 
 - **Repeat:** the same `session` again is counted as refused and changes nothing; the first stays. The gateway makes a
   new random id for each `POST`, so a lost HTTP answer means one session may exist that the client never heard of; it
   is listed by `GET /v1/sessions`.
+- **No session id is ever used twice, and no repeat makes a second session** [new, decision E3 of 27 December],
+  without `SP` keeping every past id:
+  - **Aliases from a counter.** `SP` numbers each session it admits from a committed counter `n` that only grows,
+    and the session's alias is `session.<session>-<n>` (base 36), kept in the record (`alias`). An `n` never recurs,
+    so no alias `SP` makes was ever bound before, whatever records have left `SP`'s list. `SP` does not rely on the
+    Engine for this: the Engine's alias `bind()` binds an alias "whatever it named before" (entelia #61,
+    `crates/entelia-engine/src/external/exposures.rs:17-36`), so a second bind of an old alias would re-point it, and
+    the Engine gives no such guarantee. The gateway reads the alias from the record before it uses the session
+    (`user-api.md` follows this).
+  - **Repeats after a record has left.** While a record is kept, a repeat of its `session` is refused as above. A
+    record leaves only by the lifetime policy (§5); `SP` then keeps one number for all that have left, `retired_exp`,
+    the latest expiry of their assertions, and refuses (counted) every `createSession` whose assertion expires at or
+    before it. A repeat carries its original's assertion, so it is refused; a new request carries a new assertion. A
+    new request whose assertion happens to expire no later than `retired_exp` (assertion lifetimes differ) is
+    refused the same way, and the gateway asks again with a new assertion and id. [new] `verify_assertion` gives
+    `SP` the assertion's `exp` (today it strips it, `std/src/entelia_std/authz.py:63-64`).
 - **Effect class:** `SP` calls no outside system. Its calls go to services, as ordinary keyed calls.
 - **Only the external input.** A session request as a channel request through `ρ` (Formal sel.md "Entry") is not
   offered now; it may be added later with the same record.
@@ -139,7 +155,9 @@ input means. A configuration that `services_error` rejects is not a valid initia
 | `provisioned` | `name, grant, call, bind?, end?` | an `R` entry: the handover end the provider answers. `bind {grant, call, field, op?}`: a second end obtained and sent through the handover end. `end`: the call `U` sends it at the session's end |
 | `session` | `name, type, init?` | a new executor of `type` with `parent = U`, made in the creation commit; an `R` entry to it |
 
-`target` is `{type, init?, session_fields?, overrides?}` (section 3.4). `{principal}` is filled in everywhere in it.
+`target` is `{type, init?, session_fields?, overrides?, admin?}` (section 3.4). `{principal}` is filled in everywhere
+in it. **[new]** `admin: <grant name>` names the managing party that receives each target's separate `admin` end
+(section 3.4, "Administration"); `SP` gives `U` a duplicate of that grant at creation, like a closer's end.
 
 ### 3.2 User Session: what a request is
 
@@ -233,12 +251,13 @@ This is the whole contract between `U` and a target. A developer writing a targe
 | Field | Type | Always | Meaning |
 |---|---|---|---|
 | `env` | `{endpoint: end}` | if `U` has `r` | a new, non-admin end to the session's registry `R` |
-| `tools` | `{name: end}` | yes | one `derive`d end per scoped service whose `derive` was answered `ok` |
+| `tools` | `{name: end}` | yes | one `derive`d end per scoped service whose `derive` was answered `ok`; **[new]** and `interaction`, the ask end of the conversation's own Interaction (below) |
 | the target's `init` | as configured | yes | from the definition, `{principal}` filled in, overlaid by the user's settings (only `overrides` fields) |
 | `home` | str | if named in `session_fields` and `init.home` is a str | `<init.home>/conversations/<session>/<C>` |
 | `descs` | object | if named | the scoped services' descriptions |
 | `once` | bool | if named | `true` for a `task` |
 | `stream` | object | if named | the gateway stream reference for this conversation (not a secret) |
+| `admin` | `"separate"` | **[new]** if `target.admin` is configured and the descriptor takes it | the target makes a separate `admin` end and sends it in `admin_end` (below, "Administration") |
 
 `U` checks this against the target type's descriptor before spawning; if it does not fit, nothing is spawned, the
 derived ends are given back, and the request is `bad_target` (`user.py:801-806`). [new] Every service whose plain
@@ -267,7 +286,11 @@ each once, with the standard `reply`.
 
 - **[now]** `building-on-sel.md` asks a target to answer `stop`, `close` and `refresh` with `ok {}` if they mean nothing
   to it. **[new]** a target may answer `refused(unknown_op)` to every optional operation; `U` records that as the
-  result, unchanged. Clients learn what a target supports this way; there is no `describe` (open question 1).
+  result, unchanged. Clients learn what a target supports this way; there is no `describe`. **[new, decision D of
+  27 December]** a target's package manifest may list its optional operations (`session-target/v1` operations); that
+  list is reference information only, for a client deciding what to show. The runtime contract decides: an operation
+  the manifest lists may still be answered `unknown_op`, and `U` relays every operation of section 3.3 whatever the
+  manifest says.
 - **Progress [new]:** a target that takes `inspect` answers from its committed state, without waiting for the current
   turn (it is not queued behind `message`):
 
@@ -305,6 +328,22 @@ each once, with the standard `reply`.
   target that stays keeps the session from ending.
 - **Prompts [now]:** the target may ask the user through the session's Interaction service (found in `env`); it does
   not talk to `U` for that.
+- **Interaction per conversation [new, decision E2 of 27 December].** A question withdrawn after it was shown stays
+  in its Interaction until that service ends (`interaction.md` §5). So `U` makes one Interaction (`std.ui`,
+  `parent = U`) per conversation, in the commit that spawns the target, and passes its ask end as `tools.interaction`
+  (the Agent's `interaction` binding). `U` stops it (`Stop` on its parent end) once the target has given its ends
+  back, and the conversation's withdrawn questions end with it. A session-wide `ui` in `R` stays possible by
+  configuration, a deliberate choice whose withdrawn questions live for the session. [now] one `ui` per session, a
+  `session` service (`provider.py:18,228`).
+- **Administration [new, decision C2 of 27 December].** User session rights and system administration are never
+  mixed: `U`'s end to a target never carries the right to change its system instructions. When `target.admin` names
+  a managing party and the target's descriptor takes `admin`, `U` adds `admin: "separate"` to the target's `init`.
+  The target then sends `admin_end {end}` on the spawn channel (the standard Agent does, `agent.md` I.2.1); in the
+  commit that reads it, `U` transfers that end, unused, to the managing party in a `managed {session, conversation,
+  principal, end}` notice, and keeps nothing of it. The managing party calls `instruct` through it and gives it back
+  to the target when done or when the target ends. Without `target.admin`, `U` does not ask for one, and the target's
+  system instructions are those of its `init`. An `admin_end` from a target `U` did not ask is a stray, and its end
+  is given back to the target over itself. `U` never calls `instruct` and has no user operation that reaches it.
 
 ## 4. Capabilities
 
@@ -335,9 +374,10 @@ each once, with the standard `reply`.
   - `SP`: an `asking` record stays until it is decided. A `denied` or `failed` record (with nothing left to give back)
     stays among the newest `keep_finished` (default 256). A `created` record stays among its principal's newest
     `keep_created` (default 64); an older one leaves `SP`'s list, and the session itself is unaffected (still at its
-    alias). A retired id must never make a second session; whether the Engine's alias `session.<id>`, which stays
-    bound (§7), already refuses it is to be verified (open question 3). [now] `SP` keeps every record forever, up
-    to half a commit's payload (`provider.py:149-152`; about 55,000 sessions), then refuses every new session.
+    alias). A retired id never makes a second session: aliases come from the counter `n` and repeats are refused by
+    `retired_exp` (§3.1); `SP`'s state keeps two numbers for every record that has left, not the ids. [now] `SP`
+    keeps every record forever, up to half a commit's payload (`provider.py:149-152`; about 55,000 sessions), then
+    refuses every new session.
   - `U`: an entry until released [now]; a settled prompt while a response names it and among the last 64 [now]; an
     unsettled effect until settled [now]; [new] a `closed` conversation once no entry or effect names it; a `conflicts`
     mark with its entry; a revoked delegation at once; at most 32 delegations. `U` ends with the session.
@@ -372,7 +412,8 @@ each once, with the standard `reply`.
 - **Answers carry no ends to clients:** `U`'s results go to committed data only. Resolver ends from a target stay
   with `U` and are hidden from the client view.
 - **Closing [now]:** at the end `U` stops `R` (`Leave`, `Stop`), then its children (`Stop`), gives every end back and
-  terminates (`user.py:609-648`). Its alias stays bound in the Engine.
+  terminates (`user.py:609-648`). Its alias stays bound in the Engine; no later session gets it, because `SP` never
+  makes the same alias twice (§3.1), not because the Engine would refuse it.
 
 ## 8. Use with no Agent
 
@@ -424,8 +465,10 @@ c.release("t1")
 - **Initial:** the four configured fields; everything else empty.
 - **Rest:** `making` empty and no call outstanding. **Termination:** none; `SP` lives with the system.
 - **[new] format 5:** `Making.returning: list[Endpoint]` (ends of a failed session being given back),
-  `Session.why: str | None` (the failing service and its refusal), `Session.n: int` (creation order, for retirement),
-  and `limits: {session_limits, keep_finished, keep_created}` fixed at creation.
+  `Session.why: str | None` (the failing service and its refusal), `Session.n: int` (creation order, for retirement
+  and the alias), `Session.alias: str` (`session.<session>-<n>`), `Session.exp: int` (its assertion's expiry),
+  `next_n: int` (only grows), `retired_exp: int` (only grows: the latest `exp` among records that have left), and
+  `limits: {session_limits, keep_finished, keep_created}` fixed at creation.
 
 ### 1.2 `SessionState` (format 6 [now], `state.py:117-143`)
 
@@ -463,7 +506,10 @@ answer, conversation, ends, settings`. Once dispatched, long texts are replaced 
   - `ops` of the control lane gain `steer`, `inspect`; `DELEGABLE` gains `steer`, `configure`, `inspect`;
   - `limits` (copied from `SP` at creation; read instead of the Worker's `session_limits`);
   - `Conversation.stopping: bool` (sent `Stop` during `end`); closed conversations removed once nothing names them;
-  - `revoke` taken like `delegate`.
+  - `revoke` taken like `delegate`;
+  - `Conversation.ui: Endpoint | None` (the conversation's own Interaction, its parent end held by `U`), stopped and
+    cleared once the target's end has come back;
+  - `admin_to: Endpoint | None` (the managing party's end, from `target.admin`), and `Conversation.admin_asked: bool`.
 
 ## 2. Handlers
 
@@ -471,7 +517,7 @@ answer, conversation, ends, settings`. Once dispatched, long texts are replaced 
 
 | Message | Accept | Refuse | Defer |
 |---|---|---|---|
-| external input (`take_input`, `provider.py:144-159`) | `createSession` with a verified assertion for `sessions`, a new well-formed `session` equal to the claims', room in the record: `asking` with `allowed`, or `denied` | anything else: `refused += 1` | never |
+| external input (`take_input`, `provider.py:144-159`) | `createSession` with a verified assertion for `sessions`, a new well-formed `session` equal to the claims', room in the record, [new] the assertion's `exp > retired_exp`: `asking` with `allowed`, `n = next_n`, `next_n += 1`, `alias` set; or `denied` | anything else: `refused += 1` | never |
 | `reply` to a call of ours (`answered`, `provider.py:161-176`) | `END`: the end is stored in `making[sid].ends`; `BIND_END`: in `to_bind`; `BIND`: the name in `bound` | not `ok`, or an `END`/`BIND_END` answer whose end is not owned: the session `failed`, `left = sorted(ends)`, `making[sid]` removed | never |
 | a reply for a session already failed | settles the call only | — | — |
 | `call` | — | `unknown_op` (`OPS` empty) | when full (`keyed.py:160-162`) |
@@ -486,6 +532,7 @@ answer, conversation, ends, settings`. Once dispatched, long texts are replaced 
 | `NotAdmitted` (`user.py:453-461`) | the dispatched response `done` with `refused(why)`; the prompt free for another | as above | — |
 | `Respond` on our own ι returned (`user.py:463-468`) | read (nothing resolved) | — | while its prompt is still held |
 | `reply` (`answered`, `user.py:486-508`) | by purpose: `DERIVE`, `SETTINGS`, `TASK`/`CONVERSATION`/`FILE`, `CLOSE`, `CLOSER`, `CHECK`, `RECORD`, `UNTOLD` | a reply to no call: `strays` | — |
+| **[new]** `admin_end {end}` on a spawn channel | the conversation has `admin_asked` and `admin_to` is held: in the same commit the end is transferred to `admin_to` in `managed {session, conversation, principal, end}`; `admin_asked` cleared | otherwise: `strays`, the end given back to the target over itself | — |
 | `call` | — | `unknown_op` | when full |
 
 `take` (`user.py:330-349`) decides each request's own answer or keeps what it asks. **[new]** `steer`, `configure`,
@@ -506,8 +553,8 @@ For each `sid` in `making`, in key order:
 | create | nothing to wait for | spawns `session` executors, `R`, `U`; transfers (`create`, `provider.py:210-243`) | **one** commit | `created`; `making[sid]` gone; `SP` holds none of the session's ends |
 
 **[new] retire.** After a decision, when finished records exceed `keep_finished`, or a principal's `created`
-records exceed `keep_created`, the oldest (by `n`) leave `sessions` in the same commit. A failed record leaves only
-once `returning` is empty.
+records exceed `keep_created`, the oldest (by `n`) leave `sessions` in the same commit, and `retired_exp` becomes the
+largest of itself and their `exp`. A failed record leaves only once `returning` is empty.
 
 **[new] return on failure.** When a session fails, the ends it had (`ends`, `to_bind`) go to `returning`. The next
 `serve` sends the configured `end` call through each provisioned handover end that has one (as `U`'s closer would),
@@ -542,6 +589,11 @@ record keeps `left` and `why`. Today those ends stay with `SP` for ever, and a p
 | `settle_effects` (`:849-871`) | an accepted `resolve` whose effect `U` owns; decided effects not yet recorded; untold targets | `check_effect`; `record_resolution`; `unresolved` | one per call | |
 
 **[new] steps:**
+- `make_agent` also spawns the conversation's own Interaction (`parent = U`), keeps its parent end in
+  `Conversation.ui` and gives the target a duplicate as `tools.interaction`; with `admin_to` held and the descriptor
+  taking `admin`, it adds `admin: "separate"` to `init` and sets `admin_asked`. All in the spawn commit.
+- when a target's end has come back, `U` sends `Stop` to that conversation's Interaction; the Interaction's end
+  coming back clears `Conversation.ui`. A conversation is removed only after both.
 - `make_agent` for a `task` also records `conversations[C] = Conversation(end, once=True)`; the `TASK` answer marks it
   `closed`. `end` does not send `close` to a `once` conversation; it waits for it, as today, and the user may `stop` it.
 - `relay` takes `steer`, `configure`, `inspect` like `message`. `configure` carries the checked `settings`.
@@ -567,6 +619,8 @@ What each of `U`'s ends carries:
 | `closers[name].end` | a duplicate of a provisioned service's handover end, used once, for its configured end call |
 | `prompts[i].iota` | one channel per question, from the Interaction service |
 | `conversations[c].end`, `spawned` | the spawn channel to each target `U` made |
+| `conversations[c].ui` [new] | the parent end of the conversation's own Interaction; duplicates go to the target as `tools.interaction` |
+| `admin_to` [new] | the managing party's end; only `managed` notices are sent on it, each transferring a target's `admin` end |
 | `effects[i].end` | resolvers an ended target handed over |
 
 | Field | Obtained | Lent | Given back / closed |
@@ -580,6 +634,9 @@ What each of `U`'s ends carries:
 | `U.closers[*].end` | creation | — | used for the end call; given back at `ended` |
 | `U.prompts[*].iota` | `Prompt` | — | closed, or our end given back through it, when dropped |
 | `U.conversations[*].end`, `spawned` | spawn | — | the target returns its end; `U` closes the channel |
+| `U.conversations[*].ui` [new] | spawn | a duplicate to the target | `Stop` once the target has ended; closed when the Interaction gives its end back |
+| `U.admin_to` [new] | creation (a duplicate of `SP`'s grant) | each target's `admin` end passes through, never kept | at `ended` |
+| target `admin` ends [new] | `admin_end` notices | to the managing party at once | — (never held past the reading commit) |
 | `U.effects[*].end` | a target's answer | — | when the Tool gives its end back (all settled) |
 
 ## 5. Backend contract
@@ -659,6 +716,10 @@ that same commit.
 | 19 | no revocation of a delegation | `revoke`, before production |
 | 20 | no `Stop` to a target; a target that stays blocks `end` | `Stop` after `close`; a second `end` leaves it |
 | 21 | no target without `r` (`user.py:777-778`) | `r` optional; targets without `env` |
+| 22 | alias `session.<id>`; a retired id is guarded only by keeping every record (`provider.py:149-152`, `:237`) | alias `session.<id>-<n>` from a counter; repeats refused by `retired_exp` |
+| 23 | one Interaction per session (`provider.py:18,228`); withdrawn questions live for the session | one per conversation, stopped after its target ends |
+| 24 | no way to change a session Agent's system instructions | the target's separate `admin` end passed to the managing party (`target.admin`) |
+| 25 | a target's optional operations: none declared | the manifest may list them, as reference only |
 
 Documents that disagree with the code [now], to fix with this change:
 - `master-plan.md` C.4.11 and `programs.md` §7.2 give request stages `accepted → deriving → ready → dispatched → done`;
@@ -688,6 +749,13 @@ Contract tests (each handler's guard and postcondition, each transition's commit
 - `revoke` stops `to`'s next request; one already accepted is answered.
 - A target that answers `close` and stays: `Stop` is sent; a second `end` leaves it and the session ends.
 - A withdrawal at the managed Provider reaches a session's `agents` Provider and is acknowledged only after it.
+- Ids and repeats: after 10,000 sessions with records retired, a repeated `createSession` of a retired id (same
+  assertion) is refused; no two sessions ever get the same alias, even when a new request reuses a retired id; `SP`'s
+  state holds no retired id.
+- A conversation's Interaction is stopped after its target ends; a question withdrawn in it leaves with it.
+- With `target.admin`, the target's `admin_end` reaches the managing party in the reading commit and `U` keeps
+  nothing; `U`'s end to the target is refused `instruct`; without `target.admin`, no `admin_end` is asked for, and an
+  unasked one is a stray given back.
 
 Isolation tests (README §8 Part II §9; master plan Part 0):
 - **From Part I alone:** a new target type written only from section 3.4 (`task`, `close`, everything else
@@ -711,11 +779,11 @@ Settled on 26 December and now contract text: `Stop` to a target (§3.4), `U` wi
 limits (§5), `configure` per conversation (§3.3), `createSession` as external input only for now (§3.1), `revoke`
 before production (§2.2), a session's Providers under the managed tree and how they end (§1), the lifetime policy (§5).
 
-1. **Discovering a target's operations.** `unknown_op` is enough for one request. Should the target's package
-   declare its optional operations (`session-target/v1` operations in its manifest) so a client can hide what will be
-   refused?
-2. **A retired session id.** Does the Engine refuse a second executor with the alias `session.<id>`? If not, `SP`
-   needs another guard than keeping every id (for example ids that embed `n`).
+Settled on 27 December and now contract text: D (a manifest's optional operations are reference only, §3.4), E3
+(aliases from a counter and `retired_exp`, §3.1; no Engine guarantee is relied on), E2 (an Interaction per
+conversation, §3.4), C2 (the target's separate `admin` end to the managing party, §3.4 "Administration").
+
+None left.
 
 ## Gaps found in the code
 

@@ -26,7 +26,7 @@ Paths in references: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is
   - It does not undo a command's file changes when the command fails.
   - It does not know Agents, prompts, Skills or conversations. It knows no other caller's commands.
   - It is not a scheduler: it never starts a command by itself, and never repeats one.
-  - It does not count runtimes per user; the creating Provider's policy or the backend does (§5).
+  - It does not count runtimes per user; the backend does (§5.3, decided 27 December).
 
 ## 2. Ends and authority
 
@@ -98,12 +98,16 @@ effects, ops, offer}`
 **`bind {ws: endpoint}`** (the Workspace end transferred with the call) → `{}` [now, `sb/__init__.py:226-232`]
 
 - [now] the first `bind` through any end holds; later ones are `not_bindable`.
-- [new] management end only; not in a standalone Sandbox (`standalone`). The Sandbox asks the Workspace for an
+- [new] **management end only, and once** (decided 27 December): an execution end or any other end is refused
+  (`not_permitted`, `no_scope`), and once `ws` is set, by `bind` or at creation, every later `bind` is
+  `not_bindable`. Not in a standalone Sandbox (`standalone`). The Sandbox asks the Workspace for an
   attachment at once ([`attachment.md`](attachment.md) §3) to check mode and kind; on refusal it gives the
   Workspace end back over the caller's end and answers `refused(not_attachable {why})`.
 - Refusals: `not_bindable` (already bound, or the end not transferred), `standalone`, `not_attachable`, `no_scope`,
   `not_permitted`.
-- A Sandbox may also be created already bound (`ws` in its initial state) [now, `INIT`, `sb/__init__.py:109`].
+- A Sandbox may also be created already bound (`ws` in its initial state) [now, `INIT`, `sb/__init__.py:109`]; that
+  creation counts as its one binding. Either way the Workspace end arrives by transfer after the handover (Formal),
+  and a Sandbox is never rebound (§5.1).
 
 **`run {argv: [str], cwd?: str, timeout_s?: number, env?: {str: str}}`** → `RunResult`
 
@@ -122,7 +126,8 @@ effects, ops, offer}`
   refused the attachment) [now, `sb/__init__.py:157`], `not_attachable {why}` (the attachment cannot be used: size,
   kind, storage away) [now, `:276-277`], `out_of_scope` (`cwd` outside the prefix) [now, `:256-258`], `limit {name,
   max}` [new], `runtime_unknown` (the runtime's existence cannot be told, §5.2) [new], `runtime_lost {generation}`
-  (standalone only, §5.2) [new].
+  (standalone only, §5.2: the runtime is gone and is never re-created by the Sandbox) [new], `unsupported_policy
+  {name}` (§5.4) [new].
 - `uncertain {call_id}`: the Worker was lost once the command may have started [now]; the write-back failed or could not finish [now,
   `sb/__init__.py:278-279`]; the runtime stopped answering during the command and the backend cannot prove the
   command ended [new; now `ok` with `exit: -1`, `sb/runtimes.py:414`].
@@ -149,14 +154,17 @@ effects, ops, offer}`
 - Repeat: **yes, on two conditions** to be shown by the tests of Part II §9 before `describe.effects` lists it:
   every write-back file change is conditional on the version pulled before the command ([`attachment.md`](attachment.md)
   §6), and the copy's manifest is saved only after the whole write-back [now, `sb/attachment.py:429`]. A repeated poll
-  then finishes what the first left; a late write of the first poll fails its condition. **Fenced:** once a later
-  poll has finished the write-back, every file the first could still write is at another version; where versions do
-  not return, its entry closes as `superseded {by}`. On S3 (versions can return) it stays until decided.
+  then finishes what the first left; a late write of the first poll fails its condition. **Fenced** only where the
+  storage's versions never recur: once a later poll has finished the write-back, every file the first could still
+  write is at another version. Neither `filesystem/v1` nor `s3/v1` gives that (their versions can recur,
+  [`attachment.md`](attachment.md) §4), so on both the first poll's entry stays until decided from evidence
+  (README §5).
 
 **`cancel {run: RunId}`** → `{cancelled: bool}` [now, `sb/__init__.py:266-267`]
 
 - `true` if it was running and is stopped now; a cancelled run may have had effects: poll it for what it left.
-- Refusals: `unknown_run` [new]. Repeat: yes. Fenced once the run has ended (a lost cancel can stop nothing more).
+- Refusals: `unknown_run` [new]. Repeat: yes. Fenced once the run has ended and the backend proves it
+  (`proves_ended`; a lost cancel can stop nothing more).
 
 **`status {}`** → `{mode, runtime: {status, generation, backend_id?}, commands: [{run, status}]}`
 
@@ -184,9 +192,19 @@ effects, ops, offer}`
 
 **`check_effect`, `record_resolution`, `resolver`** [now, `std/tool.py`]: settling an `uncertain` command (README §5).
 `reconcile` and `unsettled` [new, [`tool.md`](tool.md)]: `check_effect` reports a fence (`fenced`) for a `cancel` of
-an ended run, a `dispose` of a `DISPOSED` runtime and a `poll` whose write-back a later poll finished (versions not
-returning), so `superseded {by}` may close it; nothing is `happened` or `not_happened` from a later call's success.
-`describe`, `status`, `bind` and `narrow` are `effect_free` (closed with `no_effect`). A command's own outcome is never reconciled by the Sandbox.
+a run the backend proves ended, a `dispose` of a `DISPOSED` runtime and a `poll` whose write-back a later poll
+finished (only on a storage whose versions never recur); nothing is `happened` or `not_happened` from a later call's
+success. `describe`, `status`, `bind` and `narrow` are `effect_free` (closed with `no_effect`). A command's own
+outcome is never reconciled by the Sandbox.
+
+**Superseding (README §5, decided 27 December).** A lost call closes as `superseded {by}` only when all hold: it is
+fenced; the later call came through the **same end** and names the same run (for `poll`, `cancel`) or the same
+runtime (`suspend`, `dispose`); the later answer shows the requested effect achieved; and this specification says
+superseding is safe for the operation. It says so only for: `poll`, when the later poll answers the run ended with its
+write-back finished (`changes.complete` true, or every file written or a recorded conflict); `cancel`, when the later
+answer is `ok` (`cancelled` true or false: either way the run no longer runs); `suspend`, when the later answer is
+`dormant`; `dispose`, when the later answer is `disposed: true`. **Never** for `run` or `start`: a later command is
+another command.
 
 ### 3.3 Summary
 
@@ -195,8 +213,8 @@ returning), so `superseded {by}` may close it; nothing is `happened` or `not_hap
 | `describe`, `status` | any | none | yes | — |
 | `bind`, `narrow` | management | none (state) | yes | — |
 | `run`, `start` | execution | a command | **no** | never by the Sandbox |
-| `poll` | execution (own runs) or management | the first write-back of an ended run | yes, once tested (§3.2) | a later poll finished the write-back (`version`) |
-| `cancel` | as `poll` | stops a run | yes | the run has ended (`process_gone`) |
+| `poll` | execution (own runs) or management | the first write-back of an ended run | yes, once tested (§3.2) | a later poll finished the write-back (`version`), only where versions never recur: not on `filesystem/v1` or `s3/v1` |
+| `cancel` | as `poll` | stops a run | yes | the run has ended, proven by the backend (`process_gone`) |
 | `suspend` | management | stops processes | yes (backend exclusion) | where `effect_deadline_ms` is declared (`deadline`) |
 | `dispose` | management | removes the runtime | yes | the runtime is `DISPOSED` (`process_gone`) |
 
@@ -216,7 +234,9 @@ returning), so `superseded {by}` may close it; nothing is `happened` or `not_hap
 | network | the host's | none | none [now, `sb/runtimes.py:358`] | by its policy |
 | limits it can enforce | command time, output | command time, output, processes (namespace) | memory, processes, command time, output [now 512 MB, 128] | per its API |
 
-A caller states the isolation it needs (`policy.isolation`); a backend that cannot give it refuses at setup (§5.4).
+A caller states the isolation it needs (`policy.isolation`); a driver that cannot give it is refused at setup
+(§5.4). `isolation` names only what the backend enforces physically; limits kept by the Sandbox Worker's own code
+are named apart (§5.7).
 
 ## 5. Guarantees and limits
 
@@ -266,8 +286,11 @@ any --dispose--> DISPOSING --confirmed--> DISPOSED
 - **A lost attached runtime** is rebuilt from the Workspace and reported `found: recreated`, `generation + 1`
   [now as `lost` count, `sb/__init__.py:234-243`]. What it held besides the Workspace's files (installed packages,
   temporary files, unwritten changes of a lost command) is gone.
-- **A lost standalone runtime is reported `lost`:** the command that finds it is refused `runtime_lost`; its files
-  are not invented again. The next command creates a new, empty runtime at `generation + 1` [new].
+- **A lost standalone runtime is reported `runtime_lost` and never re-created by the Sandbox** (decided 27
+  December): the command that finds it, and every later `run` or `start`, is refused `runtime_lost {generation}`; its
+  files are not invented again and no new empty runtime is made in their place. The runtime stays `LOST`. Its owner
+  decides: `dispose` through the management end, then a new Sandbox (from its Provider, §5.1) if it still wants
+  one [new].
 - **The next command checks that it reached the same runtime,** by backend ID and `generation`. If not, the `LOST`
   rule applies.
 
@@ -287,8 +310,9 @@ any --dispose--> DISPOSING --confirmed--> DISPOSED
   on `suspend` or `dispose`.
 - **`suspend` is served by the Sandbox in order** with its other calls, so it cannot overlap a `run` of the same
   Sandbox. A sweep runs outside that order, which is why the rule is needed.
-- **The number of runtimes per user** cannot be kept by one Sandbox's state. The Provider's policy or the backend
-  enforces it.
+- **The number of runtimes per user** cannot be kept by one Sandbox's state. **The backend limits it** (decided 27
+  December, [`provider.md`](provider.md) §5); a Provider counts nothing per user. A creation the backend refuses for
+  that reason is a `Rejected` (README §3): the command is refused `limit {name: "runtimes"}` and nothing ran.
 
 ### 5.4 Policy and limits [new]
 
@@ -311,9 +335,16 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 - **Committed, not per Worker (F1):** every field above, and the backend chosen for the driver, are in the state at
   creation; no Worker reads a limit from its own configuration [new; now `command_s`, `background_s`, `copy_bytes`
   are per Worker].
-- **A limit a backend cannot enforce is refused at setup, not ignored:** the first activation compares the policy
-  with the backend's `describe` and commits `setup`; if a limit cannot be enforced, every later operation but
-  `describe`, `status` and `dispose` is refused `unsupported_policy {name}`.
+- **A limit a backend cannot enforce is refused at setup, not ignored. Two cases, kept apart** (decided 27
+  December):
+  - **This Worker is unfit (`NotHere`).** A Worker whose own backend for the committed `driver` cannot enforce the
+    policy takes no step and commits nothing (`NotHere`, as for a Worker that cannot reach the backend [now, `reachable`, `std/tool.py:112-114`]);
+    another Worker whose backend can will serve the Sandbox. Nothing is refused, and calls wait meanwhile.
+  - **The guarantee is known impossible (`unsupported_policy`).** When the committed `driver`'s published abilities
+    (Part II §5, `describe()`, the same for every Worker that hosts that driver) say a limit cannot be enforced,
+    for instance `isolation: container` on `process`, or `r` with `direct` on `process`, the first activation
+    commits `setup = <name>`, and every later operation but `describe`, `status` and `dispose` is refused
+    `unsupported_policy {name}`. No Worker's own configuration can cause this answer.
 - A request beyond a limit (`timeout_s`, `env` size) is refused `limit {name, max}`.
 
 ### 5.5 Subagents and sharing
@@ -341,9 +372,12 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 - **What the backend enforces:** the runtime's isolation (`describe.isolation`), and for `direct` the mount (read-only
   for `r`). `process` enforces nothing: its commands run as the Worker's user and see the host; `r` holds only because
   nothing is written back.
-- **What the Sandbox's own Worker code keeps:** in `copy`, the Worker reaches the storage with its own configuration
-  ([`attachment.md`](attachment.md) §5), so the scope, the excluded paths and the conditional write-back are kept by
-  trusted Sandbox Workers, not by the storage; the output cap; and on `process`, the command time.
+- **What the Sandbox's own Worker code keeps (trusted-Worker limits, not isolation):** in `copy`, the Worker reaches
+  the storage with its own configuration ([`attachment.md`](attachment.md) §5), so the scope, the excluded paths and
+  the conditional write-back are kept by trusted Sandbox Workers, not by the storage; the output cap; and on
+  `process`, the command time. These limits are allowed (decided 27 December, C4) and are always named as trusted-
+  Worker limits (`describe`: the attachment's `enforced: holder`), never reported in `isolation`. Runtime isolation
+  limits what a **command** reaches; it does not limit what the Sandbox's Worker itself reaches.
 
 ### 5.8 Other guarantees and bounds
 
@@ -366,10 +400,11 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 | `ok` with `changes.conflicts` | a file changed on both sides; the Workspace kept its version, the runtime has the command's | read both, decide |
 | `ok` with `runtime.found: recreated` | the old runtime was lost; installed packages and temporary files are gone | install again if needed |
 | `refused(...)` | the command did not run | correct the request; `attach_failed`, `not_attachable`: check the Workspace end |
-| `refused(runtime_lost)` | standalone: the runtime and its files are gone | run again: a new, empty runtime |
+| `refused(runtime_lost)` | standalone: the runtime and its files are gone; the Sandbox makes no new one | the owner disposes of this Sandbox and gets a new one; a holder of only an execution end tells its owner |
+| `refused(unsupported_policy {name})` | the committed driver can never enforce that limit | the creator makes a Sandbox with another driver or policy |
 | `refused(runtime_unknown)` | the runtime's state cannot be told now | try later; the owner may `dispose` |
 | `uncertain {call_id}` after `run`/`start` | the command may have run, and may have changed files | do not run it again blindly: read the files it would change, or poll; then settle the `call_id` (README §5) |
-| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again under a new key. The later `ok` does not settle the first call: `check_effect` closes it as `superseded {by}` once fenced (§3.3); otherwise it stays, listed by `unsettled`, until decided from evidence (README §5) |
+| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again through the same end under a new key. The later `ok` does not settle the first call: it closes as `superseded {by}` only under all the conditions of §3.2 (*Superseding*); otherwise it stays, listed by `unsettled`, until decided from evidence (README §5) |
 | `poll → lost` | the background run's host restarted; effects unknown | inspect the files; start again if wanted |
 
 **Files after any `rw` command:** the caller marks files it read before as stale, unless `changes.complete` lists
@@ -457,7 +492,9 @@ LOST | UNCERTAIN | DISPOSING | DISPOSED`, `generation: int`, `backend_id: str | 
 **One control state, `serve`** [now, `sb/__init__.py:161-174`]:
 
 1. if `ended`: terminate when no end is left [now];
-2. [new] if `setup == "unchecked"`: compare `policy` with the backend's `describe`; commit `setup`;
+2. [new] if `setup == "unchecked"`: compare `policy` with the committed driver's published abilities; commit
+   `setup` (`ok`, or the name of a limit the driver can never enforce); a Worker whose own backend cannot enforce
+   the policy raises `NotHere` here and commits nothing (Part I §5.4);
 3. send `attach` for each attaching job not yet asked [now, `:176-179`];
 4. the shared Tool loop: recover open intents (`uncertain`), serve each call (§3 table), one commit each [now];
 5. send `attach` for calls read with the `bind` they needed [now, `:170`];
@@ -483,10 +520,10 @@ LOST | UNCERTAIN | DISPOSING | DISPOSED`, `generation: int`, `backend_id: str | 
 | `UNALLOCATED` | first command's intent | `PROVISIONING` |
 | `PROVISIONING` | `ensure` → created, `backend_id` | `READY` |
 | `PROVISIONING`, `UNCERTAIN` | `lookup` → found | `READY` |
-| `PROVISIONING`, `UNCERTAIN` | `lookup` → absent (definite) | create: `READY` (attached), or `LOST` then refused (standalone) |
+| `PROVISIONING`, `UNCERTAIN` | `lookup` → absent (definite) | create: `READY` (attached, or standalone whose runtime was never `READY`), or `LOST` then refused (standalone that had a runtime) |
 | `PROVISIONING`, `UNCERTAIN` | `lookup` → `Unknown` | `UNCERTAIN`; the command refused `runtime_unknown` |
 | `READY`, `DORMANT` | `ensure` found it gone | attached: `READY`, `generation + 1`, `found: recreated`; standalone: `LOST`, command refused `runtime_lost` |
-| `LOST` (standalone) | next command | `READY`, `generation + 1`, `found: created` |
+| `LOST` (standalone) | any later `run` or `start` | stays `LOST`; refused `runtime_lost {generation}`; never re-created |
 | `READY` | `suspend` confirmed, or a command finds it stopped by the backend | `DORMANT` |
 | `DORMANT` | `ensure` resumed it | `READY`, `found: resumed` |
 | any | `dispose` intent | `DISPOSING` |
@@ -520,7 +557,7 @@ is idempotent by the runtime ID [now, `sb/runtimes.py:1-13`].
 
 | Operation | Must guarantee |
 |---|---|
-| `describe() → {isolation, connections, modes, proves_ended, background, suspend, reclaim, network, enforces: [limit]}` | the truth; a limit not listed is not enforced |
+| `describe() → {isolation, connections, modes, proves_ended, background, suspend, reclaim, network, enforces: [limit]}` | the truth; a limit not listed is not enforced. The driver's published abilities (what decides `unsupported_policy`) are the same on every Worker; a Worker whose installation gives less is unfit and raises `NotHere` |
 | `lookup(creation_id) → backend_id \| None` | `None` only when it is sure none exists; otherwise `Unknown` |
 | `ensure(creation_id, generation, attachment \| None, policy) → {backend_id, found}` | create-if-absent by `creation_id`; never two runtimes for one ID; resumes a dormant one |
 | `exec(backend_id, generation, argv, cwd, env, timeout_s, attachment) → {exit, timed_out, stdout, stderr, changes}` | the command runs at most once per call; `changes` per [`attachment.md`](attachment.md) §6; `WrongRuntime` if the runtime reached is not that generation |
@@ -604,7 +641,8 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 7. **Lost runtime.** The runtime was removed outside. S: `ensure` creates it again from the Workspace; `ok {…, runtime
    {generation 1, found recreated}}`.
 8. **Standalone lost.** S: `ensure` finds it gone; `refused(runtime_lost {generation 0})`, runtime `LOST`. Next run:
-   `ok {…, runtime {generation 1, found created}}`.
+   `refused(runtime_lost {generation 0})` again; nothing is created. The owner: `dispose`; S: `ok {disposed: true}`;
+   the owner asks its Provider for a new Sandbox.
 9. **Another end's run.** An execution end E2 polls a run started through E1. S: `refused(unknown_run)` [new].
 
 ## 8. [now] versus [new]
@@ -631,11 +669,17 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 | 18 | policy limits read from each Worker's configuration (`sb/runtimes.py:63-64`, `:201`) | committed `policy` (F1) |
 | 19 | a runtime lives until someone calls `dispose` (`sb/__init__.py:192`) | disposed by the Sandbox when the last management end is given back; `lifetime_s` |
 | 20 | `poll` described and treated as a read | an effect (first write-back); `repeat_safe` only once the tests of §9 pass |
+| 21 | a lost runtime is recreated by the next command (`sb/__init__.py:234-243`); no standalone mode exists | attached: rebuilt from the Workspace, `found: recreated`; standalone: `runtime_lost`, never re-created |
+| 22 | any end's first `bind` holds (`sb/__init__.py:226-232`) | management end only, once |
 
 ## 9. Tests that prove it
 
 - **Each handler and transition:** every refusal; roles; `unknown_run`; deferral; attach answer in any order with
   other calls; every runtime status change of §3.
+- **Decided 27 December:** a second `bind`, and a `bind` through an execution end, are refused; a lost standalone
+  runtime refuses every later command `runtime_lost` and no runtime is created; a Worker without a backend that
+  enforces the policy commits nothing (`NotHere`) while another Worker serves; a policy the driver can never enforce
+  is `unsupported_policy`; a `poll` on `filesystem/v1` and `s3/v1` is never `fenced` or `superseded`.
 - **The proof list of the plan (C.5.9):**
   - a read-only Agent with no Sandbox, and a Python executor with a standalone Sandbox and no Workspace;
   - a real project built and changed in Docker, and the same on a remote Sandbox (OpenSandbox) with file sync;
@@ -665,13 +709,9 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 
 ## Open questions
 
-1. **Standalone runtime lost:** refuse the command that finds it (this design), or run it on a new empty runtime and
-   report `found: recreated, files: lost`?
-2. **Policy check at setup:** different Workers may have different backends for one driver; a Worker that cannot
-   enforce the committed policy answers nothing (`NotHere`). Is that the intended "refused at setup"?
-3. **Who may `bind`:** Formal says scoped access reaches a Sandbox only by transfer after its handover; this design
-   allows `bind` only through the management end. Should an already-bound creation (`ws` in the initial state) be the
-   only form?
+None left by the 27 December decisions (standalone runtime lost: `runtime_lost`, never re-created, §5.2; `NotHere`
+apart from `unsupported_policy`, §5.4; `bind` through the management end, once, §3.2; runtimes per user limited by
+the backend, §5.3).
 
 ## Gaps found in the code
 

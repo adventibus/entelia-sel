@@ -106,9 +106,17 @@ named. They invoke nothing outside except `reconcile`. A `read` Tool refuses the
 
 **Closings.** An unsettled call is closed by one of three [new: `superseded`; the other two now, `effects.py:679`]:
 `happened` (nothing may follow), `not_happened` (a new call under a new key is allowed,
-`std/src/entelia_std/resolution.py:14`), or `superseded {by: call_id}`: the call is fenced and `by`, a later call of the
-same end with the same request, was answered `ok`. `superseded` records that the effect is covered, **not** that the
-first call did not happen; nothing may follow it.
+`std/src/entelia_std/resolution.py:14`), or `superseded {by: call_id}` (decision A2 of 27 December), allowed only when
+**all** of these hold:
+- the call is fenced;
+- `by` is a later call **of the same end** (never of another end, nor of a duplicate), to the same resource and scope;
+- `by`'s recorded result shows the requested effect achieved, by the rule the operation's specification gives (an `ok`
+  alone is not enough: a failed command, a tool's `error: true` or a partial sync can be `ok`);
+- the operation's specification states that superseding is safe for it, published in `describe.effects.supersedable`
+  (§4). An operation not listed there is never superseded.
+
+`superseded` records that the effect is covered, **not** that the first call did not happen; nothing may follow it. A
+holder of only a resolver cannot make the later call, so it cannot supersede; it settles by the other closings.
 
 #### `check_effect`: observe
 
@@ -124,6 +132,10 @@ first call did not happen; nothing may follow it.
   that has passed since the last attempt ended), `process_gone` (every local process of the call is proven ended and was
   the only path to the effect), `version` (the call's version condition no longer holds at the backend). Each Tool
   states in `describe.effects.fences` which it can establish.
+- **A fence must be permanent** (decision A3 of 27 December). A `version` fence is permanent only where the backend's
+  versions never recur (a generation number, an object version id). Where a version can come back (a filesystem's
+  inode, size and modification time), the condition may hold again later and the first call could still land, so such
+  a Tool does not list `version` in `fences`.
 - **`basis` when allowed:**
 
 | `basis` | Allows | Means |
@@ -132,14 +144,15 @@ first call did not happen; nothing may follow it.
 | `statement` | `happened` | the caller accepts that it happened. A decision, not evidence; always allowed, and it never permits a new call [now] |
 | `never_started` | `not_happened` | the intent was closed before any attempt: nothing was sent [now] |
 | `no_effect` [new] | `not_happened` | the operation is `effect_free` (§4): it has no outside effect at all |
-| `inspected` [new] | `not_happened`, with `evidence`, while fenced | the caller looked at everything the call could have changed and found it unchanged; the fence keeps it so |
-| `superseded` [new] | `superseded` | fenced, and `by` is a call of the same end with the same request, answered `ok` |
+| `inspected` [new] | `not_happened`, with `evidence`, **only while fenced** | the caller looked at everything the call could have changed, and its evidence decides the call's contractual effect (the operation's specification says what decides it: not merely that a file looks unchanged, when a write of the same bytes or a later change could hide the call); the fence keeps it so. Without a fence it is never allowed (decision A1 of 27 December) |
+| `superseded` [new] | `superseded` | every condition of "Closings" above holds |
 
   A passed deadline or a gone process is a fence only: alone it never allows `not_happened` [new]. [now] both do
   (`effects.py:718-723`): see "Gaps".
 - **`why` when not allowed:** `already_resolved` (with the `resolution`), `not_uncertain` (the call is not unsettled),
   `contradicted` (the backend says the other disposition), `evidence_required`, `may_still_complete` (not fenced) [now];
-  `not_superseding` [new] (`by` is not an `ok` call of this end with the same request).
+  `not_superseding` [new] (`by` is not a call of this end to the same resource and scope, or its result does not show
+  the effect achieved, or the operation is not in `supersedable`).
 - **Refused:** `unknown_call` (no such call through this end, or not named by this resolver), `not_permitted`
   (a resolver without `check`), `bad_request` [new] (no valid `disposition`, or `by` missing or extra).
 - **Repeat:** harmless. Its class is `read` in meaning; it is served as a local operation of the Tool.
@@ -194,14 +207,17 @@ first call did not happen; nothing may follow it.
 ## 4. Capabilities
 
 - **[new] A Tool that offers `describe` includes `effects`:**
-  `{class: str, repeat_safe: [op], effect_free: [op], fences: [str], dedup_ttl_ms?: int, effect_deadline_ms?: int, reconcile: bool, unresolved_limit: 64, retain_results: bool}`.
+  `{class: str, repeat_safe: [op], effect_free: [op], supersedable: [op], fences: [str], dedup_ttl_ms?: int, effect_deadline_ms?: int, reconcile: bool, unresolved_limit: 64, retain_results: bool}`.
   - `repeat_safe`: operations safe to send again under a new key, given the backend's guarantees **and concurrent
     callers**. A plain overwrite is not repeat-safe where another caller may write in between (a late first call would
     undo that write); a change conditional on a version is. An `idempotent` class does not make every operation
     repeat-safe.
   - `effect_free`: operations with no outside effect at all (MCP `list`); a recovered one is closed with `no_effect`.
     An operation that writes back anything, even on a first read (Sandbox `poll`), is not effect-free.
-  - `fences`: which fences of §3.2 this Tool can establish.
+  - `supersedable`: operations whose specification states that superseding is safe, each with the rule for which
+    results show the effect achieved (§3.2). Empty unless a specification says so.
+  - `fences`: which fences of §3.2 this Tool can establish, each permanent (a `version` fence only where versions
+    never recur).
   - A value the backend does not guarantee is absent, never guessed. Values that change what an answer means
     (`effect_deadline_ms`, `dedup_ttl_ms`) are fixed in the executor's committed state at creation, not read from a
     Worker's configuration (decision F1).
@@ -255,7 +271,8 @@ first call did not happen; nothing may follow it.
    transferring the end in that commit. A caller that passes the resolver on keeps no duty for it.
 4. A caller that wants the effect again sends under a new key only (a) after `not_happened`; (b) for a `repeat_safe`
    operation whose first call is fenced or whose late landing is harmless: the first call **stays unsettled** until
-   decided, or, if fenced, closed `superseded {by}` once the new call is `ok`; or (c) when it accepts that the effect
+   decided, or, if fenced and the operation is `supersedable`, closed `superseded {by}` once the new call's result
+   shows the effect achieved (§3.2); or (c) when it accepts that the effect
    may happen twice. An entry neither decided nor fenced stays, counts against the bound and is listed by
    `unsettled`.
 
@@ -500,8 +517,8 @@ refuse such a late call.
 | 9 | a repeated call whose entry is still `INTENT` is answered `uncertain` without `call_id` (`record.py:107`), and the real answer follows later under the same key | a repeat waits for the outcome: no reply until the entry is `DONE` or `UNCERTAIN`, then the one recorded answer (as `interaction.md` §3.1) |
 | 10 | an `uncertain` answer too large to record loses its `call_id` (`bounds.py:151-173`, `P.UNCERTAIN`) | keeps `{call_id}`; it is always small |
 | 11 | `docs/spec/programs.md` §2.2: "after `uncertain` … retries under a new key" | §6 step 4: after `not_happened`, for a repeat-safe operation that is fenced or harmless late, or accepting a double effect |
-| 12 | bases `deadline` and `process_gone` allow `not_happened` by themselves (`effects.py:718-723`) | fences only (`check_effect.fenced`); `not_happened` needs `inspected` evidence while fenced |
-| 13 | two closings; nothing records that a fenced call is covered by a later `ok` | `superseded {by}`, not a claim that the first call did not happen |
+| 12 | bases `deadline` and `process_gone` allow `not_happened` by themselves (`effects.py:718-723`) | fences only (`check_effect.fenced`, permanent); `not_happened` needs `inspected` evidence that decides the effect, while fenced |
+| 13 | two closings; nothing records that a fenced call is covered by a later call | `superseded {by}`: same end, same resource and scope, result showing the effect, `supersedable` operation; not a claim that the first call did not happen |
 | 14 | no way to close a recovered call of an operation with no outside effect but `happened` by statement | basis `no_effect` for `effect_free` operations |
 
 ## 9. Tests that prove it
@@ -513,8 +530,11 @@ refuse such a late call.
 - repeat with the same key and request; the same key with another request → `conflict`; a released key → `released`;
 - 64 unsettled through one end → `unresolved_effects` through it, another end still served, settlement still served;
 - `check_effect` for every `basis` and every `why`; `record_resolution` twice with different ids → `already_resolved`;
-- a passed deadline or a gone process alone never allows `not_happened`; `superseded` only when fenced and `by` is an
-  `ok` call of the same end with the same request; a new `ok` call never closes the first by itself;
+- a passed deadline or a gone process alone never allows `not_happened`; `inspected` without a fence is
+  `may_still_complete`; `superseded` only when fenced, `by` of the same end and the same resource and scope, its result
+  showing the effect, and the operation `supersedable`: each condition broken alone gives `not_superseding` (or
+  `may_still_complete`); a call of another end or an `ok` with a failed result never supersedes; a new `ok` call never
+  closes the first by itself;
 - resolvers: no widening, `already_given`, `too_many_resolvers`, return after the last settlement, a duplicated
   resolver where the first decision wins, a duplicate of the calling end that gets `unknown_call`;
 - release and closing never drop an unsettled entry.
@@ -533,12 +553,12 @@ refuse such a late call.
 ## Open questions
 
 Settled 26 December and written in above: A1 (three facts, `superseded`, fences), A2 (one class; `repeat_safe` and
-`effect_free` per operation), A4 (`reconcile` records itself; `unsettled`), A7 (`disallowed`).
+`effect_free` per operation), A4 (`reconcile` records itself; `unsettled`), A7 (`disallowed`). Settled 27 December
+and written in above: A1 (`inspected` only while fenced, with evidence that decides the effect), A2 (`superseded`
+only through the same end, same resource and scope, a result showing the effect, and a `supersedable` operation),
+A3 (fences permanent; `version` only where versions never recur).
 
-1. **`inspected` only while fenced.** Without a fence the call may still land after the inspection, so §3.2 requires
-   one. Accept, or allow `inspected` without a fence for operations whose late landing is harmless?
-2. **`superseded` across ends.** `by` must be a call of the same end. A holder of only a resolver cannot make that
-   call, so it cannot supersede. Is that right, or may `by` name a call of another end with the same request?
+None open.
 
 ## Gaps found in the code
 

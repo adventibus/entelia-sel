@@ -1,6 +1,7 @@
 # Auth (`std.auth`): resource authority by reference
 
-**Status: first design, revised 26 December after the owner's decisions (H1, A1, A8, C6, E3, F1).** Builds on the
+**Status: first design, revised 26 December after the owner's decisions (H1, A1, A8, C6, E3, F1), and 27 December
+(C5, C6, C7, E1, and the classification of refresh and revoke).** Builds on the
 shared contract in [`README.md`](README.md). **[now]** is the code at `entelia-sel` `2534320` (file:line); **[new]**
 is proposed. Formal: `spec/sel.md` "Auth Service and credential mediation" (`b43a0f2`; SEL9,
 `lean/Entelia/SEL/Auth.lean`), read-only. Nothing here changes Formal or the Engine.
@@ -20,7 +21,7 @@ one scope, as one principal, under the deployment's policy. It never gives the s
 - make ends bound to a principal: `session` through an admin end, `derive` through a bound end;
 - answer `acquireCredential {resource, scope}` with a reference, or with the URL where the principal must first consent
   (OAuth); complete that consent with `resolveAuthorization`; renew with `refreshCredential`; end a reference with
-  `revoke`;
+  `revoke`; hand an admin end over with `grantAdmin`;
 - check `Allow(principal, access(resource, scope))` under its trust domain's policy before each reference.
 
 **It does not:**
@@ -31,8 +32,10 @@ one scope, as one principal, under the deployment's policy. It never gives the s
 - stand in front of ordinary calls. A service that needs no outside credential is called directly; nothing is forced
   through Auth;
 - show a consent URL to anyone. That is the caller's work, for example through Interaction (`kind: authorize`);
-- keep or pass secrets. No secret is ever in Auth's state, in a message, in the effect ledger or in a log
-  (Formal H_cred) [now: `std/src/entelia_std/credentials.py:1-11`, `packages/mcp/src/entelia_mcp/__init__.py:139`].
+- keep or pass secrets. No real secret is ever in Auth's state, a commit, the journal, a message, the effect ledger
+  or a log, **however short-lived** (a one-minute token, a refresh token, a code are secrets too): only opaque
+  references (Formal H_cred, decision C5 of 27 December) [now: `std/src/entelia_std/credentials.py:1-11`,
+  `packages/mcp/src/entelia_mcp/__init__.py:139`].
 
 **A reference** stands for exactly `(principal, resource, scope)` (Formal `CredentialFor(ι, u, r, σ)`) and one trust
 domain. It is a bearer name: whoever holds it can have the using service use the secret, never learn it.
@@ -43,7 +46,7 @@ Authority comes from the end a request arrives through, never from the request.
 
 | End | What it carries | How it is obtained | A duplicate made by its holder carries |
 |---|---|---|---|
-| **admin end** | `session(principal)`; `revoke` of any principal's references; the `Stop` notice [new] | given at creation (`admins`) | **nothing**: admin ends are known by identity |
+| **admin end** | `session(principal)`; `revoke` of any principal's references; `grantAdmin` [new]; the `Stop` notice [new] | given at creation (`admins`), or [new] the `ok` of `grantAdmin` | **nothing**: admin ends are known by identity |
 | **bound end** | one principal and its `grants`: `acquireCredential`, `resolveAuthorization`, `refreshCredential`, `revoke` of its principal's references [new], `derive`, `describe` [new] | the `ok` of `session` or `derive` | **nothing**: the binding is to the end in Auth's state |
 | any other end | `describe` [new] only; every other operation is `refused(unbound)` | a plain duplicate (a Registry `lookup` included) | nothing |
 
@@ -72,7 +75,7 @@ an input of its own), not something a transition decides on.
 |---|---|---|
 | Request | `{op: "session", principal: str}`, non-empty [new: today any `str`] | `{op: "derive", grants?: [Grant]}`; absent: the caller's |
 | Result | `ok {ep}`: a new end bound to `principal`, `grants: null` | `ok {ep}`: a new end of the caller's principal, grants = asked ∩ caller's |
-| Refusals | `not_permitted` [today `not_allowed`, `packages/auth/src/entelia_auth/__init__.py:64-73`] | `unbound` [today `not_allowed`] |
+| Refusals | `not_permitted` [today `not_allowed`, `packages/auth/src/entelia_auth/__init__.py:64-73`] | `unbound` [today `not_allowed`]; `too_many_ends` [new] |
 | Class | local; never `uncertain`; repeat: the same end | the same |
 
 An asked grant the caller does not have is left out; an empty result is allowed, and every `acquireCredential`
@@ -87,7 +90,7 @@ through that end is then `not_allowed`.
 | Refusals | `not_allowed` [new name, decision A8; today `denied`, `__init__.py:87,90`]: outside the end's grants, or the policy does not allow it. `unknown_resource`: no secret or OAuth configuration for it. `scope_unsupported` [new]: the resource cannot be given a secret limited to this scope (below). `authorization_unavailable`, `store_unavailable`: the authorization server or the store did not answer; nothing handed out |
 | `uncertain {call_id}` | only after attempts whose outcome is unknown: a reference may have been made that nobody holds. See §6 |
 | Repeat | the recorded answer. `repeat_safe` and late-harmless: a reference made and never handed out is held by nobody and expires |
-| Class | `idempotent` (the executor's one class) |
+| Class | the executor's one class (§3.6, "Class") |
 
 **Scope is real or refused.** A reference for scope `σ` resolves only to a secret that carries no more than `σ` at the
 resource: a token granted for exactly `σ`, or a scoped key. Where the resource has one secret for every scope, Auth
@@ -105,7 +108,7 @@ that nobody will ever hold. Such a grant cannot be used by anyone, and expires.
 | Result | `ok Credential` for exactly the recorded `(principal, resource, scope)`, once the outside flow (the consent and the code exchange, at the gateway's callback, outside committed state) has completed for exactly that scope |
 | Refusals | `authorization_pending`: not completed yet, nothing changed; ask again later under a new key. `authorization_denied`: the principal or the authorization server refused. `authorization_expired`: the pending authorization is gone at the store. `scope_mismatch`: the grant obtained is not exactly the requested scope (narrower or wider); no reference is made. `unknown_pending`: not a pending authorization of this end. `not_allowed`: the policy no longer allows it. `store_unavailable` |
 | Repeat | as `acquireCredential`; `repeat_safe` |
-| Class | `idempotent` |
+| Class | the executor's |
 
 Each pending authorization is recorded in Auth's state with its `(principal, resource, scope)` and the end that asked
 [new; today the store keeps it and Auth knows nothing, `credentials.py:124-133`]. At most one is pending per end,
@@ -119,35 +122,91 @@ caller completes a consent by asking `acquireCredential` again after the callbac
 | Request | `{op: "refreshCredential", cred: str}` |
 | Result | `ok Credential`: a new reference for **the same** `(principal, resource, scope)` as `cred`, with a new `expires_at`. Never wider: no field of the request can change the resource or the scope. **Or** `ok {authorize, pending}` when the outside grant needs consent again, for exactly that scope |
 | Refusals | `unknown_credential`: `cred` was not issued in this domain to this end's principal, or the store no longer knows it. `revoked`. `not_allowed`: the end no longer carries the resource and scope, or the policy no longer allows it (re-checked now). `authorization_unavailable`, `store_unavailable` |
-| Repeat | as `acquireCredential`; `repeat_safe` |
-| Class | `idempotent` |
+| Repeat | the recorded answer. **Not idempotent by assumption** (below) |
+| Class | the executor's |
 
 The old reference stays valid until its own `expires_at`, because a call already holding it may be under way. A caller
 that wants it gone sends `revoke`. A refresh of an OAuth reference uses the store's refresh token; it never asks the
 principal unless the authorization server demands it.
 
+**Why a refresh is not idempotent by assumption** (decision of 27 December). Each refresh makes a new reference, and an
+OAuth refresh may rotate the refresh token at the authorization server: sending the old refresh token again can be
+refused, or, where the server detects reuse, revoke the whole token family. So a replay is safe only by the store's
+real behaviour:
+- **Fence:** the store keeps each refresh under its `call_id`. A repeat of a `call_id` whose result was written returns
+  that same reference; a repeat of a `call_id` whose outside refresh was started and whose result was not written is
+  never sent again: the store raises `Unknown`, and Auth answers `uncertain`.
+- **`repeat_safe`** (a new refresh under a new key after an unknown one) only where the store states that its
+  authorization server tolerates a reused refresh token; otherwise the caller settles the first call before refreshing
+  again (§6), and on `unknown` closes it `happened` and acquires again (which may need consent).
+
 ### 3.5 `revoke` [new, before production, decision C6]
 
 | | |
 |---|---|
-| Request | bound end: `{op: "revoke", cred: str}`, a reference of its own principal. Admin end: `{op: "revoke", principal: str, resource?: str}`, every reference of that principal (for that resource) |
-| Result | `ok {revoked: int}`: how many references now resolve to nothing |
-| Refusals | `unknown_credential` (bound end: not its principal's, or unknown); `store_unavailable` |
-| Repeat | `repeat_safe` and late-harmless: revoking again changes nothing |
-| Class | `idempotent` |
+| Request | bound end: `{op: "revoke", cred: str, outside?: bool}`, one reference of its own principal. Admin end: `{op: "revoke", principal: str, resource?: str, outside?: bool}`, every reference of that principal (for that resource) **issued up to the call's generation** (below). `outside` defaults to `false` |
+| Result | `ok {revoked: int, outside: int}`: how many references now resolve to nothing, and how many outside tokens were revoked at the authorization server (`0` unless `outside: true`) |
+| Refusals | `unknown_credential` (bound end: not its principal's, or unknown); `outside_unsupported` [new]: `outside: true` and the store or its authorization server cannot revoke a named token; nothing revoked; `store_unavailable` |
+| Repeat | the recorded answer. Bound end, one named reference: `repeat_safe` and late-harmless. Admin end: **not `repeat_safe`**: a new revoke under a new key is a new decision covering references issued since |
+| Class | the executor's |
+
+**A whole-principal revoke is not idempotent by assumption** (decision of 27 December). Replayed later, "revoke every
+reference of `u`" would also kill a reference issued to `u` after the first call: a newer, valid credential. So it is
+fenced by what the backend really does: the store gives every grant a **generation** that only grows and never recurs;
+the first execution of a revoke records under its `call_id` the highest generation then issued (`upto`), and every
+repeat of that `call_id` revokes only grants with a generation up to `upto`. A store that cannot record this does not
+make Auth `idempotent` (§3.6, "Class"). A bound end's revoke names one exact reference and is safe to repeat as it is.
+
+**Revoking at the authorization server only when asked** (decision C7 of 27 December). Without `outside: true`, revoke
+ends references only; the OAuth tokens at the authorization server stay, so a new reference for the same principal,
+resource and scope can still use them. With `outside: true`, the store also revokes, at the authorization server, the
+exact tokens (by the store's token id) behind the revoked references, recorded under the `call_id` at the first
+execution; a repeat revokes those same token ids only, never a token obtained later. Every reference resolving to a
+revoked token is ended with it and counted in `revoked`. `outside` is never implied by any other field, by an admin end,
+or by `Stop`.
 
 **What revocation means.** After `ok`, the reference resolves to nothing in every using service's Worker, so each new
 call with it is refused before sending (MCP `bad_credential`). It does **not** recall a call that resolved the secret
-before, and it does not revoke the outside grant (an OAuth token at the authorization server) unless `describe` says
-`revokes_outside: true` for that store.
+before, and it does not revoke the outside grant (an OAuth token at the authorization server) unless the request
+says `outside: true` (above).
+
+### 3.5a `grantAdmin` [new] (admin end, decision E1 of 27 December)
+
+| | |
+|---|---|
+| Request | `{op: "grantAdmin"}` |
+| Result | `ok {ep}`: a new admin end, transferred to the caller in the commit of the answer, added to `admins` |
+| Refusals | `not_permitted` (not an admin end); `too_many_ends`: 8 admin ends live |
+| Class | local; never `uncertain`; repeat: the same end |
+
+**Hand-over.** When the party that manages Auth is replaced (for example a new Session Provider), the old admin asks
+`grantAdmin`, passes the new end to its successor, then gives its own end back; Auth drops an admin end from `admins`
+when its channel closes. Bound ends and pending authorizations made through the old admin are unaffected: they belong
+to their holders. A holder never gives back the last admin end before handing over: an Auth with no admin end left
+serves its bound ends but can make no session, revoke by principal or be stopped, until its creator's lifecycle ends
+it.
 
 ### 3.6 `describe` [new] (any end)
 
 `{op: "describe"}` → `ok {bound: bool, principal: str | null, grants: [Grant] | null, admin: bool,
-credential_ttl_s: int, revokes_outside: bool, effects: Effects, ops: {<op>: {revision: str}}}`. `effects` as
-[`tool.md`](tool.md) §4: class `idempotent`; `repeat_safe` every operation; `reconcile: true` (§6); `fences: []` (the
-store's fence of a `call_id` is `reconcile`'s evidence, §5). `ops` names what this end may call. It reveals only
-what the end itself carries. Local, reads only.
+credential_ttl_s: int, scopes: [{resource: str, scopes: [str], default: str}], revokes_outside: bool,
+effects: Effects, ops: {<op>: {revision: str}}}`.
+- `scopes` [new] (decision C6 of 27 December): **scope discovery, within the end's authority.** For a bound end, the
+  resources its grants cover and, for each, the scopes the store can enforce (§3.2) within those grants, and the
+  default scope. An admin end or a plain end gets `[]`. It is what the store is configured with when asked, not a
+  promise: the policy may still answer `not_allowed`, and `acquireCredential` decides.
+- `revokes_outside`: whether `revoke {outside: true}` can be served by this store.
+- `effects` as [`tool.md`](tool.md) §4: `class` (below); `repeat_safe`: `acquireCredential`, `resolveAuthorization`,
+  `revoke` through a bound end, and `refreshCredential` only where the store states its authorization server tolerates
+  a reused refresh token; `supersedable: []` (every Auth call is settled by `reconcile`, so none is superseded);
+  `reconcile: true` (§6); `fences: []` (the store's fence of a `call_id` is `reconcile`'s evidence, §5).
+- `ops` names what this end may call. It reveals only what the end itself carries. Local, reads only.
+
+**Class** (decision of 27 December: from the backend's real behaviour). Auth has one class, fixed at creation from
+what its store states. It is `idempotent` only where the store keeps **every** outside operation under its `call_id`:
+`issue`, `refresh` (the fence above), `revoke` of a named reference, the generation `upto` of a whole-principal revoke,
+and the token ids of an outside revoke. A store that cannot keep one of these makes the creator fix `nonrepeatable`:
+then every outside call is sent at most once, and an unknown one is settled by `reconcile` or by `happened`.
 
 ### 3.7 Settlement operations
 
@@ -172,10 +231,11 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
 - **An end's grants only shrink,** and only Auth makes ends; a refresh never widens.
 - **Answers in any order**, matched by end, key and request.
 - **Bounds:** state within `bounds.state()`; at most 32 calls wait; [new] at most 64 bound ends made through one end
-  (`too_many_ends`) and one pending authorization per end, resource and scope.
+  (`too_many_ends`), at most 8 admin ends, and one pending authorization per end, resource and scope.
 - **No lists,** so nothing is cut.
 - **Lifetime and clean-up** [new]:
-  - a binding leaves when its channel is closed (its holder gave the end back) [now];
+  - a binding leaves when its channel is closed (its holder gave the end back) [now]; an admin end leaves `admins`
+    the same way [new];
   - a call's answer leaves when its key is released [now];
   - a pending authorization leaves when resolved, refused `authorization_denied`/`authorization_expired`, or when
     its end's channel closes;
@@ -186,7 +246,8 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
 - **Lifetime of Auth itself** (decision E3): it may live for the system's lifetime. Its normal ending [new]: the
   `Stop` notice through an admin end. Auth then reads no new call, answers those already read, gives every end back
   and ends. References it issued stay valid until they expire; a creator that wants them gone revokes by principal
-  first.
+  first. `Stop` revokes nothing at the authorization server. When the managing party changes, the admin end is handed
+  over (`grantAdmin`, §3.5a) instead of replacing Auth.
 - **Trust boundaries.**
   - Bindings, grants and the policy check are Auth's own state and code.
   - Whether a reference is resolved only for its resource and domain is kept by the **using service's** Worker code
@@ -202,7 +263,7 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
 | `ok {authorize, pending}` | show `url` to the principal (Interaction `ask` of kind `authorize`), then `resolveAuthorization {pending}` under a new key; on `authorization_pending` ask again later. Give up after a bound of your own (the Agent: 2 rounds) |
 | `refused(not_allowed \| unknown_resource \| scope_unsupported \| scope_mismatch \| unbound \| not_permitted \| bad_request)` | final for this end and request |
 | `refused(store_unavailable \| authorization_unavailable)` | nothing was handed out. Retry later under a new key |
-| `uncertain {call_id}` | ask `reconcile {call_id}`: the store keeps every grant under the `call_id` that made it [new], so it answers `happened` (a grant exists; Auth revokes it, since nobody holds it) or `not_happened` (none, and the store now refuses that `call_id`, so none can appear later). Either is recorded by Auth. Meanwhile the caller may ask again under a new key: the operation is repeat-safe and a late first grant is harmless |
+| `uncertain {call_id}` | ask `reconcile {call_id}`: the store keeps every outside operation under the `call_id` that made it [new], so it answers `happened` (for an `acquireCredential` or `refreshCredential`: a grant exists; Auth revokes it, since nobody holds it; for a `revoke`: done, up to its recorded generation or token ids) or `not_happened` (nothing, and the store now refuses that `call_id`, so nothing can appear later); for a refresh whose outside step started and whose result was not written, `unknown`. A definite answer is recorded by Auth. Meanwhile the caller may ask again under a new key only for a `repeat_safe` operation (§3.6): `acquireCredential` and `resolveAuthorization` (a late first grant is harmless), a bound end's `revoke`; never a whole-principal revoke, nor a refresh where reuse is not tolerated |
 
 The caller never closes an Auth call by "I asked again and got one": that says nothing about the first (README §5).
 
@@ -271,7 +332,8 @@ For whoever builds or replaces Auth. A caller never needs it.
 | `format` | `int` = 5 [new; now 4] | state format | constant |
 | `domain` | `str` | trust domain; `""` is the Worker's own configuration | set at creation, never changed |
 | `credential_ttl_s` | `int` | [new] reference lifetime, default 3600; [now] read from the domain's Worker configuration (`credentials.py:103`) | set at creation (decision F1) |
-| `admins` | `list[Endpoint]` | Auth's ends whose peers may `session`, `revoke` any principal, `Stop` | set at creation [now] |
+| `effect` | `"idempotent" \| "nonrepeatable"` | [new] the class, from the store's stated behaviour (§3.6); [now] `idempotent` always | set at creation, never changed |
+| `admins` | `list[Endpoint]` | Auth's ends whose peers may `session`, `revoke` any principal, `grantAdmin`, `Stop` | set at creation [now]; [new] grown by `grantAdmin`, an entry dropped when its channel closes; at most 8 |
 | `bound` | `list[Bound]` | `Bound {end, principal, grants: [Grant] \| None, made: int}` [new: `grants` for `resources`; `made`, ends derived through it] | each `end` is Auth's, its channel open; one entry per `end`; a derived entry's grants ⊆ its parent's; `made ≤ 64` |
 | `pending` | `list[Pending]` | [new] `Pending {id, end, principal, resource, scope}` | `end` is in `bound`; one per `(end, resource, scope)` |
 | `phase` | `OPEN \| STOPPING` | [new] | only advances |
@@ -280,8 +342,8 @@ For whoever builds or replaces Auth. A caller never needs it.
 
 - **No secret in any field.** `record` keeps `Credential` answers until released: references, which H_cred allows.
   The ledger keeps only digests of results (`retain_results = False`, `__init__.py:46`).
-- **Initial states** [now: `init/std.auth.json`]: `domain`, `admins`, `bound` and [new] `credential_ttl_s` may be set
-  by the creator.
+- **Initial states** [now: `init/std.auth.json`]: `domain`, `admins`, `bound` and [new] `credential_ttl_s` and the
+  class (`effect`, §3.6, from the store's stated behaviour) may be set by the creator.
 - **Rest:** `work` and `answers` empty, no `INTENT`. **Termination:** [new] `STOPPING`, nothing in `work` or `answers`,
   every end given back.
 
@@ -298,9 +360,11 @@ an outside operation, done again for a local one, `tool.py:360-367`); serve `wor
 settle the operator's resolutions; drop released results; close returned channels and drop their bindings and pending
 entries (`__init__.py:78-80`).
 
-**Local** (`session`, `derive`, `describe`, settlement): `local()` (`__init__.py:59-76`). `session`: guard: an admin end,
-`principal` a non-empty string, the caller there; duplicate; append `Bound(mine, principal, None)`. `derive`: guard:
-bound, `made < 64`; append `Bound(mine, principal, asked ∩ own)`.
+**Local** (`session`, `derive`, `describe`, `grantAdmin`, settlement): `local()` (`__init__.py:59-76`). `session`:
+guard: an admin end, `principal` a non-empty string, the caller there; duplicate; append `Bound(mine, principal,
+None)`. `derive`: guard: bound, `made < 64`; append `Bound(mine, principal, asked ∩ own)`. [new] `grantAdmin`: guard:
+an admin end, fewer than 8; duplicate; append the new end to `admins` in the commit of the `ok`. `describe`'s `scopes`
+reads the domain's store configuration, filtered by the end's grants.
 
 **Outside** (`acquireCredential`, `resolveAuthorization`, `refreshCredential`, `revoke`), `invoke`
 (`__init__.py:82-102`, extended): binding present → grant covers `(resource, scope)` → `Allow(principal,
@@ -312,7 +376,7 @@ pending}`.
 
 | Field | Held | Lent | Given back |
 |---|---|---|---|
-| `admins` | Auth's ends of the creators' channels | never | at the end of `STOPPING` [new] |
+| `admins` | Auth's ends of the creators' channels, and [new] of each `grantAdmin` | the peer, in the `ok` of `grantAdmin` [new] | the holder transfers it back (hand-over), Auth closes the channel and drops the entry; the rest at the end of `STOPPING` [new] |
 | `bound[].end` | Auth's end of each bound channel | the peer, in the `ok` of `session`/`derive` | the holder transfers it back; Auth closes the channel and drops the entry and its `pending` |
 | `resolvers` | resolver ends | the peer, in the `ok` of `resolver` | once all its calls are settled (`tool.py:287-293`) |
 
@@ -323,15 +387,25 @@ bound by the Worker's configuration per trust domain (`credentials.py:34-44`).
 
 **Credential store** (`CredentialBackend`, `credentials.py:51-67`), [new] signatures:
 - `issue(call_id, resource, principal, scope, ttl_s) → ι`: `KeyError` if unknown; `ScopeUnsupported` if no secret is
-  limited to `scope`; `oauth.AuthorizationRequired(url)`; `StoreUnavailable`. The grant is written under `call_id`; a
-  `call_id` the store has fenced is refused. A grant written and not returned must be harmless: unguessable (≥ 96
-  random bits), bound to one resource, principal, scope and issuer, and expiring;
-- `lookup(call_id) → "granted" | "none"` [new]: on `none` it also fences `call_id` in the same store write, so no
-  later `issue` with it succeeds. This is `reconcile`'s evidence;
+  limited to `scope`; `oauth.AuthorizationRequired(url)`; `StoreUnavailable`. The grant is written under `call_id`, with
+  a new **generation** (only grows, never recurs) [new]; a `call_id` the store has fenced is refused. A grant written
+  and not returned must be harmless: unguessable (≥ 96 random bits), bound to one resource, principal, scope and
+  issuer, and expiring;
+- `lookup(call_id) → "done" | "none" | "unknown"` [new]: for any outside operation (issue, refresh, revoke). On `none`
+  it also fences `call_id` in the same store write, so no later operation with it succeeds. `unknown` only for a
+  refresh whose outside step started without a written result. This is `reconcile`'s evidence;
+- `scopes(resource) → [str], default` [new]: the scopes the store can enforce for a resource, for `describe`;
 - `resolve(ι, resource) → secret | None`: `None` for an unknown, foreign, expired, revoked or other-resource
   reference; called **only by the using service's Worker**;
-- `refresh(call_id, ι, ttl_s) → ι'` [new]: the same `(u, r, σ)`, or `AuthorizationRequired`;
-- `revoke(ι)`, [new] `revoke_principal(principal, resource?) → int`; `sweep()` [new] removes expired grants;
+- `refresh(call_id, ι, ttl_s) → ι'` [new]: the same `(u, r, σ)`, or `AuthorizationRequired`. Kept under `call_id`:
+  a repeat returns the written `ι'`; a repeat after an outside refresh started without a written result raises
+  `Unknown` and sends nothing;
+- `revoke(call_id, ι, outside) → (int, int)`, [new] `revoke_principal(call_id, principal, resource?, outside) → (int,
+  int)`: the first execution records under `call_id` the generation `upto` (and, with `outside`, the token ids it
+  revokes at the authorization server); a repeat acts only on those. `OutsideUnsupported` if `outside` cannot be
+  served; `sweep()` [new] removes expired grants;
+- `capabilities() → {dedup_all: bool, revokes_outside: bool, refresh_reuse_tolerated: bool}` [new]: what the store
+  states about itself; the creator fixes the class and `describe` reports from it at creation;
 - `secret(name)`: a Worker's own secret by name.
 
 In README §3 terms: `KeyError`, `ScopeUnsupported` are `Rejected`; `StoreUnavailable` before a write is `NotSent`;
@@ -349,7 +423,9 @@ reference that resolves to a wrong principal, resource or scope.
 
 ## 6. Worker realization
 
-Every outside operation is idempotent: everything is one commit.
+With class `idempotent` (a store that keeps every outside operation under its `call_id`, §3.6), every outside
+operation is one commit, and a replay after a lost Worker repeats only what the store recorded for the `call_id`. With
+`nonrepeatable`, the flow of [`tool.md`](tool.md) Part II §6 applies: intent first, sent at most once.
 
 ```
 read call ─▶ [commit: work, if large] ─▶ reserve in ledger ─▶ store, with call_id ─▶ commit: record DONE, reply
@@ -358,7 +434,8 @@ read call ─▶ [commit: work, if large] ─▶ reserve in ledger ─▶ store,
 | Worker lost | Outside | Next |
 |---|---|---|
 | before the reservation | none | served again |
-| after the reservation, before or after the store write | perhaps a grant under `call_id` that nobody holds | served again while the ledger allows; when it says never, `uncertain {call_id}`, settled by `reconcile` (`lookup`) |
+| after the reservation, before or after the store write | perhaps a grant under `call_id` that nobody holds, or a revoke done up to its recorded `upto` | served again while the ledger allows (a revoke acts again only up to `upto`, an outside revoke only on its recorded token ids); when it says never, `uncertain {call_id}`, settled by `reconcile` (`lookup`) |
+| during an OAuth refresh, after the outside request was sent | perhaps a rotated refresh token at the authorization server | the store raises `Unknown`, nothing is sent again: `uncertain {call_id}`; `reconcile` answers `unknown` |
 | after `issue` of `{authorize}` | a pending OAuth authorization at the store | served again: the same `pending` if the store still keeps it |
 | after the commit | — | the answer is in the record and was sent |
 
@@ -384,6 +461,12 @@ a new reference, and sends the MCP call once more under a new key (§6.1).
 `reconcile {call_id: c}`: the store has a grant under `c`; Auth revokes it, records `happened`, answers
 `ok {disposition: "happened"}`. The caller acquires again under a new key.
 
+**Revoke replayed.** Admin `revoke {principal: "alice"}` runs with `upto = 41`; the Worker is lost before the commit.
+Meanwhile Alice is issued generation 42. The replay of the same `call_id` revokes up to 41 only; generation 42 stays.
+
+**Hand-over.** The old Session Provider asks `grantAdmin`: `ok {ep: a2}`; passes `a2` to the new one, then gives its
+own admin end back. The new one makes sessions through `a2`; Alice's bound end is unaffected.
+
 **Stopped.** The creator sends `Stop` through its admin end. Auth answers the calls it read, gives every end back,
 ends. References issued stay valid until they expire.
 
@@ -397,7 +480,10 @@ ends. References issued stay valid until they expire.
 | end refusals, malformed requests | `not_allowed` for a non-admin `session`, an unbound `derive` and a bad `principal`; `unbound` for a bad `resource`; empty `principal` accepted (`__init__.py:64-73`, `84-85`) | `not_permitted`, `unbound`, `bad_request` |
 | consent | `ok {authorize}`; acquire again after the callback; pending kept only in the store | `pending` in state and `resolveAuthorization`, for exactly the asked scope |
 | renewal | acquire again | `refreshCredential`, never wider |
-| revocation | the store can (`credentials.py:120-122`); no operation | `revoke` (bound: own; admin: by principal), stated meaning |
+| revocation | the store can (`credentials.py:120-122`); no operation | `revoke` (bound: one own reference; admin: by principal up to a recorded generation), stated meaning; at the authorization server only with `outside: true` |
+| refresh and revoke classes | — | not idempotent by assumption; fenced by the store under `call_id`; Auth's class fixed from the store's stated behaviour |
+| admins | fixed at creation | `grantAdmin` hand-over |
+| scope discovery | none | `describe.scopes`, within the end's grants |
 | `uncertain` | closed by nobody: no evidence about the call | grants under `call_id`; `reconcile` by `lookup` with a fence |
 | reference lifetime | the Worker's domain configuration | `credential_ttl_s` in state (F1), `expires_at` in the answer |
 | ending | never | `Stop` through an admin end |
@@ -414,7 +500,15 @@ ends. References issued stay valid until they expire.
   `(u, r, σ)` and cannot change them; `resolveAuthorization` with a wider or narrower grant is `scope_mismatch`;
 - two trust domains never share a reference (`test_service_construction.py:281`); one principal's reference never
   yields another's token (`tests/test_oauth.py`); a reference never yields a token of another scope;
-- `revoke`: the using service refuses the next call before sending; a call already under way is not recalled;
+- `revoke`: the using service refuses the next call before sending; a call already under way is not recalled; a
+  replayed whole-principal revoke never ends a reference issued after its first execution; `outside` absent revokes no
+  outside token, `outside: true` revokes only the recorded token ids, and on a store without it is
+  `outside_unsupported`;
+- `refreshCredential` replayed after a lost Worker returns the same reference, and after an outside refresh with no
+  written result is `uncertain` with nothing sent again;
+- `grantAdmin` gives an end that can `session`; the old admin end given back is dropped; a ninth is `too_many_ends`;
+  `describe.scopes` lists nothing outside the end's grants, and nothing for a plain or admin end;
+- a store without `dedup_all` cannot make an `idempotent` Auth;
 - the Worker lost at each point of §6; `reconcile` after `lookup` fences a `call_id`, a late `issue` with it fails;
 - the secret scan of states, payloads, ledger and logs finds no secret (`test_oauth.py`, `test_e2e.py`);
 - the sweep removes expired and revoked grants, never a live one; `Stop` ends with every end given back.
@@ -433,12 +527,12 @@ Settled 26 December and written in above: H1 (resource and scope; references lim
 success), A8 (`not_allowed`), C6 (`revoke` before production), E3 (system lifetime allowed; `Stop` defined), F1
 (`credential_ttl_s` in state).
 
-1. **Admin hand-over.** `admins` is fixed at creation. When the Session Provider is replaced, is a `grantAdmin`-like
-   hand-over needed, or does a new Auth take its place?
-2. **Scopes per store.** Which resources can enforce which scopes is store configuration. Should `describe` list them
-   per resource, so a caller can avoid `scope_unsupported`?
-3. **Revoking the outside grant.** Should `revoke` by principal also revoke the OAuth tokens at the authorization
-   server (where it supports revocation), or only the references?
+Settled 27 December and written in above: C5 (no real secret anywhere, however short-lived), C6 (`describe.scopes`
+within the end's authority), C7 (`outside: true` only when asked), E1 (`grantAdmin` hand-over), and the mismatch on
+refresh and whole-principal revoke (not idempotent by assumption; fenced by `call_id`, generation and token ids; class
+from the store).
+
+None open.
 
 ## Gaps found in the code
 

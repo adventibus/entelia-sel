@@ -4,7 +4,8 @@
 code at `entelia-sel` `2534320` (file:line); **[new]** is proposed. Formal: SEL10
 (`lean/Entelia/SEL/UserInteraction.lean`) and SEL7.3, read-only. The lifecycle rules R1–R8 of
 [`../proposals/interaction-lifecycle.md`](../proposals/interaction-lifecycle.md) (approved 2026-12-16) stand;
-this file restates them as a contract and adds the [new] items. Nothing here changes Formal or the Engine.
+this file restates them as a contract and adds the [new] items. Nothing here changes Formal or the Engine. Revised
+with the owner's decisions of 26 and 27 December (`open-questions.md`, top).
 
 ---
 
@@ -50,7 +51,10 @@ It has two counterparts, each with its own contract:
   admits, resolves it.
 - **How an asker gets an end:** from its environment Registry (`ui`, description `kind: interaction`), or passed by
   a holder. A session's Interaction is made by the Session Provider with `parent = U` [now:
-  `packages/session/src/entelia_session/provider.py:18,228`].
+  `packages/session/src/entelia_session/provider.py:18,228`, one for the whole session]. [new] **By default an
+  Interaction serves one conversation** (decision E2 of 27 December): the presenter's side makes one per
+  conversation and stops it when the conversation has ended, so the questions withdrawn in that conversation end
+  with it (§5, "Lifetime"). A session's `U` does this (`session.md` §3.4, "Interaction per conversation").
 
 ## 3. Operations
 
@@ -74,7 +78,7 @@ It has two counterparts, each with its own contract:
 | `kind` | `about` | Default `choices` [new] |
 |---|---|---|
 | `question` | absent | none (free answer) |
-| `approve` | [now] `{tool, input, cut?}`; [new] §3.5 | `["approve", "deny"]` |
+| `approve` | [now] `{tool, input, cut?}`; [new] §3.5, without `cut` | `["approve", "deny"]` |
 | `plan` | `{plan: [{tool, reason}]}`, 1–20 steps; [new] each step also `{binding, operation, revision, range, scope}` (§3.5) | `["approve", "deny"]` |
 | `authorize` | `{service, url}`, `url` `http(s)://` | `["done", "deny"]` |
 
@@ -86,7 +90,7 @@ what they gave: any value for a free question; [new] `{choice: str, note?: str �
 
 | Reason | When | Anything shown? |
 |---|---|---|
-| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, [new] an approval whose `input_digest` does not match `input` (§3.5); or the service has no presenter | no |
+| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, [new] an approval whose `input_digest` does not match `input`, an approval with `cut`, a plan `range` with a bare `"any"` or an `{any}` without a reason (§3.5); or the service has no presenter | no |
 | `too_long` | the request is larger than `prompt()` bytes (34 815 at the default commit size) | no |
 | `withdrawn` | the asker withdrew it before it was shown | no |
 | shared | `unknown_op`, `too_large`, `conflict`, `released` | no |
@@ -152,15 +156,20 @@ An approval is the person's decision **bound to exactly what it approves**, neve
 | `binding` | `str` | the asker's own name for the endpoint the call will go to (for the Agent: service and binding number, e.g. `"mcp.github#3"`) |
 | `operation` | `str` | the operation that will be called |
 | `revision` | `str` | the tool's revision when asked (README §6; `agent.md` `offer_tool`) |
-| `input` | any | the request that will be sent, as shown; long texts may be cut |
-| `cut` | `true`, optional | `input` was cut for showing |
-| `input_digest` | `"sha256:" + 64 hex` | of the canonical JSON (JCS, `entelia_std.jcs`) of the **whole request actually sent**: after path mapping and fixed fields, not a model's raw input (README §6) |
+| `input` | any | the **whole** request that will be sent, without only its credential reference; never cut (decision B2 of 27 December). [now] `cut: true` marked an input cut for showing; [new] an approval with `cut` is `bad_request`. A request larger than one question (`too_long`) cannot be approved by digest; the asker covers it by a plan step or does not send it |
+| `input_digest` | `"sha256:" + 64 hex` | of the canonical JSON (JCS, `entelia_std.jcs`) of the **whole request actually sent**: after path mapping and fixed fields, not a model's raw input. The only field left out is a credential reference, whose principal, resource and scope are in `scope` (README §6) |
 | `scope` | `str \| object \| null` | the authority of the end the call goes through, **including its principal**, as its service states it (for example a Workspace `{prefix, mode}`, an MCP end's credential principal), or `null` if it states none (README §6). Never a lifetime |
 | `expires` | `{uses: int ≥ 1, until?: str}` | how long the approval lasts, a separate field: how many calls it allows (default 1), and the asker's turn it lasts until (decision B2). No time expiry: transitions read no clock; it comes later with a committed time input |
 
-**What Interaction checks:** the shapes above; and, when `cut` is absent, that `input_digest` is the digest of
-`input`, else `bad_request`. It records them with the call, shows them unchanged, and returns `ok {answer: {choice,
-note?}, by}`.
+**What Interaction checks:** the shapes above; that `cut` is absent; and that `input_digest` is the digest of
+`input`, else `bad_request`. `input` is the request without its credential reference (the one field README §6 leaves
+out), so the two always match. It records them with the call, shows them unchanged, and returns `ok {answer:
+{choice, note?}, by}`.
+
+**Seen whole before approved** [new, decision B2]: the prompt carries the whole `input`. A presenter may fold a long
+input for display, but it admits `approve` only from a person to whom it has shown all of it (§6.1); otherwise the
+only choice it may send for that person is `deny`. Interaction cannot see what a person was shown: this is the
+presenter's promise, a trust boundary (§5).
 
 **What the asker must check, before it sends the approved call** (part of this contract, done in the asker's own
 state and transitions):
@@ -175,10 +184,17 @@ If any differs, the approval does not cover the call: the asker asks again. `den
 
 **Plan approvals** (`kind: plan`) [new, decision B1]: each step names `{tool, reason, binding, operation, revision,
 scope, range}`, and the plan has one `expires`. `range` is shown to the person exactly as checked: an object naming
-every field of the request that will be sent (except `op` and the credential field), each `{is: v}`, `{one_of: [v,
-…]}` (≤ 16), `{under: path}` (a path field, within that directory) or `"any"`, shown as such (`agent.md` I.5); a
-field it does not name must be absent. The asker checks steps 0, 1, 3 and 4 above, and instead of step 2 that the
-request to be sent lies in the step's `range`; a call outside it asks again.
+every field of the request that will be sent (except `op`, the credential reference and a revision-check field such
+as MCP's `expect`, which `revision` fixes), each `{is: v}`, `{one_of: [v, …]}` (≤ 16) or `{under: path}` (a path
+field, within that directory) (`agent.md` I.5); a field it does not name must be absent.
+
+**No open field by default** (decision B1 of 27 December). A bare `"any"` is `bad_request`. A field may be left open
+only as `{any: <reason>}`, where the operation's specification allows it for that named field and gives the reason;
+the reason is shown with the field. Interaction checks only that a reason is there; that the specification allows
+it is the asker's check, and repeat safety is never such a reason.
+
+The asker checks steps 0, 1, 3 and 4 above, and instead of step 2 that the request to be sent lies in the step's
+`range`; a call outside it asks again.
 
 ## 4. Capabilities
 
@@ -208,12 +224,16 @@ request to be sent lies in the step's `range`; a call outside it asks again.
     when the presenter drops the settled prompt [now];
   - a `notify` leaves with its key, like any answer; the presenter decides how long it shows it;
   - a question **withdrawn after it was shown** stays recorded for the service's life: Formal's record retention never
-    removes a pending intent, and nothing outside needs settling (SEL10, "A question nobody answers"). It is ended by
-    a principal's answer that means "withdrawn", or by ending the service. A long-lived Interaction therefore grows
-    with withdrawn questions: see Open question 2;
+    removes a pending intent, and nothing outside needs settling (SEL10, "A question nobody answers"). [new] **It
+    therefore lives per conversation** (decision E2 of 27 December): by default an Interaction serves one
+    conversation and is stopped when that conversation has ended (§2), so its withdrawn questions end with it. An
+    Interaction shared by several conversations or kept for a long life is a deliberate choice of whoever makes it;
+    it then grows with withdrawn questions, bounded only by `bounds.state()`, past which new questions are not
+    taken;
   - nothing pending or owed leaves by clean-up.
-- **Trust boundary:** who a responder is, and who may see a question, is the presenter's authentication and policy;
-  Interaction checks only that the principal the presenter names is admitted by the question.
+- **Trust boundary:** who a responder is, who may see a question, and whether a person was shown an approval's whole
+  input before approving, are the presenter's authentication, policy and display; Interaction checks only that the
+  principal the presenter names is admitted by the question.
 
 ## 6. Failure and recovery, as the caller sees it
 
@@ -245,6 +265,10 @@ A presenter is any executor that holds the parent end. It must:
   while the prompt is pending; [new] read `show {text, observers, conversation}` on the parent end and show it;
 - authenticate each person, apply its own policy (`allowed`), and show a prompt and its resolution only to
   people both its policy and the question's `observers` allow;
+- [new] for `kind: approve`, show the person the whole `input` (folded for display if long, but all of it reachable)
+  and write `approve` for that person only after it was shown whole; for `kind: plan`, show every step's `range`,
+  each `{any: reason}` with its reason (§3.5);
+- [new] make one Interaction per conversation by default and stop it once the conversation has ended (§2, §5);
 - write **one `respond {iota, request, answer, principal}` at a time per prompt**, naming ι and a `request` of its
   own; write the next only after a `not_admitted` for the previous one;
 - treat `resolved` as the only resolution; never resolve a prompt itself;
@@ -422,7 +446,9 @@ given back, `ENDED`, terminate.
 |---|---|---|
 | decisions | free text; the Agent reads "yes", "ok", … (`packages/agent/src/entelia_agent/harness.py:130`, `tools.py:233-250`) | `choices` and `{choice, note?}`; `bad_answer` |
 | approval binding | `about = {tool, input, cut?}` (`protocol.py:114-115`); the Agent's approval holds for its work item and is sent to whatever end `tools[service]` is at send time (`tools.py:160-165`) | `binding`, `operation`, `revision`, `input_digest`, `scope`, `expires`; the asker's checks of §3.5 |
-| plan approval | binds tool **names** for the rest of the turn (`tools.py:242-244`) | steps bind binding, operation, revision, scope and an explicit `range` |
+| plan approval | binds tool **names** for the rest of the turn (`tools.py:242-244`) | steps bind binding, operation, revision, scope and an explicit `range`; no open field except `{any: reason}`, a bare `"any"` refused |
+| cut input | `about.cut` accepted (`protocol.py:114-115`) | refused: the whole input is sent and shown before `approve` |
+| withdrawn questions | kept for the service's life; one Interaction per session (`provider.py:228`) | one Interaction per conversation by default; withdrawn questions end with it |
 | one-way notice | none | `notify` → `show` on the parent end |
 | approval digest | — | over the request actually sent (README §6) |
 | repeat of a pending ask | `uncertain` at once, the answer later under the same key (`record.py:107`) | no reply until resolved or withdrawn |
@@ -439,8 +465,11 @@ given back, `ENDED`, terminate.
   withdrawal is read (I-13, line 759);
 - a resolution delivered across stop, Worker loss, release and the asker's end returned (I-12, lines 629-650);
 - [new] `bad_answer` and `too_long` leave the question pending; a repeat of a pending ask gets one reply only;
-- [new] an approval with a wrong `input_digest` is `bad_request`; the asker refuses to send a call whose binding,
-  revision, digest or scope changed after approval, or, under a plan, whose request is outside `range`;
+- [new] an approval with a wrong `input_digest`, with `cut`, or a plan with a bare `"any"` or a reasonless `{any}` is
+  `bad_request`; the asker refuses to send a call whose binding, revision, digest or scope changed after approval,
+  or, under a plan, whose request is outside `range`;
+- [new] a test presenter that writes `approve` without showing the whole input fails the presenter contract test;
+  an Interaction made for one conversation and stopped at its end leaves no withdrawn question behind;
 - [new] `notify` is shown once, and a repeat gets the recorded `ok`;
 - a Worker lost after every commit (I-07).
 
@@ -461,11 +490,11 @@ given back, `ENDED`, terminate.
 Settled 26 December and written in above: B1 (plans with an explicit `range`), B2 (expiry by uses and turn; time
 later), `notify`, the digest over the request actually sent.
 
-1. **A cut input.** When `cut` is set, the person approved a digest of an input they did not see whole. Should the
-   presenter be able to fetch the whole input, or should a cut input never be approvable (approve a plan `range`
-   instead)?
-2. **Withdrawn questions over a long life.** They stay recorded until the service ends (Formal). Make an Interaction
-   per conversation, so it ends with it, or have the presenter submit a principal's "withdrawn" answer for each?
+Settled 27 December and written in above: B1 (no open range field except a named `{any: reason}`), B2 (a cut input
+is never approved; the whole input is shown first), E2 (an Interaction per conversation by default), the digest
+leaving out only the credential reference.
+
+None left.
 
 ## Gaps found in the code
 

@@ -63,13 +63,21 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 answer has no room) [now, `std/keyed.py:157-160`], `released`, `conflict` (same key, other request)
 [now, `std/record.py:102-108`], `no_scope`, `bad_request` [now]. `bad_request` names the field [new].
 
-**Effect class.** One class for the whole executor (Formal `Tool.effectClass`), committed at creation, named in
-`describe.effects` with the per-operation repeat safety of §3.3; that list never changes the class. `nonrepeatable`
-[new]: every operation, reads included, commits an intent first (Formal: the cost is commits, not a guarantee).
-`idempotent` [now, `ws/__init__.py:41`]: only for a Workspace whose creator states that no two writers share a path
-(one writer, or exclusive writes only), because a Worker's re-run of a plain write can overwrite another writer's
-later change. Which one is the default is decided after the backends' guarantees are verified and the
-`nonrepeatable` form is measured (§3.4, Open question 1).
+**Effect class (decided 27 December: by the backend's real guarantees).** One class for the whole executor (Formal
+`Tool.effectClass`), committed at creation, named in `describe.effects` with the per-operation repeat safety of §3.3;
+that list never changes the class. There is no fixed default: the creator commits the class that the backend's
+**verified** statements (Part II §5) and the sharing of paths allow, and nothing weaker:
+
+- `idempotent` [now, `ws/__init__.py:41`]: only for a Workspace whose creator states that no two writers share a path
+  (one writer, or exclusive writes only), because a Worker's re-run of a plain write can overwrite another writer's
+  later change. It offers no conditional change.
+- `deduplicated`: only on a backend whose own tests show that it honours the call's `call_id` as a key for plain
+  changes (a repeat with the same `call_id` does nothing more). Neither the `filesystem` nor the `s3` backend states
+  this; neither may be committed `deduplicated`.
+- `nonrepeatable` [new]: every other case, and required where paths are shared or conditional changes are offered:
+  every operation, reads included, commits an intent first (Formal: the cost is commits, not a guarantee).
+
+A creator may always choose a more demanding class than the backend needs.
 
 ### 3.2 Operations, one by one
 
@@ -80,14 +88,16 @@ until settled (§6). A repeat under the **same** key always gets the recorded an
 **`describe {}` [new]** → `{scope: {prefix, mode}, effects, ops, abilities, limits, offer}`
 
 - `effects`: as [`tool.md`](tool.md) §4: the class, the operations marked "Repeat: yes" below, reads as
-  `effect_free`, and `fences`: `version` where versions do not return, `deadline` where `effect_deadline_ms` is
-  declared.
+  `effect_free`, the operations for which superseding is safe (§3.4), and `fences`: `version` only where the backend's
+  versions never recur, `deadline` only where `effect_deadline_ms` is declared and tested. On the `filesystem` and
+  `s3` backends the list is empty (§4).
 - `ops`: `{<op>: {revision: str}}` for every operation offered (README §6).
 - `offer`: `{tools: [ToolEntry]}` (`agent.md` I.3, "Standard bindings"), one entry per file operation this end may
   use (`read`, `list`, `glob`, `search`, `write`, `edit`, `delete`, as offered): its `operation`, `input_schema`,
   `answer: "result"`, `paths` (its path fields), `files: "changes"` for a change, and `revision` from `ops`. Data
   only.
-- `abilities`: `versions: bool`, `versions_return: bool` (an old version can come back), `conditional: bool`
+- `abilities`: `versions: bool`, `versions_return: bool` (an old version can come back, or the same version text can
+  be given to different content), `conditional: bool`
   (`expected_version`, `edit`), `proof: bool` (§3.4), `mkdir: bool`, `move: "atomic" | "none"`, `parts:
   {part_bytes, max_bytes} | null`, `search: bool`, `attachment: {kinds: [str], connections: ["copy" | "direct"]}`.
 - `limits`: `read_bytes`, `list_page`, `glob_limit`, `search_limit`, `search_bytes`; committed at creation, so every
@@ -144,8 +154,9 @@ until settled (§6). A repeat under the **same** key always gets the recorded an
   if absent), `unsupported`, `unavailable` (only when nothing was sent or the storage said it did nothing).
 - `uncertain` [new]: the storage was asked and gave no usable answer. Repeat: a plain write, **only where no other
   writer may change the path meanwhile** (a late first write would overwrite that change); an exclusive write, yes
-  (it never replaces a file); a conditional write, yes where `versions_return` is false (a late first call fails its
-  condition), but a `version_conflict` on the repeat says nothing about the first call (§6).
+  (it never replaces a file); a conditional write, yes only where `versions_return` is false (a late first call fails
+  its condition), so **not** on the `filesystem` or `s3` backend (§4), and a `version_conflict` on the repeat says
+  nothing about the first call (§6).
 
 **`delete {path, expected_version?: Version}`** → `{deleted: bool}` [now, `ws/__init__.py:126-127`]
 
@@ -160,7 +171,8 @@ in the way). Repeat: yes.
 **`move {from: Path, to: Path, expected_version?: Version, replace?: bool}` [new, optional]** → `{version?}`
 
 - Only where `abilities.move == "atomic"` (a rename on one filesystem). S3 has none: a copy and a delete are two
-  changes, and a crash between them leaves both; that is not offered as `move`.
+  changes, and a crash between them leaves both. **No non-atomic `move` is offered in the first version** (decided
+  27 December), on S3 or anywhere; a caller that wants one writes the new file and deletes the old as two calls.
 - Without `replace`, refused `exists` when `to` exists. A conditional change when `expected_version` is given.
 - Refusals: `read_only`, `out_of_scope` (either path), `not_found`, `exists`, `version_conflict {version}`,
   `unsupported`.
@@ -208,7 +220,7 @@ scope revocation; a scope ends when its holder gives the end back.
 | `describe`, `stat`, `read`, `list`, `glob`, `search` | no | yes | only in a `nonrepeatable` Workspace, after a lost Worker |
 | `write`, `delete` (plain) | yes | only with no other writer of the path | [new] yes |
 | exclusive `write`, `mkdir`, parts | yes | yes | [new] yes |
-| `write`/`delete`/`move` with `expected_version`, `edit` | yes | yes where versions do not return | yes |
+| `write`/`delete`/`move` with `expected_version`, `edit` | yes | yes only where versions never recur (not `filesystem`, not `s3`) | yes |
 | `narrow`, `derive`, `attach`, management | no (state only) | yes | no |
 
 ### 3.4 Conditional changes [new]
@@ -240,15 +252,46 @@ request replaced it, with nothing written in between by any **covered** writer. 
 uncovered one. Covered (in `describe` and §4): Workspace Workers and `copy` attachment holders that follow
 [`attachment.md`](attachment.md); on S3 every writer that uses conditions. **Not covered:** outside programs on a
 filesystem (the lock is advisory), an unconditional S3 PUT, and the commands of a `direct` attachment, which write
-without the lock. Where `versions_return` (S3), an old version can match `expected_version` again.
+without the lock. Where `versions_return` (both standard backends, §4), an old version can match `expected_version`
+again, so `ok` can follow a change by another writer that brought the version text back.
 
-**Fenced** (README §5): a lost conditional change can no longer land once the file is at another version, where
-versions do not return. A later `ok` of the same request closes the first entry as `superseded {by}` only then.
+**Fences (README §5).** A lost change is fenced only by a guarantee the backend states and its tests show:
+
+- `version`: the file is at another version **and** the backend's versions never recur. Then a late first call fails
+  its condition for good. A backend whose versions can recur gives no permanent `version` fence.
+- `deadline`: the backend declares `effect_deadline_ms` and refuses a change started earlier than that once it has
+  passed.
+
+**What the standard backends can and cannot fence:**
+
+- `filesystem`: **no fence.** Its version is made from the inode, times and size (Part II §5): a freed inode is
+  reused, a time has a granularity and can be set, and a size repeats, so a version seen once can be given again to
+  other content. It enforces no deadline either (a Worker writing the local disk has no outside party that refuses a
+  late write). So no lost change on it is ever `fenced`, `inspected` or `superseded`; such an entry closes only by the
+  proof tag (`happened`), by the ledger (`not_happened`, never sent) or by a resolver holder's decision on that
+  evidence (README §5), and until then it stays and counts against the bound.
+- `s3`: **no fence.** An ETag can recur (the same bytes give the same ETag), and the store enforces no deadline for
+  an in-flight PUT. Same consequence.
+- a Worker's own driver: only the fences it declares and its tests show.
+
+**Superseding (README §5, decided 27 December).** A later call closes a lost one as `superseded {by}` only when all
+hold: the first call is fenced; the later call came through the **same end**, on the same path within the same
+scope; its answer shows the requested effect achieved; and this specification says superseding is safe for the
+operation. It says so only for: a plain or exclusive `write` whose later call is the same request answered `ok`
+(the file then holds the requested content as written by that call); a `delete` whose later call is the same request
+answered `ok`; and `mkdir`. **Never** for a conditional `write`/`delete`, `move` or `edit`: a re-sent conditional
+change fails its condition and a rebuilt one is another change, so neither shows the first request's effect. On the
+standard backends nothing is fenced, so nothing is superseded there.
+
+**Inspection.** A caller's inspection of a file closes nothing on the standard backends (no fence), and elsewhere
+closes a call only while it is fenced and only with evidence that decides the call's contractual effect (the proof
+tag, for instance); a file that merely looks unchanged, or holds the requested text, is not such evidence: someone
+else may have written it.
 
 **Effect class.** A Workspace that offers conditional changes is `nonrepeatable` (§3.1); a read cut off by a lost
 Worker is answered `uncertain`, read again under a new key, and closed with basis `no_effect`. An `idempotent` Workspace
 refuses `expected_version`, `move` with it and `edit` with `unsupported`. **Before any is offered,** each backend's
-statements (Part II §5) are verified by its own tests, then the `nonrepeatable` cost is measured (Part II §3).
+statements (Part II §5) are verified by its own tests.
 
 ## 4. Capabilities
 
@@ -257,7 +300,8 @@ statements (Part II §5) are verified by its own tests, then the `nonrepeatable`
 | | `filesystem` [now] | `s3` [now] | a Worker's own driver |
 |---|---|---|---|
 | `versions` | yes | yes (ETag) | as declared |
-| `versions_return` | no | yes | as declared |
+| `versions_return` | yes: inode, times and size can recur (§3.4) | yes | as declared |
+| fences (`describe.effects.fences`) | none (§3.4) | none (§3.4) | only those declared and tested |
 | ranged reads | yes | yes | optional [now, `ws/backend.py:49-52`] |
 | `conditional`, `proof` | [new] yes; `proof` only where the filesystem has extended attributes | [new] yes | as declared |
 | conditional delete | [new] yes | [new] only where the store honours `If-Match` on DELETE; else `unsupported` | as declared |
@@ -292,9 +336,11 @@ statements (Part II §5) are verified by its own tests, then the `nonrepeatable`
   being written and a call in flight are never dropped. The Workspace lives as long as the system may (it holds no
   Worker while idle); its normal ending is `close` through the management end (§7).
 - **Trust boundary:** the scope check is the Workspace Worker's own code (Formal `H_scope`): its storage
-  configuration reaches the whole resource. Isolation between scopes is therefore kept by trusted Workspace Workers,
-  not enforced by the storage; the backend only refuses a physical target outside the prefix it is given
-  [now, `ws/backend.py:1-6`]. The filesystem writers' lock is advisory [now, `ws/storage.py:18-22`].
+  configuration reaches the whole resource. The limit between scopes is therefore a **trusted-Worker limit**, kept by
+  trusted Workspace Workers, and is named as such, never as isolation: no storage or physical boundary enforces it;
+  the backend only refuses a physical target outside the prefix it is given [now, `ws/backend.py:1-6`]. The
+  filesystem writers' lock is advisory [now, `ws/storage.py:18-22`]. (Allowed by the owner's decision of 27 December,
+  C4, as long as it is named apart from physical isolation.)
 
 ## 6. Failure and recovery, as the caller sees it
 
@@ -309,7 +355,7 @@ statements (Part II §5) are verified by its own tests, then the `nonrepeatable`
 | `refused(no_match | ambiguous | overlap)` | an `edit` that cannot apply; nothing changed | read again, make each `old` unique |
 | `refused(unavailable)` | nothing was sent, or the storage said it did nothing | send again later, a new key is fine |
 | `refused(unsupported)` | this Workspace or backend does not offer it | see `describe` |
-| `uncertain {call_id?}` | a change may or may not have landed | keep the `call_id`. Ask `check_effect`: a conditional change answers `happened` where the file carries the proof. Otherwise inspect the file. Send again under a new key only where the operation is repeat-safe for you (§3.3); a later `ok` does **not** settle the first call: its entry closes by evidence, or as `superseded {by}` once it is fenced (§3.4), and otherwise stays and is listed by `unsettled` (README §5) |
+| `uncertain {call_id?}` | a change may or may not have landed | keep the `call_id`. Ask `check_effect`: a conditional change answers `happened` where the file carries the proof. Looking at the file decides nothing by itself (§3.4, *Inspection*). Send again under a new key only where the operation is repeat-safe for you (§3.3); a later `ok` does **not** settle the first call: its entry closes by evidence, or as `superseded {by}` under all the conditions of §3.4 (never on the standard backends, which give no fence), and otherwise stays and is listed by `unsettled` (README §5) |
 | `uncertain` on a read (only in a `nonrepeatable` Workspace) | the read was cut off by a lost Worker | read again under a new key; the first entry closes with basis `no_effect` (a read changes nothing) |
 
 ## 7. Endpoint rules
@@ -437,20 +483,21 @@ REQUESTED --valid--> INTENT_COMMITTED --> APPLYING --> DONE | CONFLICT | UNCERTA
   `UNCERTAIN`: anything else after `INTENT_COMMITTED`: `uncertain {call_id}`.
 - **A Worker that finds an open intent never applies the change again** (H_NR). It answers `uncertain`.
 - `reconcile` [new, the shared hook `std/tool.py:87`]: `happened` if `tag_of` the current file is the call's
-  `call_id`; `not_happened` only if the ledger shows that the call was never reserved; `fenced` if the file is at
-  another version and `versions_return` is false (reported in `check_effect.fenced`; a later `ok` of the same
-  request may then close it as `superseded`); otherwise `unknown`. A read: `no_effect`.
+  `call_id`; `not_happened` only if the ledger shows that the call was never reserved; `fenced` only on a backend
+  whose versions never recur, when the file is at another version, or whose tested `effect_deadline_ms` has passed
+  (reported in `check_effect.fenced`; a later call may then close it as `superseded` under Part I §3.4); otherwise
+  `unknown`. On the `filesystem` and `s3` backends `fenced` is never reported. A read: `no_effect`.
 
-**Deciding the default class, in order** (Part I §3.1; Open question 1). Formal gives each Tool one class, the
-most demanding it needs, and states that a Workspace with non-repeatable writes records an intent before each read
-too (`spec/sel.md`, Tool); no per-operation class is added. The cost of `nonrepeatable`: one more commit for every
-`read`, `stat`, `list` and `search`.
+**Choosing the class** (Part I §3.1, decided 27 December). Formal gives each Tool one class, the most demanding it
+needs, and states that a Workspace with non-repeatable writes records an intent before each read too
+(`spec/sel.md`, Tool); no per-operation class is added. The cost of `nonrepeatable`: one more commit for every
+`read`, `stat`, `list` and `search`. The class follows the backend's verified statements (§5), in this order:
 
-1. keep today's `idempotent` form [now], listed as a gap where paths are shared;
-2. verify each backend's statements (§5) with its own tests: conditional replace and delete, who is covered,
-   whether versions return, proof, `effect_deadline_ms`;
-3. measure the `nonrepeatable` form on the verified backends;
-4. then choose the default; a creator may always choose `nonrepeatable`.
+1. verify each backend's statements with its own tests: conditional replace and delete, who is covered, whether
+   versions recur, proof, `effect_deadline_ms`, deduplication by `call_id`;
+2. the creator commits `idempotent` only with the one-writer statement, `deduplicated` only on a backend whose
+   deduplication test passes (neither standard backend), otherwise `nonrepeatable`;
+3. today's fixed `idempotent` [now] stays a gap wherever paths are shared.
 
 No separate edit executor and no Formal change are needed.
 
@@ -509,11 +556,14 @@ before the use [now, `ws/backend.py:1-6`]. Failures: `OutOfScope`; `Unavailable`
 | conditional delete | under the same lock | only where the store honours `If-Match` on DELETE (`conditional_delete`); else `unsupported` [now, `attachment.py:262-278`] |
 | who is covered | Workspace Workers and attachment holders that follow [`attachment.md`](attachment.md); **not** outside programs: the lock is advisory [now, `ws/storage.py:18-22`] | every writer that uses conditions; an unconditional PUT by anyone is not covered |
 | proof per request | extended attribute `user.entelia.call` [new]; none where the filesystem has no xattrs (says so) | object metadata `entelia-call` [new] |
-| can a version return | no: inode, times and size [now, `ws/storage.py:93-95`] | yes: the same bytes can give the same ETag, so an old version may match again |
+| can a version return | **yes**: the version is made from inode, times and size [now, `ws/storage.py:93-95`]; an inode is reused after a delete, times have a granularity and can be set, sizes repeat, so the same version can be given to other content. No permanent `version` fence | yes: the same bytes can give the same ETag, so an old version may match again. No permanent `version` fence |
+| deadline | none: no outside party refuses a late local write; `effect_deadline_ms: None` | none for an in-flight PUT; `effect_deadline_ms: None` |
+| deduplication by `call_id` | no | no |
 
-**Declared facts** (a class attribute of the backend): `versions_return: bool`, `proof: bool`, `covers:
-"workspace_and_attachments" | "conditional_writers"`, `effect_deadline_ms: int | None` (after it a started change
-can no longer land; `None`: no such promise).
+**Declared facts** (a class attribute of the backend): `versions_return: bool` (true wherever a version text can
+recur, for any reason), `proof: bool`, `covers: "workspace_and_attachments" | "conditional_writers"`,
+`effect_deadline_ms: int | None` (after it a started change can no longer land; `None`: no such promise),
+`deduplicates: bool` (a plain change repeated with the same `call_id` does nothing more).
 
 **Tests at three levels** (C.10): the common contract for every backend [now, `tests/test_storage_contract.py`];
 each optional ability only where declared; each backend's own statements (a version that returns on S3; the lock
@@ -538,9 +588,9 @@ are one commit.
 |---|---|
 | before the intent commit | nothing happened; the next activation serves the call from the start |
 | after the intent commit, before the ledger reservation | the next activation closes the reservation and answers `uncertain`; `reconcile` can say `not_happened` (never reserved) |
-| after the reservation, before or during `replace_if` | `uncertain`; `reconcile`: `happened` if the file carries the `call_id`; `fenced` if it is at another version that cannot return; else `unknown` |
+| after the reservation, before or during `replace_if` | `uncertain`; `reconcile`: `happened` if the file carries the `call_id`; `fenced` only if it is at another version on a backend whose versions never recur (never on `filesystem` or `s3`); else `unknown` |
 | after `replace_if` returned, before the result commit | `uncertain`; `reconcile`: `happened` by the tag; if the file was replaced since, `fenced` or `unknown` as above |
-| a plain write, after its intent | `uncertain`; never repeated by the Workspace; closed by evidence, or `superseded` once fenced (`effect_deadline_ms` passed, where declared) |
+| a plain write, after its intent | `uncertain`; never repeated by the Workspace; closed by evidence, or `superseded` under Part I §3.4 once fenced (a tested `effect_deadline_ms` passed, where declared; never on `filesystem` or `s3`) |
 | after the result commit | the recorded answer is sent again |
 | a read, after its intent | `uncertain`; the caller reads again under a new key; the first entry closes with `no_effect` (Formal's stated cost) |
 
@@ -562,9 +612,10 @@ Each line is one commit of the Workspace (W) or of a caller (C).
    ledger `unsettled`; `reply uncertain {call_id}`. C: `check_effect` → `reconcile` finds `user.entelia.call =
    call_id` → `happened`; C records `happened`; the entry is `done`.
 8. **Write, storage gave no answer** [new]. W: `write` raises `Unknown`; commit the entry; `reply uncertain`. C is
-   the path's only writer, so it sends the write again under a new key; `ok`. The first entry stays unsettled
-   (listed by `unsettled`) until the backend's `effect_deadline_ms` has passed (fenced); then C closes it as
-   `superseded {by}`. On a backend without that promise it stays until C decides it from evidence.
+   the path's only writer, so it sends the same write again through the same end under a new key; `ok`. The first
+   entry stays unsettled (listed by `unsettled`). On a backend with a tested `effect_deadline_ms`, once it has passed
+   (fenced), C closes it as `superseded {by}` (Part I §3.4). On `filesystem` and `s3` (no fence) it stays until C
+   decides it from evidence about that call (README §5).
 9. **End given back.** C transfers its end over itself. W: holds both ends; `close`; drops the scope and its settled
    entries.
 
@@ -576,12 +627,12 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 | 2 | `list` refused `too_large` past one answer (`ws/__init__.py:116-117`) | paged: `{limit?, cursor?}` → `next` iff cut (README §7) |
 | 3 | no `describe`, `glob`, `search`, line reads | added (§3.2); `describe` carries `effects` and `ops[op].revision` |
 | 4 | `version` is only an observation; no compare-and-set (programs.md §10.0) | `expected_version`, `edit`, `move`, `mkdir`, where declared |
-| 5 | one class, `idempotent`, fixed in the type (`ws/__init__.py:41`), though paths are shared | `class_of` from the committed `effect_class` [`std/tool.py:121-123` exists]; `idempotent` only with the one-writer statement |
+| 5 | one class, `idempotent`, fixed in the type (`ws/__init__.py:41`), though paths are shared | `class_of` from the committed `effect_class` [`std/tool.py:121-123` exists], chosen by the backend's verified statements; `idempotent` only with the one-writer statement |
 | 6 | non-UTF-8 text answers `not_found` (`ws/__init__.py:175-176`) | `not_text` |
 | 7 | `attach` takes no arguments and answers `{driver, resource, prefix, mode}` (`ws/__init__.py:93-94`); it goes through `invoke` and the ledger | `attach {prefix?, mode, connection, kinds}` answering a typed attachment; local ([`attachment.md`](attachment.md)) |
 | 8 | the `.entelia` exclusion for direct access is in the Sandbox's code (`packages/sandbox/src/entelia_sandbox/attachment.py:57-62`) | the issuer states it: `attach_excluded`, carried in the attachment |
 | 9 | refusals carry free text after the reason (`out_of_scope: path must be absolute, within …`) | reason name first, then a typed detail field |
-| 10 | the package description lists only `read`, `list`, `stat`, `write`, `delete` (`ws/entelia.yaml:11-28`) | every operation, with its schema and class |
+| 10 | the package description lists only `read`, `list`, `stat`, `write`, `delete` (`ws/entelia.yaml:11-28`) | every operation, with its schema and class, as reference information; the runtime `describe` decides what is offered (decided 27 December, D) |
 | 11 | no request proof stored with a file | `tag` with each conditional change, where `proof` |
 | 12 | `bad_request` and `no_scope` decided in a transition, after a commit of the call | in the handler |
 | 13 | a part sent twice for one offset is `refused(conflict: …)` (`ws/parts.py:185`) | `part_conflict`; `conflict` only for a reused key (README §6) |
@@ -594,7 +645,9 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 - **Each transition:** guard and postcondition per operation; `narrow` refused beyond scope; scope dropped on close;
   answers in any order across several callers.
 - **Backend levels:** the common contract; `conditional`, `proof`, `move`, `search` only where declared; S3's
-  returning version; the lock not covering an outside writer.
+  returning version; a filesystem version given again to other content (a file deleted and another written with the
+  same size and time, reusing the inode), so the backend declares `versions_return`; no `fenced` and no `superseded`
+  on either standard backend; the lock not covering an outside writer.
 - **No `refused` hides an effect:** each backend is made to fail before, during and after a change; the answer is
   checked against the storage.
 - **Edit:** `no_match`, `ambiguous`, `overlap`, `version_conflict`; two writers on one file; a Worker lost at each row of §6.
@@ -615,10 +668,8 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 
 ## Open questions
 
-1. **Default effect class** (Part II §3): chosen after the backends are verified and `nonrepeatable` is measured.
-   Should plain writes on a backend that accepts a key become `deduplicated` instead (Formal's restore paragraph:
-   "non-repeatable or deduplicated when the storage accepts the key"), with the `call_id` tag checked on a repeat?
-2. **`move` on S3:** not offered. Is a non-atomic copy then delete worth offering with a stated partial result?
+None left by the 27 December decisions (the class follows the backend's verified guarantees, Part I §3.1; no
+non-atomic `move` in the first version, Part I §3.2).
 
 ## Gaps found in the code
 
@@ -628,8 +679,11 @@ Each line is one commit of the Workspace (W) or of a caller (C).
   plain write, wrong for a future conditional one (the retry would see a failed condition).
 - `list` and `stat` on S3 are separate requests from `read`; a `read` takes the size from a `stat` and the bytes
   from a later GET (`ws/s3.py:109-121`); the version comes from the GET, so it is consistent, but `size` may be stale.
-- The package description (`ws/entelia.yaml`) omits `narrow`, `derive`, `attach` and the parts operations, so a
-  caller that learns operations from descriptions does not see them.
+- The package description (`ws/entelia.yaml`) omits `narrow`, `derive`, `attach` and the parts operations. A
+  manifest's operations are reference information only (decided 27 December, D): a caller learns what is offered from
+  the runtime `describe`, so the omission misleads readers but decides nothing.
 - No invariant forbids two `scopes` entries for one end; `scope()` takes the first (`ws/__init__.py:65-67`).
 - The class is `idempotent` (`ws/__init__.py:41`) though several holders may share a path: a Worker lost after a
   plain write repeats it and can overwrite another writer's later change.
+- The filesystem version is made from inode, times and size (`ws/storage.py:93-95`), and these can recur; nothing in
+  the code may treat a changed version as a permanent fence.

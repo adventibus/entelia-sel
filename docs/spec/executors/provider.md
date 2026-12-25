@@ -39,7 +39,7 @@ C6.1 E3) are those the code cites; nothing here changes Formal or the Engine.
 | **parent end** | the `Stop` notice | the field `parent` at creation. [new] For a Provider made by `prov` of `std.provider`, the template sets it to `{"$ref": "handover"}`, so whoever holds `g` (§3.1) holds it; [now] a Provider the Session Provider spawns for one session | nothing beyond a use end |
 
 - **`Stop` needs the management right:** the admin end or the parent end. From a use end it means nothing: [now]
-  left unread; [new] counted in `strays` and dropped, so the channel can close.
+  left unread; [new, approved 27 December] counted in `strays` and dropped, so the channel can close.
 
 - Authority comes from the end a request arrived through [now]. Nothing in `def` can grant anything.
 - There is no `narrow`. A narrower Provider is another Provider with fewer policies, made by `prov` of `std.provider`
@@ -142,6 +142,11 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
   current `withdrawn`), and a change still passing is never dropped. Each child's spawn end goes when the child
   gives its end back (Gaps). A Provider may live as long as the system; its normal ending is `Stop` (§3.5), which
   ends no child. A session's Provider ends when the session gives its `g` back ([`session.md`](session.md) §1).
+- **Runtimes per user are limited by the backend** (decided 27 December). A Provider counts no children per user
+  or per requesting end and has no `limit` in a policy: its count could only be per Provider, and a child that never
+  gives its spawn end back would never leave it. The backend that hosts the runtimes (the Sandbox backend,
+  [`sandbox.md`](sandbox.md) §5.3) refuses a creation beyond its limit, and that refusal reaches the caller through
+  the child's own answer, never through `prov`.
 
 ## 6. Failure and recovery as the caller sees it
 
@@ -304,7 +309,7 @@ recovered
 | P1 | no way to ask a Provider what it can make | `describe` (§3.2), paged by README §7 |
 | P2 | every `def` problem is `not_allowed` (`policy.py:105-125`) | `bad_def: <field>`; `not_allowed` only for the type |
 | P3 | `def` required; a missing `def` is `not_allowed` | `def` optional, default `{}` |
-| P4 | a Provider with no `parent` never ends; `Stop` from others stays unread (`provider.py:183-187`) | `Stop` also through `admin`; from a use end dropped |
+| P4 | a Provider with no `parent` never ends; `Stop` from others stays unread (`provider.py:183-187`) | `Stop` also through `admin`; from a use end dropped (approved 27 December) |
 | P5 | requests not typed | a schema per operation, checked in `asked` (`bad_request`) |
 | P6 | a policy operation through a use end is `refused(not_admin)` (`provider.py:143`) | `not_permitted`, the shared name (README §6) |
 | P7 | the per-session `agents` Provider is spawned by the Session Provider with only `{init, parent}`: no `admin`, empty `withdrawn` (`packages/session/src/entelia_session/provider.py:228`) | made by `prov` of `std.provider` from a managed Provider, so it inherits and acknowledges the withdrawal policy (§5; [`session.md`](session.md) §1, §3.1) |
@@ -337,11 +342,8 @@ values; no end at any depth; delayed provisioning refused and a restore brings t
 
 ## Open questions
 
-1. **Runtimes per user.** Master plan C.5.3 says the Provider's policy or the backend enforces the number of runtimes per
-   user. A Provider already holds each child's spawn end, and that channel comes back when the child ends, so it could
-   count live children per requesting end without new messages. But a child whose template does not name `self` never
-   gives that end back before it terminates, and the count would be per Provider, not per user across Providers.
-   Should the count be the backend's (recommended), or the Provider's, as a new optional `limit` in a policy?
+None left by the 27 December decisions (runtimes per user limited by the backend, §5; dropping a `Stop` from a use
+end approved, §2).
 
 ## Gaps found in the code
 

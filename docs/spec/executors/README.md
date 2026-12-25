@@ -144,19 +144,24 @@ reproduced with `examples/compositions/word_count.py`: calls 65 to 70 were all r
 
 1. **What happened** is a fact about one call: `happened` or `not_happened`, recorded only with evidence about *that
    call's* effect: the backend's own answer about the call (a lookup by `call_id`, a deduplication record, a version
-   written with the call's id), or the caller's inspection of what the call could have changed. A passed deadline, a
+   written with the call's id), or the caller's inspection (`inspected`), allowed only **while the call is fenced** and
+   only with evidence that decides the call's contractual effect (not merely that a file looks unchanged). A passed deadline, a
    gone process or a later successful call is **not** such evidence by itself.
 2. **Whether the call can still take effect** (`fenced`): the backend's stated guarantee that the first call can no
    longer land, such as a deadline the backend enforces by refusing late requests, an ended process that was the only
-   path, or a version condition that no longer holds. Fenced says nothing about whether it already happened.
+   path, or a version condition that no longer holds. A version fence is permanent only where the backend's versions
+   never come back (a filesystem's inode, size and time can recur; such a backend states it cannot give a permanent
+   `version` fence). Fenced says nothing about whether it already happened.
 3. **Whether sending again is safe** (`repeat_safe`): a property the operation's specification states, given the
    backend's guarantees and concurrent callers. A plain overwrite is not repeat-safe where another caller may write in
    between, because a late first call could overwrite that change; a conditional change on a version is.
 
 A caller may send again under a new key when (3) holds and the first call is fenced or a late landing is harmless; the
-first entry stays unsettled. Such an entry is closed only by (1), or, when the first call is fenced and a later call
-with the same request was answered `ok`, by `superseded {by: call_id}`: a record that the effect is covered, **not** a
-claim that the first call did not happen. An entry that is neither decided nor fenced stays, counts against the bound
+first entry stays unsettled. Such an entry is closed only by (1), or by `superseded {by: call_id}` when **all** hold
+(decided 26 December): the first call is fenced; the later call went through the same end (no other end), to the same
+resource and scope; the later call's result shows the requested effect was achieved (`ok` alone is not enough: a
+failed command or a partial sync can be `ok`); and the operation's specification states superseding is safe for it.
+`superseded` records that the effect is covered, **not** a claim that the first call did not happen. An entry that is neither decided nor fenced stays, counts against the bound
 and is listed (`unsettled`); nothing closes it by guess.
 
 The names every specification uses (`tool.md` §3.2): closings `happened`, `not_happened`, `superseded {by}`; bases
@@ -212,9 +217,13 @@ effect twice, so it may be done only after the first call is settled, or by some
   an end to someone who should have less unless the service's contract says that end carries less.
 - **Approvals bind to what they approve [new]:** the end (binding), the operation, the tool's revision, `input_digest`
   (`sha256:` + hex of the JCS form of the whole **request actually sent**, after path mapping and fixed fields, not the
-  model's raw input) and the `scope`, never a tool name alone. **`scope` means the
+  model's raw input) and the `scope`, never a tool name alone. **The only field left out of the digest is a credential
+reference** (an opaque reference may be renewed between approval and send); the reference's principal, resource and
+scope are inside the digest through `scope`, so a renewal for another principal or scope breaks the approval. **`scope` means the
   authority of the end the call goes through, including its principal**; how long an approval lasts is `expires {uses,
-  until?}`, a separate field. The approval's answer is `{choice, note?}`; the asker checks `choice == "approve"` and
+  until?}`, a separate field. A plan's input `range` never uses `"any"` by default; a specification may allow it only
+  for a named field with a stated reason (repeat safety is not such a reason). A cut input is approved only after the
+  person has seen it whole. The approval's answer is `{choice, note?}`; the asker checks `choice == "approve"` and
   re-checks every bound field before sending.
 - **Using and managing are different ends [new]:** operations that end or suspend something for everybody need a management end.
 - **Refusal names shared by all [new]:** `not_permitted` when the end lacks the right for the operation; `no_scope` /

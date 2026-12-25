@@ -28,11 +28,13 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 - **What it is.** A holder that holds a scoped Workspace end asks for an **attachment**: a typed statement of which
   storage, which scope, which mode, and which rules the holder must follow when it reaches that storage itself.
   Formal `H_K`: every credential with which a holder configures its implementation was read in an `ok` answer to
-  `attach` through an end it owned.
+  `attach` through an end it owned; for a scoped credential, what is read there is its opaque reference (§3), and the
+  credential is obtained only through that reference.
 - **What it is not.**
-  - Not a secret, unless it carries a scoped credential (§3). [now] the holder's own Worker configuration reaches
-    the storage; the attachment names what part of it the holder may touch (`ws/__init__.py:93-94`,
-    `sb/attachment.py:3-6`).
+  - **Never a secret** (decided 27 December, C5; Formal `H_cred`): no real credential is in an attachment, a commit,
+    the journal or a message, however short-lived; a scoped credential travels only as an opaque reference (§3).
+    [now] the holder's own Worker configuration reaches the storage; the attachment names what part of it the holder
+    may touch (`ws/__init__.py:93-94`, `sb/attachment.py:3-6`).
   - Not an endpoint. No end travels in an attachment.
   - Not a lock, a lease or a subscription. It promises nothing about later changes by others.
   - Not revocable. Formal has no revocation of credentials; a restore does not withdraw one already used.
@@ -40,9 +42,16 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
   works the same as one with many.
 - **The trust boundary.** An attachment **without** a scoped credential is a promise kept by the holder's own Worker
   code: that Worker's storage configuration reaches the whole resource, and only its code keeps to the scope, the mode
-  and the excluded paths (`H_K`). That is trust in the holder's Workers, **not** isolation enforced by the storage.
-  Only a scoped credential (§3), or a runtime the holder's backend isolates (`H_S`), moves a limit to something that
-  enforces it on every path. Each attachment says which (`enforced`, §3).
+  and the excluded paths (`H_K`). That is a **trusted-Worker limit**, **not** isolation enforced by the storage or by
+  any physical boundary, and it is always named so (`enforced: holder`). It is allowed, on a filesystem in production
+  too (decided 27 December, C4), as long as it is never presented as isolation. Two other limits are kept apart from
+  it:
+  - a runtime the holder's backend isolates (`H_S`) limits what the holder's **commands** reach (with `direct`, the
+    mount; read-only for `r`); it does not limit the holder's Worker, which in `copy` still reaches the whole
+    resource;
+  - only a scoped credential (§3) makes the **storage** refuse the holder's Worker outside the scope, on every path
+    (`enforced: storage`).
+  Each attachment says which applies to the Worker's own access (`enforced`, §3).
 
 ## 2. Ends and authority
 
@@ -80,11 +89,19 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 | `resource` | str | the storage's identity; the holder reaches it by its own configuration under this name |
 | `scope` | `{prefix: Path, mode: Mode}` | exactly what the holder may touch |
 | `excluded` | [str] | patterns relative to the resource root that the holder must neither read, copy in, show, nor write: at least the issuer's own paths, and the issuer's `attach_excluded` (default `**/.entelia`) |
-| `versions_return` | bool | whether an old version can match again |
+| `versions_return` | bool | whether a version can match again (an old one comes back, or the same version text is given to other content); true for both kinds of §4 |
 | `conditional` | `{replace: bool, delete: bool}` | which conditional changes the storage supports for holders |
 | `proof` | bool | whether a change can carry a request tag (§7) |
-| `credential` | object \| null | [new, where the backend can] a short-lived credential the storage itself limits to `scope` (S3: STS session policy on the prefix, read-only for `r`), with `expires`; carried only in the answer to the holder (Open question 2) |
-| `enforced` | `"storage"` \| `"holder"` | `storage` only with `credential`; otherwise the holder's Worker keeps the scope |
+| `credential` | `{ref: str, expires} \| null` | [new, where the backend can] an **opaque reference** to a short-lived credential that the storage itself limits to `scope` (S3: STS session policy on the prefix, read-only for `r`). The reference is not the credential and alone grants nothing (below) |
+| `enforced` | `"storage"` \| `"holder"` | `storage` only with `credential`; otherwise the holder's Worker keeps the scope (a trusted-Worker limit) |
+
+**The credential reference [new] (decided 27 December, C5).** The holder's Worker redeems `credential.ref` out of
+band, with its own Worker identity from its configuration, at the credential service the deployment names
+(Part II §5), and receives the real short-lived credential there. That credential lives only in the redeeming
+Worker's memory: never in a commit, the journal, a message, a request or the runtime's `env` by request. The
+reference names its resource, scope, mode and expiry, which are also in this answer; it is redeemable only by a
+Worker that hosts the holder, and only for that scope. A reference may be renewed by asking `attach` again; a
+reference for another principal or scope is another attachment.
 
 [now] `ok {driver, resource, prefix, mode}` for the end's whole scope (`ws/__init__.py:93-94`); the holder treats
 `driver` as the kind (`sb/attachment.py:293-301`) and applies the exclusions and rules from its own code.
@@ -92,9 +109,10 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 **Refusals:** `no_scope`; `beyond_scope` (prefix or mode wider than the end's); `no_common_kind {offered: [str]}`;
 `connection_unsupported {offered: [str]}`; `bad_request {field}`.
 
-- **Effect:** none outside without a `credential`; no storage call [new: today it passes through the issuer's
-  invocation path, Part II §8 row 8]. Never `uncertain`. Repeat: yes. Issuing a credential calls the storage's
-  token service: a read for this contract (a lost one is simply asked again; it expires by itself).
+- **Effect:** none outside; no storage call [new: today it passes through the issuer's invocation path, Part II §8
+  row 8]. Never `uncertain`. Repeat: yes. Issuing a credential reference makes no outside change; redeeming it is the
+  holder Worker's read at the credential service (a lost one is simply redeemed or asked again; the credential
+  expires by itself).
 - **When the holder asks:** before **each** command or start that touches the files [now, `sb/__init__.py:142-147`,
   `:176-179`], and once at `bind` to check it [new]. So an end whose channel was closed, or a Workspace that now
   refuses, stops new commands; nothing else revokes.
@@ -124,7 +142,9 @@ over `ws/targets.py`, `ws/storage.py` and `sb/attachment.py`]:
    [now, `ws/storage.py:226`].
 6. **Conditional delete:** the same lock, compare, `unlink`, `fsync` the directory [now, `sb/attachment.py:165-178`].
 7. **Proof** [new]: the extended attribute `user.entelia.call` set on the temporary file before the rename.
-8. **Versions do not return.**
+8. **Versions can recur.** A version is made from inode, times and size; an inode is reused, times have a granularity
+   and can be set, sizes repeat. So no version gives a permanent fence ([`workspace.md`](workspace.md) §3.4); the
+   write-back's conflict check compares content digests (§6), not versions alone.
 
 **`s3/v1`:**
 
@@ -195,8 +215,8 @@ folder, so also Skill scripts there: a Skill's script is copied out before a com
 paths, never remove these.
 
 **Lifetime and clean-up.** The issuer keeps nothing per attachment: the answer goes when its key is released. A
-holder's copy and manifest live with its runtime and go when the runtime is disposed. A credential ends at its
-`expires`; the holder asks again before each command, so none outlives the holder's use. Formal: an attachment
+holder's copy and manifest live with its runtime and go when the runtime is disposed. A credential and its reference
+end at `expires`; the holder asks again before each command, so none outlives the holder's use. Formal: an attachment
 already used is not withdrawn by a restore.
 
 ## 6. Failure and recovery, as each side sees it
@@ -343,8 +363,15 @@ back over the binder's end, clear `ws`, answer `refused(not_attachable {why})`.
 | `put_if(rel, allowed, data, tag?)` | `done` or `conflict`, by the kind's conditional method; durable on `done` | `Unknown` after sending → the command is `uncertain` |
 | `delete_if(rel, allowed, tag?)` | `done`, `conflict` or `unsupported` | as above |
 
+**Credential service [new]** (only where an attachment carries `credential`): `redeem(ref, worker_identity) →
+credential | Rejected`. Must guarantee: it answers only a Worker that hosts the holder named by the reference; the
+credential it returns is limited by the storage to the reference's resource, scope and mode and ends at `expires`;
+the reference alone, without that Worker identity, gets nothing. How references are made and checked is the
+deployment's; nothing of the credential reaches the Engine.
+
 **Tests at three levels** (C.10): every holder module against every issuer backend of its kind; `proof` only where
-declared; S3's `conditional_delete` false and true; the advisory lock not covering an outside writer.
+declared; S3's `conditional_delete` false and true; the advisory lock not covering an outside writer; a filesystem
+version given again to other content.
 
 ## 6. Worker realization
 
@@ -396,7 +423,7 @@ W is a commit of the Workspace (issuer), S of the Sandbox (holder), C of a calle
 | 10 | write-back accepts equal content as done, silently | the same, stated (§7), with a request tag where `proof` |
 | 11 | no stale rule for callers | §6 |
 | 12 | a refused `bind` is not possible to tell apart from a later `attach` refusal; `bind` does not check | `bind` checks with an `attach` and gives the end back on refusal |
-| 13 | no credential: every holder Worker reaches the whole resource | `credential` and `enforced: storage` where the backend can (S3 STS); otherwise `enforced: holder`, stated |
+| 13 | no credential: every holder Worker reaches the whole resource | `credential` (an opaque reference, redeemed out of band) and `enforced: storage` where the backend can (S3 STS); otherwise `enforced: holder`, stated as a trusted-Worker limit |
 | 14 | `attach` has no `prefix` | `prefix` within the end's |
 
 ## 9. Tests that prove it
@@ -418,16 +445,16 @@ W is a commit of the Workspace (issuer), S of the Sandbox (holder), C of a calle
 - **A Workspace never presumes a holder:** the full Workspace suite passes with no Sandbox package installed.
 - **Trust boundary:** with `enforced: storage`, a holder that tries a key outside the prefix, or a write through an
   `r` credential, is refused by the storage itself; with `enforced: holder`, the test states that only the holder's
-  code stops it.
+  code stops it, also when the runtime is isolated.
+- **No secret in a commit:** the journal of a run with `enforced: storage` contains the reference and never the
+  credential; the reference redeemed without the holder's Worker identity is refused.
 
 ---
 
 ## Open questions
 
-1. **Scoped credentials beyond S3:** a filesystem has no per-prefix token. Is `enforced: holder` acceptable there for
-   production, or must a filesystem holder run its storage access in an isolated helper that sees only the prefix?
-2. **A credential in a commit:** the attachment answer is committed in the holder's channel. Is a short-lived
-   credential acceptable there, or must it be fetched by the holder's Worker out of band with a committed reference?
+None left by the 27 December decisions (`enforced: holder` allowed and named as a trusted-Worker limit, §1;
+credentials only as opaque references, §3).
 
 ## Gaps found in the code
 
