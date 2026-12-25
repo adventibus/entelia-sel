@@ -22,7 +22,7 @@ from entelia_mcp.http import HttpClient
 from entelia_model import Model, ModelState
 from entelia_model.chat_completions import ChatCompletions
 from entelia_model.protocol import result
-from entelia_model.targets import BackendError
+from entelia_model.targets import Rejected, Unreadable
 from entelia_session import user as U
 from entelia_session.gateway import Gateway
 from entelia.wire import Endpoint, Init
@@ -148,7 +148,7 @@ def test_chat_completions_carries_the_models_numbers_both_ways():
     assert body["messages"][1]["tool_calls"][0]["function"]["arguments"] == ARGS  # its own earlier call, unchanged
     assert body["messages"][2]["content"] == '{"ok": {"structured": [0.30]}}'
     for _ in range(2):  # NaN, and arguments that are a number and no object
-        with pytest.raises(BackendError):
+        with pytest.raises(Unreadable):
             backend.infer("m", REQUEST)
 
 
@@ -170,7 +170,8 @@ def test_claude_carries_the_models_numbers_both_ways():
     srv = Http(f'{{"id": "m", "type": "message", "role": "assistant", "model": "m", "stop_reason": "tool_use", "content": ['
                f'{{"type": "text", "text": "so"}}, {{"type": "tool_use", "id": "c1", "name": "mcp__scale", "input": {ARGS}}}]}}', "{}")
     backend = ClaudeBackend({}, {"endpoint": srv.url, "secret": "k"})
-    assert backend.infer("m", REQUEST) == {"text": "so", "calls": [CALL], "stop": "tool"}
+    said = backend.infer("m", {**REQUEST, "fallback": True})  # the fallback beta, as the SDK's own call below asks it
+    assert (said["text"], said["calls"], said["stop"], said["model"]) == ("so", [CALL], "tool", "m")
     [sent] = srv.bodies
     assert f'"input": {decimals.dumps(CALL["input"])}' in sent and SCHEMA in sent
     assert json.loads(sent)["messages"][2]["content"][0]["content"] == '{"ok": {"structured": [0.30]}}'
@@ -181,9 +182,9 @@ def test_claude_carries_the_models_numbers_both_ways():
     backend._client = said
     asked = [(s.paths[0], {k: v for k, v in s.headers[0].items() if k not in ("host", "content-length") and not k.startswith("x-stainless")}) for s in (srv, own)]
     assert asked[0] == asked[1]  # addressed and authenticated as the SDK's own call is
-    with pytest.raises(BackendError):  # an answer that is no inference result
+    with pytest.raises(Unreadable):  # an answer that is no inference result
         backend.infer("m", REQUEST)
-    with pytest.raises(BackendError):  # thinking takes no temperature: refused, never silently dropped
+    with pytest.raises(Rejected, match="unsupported: temperature"):  # thinking takes none: refused by name, never dropped
         backend.infer("m", {**REQUEST, "options": {"temperature": 1}})
 
 
@@ -268,7 +269,7 @@ def test_what_is_read_can_be_written_at_any_depth():
 @pytest.mark.parametrize("answer", ["[" * FAR, lists(FAR), f'{{"choices": {lists(FAR)}}}', "[]", '{"choices": [5]}', "5",
                                     chat("[" * FAR), chat(f'{{"x": {lists(FAR)}}}'), chat(f'{{"x": {lists(900)}')])
 def test_chat_completions_refuses_an_answer_it_cannot_read(answer):
-    with pytest.raises(BackendError):
+    with pytest.raises(Unreadable):
         ChatCompletions({}, {"endpoint": Http(answer).url}).infer("m", REQUEST)
 
 
@@ -277,7 +278,7 @@ def test_chat_completions_refuses_an_answer_it_cannot_read(answer):
                                    '{"choices": [{"delta": {"tool_calls": [{"id": "c", "function": {"name": "n", "arguments": "@deep"}}]}}]}'])
 def test_chat_completions_refuses_a_stream_it_cannot_read(chunk):
     srv = Http(f"data: {chunk.replace('@deep', '[' * FAR)}\n\ndata: [DONE]\n\n", kind="text/event-stream")
-    with pytest.raises(BackendError):
+    with pytest.raises(Unreadable):
         ChatCompletions({}, {"endpoint": srv.url}).infer_stream("m", REQUEST, lambda t: None)
 
 
@@ -285,7 +286,7 @@ def test_chat_completions_refuses_a_stream_it_cannot_read(chunk):
 def test_claude_refuses_an_answer_it_cannot_read(answer):
     pytest.importorskip("anthropic")
     from entelia_model.claude import ClaudeBackend
-    with pytest.raises(BackendError):
+    with pytest.raises(Unreadable):
         ClaudeBackend({}, {"endpoint": Http(answer).url, "secret": "k"}).infer("m", REQUEST)
 
 

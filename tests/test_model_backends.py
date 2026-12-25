@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 
 import pytest
-from entelia.errors import Transient
 from entelia_model import targets
 from entelia_model.chat_completions import ChatCompletions
 from fixtures import fake_inference
@@ -69,7 +68,7 @@ def test_credentials_only_as_the_connection_names_them():
         ClaudeBackend({}, {"endpoint": "https://allowed.example/v1", "secret": None, "ambient": False}).client()
 
 
-def test_a_malformed_response_is_a_backend_error_never_repaired():
+def test_a_malformed_response_is_unreadable_never_repaired():
     import http.server
     import threading
 
@@ -89,7 +88,7 @@ def test_a_malformed_response_is_a_backend_error_never_repaired():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bad)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with pytest.raises(targets.BackendError):
+        with pytest.raises(targets.Unreadable):
             ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1", "secret": None}).infer(
                 "m", {"messages": [{"role": "user", "text": "hi"}], "tools": [], "options": {}})
     finally:
@@ -104,7 +103,8 @@ def test_the_chat_completions_adapter_speaks_the_inference_contract():
                    "options": {"maxTokens": 10}})
     finally:
         server.shutdown()
-    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end"}
+    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end", "usage": None, "model": None,
+                   "parts": [{"type": "text", "text": "x/m1: hi"}]}
     [r] = seen
     assert r["path"] == "/v1/chat/completions" and r["auth"] == "Bearer t"
     assert r["body"]["max_tokens"] == 10 and r["body"]["messages"][0] == {"role": "system", "content": "be brief"}
@@ -239,7 +239,7 @@ def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refus
 
 def test_a_stream_cut_off_before_its_end_is_no_answer():
     said = 'data: {"choices": [{"delta": {"content": "half an ans"}}]}'
-    with pytest.raises(Transient):
+    with pytest.raises(targets.Lost):
         ChatCompletions._assembled([said], lambda _: None)
     assert ChatCompletions._assembled([said, "data: [DONE]"], lambda _: None)["choices"][0]["message"]["content"] == "half an ans"
 
@@ -264,12 +264,11 @@ def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_el
 
 
 
-def test_a_backends_transport_failures_are_transient_and_other_error_statuses_are_answered():
-    """Directive finding #6 for the Model's drivers: a service that cannot be reached, does not
-    answer in time, or answers a transient status (429, 5xx) raises ``Transient`` (tried
-    again after a backoff, never answered for it); another error status raises ``BackendError``
-    (answered ``backend_error``). The Claude SDK's own exception types are told apart the same way
-    (before, they counted as defects: three tries, then ``program_error``)."""
+def test_a_backends_failures_say_whether_anything_was_sent_and_whether_it_did_anything():
+    """model.md §II.6: ``NotSent`` when no connection was made; ``Rejected(kind)`` for a status the service answers
+    without acting (429 ``rate_limited``, 401/403 ``unauthorized``, 404 ``unknown_model``, a context too long, any other
+    4xx ``rejected: <status>``); ``Lost`` when it was sent and no answer came (a timeout, 5xx, 529). The Claude SDK's own
+    exception types are told apart the same way. Which of them are retried, and how long, is the executor's."""
     import socket
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -280,14 +279,16 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
     closed = s.getsockname()[1]
     s.close()
     req = {"system": "", "messages": [{"role": "user", "text": "hi"}], "tools": []}
-    with pytest.raises(Transient):
+    with pytest.raises(targets.NotSent):
         ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{closed}/v1"}).infer("m", req)
 
-    def status(code):
+    def status(code, body=b""):
         class Answer(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, *a):
                 pass
@@ -300,14 +301,18 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
 
         def log_message(self, *a):
             pass
-    for handler, raised in ((status(503), Transient), (status(429), Transient),
-                            (status(400), targets.BackendError), (Silent, Transient)):
+    for handler, raised, kind in ((status(503), targets.Lost, None), (status(429), targets.Rejected, "rate_limited"),
+                                  (status(401), targets.Rejected, "unauthorized"), (status(404), targets.Rejected, "unknown_model"),
+                                  (status(400, b'{"error": {"message": "maximum context length is 8192 tokens"}}'),
+                                   targets.Rejected, "too_long"),
+                                  (status(400), targets.Rejected, "rejected: 400"), (Silent, targets.Lost, None)):
         srv = HTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             backend = ChatCompletions({"model_timeout_s": 1}, {"endpoint": f"http://127.0.0.1:{srv.server_port}/v1"})
-            with pytest.raises(raised):
+            with pytest.raises(raised) as got:
                 backend.infer("m", req)
+            assert kind is None or got.value.kind == kind
         finally:
             srv.shutdown()
 
@@ -320,10 +325,52 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
                 raise exc
             self.post = post
     request = httpx.Request("POST", "https://api.example/v1/messages")
-    for exc, raised in ((anthropic.APIConnectionError(request=request), Transient),
+    refused = anthropic.APIConnectionError(request=request)
+    refused.__cause__ = httpx.ConnectError("refused")
+    for exc, raised in ((anthropic.APIConnectionError(request=request), targets.Lost), (refused, targets.NotSent),
+                        (anthropic.APITimeoutError(request=request), targets.Lost),
                         (anthropic.InternalServerError("x", response=httpx.Response(529, request=request), body=None),
-                         Transient),
+                         targets.Lost),
+                        (anthropic.RateLimitError("x", response=httpx.Response(429, request=request), body=None),
+                         targets.Rejected),
                         (anthropic.BadRequestError("x", response=httpx.Response(400, request=request), body=None),
-                         targets.BackendError)):
+                         targets.Rejected)):
         with pytest.raises(raised):
             ClaudeBackend({}, {"secret": "x"}, client=Client(exc)).infer("m", req)
+    with pytest.raises(targets.Rejected, match="unsupported: temperature"):
+        ClaudeBackend({}, {"secret": "x"}, client=Client(None)).infer("m", {**req, "options": {"temperature": 1}})
+
+
+def test_a_chat_completions_answer_names_its_model_and_usage():
+    import http.server
+    import threading
+
+    class Counted(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({"model": "served-model", "usage": {"prompt_tokens": 5, "completion_tokens": 2,
+                                                                  "prompt_tokens_details": {"cached_tokens": 1}},
+                               "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Counted)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        out = ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1"}).infer(
+            "m", {"messages": [{"role": "user", "parts": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]}],
+                  "tools": [], "options": {}})
+        with pytest.raises(targets.Rejected, match="unsupported: image"):
+            ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1"}).infer(
+                "m", {"messages": [{"role": "user", "parts": [{"type": "image"}]}], "tools": [], "options": {}})
+    finally:
+        server.shutdown()
+    assert out["model"] == "served-model" and out["usage"] == {"input_tokens": 5, "output_tokens": 2, "cache_read_tokens": 1}
+    usage = 'data: {"model": "s", "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}'
+    got = ChatCompletions._assembled(['data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}', usage,
+                                      "data: [DONE]"], lambda _: None)
+    assert got["usage"] == {"prompt_tokens": 1, "completion_tokens": 1} and got["model"] == "s"

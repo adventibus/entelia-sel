@@ -60,6 +60,12 @@ def system(start_server, tmp_path):
     assert retained.violations(server) == []
 
 
+def echoed(text: str) -> dict:
+    """The scripted ``echo`` model's answer (model.md §4.1): it names its script as the model, and counts nothing."""
+    return {"ok": {"text": text, "calls": [], "stop": "end", "usage": None, "model": "echo",
+                   "parts": [{"type": "text", "text": text}]}}
+
+
 def test_resolve_forwarding_and_admin_ends(system):
     url, auth = system.url, {"Authorization": "Bearer admin-alias"}
 
@@ -81,7 +87,7 @@ def test_resolve_forwarding_and_admin_ends(system):
     call("r2", "child", {"op": "resolve", "name": "model", "budget": 3})
     assert "ok" in result("r1") and "ok" in result("r2")
     call("i1", "r1", {"op": "infer", "messages": [{"role": "user", "text": "hello"}]})
-    assert result("i1") == {"ok": {"text": "hello", "calls": [], "stop": "end"}}
+    assert result("i1") == echoed("hello")
     # budget 0 is answered locally; the root has no environment (Fwd = ⊥); lookup never forwards
     call("r3", "child", {"op": "resolve", "name": "model", "budget": 0})
     call("r4", "root", {"op": "resolve", "name": "nothing", "budget": 5})
@@ -107,4 +113,4 @@ def test_resolve_forwarding_and_admin_ends(system):
     call("r7", "child-user", {"op": "resolve", "name": "model2", "budget": 0})
     assert "ok" in result("r7")
     call("i2", "r7", {"op": "infer", "messages": [{"role": "user", "text": "again"}]})
-    assert result("i2") == {"ok": {"text": "again", "calls": [], "stop": "end"}}
+    assert result("i2") == echoed("again")
