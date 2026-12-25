@@ -7,13 +7,24 @@ of the services it lists, and scoped access is made only by the service itself. 
 the registry above (``environment``) for a name not in the table, with ``budget - 1``, never with budget 0
 (SEL5.3). ``list(filter)`` shows every entry whose description has the filter's keys and values (SEL8 D1).
 
-Through an admin end only: ``register(name, ep, desc?)`` of an end given in the same commit (C3.3);
-``unregister(name)``, after which the end is still owned (``retired``: unregister is neither Stop nor
-revocation); ``grantAdmin``, a new admin end; ``members``, the member record; ``migrateOut``; and
+``list`` is paged (``limit``, ``cursor``; ``next`` if and only if cut): a cursor carries the table's ``version``,
+and one of an older table is ``cursor_stale``.
+
+Through an admin end only (through any other, ``not_permitted``): ``register(name, ep, desc?)`` of an end given
+in the same commit (C3.3); ``unregister(name)``, after which the end is given back to its service as soon as
+nothing depends on it (``retired``: unregister is neither Stop nor revocation, and ends lent before keep
+working); ``grantAdmin``, a new admin end; ``members``, the member record; ``migrateOut``; ``approve(types,
+at)``, the types ``create`` may make, as version ``at`` (an older or equal one changes nothing); and
 ``create(name, type, init, move?, desc?, mig?)`` (C11.1): one commit spawns the child and enters it. In
 ``init``, ``"$self"`` stands for the child's end of its channel and ``"$grant:<entry>"`` for an end to that
 entry given to the child: a new one, or, for the entries in ``move``, the entry's own, which leaves the table
 (a scoped or admin end is moved: a duplicate would carry no scope).
+
+**What a type means is committed state** (registry.md §4.6, D2): a ``type`` outside ``approved`` is
+``not_approved`` on every Worker alike. For an approved type the descriptor is read here, to check ``init``; a
+Worker without it raises ``NotHere`` before anything is committed, and one that has it serves the request.
+
+Every request has a schema: a field missing, of another type or unknown is ``bad_request``.
 
 **Repeats.** The changes are recorded by ``(end, key)`` with their answers until the key is released: the same
 request again gets the recorded answer and has no second effect; another request under that key, ``conflict``.
@@ -46,13 +57,30 @@ from entelia.standard import HandlerContext, StandardExecutor, State, Transition
 from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, Service, ServiceState, mentioned
+from entelia_std.runtime import NotHere
 
-CHANGES = {"register", "unregister", "grantAdmin", "create"}    # once per (channel, key), recorded
+from entelia_core import requests as Q
+
+CHANGES = {"register", "unregister", "grantAdmin", "create", "approve"}    # once per (channel, key), recorded
 ON_RECORD = {"members", "migrateOut"}
 ORDER = {"lookup": 0, "resolve": 0, "list": 2}                  # a change: 1
 
 
 ANY_END = {"chan": {"init": 0}, "sign": "+"}                    # where only the shape of a state is checked
+APPROVED_MAX, TYPE_LONGEST = 1024, 128                          # policy defaults (README §8a): the approved list's bound
+
+SCHEMAS: dict[str, tuple[dict, dict]] = {                       # each request's fields: required, optional (R2)
+    "lookup": ({"name": Q.text}, {}),
+    "resolve": ({"name": Q.text, "budget": Q.integer(0)}, {}),
+    "list": ({}, {"filter": Q.mapping, **Q.PAGE}),
+    "register": ({"name": Q.text, "ep": Q.end}, {"desc": Q.mapping}),
+    "unregister": ({"name": Q.text}, {}),
+    "create": ({"name": Q.text, "type": Q.text, "init": Q.mapping}, {"move": Q.texts(), "desc": Q.mapping, "mig": Q.flag}),
+    "approve": ({"types": Q.texts(APPROVED_MAX, TYPE_LONGEST), "at": Q.integer(1)}, {}),
+    "grantAdmin": ({}, {}),
+    "members": ({}, {}),
+    "migrateOut": ({"ep": Q.end, "to": Q.text}, {}),
+}
 
 
 def known(type_: Any) -> bool:
@@ -108,11 +136,14 @@ class Consent(State):                       # a member on its way in
 
 
 class RegistryState(ServiceState):
-    format: int = 3
+    format: int = 4
     phase: Phase = Phase.OPEN
     stopping: bool = False
     environment: Endpoint | None = None     # the registry above this one, given at creation (E1, E2)
     table: dict[str, Entry] = {}
+    version: int = 0                        # of the table: raised by every change of it, carried by a listing's cursor
+    approved: list[str] = []                # the types ``create`` may make (D2), sorted
+    approved_at: int = 0                    # the version of ``approved``: only grows
     admins: set[Endpoint] = set()
     members: set[Endpoint] = set()
     retired: set[Endpoint] = set()          # of unregistered names: still owned
@@ -130,8 +161,10 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     type = "std.registry"
     control_field = "phase"
     OPS = frozenset({"lookup", "resolve", "list"} | CHANGES | ON_RECORD)
-    INIT = ("table", "admins", "environment", "migration")
-    PARAM_SCHEMAS = {n: {"type": "array", "items": {"type": "endpoint"}, "maxItems": 1} for n in ("admins", "migration")}
+    INIT = ("table", "admins", "environment", "migration", "approved", "approved_at")
+    PARAM_SCHEMAS = {**{n: {"type": "array", "items": {"type": "endpoint"}, "maxItems": 1} for n in ("admins", "migration")},
+                     "approved": {"type": "array", "items": {"type": "string", "maxLength": TYPE_LONGEST}, "maxItems": APPROVED_MAX},
+                     "approved_at": {"type": "integer", "minimum": 0}}
     # An end that came back is no admin, member or way for a member any more: nobody holds the other one.
     HISTORY = ("links", "record", "admins", "members", "migration", "retired")
 
@@ -142,20 +175,21 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     def room(self, req):
         return super().room(req) if req["op"] in ("list", "members") else 2 * bounds.SMALL
 
-    def check(self, before, after):
-        return super().check(before, after) and after.forwards.keys() == after.calls.keys()
-
     def needs(self, s):
         return super().needs(s) | {e.end for e in s.table.values()} | {s.environment} \
             | {j.via for j in [*s.now, *s.later, *s.forwards.values(), *(a.job for a in s.upstream)]} \
             | {e for o in s.offers for e in (o.member, o.to, o.job.via)} | {e for k in s.consents for e in (k.member, k.to)} \
             | mentioned([j.req for j in [*s.now, *s.later, *s.forwards.values()]])
 
+    def check(self, before, after):
+        return super().check(before, after) and after.forwards.keys() == after.calls.keys() \
+            and after.approved == sorted(set(after.approved)) and (before is None or before.approved_at <= after.approved_at)
+
     def asked(self, ctx: HandlerContext[RegistryState], job):
         s, op = ctx.state, job.req["op"]
         if op in CHANGES | ON_RECORD and ctx.via not in s.admins:
-            return self.answer_later(ctx, job, P.refused("not_admin"))
-        if op == "resolve" and not (type(job.req.get("budget")) is int and job.req["budget"] >= 0):
+            return self.answer_later(ctx, job, P.refused("not_permitted"))
+        if not Q.well_formed(job.req, *SCHEMAS[op]):
             return self.answer_later(ctx, job, P.refused("bad_request"))
         if op in CHANGES and any(j.req["op"] in CHANGES for j in s.now):
             return ctx.defer()              # one change in a commit; unread, so it is not late
@@ -172,40 +206,56 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
 
     @handle(P.Stop)
     def on_stop(self, ctx: HandlerContext[RegistryState], m):
-        if ctx.via not in ctx.state.admins:     # only an admin may; from others it stays unread
-            return ctx.defer()
+        if ctx.via not in ctx.state.admins:     # only an admin may; from any other end it is read and means nothing (R4)
+            ctx.state.strays += 1
+            return
         ctx.state.stopping = True               # data: it ends nothing, so no request beside it is cut off
+
+    def held(self, s, via) -> bool:
+        """An end the Registry holds toward a service, its registry above or a migration peer: never a caller's."""
+        return via in {e.end for e in s.table.values()} or via in s.retired or via == s.environment or via in s.migration
 
     @handle(P.Member)
     def on_member(self, ctx: HandlerContext[RegistryState], m):
-        assert ctx.via is not None  # a message came through an end
-        ctx.state.members.add(ctx.via)
+        s, via = ctx.state, ctx.via
+        if via is None or self.held(s, via) or via in s.members:    # R12: only an end toward a caller joins, once
+            s.strays += 1
+            return
+        s.members.add(via)
 
     @handle(P.Leave)
     def on_leave(self, ctx: HandlerContext[RegistryState], m):
-        ctx.state.members.discard(ctx.via)
+        s = ctx.state
+        if ctx.via not in s.members:            # R12: only a member leaves
+            s.strays += 1
+            return
+        s.members.discard(ctx.via)
 
     @handle(P.Offer)
     def on_offer(self, ctx: HandlerContext[RegistryState], m):
         s = ctx.state
         member = P.ep(m.ep)
         if ctx.via not in s.migration or member is None:
-            return ctx.defer()
+            s.strays += 1                       # R9: read, and means nothing
+            return
         if all(k.mu != m.mu for k in s.consents):
             s.consents.append(Consent(m.mu, member, ctx.via))
 
     @handle(P.Consent)
     def on_consent(self, ctx: HandlerContext[RegistryState], m):
-        for o in ctx.state.offers:
-            if (o.mu, o.member, o.to) == (m.mu, P.ep(m.ep), ctx.via):
-                o.agreed = True
+        match = [o for o in ctx.state.offers if (o.mu, o.member, o.to) == (m.mu, P.ep(m.ep), ctx.via)]
+        for o in match:
+            o.agreed = True
+        ctx.state.strays += not match           # R11
 
     @handle(P.Moved)
     def on_moved(self, ctx: HandlerContext[RegistryState], m):
         s = ctx.state
-        for k in [k for k in s.consents if (k.mu, k.member, k.to) == (m.mu, P.ep(m.ep), ctx.via) and ctx.owns(k.member)]:
+        match = [k for k in s.consents if (k.mu, k.member, k.to) == (m.mu, P.ep(m.ep), ctx.via) and ctx.owns(k.member)]
+        for k in match:
             s.consents.remove(k)
             s.members.add(k.member)
+        s.strays += not match                   # R11
 
     # ---- what it does -------------------------------------------------------------------------
     @state(Phase.OPEN)
@@ -229,6 +279,10 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
             k.sent = True
         for o in [o for o in s.offers if o.agreed]:
             self.detach(ctx, o)
+        for e in sorted(s.retired, key=Endpoint.sort_key):     # R7: back to its service once nothing depends on it
+            if ctx.owns(e) and not self.depended(s, e):
+                s.retired.discard(e)
+                ctx.transfer(e, via=e)
         self.release_keys(ctx)
         self.close_returned(ctx)
         if s.stopping and not (s.members or s.forwards or s.offers) and self.quiet(ctx):
@@ -239,6 +293,13 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     def ended(self, ctx: TransitionContext[RegistryState]):
         if not ctx.view.endpoints:
             ctx.terminate()
+
+    def depended(self, s, e) -> bool:
+        """Whether an unregistered end is still needed: by a name, as an admin, migration or environment end, or by
+        a request in progress (registry.md II.7)."""
+        jobs = [*s.now, *s.later, *s.forwards.values(), *(a.job for a in s.answers)]
+        return e in {x.end for x in s.table.values()} or e in s.admins or e in s.migration or e == s.environment \
+            or any(j.via == e for j in jobs) or e in mentioned([j.req for j in jobs])
 
     def perform(self, ctx: TransitionContext[RegistryState], job):
         s, op = ctx.state, job.req["op"]
@@ -257,7 +318,7 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
     # ---- the operations: each returns its answer ----------------------------------------------
     def do_lookup(self, ctx: TransitionContext[RegistryState], job):
         """A new channel to the service, its far end given to the requester with the answer (R-5)."""
-        e = ctx.state.table.get(job.req["name"]) if isinstance(job.req.get("name"), str) else None
+        e = ctx.state.table.get(job.req["name"])
         if e is None:
             return P.refused("not_found")
         if not ctx.owns(e.end) or ctx.owns(e.end.dual) or not ctx.owns(job.via):
@@ -267,8 +328,8 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
         return P.ok({"ep": P.ref(new)})
 
     def do_resolve(self, ctx: TransitionContext[RegistryState], job):
-        s, name, budget = ctx.state, job.req.get("name"), job.req["budget"]
-        if not isinstance(name, str) or name in s.table or budget == 0 or not ctx.owns(s.environment):
+        s, name, budget = ctx.state, job.req["name"], job.req["budget"]
+        if name in s.table or budget == 0 or not ctx.owns(s.environment):
             return self.do_lookup(ctx, job)
         key = self.call(ctx, s.environment, {"op": "resolve", "name": name, "budget": budget - 1}, "forward")
         s.forwards[key] = job
@@ -290,38 +351,58 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
         return P.ok({"ep": P.ref(mine.dual)})
 
     def do_list(self, ctx: TransitionContext[RegistryState], job):
-        want = job.req.get("filter", {})
-        if not isinstance(want, dict):
-            return P.refused("bad_request")
-        return P.ok({"entries": [[n, e.desc] for n, e in sorted(ctx.state.table.items())
-                                 if all(k in d and d[k] == v for d in [e.desc or {}] for k, v in want.items())]})
+        """One page of the entries whose description has every key of ``filter``, by name (R1, R8)."""
+        s, want, after = ctx.state, job.req.get("filter", {}), ""
+        if "cursor" in job.req:
+            version, _, after = job.req["cursor"].partition(":")
+            if not version.isdigit():
+                return P.refused("bad_request")
+            if int(version) != s.version:
+                return P.refused("cursor_stale")
+        found = [[n, e.desc] for n, e in sorted(s.table.items()) if n > after
+                 and all(k in d and d[k] == v for d in [e.desc or {}] for k, v in want.items())]
+        n = Q.page(found, job.req.get("limit", 256), bounds.result() - 2 * bounds.SMALL)
+        cut = n < len(found)
+        return P.ok({"entries": found[:n], **({"next": f"{s.version}:{found[n - 1][0]}"} if cut else {})})
+
+    def do_approve(self, ctx: TransitionContext[RegistryState], job):
+        """The whole approved list, as version ``at``; an older or equal version changes nothing (R14)."""
+        s, at = ctx.state, job.req["at"]
+        if at > s.approved_at:
+            s.approved, s.approved_at = sorted(set(job.req["types"])), at
+        return P.ok({"at": s.approved_at})
 
     def do_members(self, ctx: TransitionContext[RegistryState], job):
         return P.ok({"members": [P.ref(m) for m in sorted(ctx.state.members, key=Endpoint.sort_key)]})
 
     def do_register(self, ctx: TransitionContext[RegistryState], job):
-        name, end = job.req.get("name"), P.ep(job.req.get("ep"))
-        if not isinstance(name, str) or name in ctx.state.table or end is None or not ctx.owns(end):
+        name, end = job.req["name"], P.ep(job.req["ep"])
+        if name in ctx.state.table or end is None or not ctx.owns(end):
             return P.refused("bad_register")
         ctx.state.table[name] = Entry(end, job.req.get("desc"))
+        ctx.state.version += 1
         return P.ok()
 
     def do_unregister(self, ctx: TransitionContext[RegistryState], job):
         s = ctx.state
-        e = s.table.pop(job.req.get("name"), None)
+        e = s.table.pop(job.req["name"], None)
         if e is None:
             return P.refused("not_found")
+        s.version += 1
         if ctx.owns(e.end) and all(o.end != e.end for o in s.table.values()):
-            s.retired.add(e.end)
+            s.retired.add(e.end)            # given back after the commit, once nothing depends on it (R7)
         return P.ok()
 
     def do_create(self, ctx: TransitionContext[RegistryState], job):
         """The child, its channel and the ends it is given: one commit (C11.1)."""
         s, req = ctx.state, job.req
-        name, type_, init, move = req.get("name"), req.get("type"), req.get("init", {}), req.get("move", [])
-        if not isinstance(name, str) or name in s.table or not known(type_) \
-                or not isinstance(init, dict) or not isinstance(move, list):
+        name, type_, init, move = req["name"], req["type"], req["init"], req.get("move", [])
+        if name in s.table:
             return P.refused("bad_create")
+        if type_ not in s.approved:         # judged from committed state: alike on every Worker (D2)
+            return P.refused("not_approved")
+        if not known(type_):                # approved, and this Worker has no descriptor: another serves it
+            raise NotHere(f"no descriptor of {type_} here")
         wanted = sorted(granted(init))
         if not set(move) <= set(wanted) or any(n not in s.table or not ctx.owns(s.table[n].end) for n in wanted) \
                 or any(s.table[n].end in s.members for n in move):
@@ -336,6 +417,7 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
         for e in given.values():
             ctx.transfer(e, via=child)
         s.table[name] = Entry(child, req.get("desc"))
+        s.version += 1
         if req.get("mig"):
             s.migration.add(child)
         return P.ok()
@@ -361,7 +443,9 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
             if j.via == o.member:
                 del s.forwards[key], s.calls[key]
                 self.reply(ctx, j, P.refused("migrated"))
-        s.table = {n: e for n, e in s.table.items() if e.end != o.member}
+        kept = {n: e for n, e in s.table.items() if e.end != o.member}
+        s.version += len(kept) != len(s.table)
+        s.table = kept
         s.members.discard(o.member)
         s.admins.discard(o.member)
         ctx.transfer(o.member, via=o.to)

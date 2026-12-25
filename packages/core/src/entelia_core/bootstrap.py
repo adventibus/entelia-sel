@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
+from entelia import packages
 from entelia.packages import initial_payload
 from entelia_std.effects import new_namespace
 
@@ -18,10 +19,21 @@ def init_ref(k: int, sign: str) -> dict:
     return {"chan": {"init": k}, "sign": sign}
 
 
-def m0() -> dict[str, Any]:
+def approved_types(lock: dict | None = None) -> list[str]:
+    """The types Root may ``create`` (registry.md §2, D2): the lock's, or, for a system without a lock, those of every
+    package installed where the system is made."""
+    if lock is not None:
+        return sorted({t for e in lock.values() if isinstance(e, dict) for t in e.get("types") or {}})
+    return sorted({sp.type for p in packages.installed().values() for sp in p.specs})
+
+
+def m0(lock: dict | None = None) -> dict[str, Any]:
     """``M0 = {u, Root}`` (programs.md §4): the administrator's User executor (exposed as ``admin``)
-    holding Root's only admin end; everything else is built by the configurator (``bootstrap``)."""
-    made: list[tuple[str, dict[str, Any]]] = [("std.admin", {"ends": {"root": init_ref(1, "+")}}), ("std.registry", {"admins": [init_ref(1, "-")]})]
+    holding Root's only admin end; everything else is built by the configurator (``bootstrap``). Root starts with
+    the approved types of ``approved_types(lock)``, at version 0: the operator's tool relays every later change of the
+    lock to Root's ``approve`` with the lock's ``generation``."""
+    made: list[tuple[str, dict[str, Any]]] = [("std.admin", {"ends": {"root": init_ref(1, "+")}}),
+                                              ("std.registry", {"admins": [init_ref(1, "-")], "approved": approved_types(lock)})]
     executors = []
     for k, (type_, params) in enumerate(made):
         b = initial_payload(type_, params)
@@ -40,7 +52,8 @@ def bootstrap(plan: list[dict], lock: dict | None = None, namespace: str | None 
     multiset with no order): a new admin end of Root (``grantAdmin``, SEL-14) and the configurator
     created in Root; an end to the configurator; ``run(plan)``, giving it the admin end. The last
     answer comes when the plan has finished or failed. Every call is keyed: the Admin User never
-    sends a key twice, so a bootstrap repeated by the operator does nothing new. ``lock``: the
+    sends a key twice, so a bootstrap repeated by the operator does nothing new. The configurator's management end
+    is its end of the channel Root keeps as its entry (``manage: "$self"``, A6). ``lock``: the
     system's package lock, committed with the run (``entelia_std.lock``). ``namespace``: the system's
     (``entelia_std.effects.new_namespace``), which its Workers' configuration and its effect ledgers
     name too; made here if not given."""
@@ -53,7 +66,7 @@ def bootstrap(plan: list[dict], lock: dict | None = None, namespace: str | None 
     return [
         [call("bootstrap:admin", "root", {"op": "grantAdmin"}),
          call("bootstrap:create", "root", {"op": "create", "name": "configurator", "type": "std.configurator",
-                                           "init": {}})],
+                                           "init": {"manage": "$self"}})],
         [call("bootstrap:lookup", "root", {"op": "lookup", "name": "configurator"})],
         [call("bootstrap:run", "bootstrap:lookup", {"op": "run", "plan": plan, "namespace": namespace,
                                                       **({"lock": lock} if lock else {})},

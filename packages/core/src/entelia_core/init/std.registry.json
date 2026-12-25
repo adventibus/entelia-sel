@@ -7,6 +7,18 @@
    "maxItems": 1,
    "type": "array"
   },
+  "approved": {
+   "items": {
+    "maxLength": 128,
+    "type": "string"
+   },
+   "maxItems": 1024,
+   "type": "array"
+  },
+  "approved_at": {
+   "minimum": 0,
+   "type": "integer"
+  },
   "environment": {
    "anyOf": [
     {
@@ -54,9 +66,11 @@
  "public": {},
  "state": {
   "admins": [],
+  "approved": [],
+  "approved_at": 0,
   "consents": [],
   "environment": null,
-  "format": 3,
+  "format": 4,
   "forwards": {},
   "later": [],
   "members": [],
@@ -68,7 +82,8 @@
   "retired": [],
   "stopping": false,
   "table": {},
-  "upstream": []
+  "upstream": [],
+  "version": 0
  },
  "type": "std.registry"
 }

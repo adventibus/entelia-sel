@@ -122,8 +122,11 @@ def session_descriptions(init: dict, services: dict) -> dict:
     return {n: described(types.get(n), d) for n, d in (init.get("descriptions") or {}).items()}
 
 
-def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict]:
-    """The configurator's plan for definition ``d`` with parameter values ``given``."""
+def compile_definition(d: Any, given: dict[str, Any] | None = None, approved: list[str] | None = None,
+                       approved_at: int = 0) -> list[dict]:
+    """The configurator's plan for definition ``d`` with parameter values ``given``. ``approved``: the lock's types,
+    given to every ``std.registry`` service whose ``init`` names none, at version ``approved_at`` (the lock's
+    generation; registry.md §2, D2)."""
     if not isinstance(d, dict) or d.get("apiVersion") != "entelia.adventibus.com/v1" or d.get("kind") != "SystemDefinition":
         raise DefinitionError("not a SystemDefinition")
     given = dict(given or {})
@@ -154,6 +157,8 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
         if not isinstance(svc, dict) or not isinstance(svc.get("type"), str):
             raise DefinitionError(f"service {name!r}: no type")
         init = _params(svc.get("init") or {}, values)
+        if svc["type"] == "std.registry" and approved is not None and "approved" not in init:
+            init = {**init, "approved": sorted(approved), "approved_at": approved_at}
         if svc["type"] == "std.sessions" and isinstance(init.get("descriptions"), dict):
             init = {**init, "descriptions": session_descriptions(init, services)}
         if svc["type"] == "std.provider":  # its policies' schemas, checked when configured
@@ -207,7 +212,7 @@ def types(plan: list[dict]) -> list[str]:
         if step.get("req", {}).get("op") != "create":
             continue
         found.append(step["req"]["type"])
-        walk(step["req"]["init"])
+        walk(step["req"].get("init"))
     return sorted(set(found))
 
 
@@ -220,6 +225,6 @@ def diagnose(plan: list[dict]) -> list[str]:
     return notes
 
 
-def load(path: str | Path, given: dict[str, Any] | None = None) -> list[dict]:
+def load(path: str | Path, given: dict[str, Any] | None = None, approved: list[str] | None = None) -> list[dict]:
     """The plan of the definition in the YAML file ``path``."""
-    return compile_definition(yaml.safe_load(Path(path).read_text()), given)
+    return compile_definition(yaml.safe_load(Path(path).read_text()), given, approved)
