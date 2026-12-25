@@ -2,7 +2,7 @@
 
 **Status: first design, for approval before any code changes.** Builds on the shared contract
 ([`README.md`](README.md)), [`workspace.md`](workspace.md) and [`sandbox.md`](sandbox.md). **[now]** is `entelia-sel`
-`2534320`, with a file and line; **[new]** is proposed. Formal: "Attachment and Sandbox" and `H_K` in
+`2534320` (its file and line references are under "[now] versus [new]"); **[new]** is proposed. Formal: "Attachment and Sandbox" and `H_K` in
 `entelia-formal/spec/sel.md`; nothing here changes Formal or the Engine.
 
 This file is a contract between two roles, not an executor (README §8: Part I only, plus what each side must hold). It
@@ -19,7 +19,7 @@ nothing about one. The holder depends only on the `attach` answer and on the pub
 side realizes its part is in its own Part II: [`workspace.md`](workspace.md) II (issuer), [`sandbox.md`](sandbox.md)
 II (holder).
 
-Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/` is
+Paths in references (after Part I): `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/` is
 `packages/sandbox/src/entelia_sandbox/`.
 
 ---
@@ -36,7 +36,7 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 - **What it is not.**
   - **Never a secret** (decided 27 December, C5; Formal `H_cred`): no real credential is in an attachment, a commit,
     the journal or a message, however short-lived. [now] the holder's own Worker configuration reaches the storage;
-    the attachment names what part of it the holder may touch (`ws/__init__.py:93-94`, `sb/attachment.py:3-6`).
+    the attachment names what part of it the holder may touch.
   - Not an endpoint: no end travels in an attachment.
   - Not a lock, a lease or a subscription: it promises nothing about later changes by others.
   - Not revocable: Formal has no revocation of credentials; a restore does not withdraw one already used.
@@ -49,7 +49,9 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
   Workspace access only by transfer after its handover"): the holder's creator puts it in the initial state, or the
   holder's management end transfers it with `bind` ([`sandbox.md`](sandbox.md) §4.2).
 - **No end moves in an attachment.** The holder keeps its Workspace end for its whole life, never passes it on, and
-  gives it back only at its own end, or at once when its `bind` is refused [new].
+  gives it back only at its own end. [new] When its `bind` is refused, it sends the end at once back to the requester
+  that transferred it, over the end the `bind` came through (decision B6 of 28 December, [`sandbox.md`](sandbox.md)
+  §4.2).
 
 ## 3. Authority
 
@@ -65,7 +67,7 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 
 - **The holder asks with its own mode,** so the attachment's mode is exactly the holder's. An `rw` holder whose end
   is `r` is refused `beyond_scope`, and the holder refuses its command: **a failed attachment is a refusal, never a
-  standalone run** [now, `sb/__init__.py:156-157`].
+  standalone run** [now].
 - **The trust boundary.** An attachment **without** a scoped credential is a promise kept by the holder's own Worker
   code: that Worker's storage configuration reaches the whole resource, and only its code keeps to the scope, the
   mode and the excluded paths (`H_K`). That is a **trusted-Worker limit** (README §7), named `enforced: holder`,
@@ -75,7 +77,16 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
     mount; read-only for `r`); it does not limit the holder's Worker, which in `copy` still reaches the whole
     resource;
   - only a scoped credential (§4.2) makes the **storage** refuse the holder's Worker outside the scope, on every path
-    (`enforced: storage`).
+    (`enforced: storage`). That limit is the credential's, not the holder's [new] (decision D4 of 28 December): the
+    storage refuses whoever uses the credential outside its resource, scope and mode, but the reference names no
+    holder, so any Worker of the deployment's trusted Worker set that has the reference text can redeem it until
+    `expires` (§4.2). `enforced: storage` is therefore **never holder-only isolation**: it does not keep one holder's
+    files from another trusted Worker that obtains the reference.
+  - **A holder Worker that can reach the whole storage by its own configuration** and keeps to the scope by its own
+    code is a trusted-Worker limit even when the attachment carries a credential [new]: the storage enforces nothing
+    against that Worker's other configuration. Such a holder treats the attachment as `enforced: holder` and states so
+    in its own description; `enforced: storage` holds for a holder only when its Worker reaches the resource through the
+    redeemed credential alone.
 
 ## 4. Operations
 
@@ -101,8 +112,8 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 | `credential` | `{ref: str, expires} \| null` | [new, where the backend can] an **opaque reference** to a short-lived credential that the storage itself limits to `scope` (S3: STS session policy on the prefix, read-only for `r`) |
 | `enforced` | `"storage" \| "holder"` | `storage` only with `credential`; otherwise a trusted-Worker limit (§3) |
 
-[now] `ok {driver, resource, prefix, mode}` for the end's whole scope (`ws/__init__.py:93-94`); the holder treats
-`driver` as the kind (`sb/attachment.py:293-301`) and applies the exclusions and rules from its own code.
+[now] `ok {driver, resource, prefix, mode}` for the end's whole scope; the holder treats
+`driver` as the kind and applies the exclusions and rules from its own code.
 
 ### 4.2 The credential reference [new] (decided 27 December, C5)
 
@@ -111,8 +122,21 @@ credentials, the issuer's Worker makes the reference from what the answer states
 `expires`) and the issuer's own identity, sealed with a minting key from that Worker's own configuration (never in a
 request, a commit or an answer), so that the credential service can tell a reference this issuer made from any
 other text. `expires` is fixed by the issuer's stated credential lifetime when the answer is made; the reference is
-part of the recorded answer and is never made again for that call. The issuer keeps nothing else about it (§1). The
-reference does not name the holder, which the issuer does not know (Open questions).
+part of the recorded answer and is never made again for that call. The issuer keeps nothing else about it (§1).
+
+**No holder id** [new] (decision D4 of 28 December). The reference does not name the holder: the issuer does not know
+who holds the asking end, a name the holder gave in `attach` would be unverifiable, and an outside registration at
+minting would make `attach` non-local. What is checked instead, at every redemption, by the credential service (§9):
+the seal (a reference this issuer made, with a key the deployment accepts), the **resource**, the **scope** (prefix and
+mode), the **expiry** (`expires` not passed), and that the redeeming Worker identity is in the deployment's **trusted
+Worker set** for holders. A reference failing any check gets nothing. Within those checks the reference is a bearer
+reference: it binds what may be reached and until when, not who reaches it.
+
+**The trust zone is stated** [new]. Each deployment that offers credentials names its trust zone: the issuers whose
+minting keys its credential service accepts, the Worker identities admitted as holders' hosts, and the reference
+lifetime. Every Worker in that set is trusted to redeem only references it was given and to keep the credential in its
+own memory; a reference copied to another Worker of the set is redeemed there. This is stated as a trusted-Worker
+limit (README §7) and never described as holder-only isolation.
 
 The holder's Worker redeems `credential.ref` out of band, with its own Worker identity from its configuration, at the
 credential service the deployment names (§9), and receives the real short-lived credential there. That credential
@@ -124,28 +148,26 @@ principal or scope is another attachment.
 ### 4.3 Attachment kinds and connections
 
 **A kind is a published set of rules** that an issuer offers and a holder implements. Each side implements the rules,
-not the other's code. Two kinds are defined [new: their rules exist today, spread over `ws/targets.py`,
-`ws/storage.py` and `sb/attachment.py`].
+not the other's code. Two kinds are defined [new: their rules exist today, spread over the issuer's
+and the holder's code].
 
 **`filesystem/v1`:**
 
 1. **Reaching it.** The holder's Worker binds `resource` to a directory by its own configuration, in a form the holder
    defines (the issuer's configuration format is not part of the kind) [now: the holder reads the issuer's
-   `storage` key, `sb/attachment.py:280-290`; Gaps].
+   `storage` key].
 2. **Identity.** The directory's root holds `.entelia-resource`, JSON `{"resource": name}`. The holder checks
-   `name == resource` before first use, and refuses otherwise [now, `sb/attachment.py:302-315`; issuer side
-   `ws/targets.py:16-22`].
+   `name == resource` before first use, and refuses otherwise [now].
 3. **Confinement.** `prefix` is resolved under the root; its real path must stay inside the root
-   [now, `sb/attachment.py:281-290`]. Inside the scope, links are never followed: copied as links in `copy`
-   [now, `:368-379`], and only regular files are synchronised [now, `:84-85`].
+   [now]. Inside the scope, links are never followed: copied as links in `copy`
+   [now], and only regular files are synchronised [now].
 4. **Excluded paths** are never copied in, counted, listed, mounted visibly or written [now for `.entelia` and the
-   identity entry, `:57-62`, `:81-88`].
+   identity entry].
 5. **Conditional replace.** Take an exclusive `flock` on the file's directory, opened without following a link;
    compare the current content (or version) with the allowed ones; write to a temporary name in that directory;
-   `fsync`; `rename`; `fsync` the directory; release [now, `sb/attachment.py:144-163`; issuer side
-   `ws/storage.py:18-22`, `:183`]. Temporary names start with `.` and end with `.part`; an issuer hides them from its
-   callers [now, `ws/storage.py:226`].
-6. **Conditional delete:** the same lock, compare, `unlink`, `fsync` the directory [now, `sb/attachment.py:165-178`].
+   `fsync`; `rename`; `fsync` the directory; release [now]. Temporary names start with `.` and end with `.part`; an issuer hides them from its
+   callers [now].
+6. **Conditional delete:** the same lock, compare, `unlink`, `fsync` the directory [now].
 7. **Proof** [new]: the extended attribute `user.entelia.call` set on the temporary file before the rename.
 8. **Versions can recur** (inode, times and size can all repeat): no version gives a permanent fence; a write-back's
    conflict check compares content digests, not versions alone.
@@ -153,16 +175,15 @@ not the other's code. Two kinds are defined [new: their rules exist today, sprea
 **`s3/v1`:**
 
 1. **Reaching it.** The holder's Worker binds `resource` to an endpoint, bucket, optional root and region, and to its
-   own access keys, by its own configuration [now: the issuer's `s3` key, `ws/targets.py:10`,
-   `sb/attachment.py:184-205`; Gaps].
+   own access keys, by its own configuration [now: the issuer's `s3` key].
 2. **Identity:** the object `<root>/.entelia-resource`, as for `filesystem/v1`.
 3. **Confinement.** Keys are `<root>/<prefix>/<rel>`; a listed key whose `rel` is empty, absolute or has `.` or `..`
-   parts is refused [now, `sb/attachment.py:65-67`, `:207-214`].
+   parts is refused [now].
 4. **Excluded paths**, as for `filesystem/v1`.
 5. **Conditional replace:** `PUT` with `If-Match: <etag>` of the compared object, or `If-None-Match: *` when it was
-   absent; `412` is a conflict [now, `sb/attachment.py:245-260`].
+   absent; `412` is a conflict [now].
 6. **Conditional delete** only where the attachment says `conditional.delete`; otherwise the file is left and reported
-   `not_deleted` [now, `:262-278`].
+   `not_deleted` [now].
 7. **Proof** [new]: object metadata `entelia-call`.
 8. **Versions can return** (the same bytes give the same ETag).
 
@@ -190,16 +211,16 @@ issuer's common refusals ([`workspace.md`](workspace.md) §5). Never `uncertain`
 
 - `attach` refused → the command is refused (`attach_failed`) [now]; an attachment the holder cannot use (kind not
   asked, mode not its own, identity, size, confinement, storage away) → refused `not_attachable {why}` **before the
-  command runs** [now, `sb/attachment.py:24-27`].
-- **Copy, before a command (pull)** [now, `sb/attachment.py:398-430`]: a file the storage changed since the manifest,
+  command runs** [now].
+- **Copy, before a command (pull)** [now]: a file the storage changed since the manifest,
   where the holder's copy is unchanged, is pulled; a file changed on both sides is a **conflict**: the holder's copy is
   kept, the storage's not pulled, the conflict reported.
-- **Copy, after a command (write-back, `rw` only)** [now, `sb/attachment.py:443-474`]: each file the command changed
+- **Copy, after a command (write-back, `rw` only)** [now]: each file the command changed
   is replaced conditionally, allowed if the storage still holds what the manifest says or already holds exactly the
   command's content (convergent; §6); a conflict keeps the storage's version and the holder's in its copy, reported; a
   store that cannot delete conditionally leaves the file and reports `not_deleted`; **a write-back that fails or
-  cannot finish makes the command's answer `uncertain`** [now, `sb/__init__.py:278-279`], the changes stay in the
-  holder's copy, and the next write-back finishes them, conditionally [now, `sb/runtimes.py:144-148`].
+  cannot finish makes the command's answer `uncertain`** [now], the changes stay in the
+  holder's copy, and the next write-back finishes them, conditionally [now].
 - **Direct:** nothing is synchronised; no conflict and no change list.
 
 ## 6. Effects
@@ -227,17 +248,16 @@ issuer's common refusals ([`workspace.md`](workspace.md) §5). Never `uncertain`
 ## 7. Concurrency
 
 - **Neither side covers outside programs.** On a filesystem the lock is advisory: a program that writes into the
-  directory without it is outside this contract [now, `ws/storage.py:18-22`]. With `direct`, the commands inside the
+  directory without it is outside this contract [now]. With `direct`, the commands inside the
   runtime are such programs: an issuer's conditional change can race a command's plain write and lose it, and the
   issuer never claims otherwise (its `describe` names who is covered).
 - A caller's plain `write` through the issuer is last-writer-wins also against holders; a holder's change is always
-  conditional, so a file changed meanwhile is a conflict, never a lost update [now, `sb/attachment.py:13-22`].
+  conditional, so a file changed meanwhile is a conflict, never a lost update [now].
 - An attachment the issuer issued may be in use at any later time, also after a restore (Formal).
 
 ## 8. Lifecycle
 
-- **When the holder asks:** before **each** command or start that touches the files [now, `sb/__init__.py:142-147`,
-  `:176-179`], and once at `bind` to check it [new]. So an end whose channel was closed, or an issuer that now
+- **When the holder asks:** before **each** command or start that touches the files [now], and once at `bind` to check it [new]. So an end whose channel was closed, or an issuer that now
   refuses, stops new commands; nothing else revokes.
 - **Lifetime and clean-up.** The issuer keeps nothing per attachment: the answer goes when its key is released. A
   holder's copy and manifest live with its runtime and go when the runtime is disposed. A credential and its
@@ -249,10 +269,12 @@ issuer's common refusals ([`workspace.md`](workspace.md) §5). Never `uncertain`
   folder, so also Skill scripts there). A creator may add paths, never remove these.
 - **Sizes:** `copy` is limited by the holder's policy (`copy_bytes`); `direct` by the storage.
 - **Credential service [new]** (only where an attachment carries `credential`): `redeem(ref, worker_identity) →
-  credential | Rejected`. It checks the reference's seal against the minting issuer's key (§4.2) and answers only a
-  Worker identity the deployment admits as a holder's host; the credential is limited by the storage to the
-  reference's resource, scope and mode and ends at `expires`; the reference alone gets nothing. Which keys and which
-  Worker identities it accepts is the deployment's; nothing of the credential reaches the Engine.
+  credential | Rejected`. It checks, every time (decision D4 of 28 December): the reference's seal against the minting
+  issuer's key (§4.2); the resource, the scope and mode, and `expires`, all as sealed; and that `worker_identity` is
+  in the trusted Worker set of the deployment's stated trust zone. It never checks a holder id (none exists). The
+  credential is limited by the storage to the reference's resource, scope and mode and ends at `expires`; the
+  reference alone, from outside the trusted Worker set, gets nothing. Which keys and which Worker identities it accepts
+  is the deployment's, stated as its trust zone (§4.2); nothing of the credential reaches the Engine.
 
 ## 10. Examples (no Agent)
 
@@ -338,6 +360,21 @@ W is a step of the issuer, S of the holder, C of a caller.
 
 ## [now] versus [new]
 
+**Where Part I's [now] statements are in the code** (moved out of Part I):
+- §1: `ws/__init__.py:93-94`, `sb/attachment.py:3-6`.
+- §3: a failed attachment refuses the command: `sb/__init__.py:156-157`.
+- §4.1: today's answer `ws/__init__.py:93-94`; `driver` as the kind `sb/attachment.py:293-301`.
+- §4.3: the kinds' rules today: `ws/targets.py`, `ws/storage.py`, `sb/attachment.py`. `filesystem/v1`: 1.
+  `sb/attachment.py:280-290` (see "Gaps"); 2. `sb/attachment.py:302-315`, issuer `ws/targets.py:16-22`; 3.
+  `sb/attachment.py:281-290`, links `:368-379`, regular files `:84-85`; 4. `:57-62`, `:81-88`; 5.
+  `sb/attachment.py:144-163`, issuer `ws/storage.py:18-22`, `:183`, hidden temporary names `ws/storage.py:226`; 6.
+  `sb/attachment.py:165-178`. `s3/v1`: 1. `ws/targets.py:10`, `sb/attachment.py:184-205` (see "Gaps"); 3.
+  `sb/attachment.py:65-67`, `:207-214`; 5. `sb/attachment.py:245-260`; 6. `:262-278`.
+- §5: `sb/attachment.py:24-27`; pull `sb/attachment.py:398-430`; write-back `sb/attachment.py:443-474`, `uncertain`
+  `sb/__init__.py:278-279`, finished later `sb/runtimes.py:144-148`.
+- §7: `ws/storage.py:18-22`, `sb/attachment.py:13-22`.
+- §8: `sb/__init__.py:142-147`, `:176-179`.
+
 | # | Today | Proposed |
 |---|---|---|
 | 1 | `attach` has no arguments; answers `{driver, resource, prefix, mode}` of the whole scope (`ws/__init__.py:93-94`) | `attach {prefix?, mode, connection, kinds}` → a typed `Attachment` |
@@ -351,7 +388,7 @@ W is a step of the issuer, S of the holder, C of a caller.
 | 9 | no `direct` connection | `direct`, where both sides declare it |
 | 10 | write-back accepts equal content as done, silently | the same, stated (§6), with a request tag where `proof` |
 | 11 | no stale rule for callers | §6 |
-| 12 | `bind` does not check | `bind` checks with an `attach` and gives the end back on refusal |
+| 12 | `bind` does not check | `bind` checks with an `attach`; on refusal the end goes back to the requester that sent it (B6) |
 | 13 | no credential: every holder Worker reaches the whole resource | `credential` (opaque reference) and `enforced: storage` where the backend can; otherwise `enforced: holder` |
 | 14 | `attach` has no `prefix` | `prefix` within the end's |
 
@@ -390,15 +427,18 @@ conflicts.
 credential is refused by the storage itself; with `enforced: holder`, the test states that only the holder's code
 stops it, also when the runtime is isolated; the journal of a run with `enforced: storage` holds the reference and
 never the credential; the reference redeemed by a Worker identity the deployment does not admit, or carrying a seal of a key other than
-the issuer's, is refused; a reference past `expires` gets nothing.
+the issuer's, is refused; a reference past `expires` gets nothing. [new] (D4 of 28 December) A reference with its
+resource, prefix or mode altered fails the seal; a reference copied to a second Worker of the trusted set is redeemed
+there for exactly the same scope and expiry (the test states it: no holder-only isolation); a holder Worker that also
+has a whole-resource configuration reports `enforced: holder`.
 
 ## Open questions
 
-- **Whether a credential reference must name its holder** (§4.2). The issuer does not know who holds the asking end,
-  so a reference it mints cannot be bound to the holder; binding it would need the holder to name itself in `attach`
-  (unverifiable by the issuer) or an outside registration call at minting (which makes `attach` non-local). Interim
-  design: the issuer mints the reference alone, sealed with its key; the credential service redeems it for any Worker
-  identity the deployment admits as a holder's host, for exactly the reference's scope and until `expires`.
-
 Settled by the 27 December decisions: `enforced: holder` allowed and named as a trusted-Worker limit, §3;
 credentials only as opaque references, §4.2.
+Settled 28 December and written in above: B6 (a refused `bind`'s end goes back to the requester), §2; D4 (the credential reference names no holder; seal, resource, scope, expiry
+and the trusted Worker set are checked at every redemption; the deployment states its trust zone; never described as
+holder-only isolation), and the further correction on the real trust boundary (a holder Worker that reaches the whole
+storage by its own configuration is a trusted-Worker limit, not storage-enforced isolation), §3.
+
+No open question is left in this file.

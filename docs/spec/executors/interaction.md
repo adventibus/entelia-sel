@@ -1,13 +1,13 @@
 # Interaction (`std.ui`): the Human executor
 
 **Status: first design, for review.** Builds on the shared contract in [`README.md`](README.md). **[now]** is the
-code at `entelia-sel` `2534320` (file:line); **[new]** is proposed. Formal: SEL10
+code at `entelia-sel` `2534320` (its file:line references are in Part II §9); **[new]** is proposed. Formal: SEL10
 (`lean/Entelia/SEL/UserInteraction.lean`) and SEL7.3, read-only. The lifecycle rules R1–R8 of
 [`../proposals/interaction-lifecycle.md`](../proposals/interaction-lifecycle.md) (approved 2026-12-16) stand;
 this file restates them as a contract and adds the [new] items. Nothing here changes Formal or the Engine. Revised
 with the owner's decisions of 26 and 27 December (`open-questions.md`, top).
 
-Paths in references: `ui/` is `packages/interaction/src/entelia_interaction/`, `std/` is `std/src/entelia_std/`.
+Paths in references (Part II): `ui/` is `packages/interaction/src/entelia_interaction/`, `std/` is `std/src/entelia_std/`.
 
 ---
 
@@ -40,7 +40,7 @@ interface (a different presenter, a chat bridge or a test driver, meets the same
 
 - **How an asker gets an end:** from its environment Registry (`ui`, description `kind: interaction`), or passed by a
   holder. A session's Interaction is made by the Session Provider with `parent = U` [now:
-  `packages/session/src/entelia_session/provider.py:18,228`, one for the whole session]. [new] **By default an
+  one for the whole session]. [new] **By default an
   Interaction serves one conversation** (decision E2 of 27 December; §8); a session's `U` makes one per conversation
   (`session.md` §4.4).
 - **Lending ι:** for each shown question the service duplicates its parent channel; the presenter receives ι's far end
@@ -66,7 +66,7 @@ interface (a different presenter, a chat bridge or a test driver, meets the same
 
 ### 4.1 `ask`
 
-**Request** [now: `ui/__init__.py:148-165`]:
+**Request** [now]:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -79,7 +79,7 @@ interface (a different presenter, a chat bridge or a test driver, meets the same
 | `conversation` | `str \| null` | the conversation the asker works for, shown to the user |
 | `choices` [new] | `[str]`, 1–8 distinct, each ≤ 64 bytes | the answers allowed; default per kind. Absent for `question`: any answer |
 
-`about` by kind [now: `std/protocol.py:106-120`; approve extended [new], §4.5]:
+`about` by kind [now; approve extended [new], §4.5]:
 
 | `kind` | `about` | Default `choices` [new] |
 |---|---|---|
@@ -169,7 +169,7 @@ A presenter is any executor that holds the parent end. It must:
 - drop a settled prompt by closing ι (if it holds both ends) or giving its end back through ι;
 - send `stop` on the parent end to end the service.
 
-Today `U` does all of this [now: `packages/session/src/entelia_session/user.py:413-480, 697-739`].
+Today `U` does all of this [now].
 
 ## 5. Results
 
@@ -180,12 +180,14 @@ Today `U` does all of this [now: `packages/session/src/entelia_session/user.py:4
 | `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, an approval whose `input_digest` does not match `input`, an approval with `cut`, a plan `range` with a bare `"any"` or an `{any}` without a reason; or the service has no presenter |
 | `too_long` | the request is larger than `prompt()` bytes (34 815 at the default commit size) |
 | `withdrawn` | the asker withdrew it before it was shown |
+| `ending` [new] | the service was stopped (§8) before it was shown; it never will be (decision A3 of 28 December) |
 | shared | `unknown_op`, `too_large`, `conflict`, `released` |
 
-`notify` refusals: `bad_request` (also with no presenter), `too_long`. `describe`: shared only.
+`notify` refusals: `bad_request` (also with no presenter), `too_long`, [new] `ending`. `describe`: shared only, [new]
+`ending`.
 
 **`uncertain`** (no `call_id`): the question **was shown** and will never be answered here: the asker withdrew it, the
-asker's end came back, or the service was stopped (an `ask` read after `stop` is shown and withdrawn at once, §8). The person may have read it and acted (for example consented at a
+asker's end came back, or the service was stopped while it was shown (§8). The person may have read it and acted (for example consented at a
 URL). There is nothing to settle: no `check_effect`, no resolver; README §5 does not apply.
 
 **What a `withdraw` leads to:** `refused(withdrawn)` if the question was not shown yet; `uncertain` if it was shown and
@@ -199,6 +201,7 @@ read before its `ask` waits for it.
 | `ok {answer, by}` | use it. For an approval: check §4.5 before sending, every time |
 | `refused(bad_request \| too_long)` | the request is wrong; nothing was shown |
 | `refused(withdrawn)` | nothing was shown; ask again under a new key if still wanted |
+| `refused(ending)` [new] | nothing was shown; this Interaction will show nothing more. Ask through another one if still wanted |
 | `uncertain` | shown, never answered. Treat an approval as **not approved**. For `authorize`, ask Auth again (harmless). For a question, ask again under a new key if still needed |
 | no answer, the service gone | the same as `uncertain` for anything shown |
 
@@ -231,7 +234,7 @@ read before its `ask` waits for it.
 - **Repeat:** the same key and request after the resolution gets the same answer. [new] While the question is still
   pending, a repeat gets no reply of its own: the one reply comes with the resolution or the withdrawal
   ([`tool.md`](tool.md) §7, "a repeat waits for the outcome"). [now] it is answered `uncertain` at once
-  (`std/record.py:107`) and the real answer follows later under the same key (Part II §9).
+  and the real answer follows later under the same key.
 - **No order between questions.** Answers come in any order, matched by end and key.
 
 ## 8. Lifecycle
@@ -241,7 +244,8 @@ read before its `ask` waits for it.
 ```
 asked ──shown (recorded, prompt on ι)────────▶ shown ──first admitted response──▶ answered   → ok {answer, by}
   │                                                │
-  └──withdraw before shown──▶ refused(withdrawn)   └──withdraw / asker gone / stop──▶ withdrawn → uncertain
+  ├──withdraw before shown──▶ refused(withdrawn)   └──withdraw / asker gone / stop──▶ withdrawn → uncertain
+  └──stop before shown──▶ refused(ending) [new]
 ```
 
 "Asked" is read and not yet shown; "shown" is recorded and written on ι.
@@ -250,10 +254,12 @@ asked ──shown (recorded, prompt on ι)────────▶ shown ─�
   the asker releases the key, or the asker's end comes back.
 - **No Worker is held while waiting.**
 - **Ending:** on `stop` from the parent end, every pending question is withdrawn, every notice written, every end
-  given back, and the service ends. Until then calls are still read: an `ask` read after `stop` is shown on its own ι
-  and withdrawn at once, so the presenter receives the prompt and ι back together and the asker gets `uncertain`;
-  `notify` and `describe` are answered as before (Open questions). Ending words (README §6): only the ending of the executor, from the parent end
-  (README's `Stop`, named `stop` [now, `ui/__init__.py:110-115`]); no `stop` of current work, no `close`, no
+  given back, and the service ends. Until then calls are still read, so none is left unread [new] (decision A3 of 28
+  December): a call not yet shown when `stop` is read, and every new call read after it (`ask`, `notify`,
+  `describe`), is answered `refused(ending)` and nothing is shown; a repeat of a recorded key still gets its recorded
+  answer, and a pending question's resolution is still delivered if its response is read before the withdrawal.
+  Ending words (README §6): only the ending of the executor, from the parent end
+  (README's `Stop`, named `stop` [now]); no `stop` of current work, no `close`, no
   `dispose`. A `stop` from any other end is ignored [new].
 - **One Interaction per conversation by default** (E2 of 27 December): the presenter's side makes one per
   conversation and stops it when that conversation has ended, so its withdrawn questions end with it. An Interaction
@@ -371,7 +377,8 @@ Every row changes state only; replies, prompts, notices, transfers and closes ar
 
 | # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|---|
-| H1 | §4.1, §4.3, §4.4 | `call ask \| notify \| describe` (R1) | ask | any holder of an end may ask | `OPEN`, `STOPPING` (Open questions) | call shape; `op` ∈ OPS; size; key ≥ `low` [now, `std/keyed.py:146-165`, `std/record.py:65-68`] | `work += job` | consume | `serve` / `stopping` |
+| H1 | §4.1, §4.3, §4.4 | `call ask \| notify \| describe` (R1) | ask | any holder of an end may ask | `OPEN` | call shape; `op` ∈ OPS; size; key ≥ `low` [now, `std/keyed.py:146-165`, `std/record.py:65-68`] | `work += job` | consume | `serve` |
+| H1a | §8 | `call ask \| notify \| describe` (R1), not a repeat (H3, H4 come first) [new] | ask | — | `STOPPING` (in `ENDED` every end is given back, so a call comes back to its sender unread) | as H1 | `answers += refused(ending)` (A3 of 28 December); nothing recorded, nothing shown | consume (or defer by H5 until `answers` has room) | `stopping` sends |
 | H2 | README §1, §7 | malformed, unknown op, too large, released (R2) | ask | — | any | — | `strays += 1`, or `answers += refused(unknown_op \| too_large \| released)` | consume | same |
 | H3 | §7 | repeat after resolution, or with another request (R3) | ask | the same end | any | an entry for `(via, key)` | `work += job` (answered from the record, or `conflict`) | consume | same |
 | H4 | §7 | repeat of a pending `ask`, same request (R3) [new] | ask | the same end | any | the entry is `INTENT` and its request equals | none: the one reply comes with the resolution or withdrawal | consume | none |
@@ -385,7 +392,7 @@ Every row changes state only; replies, prompts, notices, transfers and closes ar
 | H12 | §5 | `respond` not admitted (R7) | ι | — | any | entry gone; principal outside `responders`; [new] bad answer; [new] too large | `notices += {ι, request, why: unknown_prompt \| not_responder \| bad_answer \| too_long}`; the question stays pending | consume | same (S3) |
 | H12a | §4.6 | `respond` on ι while a notice for ι is still in `notices` (R7, a presenter that did not wait) | ι | — | any | a `notices` entry names ι (checked before H11, H12) | none | **defer**, until that notice is written (§5.1 step 3, in this activation's state function); then H11 or H12 takes it | same |
 | H13 | SEL10 | `respond` not for us (R8) | any | — | any | — | `strays += 1` | consume; never answered | none |
-| H14 | §8 | `stop` from `parent` (R9) | parent | the presenter | `OPEN` | — | `ctx.enter(STOPPING)` | consume | `stopping` |
+| H14 | §8 | `stop` from `parent` (R9) | parent | the presenter | `OPEN` | — | `ctx.enter(STOPPING)`; [new] each job in `work` that is not a repeat is removed and `answers += refused(ending)` for it (asked, not shown: nothing is shown after `stop`) | consume | `stopping` |
 | H15 | §8 | `stop` from `parent` (R9) | parent | — | `STOPPING`, `ENDED` | — | none | consume | none |
 | H16 | §8 | `stop` from another end (R9) | other | none | any | — | `strays += 1` [new; now deferred for ever, `:112-113`] | consume | none |
 | H17 | README §8a | `reply` (R10) | any | — | any | — | `strays += 1` | consume; never answered | none |
@@ -442,9 +449,10 @@ otherwise the presenter could see ι come back and take the question as withdraw
 
 1. **Meaning.** Withdraw everything pending, write every notice, then give every end back.
 2. **Precondition.** `phase == STOPPING` (entered by H14).
-3. **Guards.** (a)–(e) of `serve`, with (d) taking **every** pending question (the service is stopped), including
-   one that (b) showed in this activation (an `ask` read after `stop`: C1 shows it, C3 withdraws it); then (f)
-   `quiet` (no `work`, `answers`, `INTENT`; no channel whose other end came back) and no `notices` → give back.
+3. **Guards.** (a)–(e) of `serve`, with (b) finding only repeats (H14 and H1a answered every other call
+   `refused(ending)`, so [new] nothing is shown in `STOPPING`) and (d) taking **every** pending question (the service
+   is stopped); then (f) `quiet` (no `work`, `answers`, `INTENT`; no channel whose other end came back) and no
+   `notices` → give back.
 4. **Private state.** As `serve`.
 5. **Channel operations.** `steps`; then, under (f), every end given back (S6): `parent`, ask ends, any ι still held.
 6. **Backend operations.** None.
@@ -491,11 +499,20 @@ Trust boundary: Part I §9.
    resolves it, H6 finds it resolved and leaves it. The Agent gets `ok`, and ignores it because its work is gone.
 6. **Withdrawn.** No response yet: C3 transfers ι₁ back through ι₁ and answers key 7 `uncertain`. `U` holds both ends
    with nothing unread and marks the prompt withdrawn.
-7. **Stopped.** `U` sends `stop`: H14 `STOPPING`; `stopping`: pending questions withdrawn, notices written, C4 every end
-   given back, `ENDED`; `ended`: terminate.
+7. **Stopped.** `U` sends `stop`: H14 `STOPPING`; an `ask` (key 9) read in the same activation after it, and one in
+   `work` not yet shown (key 8), are answered `refused(ending)` (H1a, H14) with no ι made; `stopping`: pending
+   questions withdrawn (their askers get `uncertain`), notices written, C4 every end given back, `ENDED`; `ended`:
+   terminate.
 8. **Recovered.** Worker lost after the resolution's commit: the next activation writes the reply and `resolved`.
 
 ## 9. [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I):
+- §2: one Interaction per session, made by the Session Provider: `packages/session/src/entelia_session/provider.py:18,228`.
+- §4.1: the request `ui/__init__.py:148-165`; `about` by kind `std/protocol.py:106-120`.
+- §4.6: what `U` does today: `packages/session/src/entelia_session/user.py:413-480, 697-739`.
+- §7: a pending repeat answered `uncertain` at once: `std/record.py:107` (see the table below).
+- §8: the ending notice `stop`: `ui/__init__.py:110-115`.
 
 | Item | [now] | [new] |
 |---|---|---|
@@ -510,6 +527,7 @@ Trust boundary: Part I §9.
 | `stop` from a non-parent end | deferred for ever (`:112-113`) | H16: consumed |
 | other protocol messages | deferred for ever (`std/keyed.py:187-191`) | H18: consumed |
 | `stopping` | calls the `@state` function `serve` (`:136-141`) | a shared helper `steps` |
+| a call read after `stop` | an `ask` shown on a new ι and withdrawn at once, `uncertain` (`:136-141`, `:167-178`) | `refused(ending)`, nothing shown (H1a, H14; A3 of 28 December) |
 | `describe` | none | §4.4 |
 | `not_admitted {why: withdrawn}` | coded (`:93`), unreachable | kept as defensive, listed as unreachable |
 
@@ -534,8 +552,8 @@ Trust boundary: Part I §9.
 7. `not_admitted {why: "withdrawn"}` cannot occur (`ui/__init__.py:93`): ι is given back only when nothing is unread.
 8. An `ask` read while `STOPPING` is shown on a new ι and withdrawn in the same activation (`stopping` runs the `ask`
    step, then the withdrawal step, `ui/__init__.py:136-141`, `:167-178`): the presenter receives a prompt and ι back
-   at once, and the asker gets `uncertain`. This is the current design, stated in Part I §8 and §5 and kept until the
-   owner decides otherwise (Open questions); it shows a question nobody can answer.
+   at once, and the asker gets `uncertain` for a question nobody can answer. Fix (A3 of 28 December): H1a and H14
+   answer `refused(ending)`, nothing shown.
 9. A presenter that writes several `respond`s on one ι without waiting makes one notice each, with no bound
    (`ui/__init__.py:73-94`). Fix: H12a, at most one owed notice per ι.
 
@@ -543,10 +561,12 @@ Trust boundary: Part I §9.
 
 **Implementation tests** (against this Part II; most exist in `tests/test_interaction_lifecycle.py`, I-01…I-14):
 
-- every handler row H1–H19, including each deferral and its condition (H5, H8, H10) and every consumed stray;
+- every handler row H1–H19 and H1a, including each deferral and its condition (H5, H8, H10) and every consumed stray;
 - the race both ways and a response written before the withdrawal is read (I-13);
 - a resolution delivered across stop, Worker loss, release and the asker's end returned (I-12);
-- an `ask` read after `stop`: one prompt and ι back to the presenter, one `uncertain` to the asker; a presenter writing
+- [new] an `ask`, `notify` or `describe` read after `stop`, in the same activation or later, and an `ask` in `work`
+  when `stop` is read: `refused(ending)`, no ι made, no prompt or `show` written; a repeat of a resolved key after
+  `stop` gets its recorded answer; a presenter writing
   many `respond`s on one ι at once: one notice at a time, `notices` never above one per ι;
 - [new] H4: a repeat of a pending ask gets exactly one reply; H12: `bad_answer` and `too_long` leave the question
   pending; H16, H18: a `stop` from another end and a stray `prompt` are consumed and the channel can be closed;
@@ -566,9 +586,8 @@ handles stop, Worker restart and the presenter's loss through §5 only.
 
 ## Open questions
 
-- **An `ask` read after `stop`.** Current design (Part I §8, §5.2 guard (d)): shown and withdrawn at once,
-  `uncertain`. Owner to decide: keep that, or refuse it unshown, which needs a refusal name Part I does not have
-  (`withdrawn` means the asker withdrew it).
-
 Settled earlier and written in above: B1, B2, E2, `notify`, the digest over the request actually sent, leaving out
-only the credential reference.
+only the credential reference. Settled 28 December and written in above: A3 (a call read after `stop` is not shown:
+`refused(ending)`).
+
+No open question is left in this file.

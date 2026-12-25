@@ -3,7 +3,7 @@
 **Status: first design, revised 26 December after the owner's decisions (H1, A1, A8, C6, E3, F1), and 27 December
 (C5, C6, C7, E1, and the classification of refresh and revoke).** Builds on the shared contract in
 [`README.md`](README.md) and [`tool.md`](tool.md), and follows README §8 and §8a. **[now]** is the code at
-`entelia-sel` `2534320` (file:line); **[new]** is proposed. Formal: `spec/sel.md` "Auth Service and credential
+`entelia-sel` `2534320` (its file:line references are in Part II §II.9); **[new]** is proposed. Formal: `spec/sel.md` "Auth Service and credential
 mediation" (`b43a0f2`; SEL9, `lean/Entelia/SEL/Auth.lean`), read-only. Nothing here changes Formal or the Engine.
 
 ---
@@ -32,8 +32,7 @@ one scope, as one principal, under the deployment's policy. It never gives the s
 - show a consent URL to anyone. That is the caller's work, for example through Interaction (`kind: authorize`);
 - keep or pass secrets. No real secret is ever in Auth's state, a commit, the journal, a message, the effect ledger
   or a log, **however short-lived** (a one-minute token, a refresh token, a code are secrets too): only opaque
-  references (Formal H_cred, decision C5 of 27 December) [now: `std/src/entelia_std/credentials.py:1-11`,
-  `packages/mcp/src/entelia_mcp/__init__.py:139`].
+  references (Formal H_cred, decision C5 of 27 December) [now].
 
 **A reference** stands for exactly `(principal, resource, scope)` (Formal `CredentialFor(ι, u, r, σ)`) and one trust
 domain. It is a bearer name: whoever holds it can have the using service use the secret, never learn it.
@@ -64,7 +63,7 @@ Authority comes from the end (README §1):
 - **Narrower ends are made only by Auth:** `derive {grants?}` gives a new end of the same principal with the
   intersection of the asked grants and the caller's. Never wider, never another principal, never an admin end.
 - **The trust domain is fixed at creation** (`domain`). A reference issued in one domain resolves in no other,
-  whether or not they share a store [now: `credentials.py:110-112`].
+  whether or not they share a store [now].
 - **Guarantees.** No secret leaves the store except into the using service's Worker, at the call. One principal's
   reference never yields another principal's token; a reference never yields more than its scope. An end's grants
   only shrink, and only Auth makes ends; a refresh never widens.
@@ -80,7 +79,7 @@ people, and for a caller that schedules a refresh through an input of its own), 
 |---|---|---|---|
 | `session` | admin | `{op: "session", principal: str}`, non-empty [new: today any `str`] | `{ep}`: a new end bound to `principal`, `grants: null` |
 | `derive` | bound | `{op: "derive", grants?: [Grant]}`; absent: the caller's | `{ep}`: a new end of the caller's principal, grants = asked ∩ caller's |
-| `acquireCredential` | bound | `{op: "acquireCredential", resource: str, scope?: str}`; `scope` absent: the resource's default scope in this domain (today the only one, `use`, `credentials.py:102`) | `Credential` for exactly `(principal, resource, scope)`, **or** `{authorize: <url>, pending: str}` [new: `pending`]: the principal must consent at `url` first |
+| `acquireCredential` | bound | `{op: "acquireCredential", resource: str, scope?: str}`; `scope` absent: the resource's default scope in this domain (today the only one, `use`) | `Credential` for exactly `(principal, resource, scope)`, **or** `{authorize: <url>, pending: str}` [new: `pending`]: the principal must consent at `url` first |
 | `resolveAuthorization` [new] | bound | `{op: "resolveAuthorization", pending: str}` | `Credential` for exactly the recorded `(principal, resource, scope)`, once the outside flow (consent and code exchange, at the gateway's callback, outside committed state) has completed for exactly that scope |
 | `refreshCredential` [new] | bound | `{op: "refreshCredential", cred: str}` | `Credential`: a new reference for **the same** `(principal, resource, scope)` as `cred`, with a new `expires_at`; **or** `{authorize, pending}` when the outside grant needs consent again, for exactly that scope |
 | `revoke` [new, decision C6] | bound | `{op: "revoke", cred: str, outside?: bool}`: one reference of its own principal | `{revoked: int, outside: int}` |
@@ -106,7 +105,7 @@ str}}}`.
 - `ops` names what this end may call. It reveals only what the end itself carries.
 
 **Settlement operations.** Because Auth's class is not `read`, it answers `check_effect`, `record_resolution`,
-`resolver`, `reconcile` and `unsettled` for its own calls ([`tool.md`](tool.md) §4.2) [now: `tool.py:96-97`;
+`resolver`, `reconcile` and `unsettled` for its own calls ([`tool.md`](tool.md) §4.2) [now;
 `reconcile`, `unsettled` new].
 
 **Formal's request kinds:** `acquireCredential`, `resolveAuthorization` and `refreshCredential` are offered with
@@ -117,15 +116,16 @@ operational: Formal claims no revocation, and none is claimed here beyond §6.
 ## 5. Results
 
 **Refusals any operation can get:** `unknown_op`, `too_large`, `conflict`, `released`, `bad_request` [new, as a rule];
-[new] `ending`: Auth received `Stop` (§8) and takes no new call; nothing was done.
+[new] `ending` (decision A2 of 28 December): Auth accepted `Stop` (§8) and takes no new call; nothing was done.
+Repeats and settlement are never answered `ending` before the give-back.
 Through an end that lacks the operation: `not_permitted` (an end of the wrong kind) or `unbound` (a plain duplicate),
 as README §6 names them.
 
 | Operation | Refusals |
 |---|---|
-| `session` | `not_permitted` [today `not_allowed`, `packages/auth/src/entelia_auth/__init__.py:64-73`] |
+| `session` | `not_permitted` [today `not_allowed`] |
 | `derive` | `unbound` [today `not_allowed`]; `too_many_ends` [new]. An asked grant the caller does not have is left out; an empty result is allowed, and every `acquireCredential` through that end is then `not_allowed` |
-| `acquireCredential` | `not_allowed` [new name, decision A8; today `denied`, `__init__.py:87,90`]: outside the end's grants, or the policy does not allow it. `unknown_resource`: no secret or OAuth configuration for it. `scope_unsupported` [new]: the resource cannot be given a secret limited to this scope. `authorization_unavailable`, `store_unavailable`: the authorization server or the store did not answer; nothing handed out |
+| `acquireCredential` | `not_allowed` [new name, decision A8; today `denied`]: outside the end's grants, or the policy does not allow it. `unknown_resource`: no secret or OAuth configuration for it. `scope_unsupported` [new]: the resource cannot be given a secret limited to this scope. `authorization_unavailable`, `store_unavailable`: the authorization server or the store did not answer; nothing handed out |
 | `resolveAuthorization` | `authorization_pending`: not completed yet, nothing changed; ask again later under a new key. `authorization_denied`: the principal or the authorization server refused. `authorization_expired`: the pending authorization is gone at the store. `scope_mismatch`: the grant obtained is not exactly the requested scope (narrower or wider); no reference is made. `unknown_pending`: not a pending authorization of this end. `not_allowed`: the policy no longer allows it. `store_unavailable` |
 | `refreshCredential` | `unknown_credential`: `cred` was not issued in this domain to this end's principal, or the store no longer knows it. `revoked`. `not_allowed`: the end no longer carries the resource and scope, or the policy no longer allows it (re-checked now). `authorization_unavailable`, `store_unavailable` |
 | `revoke` | `unknown_credential` (bound end: not its principal's, or unknown); `outside_unsupported` [new]: `outside: true` and the store or its authorization server cannot revoke a named token; nothing revoked; `store_unavailable` |
@@ -148,7 +148,7 @@ that nobody will ever hold. Such a grant cannot be used by anyone, and expires.
 | `ok {authorize, pending}` | show `url` to the principal (Interaction `ask` of kind `authorize`), then `resolveAuthorization {pending}` under a new key; on `authorization_pending` ask again later. Give up after a bound of your own (the Agent: 2 rounds) |
 | `refused(not_allowed \| unknown_resource \| scope_unsupported \| scope_mismatch \| unbound \| not_permitted \| bad_request)` | final for this end and request |
 | `refused(store_unavailable \| authorization_unavailable)` | nothing was handed out. Retry later under a new key |
-| `refused(ending)` | nothing was done; this Auth will take no new call. Use another Auth end, if any |
+| `refused(ending)` | nothing was done; this Auth will take no new call. Use another Auth end, if any. An `uncertain` call of yours can still be settled through this Auth until it gives your end back (§8) |
 | `uncertain {call_id}` | ask `reconcile {call_id}`: the store keeps every outside operation under the `call_id` that made it [new], so it answers `happened` (for an `acquireCredential` or `refreshCredential`: a grant exists; Auth revokes it, since nobody holds it; for a `revoke`: done, up to its recorded generation or token ids) or `not_happened` (nothing, and the store now refuses that `call_id`, so nothing can appear later); for a refresh whose outside step started and whose result was not written, `unknown`. A definite answer is recorded by Auth. Meanwhile the caller may ask again under a new key only for an operation in `describe.effects.repeat_safe`; never a whole-principal revoke, nor a refresh where reuse is not tolerated |
 
 A later success never closes an earlier Auth call (README §5).
@@ -156,7 +156,7 @@ A later success never closes an earlier Auth call (README §5).
 ### 5.1 When a reference has expired or been revoked
 
 The using service, not Auth, finds out. Its contract says which refusal means "the reference did not resolve, and
-nothing was sent"; for MCP that is `refused(bad_credential)` [now: `packages/mcp/src/entelia_mcp/__init__.py:139-145`].
+nothing was sent"; for MCP that is `refused(bad_credential)` [now].
 The caller then:
 
 1. **Drops** the reference from its state.
@@ -166,11 +166,10 @@ The caller then:
    `cred` of the same principal and scope is the same call (MCP, `mcp.md` §7) and gets the recorded answer.
 4. **Only if the using service answered `refused`.** On `uncertain` the call may have run: it is settled first
    (README §5), never simply sent again.
-5. **At most once per call.** A second `bad_credential` for the same call is passed up as a refusal [now, the Agent:
-   `packages/agent/src/entelia_agent/tools.py:278-283`].
+5. **At most once per call.** A second `bad_credential` for the same call is passed up as a refusal [now, in the Agent].
 
 A using service's `refused(unauthorized)` (the outside server rejected a valid reference's token) means the call was
-not done; the caller drops the reference but does not retry this call [now: `tools.py:284-285`].
+not done; the caller drops the reference but does not retry this call [now].
 
 ## 6. Effects
 
@@ -241,19 +240,29 @@ then every outside call is sent at most once, and an unknown one is settled by `
   serves its bound ends but can make no session, revoke by principal or be stopped, until its creator's lifecycle ends
   it.
 - **Ending** (decision E3): Auth may live for the system's lifetime. Its normal ending [new]: the `Stop` notice through
-  an admin end. Auth then takes no new call: [new] each new call is answered `refused(ending)`, except a repeat (its
-  recorded answer) and the settlement operations `check_effect`, `record_resolution`, `reconcile`, `unsettled` (served,
-  so callers can still settle `uncertain` calls); it answers those already read, gives every end back and ends. A call
-  that reaches an end after Auth gave it back comes back to its sender unread (`returned`). References it
-  issued stay valid until they expire; a creator that wants them gone revokes by principal first. `Stop` revokes
-  nothing at the authorization server. `Stop` through any other end has no effect. No `stop`, `close` or `dispose`.
+  an admin end. Auth then takes no new call (decision A2 of 28 December): [new] each new call is answered
+  `refused(ending)`, except a repeat (its recorded answer, so a caller can still look up a recorded result) and the
+  settlement operations `check_effect`, `record_resolution`, `reconcile`, `unsettled` (served, so callers can still
+  settle `uncertain` calls); it answers those already read.
+- **Unsettled calls at the end** [new] (decision B1 of 28 December). Before giving its ends back, Auth settles what
+  the store's evidence can settle: each unsettled call is looked up by its `call_id` in the store, exactly as
+  `reconcile` does (§5; for an `issue` or `refresh` found `done`, the grant written under it is ended, nobody holding
+  it; one found `none` is fenced so it can never land). The store's answer is recorded as the call's resolution
+  (`happened` or `not_happened`, basis `reconciled`). A call the store answers `unknown` (an OAuth refresh whose
+  outside step started with no written result), or that the store cannot be asked about within a bounded number of
+  attempts, is handed to the operator: it stays unsettled in the effect ledger, where the operator settles it
+  (`tool.md` §3); nothing closes it by guess. Then Auth gives every end back and ends. A call that reaches an end
+  after Auth gave it back comes back to its sender unread (`returned`). Accepting `Stop`, ending, and the outside
+  clean-up are three facts: references it issued stay valid until they expire; a creator that wants them gone revokes
+  by principal first. `Stop` revokes nothing at the authorization server. `Stop` through any other end has no effect.
+  No `stop`, `close` or `dispose`.
 - **Lifetime and clean-up** [new]:
   - a binding leaves when its channel is closed (its holder gave the end back) [now]; an admin end the same way [new];
   - a call's answer leaves when its key is released [now];
   - a pending authorization leaves when resolved, refused `authorization_denied`/`authorization_expired`, or when its
     end's channel closes;
   - a grant in the store leaves at expiry, removed by the store's sweep, and at once when revoked [new; today never
-    removed, see "Gaps"]; the record that lets `reconcile` answer for a `call_id` stays until its ledger row is pruned
+    removed]; the record that lets `reconcile` answer for a `call_id` stays until its ledger row is pruned
     ([`tool.md`](tool.md) §8);
   - nothing in flight, pending or unsettled leaves by clean-up (README §7).
 
@@ -262,20 +271,19 @@ then every outside call is sent at most once, and an unknown one is settled by `
 - **Bounds:** at most 32 calls wait; [new] at most 64 bound ends made through one end (`too_many_ends`), at most 8 admin
   ends, and one pending authorization per end, resource and scope.
 - **No lists,** so nothing is cut.
-- **What may differ by store:** files (`LocalVault`, the default) or OpenBao (`BaoVault`) [now:
-  `credentials.py:135-245`]; which resources have secrets or OAuth clients and which scopes each can enforce; whether
+- **What may differ by store:** files (the default) or OpenBao [now]; which resources have secrets or OAuth clients and which scopes each can enforce; whether
   revocation reaches the outside grant.
 - **Trust boundaries.**
   - Bindings, grants and the policy check are Auth's own state and code.
-  - Whether a reference is resolved only for its resource and domain is kept by the **using service's** Worker code
-    (`credentials.resolve`); that Worker reads the store directly. Every Worker configured with a domain's store is
+  - Whether a reference is resolved only for its resource and domain is kept by the **using service's** Worker code;
+    that Worker reads the store directly. Every Worker configured with a domain's store is
     trusted with every secret in it.
   - A scope limit is enforced by the outside resource only where the secret itself is scoped (§6).
 
 ## 10. Examples
 
-An executor that holds a bound Auth end and an MCP end (`examples/compositions/word_count.py`, in today's dict form,
-with the [new] fields):
+An executor that holds a bound Auth end and an MCP end (in today's dict form, with the [new]
+fields):
 
 ```python
 if s.due and s.access is Access.NONE:                             # in a state function
@@ -334,6 +342,7 @@ ends; `close` of given-back channels; in `stopping`, every end given back over i
 | `bound` | `list[Bound]` | `Bound {end, principal, grants: [Grant] \| None, made: int}` [new: `grants` for `resources`; `made`, ends derived through it] | `serve` adds in the commit of a `session`/`derive` `ok`; `closed` removes | `ok` / channel closed (`__init__.py:78-80`) | one per `end`, each Auth's own and open; a derived entry's grants ⊆ its parent's; `made ≤ 64` |
 | `pending` | `list[PendingAuth]` | [new] `PendingAuth {id, end, principal, resource, scope}`: a consent asked and not resolved | `serve` adds with an `ok {authorize, pending}`; removes on `resolveAuthorization` `ok`, `authorization_denied`, `authorization_expired`; `closed` removes | as said | `end` in `bound`; one per `(end, resource, scope)` |
 | `phase` | `OPEN \| STOPPING`, `OPEN` | [new] the control field | handler A10 only | — | only advances |
+| `ending_check` | `EndCheck \| null`, `null` | [new] (B1 of 28 December) `EndCheck {todo: [call_id], tries: int, operator: [call_id]}`: the unsettled calls `stopping` still has to look up in the store, how many rounds found the store unavailable, and those handed to the operator | `stopping` (set at 7.3, shrunk at 7.4; it leaves with the state at termination) | first activation of 7.3 / termination | `todo`, `operator` ⊆ the `call_id`s of `UNCERTAIN` entries of `record` at 7.3; `tries ≤ 5`; ≤ 64 per end, so within the state bound |
 
 - **No secret in any field.** `record` keeps `Credential` answers until released: references, which H_cred allows. The
   ledger keeps only digests of results (`retain_results = False`, `__init__.py:46`).
@@ -355,7 +364,7 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
 | A6 | §4 | `call describe` [new] | any | any | `OPEN` | — | `work += Job` | consume | `serve`, local |
 | A7 | §4 | `call` settlement | bound, admin, resolver | H6 for resolvers | `OPEN` | — | `work += Job` | consume | `serve` |
 | A8 | §5 | `call` of an operation the end does not carry, or malformed fields | any | fails | `OPEN` | end kind; fields | answer later `refused(not_permitted \| unbound \| bad_request)` [new: today decided in `local`/`invoke`, after the call was read into `work`] | consume | the state function sends |
-| A9 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or a settlement call (`check_effect`, `record_resolution`, `reconcile`, `unsettled`) | calling or resolver (H6 for resolvers) | as in `OPEN` | `STOPPING` | as A7 | `work += Job` (a repeat is answered from `record` by `repeated`) | consume (or defer by H5, taken when `stopping` has served `work`) | `stopping` step 3 |
+| A9 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or a settlement call (`check_effect`, `record_resolution`, `reconcile`, `unsettled`) (A2 of 28 December) | calling or resolver (H6 for resolvers) | as in `OPEN` | `STOPPING` | as A7 | `work += Job` (a repeat is answered from `record` by `repeated`) | consume (or defer by H5, taken when `stopping` has served `work`) | `stopping` step 7.5 |
 | A9b | §8 | any other `call` (a new operation, `resolver` included) | any | — | `STOPPING` | well-formed (else H1–H4) | answer later `refused(ending)` [new] | consume: never left unread, since an unread call would block giving its end back (README §8a) | `stopping` sends |
 | A10 | §8 | `Stop` [new] | admin | admin | `OPEN` | well-formed | `ctx.enter(STOPPING)` | consume | `stopping` (next activation) |
 | A11 | §8 | `Stop` | admin in `STOPPING`, or any other end | — | any | well-formed | `strays += 1` | consume, no effect | — |
@@ -413,32 +422,55 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
 
 ### `stopping` (control state `STOPPING`) [new]
 
-1. **Meaning.** Finish what was read before `Stop`, then give every end back and end.
+1. **Meaning.** Finish what was read before `Stop` (A2 of 28 December); settle by the store's evidence what it can
+   settle, hand the rest to the operator (B1 of 28 December); then give every end back and end.
 2. **Precondition.** `phase = STOPPING`, entered by A10 in an earlier activation.
-3. **Guards in priority order.** No end left: terminate → nothing owed at activation start (`answers`, `work` and
-   `INTENT` entries all empty before this function runs, so the handlers of this activation read nothing that needs an
-   answer, and none deferred a message: H5 and H10 defer only while something waits): give every end back → else
-   owed answers → `INTENT` entries → calls in `work`.
-4. **State read and changed.** As `serve`; `work` grows only by A9 (repeats and settlement calls); every other call is
-   answered `refused(ending)` by A9b.
+3. **Guards in priority order.** No end left: terminate → owed answers, `INTENT` entries or calls in `work`: serve
+   them → `ending_check` not yet made: make it → `ending_check.todo` not empty: look up → nothing owed at activation
+   start (`answers`, `work` and `INTENT` entries all empty before this function runs, so the handlers of this
+   activation read nothing that needs an answer, and none deferred a message: H5 and H10 defer only while something
+   waits): give every end back.
+4. **State read and changed.** As `serve`, plus `ending_check`; `work` grows only by A9 (repeats and settlement
+   calls); every other call is answered `refused(ending)` by A9b.
 5. **Channel operations.** `reply`; `close` of given-back channels; `transfer(e, via=e)` of every end it holds
    (`give_back`, `keyed.py:296-299`); `ctx.terminate()`.
-6. **Backend operations.** Only for calls already read, as `serve`.
+6. **Backend operations.** For calls already read, as `serve`; for `ending_check`, the store's `lookup(call_id)` and the
+   ledger's resolution write, exactly as `serve`'s `reconcile`.
 7. **Execution order and commits.**
    1. If no end is left: `ctx.terminate()`, the first and only commit of this activation. Ends.
-   2. If `answers`, `work` and `INTENT` entries were empty when this function began: give every end back (admin,
-      bound, plain, resolver ends); **commit**. Ends. Unsettled (`UNCERTAIN`) calls stay in the ledger, where the
-      operator can settle them (`tool.md` §3).
-   3. Otherwise steps 1–6 of `serve` for what is read (A9's repeats and settlement calls, A9b's `refused(ending)`
-      answers, calls read before `Stop`), with their commits. Ends; the give-back waits for an activation that starts
-      with nothing owed.
+   2. If `answers`, `work` or `INTENT` entries are not empty: steps 1–6 of `serve` for them (A9's repeats and
+      settlement calls, A9b's `refused(ending)` answers, calls read before `Stop`), with their commits. Ends.
+   3. If `ending_check` is `null`: set it, `todo` = the `call_id` of every `UNCERTAIN` entry in `record` not resolved
+      in the ledger, `tries = 0`, `operator = []`; **commit**. Ends. No `UNCERTAIN` entry can arise after this: 7.2
+      has served every call read before `Stop`, and after it only repeats and settlement calls are served.
+   4. If `todo` is not empty: for at most 16 of its `call_id`s, in order, as `serve`'s `reconcile`: the ledger
+      already resolved (a caller or the operator decided meanwhile) → drop it from `todo`; else `lookup` (store
+      write: fence, or end the grant), then the ledger's resolution write (`happened` / `not_happened`, basis
+      `reconciled`) and the entry settled in `record` → drop from `todo`; `unknown` → move to `operator`;
+      `StoreUnavailable` → keep in `todo`. **Commit** the changed entries and `ending_check`. Then: if every lookup
+      of this round found the store unavailable, `tries += 1` in that commit; at `tries = 5` every `call_id` left in
+      `todo` moves to `operator` in the same commit; else, with a lookup still due, the activation ends with
+      `RetryLater(min(30 s · 2^tries, 300 s))` (policy: five rounds at 30, 60, 120, 240, 300 s, about 12.5 minutes;
+      an unavailable store is never read as `none`). Ends.
+   5. If `answers`, `work` and `INTENT` entries were empty when this function began and `todo` is empty: give every
+      end back (admin, bound, plain, resolver ends); **commit**. Ends. The `call_id`s in `operator` stay `UNCERTAIN`
+      in the ledger, where the operator settles them (`tool.md` §3); they are written to the Worker's log with the
+      give-back commit, with no secret.
 8. **Next control state.** `STOPPING`, until it terminates.
-9. **Rest or release.** Never at rest while it holds an end: after step 3 another activation follows, which gives
-   back unless new calls arrived meanwhile; after the give-back commit the next activation terminates. Callers that
-   keep sending settlement calls keep Auth in `STOPPING` as long as they send; each is answered.
-10. **Recovery.** Lost during step 3: the next activation repeats it from what was committed (`serve`'s item 10). Lost
-    before the give-back commit: the messages are read again, and step 2 or 3 runs again. Lost after it: the next
-    activation finds no end and terminates.
+9. **Rest or release.** Never at rest while it holds an end: after 7.2–7.4 another activation follows (after a
+   `RetryLater` at the stated time, or sooner when a message arrives), which gives back unless new calls arrived
+   meanwhile; after the give-back commit the next activation terminates. Callers that keep sending settlement calls
+   keep Auth in `STOPPING` as long as they send; each is answered.
+10. **Recovery.**
+
+| Lost | Next activation |
+|---|---|
+| during 7.2 | repeats it from what was committed (`serve`'s item 10) |
+| before the 7.3 commit | 7.3 again: the same `todo` from the same committed `record` |
+| in 7.4, after a `lookup`, before the ledger write | `lookup` again answers the same (`none` stays fenced, `done` stays `done`, the grant already ended) |
+| in 7.4, after the ledger write, before the commit | the ledger already resolved: the entry is settled from it, `lookup` not called |
+| before the give-back commit | the messages are read again; 7.2, 7.4 or 7.5 runs again |
+| after the give-back commit | no end: terminates |
 
 ## II.6 Backend interface
 
@@ -516,11 +548,31 @@ own admin end back; `serve` closes that channel and drops it from `admins`. The 
 Alice's bound end is unaffected.
 
 **Stopped.** The creator sends `Stop` through its admin end: A10 enters `STOPPING`. `stopping` answers the calls already
-read, answers a new `acquireCredential` `refused(ending)` (A9b) and a `reconcile` normally (A9), then, in an activation
-that starts with nothing owed, gives every end back; a call sent after that comes back to its sender unread
-(`returned`). The next activation terminates. References issued stay valid until they expire.
+read, answers a new `acquireCredential` `refused(ending)` (A9b) and a `reconcile` normally (A9). Two calls are still
+`UNCERTAIN`: an `issue` `c1` and an OAuth `refresh` `c2`. 7.3 commits `todo = [c1, c2]`. 7.4: `lookup(c1)` is `done`
+(the grant under `c1` ended), resolved `happened`; `lookup(c2)` is `unknown`, moved to `operator`; commit. In an
+activation that starts with nothing owed, every end is given back; `c2` stays `UNCERTAIN` in the ledger for the
+operator. A call sent after that comes back to its sender unread (`returned`). The next activation terminates.
+References issued stay valid until they expire.
+
+**Stopped, store down.** As above, but every `lookup` raises `StoreUnavailable`: five rounds by `RetryLater` (30 s to
+300 s), then `c1` and `c2` go to `operator`; Auth gives its ends back and ends. Neither call is closed.
 
 ## II.9 [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I; `credentials.py` is
+`std/src/entelia_std/credentials.py`):
+- §1: `credentials.py:1-11`, `packages/mcp/src/entelia_mcp/__init__.py:139`.
+- §3: `credentials.py:110-112`.
+- §4: the one default scope `use`, `credentials.py:102`; settlement operations `std/src/entelia_std/tool.py:96-97`.
+- §5: `session`'s `not_allowed` `packages/auth/src/entelia_auth/__init__.py:64-73`; `acquireCredential`'s `denied`
+  `__init__.py:87,90`.
+- §5.1: `packages/mcp/src/entelia_mcp/__init__.py:139-145`; the Agent's one retry
+  `packages/agent/src/entelia_agent/tools.py:278-283`, and no retry on `unauthorized` `tools.py:284-285`.
+- §8: grants never removed today: see "Gaps"; the bounded attempts at the end are §II.5 (`stopping`).
+- §9: the stores `LocalVault` and `BaoVault`, `credentials.py:135-245`; reference resolution in the using service is
+  `credentials.resolve`.
+- §10: the example is `examples/compositions/word_count.py`.
 
 | Item | [now] | [new] |
 |---|---|---|
@@ -536,7 +588,7 @@ that starts with nothing owed, gives every end back; a call sent after that come
 | scope discovery | none | `describe.scopes`, within the end's grants |
 | `uncertain` | closed by nobody: no evidence about the call | grants under `call_id`; `reconcile` by `lookup` with a fence |
 | reference lifetime | the Worker's domain configuration | `credential_ttl_s` in state (F1), `expires_at` in the answer |
-| ending | never; a `Stop` is deferred for ever (`keyed.py:187-191`) | A10 and `stopping` |
+| ending | never; a `Stop` is deferred for ever (`keyed.py:187-191`) | A10 and `stopping`; `refused(ending)` for new calls (A2); unsettled calls looked up in the store, the rest handed to the operator (B1) |
 | control states | one, `serve` | `OPEN` (`serve`), `STOPPING` (`stopping`) |
 | grants | `resources: [str] \| null` | `grants: [{resource, scopes}] \| null` |
 | `describe` | none | §4 |
@@ -572,7 +624,11 @@ that starts with nothing owed, gives every end back; a call sent after that come
 - `serve`: a new end recorded in the commit of its `ok`; `derive` never widens (`tests/test_service_construction.py:266`);
   `grantAdmin` gives an end that can `session`, and the old admin end given back is closed and dropped; a ninth is
   `too_many_ends`; the Worker lost at each point of item 10;
-- `stopping`: answers what was read, gives every end back, terminates in a later activation's first commit;
+- `stopping`: answers what was read, gives every end back, terminates in a later activation's first commit; with
+  unsettled calls: `todo` committed before any lookup; `done` and `none` resolved with basis `reconciled` (the grant
+  ended, the `call_id` fenced); `unknown` handed to the operator and still `UNCERTAIN` after the end; a caller's
+  `record_resolution` during 7.4 wins and the lookup is skipped; an unavailable store retried five rounds by
+  `RetryLater`, never read as `none`; the Worker lost at each row of item 10;
 - a store without `dedup_all` cannot make an `idempotent` Auth; `reconcile` after `lookup` fences a `call_id`, and a late
   `issue` with it fails; the sweep removes expired and revoked grants, never a live one;
 - the secret scan of states, payloads, ledger and logs finds no secret (`tests/test_oauth.py`, `tests/test_e2e.py`).
@@ -600,12 +656,7 @@ that starts with nothing owed, gives every end back; a call sent after that come
 Settled 26 December and written in above: H1, A1, A8, C6 (`revoke` before production), E3, F1. Settled 27 December and
 written in above: C5, C6 (`describe.scopes`), C7 (`outside: true` only when asked), E1 (`grantAdmin`), and the mismatch
 on refresh and whole-principal revoke.
+Settled 28 December and written in above: A2 (`refused(ending)` after `Stop`; repeats and settlement served until the
+give-back), B1 (at the end, unsettled calls looked up in the store first; the rest handed to the operator).
 
-**Open (for the owner):**
-1. **A call sent after `Stop`.** Leaving it unread (the earlier design) blocks the give-back (README §8a). Interim
-   design, written above: it is read and answered `refused(ending)`, the name Workspace and the Configurator already
-   use for the same case (A9b), and it is added to Auth's Part I as [new]. Repeats and settlement calls are still
-   served (A9). To confirm: the name, and that settlement stays served until the give-back.
-2. **Unsettled calls at `Stop`.** `stopping` gives every end back while `UNCERTAIN` calls may remain; they stay in the
-   ledger for the operator, and the callers lose `reconcile` through Auth. Should `stopping` first reconcile each by the
-   store's `lookup`, and report those still `unknown`, as README §6 asks ("resources not cleaned up are reported")?
+No open question is left in this file.

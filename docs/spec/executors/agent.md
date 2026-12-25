@@ -4,8 +4,9 @@
 (Part C, sections 5.5, 6, 7, 10, 12). **[now]** is the code at `entelia-sel` `2534320` (`packages/agent/src/entelia_agent`,
 cited as `agent.py:N`, `tools.py:N` and so on). **[new]** is proposed. `docs/spec/agent.md` describes today's Agent and
 stays as the record of what was built. This file says what the Agent becomes and how a caller uses it. Formal and the
-Engine are not changed. Revised 26 and 27 December with the owner's decisions, and rewritten to the implementation
-standard of README §8 and §8a (`open-questions.md`, "Owner direction of 27 December").
+Engine are not changed. Revised 26 and 27 December with the owner's decisions, rewritten to the implementation
+standard of README §8 and §8a (`open-questions.md`, "Owner direction of 27 December"), and revised with the owner's
+decisions of 28 December (A4, B3, B4, B5, E1–E4; `open-questions.md`, "Owner decisions of 28 December").
 
 ---
 
@@ -63,7 +64,13 @@ Only the Model is required. Each feature may be turned on or off while the Agent
 - **A Skill that changed is read again** before it is used: after a call that may have changed files under its
   location, after `refresh`, or when a read shows another version. A Workspace switch drops every Skill and finds them
   again in the new Workspace. With the `skills` feature off, no Skill is listed or loaded.
-- `inspect` lists every Skill with `{name, state: "listed" | "loaded" | "stale", version}`.
+- **Single Skills can be disabled** [new, decision E1 of 28 December]. `configure {disabled_skills: [name]}` sets the
+  Agent's own per-Skill policy, kept in its committed state; it is the Agent's context policy, not a Workspace or
+  Skills-executor feature. A disabled Skill is not in the Skill list, cannot be loaded (`skill__load` answers the Model
+  `skill_disabled`), and a body already loaded leaves the input, with a note to the Model. The policy is by name, so it
+  also holds for a Skill found later under that name. It applies from the next inference: one already sent keeps what
+  it showed.
+- `inspect` lists every Skill with `{name, state: "listed" | "loaded" | "stale" | "disabled", version}`.
 
 ### I.1.3 What the Model sees [new]
 
@@ -100,7 +107,14 @@ drives it with the Agent's own tools, each mapped to one operation of the helper
 
 Several helpers may work in parallel (limit `helpers`), and a long-lived one stays across turns until closed. The
 parent keeps, per helper, only its end, the request it waits on, its last progress and result, and the ends still to
-give back. Unknown effects a helper reports become the parent's, with their resolvers (README §5).
+give back. Unknown effects a helper reports become the parent's, with their resolvers (README §5). A helper that never
+answers `close` is given up after a stated number of attempts (I.8.2).
+
+**The `agent__` namespace** [names approved, decision E4 of 28 December] is this Agent's own tool namespace toward its
+Model: `agent__task`, `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`, `agent__stop`, `agent__close`
+and `agent__plan` (I.6.2). It is not an SEL-wide standard; another Agent may name its own tools otherwise. Every name
+beginning `agent__`, and `skill__load`, is reserved: a registered tool that would take one is refused explicitly
+(I.3.2), never shadowed and never shadowing.
 
 ## I.2 Endpoint
 
@@ -115,7 +129,7 @@ give back. Unknown effects a helper reports become the parent's, with their reso
 | **Heir end** | The end that received the Agent's last answer or `ended` notice | `unresolved`, in addition to its own rights |
 
 - **A plain duplicate carries nothing** [new]. A duplicate made outside the Agent is not one the Agent made: every
-  request on it is `refused(unbound)`. [now] every end that can send is served (`agent.py:98`).
+  request on it is `refused(unbound)`. [now] every end that can send is served.
 - An end is given back by its holder as README §6 says; the Agent closes the channel.
 
 ### I.2.2 Ends the Agent uses (bindings)
@@ -136,10 +150,10 @@ A binding is an end the Agent holds for one role. Only the Model is required.
 | `offer:<id>` | The end of one `offer_tool` | That offer's tools are absent |
 
 - **Workspace and archive are separate bindings** [new]. Switching the working Workspace never moves the archive. [now]
-  both use `tools["workspace"]` (`context.py:59`, `agent.py:243`).
-- **Each binding is optional except `model`.** [now] a Workspace is required (`agent.py:243`, `docs/spec/agent.md` §4).
+  both use `tools["workspace"]`.
+- **Each binding is optional except `model`.** [now] a Workspace is required ( `docs/spec/agent.md` §4).
 - **`model` comes at creation, or by a named `lookup` through the `registry` binding** before the first turn (as a
-  session target, I.4.7) [now: `model_source`, `discovery.py:36`, `:89`].
+  session target, I.4.7) [now: `model_source`].
 - **Every bound end is a new binding.** A role that gets another end has a new binding number; calls already sent stay
   with the end they went to (I.7).
 
@@ -190,6 +204,9 @@ Authority comes from the end a request arrived through, never from the request.
   bound.
 - **The Model never can.** A tool name the Model writes grants nothing. A name already held by another source is
   `refused(name_taken)`; nothing is shadowed silently.
+- **The Agent's own names are reserved** [new, E4]. An offered entry whose name begins `agent__` or is `skill__load` is
+  `refused(reserved_name)`; a listed item whose Model-visible name would be one (a listing `prefix` of `"agent"`
+  included) is not registered and is listed in `inspect` as `reserved_name`.
 - Project files and Skills register nothing (I.1.3).
 
 ### I.3.3 Delegation to helpers
@@ -248,15 +265,18 @@ TurnResult  = {text: str,
 ```
 
 `unknown`, `resolvers` and `more` are exactly README §5's shape. [now] the field is named `uncertain` and `more` is a
-count (`effects.py:133-137`).
+count.
 
 **`task {text?, input?, bindings?, allow?}`** (right `converse`)
 - A one-shot conversation: the Agent serves this one request and then closes. A helper receives its work this way.
 - `text?: str`, `input?: object`, at least one; together at most `message_chars` (`input` is shown to the Model as JSON
-  after the text) [new: `input`; now `text` is required, `agent.py:128`]; `bindings?: {role: EndRef}` as in `configure`;
+  after the text) [new: `input`; now `text` is required]; `bindings?: {role: EndRef}` as in `configure`;
   `allow?: [str]` the only tool names it may show.
-- **Result:** `ok TurnResult`, its last answer, carrying resolvers for every unknown effect. It comes once every call
-  the Agent sent has been answered.
+- **Result:** `ok TurnResult`, its last answer [decision B3 of 28 December]: it comes only once every effect of the
+  task is settled or lawfully handed over, that is, once every call the Agent sent has been answered (or given up as
+  I.8.2 says, for a helper) and every unknown effect is either settled or named in `unknown` with its resolver
+  transferred in this answer (the rest by `unresolved`, `more: true`). An entry for which the Agent holds no resolver
+  is named and stays the Agent's own duty (I.8.2). No text is answered earlier with the resolvers following later.
 - **Composite rule:** `refused` only before any call went out; after that `ok` with `status` saying how it ended.
 
 **`message {text?, input?}`** (right `converse`)
@@ -283,6 +303,7 @@ configure {
   approval?:  [str],                           # tool names or "<prefix>*" whose calls need the user's yes
   limits?:    {limit: int},                    # each up to its ceiling
   working_dir?: str,                           # relative to the working Workspace's scope root
+  disabled_skills?: [str] | null,              # E1: Skill names not listed or loaded (≤ 64); null: none; replaces the list
   bindings?:  {role: EndRef | Listed | null},  # null: release that binding; Listed only for listing:<name> roles
   apply?:     "now" | "next"                   # for instruction changes during an inference; default "next"
 }
@@ -343,8 +364,10 @@ configure {
 - **Result:** `ok {end: EndRef}`, a new end to the Agent with exactly `rights`, transferred with the answer.
 
 **`close {}`** (right `manage`)
-- Stops the turn, refuses what is queued, waits for every call sent, gives every end back, ends.
-- **Result:** answered last: `ok {unknown?, resolvers?, more?, leftovers?}` (`leftovers` as in I.8.2).
+- Stops the turn, refuses what is queued, waits for every call sent (a helper's `close` only as I.8.2 bounds it),
+  gives every end back, and ends once it carries no unsettled duty of its own (I.8.2).
+- **Result:** answered last: `ok {unknown?, resolvers?, more?, leftovers?}` (`leftovers` as in I.8.2). While a `task`
+  runs, the resolvers go with the `task`'s answer instead (I.8.2, B5).
 
 **`ask {…}`** (right `relay`, a helper's relay end only): Interaction's `ask` request, answered with Interaction's
 answer unchanged (I.3.3).
@@ -459,6 +482,7 @@ binds the Agent passes an end that server made by `derive` or `narrow {tools}` (
 | `admin_end {end}` | the creator, on the creation channel | at creation, with `admin: "separate"` |
 | `stale {source, role, binding}` | an offerer, on its offer channel | the binding its offer `follows` changed (I.7) |
 | `ended {unknown?, resolvers?, more?, leftovers}` | the end a `Stop` came on | when the Agent ends after `Stop` (I.8.2) |
+| `handover {unknown, resolvers, more?, leftovers?}` [new, B4] | the managing party (I.8.2) | in place of the last answer when the heir's channel is already closed, or after it when the heir's channel closed before it took every resolver; the managing party becomes the heir |
 
 ### I.4.7 As a session target (`session-target/v1`) [new]
 
@@ -473,7 +497,7 @@ The Agent meets `session.md` §4.4 with no adapter:
 | the target's `init` | creation parameters (system instructions, features, limits, `approval`, `skills`); `admin: "separate"` when `U` has a managing party |
 | (Agent → `U`) `admin_end {end}` | the separate `admin` end, which `U` passes unused to the managing party |
 | `task`, `message`, `steer` with `{text?, input?}` | as I.4.1; `steer` without `apply` is `"next"` |
-| `configure {settings}` | `configure` with the user-settable fields of `settings` (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `apply`). `bindings` inside `settings` is `refused(bad_request)`. `U`'s owner end never holds `admin` |
+| `configure {settings}` | `configure` with the user-settable fields of `settings` (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `disabled_skills`, `apply`). `bindings` inside `settings` is `refused(bad_request)`. `U`'s owner end never holds `admin` |
 | `inspect {}` | as I.4.1; the answer includes `progress` |
 | `resolve {…, by, under}` | as I.4.1; `under` accepted |
 | `stop`, `close`, `refresh`, `unresolved` | as I.4.1 |
@@ -496,24 +520,25 @@ The Agent meets `session.md` §4.4 with no adapter:
 | `not_permitted` | all | the end lacks the operation's right |
 | `conflict` | all | the key was used with another request |
 | `busy` | `task`, `message` | the inbox or the state has no room; nothing was done |
-| `closed` | all but `inspect`, `stop` | the Agent is closing or closed |
+| `closed` | all but `inspect`, `stop`, `unresolved`, and `resolve` of an entry still the Agent's own | the Agent is closing or closed |
 | `closing` | `close` | a second `close` |
 | `init_failed: <why>` | `task`, `message` | the Model binding cannot be had |
 | `context_full` | `task`, `message` | the conversation cannot be made to fit before the turn starts |
 | `bad_binding` | `task`, `configure` | an `EndRef` not transferred with the call, or a malformed `Listed` |
 | `no_turn` | `steer` | nothing is running, or the turn was answered first |
 | `unknown_feature`, `required`, `above_ceiling` | `configure` | no such feature; turning `model` off or releasing it with no new one; a limit above its ceiling |
-| `bad_contract: <field>`, `not_transferred`, `name_taken`, `stale_revision`, `too_many_tools`, `feature_off` | `offer_tool` | the offer is invalid, its end was not transferred, a name is held, not the next revision, too many tools, `tools` is off |
+| `bad_contract: <field>`, `not_transferred`, `name_taken`, `reserved_name`, `stale_revision`, `too_many_tools`, `feature_off` | `offer_tool` | the offer is invalid, its end was not transferred, a name is held, a name is the Agent's own (I.3.2), not the next revision, too many tools, `tools` is off |
 | `unknown_offer` | `withdraw_tool` | no such source from this end |
 | `stopped` | `refresh` | a `stop` arrived first |
-| `unknown_effect`, `already_resolved` | `resolve` | no such unknown effect; it was decided before; or the Tool's own refusal of the evidence |
+| `unknown_effect`, `already_resolved` | `resolve` | no such unknown effect (or one already handed over); it was decided before; or the Tool's own refusal of the evidence |
 | `not_yours` | `unresolved` | not the heir end |
 | `wider` | `narrow` | a right the asking end lacks |
 | `unavailable` | `ask` | no `interaction` binding to relay to |
 
 **Results of the Model's calls** (shown to the Model and in `inspect`, never to the caller): `unknown_tool`,
 `tool_withdrawn`, `tool_changed`, `bad_request`, `uncertain_not_repeated`, `unresolved_effects`, `not_approved[: why]`,
-`not_authorized`, `no_credential`, `not_run`, `stopped`.
+`not_authorized`, `no_credential`, `not_run`, `stopped`; [new, 28 December] `skill_disabled` (E1), `plan_pending` and
+`bad_plan: <why>` (`agent__plan`, I.6.2).
 
 ### I.5.2 What the caller does
 
@@ -528,6 +553,8 @@ The Agent meets `session.md` §4.4 with no adapter:
 | `refused` on `offer_tool` or `configure` | Nothing was registered or changed; the ends came back |
 | `stale` notice (offerer) | The binding your offer follows changed; send a new revision bound to the new end, or withdraw |
 | `ended` notice (after `Stop`) | Settle or pass on `unknown`; report `leftovers` to whoever owns those resources |
+| `handover` notice (managing party) | You are now the heir: take the resolvers, ask `unresolved` for the rest while `more`, and settle or pass them on |
+| a leftover with `ep` (a helper given up) | You now hold that helper's end: its late `close` answer comes to you; `inspect`, `unresolved` (once it answered last) or `close` it under its own Part I |
 | no answer yet | Not a failure. The Agent holds no Worker while it waits |
 
 A Worker lost at any point changes nothing a caller sees.
@@ -556,8 +583,8 @@ README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which cal
 - **Only `choice == "approve"` is a yes;** `deny`, any other choice, `refused` and `uncertain` are no. Before a call is
   sent, every bound field is checked again against the request about to be sent; any difference means asking again.
 - **A cut input is never approved** [decision B2 of 27 December]. Interaction always gets the whole request. A request
-  too large for one question cannot be approved by digest: it is covered only by a plan step whose `range` contains it,
-  or the call is `refused(not_approved: too_long)` as its result.
+  too large for one question cannot be approved by digest: it is covered only by an approved plan step whose `range`
+  contains it (below), or the call is `refused(not_approved: too_long)` as its result.
 - **Plan approvals carry an explicit input range.** A plan step names `binding`, `operation`, `revision`, `scope` and
   `range` instead of `input_digest`. `range` names **every** field of the request (except `op`, the credential
   reference and the `expect_field`) with one of `{is: value}`, `{one_of: [value]}` (≤ 16) or `{under: path}` (a mapped
@@ -566,6 +593,29 @@ README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which cal
 - **No open field by default** [decision B1 of 27 December]. `{any: <reason>}` only for a field the entry's
   `any_fields` names, with the reason its operation's specification gives. Repeat safety is never such a reason; an
   offer or published entry whose `any_fields` gives none is refused `bad_contract: any_fields`.
+- **How a plan is asked** [new, decision E3 of 28 December]. A plan approval is optional, never a required step, and
+  there is no shared Plan standard. Only the Model proposes one, through the Agent's own tool `agent__plan`, shown while
+  `interaction` is bound and some shown tool needs approval:
+
+  ```
+  agent__plan {reason: str (≤ 1 KiB),
+               steps: [{tool: str, reason: str (≤ 512 chars),
+                        input: {field: {is: v} | {one_of: [v]} | {under: path} | {any: true}}}],   # 1 to 16 steps
+               uses?: int}                    # calls each step allows, default 1, at most `turn_tool_calls`
+  ```
+
+  The Agent checks the proposal against its own state (every `tool` shown and needing approval; every field named is
+  in the tool's input schema, and a field not named must be absent from a call the step covers; `under` only for a `paths` field; `{any: true}` only for a field the entry's
+  `any_fields` names, whose reason is the entry's, never the Model's), turns each step into I.6.2's step for the request
+  that would be sent (the entry's `fixed` fields as `{is}`, `paths` mapped, the step's `binding`, `operation`,
+  `revision` and `scope` as of that moment) and records it as the one plan candidate; a proposal that fails a check
+  is the tool's result `bad_plan: <why>`, and a second one while a candidate is out is `plan_pending`. Then it sends
+  Interaction one `ask {kind: plan}` with every step whole. Only `choice == "approve"` on exactly those steps approves
+  them, as plan steps with `expires {uses, until: "turn:<seq>"}`; the tool's result is `{approved: bool, steps: int}`
+  either way. Each later call is compared with the approved steps before it is sent (the re-check above); a call
+  outside every step is asked on its own. **The Agent never asks a plan by itself**, and never because an input is
+  large: a request too large for one question that no approved step covers is `refused(not_approved: too_long)` as its
+  result, and the Model may then propose a plan.
 
 ### I.6.3 Unknown effects and sending again (README §5)
 
@@ -636,18 +686,49 @@ notice is the first thing the Agent sends.
 
 - **`stop`** ends the current turn only (I.4.1).
 - **`close`** stops the turn, refuses queued work `closed`, waits for every call sent, cancels started commands,
-  closes helpers, gives every end back, then answers last and ends.
-- **The `Stop` notice [new; now no handler in `agent.py`].** From an end with `manage`, `Stop` is taken as a `close`
+  closes helpers (bounded, below), gives every end back, then answers last and ends once it carries no unsettled duty
+  of its own (below).
+- **The `Stop` notice [new; now no handler].** From an end with `manage`, `Stop` is taken as a `close`
   with no requester. It ends only when nothing it sent is open (README §6: read and ended are two facts). What `close`
   would have answered goes in an `ended {unknown?, resolvers?, more?, leftovers}` notice to the end `Stop` came on,
   transferring the resolvers (the rest by `unresolved` on that end). A `Stop` from an end without `manage` is dropped.
-- **`leftovers: [{what, out}]`** names what was not cleaned up: an owned Sandbox whose `dispose` was not `ok`, a started
-  command whose cancel was not `ok`, a helper whose `close` was refused.
+- **Who receives the resolvers** [decisions B3 and B5 of 28 December]. They go with exactly one last answer: a running
+  `task`'s answer if there is one (a `close` or `Stop` during a `task` included: the task's caller gets them by
+  default), else the `close` answer, else the `ended` notice. The others name the same `unknown` without resolvers.
+  The end that receives them is the **heir**; it may ask `unresolved` for what did not fit (`more: true`).
+- **A helper that never answers `close`** [new, decision A4 of 28 December]. No wait is endless. The parent sends its
+  helper's `close` and, with no answer, sends the same `close` again (the same key and request, so README §1 makes it
+  a repeat that can do nothing twice): at most **3 sends**, each followed by a wait of **60 s, 300 s and 900 s**
+  (stated policy, measured by the Agent's committed time, woken by the SDK's `RetryLater`). With no answer after the
+  last wait, the helper is **given up**: it is named in `leftovers` as `{what: "helper <n>", out: {no_close_answer: 3},
+  ep}`, and the parent's end to it (`ep`, which still carries its open `close` and the right to its `unresolved`) is
+  transferred to the heir with the last answer, so the helper's own unsettled duties stay reachable by someone;
+  ends the parent made for the helper and has not passed are given back to their services. A missing answer is never
+  evidence about anything the helper did: its effects are neither settled nor inherited by the giving-up. A late
+  `close` answer that arrives before the last answer is taken as usual (its resolvers inherited). The same policy
+  holds for a helper `close` sent during a turn (`agent__close`, a Workspace switch); there the given-up helper's end is
+  kept until the last answer hands it over.
+- **Ending carries no duty of its own** [decision B4 of 28 December]. The Agent ends only when every
+  unknown effect it holds is settled, or handed over with its resolver to an heir. **Giving a resolver end back to its
+  Tool is not a hand-over** (the Tool's ledger keeping the entry is a record, not responsibility), and the Agent never
+  does it to be able to end:
+  - an entry whose `resolver` the Tool refused stays the Agent's own: the Agent keeps that binding's end, asks
+    `resolver` again on a stated policy (60 s after the refusal, then doubling, at most 1 h apart, with no count
+    limit, since the duty cannot be dropped), keeps serving `resolve` for it, and lists it in `inspect`;
+  - if the heir's channel closes before it took every resolver (or is closed when the last answer would be sent), the
+    rest is handed to the **managing party** in a `handover` notice (I.4.6), which becomes the heir. The managing party
+    is, in this order: the holder of the `admin` end (with `admin: "separate"`, while its channel is open), else the
+    creation end the creator kept (while its channel is open and it is not the heir that went away);
+  - with no one to take them, the entries stay unsettled, the Agent keeps their resolver ends and does not end; it
+    holds no Worker meanwhile, and `inspect` and `resolve` stay served through any end that still has those rights.
+- **`leftovers: [{what, out, ep?}]`** names what was not cleaned up: an owned Sandbox whose `dispose` was not `ok`, a
+  started command whose cancel was not `ok`, a helper whose `close` was refused, a helper given up (with `ep`).
 - **A refused `task` [new].** A `task` refused (`bad_request`, `too_long`, `busy`, `bad_binding`, `init_failed`) by an
   Agent that has never had a turn and holds no unknown effect ends the Agent: it was made for that one task, nothing
   went out, and nothing is answered last. In any other case a refused `task` is only refused.
 - **The Agent ends** after a `task`'s answer, after `close`, after `Stop`, or after a refused `task` as above, each only
-  once nothing it sent is open and every resolver is handed over.
+  once nothing it sent is open (a given-up helper's `close` handed over counts as closed for it) and no unsettled duty
+  is its own.
 
 ### I.8.3 Turn ended and effects settled are two facts
 
@@ -658,11 +739,12 @@ last one, so it comes only once every call is answered.
 
 ### I.8.4 Sandbox lifetimes [new]
 
-- **Logical:** one Sandbox per Agent and Workspace. The Agent makes it through its `provider` binding when the
-  `sandbox` feature is first effective (attached to the working Workspace, or standalone with no Workspace), and holds
+- **Logical:** one Sandbox per Agent and Workspace. The Agent makes and attaches it through its `provider` binding when
+  the `sandbox` feature takes effect (attached to the working Workspace, or standalone with no Workspace), and holds
   its management end. A Sandbox bound by the owner is used as it is and never disposed of by the Agent.
-- **Physical:** the runtime is the Sandbox's business: made at its first command, reused by later ones, released when
-  idle by the backend's policy (`sandbox.md` §7, §8). The Agent never decides it.
+- **Physical:** the runtime is the Sandbox's business: made at its first `run` or `start`, reused by later ones,
+  suspended or disposed when idle by the Sandbox's policy (`sandbox.md` §7, §8). The Agent never decides it. Both
+  lifetimes are as approved (decision E2 of 28 December).
 - **Workspace switch:** the Agent never rebinds a Sandbox. It disposes of the one it made once its commands have ended
   and makes a new one for the new Workspace (I.7).
 - **Ending:** the Agent disposes of the Sandbox it made before it ends; a `dispose` that is not `ok` is a leftover.
@@ -675,16 +757,21 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
 - unsettled entries: only once settled and told, or handed over with their resolvers;
 - approvals: when their uses or their turn are used up, or their binding changes;
 - withdrawn or replaced offers and released bindings: once their end has gone back;
-- helpers: when they have ended and their resolvers have been taken;
+- helpers: when they have ended and their resolvers have been taken, or when given up and their end handed over (I.8.2);
+- the plan candidate: when Interaction answers it, its work is gone, or its turn ends; approved plan steps as approvals;
 - Skills: when stale and not read again, on a Workspace switch, or with `skills` off;
 - files read: when stale, or beyond the newest `files_kept` (default 256).
 
 ## I.9 Limits
 
-- **Limits** (defaults from `harness.LIMITS`, `harness.py:21`; each has a ceiling, `harness.py:136`): tool calls per
+- **Limits** ([now] defaults; each has a ceiling): tool calls per
   turn 32, inferences per turn 40, calls in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1;
-  [new] offers 16, tools 128, sources 64, Skills listed 64, Skills loaded 8, ends to the Agent 64. At a limit, the new
-  request is refused; nothing held is forgotten.
+  [new] offers 16, tools 128, sources 64, Skills listed 64, Skills loaded 8, ends to the Agent 64 (these three names
+  approved, E4), disabled Skill names 64, plan steps 16 with one plan candidate at a time. At a limit, the new request is
+  refused; nothing held is forgotten.
+- **Time policies** [new, 28 December], the only waits the Agent measures: a helper's `close` (3 sends; waits 60 s,
+  300 s, 900 s) and a refused `resolver` (60 s, doubling, at most 1 h). Both use committed time and `RetryLater`; neither
+  is ever taken as evidence that an effect did or did not happen.
 - **Budgets are in the Model's units** [new]: the input is filled up to the Model's `describe` `context_tokens` less
   `output_tokens` (`model.md` §4.2), estimated per text; `limits.request_chars` is used only when `describe` gives
   `null`. Character limits (`message_chars`, `result_chars`) bound only what one message or result may be.
@@ -751,14 +838,14 @@ into state; state functions decide, send and commit; one state function per acti
 | `workspace` | Workspace (`workspace.md`) | `describe`; `list`, `glob`, `search`, `read`, `stat` (project instructions, Skills); `narrow` (helpers, the Sandbox); the published offer's operations for the Model |
 | `archive` | Workspace | `write {exclusive: true}` |
 | `registry` | Registry (`registry.md`) | `lookup`, `list` |
-| `interaction` | Interaction (`interaction.md`) | `ask` (`approve`, `plan`, `authorize`; relayed asks); the `withdraw` message |
+| `interaction` | Interaction (`interaction.md`) | `ask` (`approve`; `plan` only for a Model's `agent__plan`, E3; `authorize`; relayed asks); the `withdraw` message |
 | `auth` | Auth (`auth.md`) | `acquireCredential {resource, scope}`, `resolveAuthorization`, `derive` |
 | `provider:<name>` | Provider (`provider.md`) | `prov` (`std.sandbox`, `std.agent`, `std.model`) |
 | `sandbox` | Sandbox (`sandbox.md`) | `describe`; `bind` (management end, once); the published offer's operations; stop operations; `dispose` |
 | `listing:<name>` | MCP (`mcp.md`) or any listing source | `describe`; the rule's `list_op` and `operation`; `narrow {tools}` |
 | `offer:<id>` | any Tool (`tool.md`) | the entries' operations and `stop` operations |
 | any Tool binding | `tool.md` §4.2 | `resolver`, `check_effect`, `record_resolution`, `reconcile` |
-| a helper | `std.agent` (this Part I) | `configure`, `task`, `message`, `steer`, `inspect`, `stop`, `close`, `unresolved` |
+| a helper | `std.agent` (this Part I) | `configure`, `task`, `message`, `steer`, `inspect`, `stop`, `close` (repeated as I.8.2's policy), `unresolved` |
 
 ## II.2 Message inventory
 
@@ -781,19 +868,23 @@ into state; state functions decide, send and commit; one state function per acti
 | R13 | `ended` notice | a helper end (after the parent's `Stop`) |
 | R14 | any other well-formed standard message (`member`, `leave`, `offer`, `consent`, `moved`, `prompt`, `respond`, `resolved`, `not_admitted`, a `stale` or `admin_end` not expected) | any |
 | R15 | an end transferred with a request (`task`, `configure`, `offer_tool`) or in an answer | the request's or answer's channel |
+| R16 | no message: an activation woken by the Agent's own `RetryLater` (a helper `close` wait or a `resolver` wait due) | – |
 
 **Sent.** Replies to every taken call; `release` to every service (shared bookkeeping); `call`s of II.1; the
 `withdraw` message (to `interaction`, for a question nobody waits for; for a relayed ask the helper withdrew); `Stop`
-(to a helper's end, only as the parent's own `Stop` passes down); the notices of I.4.6; `member` and `leave` to a
+(to a helper's end, only as the parent's own `Stop` passes down); a helper's `close` repeated under the same key (I.8.2);
+the notices of I.4.6 (`handover` included); `member` and `leave` to a
 session's Registry (SEL5.4); transfers: resolvers with the last answer, narrowed ends, the admin end, ends back to the
 sender of a refused request, binding ends back to their service, ends passed to helpers, a narrowed Workspace end to
-the Sandbox's `bind`.
+the Sandbox's `bind`, a given-up helper's end with the last answer (`leftovers[].ep`), resolvers in a `handover`.
 
 ## II.3 State schema
 
 `AgentState` extends `ServiceState` (`keyed.py:53`): `next_key`, `calls: dict[CallId, Pending]` (end, request; used for
-correlation and `release`), `links`, `answers` (queued replies: every reply, the turn's `TurnResult` and the last
-answer included, goes through `answers` so that U1 writes its `records` entry with it; ≤ 32 per end, as `records`),
+correlation and `release`), `links`, `answers` (queued replies: every reply, the turn's `TurnResult` included, goes through `answers` so that U1 writes
+its `records` entry with it; the one exception is CLOSING's last answer and `handover` notice, sent by CLOSING itself
+with their `records` entries and transfers in the commit that marks the entries they carry `given`, B4; ≤ 32 per
+end, as `records`),
 `strays`. These keep their shared meaning.
 
 ### II.3.1 Types
@@ -806,8 +897,10 @@ BindingId = int                # from next_binding; never reused; shown as "<rol
 CallId    = int                # the key of a call the Agent sent (ServiceState.next_key); never reused
 Right     = "converse" | "configure" | "observe" | "offer" | "settle" | "manage" | "admin" | "relay"
 Text      = {text: str, rev: int}
+Ms        = int                # milliseconds of the Agent's committed time: `now` as read by a state function
+                               # and committed; never read by a handler
 Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE | SKILL_INDEX | SKILL_BODY
-          | INFER | SUMMARY | ARCHIVE | APPROVE | AUTHORIZE | CREDENTIAL | INVOKE | STOP_STARTED
+          | INFER | SUMMARY | ARCHIVE | APPROVE | PLAN | AUTHORIZE | CREDENTIAL | INVOKE | STOP_STARTED
           | WS_NARROW | BIND | DISPOSE | HELPER | RELAY | RESOLVER | CHECK | RECORD | RECONCILE
 ```
 
@@ -818,8 +911,9 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 | `phase` | `Phase` | `IDLE` | the control state | `ctx.enter` in state functions only | – | `CLOSING` leads only to `ENDED` |
 | `rights` | `dict[Endpoint, set[Right]]` | `{creation end: use rights, + admin if admin is true}` | ends to the Agent and their rights | IDLE (admin end), U3 (`narrow`), ACT (relay end) | removed when its channel closes | no end holds `admin` and a use right unless `admin` is true; ≤ 64 |
 | `admin_due` | `bool` | `admin == "separate"` | the admin end is still to be made | IDLE step 2 | – | true only before the first answer |
+| `creator`, `admin_ep` | `Endpoint \| None`, `Endpoint \| None` | the creation end, `None` | the managing party's candidates (I.8.2, B4): the end the creator kept; the `admin` end once made | IDLE guard 1 (`admin_ep`); each set `None` when its channel closes (as `rights`) | never re-set | each, while set, is a key of `rights` |
 | `records` | `dict[Endpoint, dict[str, Rec]]` | `{}` | answers sent, kept for repeats | U1 (written with the reply); `release` handler | removed below `below`, or with the channel | ≤ 32 per end |
-| `settings` | `Settings` | creation parameters | features, limits, `approval`, `allow`, `once`, `admin`, `stream`, `home`, `skills`, `working_dir` | `configure` handler; `task` handler (H5: `once = true` and `allow`, once, before any turn) | – | each limit ≤ its ceiling; `features.model` true |
+| `settings` | `Settings` | creation parameters | features, limits, `approval`, `allow`, `once`, `admin`, `stream`, `home`, `skills`, `working_dir`, `disabled_skills` (E1) | `configure` handler; `task` handler (H5: `once = true` and `allow`, once, before any turn) | – | each limit ≤ its ceiling; `features.model` true |
 | `revision` | `int` | 0 | configuration revision | `configure` handler | – | +1 per changing `configure` |
 | `instructions` | `{system: Text, user: Text}` | creation | the instruction texts | `instruct`, `configure` handlers | – | `system` only from creation and `instruct`; `system` ≤ the system limit, `user` ≤ `message_chars` |
 | `bindings` | `dict[BindingId, Binding]` | from creation `bindings` | every end held for a role, current or releasing | handlers (`configure`, `task`, `offer_tool`, answers of `lookup`/`prov`, `dispose`); CLOSING C11; U8 (removal) | a binding leaves when U8 has given its end back | ≤ 64 + releasing ones |
@@ -829,8 +923,9 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 | `offers`, `next_offer` | `dict[str, Offer]`, `int` | `{}`, 0 | accepted offers by id `o<n>` | `offer_tool`, `withdraw_tool`, `configure` handlers | leaves when its end has gone back | ≤ 16 |
 | `tools` | `dict[str, ToolRec]` | `{}` | the tool table by Model-visible name | handlers (offers, listings, published offers, features) | leaves with its offer or binding | names unique; ≤ 128 |
 | `skills` | `dict[str, Skill]` | `{}` | the Skill index and loaded bodies | `SKILL_*` answer handlers; invalidation | II.5.10 | ≤ 64 listed, ≤ 8 loaded |
-| `skill_notes` | `list[str]` | `[]` | Skills dropped or unloaded since the last inference, to be told to the Model | Skill handlers, binding change (drop, unload); PREPARE row 14 (cleared in the `infer` commit) | cleared when shown | ≤ 64 (beyond: one note "and others") |
-| `approvals` | `list[Approval]` | `[]` | granted approvals with uses left; plan steps are approvals with `range` | approval answer handler; ACT (use); invalidation | removed when used up, its turn ends or its binding is not active | ≤ 64 |
+| `skill_notes` | `list[str]` | `[]` | Skills dropped, unloaded or disabled since the last inference, to be told to the Model | Skill handlers, binding change (drop, unload), H10 (`disabled_skills`); PREPARE row 14 (cleared in the `infer` commit) | cleared when shown | ≤ 64 (beyond: one note "and others") |
+| `approvals` | `list[Approval]` | `[]` | granted approvals with uses left; plan steps are approvals with `range` | approval and plan answer handler H40; ACT (use); invalidation | removed when used up, its turn ends or its binding is not active | ≤ 64 |
+| `plan` | `Plan \| None` | `None` | the one plan candidate the Model proposed (E3) | INFER guard 8 (made, `CANDIDATE`); ACT guard 5 (`ASKED`, with the `ask`); H40 (answered: steps to `approvals`, removed); stop and turn end (removed, its question to `withdrawals`) | removed when answered, its work gone or its turn over | ≤ 16 steps; set ⇒ one `agent__plan` work names it |
 | `credentials` | `dict[(str, str), CredRef]` | `{}` | credential references obtained, by `(resource, scope)` | H42 (kept); binding change of `auth` (all removed) | removed with the `auth` binding; beyond the max the oldest not named by unsent work | ≤ 32 |
 | `inbox` | `list[Job]` | `[]` | `task`, `message`, `refresh` accepted, in order | handlers; IDLE (head taken); CLOSING (refused) | – | ≤ `limits.inbox` |
 | `refresh` | `{job: Job, stopped: bool} \| None` | `None` | the `refresh` being served; `stopped`: a `stop` arrived while it is served | IDLE (made); stop handler (`stopped`); PREPARE rows 1, 9 (removed) | – | set only in `PREPARE` without `turn` |
@@ -840,21 +935,21 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 | `work`, `next_work` | `dict[str, Work]`, `int` | `{}`, 0 | the Model's calls not yet in the transcript | INFER (made); ACT; result handlers (removed) | removed when its result is an event | ≤ 2 × `turn_tool_calls` |
 | `pending` | `dict[CallId, PendingCall]` | `{}` | what each call sent is for, and for which binding and generation | the state function that sends (same commit); the answer's handler (removed) | – | keys equal `calls` keys |
 | `started`, `next_started` | `list[Started]`, `int` | `[]`, 0 | things calls started that may need stopping, by `id` | invoke handler; stop and close handlers (`due`); U6 (`sent`); stop answer handler H44 (removed, matched by `PendingCall.started`) | removed when its stop answer is in | ≤ 32 |
-| `helpers`, `next_helper` | `dict[str, Child]`, `int` | `{}`, 0 | helper Agents | ACT; helper answer handlers (set the `*_due` flags); U9 (clears them; removes a `release_due` helper); CLOSING | removed by U9 when `release_due` | ≤ `limits.helpers` live |
+| `helpers`, `next_helper` | `dict[str, Child]`, `int` | `{}`, 0 | helper Agents | ACT; helper answer handlers (set the `*_due` flags); U9 (clears them; removes a `release_due` helper); W1 (`close`, `GIVEN_UP`); CLOSING | removed by U9 when `release_due`; a `GIVEN_UP` one by the last answer (its end handed over) | ≤ `limits.helpers` live, `GIVEN_UP` ones counted |
 | `relayed` | `dict[str, Relay]` | `{}` | helpers' asks passed to `interaction` | `ask` handler; U4; answers; `withdraw` handler (H24) | removed when answered to the helper, or withdrawn by it | ≤ `parallel_calls` per helper |
-| `withdrawals` | `list[CallId]` | `[]` | questions to withdraw | handlers (stop, work gone, relay withdrawn); U4 | removed when sent | each names a pending `APPROVE`/`AUTHORIZE`/`RELAY` call |
-| `notices` | `list[Notice]` | `[]` | notices to send (`stale`, `admin_end`) | handlers; IDLE; U2 | removed when sent | ≤ 16 |
+| `withdrawals` | `list[CallId]` | `[]` | questions to withdraw | handlers (stop, work gone, relay withdrawn); U4 | removed when sent | each names a pending `APPROVE`/`PLAN`/`AUTHORIZE`/`RELAY` call |
+| `notices` | `list[Notice]` | `[]` | notices to send (`stale`, `admin_end`; `handover` and `ended` are sent by CLOSING itself, II.5.7, never queued here) | handlers; IDLE; U2 | removed when sent | ≤ 16 |
 | `returns` | `list[{end, via}]` | `[]` | ends to give back: to the sender of a refused request, or over the channel an end came on in an answer not kept (II.4, rule for ends) | handlers | removed by U1 (in the commit of the refusal, if any) | each `end` owned; ≤ 64 |
 | `narrows` | `list[{job, rights}]` | `[]` | accepted `narrow` requests; `rights` decided by H18 (a subset of the asking end's) | `narrow` handler; U3 | removed when answered, or when the asking end's channel closes | ≤ 8 |
 | `working_dir` | `str` | `settings.working_dir` | the working directory in the current Workspace | `configure`; Workspace switch (reset) | – | grants nothing |
 | `files_read` | `dict[str, FileSeen]` | `{}` | files the Model read, by path | invoke handler; invalidation | stale ones, or beyond `files_kept` | ≤ `files_kept` |
 | `events`, `next_seq`, `summary`, `summary_through`, `archived_through`, `archive_head` | as [now] `state.py:202–207`, each event with `archive: Archive` | empty | the transcript window | turn steps, handlers, COMPACT; U7 (`SENT`); H39 (`ACKED`, `FAILED`, `NEW` again) | events leave when summarized | `summary_through ≤ archived_through` with `archive` on; events within half of `bounds.state` (II.7) |
 | `last_input` | `InputReport \| None` | `None` | what the latest inference received | PREPARE (with the `infer` send) | replaced by the next | one section per part of I.1.3 |
-| `unsettled`, `settled` | `list[Unsettled]`, `list[str]` | `[]` | unknown effects; the last 64 settled ids | invoke, helper, Model and archive handlers; `resolve` handler; effect answers (all set `next`, `end_due`); binding change and CLOSING C8 (`end_due`); U5 (clears what it sent) | II.5.10 | `len(unsettled) + reserved ≤ 64`: `reserved` (pure) counts pending calls that may answer `uncertain` with an effect (an `invoke` whose operation may have an effect or start something, a turn `infer` to a Model not of class `read`, an archive `write`) plus `started` entries (their stop may answer `uncertain`; an `invoke` answer that starts something moves its reservation to the `Started`, and an `uncertain` one starts nothing). `room = 64 − len(unsettled) − reserved`; such a call is sent only with `room > 0`, so H37, H39, H43 and H44 always have a place for an `uncertain`. **Inheriting from a helper** (H46, H47, C5) takes at most `room` entries with their resolvers; the rest stays with the helper, as README §5's `more` allows: `unresolved_due` is set and the helper is not released until all are taken, so the bound holds without dropping any entry |
-| `heir`, `askers` | `Endpoint \| None`, `list[Job]` | `None`, `[]` | who got the last answer; `unresolved` waiting | last answer; `unresolved` handler; U1 (answered); `heir` cleared when its channel closes | – | ≤ 8 askers |
-| `last_sent` | `bool` | `False` | the last answer was sent | the last answer's commit (CLOSING) | – | true only in `CLOSING` (C13) and `ENDED` |
+| `unsettled`, `settled` | `list[Unsettled]`, `list[str]` | `[]` | unknown effects; the last 64 settled ids | invoke, helper, Model and archive handlers; `resolve` handler; effect answers (all set `next`, `end_due`); binding change and CLOSING C8 (`end_due`); H49 (`end_refused`); W2 (`end_next`, then `end_due`); U5 (clears what it sent) | II.5.10 | `len(unsettled) + reserved ≤ 64`: `reserved` (pure) counts pending calls that may answer `uncertain` with an effect (an `invoke` whose operation may have an effect or start something, a turn `infer` to a Model not of class `read`, an archive `write`) plus `started` entries (their stop may answer `uncertain`; an `invoke` answer that starts something moves its reservation to the `Started`, and an `uncertain` one starts nothing). `room = 64 − len(unsettled) − reserved`; such a call is sent only with `room > 0`, so H37, H39, H43 and H44 always have a place for an `uncertain`. **Inheriting from a helper** (H46, H47, C5) takes at most `room` entries with their resolvers; the rest stays with the helper, as README §5's `more` allows: `unresolved_due` is set and the helper is not released until all are taken, so the bound holds without dropping any entry |
+| `heir`, `askers` | `Endpoint \| None`, `list[Job]` | `None`, `[]` | who holds the right to the rest; `unresolved` waiting | the last answer's commit; C13's commit (the managing party, with the `handover` notice sent in it); `unresolved` handler; U1 (answered); `heir` cleared when its channel closes | – | ≤ 8 askers |
+| `last_sent` | `bool` | `False` | the last answer was sent (CLOSING sends it in the commit that sets this) | the last answer's commit (CLOSING) | – | true only in `CLOSING` (C13, C14) and `ENDED` |
 | `closer` | `Closer \| None` | `None` | what ends the Agent, answered last | `close` (`job`), `Stop` (`stop`) and refused-`task` (H6) handlers; turn answer (`task`, II.5.8) | – | set ⇒ phase `CLOSING` or about to enter it; each field set at most once |
-| `leftovers` | `list[{what, out}]` | `[]` | what could not be cleaned up | stop, dispose, helper `close` answers | sent with the last answer | ≤ 32 (beyond: counted in one entry) |
+| `leftovers` | `list[{what, out, helper?}]` | `[]` | what could not be cleaned up; `helper` names a given-up helper whose end goes as `ep` | stop, dispose, helper `close` answers; W1 (given up); H46 (a late `close` answer removes the given-up entry) | sent with the last answer | ≤ 32 (beyond: counted in one entry; a given-up helper is never counted, since its end must go) |
 | `joined`, `init_failed` | `bool`, `str \| None` | `False`, `None` | `member` sent; the Model cannot be had | U2; `lookup`/`prov` handler for `model` | – | – |
 
 ### II.3.3 Records
@@ -863,7 +958,7 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 Rec        = {req: dict, out: dict}
 Settings   = {features: dict[str, bool], limits: dict[str, int], approval: [str], allow: [str] | None,
               once: bool, admin: "none" | "owner" | "separate", stream: str, home: str, skills: [str],
-              working_dir: str}
+              working_dir: str, disabled_skills: [str]}     # ≤ 64 names; [] initially (E1)
 Binding    = {role: Role, end: Endpoint | None, status: WANTED | ASKED | ACTIVE | RELEASING | DISPOSE_DUE | DISPOSING | FAILED,
              # RELEASING: give the end back once invariant 6 holds; DISPOSE_DUE: dispose first (owned, not yet
              # disposed); both set by whoever releases the binding, never chosen by U8, and in the same mutation
@@ -916,23 +1011,34 @@ Unsettled  = {call_id: str | None, binding: BindingId, what: {tool, op, request 
               resolving: Job | None, decision: dict | None, reconciled: bool,
               next: RECONCILE | CHECK | RECORD | None,   # the evidence step due and not yet sent (U5 sends, clears)
               candidate: str | None,                     # a later call's call_id to check as superseding
-              end_due: bool}                             # a resolver end is due (U5 asks once per binding)
+              end_due: bool,                             # a resolver end is due (U5 asks once per binding)
+              end_refused: bool,                         # the Tool refused `resolver`: still the Agent's own (B4)
+              end_wait: Ms, end_next: Ms | None}         # W2's policy: 60 000 first, doubled per refusal, ≤ 3 600 000;
+                                                         # end_next set by W2 (the handler reads no time)
              # next is set by the handler of the step before: H43/H37/H39 (RECONCILE where offered), H16
              # (CHECK for resolving), H43 (CHECK with candidate, if next is None; else kept for later), H49
              # (RECORD after allowed; CHECK for a waiting candidate; None otherwise)
-Child      = {end: Endpoint | None, status: MAKING | READY | WORKING | CLOSING | ENDED, once: bool,
+Child      = {end: Endpoint | None, status: MAKING | READY | WORKING | CLOSING | ENDED | GIVEN_UP, once: bool,
               task: str | None,                    # the work cid waiting on it
               progress: dict | None, result: dict | None,
               give_back: [Endpoint],               # ends made for it, not yet passed or returned
               close_due: bool, stop_due: bool, unresolved_due: bool,
+              close: {call: CallId, sent: int, next: Ms} | None,   # A4: the `close` sent (1 to 3 times) and when
+                                                   # W1 looks again; set by U9 with the first send, cleared by H46
               release_due: bool}                   # ENDED, nothing pending to it, resolvers taken: U9 returns
-                                                   # give_back, closes its end, removes the entry
+                                                   # give_back, closes its end, removes the entry.
+                                                   # GIVEN_UP (W1): its end and its pending entries are kept until the
+                                                   # last answer transfers the end as `leftovers[].ep`
 Started    = {id: int, binding: BindingId, req: dict, turn: int, due: bool, sent: bool}
 Relay      = {helper: str, job: Job, call: CallId | None}
 Closer     = {job: Job | None, task: {job: Job, result: TurnResult} | None, stop: Endpoint | None}
              # job: the `close`; task: the `task` whose turn ended, with its result; stop: a Stop's end. All None: a refused
              # one-shot `task` (H6), nothing to answer last
 Notice     = {to: Endpoint, msg: dict}
+Plan       = {work: str, turn: int, status: CANDIDATE | ASKED, call: CallId | None,
+              steps: [{tool: str, reason: str, binding: str, operation: str, revision: str, scope: object | None,
+                       range: Range, tool_rev: int}],   # 1 to 16; range over the request to be sent (I.6.2)
+              uses: int}
 FileSeen   = {binding: BindingId, version: str | None, stale: bool}
 CredRef    = {ref: str, principal: str, binding: BindingId}   # binding: the `auth` binding it came from
 Archive    = NEW | SENT | ACKED | FAILED | None                # None with `archive` off
@@ -962,7 +1068,8 @@ match. PREPARE asks only for sources that are due and needed by this turn.
 5. Every `pending[k].binding` is in `bindings`; a binding is `RELEASING`, `DISPOSE_DUE` or `DISPOSING` only if it is
    not active.
 6. A binding's end is given back only with no pending call on it, no visible tool of it, and every unsettled entry on it
-   holding a resolver or refused one.
+   holding a resolver end (B4: a refused `resolver` keeps the end; a resolver end is never given back to its Tool to
+   make room).
 7. Every tool name maps to one `ToolRec`; every visible `ToolRec.binding` is active.
 8. A `SENT` work's `binding` and `tool_rev` equal those its inference showed.
 9. `SENT` work has an `approval` matching it whenever its tool needs approval.
@@ -974,8 +1081,16 @@ match. PREPARE asks only for sources that are due and needed by this turn.
 15. An unknown effect leaves `unsettled` only as settled or given (now `agent.py:71`).
 16. `summary_through ≤ archived_through` when `archive` is on (now `agent.py:69`).
 17. `records` holds only answers that were sent.
-18. `last_sent` ⇒ `pending` and `bindings` are empty and `closer`'s answers are queued or sent.
+18. `last_sent` ⇒ `closer`'s answers are sent (none left in `answers`); `helpers` is empty; every binding left holds an unsettled
+    entry that is the Agent's own (not `given`, no resolver end held); every pending call is an effect step
+    (`RESOLVER`, `CHECK`, `RECORD`, `RECONCILE`) on such a binding.
 19. A helper with `end` None is `MAKING` with its `prov` pending, or `ENDED`.
+20. A `GIVEN_UP` helper has `close.sent == 3`, no `*_due` flag, an empty `give_back`, and a `leftovers` entry naming it.
+21. `plan` set ⇒ exactly one work of the current turn is its `agent__plan`, `OWN`; `plan.status == ASKED` ⇔ its `PLAN`
+    call is pending.
+22. An entry with `end_refused` has `end_due` and `asked_end` false; `end_next` is set only by W2.
+23. An entry is `given` only in the commit that transfers its resolver end (the last answer, a `handover`, or U1's
+    `unresolved` answer), and a `given` entry holds no resolver end (B4).
 
 ### II.3.6 Feature conditions (plain Python)
 
@@ -1028,13 +1143,13 @@ with it (H48).
 | H7 | I.4.1 `message` | `{text?, input?}` | rights end | `converse` | live | form; size; inbox room and state under half full, else `busy` | job to `inbox` | consume | IDLE guard 6 |
 | H8 | I.4.1 `steer` | `{text?, input?, apply?}` | rights end | `converse` | live | a turn not yet answered, else `no_turn`; size | `turn.steer` += text; with `now` in `INFER`: `inference.obsolete`; `ok {applied}` queued | consume | U1; INFER guards 2, 6 |
 | H9 | I.4.1 `stop` | `{}` | rights end | `converse` | any | – | II.5.12 stop rules; `ok {stopped}` queued | consume | U1; the current state's stop guard |
-| H10 | I.4.1 `configure` | `configure {…}` | rights end | `configure` | live | form; features known; limits ≤ ceilings; ends owned; `model` kept | settings, instructions, features applied; bindings changed (II.5.10); `ok {revision, changed, releasing}` queued; on refusal carried ends to `returns` | consume | U1; the current state's guards |
+| H10 | I.4.1 `configure` | `configure {…}` | rights end | `configure` | live | form; features known; limits ≤ ceilings; ends owned; `model` kept; `disabled_skills` ≤ 64 names | settings, instructions, features applied; `disabled_skills` replaced: each newly disabled `LOADED` Skill's body dropped (`LISTED`), its name to `skill_notes` (shown from the next inference, II.5.13); bindings changed (II.5.10); `ok {revision, changed, releasing}` queued; on refusal carried ends to `returns` | consume | U1; the current state's guards |
 | H11 | I.4.1 `instruct` | `{system, apply?}` | rights end | `admin` | live | size | `instructions.system` new `rev`; with `now` in `INFER`: `inference.obsolete`; `ok` queued | consume | U1; INFER guard 2 |
 | H12 | I.4.1 `inspect` | `{parts?, limit?, cursor?}` | rights end | `observe` | any | cursor | answer computed from state (pure) queued; `input` from `last_input` and, while pending, the `INFER` call's request | consume | U1 |
-| H13 | I.4.3 `offer_tool` | `{offer}` | rights end | `offer` | live | in order: `feature_off`, `not_transferred`, `bad_contract`, `stale_revision`, `name_taken`, `too_many_tools` | offer, binding `offer:<id>` and `ToolRec`s made; `ok` queued; on refusal the end to `returns` | consume | U1 |
+| H13 | I.4.3 `offer_tool` | `{offer}` | rights end | `offer` | live | in order: `feature_off`, `not_transferred`, `bad_contract`, `stale_revision`, `reserved_name` (a name `agent__*` or `skill__load`, E4), `name_taken`, `too_many_tools` | offer, binding `offer:<id>` and `ToolRec`s made; `ok` queued; on refusal the end to `returns` | consume | U1 |
 | H14 | I.4.1 `withdraw_tool` | `{source, names?}` | rights end | `offer` | live | offer of this end and source | tools `hidden = "withdrawn"`; with no tool left, the binding removed from `active_bindings` and `RELEASING` (same mutation); `ok` queued | consume | U1; U8 |
 | H15 | I.4.1 `refresh` | `{}` | rights end | `converse` | live | inbox room | job to `inbox` | consume; no room: defer until IDLE takes an inbox head | IDLE guard 3 |
-| H16 | I.4.1 `resolve` | `{call_id, disposition, …}` | rights end | `settle` | live | form; entry exists, not decided | `resolving = job`; `next = CHECK` | consume; defer while the entry has `resolving` set or a step of it pending, until that answer is in | U5 |
+| H16 | I.4.1 `resolve` | `{call_id, disposition, …}` | rights end | `settle` | live; `CLOSING` for an entry still the Agent's own (B4) | form; entry exists, not decided, not `given` (else `unknown_effect`) | `resolving = job`; `next = CHECK` | consume; defer while the entry has `resolving` set or a step of it pending, until that answer is in | U5 |
 | H17 | I.4.1 `unresolved` | `{}` | heir end | – | any | end is `heir`, else `not_yours` | job to `askers` | consume; at 8 askers defer until one is answered | U1 (answered from what is left), CLOSING C13 |
 | H18 | I.4.1 `narrow` | `{rights}` | rights end | `manage` | live | subset of the asking end's rights, else `wider` | `{job, rights}` to `narrows` (the rights are decided here) | consume; at 8 `narrows` defer until one is answered; at 64 `rights` defer until an end to the Agent leaves | U3 |
 | H19 | I.4.1 `close` | `{}` | rights end | `manage` | any | `closer.job` unset, else `closing` | with `last_sent`: `refused(closed)` queued, `closer` unchanged (a repeat of the answered `close` gets its record, H3); otherwise `closer.job = job` (a `closer` made if none); stop rules; every `started` due; every helper `close_due` | consume | the current state's `closer` guard |
@@ -1049,7 +1164,7 @@ with it (H48).
 | H28 | README §1 | reply, uncorrelated (R11) | any | – | any | key, end, request | `strays += 1`; ends to `returns` | consume | U1 |
 | H29 | model/ws/… `describe` | reply | binding end | – | any | `pending.gen == source.gen`, binding active | `model` limits; the published offer or listing rule registered as source `binding:<role>`; source `held`; refused: `failed` | consume; not current: drop | PREPARE |
 | H30 | registry `lookup`, provider `prov` | reply | registry, provider | – | any | binding still `ASKED` | end owned → binding `ACTIVE`, sources made (for `sandbox`: `sandbox = {ws: active_bindings.get("workspace"), attach: NONE, ws_end: None}`); in `CLOSING`: instead, in one mutation, removed from `active_bindings`, no tool registered, `RELEASING` (`DISPOSE_DUE` if `owned`); refused → `FAILED` (`model`: `init_failed`); binding gone → end to `returns` | consume | PREPARE; in `CLOSING` U8 |
-| H31 | listing `list_op` | reply | listing end | – | any | gen current | items validated as entries (pure); `cursor = next`; when the last page is in: `held = gen` | consume; stale: drop (an older listing never overwrites a newer) | PREPARE |
+| H31 | listing `list_op` | reply | listing end | – | any | gen current | items validated as entries (pure; an item whose visible name is reserved, E4, excluded as `reserved_name`); `cursor = next`; when the last page is in: `held = gen` | consume; stale: drop (an older listing never overwrites a newer) | PREPARE |
 | H32 | registry `list` | reply | registry | – | any | gen current | services and candidate entries; `cursor = next`; when the last page is in: `held` | as H31 | PREPARE |
 | H33 | Workspace `read` (project) | reply | workspace | – | any | gen current | project text and version kept; `held` | as H31 | PREPARE |
 | H34 | Workspace `list`/`glob`/`search` (Skill locate) | reply | workspace | – | any | gen current | names found; each new or changed name `skill:<n>` due; names gone removed and added to `skill_notes`; `held` | as H31 | PREPARE |
@@ -1058,16 +1173,17 @@ with it (H48).
 | H37 | Model `infer` (turn) | reply | model | – | any | `pending.gen == inference.id` | `inference.answer = out` | consume; else drop (an `uncertain` from a Model not of class `read` becomes an unsettled entry, `next = RECONCILE` where offered) | INFER |
 | H38 | Model `infer` (summary) | reply | model | – | any | `pending.gen == compaction.id` | `compaction.answer = out` | consume; else drop | COMPACT |
 | H39 | archive `write` | reply | archive | – | any | event exists | `ok` or `refused(exists)` → `ACKED`; other `refused` → `FAILED`; `uncertain` → unsettled entry, event `NEW` again (an exclusive write of the same bytes to the same digest-named path: a late first landing is harmless, II.5.10) | consume | U7; COMPACT |
-| H40 | Interaction `ask` (approve, plan) | reply | interaction | – | any | work exists, `ASKING`, same call | `choice == "approve"` and fields equal to those asked → `Approval`, `APPROVED`; otherwise `refused(not_approved)` as the call's result | consume; work gone: drop | ACT |
+| H40 | Interaction `ask` (approve) | reply | interaction | – | any | work exists, `ASKING`, same call | `choice == "approve"` and fields equal to those asked → `Approval`, `APPROVED`; otherwise `refused(not_approved)` as the call's result | consume; work gone: drop | ACT |
+| H40a | Interaction `ask` (plan, E3) | reply | interaction | – | any | `plan.call` is this call, its work exists | `ok` with `choice == "approve"` → one `Approval {binding, operation, revision, scope, range, input_digest: None, expires: {uses: plan.uses, until: "turn:<seq>"}, used: 0}` per step, exactly as asked; the work's result `{approved: true, steps: n}`; otherwise (`deny`, another choice, `refused`, `uncertain`) result `{approved: false, steps: n}`; `plan = None` | consume; plan or work gone: drop | ACT |
 | H41 | Interaction `ask` (authorize) | reply | interaction | – | any | work `CONSENTING`, same call | `done` → `AUTHORIZED`; otherwise `not_authorized` result | consume; else drop | ACT guard 3 |
 | H42 | Auth `acquireCredential`, `resolveAuthorization` | reply | auth | – | any | a work `CREDENTIAL` for `(resource, scope)`, same call | `ok {ref}` → `credentials[(resource, scope)] = {ref, principal, binding}` (exactly the asked pair), work back to `APPROVED` if it has an approval, else `CHECKED`; `ok {authorize, pending}` → `auth_pending`, `CONSENT`; refused → `no_credential` result | consume; work gone: a reference is still kept | ACT |
 | H43 | any Tool operation (`invoke`) | reply | the work's binding (any status) | – | any | work exists | result event (`late` if its turn is over or its binding is not active); `uncertain` → `Unsettled` on the work's binding (`next = RECONCILE` where the binding's `describe` offers it; `end_due` if the binding is not active); a `stop` field → `Started {id: next_started}`; `files: "changes"` → files read stale, project and Skill sources invalidated; a source `tool_changed` → listing invalidated; an `ok` meeting every condition of I.6.3's `superseded` for a fenced entry → that entry's `candidate = call_id`, and `next = CHECK` if `next` is None and no step of it is pending | consume | ACT; U5; U6 |
 | H44 | stop operation | reply | the started binding | – | any | `PendingCall.started` names an entry | `ok` → entry gone; `refused` → leftover, entry gone; `uncertain` → unsettled and leftover, entry gone | consume | – |
-| H45 | Workspace `narrow`, Sandbox `bind`, `dispose` | reply | workspace, sandbox | – | any | binding exists | `narrow` `ok` → `ws_end`, `NARROWED`; `bind` `ok` → `BOUND`; refused (either) → `attach FAILED`; the Workspace end a refused `bind` returns (`sandbox.md` H11, over the Agent's management end) goes to `returns` with `via` = that end itself (`transfer(end, via=end)`: back to the Workspace, never to the Sandbox); `dispose` answered → `RELEASING` (U8 gives it back), not `ok` → also leftover | consume; binding gone: ends to `returns` (a returned Workspace end with `via` = itself) | PREPARE row 7; U8 |
-| H46 | helper operations | reply | provider, workspace, auth, helper end | – | any | helper exists | `prov` → `end` (in `CLOSING`, or with `close_due` set: `close_due` stays, U9 closes it); refused `prov` → `ENDED`; `narrow`/`derive` → `give_back`; `task`/`message` → `result`, work result, inherit unknown and resolvers; `inspect` → `progress`; `close` → `ENDED`, inherit; refused `close` → leftover, `ENDED`; `more` → `unresolved_due`; `unresolved` answer → inherit, `unresolved_due` again if `more`. A helper `ENDED` with nothing pending to it and `unresolved_due` false → `release_due` | consume | ACT; U9 |
+| H45 | Workspace `narrow`, Sandbox `bind`, `dispose` | reply | workspace, sandbox | – | any | binding exists | `narrow` `ok` → `ws_end`, `NARROWED`; `bind` `ok` → `BOUND`; refused (either) → `attach FAILED`; the Workspace end a refused `bind` returns (`sandbox.md` Part I §4.2, B6, over the Agent's management end) goes to `returns` with `via` = that end itself (`transfer(end, via=end)`: back to the Workspace, never to the Sandbox); `dispose` answered → `RELEASING` (U8 gives it back), not `ok` → also leftover | consume; binding gone: ends to `returns` (a returned Workspace end with `via` = itself) | PREPARE row 7; U8 |
+| H46 | helper operations | reply | provider, workspace, auth, helper end | – | any | helper exists | `prov` → `end` (in `CLOSING`, or with `close_due` set: `close_due` stays, U9 closes it); refused `prov` → `ENDED`; `narrow`/`derive` → `give_back`; `task`/`message` → `result`, work result, inherit unknown and resolvers; `inspect` → `progress`; `close` (also for a `GIVEN_UP` helper, before the last answer) → `close = None`, `ENDED`, inherit, its given-up leftover removed; refused `close` → `close = None`, leftover, `ENDED`; a second reply to a repeated `close` → uncorrelated (H28); `more` → `unresolved_due`; `unresolved` answer → inherit, `unresolved_due` again if `more`. A helper `ENDED` with nothing pending to it and `unresolved_due` false → `release_due` | consume | ACT; U9 |
 | H47 | I.4.1 `ended` from a helper | notice | helper end | – | any | helper exists | `ENDED`; inherit; `more` → `unresolved_due`; else, with nothing pending to it, `release_due` | consume | U9 |
 | H48 | relayed `ask` | reply | interaction | – | any | `relayed` entry | the answer queued to the helper unchanged, with its ends | consume; entry gone: drop | U1 |
-| H49 | `resolver`, `check_effect`, `record_resolution`, `reconcile` | reply | Tool binding | – | any | entry exists | `resolver` → `end` kept for each entry it covers (refused: those entries named without one); `reconcile` definite → settled, else `reconciled`; `check_effect` → `fenced`; `allowed` → decision kept, `next = RECORD`; not allowed → the `resolve` answered with the refusal, or a checked `candidate` cleared; `record_resolution` `ok` → settled, `resolve` answered. With no step left: `next = CHECK` if `candidate` is set, else None | consume | U5; U1 |
+| H49 | `resolver`, `check_effect`, `record_resolution`, `reconcile` | reply | Tool binding | – | any | entry exists | `resolver` → `end` kept for each entry it covers, `end_refused = false`; refused → for those entries `end_refused = true`, `asked_end = false`, `end_wait` doubled (60 000 first, ≤ 3 600 000), `end_next = None`: they stay the Agent's own and W2 asks again (B4); `reconcile` definite → settled, else `reconciled`; `check_effect` → `fenced`; `allowed` → decision kept, `next = RECORD`; not allowed → the `resolve` answered with the refusal, or a checked `candidate` cleared; `record_resolution` `ok` → settled, `resolve` answered. With no step left: `next = CHECK` if `candidate` is set, else None | consume | U5; U1 |
 
 Every answer, current or not, removes its `pending` entry. No answer or notice is ever answered with an error.
 
@@ -1075,7 +1191,8 @@ Every answer, current or not, removes its `pending` entry. No answer or notice i
 
 Every state function starts with the same upkeep block U, written out in it (not hidden in a helper that sends): each
 step selects, with a pure function, what the state already records as due, sends it, and changes only the records of
-that sending. Then the function's own guards decide.
+that sending. Then W (II.5.1a) applies the two time policies, and the function's own guards decide. "Rest" below
+always means: rest, with W's `RetryLater` when a deadline is set.
 
 ### II.5.1 Upkeep U
 
@@ -1089,7 +1206,7 @@ that sending. Then the function's own guards decide.
 | U6 | `started` with `due` and not `sent` | the stop operation with `PendingCall.started = id`, `sent = true` | with U1 |
 | U7 | events `NEW`, with `archive` on, while `room > 0` (II.3.2; each write takes one) | `write {path, text, exclusive: true}` per event (path from the event's sequence and digest), event `SENT` | paced |
 | U8 | bindings `RELEASING` or `DISPOSE_DUE` meeting invariant 6 (and, for `DISPOSE_DUE`, no `started` on it) | `DISPOSE_DUE`: `dispose`, `DISPOSING`; `RELEASING`: `transfer(end, via=end)` and the binding removed; returned channels closed (`keyed.py:268`) | with U1 |
-| U9 | helpers with `close_due`, `stop_due` or `unresolved_due` and an `end`; helpers `release_due` | `close`, `stop`, `unresolved` to the helper, each flag cleared as sent; `release_due`: ends in `give_back` returned, the helper's end closed, entry removed | with U1 |
+| U9 | helpers with `close_due`, `stop_due` or `unresolved_due` and an `end`; helpers `release_due` | `close`, `stop`, `unresolved` to the helper, each flag cleared as sent; with the `close`, `close = {call, sent: 1, next: now + 60 000}` (the policy's first wait); `release_due`: ends in `give_back` returned, the helper's end closed, entry removed | with U1 |
 | U10 | keys to release | `release {below}` (`keyed.py:218`) | with U1 |
 
 U never decides anything new: each send, its kind and its target were decided by a handler or an earlier state
@@ -1097,12 +1214,30 @@ function and recorded in a field named above (`next`, `end_due`, `RELEASING`/`DI
 rights in `narrows`). U only groups what is recorded (one `resolver` per binding) and checks invariant 6 before giving
 an end back. **U's commits are each recoverable**: a commit holds the sends with the records that say they were sent.
 
+### II.5.1a Time policies W [new, 28 December]
+
+Right after U, every state function (the live ones and `CLOSING`) runs W, written out in it. W is the only place that
+reads time: `now` is read once per activation by the state function and every deadline it sets is committed (`Ms`).
+Handlers read no time. A deadline passed decides only that the Agent tries again or gives up waiting; it is never
+evidence about an effect.
+
+| Step | Selects (pure, with `now`) | Action | Commit |
+|---|---|---|---|
+| W1 | helpers with `close` set, `close.next ≤ now`, not `GIVEN_UP` (a work waiting on it, `task`, gets the result `{closed: false, given_up: true}` when it is given up) | `close.sent < 3`: send the helper the same `close` again (the recorded request under `close.call`; README §1 makes it a repeat), `close.sent += 1`, `close.next = now + (300 000 if sent == 2 else 900 000)`. `close.sent == 3`: status `GIVEN_UP`; leftover `{what: "helper <n>", out: {no_close_answer: 3}, helper: n}`; ends in `give_back` returned to their services (`transfer(end, via=end)`; none carries an open call); `stop_due`, `unresolved_due`, `close_due` cleared; the helper's end and pending entries kept for the last answer | one, with the sends and give-backs |
+| W2 | entries with `end_refused`: `end_next` None → set `now + end_wait`; `end_next ≤ now` → `end_due = true`, `end_refused = false`, `end_next = None` (U5 of the next activation asks) | none | one |
+
+**Rest with a wake.** When the state function would rest and some `close.next` or `end_next` is set, the activation
+ends after its last commit with `RetryLater(min(next) − now)` (SDK `docs/spec/sdk.md` §4.3); the wake (R16) runs the
+same state function, whose W then acts. A Worker lost before W's commit: nothing was sent or given; the next activation
+reads the same deadlines and acts once. Lost after it: the repeat is out (a second repeat is harmless) or the helper is
+`GIVEN_UP`; neither is done twice, since the commit records it.
+
 ### II.5.2 `IDLE`
 
 1. **Meaning:** no turn; the Agent waits for work and keeps up what is due.
 2. **Precondition:** `turn`, `inference`, `compaction` are `None`.
 3. **Guards, in order:**
-   1. `admin_due` → make the admin end, enter it in `rights` with `{admin}`, notice `admin_end` to `notices`; `admin_due = False`.
+   1. `admin_due` → make the admin end, enter it in `rights` with `{admin}`, `admin_ep` = it, notice `admin_end` to `notices`; `admin_due = False`.
    2. `closer` set (by `close`, `Stop`, a refused one-shot `task`, or a `task`'s turn answer) → enter `CLOSING`.
    3. inbox head is `refresh` → `refresh = {job: head, stopped: false}`; invalidate `listing:*`, `registry.list`, `skills.index`; enter `PREPARE`.
    4. inbox head is `task`/`message` and `init_failed` → refuse it `init_failed: <why>` (queued); a `task`: `closer = {}`
@@ -1173,6 +1308,10 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
       `limit`, reason `steer_unapplied`; answer the turn.
    7. calls and `turn.calls + n > limit` → each call's result `refused(not_run)`; status `limit`; answer the turn.
    8. calls → assistant event; one `Work` per call, checked (II.5.5 checks 1–6, pure) at this commit; enter `ACT`.
+      The Agent's own tools are checked here too: `skill__load` of a name in `settings.disabled_skills` → result
+      `skill_disabled` (E1); `agent__plan` → `plan_check(s, input)` (pure, I.6.2's checks against the tools as this
+      inference showed them) → with `plan` set already, result `plan_pending`; failing, result `bad_plan: <why>`;
+      passing, `plan = {work, turn, status: CANDIDATE, steps, uses}` and the work `OWN` (E3).
 4. **State:** reads `inference`, `turn`, `tools`, `approvals`, `unsettled`; changes `events`, `work`, `turn`.
 5. **Channels:** U; the turn's answer (II.5.8).
 6. **Backend:** none.
@@ -1199,14 +1338,14 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
    6. approval needed and no `Approval` matching `binding`, `operation`, `revision`, `scope`, and `input_digest` (or
       the request within `range`) with a use left and `until` current → it will be asked.
 4. **Guards, in order, then per work in call order:**
-   1. `closer` set or `turn.stopped` → unsent work `refused(stopped)`; its questions to `withdrawals`; `started` of the
+   1. `closer` set or `turn.stopped` → unsent work `refused(stopped)`; its questions (a plan's included, `plan = None`) to `withdrawals`; `started` of the
       turn `due`; helpers with work of the turn `stop_due`. When no work of the turn is unsent: answer the turn
       `stopped` (`SENT` work stays and is answered later, I.8.3).
    2. per `CHECKED` work needing approval: `interaction` active and the request fits one question → `ask {kind:
       approve, tool, binding, operation, revision, input, input_digest, scope, expires}` (the whole request), `ASKING`;
       an `approvals` entry with `range` (a plan step) covers it → it uses that step, `APPROVED`; too large →
-      `refused(not_approved: too_long)`; no `interaction` → `refused(not_approved: no one to ask)`. This design asks
-      no `kind: plan` itself (open question 6).
+      `refused(not_approved: too_long)`; no `interaction` → `refused(not_approved: no one to ask)`. No `kind: plan` is
+      asked here: a plan is asked only for a Model's `agent__plan` (guard 5), never because of size (E3).
    3. credentials, per work with `credential`: `CHECKED` (no approval needed) or `APPROVED`, and no `credentials` entry
       for its `(resource, scope)` → `acquireCredential {resource, scope}`, `CREDENTIAL`. `CONSENT` with `consents < 2`
       and `interaction` → `ask {kind: authorize}`, `consents += 1`, `CONSENTING`; `CONSENT` otherwise →
@@ -1215,7 +1354,12 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
       held for it), with fewer than `parallel_calls` sent: every bound field of the approval
       re-checked against the request now (credential principal, resource, scope among `scope`) and a use left
       (`used += 1`); binding active → send the request (I.4.3), `SENT`.
-   5. per `OWN` work: `skill__load` → `read` the body (II.5.10); `agent__*` → the helper step (II.5.12).
+   5. per `OWN` work: `skill__load` → `read` the body (II.5.10); `agent__plan` with `plan.status == CANDIDATE`:
+      every step re-checked against the current `tools` (binding and `tool_rev` unchanged, else the result
+      `bad_plan: tool_changed` and `plan = None`); `interaction` active → `ask {kind: plan, about: {steps: [{tool,
+      reason, binding, operation, revision, scope, range}], expires: {uses, until: "turn:<seq>"}}}` with its
+      `PendingCall {PLAN, work}`, `plan.call`, `ASKED` (II.5.15); no `interaction` → result `{approved: false}`,
+      `plan = None`; other `agent__*` → the helper step (II.5.12).
    6. no work of the turn left → enter `PREPARE`.
    7. otherwise → rest.
 5. **State:** reads `work`, `tools`, `bindings`, `approvals`, `credentials`, `helpers`; changes `work`, `approvals`,
@@ -1253,11 +1397,11 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
 
 ### II.5.7 `CLOSING`
 
-1. **Meaning:** nothing new starts; wait until every effect is settled or handed over, then answer last and give
-   every end back.
+1. **Meaning:** nothing new starts; wait until every call is answered (a helper's `close` as W1 bounds it), answer
+   last, hand every resolver over, give every end back, and end only with no unsettled duty of the Agent's own (B4).
 2. **Precondition:** `closer` set; `turn` and `refresh` are `None`.
-3. **Guards: the closing table.** After U: while `last_sent` is false, each row of C1–C11a that holds acts, and C12
-   only when none holds; while `last_sent` is true, only C13.
+3. **Guards: the closing table.** After U and W: while `last_sent` is false, each row of C1–C11a that holds acts, and
+   C12 only when none holds; while `last_sent` is true, only C13 and C14.
 
 | # | Guard | Action | Waits for |
 |---|---|---|---|
@@ -1265,36 +1409,53 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
 | C2 | an inference or summary pending | none (its answer is dropped) | its answer |
 | C3 | `SENT` work | none; its result is recorded `late`, an `uncertain` becomes unsettled | its answer |
 | C4 | `started` not stopped | all `due` (U6 sends) | stop answers; refused → leftover |
-| C5 | a helper entry left | not `ENDED`: `close_due` (U9 sends `close` once it holds the helper's `end`; a `MAKING` helper waits for its `prov`, C11a) | `close` answer: `ok` → inherit; refused → leftover; none → waits (II.5.14, R4); then U9 releases it (`release_due`: `give_back` returned, end closed) |
+| C5 | a helper entry left, not `GIVEN_UP` | not `ENDED` and no `close` out: `close_due` (U9 sends `close` once it holds the helper's `end`, starting W1's clock; a `MAKING` helper waits for its `prov`, C11a) | `close` answer: `ok` → inherit; refused → leftover; none → W1 repeats it twice, then gives the helper up (A4); then U9 releases an `ENDED` one (`release_due`: `give_back` returned, end closed). A `GIVEN_UP` helper no longer holds CLOSING: its end goes with the last answer |
 | C6 | a question to `interaction` pending | to `withdrawals` (U4) | its answer (`refused(withdrawn)`, `uncertain` or the answer) |
 | C7 | relayed asks | withdrawn; the helper is closing too | their answers |
-| C8 | unsettled entry without a resolver end and not `asked_end`, on a binding still held | `end_due` (U5 asks) | the answer; refused → named without a resolver ("the operator has them") |
+| C8 | unsettled entry without a resolver end, not `asked_end` and not `end_refused`, on a binding still held | `end_due` (U5 asks) | the answer; refused → the entry stays the Agent's own (`end_refused`), W2 asks again on its policy; it does not hold the last answer back, but holds the Agent in C14 (B4) |
 | C9 | a `resolve` being decided | none | its `check_effect`/`record_resolution` answers |
 | C10 | events `SENT`, or `NEW` while `room > 0`, with `archive` on | U7 writes | acks; events still `NEW` with no room once nothing else waits are named in one leftover `{what: "archive <first>–<last>", out: unresolved_effects}` |
 | C11 | an owned Sandbox not given back | in one mutation: removed from `active_bindings`, its tools hidden, `DISPOSE_DUE` (U8 disposes once no command of it is open and invariant 6 holds) | `dispose` answer; not `ok` → leftover |
 | C11a | any other `pending` entry: a `lookup`/`prov` with its binding `ASKED`, a source read (`describe`, `list`, `read`, `stat`, Registry `list`), `acquireCredential`/`resolveAuthorization`, Workspace `narrow`/Sandbox `bind`, a helper's `prov`/`narrow`/`derive`, a `reconcile` | none; the answer is taken by its handler: a late `lookup`/`prov` end goes `RELEASING` (`DISPOSE_DUE` if owned) and back by U8 (H30); a late helper `end` is closed by U9 (`close_due`, H46); a late narrowed or derived end goes to `give_back` and is returned with the helper; a late `ws_end` is given back with the last answer; a late credential reference is kept and unused | its answer |
-| C12 | none of the above and `pending` empty | the **last answer** (below) | – |
-| C13 | `last_sent` | `askers` answered by U1 from what is left; when no unsettled entry is left ungiven: enter `ENDED`; when `heir`'s channel has closed (`heir` None): every resolver end still held given back to its Tool (`transfer(end, via=end)`), enter `ENDED` (open question 7) | `unresolved` from `heir` (H17) |
+| C12 | none of the above, and `pending` empty except calls to `GIVEN_UP` helpers and `resolver` calls W2 caused for entries whose `resolver` was refused before | the **last answer** (below) | – |
+| C13 | `last_sent`; entries holding a resolver end not yet `given` | `askers` answered by U1 from what is left. `heir` None (its channel closed): the managing party `m = admin_ep or (creator if creator != the gone heir)` (I.8.2), the first still set; `m` set → CLOSING sends `handover {unknown, resolvers, more, leftovers?}` itself, with as many resolver ends as fit, and marks those entries `given` in the same commit, `heir = m`; `m` None → nothing: the entries stay, their resolver ends kept (B4: never given back to the Tool) | `unresolved` from `heir` (H17); a new heir's channel |
+| C14 | `last_sent`; entries with `end_refused`, or a `resolve` of one being decided | none beyond U5/W2 (`resolver` asked again on its policy; a `resolver` `ok` makes C13 hold for it); `resolve` served (H16) | a `resolver`, `reconcile`, `check_effect` or `record_resolution` answer; a `resolve` |
+| – | `last_sent`; no unsettled entry left that is not `given`; no pending call | bindings still held given back (invariant 6); enter `ENDED` | – |
 
-   **The last answer, one commit:** queued to `answers` (U1 sends it with its `records` entry, in the next activation):
-   to `closer.task` its `TurnResult`, to `closer.job` (`close`) `ok {unknown, resolvers?, more, leftovers}`, and to
-   `closer.stop` the `ended` notice (to `notices`), each that is set. The resolver ends go with exactly one of them:
-   the `task` answer if set, else the `close` answer, else `ended`; the others name the same `unknown` without
-   resolvers (open question 8). `heir` is that answer's end; the entries it carries `given`. `leave` sent to a session
-   Registry, if `member` was sent, before its end is given back; every tool hidden; every binding end and a held `ws_end` given back
-   (`transfer(end, via=end)`; with `pending` empty and C8 done, invariant 6 holds), `bindings` emptied;
-   `last_sent = true`; with `more` false enter `ENDED`, otherwise stay for C13.
+   **The last answer, one commit:** CLOSING sends it itself, not through `answers` and U1, so that an entry is
+   `given` only in the commit that transfers its resolver end (B4): to `closer.task` its `TurnResult`, to
+   `closer.job` (`close`) `ok {unknown, resolvers?, more, leftovers}`, and to `closer.stop` the `ended` notice, each
+   that is set and whose channel is still open, each reply with its `records` entry written in the same commit. The
+   resolver ends go with exactly one of them: the `task` answer if set, else the `close` answer, else `ended`; the
+   others name the same `unknown` without resolvers (decision B5 of 28 December: the task's caller by default).
+   `heir` is that answer's end, or, if its channel is already closed, the managing party as in C13 (with the answer's
+   content in a `handover` notice sent in this commit); with neither, no resolver end is sent and the entries stay
+   for C13. The entries whose resolver ends are transferred in this commit are marked `given` in it, and no others. Entries with `end_refused` are named in `unknown` without a resolver. Each `GIVEN_UP`
+   helper's end is transferred with the same answer as its leftover's `ep`, and its pending entries removed (a late
+   reply then reaches the new holder); the helper entry is removed. `leave` sent to a session Registry, if `member` was
+   sent, before its end is given back; every tool hidden; every binding end not holding an `end_refused` entry, and a
+   held `ws_end`, given back (`transfer(end, via=end)`; invariant 6 holds); `last_sent = true`; enter `ENDED` when no
+   entry is left ungiven and nothing is pending, otherwise stay for C13 and C14.
 4. **State:** reads everything that can be open; changes `inbox`, `started`, `helpers`, `withdrawals`, `unsettled`,
-   `bindings`, `active_bindings`, `tools`, `leftovers`, `answers`, `notices`, `heir`, `last_sent`.
-5. **Channels:** U; the last answer or `ended` (through U1, U2); transfers.
+   `bindings`, `active_bindings`, `tools`, `leftovers`, `answers`, `records`, `heir`, `last_sent`; W's `close` and
+   `end_*` fields.
+5. **Channels:** U; W's repeated `close` and give-backs; the last answer, `ended` and a `handover` notice (C12,
+   C13), sent by CLOSING itself with their transfers; transfers.
 6. **Backend:** none.
-7. **Commits:** U's; one for the actions of C1–C11a that hold, together (refusals queued, `due` flags, `withdrawals`,
-   `end_due`, C11's release); one for the last answer and the give-backs; one for C13's exit.
+7. **Commits:** U's; W's; one for the actions of C1–C11a that hold, together (refusals queued, `due` flags,
+   `withdrawals`, `end_due`, C11's release); one for the last answer, its transfers, its `records` entries, the
+   entries it carries `given` and the give-backs; one for a C13 hand-over (the notice, its transfers and `given`
+   together); one for the exit.
 8. **Next:** `ENDED`.
-9. **Rest:** any of C2–C11a, or C13, waiting, with U sending nothing.
+9. **Rest:** any of C2–C11a, or C13/C14, waiting, with U and W sending nothing; with W's `RetryLater` while a
+   helper's `close` or a refused `resolver` has a deadline. With no heir, no managing party and entries left, the Agent
+   rests here for good, holding no Worker (B4).
 10. **Recovery:** every wait is on committed records; a lost Worker resumes from them. Lost before the last answer's
-    commit: nothing was sent; the same commit is made again. Lost after it: `last_sent` is committed, so C1–C12 never
-    run again and no second last answer is made; U1 sends the queued answers once (their `records` entries say so).
+    commit: nothing was sent and nothing is `given`; the same commit is made again (with the managing party if the
+    heir's channel closed meanwhile). Lost after it: the answers, their transfers, their `records` entries and
+    `last_sent` are committed together, so C1–C12 never run again and no second last answer is made. An entry is never
+    `given` while its resolver end is still the Agent's. Lost before a C13 hand-over's commit: nothing sent; the
+    managing party is chosen again from the same state.
 
 **Turn ended and effects settled are kept apart:**
 
@@ -1302,7 +1463,7 @@ an end back. **U's commits are each recoverable**: a commit holds the sends with
 |---|---|---|
 | `message` turn, final text | the reply, queued at INFER's commit and sent by the next U1 | at once if nothing is open; otherwise later, reported in the next answers |
 | `stop` during `ACT` | the reply with `stopped` once nothing of the turn is unsent | when every `SENT` call answers and every unknown effect is settled or handed over |
-| `once` task | the turn ends; the user is told only in CLOSING's last answer | before the last answer: every call answered, every resolver here |
+| `once` task (B3) | the turn ends; the user is told only in CLOSING's last answer | before the last answer: every call answered (or a helper given up, W1), every resolver held, or the entry named as the Agent's own (C14) |
 | `close`, `Stop` | the running turn is answered `stopped` | before the last answer or `ended` |
 
 ### II.5.8 Answering the turn (a step inside `PREPARE`, `INFER`, `ACT`, `COMPACT`)
@@ -1317,7 +1478,7 @@ else `IDLE`. A text over half an answer is cut with `truncated`; the whole is in
 
 1. **Meaning:** everything is handed over; end once no peer holds an end to the Agent.
 2. **Precondition:** no binding, no pending call; `last_sent`.
-3. **Guards, in order:** U1, U2 and U10 only (the queued last answer and `ended` notice; queued answers: `refused(closed)` for calls arriving now, recorded answers
+3. **Guards, in order:** U1, U2 and U10 only (the last answer and `ended` were sent by CLOSING; queued answers: `refused(closed)` for calls arriving now, recorded answers
    for repeats, `inspect`, `unresolved` from `heir`, each with its `records` entry; releases); then returned channels
    left → close them; no endpoint left → `terminate`; otherwise rest. No other U step has anything to send: nothing
    can be due without a binding, a helper or an unsettled entry not given.
@@ -1362,7 +1523,8 @@ answer is an unsettled entry like any other; writing the same bytes again under 
 landing writes the same bytes to the same path), and `ok` or `refused(exists)` acknowledges the event.
 
 **Unsettled entries** leave only as I.8.5 says: settled (by `reconcile`, `check_effect` and `record_resolution`, or
-`superseded`), then told; or given with their resolver in a last answer.
+`superseded`), then told; or given with their resolver in a last answer, an `unresolved` answer or a `handover`
+notice. Never by giving a resolver end back to its Tool (B4).
 
 ### II.5.11 Sandbox binding (no new control state)
 
@@ -1391,7 +1553,7 @@ The runtime behind it (made at its first command, reused, released idle) is the 
 | `agent__start` | the same without `once` and without `task`: `configure {bindings}` → `READY`; result `{helper}` |
 | `agent__message` | `message` → `WORKING`; answer → result |
 | `agent__steer`, `agent__inspect`, `agent__stop` | `steer`, `inspect` (→ `progress`), `stop` |
-| `agent__close` | `close_due`; answer → inherit; `ENDED` |
+| `agent__close` | `close_due` (U9 sends it; W1 bounds the wait, A4); answer → inherit, `ENDED`, work result; given up by W1 → work result `{closed: false, given_up: true}`, the helper kept `GIVEN_UP` (counted in `helpers`) until the last answer hands its end over |
 
 At most `limits.helpers` live helpers; calls to helpers count against `parallel_calls`. A setup step refused: ends in
 `give_back` returned, a helper already made `close_due`, the work's result is the refusal.
@@ -1415,11 +1577,14 @@ within a state, the order of its guards; replies before new requests.
 `build_input(s) -> (request, report)` reads only state and returns the `infer` request and the `InputReport`:
 
 1. `system`: the developer text and `instructions.system`; `instructions.user`; project instructions (each file
-   labelled as project content); the Skill list (name, description); loaded Skill bodies; in this order, with headers.
+   labelled as project content); the Skill list (name, description) and loaded Skill bodies, both without the Skills
+   named in `settings.disabled_skills` (E1); in this order, with headers; `skill_notes` as one short note.
 2. `messages`: the summary (as the first message), the recent events (user, assistant with calls, tool results with
    `error` where the tool reported one, `late` results marked), the current request, then the `steer` guidance not yet
    shown.
-3. `tools`: the visible `ToolRec`s (name, description, input schema), the Agent's own tools last.
+3. `tools`: the visible `ToolRec`s (name, description, input schema), the Agent's own tools last (`skill__load` with
+   `skills_on`; `agent__*` helper tools with `helpers_on`; `agent__plan` with `interaction` active and a shown tool
+   needing approval).
 4. Budget: the Model's `context_tokens − output_tokens` (or `request_chars − output_chars`); items 1, 2, 7, 8 of I.1.3
    are kept; project instructions, the Skill list and bodies are cut whole, last first, each cut named; the
    conversation over budget is the caller's to compact (PREPARE row 12).
@@ -1431,11 +1596,24 @@ within a state, the order of its guards; replies before new requests.
 | `stop`/`Stop` then a late Model answer | the stop handler marks the turn; INFER's guard 1 precedes guard 5; H37 drops an answer whose `inference.id` is gone | the turn is `stopped`; the answer never becomes calls or a final text, whatever the order of the two messages in one activation |
 | an `uncertain` tool result at turn end | the turn is answered once nothing is unsent (`stop`) or after all results (normal); H43 records a late `uncertain` | the entry is named in the next answer, `inspect` and the last answer's resolvers (I.8.3) |
 | old Workspace calls after a switch | `PendingCall.binding` | the answer counts for the old binding: shown `late`, `files_read` not updated, an `uncertain` kept on the old binding, whose end is kept until a resolver for it is held (invariant 6); never resent, never supersedes or is superseded by a new-binding call |
-| a helper not answering `close` | nothing in the system forces an answer (no time input) | the parent stays in `CLOSING`, holding no Worker; `inspect` shows `waiting_for: ["helper <n>: close"]`; owner question Q1 |
+| a helper not answering `close` | W1's committed deadlines (A4) | `inspect` shows `waiting_for: ["helper <n>: close (k of 3)"]`; after the third wait the helper is `GIVEN_UP`, its end handed to the heir with the last answer; a `close` answer before the last answer is taken as usual, one after it reaches the new holder |
+| the heir's channel closes before `unresolved` took everything | C13 | the rest goes to the managing party in a `handover` notice; with none, the entries and their resolver ends stay and the Agent does not end (B4) |
+| a plan answer after the turn ended or was stopped | `plan` removed, question withdrawn | dropped (H40a); no approval outlives its turn |
 | `steer` racing the final answer | H8 runs before INFER's function in the same activation, or in an earlier one | `steer_shown < len(steer)` makes the final text not final |
 | `configure` during an inference | `inference.shown` | calls to changed tools refused `tool_changed`; others go ahead |
 | a summary answer after `stop` | `compaction.id` | dropped |
 | an approval answer after the work was stopped | the work is gone | dropped; the question had been withdrawn |
+
+### II.5.15 Plan approvals (E3; no new control state)
+
+| Step | Where | What |
+|---|---|---|
+| propose | the Model calls `agent__plan` | nothing yet: a call in the inference's answer |
+| record | INFER guard 8 (handler-free: the answer was recorded by H37) | `plan_check` (pure); `plan` `CANDIDATE` or the result `bad_plan`/`plan_pending` |
+| ask | ACT guard 5 | `ask {kind: plan, …}` to `interaction`, `ASKED`, in the commit with its `PendingCall` |
+| answer | H40a | approved steps become `approvals` with `range`; the tool's result recorded; `plan = None` |
+| compare | ACT check 6 and guard 4, before every later call | a call within a step's `range` with the step's `binding`, `operation`, `revision` and `scope`, a use left, `until` current, is sent under the step; any other is asked on its own |
+| end | turn end, stop, binding change | steps leave with their turn or binding (I.8.5); an open plan question is withdrawn |
 
 ## II.6 Backend interface
 
@@ -1493,7 +1671,41 @@ budget → turn `limit`, reason `context_full`. Nothing removed.
 **T11, parallel helpers.** The Model calls `agent__task` twice: two `prov`s in one commit; each helper's `task` sent as
 its ends arrive; answers arrive in either order; results shown in call order.
 
+**T12, a helper never answers `close` (A4).** `close` from the owner (H19) with long-lived helper h1 `READY`. CLOSING
+C5: `close_due`; U9 sends `close` (key k), `close = {k, sent: 1, next: t+60 s}`; rest, `RetryLater(60 s)`. Wake (R16):
+W1 sends k again, `sent: 2`, next +300 s; wake: `sent: 3`, next +900 s; wake: h1 `GIVEN_UP`, leftover `{what: "helper
+h1", out: {no_close_answer: 3}}`, its narrowed Workspace end returned to the Workspace. C12: last answer `ok {unknown,
+resolvers, leftovers: [{…, ep}]}` with h1's end transferred; ENDED. h1's `close` answer later reaches the owner.
+
+**T13, the heir goes away (B4).** Last answer to the `close` requester with `more: true` (70 entries; 64 fit). Its
+channel closes before `unresolved`. C13: `admin_ep` set → `handover {unknown: [6], resolvers: [...], more: false}` to
+the admin end's holder, `heir` = it, those entries `given` in the same commit; no entry ungiven → bindings given back,
+ENDED. Variant: the requester's channel is already closed at C12: the last answer's commit sends the `handover` to the
+admin end instead, and only the entries it carries are `given`. Variant: no `admin_ep`, `creator`
+was the heir: nobody; the 6 resolver ends stay, the Agent rests in CLOSING holding no Worker, `inspect` lists them.
+
+**T14, a refused `resolver` (B4).** C8 asks `resolver` for c7; the Tool answers `refused(too_many_resolvers)`. H49:
+`end_refused`, `end_wait` 60 s. Last answer names c7 without a resolver; the binding's end is kept. W2: `end_next`;
+wake: `end_due`; U5 asks again; `ok` → C13 hands it to the heir (or the managing party); then bindings given back,
+ENDED.
+
+**T15, a plan (E3).** The Model calls `agent__plan {steps: [{tool: "workspace__write", input: {path: {under: "src"},
+text: {any: true}}}], uses: 5}` where the entry's `any_fields` names `text`. INFER guard 8: candidate. ACT guard 5:
+`ask {kind: plan}`. H40a: approved → one plan step. The next five `workspace__write` calls under `src` are sent with no
+question; a sixth, or one to `docs/`, is asked on its own.
+
+**T16, a Skill disabled (E1).** `configure {disabled_skills: ["deploy"]}` during INFER while `deploy` is `LOADED`.
+H10: body dropped, note queued. The inference in flight keeps what it showed; its `skill__load {name: "deploy"}` is
+answered `skill_disabled`; the next input lists no `deploy` and tells the Model it was disabled.
+
 ## II.9 [now] versus [new], and gaps found in the code
+
+**Where Part I's [now] statements are in the code** (moved out of Part I):
+- I.2.1: `agent.py:98`.
+- I.2.2: `context.py:59`, `agent.py:243`, `discovery.py:36`, `discovery.py:89`.
+- I.4.1: `effects.py:133-137`, `agent.py:128`.
+- I.8.2: `agent.py:98-112` (no `Stop` handler).
+- I.9: `harness.LIMITS` (`harness.py:21`), ceilings `harness.py:136`.
 
 | Point | [now] | [new] |
 |---|---|---|
@@ -1520,6 +1732,10 @@ its ends arrive; answers arrive in either order; results shown in call order.
 | Credentials | `acquireCredential {resource}` (`tools.py:203`) | `{resource, scope}`; `resolveAuthorization` |
 | Compaction | in `tend` in any phase (`context.py:77`) | the `COMPACT` state |
 | Turn status | text only (`agent.py:327`) | `status` and `reason` |
+| A helper silent on `close` | the parent waits for ever, unseen (`agent.py:346`, `children.py:38`) | 3 sends, then given up and its end handed over (W1, A4) |
+| Ending with unsettled entries | resolver ends given back to the Tool, then ends | handed to the heir or the managing party; otherwise the Agent does not end (C13, C14, B4) |
+| Disabling one Skill | only the whole `skills` feature | `disabled_skills` (E1) |
+| Plan approval | binds names for the turn (`tools.py:242-244`) | only by the Model's `agent__plan`, steps with ranges (E3) |
 
 **Gaps found in the code** (each with its row or step above):
 - Any end that can send may `message`, `stop` or `close` the Agent (`agent.py:98`).
@@ -1544,7 +1760,7 @@ its ends arrive; answers arrive in either order; results shown in call order.
   since `summary_through ≤ archived_through`, compaction stops for good (H39).
 - **[new found]** A refused cancel of a started command is dropped with no leftover (`tools.py:302-304`; H44).
 - **[new found]** `CLOSING` waits for every child with nothing reported (`agent.py:346`, `children.py:38`); a child
-  that never answers `close` keeps the parent alive invisibly (II.5.14; Q1).
+  that never answers `close` keeps the parent alive invisibly (W1, decision A4).
 - **[new found]** A Skill's index entry is never invalidated: a changed or deleted `SKILL.md` keeps its old
   description, and a loaded body has no version (`discovery.py:145-162`; II.5.10).
 - **[new found]** `tend` sends from helpers called inside it in every phase (`agent.py:220-232`): discovery,
@@ -1564,10 +1780,28 @@ its ends arrive; answers arrive in either order; results shown in call order.
 - context: `build_input` order and cuts; `inspect` input equal to the request sent (digest);
 - races of II.5.14; Compact failure (T10); archive `exists` after an `uncertain`;
 - approvals, unknown effects and helpers as I.6 and I.1.4 state; the four checks of `superseded`; `inspected` never
-  claimed by the Agent; bounded state over 200 turns with repeated offers, switches and helpers.
+  claimed by the Agent; bounded state over 200 turns with repeated offers, switches and helpers;
+- [28 December] W1 with a helper that never answers (T12): exactly 3 sends at the stated waits (a fake clock), then
+  `GIVEN_UP`, leftover with `ep`, `give_back` returned; a `close` answer before the last answer inherited; the Worker
+  lost before and after each W commit; no repeat sent twice from one deadline;
+- B4 (T13, T14): heir gone → `handover` to the admin end, else the creator, else nothing and no `ENDED`; the last
+  answer and a `handover` sent, their resolver ends transferred, their `records` entries written and their entries
+  `given` in one commit (invariant 23), with the Worker lost before and after it; the heir's channel closed before that
+  commit → the managing party in the same commit, no entry `given` to the gone heir; a resolver end
+  is never given back to its Tool; a refused `resolver` keeps the binding, is asked again on W2's schedule, and
+  `resolve` is served for it in CLOSING;
+- B3, B5: a `once` task's answer never precedes the settlement or hand-over of its effects; `close` and `Stop` during
+  a `task` put the resolvers in the `task`'s answer only;
+- E1 (T16): `disabled_skills` from the next inference, never for one already sent; `skill_disabled`; a body unloaded;
+  a Skill found later under a disabled name stays out;
+- E3 (T15): `agent__plan` checks (`bad_plan` per reason, `plan_pending`), one `ask {kind: plan}`, approval only on
+  `choice == "approve"`, calls compared before every send, no plan asked for a large input, a plan answer after the
+  turn dropped;
+- E4: `reserved_name` for an offered `agent__x` or `skill__load`, and for a listing with `prefix: "agent"`.
 
 **Protocol conformance tests** (from Part I alone, outside the Agent): every operation's answers and refusals; rights
-and `unbound`; repeats and `release`; `steer` never lost; `stop`, `close` and `Stop` with `ended` and `leftovers`; the
+and `unbound`; repeats and `release`; `steer` never lost; `stop`, `close` and `Stop` with `ended` and `leftovers`; a
+silent helper given up and its end received as `ep`; `handover` to the managing party; the
 session-target mapping; a Tool and an MCP server written from their Part I offered and used with no Agent change; I.10
 runs without Registry, Provider or Session.
 
@@ -1581,8 +1815,9 @@ relay); `same` refused for a binding with a scope or credential.
 Checked against SDK `docs/spec/sdk.md` §4: handlers use only `ctx.state`, `ctx.via`, `ctx.owns`, `ctx.view` and
 `ctx.defer` (H4, H16, each with its condition); state functions use `send`, `duplicate`, `transfer`, `close`, `commit`,
 `enter`, `terminate`; several commits per activation are §4.2's; resting is §4.3's empty commit; dictionaries keyed by
-`Endpoint` and `int` and sets are §4.6 types. Nothing waits on time, so `RetryLater` is not needed; the Agent takes no
-external inputs, so `@on_input` is not used. The new notices (`admin_end`, `stale`, `ended`) are `entelia_std` message
+`Endpoint` and `int` and sets are §4.6 types. The two time policies (W, II.5.1a) use the SDK's existing `RetryLater`
+with deadlines in committed state; nothing else waits on time. The Agent takes no external inputs, so `@on_input` is
+not used. The new notices (`admin_end`, `stale`, `ended`) are `entelia_std` message
 types. **No SDK change is needed.**
 
 ## II.12 One Agent, five configurations
@@ -1601,31 +1836,14 @@ The same `std.agent`, with no code of its own per case; only bindings, features 
 
 ## Open questions
 
-Settled on 26 and 27 December and now contract text: see `open-questions.md` and the decisions cited in Part I.
+Settled on 26, 27 and 28 December and now contract text: see `open-questions.md` and the decisions cited in Part I
+(28 December: A4 in I.8.2 and W1; B3 in I.4.1 `task`; B4 in I.8.2, C13, C14; B5 in I.8.2; E1 in I.1.2; E2 in I.8.4;
+E3 in I.6.2 and II.5.15; E4 in I.1.4 and I.3.2).
 
-Raised by this rewrite, not settled here:
-1. **A helper that never answers `close`.** This design waits for ever (holding no Worker, shown in `inspect`). Or may
-   the parent give the helper's end back and end, reporting the helper in `leftovers` (its resolvers then lost to the
-   parent; the Tools' ledgers keep the entries)?
-2. **Disabling one Skill.** This design excludes Skills only by the `skills` feature. Is a per-Skill list in the
-   settings wanted (a new `configure` field)?
-3. **The `once` task's answer.** It comes only when every effect is settled or handed over (as [now]). Or the text at
-   the turn's end and the resolvers later by `unresolved`?
-4. **When the logical Sandbox is made.** This design makes it when `sandbox` is first effective, so that its published
-   tools can be shown; the runtime still starts at the first command. Acceptable, or only at the Model's first command
-   call (which needs the tool list before the Sandbox exists)?
-5. **Names introduced (owner to confirm):** `inspect` part `input` and its fields, `skills` and `helpers` in
-   `inspect`, the Model tools `agent__task`, `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`,
-   `agent__stop`, `agent__close`, the limits `Skills listed`, `Skills loaded` and `ends to the Agent`.
-6. **When a plan approval is asked.** Nothing in Part I says who proposes a plan (the Model through a tool, the owner,
-   a request too large for one question). This design never sends `ask {kind: plan}`; `approvals` can hold plan steps
-   (`range` set) and ACT uses one that covers a work, but none arises, so a request too large for one question is
-   `refused(not_approved: too_long)`. Which trigger is wanted?
-7. **The heir goes away before taking the rest.** After a last answer with `more: true`, this design waits in
-   `CLOSING` (C13) for `unresolved`, holding no Worker. If the heir's channel closes first, it gives every resolver end
-   it still holds back to its Tool (the Tools' ledgers keep the entries) and ends. Acceptable, or should the rest go
-   elsewhere (the owner end, an `ended` notice)?
-8. **`close` or `Stop` while a `task` runs.** Both the `task` and the `close` are answered last, in one commit, but
-   resolver ends can go only once. This design gives them with the `task`'s answer (its contract says it carries
-   resolvers for every unknown effect); the `close` answer and `ended` name the same `unknown` without resolvers, and
-   `heir` is the `task`'s end. Or should the `close` (the owner) get them?
+Raised by applying them, not settled here:
+1. **New names to confirm:** the Model tool `agent__plan` and its fields, the notice `handover`, the refusal
+   `reserved_name`, the Model results `skill_disabled`, `plan_pending`, `bad_plan`, the `configure` field
+   `disabled_skills`, and `leftovers[].ep`.
+2. **The policy numbers:** a helper's `close` sent 3 times with waits of 60 s, 300 s and 900 s; a refused `resolver`
+   asked again after 60 s, doubling to at most 1 h, with no count limit. Acceptable as fixed values, or creation limits
+   with ceilings?

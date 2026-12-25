@@ -1,11 +1,11 @@
 # Workspace (`std.workspace`)
 
 **Status: first design, for approval before any code changes.** Builds on the shared contract
-([`README.md`](README.md)). **[now]** is `entelia-sel` `2534320`, with a file and line; **[new]** is proposed. How a
+([`README.md`](README.md)). **[now]** is `entelia-sel` `2534320` (its file and line references are in Part II §9); **[new]** is proposed. How a
 Sandbox or any other direct-access executor uses a Workspace is in [`attachment.md`](attachment.md); nothing here
 names a Sandbox.
 
-Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/` is `std/src/entelia_std/`.
+Paths in references (Part II): `ws/` is `packages/workspace/src/entelia_workspace/`, `std/` is `std/src/entelia_std/`.
 
 ---
 
@@ -29,32 +29,31 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 ## 2. Endpoint
 
 - **A scoped end is obtained** from whoever created the Workspace (its initial scopes are set by the creator, never by
-  a requester [now, `INIT`, `ws/__init__.py:45`]; with a provider, the requester's handover end is the first scoped
+  a requester [now]; with a provider, the requester's handover end is the first scoped
   end); from a holder of a scoped end, by `narrow` or `derive` (§4) and then transfer; or by transfer of a scoped end,
   whose scope moves with it.
-- **Lending** (README §6): `narrow` and `derive` lend the new end together with their `ok` [now,
-  `ws/__init__.py:80-82`]; the answer's `ep` names it. Only `narrow`, `derive` and `resolver` answers carry an end;
+- **Lending** (README §6): `narrow` and `derive` lend the new end together with their `ok` [now]; the answer's `ep` names it. Only `narrow`, `derive` and `resolver` answers carry an end;
   `attach` carries none.
 - **Passing on:** whoever holds a scoped end may transfer it; the receiver gets exactly that scope. To keep one's
   own access, `derive` first.
 - **Duplicating:** a duplicate made by anyone but the Workspace (a Registry `lookup`, a provider grant) carries no
   scope (§3).
 - **Giving back** (README §6): the holder transfers the end back over itself; the Workspace closes the channel and
-  the scope ends [now, `std/keyed.py:268-281`, `ws/__init__.py:84-86`]. Settled results of that end go with it; an
+  the scope ends [now]. Settled results of that end go with it; an
   unsettled one stays (README §5).
 - **The management end [new]** is the creator's, named at creation; it is never lent, and `narrow`/`derive` never
   make it. [now: no management end.]
 
 ## 3. Authority
 
-- **Scoped ends** `{prefix, mode}`, `mode` is `r` or `rw` [now, `ws/__init__.py:22-25`], for using the files.
+- **Scoped ends** `{prefix, mode}`, `mode` is `r` or `rw` [now], for using the files.
 - **The management end [new]** for what affects every holder (§4, *Management*); it reads and writes no file. A
   duplicate or transfer of a scoped end never carries it.
-- **Authority is the end the call came through** [now, `ws/__init__.py:88-91`]. Nothing in the request grants anything.
+- **Authority is the end the call came through** [now]. Nothing in the request grants anything.
   A path outside the end's `prefix` is refused `out_of_scope`; so is every hidden path (§9).
 - **What a duplicate carries: nothing.** The Workspace did not make that end, so it has no scope, and every operation
-  through it is `refused(no_scope)` [now, `ws/__init__.py:89-91`; Formal "fail-closed"].
-- **Narrower ends are made only by the Workspace** [now, `ws/__init__.py:69-82`]: `narrow {prefix, mode?}` gives a new
+  through it is `refused(no_scope)` [now; Formal "fail-closed"].
+- **Narrower ends are made only by the Workspace** [now]: `narrow {prefix, mode?}` gives a new
   end with `prefix` within the caller's and `mode` no wider; `derive {}` gives a new end with exactly the caller's
   scope.
 - **A resolver end** (README §5) may only `check_effect` and `record_resolution` for the calls it names.
@@ -66,8 +65,8 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 
 | Type | Definition |
 |---|---|
-| `Path` | text, absolute, normalized (`/a/b`, no `..`, no NUL); `/` is the resource's root [now, `std/scope.py:11-15`] |
-| `Version` | opaque text; a different one means the file may have changed; compared only for equality [now, `ws/backend.py:18-20`] |
+| `Path` | text, absolute, normalized (`/a/b`, no `..`, no NUL); `/` is the resource's root [now] |
+| `Version` | opaque text; a different one means the file may have changed; compared only for equality [now] |
 | `Mode` | `"r"` or `"rw"` |
 | `Cursor` | opaque text given as `next` by a cut list, passed back as `cursor`; valid only with the same request fields (README §7) [new] |
 | `Edit` | `{old: str, new: str}` [new] |
@@ -77,26 +76,27 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 | Operation | Request | `ok` answer |
 |---|---|---|
 | `describe` [new] | `{}` | `{scope: {prefix, mode}, effects, ops, abilities, limits, offer}` |
-| `stat` | `{path}` | `{kind: "file" \| "dir", size?: int, version?}` [now, `ws/__init__.py:119-121`] |
-| `read` | `{path, encoding?: "base64", offset?: int, length?: int}`; [new] or `{path, line: int ≥ 1, lines: int ≥ 1}` | `{text \| data, version?, size?, next?}` [now, `:137-179`]; by lines `{text, version, next_line: int \| null}` |
+| `stat` | `{path}` | `{kind: "file" \| "dir", size?: int, version?}` [now] |
+| `read` | `{path, encoding?: "base64", offset?: int, length?: int}`; [new] or `{path, line: int ≥ 1, lines: int ≥ 1}` | `{text \| data, version?, size?, next?}` [now]; by lines `{text, version, next_line: int \| null}` |
 | `list` | `{path, limit?, cursor?}` | `{names: [str], next?}` |
 | `glob` [new] | `{pattern: str, path?, limit?, cursor?}` | `{paths: [Path], next?}` |
 | `search` [new] | `{query: str, path?, glob?: str, regex?: bool, case?: bool, limit?, cursor?}` | `{matches: [{path, line: int, text: str}], next?, skipped: [{path, why}]}` |
 | `write` | `{path, text \| (data, encoding: "base64"), exclusive?: bool, expected_version?: Version \| null}` | `{version?}` |
-| `delete` | `{path, expected_version?}` | `{deleted: bool}` [now, `:126-127`] |
+| `delete` | `{path, expected_version?}` | `{deleted: bool}` [now] |
 | `mkdir` [new, optional] | `{path}` | `{created: bool}` |
 | `move` [new, optional] | `{from, to, expected_version?, replace?: bool}` | `{version?}` |
 | `edit` [new, optional] | `{path, expected_version: Version, edits: [Edit]}` | `{version: Version}` |
-| `narrow` | `{prefix, mode?}` | `{ep}` [now, `:69-82`] |
+| `narrow` | `{prefix, mode?}` | `{ep}` [now] |
 | `derive` | `{}` | `{ep}` |
-| `attach` | `{prefix?, mode, connection: "copy" \| "direct", kinds: [str]}` [new] | `{attachment}`, defined in [`attachment.md`](attachment.md) §4.1 [now: no arguments; `{driver, resource, prefix, mode}`, `:93-94`] |
-| `write_part`, `write_end`, `write_status`, `write_cancel` | [now, `ws/parts.py`; `docs/spec/programs.md` §10.1], unchanged | as there |
-| `check_effect`, `record_resolution`, `resolver` | [now, `std/tool.py:224-285`; [`tool.md`](tool.md) §4.2] | as there |
+| `attach` | `{prefix?, mode, connection: "copy" \| "direct", kinds: [str]}` [new] | `{attachment}`, defined in [`attachment.md`](attachment.md) §4.1 [now: no arguments; `{driver, resource, prefix, mode}`] |
+| `write_part`, `write_end`, `write_status`, `write_cancel` | [now, `docs/spec/programs.md` §10.1], unchanged | as there |
+| `check_effect`, `record_resolution`, `resolver` | [now, [`tool.md`](tool.md) §4.2] | as there |
 | `reconcile`, `unsettled` [new] | [`tool.md`](tool.md) §4.2 | as there |
 | `holders` [new, management] | `{limit?, cursor?}` | `{scopes: [{prefix, mode, count}], next?}` (no ends shown) |
-| `uploads` [new, management] | `{limit?, cursor?}` | `{uploads: [{id, prefix, bytes, age_s}], next?}` |
+| `uploads` [new, management] | `{limit?, cursor?}` | `{uploads: [{id, prefix: Path \| null, bytes, age_s}], next?}` |
 | `cancel_upload` [new, management] | `{id}` | `{cancelled: bool}` |
 | `close` [new, management] | `{}` | `{unknown, resolvers, more?}` (README §5 shape) |
+| `unsettled`, `resolver` [new, management, only after a `close` answered with `more`] | as [`tool.md`](tool.md) §4.2 | as there, over the rest of every end's unsettled calls (§8) |
 
 **Notes per operation:**
 
@@ -111,17 +111,17 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
   `attachment: {kinds: [str], connections: ["copy" | "direct"]}`. `limits`: `read_bytes`, `list_page`, `glob_limit`,
   `search_limit`, `search_bytes`, fixed at creation, so every Worker answers one request alike [new; F1].
 - `read`: the whole file, or the byte range `offset`, `length`; `next` is where the next part starts. Text cut between
-  characters starts the next part at that character [now, `:172-178`]. By lines, `next_line` is null at the end of
+  characters starts the next part at that character [now]. By lines, `next_line` is null at the end of
   the file. Lines and bytes are not mixed in one request. Bytes, size and version come from one open file or one
-  storage answer [now, `:154-156`].
+  storage answer [now].
 - `list`: at most `limit` (default and maximum `list_page`) names in name order, `next` iff more follow [new; now
-  `{names}` or `too_large`, `:113-118`]. Hidden paths are never named [now, `:115`].
+  `{names}` or `too_large`]. Hidden paths are never named [now].
 - `glob`: `pattern` is relative to `path` (default: the scope's prefix), with `*`, `**`, `?` and `[...]`; it never
   leaves the scope; results in path order.
 - `search`: text files below `path`; `next` when `limit` matches or `search_bytes` were read; `skipped` names files not
   searched (`too_large`, `not_text`) in this page; the next page goes on after both. Only where `abilities.search`.
-- `write`: replaces the whole file atomically; parent directories are made [now, `:128-134`]. `exclusive: true`
-  creates only where nothing is; the same content again is `ok` [now, `:131-132`]. `expected_version` [new]: write
+- `write`: replaces the whole file atomically; parent directories are made [now]. `exclusive: true`
+  creates only where nothing is; the same content again is `ok` [now]. `expected_version` [new]: write
   only if the file is at that version; `null` means "only if absent" (a conditional change, §6.3). The answer carries
   the new `version` where the backend gives it [new].
 - `delete`: a file, never a directory; `deleted: false` when nothing was there. `expected_version` as for `write`.
@@ -131,7 +131,13 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 - `edit`: every `old` must match the file **as it was at `expected_version`** exactly once, with no two matches
   overlapping; the replacements are applied together to that original. No fuzzy matching, no whitespace folding.
 - `narrow`, `derive`: no storage call. `attach`: no storage call; `prefix` defaults to the end's.
-- `close`: the normal ending (§8).
+- `close`: the normal ending (§8). One answer only; with `more: true` the rest is taken through the management end's
+  `unsettled` and `resolver` before the Workspace ends.
+- `uploads` [new] (decision F of 28 December): `prefix` is the scope the upload was staged under, or `null` when no
+  scope the Workspace still holds stages there (its holders gave their ends back; staging directories are named by a
+  digest of the prefix, which cannot be turned back into it). `id` is an **identifier for management, never
+  authority**: it names a staged upload to `cancel_upload` through the management end and grants nothing anywhere
+  else; no operation of a scoped end takes an `id`, and knowing one reaches no file.
 
 ### 4.3 Abilities by backend
 
@@ -140,27 +146,28 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 | `versions` | yes | yes (ETag) | as declared |
 | `versions_return` | yes: inode, times and size can recur | yes: the same bytes give the same ETag | as declared |
 | fences | none (§6.3) | none (§6.3) | only those declared and tested |
-| ranged reads | yes | yes | optional [now, `ws/backend.py:49-52`] |
+| ranged reads | yes | yes | optional [now] |
 | `conditional`, `proof` | [new] yes; `proof` only where the filesystem has extended attributes | [new] yes | as declared |
 | conditional delete | [new] yes | [new] only where the store honours `If-Match` on DELETE; else `unsupported` | as declared |
 | conditional changes cover | [new] Workspace Workers and `copy` attachment holders; not outside programs or `direct` commands | [new] every writer that uses conditions | as declared |
 | `mkdir` | [new] yes | no | as declared |
 | `move` | [new] `atomic` within one filesystem | `none` | as declared |
-| `parts` | yes | yes (one PUT, at most 5 GiB) [now, `ws/s3.py:205-222`] | only with `place` [now, `ws/parts.py:143-144`] |
-| links | never followed; a link on the way is `out_of_scope` [now, `ws/storage.py:5-10`] | none | must refuse a physical target outside the scope [now, `ws/backend.py:1-6`] |
+| `parts` | yes | yes (one PUT, at most 5 GiB) [now] | only with `place` [now] |
+| links | never followed; a link on the way is `out_of_scope` [now] | none | must refuse a physical target outside the scope [now] |
 | `search` | [new] yes | [new] only where the deployment's store offers one (declared) | optional |
 
 ## 5. Results
 
 `ok` is the operation's answer of §4.2. **Common refusals** (any operation, nothing done): `unknown_op`, `too_large`
-(request or its answer has no room) [now, `std/keyed.py:157-160`], `released`, `conflict` (same key, other request)
-[now, `std/record.py:102-108`], `no_scope`, `not_permitted` (the end's role lacks the operation) [new],
-`bad_request {field}` [now without the field], `ending` (after `close`) [new].
+(request or its answer has no room) [now], `released`, `conflict` (same key, other request)
+[now], `no_scope`, `not_permitted` (the end's role lacks the operation) [new],
+`bad_request {field}` [now without the field], `ending` (after `close`) [new]. `unsettled` and `resolver` through the
+management end before a `close` answer with `more`: `not_permitted` [new].
 
 | Operation | Its own refusals (nothing changed) |
 |---|---|
 | `stat` | `out_of_scope`, `not_found`, `unavailable` |
-| `read` | `out_of_scope`, `not_found`, `too_large` (with the size: read in parts) [now], `unavailable`; [new] `not_text` where today a non-UTF-8 file answers `not_found` [now, `ws/__init__.py:175-176`] |
+| `read` | `out_of_scope`, `not_found`, `too_large` (with the size: read in parts) [now], `unavailable`; [new] `not_text` where today a non-UTF-8 file answers `not_found` [now] |
 | `list`, `glob`, `search` | `out_of_scope`, `unavailable`; `glob`, `search`: `bad_request` (pattern); `search`: `unsupported` |
 | `write`, `delete` | `read_only`, `out_of_scope`, `exists` (exclusive write, other content), [new] `version_conflict {version}` (the current version, or null if absent), `unsupported`, `unavailable` (only when nothing was sent or the storage said it did nothing) |
 | `mkdir` | `read_only`, `out_of_scope`, `not_a_directory` (a file is in the way), `unsupported` |
@@ -168,7 +175,7 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 | `edit` | `no_match {index}`, `ambiguous {index, count}`, `overlap {a, b}`, `version_conflict {version}`, `not_found`, `not_text`, `too_large`, `read_only`, `out_of_scope`, `unsupported` |
 | `narrow` | `beyond_scope` (prefix outside the caller's, or `rw` from an `r` end) |
 | `attach` | [`attachment.md`](attachment.md) §5 |
-| parts | `wrong_order`, `missing_part`, `beyond_size`, `part_conflict` [new; now `conflict`, `ws/parts.py:185`], `wrong_sha256`, `exists`, `ended`, `too_large`, `too_many_uploads`, `quota`, `not_a_file`, `not_supported` [now, `ws/parts.py:137-207`] |
+| parts | `wrong_order`, `missing_part`, `beyond_size`, `part_conflict` [new; now `conflict`], `wrong_sha256`, `exists`, `ended`, `too_large`, `too_many_uploads`, `quota`, `not_a_file`, `not_supported` [now] |
 
 **`uncertain {call_id}`** [new]: a change was sent and the storage gave no usable answer; or, only in a
 `nonrepeatable` Workspace, any operation, reads included, was cut off by a lost Worker. Never for `narrow`, `derive`,
@@ -196,10 +203,10 @@ storage operation (README §4).
 
 **Decided 27 December: by the backend's real guarantees.** One class for the whole executor (Formal
 `Tool.effectClass`), fixed at creation, named in `describe.effects` with the per-operation repeat safety of §6.2; that
-list never changes the class. The creator chooses the class that the backend's **verified** statements (Part II §6)
+list never changes the class. The creator chooses the class that the backend's **verified** statements
 and the sharing of paths allow, and nothing weaker:
 
-- `idempotent` [now, `ws/__init__.py:41`]: only for a Workspace whose creator states that no two writers share a path
+- `idempotent` [now]: only for a Workspace whose creator states that no two writers share a path
   (one writer, or exclusive writes only), because a Worker's re-run of a plain write can overwrite another writer's
   later change. It offers no conditional change (`unsupported`).
 - `deduplicated`: only on a backend whose own tests show that it honours the call's `call_id` as a key for plain
@@ -274,7 +281,7 @@ proof tag is the only such evidence.
 
 `check_effect`, `record_resolution`, `resolver` [now], `reconcile`, `unsettled` [new] as [`tool.md`](tool.md) §4.2.
 Reads are `effect_free`: a recovered read is closed with basis `no_effect`. **Before any conditional change is
-offered,** each backend's statements are verified by its own tests (Part II §6).
+offered,** each backend's statements are verified by its own tests.
 
 ## 7. Concurrency
 
@@ -282,7 +289,7 @@ offered,** each backend's statements are verified by its own tests (Part II §6)
   order.
 - **Repeat:** the same key and request gets the recorded answer; the same key with another request is
   `refused(conflict)`.
-- **Atomic whole-file replace:** a reader sees the old file or the new one, never a mix [now, `ws/backend.py:9-12`].
+- **Atomic whole-file replace:** a reader sees the old file or the new one, never a mix [now].
 - **Per file, not across files:** an acknowledged change is seen by every later operation on that file, through any
   end or attachment (Formal's minimum `H_W`). No order across files or across callers is promised.
 - **Plain `write` is last-writer-wins** [now, `docs/spec/programs.md` §10.0], also against attachment holders. A
@@ -298,38 +305,51 @@ offered,** each backend's statements are verified by its own tests (Part II §6)
   management end and `limits`; none changes afterwards.
 - **Use:** the Workspace holds no Worker while idle and may live as long as the system.
 - **Ending** [now: never ends]. [new] `close {}` through the management end: new calls are refused `ending`, except
-  that until the `close` answer a repeat of a recorded key still gets its recorded answer and the settlement
-  operations (`check_effect`, `record_resolution`, `resolver`, `reconcile`, `unsettled`) are still served; calls
-  already accepted are answered. After the `close` answer every call is refused `ending`, a repeat still gets its
-  recorded answer. The resolvers of unsettled entries are transferred to the management end's holder
-  in the `close` answer (README §5, item 5); then every end is given back and the executor terminates. Files are
-  untouched.
+  that until the hand-over is complete (below) a repeat of a recorded key still gets its recorded answer and the
+  settlement operations (`check_effect`, `record_resolution`, `resolver`, `reconcile`, `unsettled`) through scoped
+  and resolver ends are still served; calls already accepted are answered. The resolvers of unsettled entries are transferred to the management end's holder
+  in the `close` answer (README §5, item 5). Files are untouched.
+- **Many unsettled entries** [new] (decision B2 of 28 December). `close` has **one** answer. If the unsettled entries
+  do not all fit in it (at most 64 `unknown` entries and the answer's room), the answer carries the oldest that fit,
+  with their resolvers, and `more: true`; the rest stays with the Workspace, which **does not end until the rest is
+  handed over**. The management end's holder takes it with the existing operations: `unsettled {limit?, cursor?}`
+  lists the remaining calls of every end not yet handed over, oldest first, and `resolver {calls, rights}` (at most
+  64 `calls` from that listing, of any ends) transfers one resolver for them to the holder. Meanwhile the original
+  callers may still settle their own entries through their scoped and resolver ends; a call settled either way leaves
+  the rest. When every unsettled entry has been settled or handed over to the management end's holder, the Workspace
+  ends as below. If the management end's channel closes before that, the rest can no longer be handed over: the
+  Workspace stays, holding no Worker, the entries still listed and settleable by their callers or the operator
+  (`tool.md` §3), and ends only when none is left unhanded. No multi-answer `close`.
+- **After the hand-over:** every call is refused `ending`, a repeat still gets its recorded answer; every end is given
+  back and the executor terminates.
 - **Ending words** (README §6): only `close`; no `stop`, `Stop` or `dispose`. A `Stop` or other notice sent to a
   Workspace is ignored.
 - **A restore leaves the storage ahead:** restoring the Engine takes back commits, not files [now, programs.md §10.0].
 
 ## 9. Limits
 
-- **Answer size:** one answer holds at most the content bound (about 1 MB) [now, `ws/__init__.py:144`].
+- **Answer size:** one answer holds at most the content bound (about 1 MB) [now].
 - **Cut lists** [new]: `list`, `glob` and `search` page as README §7; a cursor is stable only in that the next page
   starts after the last name shown.
-- **Parts:** 256 MiB per file, twice that staged per scope, 16 uploads under way, 32 answers kept [now,
-  `ws/parts.py:43-62`]; an upload with no new part for 24 h is abandoned and removed at the Workspace's next
-  activation after that [new; now by a background thread, Part II §9].
+- **Parts:** 256 MiB per file, twice that staged per scope, 16 uploads under way, 32 answers kept [now]; an upload with no new part for 24 h is abandoned and removed at the Workspace's next
+  activation after that [new; now by a background thread].
 - **Waiting calls:** at most 32 accepted and unanswered at once; past that, or past the state bound, a request is left
-  unread until there is room, never lost [now, `std/keyed.py:161-163`]. At 64 unsettled effects of one end, new
-  effects through that end are refused `unresolved_effects` [now, `std/tool.py:202`].
+  unread until there is room, never lost [now]. At 64 unsettled effects of one end, new
+  effects through that end are refused `unresolved_effects` [now].
 - **Hidden paths:** the resource's identity entry `/.entelia-resource` and the staging place `/.entelia/uploads`
-  are no caller's path, whatever the scope [now, `ws/targets.py:50-56`].
+  are no caller's path, whatever the scope [now].
 - **Lifetime and clean-up:** files stay until someone deletes them; a scope goes when its channel is closed; a
   recorded answer when its key is released or its end given back; staged parts untouched for 24 h are removed (as
   above). An
   unsettled entry, an upload being written and a call in flight are never dropped.
 - **Trust boundary (README §7):** the scope check is the Workspace Worker's own code (Formal `H_scope`): its storage
   configuration reaches the whole resource. The limit between scopes is a **trusted-Worker limit**, not isolation;
-  the backend only refuses a physical target outside the prefix it is given [now, `ws/backend.py:1-6`], and the
-  filesystem writers' lock is advisory [now, `ws/storage.py:18-22`] (allowed, C4 of 27 December, named apart from
-  physical isolation).
+  the backend only refuses a physical target outside the prefix it is given [now], and the
+  filesystem writers' lock is advisory [now] (allowed, C4 of 27 December, named apart from
+  physical isolation). An attachment's credential reference [new] (decision D4 of 28 December) names no holder: the
+  credential service checks its seal, resource, scope, expiry and that the redeeming Worker is in the deployment's
+  trusted Worker set, within a trust zone the deployment states ([`attachment.md`](attachment.md) §4.2); it is never
+  described as holder-only isolation.
 
 ## 10. Examples (no Agent)
 
@@ -344,8 +364,6 @@ self.call(ctx, s.files, {"op": "edit", "path": "/users/a/notes.md", "expected_ve
                          "edits": [{"old": "status: draft", "new": "status: final"}]}, "edit")
 # ok {version} -> done;  refused(version_conflict) -> read again;  uncertain -> check_effect, or settle
 ```
-
-`examples/compositions/analyst.py` is a full executor that uses a Workspace end and nothing else of SEL.
 
 ---
 
@@ -379,6 +397,7 @@ SEL's effect ledger (README §4) for every operation that is not local.
 | R7 | `call` repeating a recorded key (same or other request) | any |
 | R8 | `call` that cannot be taken now: state full, the same `(end, key)` already waiting, or an earlier key of the same end still unread | any |
 | R9 | `call` after `close` was accepted | any |
+| R9a | `call unsettled \| resolver` after a `close` answered with `more` [new, B2] | manage |
 | R10 | `release {below}` | any |
 | R11 | `release` malformed | any |
 | R12 | `reply` (the Workspace asks nothing, so every reply is uncorrelated) | any |
@@ -392,7 +411,7 @@ SEL's effect ledger (README §4) for every operation that is not local.
 |---|---|---|
 | S1 | `reply {key, req, out}` | the caller's end |
 | S2 | a new scoped end (other side of a duplicate), with the `narrow`/`derive` reply | the caller's end |
-| S3 | a new resolver end, with the `resolver` reply; at `close`, resolver ends with the `close` reply | the caller's end; manage |
+| S3 | a new resolver end, with the `resolver` reply; at `close`, resolver ends with the `close` reply; [new] in `HANDING`, a hand-over resolver with the reply to `resolver` through manage | the caller's end; manage |
 | S4 | a settled resolver end given back (transfer over itself) | that resolver end |
 | S5 | close of a returned channel | — |
 | S6 | at the end, every remaining end given back | itself |
@@ -414,14 +433,14 @@ a handler (§4).
 | `limits` [new] | `Limits`, creator's | Part I §4.2 `describe.limits` | — | creation | never changes (F1) | — |
 | `attach_excluded` [new] | list[str], `["**/.entelia"]` | paths no attachment gives | — | creation | contains the default; never shrinks | 16 × 256 B |
 | `manage` [new] | Endpoint \| null, creator's | the management end | SF `serve` (cleared when its channel closes) | creation / when closed | never in `scopes` | — |
-| `phase` [new] | `SERVING \| CLOSING \| ENDED`, `SERVING` | the control state | `ctx.enter` in SF | — | only advances | — |
+| `phase` [new] | `SERVING \| CLOSING \| HANDING \| ENDED`, `SERVING` | the control state (`HANDING`: the `close` was answered with `more`, the rest not yet handed over; B2 of 28 December) | `ctx.enter` in SF | — | only advances | — |
 | `closer` [new] | `Job \| null`, null | the accepted `close` call, answered at the end | SF `serve` (set), SF `closing` (answered) | at `close` | set iff `phase ≠ SERVING` | one job |
 | `scopes` | list[`Scope {end, prefix, mode}`], creator's | who may use which files | SF `serve` (`narrow`, `derive` add; a closed channel removes) | creation, `narrow`/`derive` / channel closed | each `end` at most once [new: stated]; `prefix` a normalized `Path`; `mode ∈ {r, rw}`; an entry only while its channel is open; a narrowed entry within its parent's when made | state bound; ~100 B each |
 | `work` | list[`Job {via, key, req}`], [] | calls accepted, not yet served | H R1 (append), SF (remove when served) | read / served | each `(via, key)` once; with `answers` ≤ 32 | 32 |
 | `answers` | list[`Answer {job, out}`], [] | replies decided by handlers, owed | H R2–R6, R9 (append), SF (sent) | refusal / sent | every entry's `via` is kept (`needs`) | 32 |
 | `record` | list[`Kept {job, st, out, call_id, made, given}`], [] | each served call: `INTENT` (begun, outcome open), `UNCERTAIN` (caller told `uncertain`), `DONE` (answer recorded) | SF (append; settle), H R10 (drop released `DONE`), SF (drop on channel close, on resolution) | served / `DONE` and released, or its channel closed | the answer sent is the answer recorded; `INTENT`/`UNCERTAIN` never dropped by a release or a close; ≤ 64 unsettled per end | state bound |
 | `low` | dict[Endpoint, int], {} | keys the caller will not send again | H R10 | first release / channel closed | only grows per end | one int per end |
-| `resolvers` | dict[Endpoint, `Resolver {of, by, calls, rights}`], {} | live resolver channels | SF (`resolver` adds; settled ones go back; `record_resolution` shrinks `calls`) | `resolver` / all calls settled, or channel closed | `calls` ⊆ unsettled `call_id`s of `of` | 256 |
+| `resolvers` | dict[Endpoint, `Resolver {of, by, calls, rights}`], {} | live resolver channels; `by = manage` marks one handed over to the management end's holder (at `close` or in `HANDING`) | SF (`resolver` adds; settled ones go back; `record_resolution` shrinks `calls`) | `resolver` / all calls settled, or channel closed | `calls` ⊆ unsettled `call_id`s of `of`; [new] a hand-over resolver made in `HANDING` has `of = manage` and `calls` ⊆ unsettled `call_id`s of any end, ≤ 64; an unsettled `call_id` is in at most one resolver with `by = manage` | 256 |
 | `ledger_id`, `ledger_seq` | str "", int 0 | the effect ledger bound and its highest reservation | SF (first effect; each reservation) | first effect | `ledger_seq` only grows | — |
 | `calls`, `links`, `next_key` | {}, {}, 0 | the Workspace's own calls | never | — | always empty / 0 | — |
 | `swept_at` [new] | int, 0 | the Worker clock (s) when abandoned uploads were last swept | SF `serve` guard (f) | first sweep | only grows | — |
@@ -438,17 +457,18 @@ Every handler changes state only; replies, transfers and closes are done by a st
 
 | # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|---|
-| H1 | Part I §4 | `call {key, req}` (R1) | scoped | the end's scope: `prefix`, `mode` | `SERVING`; in `CLOSING` only the settlement operations | call shape; `op` in OPS; size; key ≥ `low`; typed request schema of the op [new]; path normalized, within `prefix`, not hidden [new]; `mode == rw` for a change (`write_status` is a read) [new]; for `move` both paths | `work += job`; or `answers += refused(bad_request {field} \| out_of_scope \| read_only)` | consume | `serve` / `closing` |
-| H2 | Part I §4, management | `call` (R2) | manage | the management role | `SERVING` | as H1 | `work += job` | consume | `serve` |
+| H1 | Part I §4 | `call {key, req}` (R1) | scoped | the end's scope: `prefix`, `mode` | `SERVING`; in `CLOSING` and `HANDING` only the settlement operations | call shape; `op` in OPS; size; key ≥ `low`; typed request schema of the op [new]; path normalized, within `prefix`, not hidden [new]; `mode == rw` for a change (`write_status` is a read) [new]; for `move` both paths | `work += job`; or `answers += refused(bad_request {field} \| out_of_scope \| read_only)` | consume | `serve` / `closing` / `handing` |
+| H2 | Part I §4, management | `call` (R2) | manage | the management role | `SERVING` (not `unsettled`, `resolver`: H3 `not_permitted`) | as H1 | `work += job` | consume | `serve` |
+| H2a | Part I §8 (B2 of 28 December) | `call unsettled \| resolver` (R9a) [new] | manage | the management role, over the rest | `HANDING` | as H1; `resolver`: 1..64 distinct `calls`, each an unsettled `call_id` of some end not already in a resolver with `by = manage`, else `answers += refused(unknown_call)` | `work += job` | consume (or defer by H10 while `resolvers` holds 256, until one is given back) | `handing` |
 | H3 | Part I §3 | `call` (R1, R2) with no role for it | other, or a role lacking the op | none | `SERVING` | — | `answers += refused(no_scope)` (other end) or `refused(not_permitted)` | consume | `serve` |
-| H4 | [`tool.md`](tool.md) §4.2 | `call check_effect \| record_resolution \| resolver \| reconcile \| unsettled` | resolver | its `rights` and `calls` [now, `std/tool.py:149-153`] | `SERVING`, `CLOSING` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `serve` / `closing` |
+| H4 | [`tool.md`](tool.md) §4.2 | `call check_effect \| record_resolution \| resolver \| reconcile \| unsettled` | resolver | its `rights` and `calls` [now, `std/tool.py:149-153`] | `SERVING`, `CLOSING`, `HANDING` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `serve` / `closing` / `handing` |
 | H5 | README §1 | malformed `call` (R3) | any | — | any | — | `strays += 1` | consume | none |
 | H6 | README §1 | `call`, unknown op (R4) | any | — | any | — | `answers += refused(unknown_op)` | consume | the current state's function |
 | H7 | README §7 | `call`, no room for request or answer (R5) | any | — | any | — | `answers += refused(too_large)` | consume | the current state's function |
 | H8 | README §1 | `call`, released key (R6) | any | — | any | — | `answers += refused(released)` | consume | the current state's function |
-| H9 | README §1 | repeated key (R7) | any | as H1 | `SERVING`, `CLOSING` | — | `work += job` (the state function answers from the record or `conflict`) | consume | `serve` / `closing` |
+| H9 | README §1 | repeated key (R7) | any | as H1 | `SERVING`, `CLOSING`, `HANDING` | — | `work += job` (the state function answers from the record or `conflict`) | consume | `serve` / `closing` / `handing` |
 | H10 | README §7 | `call` that cannot be taken now (R8) | any | — | any | — | none | **defer**, until: an answer is sent or a call served (room); the waiting copy is served; the earlier key is read | the current state's function |
-| H11 | Part I §8 | a well-formed `call` after `close` accepted (R9) that is neither a repeat (H9) nor a settlement operation through a scoped end (H1) or a resolver end (H4) | any | — | `CLOSING` | call shape | `answers += refused(ending)` [new] | consume | `closing` |
+| H11 | Part I §8 | a well-formed `call` after `close` accepted (R9) that is neither a repeat (H9) nor a settlement operation through a scoped end (H1) or a resolver end (H4), nor (in `HANDING`) H2a | any | — | `CLOSING`, `HANDING` | call shape | `answers += refused(ending)` [new] | consume | `closing` / `handing` |
 | H11a | Part I §8 | any well-formed `call` after the `close` answer (R9) | any | — | `ENDED` | call shape | a repeat of a recorded key: `answers +=` the recorded answer, or `refused(conflict)` for another request; every other call, settlement included: `answers += refused(ending)` [new] | consume | `ended` |
 | H12 | README §1 | `release {below}` (R10) | any | the end's own keys | any | — | `low[via] = max(below, low)`; drop told `DONE` entries below it | consume; **defer** while a call of that end below `below` is in `work` or `answers`, until it is answered | `serve` |
 | H13 | README §1 | malformed `release` (R11) | any | — | any | — | `strays += 1` | consume | none |
@@ -527,8 +547,8 @@ The control field is `phase`. Each function is one activation's work; `ctx.enter
 | `write_part`, `write_end`, `write_cancel` | backend has `place`, else `not_supported`; `rw`; fields as `ws/parts.py:139-142` | `parts.operate`: `tree` of the upload's staging place; a part: `create` of one immutable part file; the end: read the parts, `place`, write the `ended` answer, delete the parts, drop answers past 32; cancel: `remove` | a part is durable on `ok`; the end publishes the whole file or nothing, and a repeat finds the `ended` answer |
 | `write_status` | as above, `r` allowed | `tree` (and the `ended` answer) | `next` is where the next part starts |
 | `holders` [new] | management | none: from `scopes`, grouped by `(prefix, mode)` in that order, paged after the last pair shown | no end is named |
-| `uploads` [new] | management | `tree` of the staging place | one entry per staged upload: `id` = `<scope dir>/<upload name>`, `bytes` summed, `age_s` of its newest part; `prefix` from the entry of `scopes` whose staging directory it is (Open questions); paged by `id` |
-| `cancel_upload` [new] | management; `id` of the form above, else `bad_request` | `remove` of that upload's staging place | `cancelled` true iff something was staged; no caller's file is touched |
+| `uploads` [new] | management | `tree` of the staging place | one entry per staged upload: `id` = `<scope dir>/<upload name>`, `bytes` summed, `age_s` of its newest part; `prefix` from the entry of `scopes` whose staging directory it is, or `null` when no entry of `scopes` stages there (F of 28 December); paged by `id` |
+| `cancel_upload` [new] | management only (an `id` is an identifier, never authority: through any other end H3 `not_permitted`/`no_scope`); `id` of the form above, else `bad_request` | `remove` of that upload's staging place | `cancelled` true iff something was staged; no caller's file is touched |
 | check, record, resolver, reconcile, unsettled | §5.4 | the effect ledger; `reconcile` also `tag_of` | §5.4 |
 | `narrow`, `derive` | the caller's end still open; `narrow` within scope, else `beyond_scope` | none | `scopes` has the new entry iff the answer is `ok` |
 | `attach` | [`attachment.md`](attachment.md) §5 | none | an attachment for exactly the asked scope; nothing else changes |
@@ -545,21 +565,49 @@ C3–C4); only the rows marked "none" are local.
    settlement calls, H1, H4, H9) or an `INTENT` entry → serve or recover as `serve` (c), (b); (c) otherwise → answer
    `closer`.
 4. **Private state.** As `serve`; then `resolvers`, `closer`.
-5. **Channel operations.** As `serve` (a)–(c); then, for each end with `UNCERTAIN` entries, `duplicate(end)` as a
-   resolver for those `call_id`s, carried in the `close` reply (S3).
+5. **Channel operations.** As `serve` (a)–(c); then, for each end with `UNCERTAIN` entries among the oldest that fit
+   (at most 64 `call_id`s and the reply's room; B2 of 28 December), `duplicate(end)` as a resolver for those
+   `call_id`s (`by = manage`), carried in the `close` reply (S3), with `more: true` iff any `UNCERTAIN` entry was left
+   out.
 6. **Backend operations.** Only those of `serve` (c) for calls accepted before `close`, and the effect ledger for
    settlement (§5.4).
 7. **Commit positions.** As `serve` C0–C4 for remaining calls; then **C6**: the resolvers, the `close` reply and
-   `ctx.enter(ENDED)`. The activation ends with C6 (README §8a); `ended` gives the ends back.
-8. **Next control state.** `ENDED` at C6.
+   `ctx.enter(ENDED)`, or [new] `ctx.enter(HANDING)` when the reply says `more: true`. The activation ends with C6
+   (README §8a); `ended` gives the ends back.
+8. **Next control state.** `ENDED` or `HANDING` at C6.
 9. **Rest or release.** Releases after C6; never rests with `closer` unanswered.
 10. **Recovery.** Before C6: `closing` runs again from committed state (the resolvers are made again; the earlier
-    duplicates were never committed). After C6: `ended`.
+    duplicates were never committed). After C6: `ended` or `handing`.
+
+### 5.2a `handing` (`HANDING`) [new] (decision B2 of 28 December)
+
+1. **Meaning.** Keep the rest of the unsettled entries until each is settled or handed over to the management end's
+   holder; then end.
+2. **Precondition.** `closer` answered at C6 with `more: true`.
+3. **Guards, in priority order.** (a) `answers` not empty → send; (b) `work` not empty (H1, H4 settlement calls, H9
+   repeats, H2a) → serve the oldest; (c) an `UNCERTAIN` entry whose caller is gone and that the operator settled →
+   `DONE` (as `serve` (d)); (d) settled resolvers, returned channels → tidy (as `serve` (e)); (e) **no `UNCERTAIN`
+   entry whose `call_id` is in no resolver with `by = manage`** → `ctx.enter(ENDED)`. None holds → Rest.
+4. **Private state.** `answers`, `work`, `record`, `resolvers`, `phase`.
+5. **Channel operations.** Replies (S1); for H2a `resolver`: `duplicate(manage)` as a resolver with `of = manage`,
+   `by = manage` and the asked `calls`, carried in the reply (S3); settled resolvers given back (S4); returned channels
+   closed (S5).
+6. **Backend operations.** The effect ledger only, as §5.4 (`unsettled` through manage: the ledger's `unsettled`
+   filtered to `call_id`s in no `by = manage` resolver, oldest first, ≤ 64 per page, `next` as README §7).
+7. **Commit positions.** Per call, **C2** as §5.4 (a hand-over `resolver`: the new `resolvers` entry, its end and the
+   reply, one commit); **C5** for (c), (d); **C9**: `ctx.enter(ENDED)` alone, at (e).
+8. **Next control state.** `HANDING`; `ENDED` at C9.
+9. **Rest or release.** Rest while entries remain unhanded and nothing is owed: it holds no Worker and waits for the
+   management holder, a caller's settlement or the operator's decision (adopted at (c)). No `RetryLater` and no time
+   limit: a wait proves nothing about an effect. If `manage`'s channel has closed, H2a can no longer arrive; the
+   Workspace still waits, as Part I §8 says.
+10. **Recovery.** Before a C2: the call is read again and served (a resolver duplicated again; the earlier duplicate
+    was never committed). Before C9: (e) is checked again. After C9: `ended`.
 
 ### 5.3 `ended` (`ENDED`) [new]
 
 1. **Meaning.** Answer what is owed, give every end back, terminate.
-2. **Precondition.** `closer` answered (C6).
+2. **Precondition.** `closer` answered (C6) and, if it said `more: true`, every entry settled or handed over (C9).
 3. **Guards, in order.** (a) `answers` not empty (H11a) → send; (b) an end still held with no call deferred on it
    (H10) → give it back; (c) no end left → terminate.
 4. **Private state.** `answers` (emptied).
@@ -643,7 +691,7 @@ Worker between the backend call and the commit.
 |---|---|---|
 | `scopes` entry | its channel is closed (S5) | — |
 | `record` entry `DONE` | its key is released and it was told, or its channel is closed | its reply is owed |
-| `record` entry `INTENT`/`UNCERTAIN` | resolved (`record_resolution`, operator), then as `DONE` | unsettled: also not at `close` (handed over as a resolver) |
+| `record` entry `INTENT`/`UNCERTAIN` | resolved (`record_resolution`, operator), then as `DONE` | unsettled: also not at `close`; handed over as a resolver in the `close` answer or, past its room, in `HANDING` (B2); the Workspace does not end before |
 | `resolvers` entry | all its calls settled: given back | — |
 | `low` | its channel is closed | — |
 | staged upload parts (storage) | untouched for 24 h, at the next sweep (§5.1 (f)); `write_cancel`, `cancel_upload`; after `write_end` | being written |
@@ -673,9 +721,34 @@ W is a commit of the Workspace, C of a caller.
    C6: two unsettled entries of end E become a resolver, reply `ok {unknown: [...], resolvers: [{ep, calls}]}`,
    `ENDED`. A late `write` through E: H11a `refused(ending)`; `ended`: C8 that reply and every end given back; then
    terminate.
+8a. **Closed with many unsettled entries** [new, B2]. 100 `UNCERTAIN` entries over three ends. C6: the oldest 64,
+   resolvers for their ends, `ok {unknown: [64], resolvers, more: true}`, `HANDING`. Manage: `unsettled {}` → 36
+   calls; `resolver {calls: [36 ids], rights: [check, settle]}` → C2 a hand-over resolver, reply `ok {ep}`. Meanwhile
+   a caller settles one of its own entries through its scoped end (C2). (e) holds: C9 `ENDED`; `ended` gives every
+   end back and terminates. Had manage's channel closed first, the Workspace would rest in `HANDING` until the
+   callers or the operator settled the 36.
 9. **End given back.** C transfers its end over itself. W: `serve` (e): close, drop the scope and its settled entries.
 
 ## 9. [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I):
+- §2: initial scopes `INIT`, `ws/__init__.py:45`; lending `ws/__init__.py:80-82`; giving back `std/keyed.py:268-281`,
+  `ws/__init__.py:84-86`.
+- §3: `ws/__init__.py:22-25`, `ws/__init__.py:88-91`, `ws/__init__.py:89-91`, `ws/__init__.py:69-82`.
+- §4.1: `Path` `std/scope.py:11-15`; `Version` `ws/backend.py:18-20`.
+- §4.2: `stat` `ws/__init__.py:119-121`; `read` `ws/__init__.py:137-179` (parts `:172-178`, one open file `:154-156`);
+  `list` `:113-118`, hidden paths `:115`; `write` `:128-134`, exclusive `:131-132`; `delete` `:126-127`; `narrow`
+  `:69-82`; `attach` today `:93-94`; parts `ws/parts.py`; settlement `std/tool.py:224-285`.
+- §4.3: ranged reads `ws/backend.py:49-52`; parts `ws/s3.py:205-222`, `ws/parts.py:143-144`; links
+  `ws/storage.py:5-10`, `ws/backend.py:1-6`.
+- §5: `too_large` `std/keyed.py:157-160`; `conflict` `std/record.py:102-108`; non-UTF-8 read `ws/__init__.py:175-176`;
+  parts `ws/parts.py:185`, `ws/parts.py:137-207`.
+- §6.1: `idempotent` `ws/__init__.py:41`; the verified backend statements: §6 below.
+- §7: atomic replace `ws/backend.py:9-12`.
+- §9: answer size `ws/__init__.py:144`; parts `ws/parts.py:43-62`, abandoned uploads removed by a background thread
+  today (see the table below); waiting calls `std/keyed.py:161-163`; unsettled bound `std/tool.py:202`; hidden paths
+  `ws/targets.py:50-56`; trust boundary `ws/backend.py:1-6`, `ws/storage.py:18-22`.
+- §10: `examples/compositions/analyst.py` is a full executor that uses a Workspace end and nothing else of SEL.
 
 | # | Today | Proposed |
 |---|---|---|
@@ -692,9 +765,10 @@ W is a commit of the Workspace, C of a caller.
 | 11 | no request proof stored with a file | `tag` where `proof` |
 | 12 | `bad_request`, `no_scope`, `read_only`, `out_of_scope` decided in `invoke`, after a commit | in the handler (H1, H3) |
 | 13 | `conflict` for a part sent twice (`ws/parts.py:185`) | `part_conflict` |
-| 14 | no management end; never ends | `manage`; `CLOSING`, `ENDED` |
+| 14 | no management end; never ends | `manage`; `CLOSING`, `HANDING` (B2), `ENDED` |
 | 15 | limits are Worker configuration (`:144`) | committed `limits` (F1) |
 | 16 | abandoned uploads swept by a background thread of every Worker (`ws/parts.py:236-262`) | a guarded step of `serve` (§5.1 (f)), `swept_at` committed |
+| 17 | staging directories named by a digest of the prefix (`ws/parts.py:68-69`); no listing | `uploads` with `prefix: null` for a scope no longer held; `id` a management identifier, no authority (F) |
 
 **Gaps found in the code:**
 
@@ -726,6 +800,13 @@ W is a commit of the Workspace, C of a caller.
 - `serve` per guard and per class, with the Worker killed after each commit position C0–C4 and between the backend
   call and the commit; `closing` killed before C6 and `ended` before C8; in `CLOSING` a repeat answered from the
   record and settlement through scoped and resolver ends served, in `ENDED` both refused `ending` except a repeat;
+  [new, B2] `close` with more than 64 unsettled entries: one answer with `more: true`, `HANDING`; manage `unsettled`
+  lists only what is not handed over, pages with `next`; a hand-over `resolver` naming a call already handed over or
+  settled is `unknown_call`; `unsettled`/`resolver` through manage before `HANDING` is `not_permitted`; the Workspace
+  never reaches `ENDED` while one entry is unhanded, also after manage's channel closed; `handing` killed before each
+  C2 and before C9;
+- [new, F] `uploads` after the staging scope's end was given back shows `prefix: null`; `cancel_upload` through a
+  scoped end is `not_permitted` and through a duplicate `no_scope`, whatever `id`;
   every row of §5.4 killed before its C2; the sweep killed before C5 and raced with a late part;
 - per operation guard and postcondition; `narrow` beyond scope; scope dropped on close; answers in any order;
 - backend levels (§6): the common contract, each declared ability, each backend's own statements; no `refused` hides
@@ -734,7 +815,7 @@ W is a commit of the Workspace, C of a caller.
 - concurrent writers: a plain write lost and re-sent while another writer changes the path, showing the overwrite
   when `idempotent` and none through conditional changes;
 - lifetime: many scopes made and given back, many keys released, abandoned uploads: the state returns to its rest
-  size; unsettled entries survive `close` only as transferred resolvers.
+  size; unsettled entries survive `close` only as transferred resolvers, in the answer or in `HANDING`.
 
 **Protocol conformance** (from Part I alone, from outside): an executor reads, lists, pages and edits with a scoped
 end; `no_scope` through a duplicate; `beyond_scope`; every answer of §5 provoked; an in-memory Workspace written from
@@ -746,10 +827,9 @@ change; internal state reshaped (`scopes` as a map) with no caller change; used 
 
 ## Open questions
 
-- **`close` with more unsettled entries than one answer holds.** README §5's `more: true` says "the rest stays with
-  the answerer", but after `close` the Workspace ends. Owner to decide: `close` refused (`unresolved_effects`) until
-  the rest fits, or several `close` answers before ending.
-- **`uploads` of a scope nobody holds any more.** Staging directories are named by a hash of the scope's prefix
-  (`ws/parts.py:68-69`), so the prefix of a scope no longer in `scopes` cannot be told. Part I §4.2 gives `prefix`
-  as text. Interim design: `prefix: null` for such an upload. Owner to decide: allow `null` in Part I, or stage under
-  a readable name.
+Settled 28 December and written in above: B2 (`close` has one answer with `more`; the rest is taken through the
+management end's `unsettled` and `resolver` in `HANDING`; no end before the hand-over), D4 (the attachment's credential
+reference names no holder; checked by scope, expiry, resource and the trusted Worker set; trust zone stated; §9), F
+(`uploads.prefix: null` for a scope no longer held; an upload id is no authority).
+
+No open question is left in this file.

@@ -1,8 +1,8 @@
 # Tool: the shared contract for executors with outside effects
 
 **Status: first design, for approval before any code changes.** It builds on [`README.md`](README.md) (the shared
-contract) and follows its §8 and §8a. **[now]** is the code at `entelia-sel` `2534320`, with a `file:line` reference;
-**[new]** is proposed. Formal and the Engine are not changed.
+contract) and follows its §8 and §8a. **[now]** is the code at `entelia-sel` `2534320` (its `file:line` references are in Part II
+§II.9); **[new]** is proposed. Formal and the Engine are not changed.
 
 "Tool" here is not a class. It is any executor whose operations reach something outside Entelia: a file store, a
 model API, an MCP server, a container runtime, a credential store. Part I says what such an executor's answers mean
@@ -40,8 +40,8 @@ still states its own handler rows and state functions in its own specification (
 | **resolver end** | the `ok` of `resolver` (§4.2), asked through a calling end or another resolver; the end comes with that answer | passed on (the right moves) or duplicated (the right is shared; the first decision still wins, §7) |
 
 - **A resolver goes back by itself** once every call it names is settled: the Tool transfers its own end over the
-  resolver channel, and the holder, now holding both ends, closes it [now, `tool.py:287-293`].
-- **A calling end with unsettled calls stays open at the Tool** [now, `tool.py:146-147`]. The caller may still give its
+  resolver channel, and the holder, now holding both ends, closes it [now].
+- **A calling end with unsettled calls stays open at the Tool** [now]. The caller may still give its
   end back; the unsettled calls stay, and only a resolver made earlier or the operator can settle them then.
 - **A caller that ends with unsettled calls it still owns** transfers their resolvers first to the one it answers, or
   to its creator (README §5, question 5).
@@ -49,20 +49,19 @@ still states its own handler rows and state functions in its own specification (
 
 ## 3. Authority
 
-- **A call belongs to the end it was sent through.** Its identity is the end, the key and the request [now,
-  `std/src/entelia_std/effects.py:90-93`]. The right to observe and settle an unknown outcome is held by that end,
+- **A call belongs to the end it was sent through.** Its identity is the end, the key and the request [now]. The right to observe and settle an unknown outcome is held by that end,
   and by the resolvers made from it.
 - **A calling end** carries the right to send calls. Which operations succeed is the executor's own contract (scope,
   principal, policy).
 - **A duplicate of a calling end is another end.** Its own calls are other calls. It cannot observe or settle the
-  calls of the original: they are `unknown_call` through it [now, `effects.py:689-690`]. To share that right, make
+  calls of the original: they are `unknown_call` through it [now]. To share that right, make
   a resolver and pass it on.
 - **A resolver end** carries only `check` and/or `settle` on the calls it names. It never widens: a resolver made
-  through a resolver names a subset of its calls and of its rights [now, `std/src/entelia_std/tool.py:273-278`].
+  through a resolver names a subset of its calls and of its rights [now].
   Through a resolver, any operation other than the settlement operations is `not_permitted`, and any call not named
-  is `unknown_call` [now, `tool.py:258-264`].
+  is `unknown_call` [now].
 - **The operator** can settle an effect in the ledger, outside Entelia. The Tool adopts that decision for a call
-  whose calling end is gone [now, `tool.py:246-255`]. This is not an end and grants nothing inside Entelia.
+  whose calling end is gone [now]. This is not an end and grants nothing inside Entelia.
 
 ## 4. Operations
 
@@ -70,26 +69,25 @@ still states its own handler rows and state functions in its own specification (
 
 **Envelope [now].** `call {key, req}` through a calling end, `req.op` naming the operation; answer
 `reply {key, req, out}` on the same channel, `out` exactly one of `{"ok": result}`, `{"refused": why}`,
-`{"uncertain": null | {"call_id": str}}` (`std/src/entelia_std/protocol.py:184-200`). `key` is an integer, or a
-text of 1 to 128 characters (`protocol.py:172-173`). `release {below}` (a notice, no answer) says which integer keys
+`{"uncertain": null | {"call_id": str}}`. `key` is an integer, or a
+text of 1 to 128 characters. `release {below}` (a notice, no answer) says which integer keys
 the caller will not use again on that end.
 
 ### 4.2 The settlement contract (Tools of class other than `read`)
 
 Served through the calling end that made the call, or through a resolver with the right named. They invoke nothing
-outside except `reconcile`. A `read` Tool refuses them: `unknown_op` or `unknown_call` [now, `tool.py:96-97`,
-`tool.py:225-226`].
+outside except `reconcile`. A `read` Tool refuses them: `unknown_op` or `unknown_call` [now].
 
 | Operation | Request | `ok` result |
 |---|---|---|
 | `check_effect` (observe) | `{op, call_id: str, disposition: "happened" \| "not_happened" \| "superseded", by?: str, evidence?: str (≤ 1024)}`; `by` only, and always, with `superseded` | `{allowed: true, basis: str, fenced: str \| null, at: int, result?: object}` or `{allowed: false, why: str, fenced: str \| null, at: int, resolution?: object}` |
-| `record_resolution` (decide) | `{op, call_id: str, resolution: Resolution}`, at most 16 KiB (`bounds.py:59`) | `{recorded: resolution_id}` |
+| `record_resolution` (decide) | `{op, call_id: str, resolution: Resolution}`, at most 16 KiB | `{recorded: resolution_id}` |
 | `resolver` (delegate) | `{op, calls: [str] (≥ 1, distinct), rights: ["check" \| "settle"] (≥ 1, distinct)}` | `{ep: Ref}` |
 | `reconcile` [new] (let the Tool find out) | `{op, call_id: str}`; offered only where `describe` says `reconcile: true` | `{disposition: "happened" \| "not_happened" \| "unknown"}` |
 | `unsettled` [new] (what is still open) | `{op, limit?: int (1..64, default 64), cursor?: str}` (README §7) | `{calls: [{call_id: str, key, op: str, since: int}], next?: str}`, oldest first |
 
 `Resolution` is `{resolution_id: str, call_id: str, disposition, by: str, under?: any, at: int, evidence?: str (≤ 1024),
-note?: str (≤ 1024), basis: str, retry: "none" | "new_call_allowed"}` (`resolution.py:30-34`); [new] `disposition` may
+note?: str (≤ 1024), basis: str, retry: "none" | "new_call_allowed"}`; [new] `disposition` may
 be `superseded`, with `superseded_by: call_id` and `retry: "none"`. `at` is milliseconds since the epoch.
 
 ### 4.3 What `describe` adds [new]
@@ -131,7 +129,7 @@ Every executor's specification adds its own reasons per operation.
 
 **`check_effect`.**
 - `fenced` [new] names the fence that holds (§6), or `null`. `result` is what the Tool kept of the outside result, cut
-  to 8 KiB, only for `happened` with basis `statement` [now, `effects.py:714-715`, `effects.py:726-729`].
+  to 8 KiB, only for `happened` with basis `statement` [now].
 - `basis` when allowed:
 
 | `basis` | Allows | Means |
@@ -143,8 +141,7 @@ Every executor's specification adds its own reasons per operation.
 | `inspected` [new] | `not_happened`, with `evidence`, **only while fenced** | the caller looked at everything the call could have changed, and its evidence decides the call's contractual effect (the operation's specification says what decides it: not merely that a file looks unchanged, when a write of the same bytes or a later change could hide the call); the fence keeps it so. Without a fence it is never allowed (decision A1 of 27 December) |
 | `superseded` [new] | `superseded` | every condition of "Closings" (§6) holds |
 
-- A passed deadline or a gone process is a fence only: alone it never allows `not_happened` [new]. [now] both do
-  (`effects.py:718-723`): see "Gaps".
+- A passed deadline or a gone process is a fence only: alone it never allows `not_happened` [new]. [now] both do.
 - `why` when not allowed: `already_resolved` (with the `resolution`), `not_uncertain` (the call is not unsettled),
   `contradicted` (the backend says the other disposition), `evidence_required`, `may_still_complete` (not fenced) [now];
   `not_superseding` [new] (`by` is not a call of this end to the same resource and scope, or its result does not show
@@ -155,10 +152,10 @@ Every executor's specification adds its own reasons per operation.
 **`record_resolution`.**
 - Refused: `unknown_call`; `not_permitted` (a resolver without `settle`); `bad_request` (no `resolution_id`, a
   disposition outside the three, or too large); `already_resolved` (another `resolution_id` was recorded first: the
-  first decision is final [now, `effects.py:481-494`, `effects.py:697-699`]); [new] `disallowed: <why>` when
+  first decision is final [now]); [new] `disallowed: <why>` when
   `check_effect` would not allow the same disposition now (not `not_allowed`, which README §6 keeps for a policy).
 - After it: the call itself, asked again under its key, is answered `ok {resolved: "happened"}` or
-  `refused("resolved: not_happened")` [now, `tool.py:242-244`], or [new] `ok {resolved: "superseded", by}`. The call
+  `refused("resolved: not_happened")` [now], or [new] `ok {resolved: "superseded", by}`. The call
   is no longer unsettled, and no longer counts against the bound. The decision is the caller's; the Tool only records
   it. Making `resolution_id` from the caller's own request identity makes every retry the same.
 
@@ -168,15 +165,13 @@ has a resolver covering these calls and rights); `too_many_resolvers` (256 live)
 
 **`reconcile` [new].** On a definite answer the Tool records the resolution itself, with basis `reconciled` and `by`
 the Tool, together with the answer. `unknown` is the answer when the backend cannot be read, never a guess. Refused:
-`unknown_call`, `not_permitted` (needs `settle`), `unsupported` (the backend cannot tell). [now] the hook exists
-(`ToolService.reconcile`, `tool.py:87`) and is used only inside `check_effect` (`effects.py:710-713`). No standard
-executor implements it.
+`unknown_call`, `not_permitted` (needs `settle`), `unsupported` (the backend cannot tell). [now] a reconcile hook exists,
+used only inside `check_effect`; no standard executor implements it.
 
 **`unsettled` [new].** The unsettled calls of this end (through a resolver: the calls it names that are still
 unsettled). `next` is there if and only if the list was cut; send it as `cursor`. A cursor stays valid while the calls
 before it are unsettled; a settled call is simply not listed again. Why: a caller that lost a `call_id` can find it
-again, settle it, and get below the bound. Today such a caller is stuck for good (README §5, reproduced by
-`examples/compositions/word_count.py`).
+again, settle it, and get below the bound. Today such a caller is stuck for good (README §5).
 
 **What the caller does with each answer:**
 
@@ -223,9 +218,8 @@ states in `describe.effects.fences` which it can establish. **A fence must be pe
 object version id). Where a version can come back (a filesystem's inode, size and modification time), the condition
 may hold again later and the first call could still land, so such a Tool does not list `version` in `fences`.
 
-**Closings.** An unsettled call is closed by one of three [new: `superseded`; the other two now, `effects.py:679`]:
-`happened` (nothing may follow), `not_happened` (a new call under a new key is allowed,
-`std/src/entelia_std/resolution.py:14`), or `superseded {by: call_id}` (decision A2 of 27 December), allowed only when
+**Closings.** An unsettled call is closed by one of three [new: `superseded`; the other two now]:
+`happened` (nothing may follow), `not_happened` (a new call under a new key is allowed), or `superseded {by: call_id}` (decision A2 of 27 December), allowed only when
 **all** of these hold:
 - the call is fenced;
 - `by` is a later call **of the same end** (never of another end, nor of a duplicate), to the same resource and scope;
@@ -255,8 +249,7 @@ unknown steps as in step 3.
 ## 7. Concurrency
 
 - **Order:** answers come in any order (README §1).
-- **Repeat [now]** (README §1): the same end, key and request gets the recorded answer, and nothing is done again
-  (`std/src/entelia_std/record.py:102-108`). The same key with another request is `conflict`. [new] A repeat that
+- **Repeat [now]** (README §1): the same end, key and request gets the recorded answer, and nothing is done again. The same key with another request is `conflict`. [new] A repeat that
   arrives while the first call's outcome is not yet recorded waits for it, and gets the one recorded answer then; it
   never gets a reply of its own before that.
 - **`check_effect`:** repeat harmless; its class is `read` in meaning; served as a local operation of the Tool.
@@ -270,22 +263,20 @@ unknown steps as in step 3.
 
 - **Ending words (README §6):** this contract adds none. A Tool is ended by its creator's lifecycle; each executor's
   specification says which of `stop`, `Stop`, `close`, `dispose` it accepts. A notice a Tool does not accept is read
-  and has no effect; it never blocks its channel [new, see Part II "Gaps"].
+  and has no effect; it never blocks its channel [new].
 - **An unsettled call is never forgotten.** Releasing its key does not drop it; the caller giving its end back does
-  not drop it [now, `record.py:90-94`, `record.py:115-118`]. It ends only by a resolution: through the calling end, a
+  not drop it [now]. It ends only by a resolution: through the calling end, a
   resolver, `reconcile` [new], or the operator.
-- **Lifetime and clean-up.** A recorded answer leaves when its key is released or its calling end is given back [now,
-  `record.py:70-81`, `record.py:115-118`]; a resolver goes back once its calls are settled (§2); a settled ledger row
-  is removed by the operator's `prune`, only once no history or backup could execute it again [now,
-  `effects_admin.py:452-495`]. An unsettled call, a call read and not yet answered, and an owed answer never leave by
+- **Lifetime and clean-up.** A recorded answer leaves when its key is released or its calling end is given back [now]; a resolver goes back once its calls are settled (§2); a settled ledger row
+  is removed by the operator's `prune`, only once no history or backup could execute it again [now]. An unsettled call, a call read and not yet answered, and an owed answer never leave by
   clean-up.
 
 ## 9. Limits
 
 - **64 unsettled calls per calling end.** At the bound, every new call through that end that may have an effect is
   `refused(unresolved_effects)`; settlement operations and `unsettled` are still served; other ends are not affected.
-  [now] counted for `nonrepeatable` Tools only (`tool.py:202`); [new] for every class but `read`.
-- **256 live resolvers per Tool** [now, `tool.py:42`].
+  [now] counted for `nonrepeatable` Tools only; [new] for every class but `read`.
+- **256 live resolvers per Tool** [now].
 - **Sizes:** a `Resolution` at most 16 KiB; `evidence` and `note` at most 1024 characters; a kept `result` cut to
   8 KiB; `unsettled` at most 64 per answer.
 - **A Tool that cannot record safely does not answer.** If its record of outside calls is unusable, calls wait unread
@@ -571,6 +562,22 @@ refusal of late requests makes `deadline` real.
    reads it, `strays += 1`, and the channel closes once nothing else names it.
 
 ## II.9 [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I; `entelia_std` files are in
+`std/src/entelia_std/`):
+- §2: `tool.py:287-293`, `tool.py:146-147`.
+- §3: `effects.py:90-93`, `effects.py:689-690`, `tool.py:273-278`, `tool.py:258-264`, `tool.py:246-255`.
+- §4.1: `protocol.py:184-200`, `protocol.py:172-173`.
+- §4.2: `tool.py:96-97`, `tool.py:225-226`, `bounds.py:59`, `resolution.py:30-34`.
+- §5: `effects.py:714-715`, `effects.py:726-729`, `effects.py:718-723` (deadline and gone process allow
+  `not_happened`: see "Gaps"), `effects.py:481-494`, `effects.py:697-699`, `tool.py:242-244`, the reconcile hook
+  `ToolService.reconcile` (`tool.py:87`) used only in `effects.py:710-713`; the stuck caller is reproduced by
+  `examples/compositions/word_count.py`.
+- §6: `effects.py:679`, `resolution.py:14`.
+- §7: `record.py:102-108`.
+- §8: an unaccepted notice blocking its channel: see "Gaps"; `record.py:90-94`, `record.py:115-118`, `record.py:70-81`,
+  `effects_admin.py:452-495`.
+- §9: `tool.py:202`, `tool.py:42`.
 
 | # | [now] | [new] |
 |---|---|---|

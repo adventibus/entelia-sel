@@ -61,7 +61,7 @@ contract a target must meet; nothing else of `U` is visible to it.
 
 | Executor | End | Who holds it | How obtained, passed, given back |
 |---|---|---|---|
-| `SP` | ingress (alias `sessions`) | the gateway, by the Engine's alias token | bound by `SP`'s Worker; carries `createSession` inputs only |
+| `SP` | ingress (alias `sessions`) | the gateway, by the Engine's alias token | bound by `SP`'s Worker; carries `createSession` inputs only ([new] and the operator's `acknowledge`, §4.1) |
 | `SP` | egress (same alias, read) | the gateway | `SP`'s published session records |
 | `SP` | its own end to each granted service | `SP`, from its definition | never given out as such |
 | `U` | ingress (alias `session.<id>`; [new] `session.<id>-<n>`) | the gateway | read from `SP`'s record of the session (`alias`) [new]; carries numbered requests and lane operations |
@@ -113,7 +113,19 @@ createSession { op: "createSession", session: str /^[a-z0-9]{8,32}$/, assertion:
 ```
 
 - **Answer:** none on a channel. The outcome is the session's published record `{status, principal, allowed, alias?,
-  left?, why?, cleanup?}`, read by the gateway (`GET /v1/sessions`).
+  left?, why?, cleanup?, held?}`, read by the gateway (`GET /v1/sessions`).
+
+**[new, decision A7 of 28 December]** External input on `sessions`, from the operator:
+
+```
+acknowledge { op: "acknowledge", session: str, assertion: str }
+```
+
+- **Authority:** the assertion verifies for the audience `sessions` and `Allow(u, sessions:acknowledge)` holds (an
+  operator's right, never a user's).
+- **Meaning:** the operator takes over what a failed creation left unconfirmed (`held`, §8): the record's `held`
+  becomes `false` and it names `acknowledged_by: u`. Taken only for a `failed` record that is `held` and has no end
+  call still out; anything else is counted as refused. The gateway route is `user-api.md`'s to add (not this file).
 
 **Configuration (set at creation only, [now]):** `grants`, `services`, `descriptions`, `target`; **[new]** `limits` (`session_limits` for every `U` it makes, and its own record limits, §9),
 fixed at creation and copied into each `U` at its creation, so no Worker's configuration changes what an input
@@ -283,6 +295,14 @@ each once, with the standard `reply`.
   the decision to leave it: `U` gives its own end of the spawn channel back over it and goes on ending; effects the
   target never handed over are the operator's. [now] `U` sends no `Stop` to a target, and a target that stays keeps
   the session from ending.
+- **Where a stopped target's ending result goes [new, decision A8 of 28 December].** The `ended` notice may come after
+  `end` was answered. `U` records it in two places: the conversation's record, which can be looked up
+  (`conversations[C].ended: {leftovers, unknown: int, more?}` in `U`'s published data), and the `cleanup_required` of
+  every later `end` (`conversations: {C: {ended: {leftovers, unknown}}}`; a conversation that this later `end` leaves
+  is `"left"`). The first `end`'s entry is **settled** (and can be released) only once each conversation it named
+  `stopping` has ended or been left, and the conversation's record stays while that entry is kept: so the outcome can
+  always be looked up before the session goes. Unknown effects in `ended` are listed and settled as any target's
+  (above).
 - **Prompts [now]:** the target may ask the user through the session's Interaction service; it does not talk to `U`
   for that.
 - **Interaction per conversation [new, decision E2 of 27 December].** A question withdrawn after it was shown stays
@@ -310,7 +330,8 @@ each once, with the standard `reply`.
 | `denied` | the principal is not one path segment, or `Allow(u, createSession)` fails | nothing was asked of any service |
 | `asking` | admitted; `allowed` is fixed now: the services with `Allow(u, use:<name>)` | the session will become `created` or `failed` |
 | `created` | every end came and every bind was answered `ok` | `R` and `U` exist; `U` is exposed at the record's `alias` ([now] `session.<id>`; [new] `session.<id>-<n>`, §7) |
-| `failed` | a service's answer was not `ok` with an owned end | no `R` or `U` was made. `left` names the services whose ends had come. **[now]** those ends stay with `SP`, unused. **[new]** `why` names the failing service and its refusal; every obtained end is given back, a provisioned executor first sent its configured `end` call, whose answer is published in `cleanup` (§8) |
+| `failed` | a service's answer was not `ok` with an owned end | no `R` or `U` was made. `left` names the services whose ends had come. **[now]** those ends stay with `SP`, unused. **[new]** `why` names the failing service and its refusal; every obtained end is given back, a provisioned executor first sent its configured `end` call, whose answer is published in `cleanup` (§8). **[new, A7]** `held: true` while an end call is still out or one was answered other than `ok` and the operator has not acknowledged it |
+| not recorded [new, A7] | `keep_held` failed records are `held`, or `max_open` sessions are `asking` or returning (§9) | nothing was asked of any service; the gateway reads `held` and `open` in `SP`'s data and answers that sessions cannot be made now |
 
 **User Session results:**
 
@@ -323,7 +344,7 @@ each once, with the standard `reply`.
 | `done`, `ok {result_too_large}` [new] | carried out; the answer was too large to keep | read what was done another way (a file, the transcript) |
 | `refused: quota` (lane mark) | `U` had no room; nothing was recorded | release read entries; send the same `seq` again |
 | `unknown` after a generation change | a restore happened; outcome unknown | never assume "not done"; look at the effects and the transcript |
-| `ok {cleanup_required}` to `end` | the session ended; these services or conversations did not confirm their end | tell the operator; a refused service is asked again by another `end`; a `stopping` conversation is left by another `end` |
+| `ok {cleanup_required}` to `end` | the session ended; these services or conversations did not confirm their end | tell the operator; a refused service is asked again by another `end`; a `stopping` conversation is left by another `end`; [new, A8] its later outcome is in its conversation record (`ended`), and in the `cleanup_required` of any later `end` |
 
 - **`result_too_large` [now]:** a reply larger than the room `U` kept for it is replaced by
   `refused("result_too_large")` as `U`'s own. That breaks README §2: the counterpart has acted.
@@ -355,7 +376,8 @@ each once, with the standard `reply`.
 - **Repeat [now]:** the same `seq` with an equal request changes nothing; with another request the `seq` is marked
   `conflict` and the first stays. Fields not compared: `assertion`, `key`, `generation`.
 - **Release [now]:** `release {lane, below}` retires every entry under `below` once each is settled (done, or a
-  `respond` with an observation) and no call of `U` names it. A retired `seq` is never taken
+  `respond` with an observation; [new, A8] an `end` answered with `stopping` conversations once each has ended or
+  been left) and no call of `U` names it. A retired `seq` is never taken
   again.
 - **Several conversations** run in parallel; each target is independent. A request to one never waits for another.
 - **No session id is ever used twice, and no repeat makes a second session** [new, decision E3 of 27 December],
@@ -390,6 +412,13 @@ Three lifetimes are kept apart:
   configured `end` call (a Sandbox's `dispose`), a session's Provider ended by giving its handover end back (which
   `provider.md` counts as `Stop`), scoped ends given back so the service forgets the scope. The record then shows
   `failed` with `left`, `why` and `cleanup`. An end call never answered keeps its end listed in the record.
+  **What is left has its own bound [new, decision A7 of 28 December].** A failed record is `held` while an end call is
+  still out (its end stays with `SP`: no end is given back while a call uses it) or while an end call was answered
+  `refused` or `uncertain` (the end is given back, but nobody has confirmed that the resource is gone, and `SP`
+  cannot settle it). `SP` gives no time limit and treats no silence as an answer. A `held` record never retires; at
+  most `keep_held` of them (§9) are kept, and while that many exist no new session is admitted. It leaves `held` when
+  its end call is answered `ok`, or by the operator's `acknowledge` once no call is out, which hands the unconfirmed
+  clean-up to the operator.
 - **Ending words (README §6):** `U` takes `stop {C}` (ends the conversation's current work; the target stays), `close
   {C}` (ends the conversation; the target hands over its duties and ends) and `end` (ends the session). It sends `close`
   to targets, the configured end call (for example `dispose`) to provisioned services, and the `Stop` notice to `R`, to
@@ -397,8 +426,9 @@ Three lifetimes are kept apart:
   given its ends back is sent `Stop` (§4.4).
 - **`end`:** no new work is accepted (responses still are); every open conversation is sent `close`; once nothing
   runs, each provisioned service gets its end call; `end` is answered (with `cleanup_required` naming each service and
-  conversation that did not confirm its end); once every entry is released, `U` stops `R`, then its own children,
-  gives every end back and terminates. Its alias stays bound in the Engine; no later session gets it (§7).
+  conversation that did not confirm its end); [new, A8] a stopped target's later outcome goes to its conversation
+  record and to any later `end`'s `cleanup_required` (§4.4); once every entry is released, `U` stops `R`, then its own
+  children, gives every end back and terminates. Its alias stays bound in the Engine; no later session gets it (§7).
 - **`SP`** lives with the system; it has no ending operation.
 
 ## 9. Limits
@@ -408,19 +438,30 @@ Three lifetimes are kept apart:
   the Engine's commit limit with `bytes_headroom` kept for control. 256 unsettled effects. 64 settled
   prompts kept. One request at most a fixed size per operation.
 - **Room is never silent [now]:** a request refused for room is marked in its lane and reads `refused: quota`.
+- **Admission at the gateway [new, decision C1 of 28 December].** The limit on how many inputs reach `SP` and `U` is
+  **assumed of the gateway** (outside the model, `gateway.py`): it admits, per client, a bounded number of inputs not
+  yet seen taken, each within one message, and refuses the rest itself (HTTP 429, `user-api.md`). `SP` and `U` store
+  no rejection: a rejected input changes only the `refused` counter and, for `U`, a lane bit (`refused: quota`), both
+  of fixed size. An input they take has room for its result reserved when taken: `U` admits a request only if its
+  entry at `most(op)` bytes fits with the control headroom [now]; `SP` admits a `createSession` only while fewer than
+  `max_open` (default 64) sessions are `asking` or returning and fewer than `keep_held` (default 16) records are
+  `held` [new], so its record and calls fit. No queue exists in the SDK, `SP` or `U`.
 - **Lists [new]:** `GET …/effects` already says "the last 256". Every list the gateway returns states whether it was
   cut (README §7).
 - **Limits are fixed at creation [new]:** `session_limits` and the record limits below are part of `SP`'s and each
   `U`'s initial state (F1). [now] they are read from the Worker's configuration.
 - **Lifetime and clean-up [new].** Nothing in flight, pending or owed is dropped.
-  - `SP`: an `asking` record stays until it is decided. A `denied` or `failed` record (with nothing left to give back)
-    stays among the newest `keep_finished` (default 256). A `created` record stays among its principal's newest
-    `keep_created` (default 64); an older one leaves `SP`'s list, and the session itself is unaffected (still at its
-    alias). A retired id never makes a second session (§7). [now] `SP` keeps every record forever, up to half a
+  - `SP`: an `asking` record stays until it is decided (at most `max_open` with returning ones [new]). A `denied` or
+    `failed` record (with nothing left to give back and not `held`) stays among the newest `keep_finished` (default
+    256); a `held` record stays until it leaves `held` (§8), at most `keep_held` (default 16) [new, A7]. A `created` record stays among its principal's newest
+    `keep_created` (default 64) and among the newest `keep_created_total` (default 1,024) `created` records of all
+    principals together [new]; an older one leaves `SP`'s list by the same rule, and the session itself is unaffected
+    (still at its alias). So the number of principals does not raise the bound. A retired id never makes a second session (§7). [now] `SP` keeps every record forever, up to half a
     commit's payload (about 55,000 sessions), then refuses every new session.
   - `U`: an entry until released [now]; a settled prompt while a response names it and among the last 64 [now]; an
     unsettled effect until settled [now]; [new] a closed conversation once its target and Interaction are gone and no
-    entry or effect names it; a conflict mark with its entry; a revoked delegation at once; at most 32 delegations.
+    entry or effect names it (an `end` entry names each conversation it answered `stopping`, A8); a conflict mark with
+    its entry; a revoked delegation at once; at most 32 delegations.
 - **Idle [now]:** neither holds a Worker while nothing arrives. `U` keeps its ends to the session's executors until
   the end.
 - **Trust boundaries.** What a reader sees of `U`'s published data is filtered by the gateway's code, outside the model: a reader with the Engine's raw view sees all of it. A target trusts `U`'s
@@ -482,7 +523,8 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 | Endpoint | Message | Kind |
 |---|---|---|
 | ingress `sessions` | `createSession {op, session, assertion}` | outside input |
-| ingress | any other JSON op, a malformed or unverified `createSession`, a repeat of a recorded `session`, non-JSON bytes | outside input to count as refused |
+| ingress `sessions` | [new] `acknowledge {op, session, assertion}` | outside input (operator) |
+| ingress | any other JSON op, a malformed or unverified `createSession` or `acknowledge`, a repeat of a recorded `session`, [new] a `createSession` while `max_open` or `keep_held` is reached, an `acknowledge` of a record not `held` or with a call out, non-JSON bytes | outside input to count as refused |
 | a grant end (`grants[g]`) | `reply` to a call of ours (`END`, `BIND_END`) | answer |
 | a handover end | `reply` to a `BIND` call, [new] to a `RETURN` (end) call | answer |
 | any end | `reply` to no call of ours, or with another request | uncorrelated answer |
@@ -513,10 +555,11 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 | `services` | `list[dict]` | creator | the configuration | never | creation | `services_error(services, grants) is None`; [new] no `session` service of a Provider type | as configured |
 | `descriptions` | `dict` | creator | descriptions per service | never | creation | — | as configured |
 | `target` | `dict` | `{type: std.agent}` | what tasks go to | never | creation | has `type` | as configured |
-| `limits` [new] | `{session_limits, keep_finished, keep_created}` | creator | limits copied into each `U` and the record policy | never | creation | — | small |
-| `sessions` | `dict[str, Session]` | `{}` | the published records | `take_input`, `answered`, `serve` (create, retire) | by an admitted input; [new] removed by retire | `principal`, `allowed` never change; `status` changes only from `asking`; [new] an `asking` record or one whose `Making` remains never leaves | [now] half a payload; [new] `keep_finished` + `keep_created` per principal + `asking` ones |
+| `limits` [new] | `{session_limits, keep_finished, keep_created, keep_created_total, keep_held, max_open}` | creator | limits copied into each `U`, the record policy (`keep_created` per principal, 64; `keep_created_total` across all principals, 1,024), and [new, A7/C1] the bound on held records (16) and on sessions in progress (64) | never | creation | — | small |
+| `sessions` | `dict[str, Session]` | `{}` | the published records | `take_input`, `answered`, `serve` (create, retire, [new] held) | by an admitted input; [new] removed by retire | `principal`, `allowed` never change; `status` changes only from `asking`; [new] an `asking` record, one whose `Making` remains, or a `held` one never leaves | [now] half a payload; [new] `keep_finished` + `keep_created_total` created (each principal also at most `keep_created`) + `max_open` asking or returning + `keep_held` held |
 | `making` | `dict[str, Making]` | `{}` | what a session in progress or [new] a failed one still holds | `take_input`, `answered`, `serve` | created at admission; removed at creation, or [new] once a failed session returns nothing and has no call out | [now] `sid ∈ making ⇔ status = asking`; [new] `status ∈ {asking, failed}` | one per `asking` or returning session |
 | `refused` | `int` | 0 | inputs not taken | `take_input` | — | only grows | — |
+| `held_count`, `open_count` [new] | `int` | 0 | published: records `held`; sessions `asking` or returning | `take_input`, `answered`, `serve` | — | equal to the counts in `sessions` / `making` (`check`) | — |
 | `next_n` [new] | `int` | 0 | the next session number | `take_input` | — | only grows | — |
 | `retired_exp` [new] | `int` | 0 | the latest assertion expiry among records that left | `serve` (retire) | — | only grows | — |
 | `calls`, `links`, `answers`, `next_key`, `strays` | keyed bookkeeping (`keyed.py:53-60`) | empty | calls out, release marks, answers owed, invalid messages | keyed handlers, `call`, `tend` | per call | `calls` keys unique | bounded by `making` |
@@ -531,6 +574,8 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 | `left` | `list[str] \| None` | None | services whose ends had come, at failure | `answered` | at failure | — | services |
 | `why` [new] | `str \| None` | None | failing service and its refusal | `answered` | at failure | — | small |
 | `cleanup` [new] | `dict[str, Out]` | `{}` | answers to end calls of a failed session | `answered` (RETURN) | — | — | services × small |
+| `held` [new, A7] | `bool` | False | a failed creation left something unconfirmed | `answered` (failure: true; RETURN not `ok`: stays true), `serve` (cleared when every end call answered `ok` and nothing is out), `acknowledge` handler (cleared) | at failure | `held` ⇒ `status = failed`; counted in `held_count` | — |
+| `acknowledged_by` [new] | `str \| None` | None | the operator who took the clean-up over | `acknowledge` handler | — | set ⇒ `held = false` | 128 chars |
 | `n`, `alias`, `exp` [new] | `int`, `str`, `int` | at admission | creation order, alias, assertion expiry | never | — | `alias = session.<sid>-<base36 n>` | small |
 
 **`Making`** (`provider.py:65-69`):
@@ -546,13 +591,14 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
-| §4.1 | input `createSession` | ingress | assertion verifies for `sessions`, claims name `session` | any | JSON; `session` matches the pattern, not in `sessions`; [new] `exp > retired_exp`; [now] room in the record | `denied` record if principal malformed or `Allow` fails; else `asking` record with `allowed`, [new] `n = next_n`, `next_n += 1`, `alias`, `exp`; `making[sid] = Making()` | consume | `serve`: ask |
+| §4.1 | input `createSession` | ingress | assertion verifies for `sessions`, claims name `session` | any | JSON; `session` matches the pattern, not in `sessions`; [new] `exp > retired_exp`; [new] `open_count < max_open` and `held_count < keep_held` (C1, A7: room for the record and its calls reserved); [now] room in the record | `denied` record if principal malformed or `Allow` fails; else `asking` record with `allowed`, [new] `n = next_n`, `next_n += 1`, `alias`, `exp`, `open_count += 1`; `making[sid] = Making()` | consume | `serve`: ask |
+| §4.1 [new, A7] | input `acknowledge` | ingress | assertion verifies for `sessions`; `Allow(u, sessions:acknowledge)` | any | JSON; the record exists, `held`, and `sid ∉ making` (no end call out) | `held = false`, `acknowledged_by = u`, `held_count -= 1` | consume | `serve`: retire may now take it |
 | §4.1 | input, anything else (other op, malformed, unverified, repeat, non-JSON) | ingress | — | any | fails the above | `refused += 1` | consume | none |
 | §4.1 | `reply` (END/BIND_END), `ok` with an owned end | grant end | the called end | any | keyed: key, end and request match a call (`keyed.py:168-175`) | end into `making[sid].ends` or `to_bind` | consume | `serve`: bind or create |
 | §4.1 | `reply` (BIND) `ok` | handover end | as above | any | as above | `bound += name` | consume | `serve`: create |
-| §5 | `reply` not `ok`, or an END/BIND_END `ok` whose end is not owned | grant / handover end | as above | any | as above, session `asking` | `failed`, `left = sorted(ends)`, [new] `why`; [new] every end in `ends` and `to_bind` into `returning` (with the service's `end` call for a provisioned handover end); [now] `making[sid]` removed (ends left unnamed) | consume | [new] `serve`: return |
+| §5 | `reply` not `ok`, or an END/BIND_END `ok` whose end is not owned | grant / handover end | as above | any | as above, session `asking` | `failed`, `left = sorted(ends)`, [new] `why`; [new] every end in `ends` and `to_bind` into `returning` (with the service's `end` call for a provisioned handover end); [new] `held = true`, `held_count += 1` if any `Return` has a `call` (an end call is owed); [now] `making[sid]` removed (ends left unnamed) | consume | [new] `serve`: return |
 | §8 [new] | `reply` (any purpose) for a session already `failed` | any | as above | any | as above, session `failed` | an `ok` owned end into `returning` (with its end call if provisioned); otherwise only the call settled. [now] settled only: the end is left owned and unnamed (`provider.py:165-166`) | consume | `serve`: return |
-| §8 [new] | `reply` (RETURN) | handover end | as above | any | as above | `cleanup[name] = out` (bounded); the `Return` marked answered | consume | `serve`: give back |
+| §8 [new] | `reply` (RETURN) | handover end | as above | any | as above | `cleanup[name] = out` (bounded); the `Return` marked answered; [new, A7] `out` not `ok` → the record stays `held` (no silence or time ever clears it) | consume | `serve`: give back |
 | README §8a | `reply` to no call, or with another request | any | — | any | no match | `strays += 1` (not if both ends ours) | consume | none |
 | README §1 | `call` (any op) | any | — | any | too large → `too_large`; else `unknown_op` (`OPS` empty) | `answers += …` | consume | `serve`: `tend` sends it |
 | README §7 | `call` with no room for its answer | any | — | any | `full` (`keyed.py:161`) | — | defer until `tend` has sent the answers owed (next activation) | `serve` |
@@ -578,13 +624,15 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
       session's asks).
    3. if nothing waits: `create` — spawn `session` children, `R` (table, `admins = [me]`), transfer entries to `R`,
       spawn `U`, transfer `R`, scoped ends, children, closers' duplicates and `U`'s spawn end to `U`; status
-      `created`; `making[sid]` removed. **Commit** (one per session, alone).
+      `created`; `making[sid]` removed, `open_count -= 1`. **Commit** (one per session, alone).
    4. [new] for each failed `sid` with `returning`: for each entry with a `call` not `sent`, a keyed `call` through
       its end (`RETURN`) and `sent = true`; for each entry with no `call`, or whose `RETURN` was answered,
       `transfer(e, e)` and the entry removed; when `returning` is empty and no call of `sid` is out, `making[sid]`
-      removed. **Commit** after each session's returns.
-   5. [new] retire: while finished records exceed `keep_finished`, or a principal's `created` exceed `keep_created`,
-      the oldest by `n` with no `Making` leaves `sessions`; `retired_exp = max(retired_exp, its exp)`. In the commit of
+      removed, `open_count -= 1`, and [new, A7] `held = false`, `held_count -= 1` if every `cleanup` answer is `ok`.
+      **Commit** after each session's returns.
+   5. [new] retire: while finished records exceed `keep_finished`, a principal's `created` exceed `keep_created`, or
+      all principals' `created` together exceed `keep_created_total`, the oldest such record by `n` (of that kind, that
+      principal, or any principal) with no `Making` and not `held` leaves `sessions`; `retired_exp = max(retired_exp, its exp)`. In the commit of
       step 5's last session, or its own commit.
 6. **Backend operations:** none; `info` for the target is not checked here (`U` does it).
 7. **Commits:** as marked; each committed state is one the next activation can go on from (a session is either asking
@@ -608,7 +656,11 @@ authority, or when it commits.
 
 ## A.7 Lifetime, clean-up and trust boundaries
 
-- Records: Part I §9. A failed record keeps its `Making` while it returns ends; it retires only after.
+- Records: Part I §9. A failed record keeps its `Making` while it returns ends; it retires only after, and [new, A7]
+  only once it is not `held`. Held records: at most `keep_held`; at that bound no session is admitted, a stated
+  back-pressure, never a dropped duty.
+- **Trust boundary of admission [new, C1]:** the number of inputs reaching `SP` is bounded by the gateway, outside
+  the model; `SP`'s own bounds are `max_open`, `keep_held` and the record policy, enforced in its handlers.
 - Ends: `grants` for `SP`'s life; obtained ends only until the session is created (then `U`'s and `R`'s) or, [new],
   given back after a failure. `SP` never holds a created session's end.
 - `retired_exp` and `next_n` are two numbers, whatever the number of sessions.
@@ -625,6 +677,10 @@ authority, or when it commits.
   `g` → answer `ok` recorded in `cleanup` → `g` given back.
 - **Late answer [new].** the `auth` call is still out when `sandbox` fails; `auth` later answers `ok {ep}` → handler
   adds it to `returning` → given back.
+- **Held [new, A7].** the `dispose` sent through `g` answers `uncertain` → `cleanup[sandbox] = uncertain`, `g` given
+  back, the record stays `held` → 16 such records → each later `createSession` is counted refused, `held_count` 16
+  published → the operator reads `cleanup`, deals with the Sandbox backend, sends `acknowledge {session}` → `held`
+  false → sessions are admitted again; the record retires by `keep_finished`.
 - **Recovered.** Worker lost after the `RETURN` commit → the next Worker does not send it again; reads its answer;
   gives the end back.
 
@@ -634,11 +690,13 @@ authority, or when it commits.
 |---|---|---|
 | A1 | a failed session's ends stay with `SP`; a provisioned executor stays alive (`provider.py:168-171`) | `returning`: end call, then ends given back; `why`, `cleanup` recorded |
 | A2 | a late `ok` for a failed session leaves its end owned and named nowhere (`provider.py:165-166`) | the end joins `returning` |
-| A3 | `SP` keeps every record (`provider.py:149-152`) | retire by `keep_finished`, `keep_created`; `retired_exp` |
+| A3 | `SP` keeps every record (`provider.py:149-152`) | retire by `keep_finished`, `keep_created`, `keep_created_total`; `retired_exp` |
 | A4 | alias `session.<id>`; a retired id guarded only by keeping every record (`provider.py:237`) | `session.<id>-<n>` from `next_n` |
 | A5 | the `agents` Provider is a `session` service with no `admin`, outside withdrawal (`provider.py:227-228`) | `provisioned` by `prov` of a managed `std.provider`; a `session` service of a Provider type refused |
 | A6 | `session_limits` from the Worker | committed `limits`, copied into `U` |
-| A7 | format 4 | format 5 (`Making.returning`, `Session.why/cleanup/n/alias/exp`, `next_n`, `retired_exp`, `limits`) |
+| A7 | format 4 | format 5 (`Making.returning`, `Session.why/cleanup/n/alias/exp/held/acknowledged_by`, `next_n`, `retired_exp`, `limits`, `held_count`, `open_count`) |
+| A8 | a failed creation's leftovers have no bound (`provider.py:165-171`) | `held` records, at most `keep_held`; admission stops at the bound; `acknowledge` by the operator (decision A7, 28 December) |
+| A9 | `createSession` taken with no bound on sessions in progress | `max_open`; rejections only counted; the gateway's admission limit stated (decision C1, 28 December) |
 
 **Gaps found in the code:**
 - A failed session's ends, and a late answer's end, stay owned and unnamed; a provisioned Sandbox is never disposed
@@ -652,7 +710,11 @@ authority, or when it commits.
 - **Implementation tests (Part II-A):** each handler row: admission, denial, each refused input, `exp ≤ retired_exp`;
   an answer of each purpose; a refusal fails the session and moves its ends to `returning`; a late `ok` joins it; an
   uncorrelated reply counts in `strays`. `serve`: a Worker lost after every commit of a normal creation and of a failed
-  one (no session made twice, no end call sent twice, every end given back). Long use: 10,000 sessions keep
+  one (no session made twice, no end call sent twice, every end given back). [new] A7: an end call answered
+  `uncertain`, `refused`, or never answered keeps the record `held`; at `keep_held` held records a `createSession` is
+  counted refused and nothing is asked; `acknowledge` is refused while the end call is out and clears `held` after;
+  `max_open` sessions in progress refuse the next; with 2,000 principals each creating one session, `created` records
+  stay at `keep_created_total` and a retired id is still refused (`retired_exp`). Long use: 10,000 sessions keep
   accepting; no `asking` record or returning `Making` leaves; `SP`'s state holds no retired id.
 - **Protocol conformance (Part I alone):** a gateway-side test posts `createSession` and reads only the published
   record: outcomes of §5; a repeated id (same assertion) of a retired record is refused; no two sessions get the same
@@ -756,14 +818,15 @@ Control field `phase`.
 | `spawned` | `list[Endpoint]` | `[]` | targets not yet ended | `make_agent`, `work` step 3a | spawn; target's end back | — | conversations |
 | `effects` | `list[Unresolved]` | `[]` | unsettled effects handed over | `note_effects`, `checked`, `recorded`, `answered`, `work` step 3a | by an answer or [new] `ended`; removed when settled or its resolver's channel closes | ≤ 256 | 256 |
 | `untold` | `list[Untold]` | `[]` | targets with `more` to name | `note_effects`, `settle_effects`, `work` step 3a | — | — | conversations |
-| `leftovers` [new] | `dict[C, Any]` | `{}` | what a stopped target reported not cleaned up | `on_ended` | removed with its conversation | — | bounded per notice |
+| `leftovers` [new] | `dict[C, Any]` | `{}` | what a stopped target reported not cleaned up, published as `conversations[C].ended` with the count of unknown effects (A8) | `on_ended` | removed with its conversation, which an `end` entry naming it keeps | — | 1 KiB per conversation (else `{bytes}`) |
 | keyed bookkeeping | `calls`, `links`, `answers`, `next_key`, `strays` | empty | | | | | bounded by requests |
 
 **`Request`** (`state.py:33-53`): `op, by, digest, seq, lane` (fixed at admission); `status` (forward only); `out`
 (fixed once done); `key`; `own`; `text`, `input`, `file`, `resolve`, `prompt`, `answer` (what it asks; replaced by
 digest and size once dispatched, `user.py:105-112`); `conversation`; `ends` (derived ends for its target, owned; given
-to the target or back); `settings` (user settings, or [new] `configure`'s checked fields). Created by an admitted
-input; removed by `release`. Max: `most(op)` bytes.
+to the target or back); `settings` (user settings, or [new] `configure`'s checked fields); [new, A8] `names: [C]`, for
+an `end` entry, the conversations its answer named `stopping` (set with the answer; such an entry is settled only once
+none of them is `stopping`). Created by an admitted input; removed by `release`. Max: `most(op)` bytes.
 
 **`Conversation`** (`state.py:74-76`; created by `make_agent`, removed by `work` step 5):
 
@@ -792,7 +855,7 @@ asked, decision, unrecorded`), **`Untold`** (`end, conversation`), **`Lane`** (`
 |---|---|---|---|---|---|---|---|---|
 | §4.2 | input `reserve` | ingress | admitted (R7) | any; work lanes only in `open` | lane id, `at = next_seq`, kind, lane limits (from committed `limits` [new]) | new `Lane`, `next_seq += 1024`, `fresh` mark; a repeat of a live lane: none | consume (refused → `refused += 1`) | none |
 | §4.2 | input `lane_close` | ingress | owner or principal | any | lane in the view | `open = false` | consume | none |
-| §4.2 | input `release` | ingress | owner or principal | any | `low < below ≤ to`; covered entries settled in the view; no call names them | `low`, `by`; entries and conflict marks under `below` removed | consume | `serve`: `drop_lanes` |
+| §4.2 | input `release` | ingress | owner or principal | any | `low < below ≤ to`; covered entries settled in the view ([new, A8] an `end` entry only once no conversation in its `names` is `stopping`); no call names them | `low`, `by`; entries and conflict marks under `below` removed | consume | `serve`: `drop_lanes` |
 | §3 | input failing JSON / assertion / `Allow` / delegation | ingress | — | any | — | `refused += 1` | consume | none |
 | §4.2 | input misplaced, bad `key` | ingress | admitted | any | `placed` fails | `refused += 1` | consume | none |
 | §7 | input same `seq`, equal | ingress | admitted | any | digest equal | none | consume | none |
@@ -812,6 +875,7 @@ asked, decision, unrecorded`), **`Untold`** (`end, conversation`), **`Lane`** (`
 | §8 | input `end` (first) | ingress | principal | `open` | — | entry `accepted`; `fresh = []`; `ctx.enter(ending)` | consume | `end` |
 | §8 | input `end` (again, refused closers) | ingress | principal | `ending` | no `end` entry accepted | entry; refused closers back to `held` | consume | `end`: `close_services` |
 | §8 [new] | input `end` (again, `stopping` conversations) | ingress | principal | `ending` | a conversation `stopping` | entry; those conversations `left = true` (to give our spawn end back) | consume | `end` |
+| §8 [new, A8] | input `end` (again, an outcome to report) | ingress | principal | `ending` | a conversation named `stopping` by an earlier `end` has since ended (`leftovers[C]` or its end came back) | entry (answered by `end` with that outcome) | consume | `end` |
 | §4.3 | input, unknown `op` | ingress | admitted | any | — | entry `done`, own `bad_request` [now] / `unknown_op` [new] | consume | none |
 | §4.4 | `Prompt` | a new ι | the asker (Interaction) | any | not a second prompt on ι; room beyond headroom | `prompts += Prompt(…, allowed from the view)`; [new] in `stopping` or `ended`: the prompt is added `withdrawn` (nobody can answer it any more), no room needed | consume; defer while no room (only in `open`, `ending`, `leaving`), until an answer arrives or entries are released; a second prompt on ι → `strays` | the phase's function: `respond`, or [new] giving ι back (`stop_own`, `ended`) |
 | §4.3 | `Resolved` | ι | the service | any | names ι and its prompt | prompt `resolved`; the named dispatched response `done ok {answer, by}` | consume (unnamed → `strays`) | `serve`: `drop_prompts` |
@@ -828,7 +892,7 @@ asked, decision, unrecorded`), **`Untold`** (`end, conversation`), **`Lane`** (`
 | §4.4 | `reply` UNTOLD | spawn channel | as above | any | keyed match | effects noted | consume | `serve`: `settle_effects` |
 | README §8a | `reply` to no call / another request | any | — | any | no match | `strays += 1` | consume | none |
 | §4.4 [new] | `admin_end {end}` | spawn channel of `C` | the target | any | end owned; `C.admin_asked` and `admin_to` held | `handovers += Handover(end, C, "managed")`; `admin_asked = false`; otherwise `Handover(end, C, "stray")`, `strays += 1` | consume | `serve`: hand over |
-| §4.4 [new] | `ended {unknown?, resolvers?, more?, leftovers}` | spawn channel | the target | `ending` (any) | `C` known | effects and resolver ends noted as for an answer (README §5 shape); `leftovers[C]` recorded (bounded) | consume (unknown `C` → `strays`) | `end` |
+| §4.4 [new] | `ended {unknown?, resolvers?, more?, leftovers}` | spawn channel | the target | `ending` (any) | `C` known | effects and resolver ends noted as for an answer (README §5 shape); `leftovers[C]` recorded (bounded), published in the conversation's record as `ended {leftovers, unknown, more?}` (A8) | consume (unknown `C` → `strays`) | `end` |
 | README §1 | `call` | any | — | any | too large / `unknown_op` | `answers += …` | consume; defer when full, until `tend` has sent answers | `serve`: `tend` |
 | README §8a | other well-formed notice | any | — | any | no handler | [now] deferred with no condition (`keyed.py:187-191`); [new] `strays += 1` | [now] defer (gap); [new] consume | none |
 | README §8a | uninterpretable bytes | any | — | any | — | `strays += 1` | consume | none |
@@ -909,8 +973,10 @@ The work steps are one plain helper, `work(ctx)` [new name; today `serve` itself
    removed from `spawned`, `left = stopping = false`; (f) nothing left → `leave`, `Stop` to `r`, enter `leaving`.
 4. State: `conversations`, `spawned`, `closers`, `requests`, `effects`, `leftovers`.
 5. Channel operations: `work`'s; `call close` per open conversation (paced **commits**); `call <end>` per held closer
-   (paced **commits**); own `ok {cleanup_required: {services?, conversations?: {C: close_out | "stopping"}}}`, naming
-   each conversation whose `close_out` is not `ok` and each `stopping` one ([now] services only); [new] `Stop` on
+   (paced **commits**); own `ok {cleanup_required: {services?, conversations?: {C: close_out | "stopping" | "left" |
+   {ended: {leftovers, unknown}}}}}`, naming each conversation whose `close_out` is not `ok`, each `stopping` one,
+   [new, A8] each one an earlier `end` named `stopping` that has since ended (`ended`, from `leftovers[C]`) or that this
+   `end` leaves (`"left"`), and setting the entry's `names` to the `stopping` ones ([now] services only); [new] `Stop` on
    spawn channels; [new] `transfer(e, e)` of a left target's end; `leave`, `Stop` on `r`.
 6. Backend: none.
 7. Commits: as above; the final state with `ctx.enter(leaving)`.
@@ -983,6 +1049,11 @@ commits.
   (only refused ones are, `user.py:302-304`).
 - **Stopped.** `stop {C}` (control lane) → relayed → the target answers `ok` → the turn ends; the conversation stays.
   [new] A target answers `close` and stays → `Stop` → its `ended` notice lists `leftovers` and resolvers → noted.
+- **Ending result after `end` [new, A8].** `end` → `C` answered `close` and stays → `Stop`; `end` answered `ok
+  {cleanup_required: {conversations: {C: "stopping"}}}`, entry `names: [C]` → client's `release` of it is not applied
+  (not settled) → the target sends `ended {leftovers: {sandbox: …}}` → `leftovers[C]` and `conversations[C].ended`
+  published → the target gives its ends back → the `end` entry is settled; the client looks the conversation up,
+  or sends `end` again and reads `{C: {ended: …}}`, then releases → conversation removed → `leaving`.
 - **Recovered effect.** a target answers `close` with `ok {unknown: [{call_id: x, what: {tool: …}}], resolvers: [{ep,
   calls: [x]}]}` ([now] `uncertain: [{call_id: x}]`) → `U` lists `x` with its resolver → target ends → `resolve
   {call_id: x, disposition: happened}` → `check_effect` → allowed → own `ok {resolution}` → `record_resolution` →
@@ -1016,6 +1087,7 @@ commits.
 | 19 | one Interaction per session (`provider.py:18,228`) | one per conversation |
 | 20 | no `admin` end for targets | `admin_end` recorded by a handler, passed on by `work` step 4 |
 | 21 | `end` calls `serve` (`user.py:612`) | the steps are a plain helper `work`, called by both state functions |
+| 22 | — | a stopped target's ending result in `conversations[C].ended` and in later `end`s' `cleanup_required`; an `end` entry naming `stopping` conversations settled only once they end or are left (decision A8, 28 December) |
 
 **Where Part I's [now] statements are in the code** (moved out of Part I; `provider.py` is the Session Provider's):
 - §1: `provider.py:227-228`.
@@ -1066,13 +1138,17 @@ Documents that disagree with the code [now], to fix with this change:
   stopped after its target ends and the conversation then removed; [new] each end of step 3a returned clears its
   field in one commit (recovery before it); `end` during a running `task` sends `close`, and a `close` returned unread
   confirms the conversation; a `respond` taken in `leaving` is dispatched and one left `accepted` in `stopping` is
-  answered `unknown_prompt`; a `Prompt` arriving in `ended` is given back and `U` terminates; long use: 1,000 conversations through one `U` keep
+  answered `unknown_prompt`; a `Prompt` arriving in `ended` is given back and `U` terminates; [new, A8] an `ended`
+  notice after `end` was answered is published in the conversation's record, a release of the first `end` entry is
+  not applied until that conversation ends or is left, and a later `end` reports `{ended: …}` or `"left"`; long use: 1,000 conversations through one `U` keep
   accepting work, no open entry or unsettled effect leaves.
 - **Protocol conformance (Part I alone, through the gateway):** every row of §4.3: own answers, dispatch, result;
   `configure` outside `overrides` refused and nothing dispatched; `steer`/`inspect` taken while work lanes are full;
   a task's conversation can be stopped and inspected, `end` waits for it; `result_too_large` is `ok` with its effects;
   `revoke` stops `to`'s next request, one accepted is answered; a target that answers `close` and stays gets `Stop`,
-  and a second `end` ends the session; with `target.admin` the managing party receives the `admin` end and `U`'s end
+  and a second `end` ends the session; [new, A8] its `ended` outcome is readable in the conversation record before the
+  session goes; [new, A7] a failed creation whose `dispose` answers `uncertain` is published `held`, sixteen such
+  block admission until `acknowledge`; with `target.admin` the managing party receives the `admin` end and `U`'s end
   to the target is refused `instruct`; without it no `admin_end` is asked, and an unasked one goes back.
 - **Isolation:** a new target written only from §4.4 (`task`, `close`, the rest `unknown_op`) runs a session to its
   end (extends `tests/test_user_api.py:392-410`); the standard Agent replaced by another implementation of §4.4, same
@@ -1084,16 +1160,9 @@ Documents that disagree with the code [now], to fix with this change:
 
 ## Open questions
 
-Settled on 26 and 27 December and now contract text: `Stop` to a target, `U` without a Registry, committed limits,
-`configure` per conversation, `createSession` as external input only, `revoke` before production, a session's
+None. Settled on 26, 27 and 28 December and now contract text: `Stop` to a target, `U` without a Registry, committed
+limits, `configure` per conversation, `createSession` as external input only, `revoke` before production, a session's
 Providers under the managed tree, the lifetime policy, D (manifest operations reference only), E3 (aliases from a
-counter), E2 (an Interaction per conversation), C2 (the target's separate `admin` end).
-
-Raised by this revision, for the owner (not settled here):
-
-1. **A failed creation's end calls.** If a provisioned service's `end` call answers `uncertain` or never answers, the
-   failed record keeps the duty (and, unanswered, the end) for ever, and the record cannot retire. Is the operator
-   told only through the published record, or does such a record count against a bound that refuses new sessions?
-2. **`ended` without `C`.** A target's `ended` notice names no conversation; `U` knows it by the channel. Should
-   `leftovers` of a stopped target appear in a later `end`'s `cleanup_required` (after `end` was already answered with
-   `stopping`), or only in the published conversation record?
+counter), E2 (an Interaction per conversation), C2 (the target's separate `admin` end); and on 28 December A7 (a
+failed creation's leftovers bounded by `keep_held`, §8, §9), A8 (a stopped target's ending result, §4.4) and C1
+(admission at the gateway, §9).

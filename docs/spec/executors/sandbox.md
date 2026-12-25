@@ -1,11 +1,11 @@
 # Sandbox (`std.sandbox`)
 
 **Status: first design, for approval before any code changes.** Builds on the shared contract
-([`README.md`](README.md)). **[now]** is `entelia-sel` `2534320`, with a file and line; **[new]** is proposed.
+([`README.md`](README.md)). **[now]** is `entelia-sel` `2534320` (its file and line references are in Part II §9); **[new]** is proposed.
 How a Sandbox binds to a Workspace end is its own contract, [`attachment.md`](attachment.md); this file uses only
 that contract and never the Workspace's internals. Formal and the Engine are not changed.
 
-Paths in references: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is `std/src/entelia_std/`.
+Paths in references (Part II): `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is `std/src/entelia_std/`.
 
 ---
 
@@ -43,8 +43,7 @@ Paths in references: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is
 
 ## 3. Authority
 
-**[now]** every end can do everything; `poll` and `cancel` check the run ID but not who asks (`sb/__init__.py:198-199`,
-`:261-267`). Any holder can stop the Sandbox for everyone.
+**[now]** every end can do everything; `poll` and `cancel` check the run ID but not who asks. Any holder can stop the Sandbox for everyone.
 
 **[new] Running and managing are separate rights, carried by different ends,** as Workspace scopes are:
 
@@ -61,8 +60,7 @@ Paths in references: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is
   Workspace attached, in the Sandbox's mode, never more.
 - **Sharing.** Whoever passes an execution end gives every holder of it the right to run commands over the whole
   attached scope in its mode. So an execution end is passed only to a holder whose own Workspace scope and mode are
-  at least as wide. Research needs no Sandbox, and a subagent never receives the parent's by default [now since #7,
-  `packages/agent/src/entelia_agent/harness.py:199-205`]; [new] a subagent that must run commands gets its own
+  at least as wide. Research needs no Sandbox, and a subagent never receives the parent's by default [now since #7]; [new] a subagent that must run commands gets its own
   Sandbox, bound to its narrowed Workspace end.
 
 ## 4. Operations
@@ -72,10 +70,10 @@ Paths in references: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is
 | Type | Definition |
 |---|---|
 | `Mode` | `"standalone"`, `"r"`, `"rw"`, fixed at creation [new] |
-| `RunId` | `run-` and 16 hex digits, the same on every Worker and retry [now, `sb/__init__.py:78-83`] |
-| `Output` | `{text: str, cut: bool, bytes: int}`: the last `output_bytes` of a stream, whether more was printed, how much [new; now a bare string, the last 8 KiB, `sb/runtimes.py:54-55`] |
-| `Changes` | `{written: [str], deleted: [str], not_deleted: [str], conflicts: [str], pulled: [str], complete: bool}` [new `complete`; now the lists, cut with `"(n more)"`, `sb/attachment.py:341-355`] |
-| `Found` | `{generation: int, found: "created" \| "reused" \| "resumed" \| "recreated"}` [now `runtime: created/reused/recreated`, `sb/__init__.py:268-270`] |
+| `RunId` | `run-` and 16 hex digits, the same on every Worker and retry [now] |
+| `Output` | `{text: str, cut: bool, bytes: int}`: the last `output_bytes` of a stream, whether more was printed, how much [new; now a bare string, the last 8 KiB] |
+| `Changes` | `{written: [str], deleted: [str], not_deleted: [str], conflicts: [str], pulled: [str], complete: bool}` [new `complete`; now the lists, cut with `"(n more)"`] |
+| `Found` | `{generation: int, found: "created" \| "reused" \| "resumed" \| "recreated"}` [now `runtime: created/reused/recreated`] |
 | `RunResult` | `{exit: int \| null, timed_out: bool, stdout: Output, stderr: Output, changes: Changes \| null, runtime: Found}` |
 
 `changes` is null for a standalone or `r` Sandbox and for `direct`; `changes.complete` is true only when every list is
@@ -86,16 +84,16 @@ whole and the connection is `copy`. Paths in `Changes` are relative to the attac
 | Operation | Role | Request | `ok` answer |
 |---|---|---|---|
 | `describe` [new] | any | `{}` | `{mode, connection: "copy" \| "direct" \| null, isolation, mount, policy, abilities, effects, ops, offer}` |
-| `bind` | management | `{ws: endpoint}`, the Workspace end transferred with the call | `{}` [now, `sb/__init__.py:226-232`] |
+| `bind` | management | `{ws: endpoint}`, the Workspace end transferred with the call | `{}` [now] |
 | `run` | execution | `{argv: [str], cwd?: str, timeout_s?: number, env?: {str: str}}` | `RunResult` |
-| `start` | execution | as `run` | `{run: RunId, runtime: Found}` [now, `:271-274`] |
-| `poll` | own run, or management | `{run: RunId}` | `{status: "running"}`, `{status: "exited" \| "cancelled", …RunResult}` or `{status: "lost"}` [now, `sb/runtimes.py:230-259`] |
-| `cancel` | as `poll` | `{run: RunId}` | `{cancelled: bool}` [now, `sb/__init__.py:266-267`] |
+| `start` | execution | as `run` | `{run: RunId, runtime: Found}` [now] |
+| `poll` | own run, or management | `{run: RunId}` | `{status: "running"}`, `{status: "exited" \| "cancelled", …RunResult}` or `{status: "lost"}` [now] |
+| `cancel` | as `poll` | `{run: RunId}` | `{cancelled: bool}` [now] |
 | `status` | any role | `{}` | `{mode, runtime: {status, generation, backend_id?}, commands: [{run, status}]}` |
 | `suspend` [new] | management | `{}` | `{status: "dormant"}` |
-| `dispose` | management | `{}` | `{disposed: bool}` [now, `:248-249`] |
+| `dispose` | management | `{}` | `{disposed: bool}` [now] |
 | `narrow` [new] | management | `{}` | `{ep}` |
-| `check_effect`, `record_resolution`, `resolver` | [`tool.md`](tool.md) §4.2 | [now, `std/tool.py`] | as there |
+| `check_effect`, `record_resolution`, `resolver` | [`tool.md`](tool.md) §4.2 | [now] | as there |
 | `reconcile`, `unsettled` [new] | [`tool.md`](tool.md) §4.2 | | as there |
 
 **Notes per operation:**
@@ -105,70 +103,70 @@ whole and the connection is `copy`. Paths in `Changes` are relative to the attac
   I.3): `run`, and where `background`, `start`, `poll`, `cancel`, each with `operation`, `input_schema`, `answer:
   "result"`, `paths` (`cwd`), `files: "changes"` in `rw`, `stop: {op: "cancel", field: "run"}` for `start`, and
   `revision`. `isolation`: `none`, `namespaces`, `container`, `vm`. `mount`: where the attached scope appears
-  (`/work` [now, `sb/runtimes.py:315`]). `policy`: the effective limits (§9). `abilities`: `background`, `suspend`,
+  (`/work` [now]). `policy`: the effective limits (§9). `abilities`: `background`, `suspend`,
   `reclaim`, `proves_ended` (`always` | `when_stopped` | `never`), `network`.
 - `bind` [new]: **management end only, and once** (decided 27 December). Once a Workspace end is set, at creation or
   by `bind`, every later `bind` is `not_bindable`. The Sandbox asks the Workspace for an attachment at once
-  ([`attachment.md`](attachment.md) §4.1) to check mode and kind; on refusal it gives the Workspace end back over the
-  caller's end and answers `refused(not_attachable {why})`. [new] Any end transferred with a `bind` refused for
-  another reason (`not_bindable`, `not_permitted`, `standalone`) is given back over the caller's end too (Open
-  questions). Until the `bind` is answered, `run` and `start` are refused `unbound`. A Sandbox is never rebound.
-- `run`: [now] `run {argv, dir?}` (`sb/__init__.py:200-202`); [new] `cwd` replaces `dir`, `timeout_s` and `env` are
+  ([`attachment.md`](attachment.md) §4.1) to check mode and kind; on refusal it answers `refused(not_attachable
+  {why})`. [new] (decision B6 of 28 December) **The Workspace end of a refused `bind` goes back to the requester that
+  sent it**: it is transferred over the end the `bind` came through, with the refusal, whatever the reason
+  (`not_attachable`, and before any `attach`: `not_bindable`, `not_permitted`, `standalone`). The Sandbox keeps no end
+  from a refused `bind`. Only if that end's channel has already come back (the requester gave it back, so nobody is
+  there to receive it) does the Sandbox give the Workspace end back over itself, to the Workspace. Until the `bind` is
+  answered, `run` and `start` are refused `unbound`. A Sandbox is never rebound.
+- `run`: [now] `run {argv, dir?}`; [new] `cwd` replaces `dir`, `timeout_s` and `env` are
   new. `cwd`: attached, an absolute Workspace path within the attached prefix (default: the prefix), mapped into the
   runtime; standalone, a path relative to the runtime's work directory. `timeout_s` at most `policy.command_s`.
-  `env` adds variables to a fixed base [now base `PATH`, `LANG`, `ENTELIA_CALL`, `sb/runtimes.py:44-51`];
+  `env` adds variables to a fixed base [now base `PATH`, `LANG`, `ENTELIA_CALL`];
   `ENTELIA_CALL` cannot be set. **Secrets never go in `env`.** Before the command: attach (attached only), create or
   resume the runtime, pull Workspace changes (`copy`). After: write changes back (`rw`, `copy`). A failed command is
-  `ok` with its exit code [now]; `exit: null, timed_out: true` when the time limit killed it [new; now `exit: -1`,
-  `sb/runtimes.py:87-88`].
+  `ok` with its exit code [now]; `exit: null, timed_out: true` when the time limit killed it [new; now `exit: -1`].
 - `start`: launches the command in the background and answers at once; `timeout_s` at most `policy.background_s`
-  [now fixed 3600 s, `sb/runtimes.py:201`].
+  [now fixed 3600 s].
 - `poll`: **not a plain read.** The first `poll` that finds the run ended writes its changes back (`rw`, `copy`) and
   keeps the answer; later polls return it. A poll of a running run, or in an `r`, `direct` or standalone Sandbox,
   writes nothing. `lost`: the run's waiter is gone with no exit (its host restarted); its effects are unknown.
 - `cancel`: `true` if it was running and is stopped now; a cancelled run may have had effects: poll it.
-- `status`: [now] `{driver, runtime, running}` (`sb/__init__.py:222-225`); [new] an execution end sees only its own
+- `status`: [now] `{driver, runtime, running}`; [new] an execution end sees only its own
   commands.
 - `suspend`: writes back what is unwritten, then stops the runtime's processes; files and installed packages stay
   where the backend keeps them. The next `run` resumes it (`found: resumed`).
-- `dispose`: cancels every started run and removes the runtime [now, `sb/runtimes.py:279-288`].
+- `dispose`: cancels every started run and removes the runtime [now].
 
 ### 4.3 Abilities by backend
 
 | | `process` [now] | `bwrap` [now] | `container` [now] | OpenSandbox [new] |
 |---|---|---|---|---|
 | isolation | `none`: runs as the Worker's user, sees the host | `namespaces` (Linux) | `container` | `container` or `vm`, by its runtime |
-| proves a command ended | `never` [now, `sb/runtimes.py:299-302`] | `always` [now, `:322-340`] | `when_stopped` [now, `:419-426`] | to be shown by the trial |
+| proves a command ended | `never` [now] | `always` [now] | `when_stopped` [now] | to be shown by the trial |
 | connections | `copy` | `copy`, [new] `direct` | `copy`, [new] `direct` | `copy`, [new] `direct` (read-only volumes) |
 | mode `r` with `direct` | refused: cannot enforce `r` | yes, read-only bind | yes, read-only volume | yes |
 | background runs | yes, on the same host | yes | yes | yes, with status and logs |
 | suspend | no | no | [new] yes (`docker stop`) | yes (pause, resume) |
 | reclaim by the backend | no | no | no | only where its runtime pauses idle ones, and only under §7's exclusion |
-| network | the host's | none | none [now, `sb/runtimes.py:358`] | by its policy |
+| network | the host's | none | none [now] | by its policy |
 | limits it can enforce | command time, output | command time, output, processes | memory, processes, command time, output [now 512 MB, 128] | per its API |
 
 ## 5. Results
 
 **Common refusals** (nothing ran): `unknown_op`, `too_large`, `released`, `conflict` (same key, other request) [now];
 `bad_request {field}` [now without the field]; `no_scope` (the end carries no role), `not_permitted` (the role does
-not allow the operation) [new]; `unresolved_effects` (64 unsettled effects through this end) [now,
-`std/tool.py:202`]; `unsupported_policy {name}` for every operation but `describe`, `status` and `dispose` once the
+not allow the operation) [new]; `unresolved_effects` (64 unsettled effects through this end) [now]; `unsupported_policy {name}` for every operation but `describe`, `status` and `dispose` once the
 committed driver is known unable to enforce the policy (§9) [new].
 
 | Operation | Its own refusals |
 |---|---|
 | `bind` | `not_bindable` (already bound, or the end not transferred), `standalone`, `not_attachable {why}` |
-| `run`, `start` | `unbound` (attached mode, no Workspace end yet, also while a `bind` is unanswered), `disposed`, `attach_failed` (the Workspace refused the attachment) [now, `sb/__init__.py:157`], `not_attachable {why}` (the attachment cannot be used: size, kind, storage away) [now, `:276-277`], `out_of_scope` (`cwd` outside the prefix) [now, `:256-258`], `limit {name, max}` [new], `runtime_unknown` (§8) [new], `runtime_lost {generation}` (standalone only, §8) [new]; `start` also `too_many_runs {max}` [new] |
-| `poll`, `cancel` | `unknown_run` [new: also for another end's run; now `{status: "unknown"}` as an `ok`, `sb/runtimes.py:235-236`] |
+| `run`, `start` | `unbound` (attached mode, no Workspace end yet, also while a `bind` is unanswered), `disposed`, `attach_failed` (the Workspace refused the attachment) [now], `not_attachable {why}` (the attachment cannot be used: size, kind, storage away) [now], `out_of_scope` (`cwd` outside the prefix) [now], `limit {name, max}` [new], `runtime_unknown` (§8) [new], `runtime_lost {generation}` (standalone only, §8) [new]; `start` also `too_many_runs {max}` [new] |
+| `poll`, `cancel` | `unknown_run` [new: also for another end's run; now `{status: "unknown"}` as an `ok`] |
 | `suspend` | `busy {runs}` (a background run is running), `unsupported`, `disposed` |
 
 **`uncertain {call_id}`:**
 
 - `run`, `start`: the Worker was lost once the command may have started [now]; the write-back failed or could not
-  finish [now, `sb/__init__.py:278-279`]; the runtime stopped answering during the command and the backend cannot
-  prove it ended [new; now `ok` with `exit: -1`, `sb/runtimes.py:414`].
-- `poll`: the Worker was lost during it (the write-back may have happened in part), or the write-back failed [now,
-  `sb/__init__.py:261-265`].
+  finish [now]; the runtime stopped answering during the command and the backend cannot
+  prove it ended [new; now `ok` with `exit: -1`].
+- `poll`: the Worker was lost during it (the write-back may have happened in part), or the write-back failed [now].
 - `cancel`, `suspend`, `dispose`: the Worker was lost during it.
 
 | Answer | Meaning | What to do |
@@ -190,7 +188,7 @@ every change; a background command keeps them stale until it has ended ([`attach
 
 ## 6. Effects
 
-**Effect class: `nonrepeatable`, one class for the executor** [now, `sb/__init__.py:106`]. Every operation runs at
+**Effect class: `nonrepeatable`, one class for the executor** [now]. Every operation runs at
 most once; if the Sandbox's Worker is lost while one may have run, the answer is `uncertain` and nothing is run again
 by itself. A command is never run twice, also not after a Worker failure or with the same key [now, H_NR].
 
@@ -203,10 +201,9 @@ by itself. A command is never run twice, also not after a Worker failure or with
 | `suspend` | stops processes | yes (the backend's exclusion, §7) | where `effect_deadline_ms` is declared (`deadline`) |
 | `dispose` | removes the runtime | yes (idempotent by the runtime's ID) | the runtime is disposed (`process_gone`) |
 
-- **`poll` is repeat-safe on two conditions**, to be shown by the tests of Part II §10 before `describe.effects`
+- **`poll` is repeat-safe on two conditions**, to be shown by tests before `describe.effects`
   lists it: every write-back file change is conditional on the version pulled before the command
-  ([`attachment.md`](attachment.md) §5), and the copy's manifest is saved only after the whole write-back [now,
-  `sb/attachment.py:429`]. A repeated poll then finishes what the first left; a late write of the first poll fails
+  ([`attachment.md`](attachment.md) §5), and the copy's manifest is saved only after the whole write-back [now]. A repeated poll then finishes what the first left; a late write of the first poll fails
   its condition, or lands the command's own content, which the write-back promises anyway.
 - **Settling:** `check_effect`, `record_resolution`, `resolver` [now], `reconcile`, `unsettled` [new]
   ([`tool.md`](tool.md) §4.2). `check_effect` reports a fence only as the table says; nothing is `happened` or
@@ -221,7 +218,7 @@ by itself. A command is never run twice, also not after a Worker failure or with
 
 ## 7. Concurrency
 
-- **Order:** calls are served one at a time, oldest first [now, `std/tool.py:164-168`]; a `run` holds the Sandbox for
+- **Order:** calls are served one at a time, oldest first [now]; a `run` holds the Sandbox for
   the command's time. Background runs proceed in parallel, at most `policy.parallel`.
 - **Repeat:** the same key and request gets the recorded answer; the command is not run again.
 - **`suspend` is served in order** with the other calls, so it cannot overlap a `run` of the same Sandbox.
@@ -244,12 +241,11 @@ by itself. A command is never run twice, also not after a Worker failure or with
 - **Creation:** mode, connection, policy and driver are fixed by the creator (its Provider policy; Formal: "runtime
   configuration in its initial data"). **Default [new]: one Sandbox per Agent,** made by `prov` through a Provider in
   the managed tree when first needed ([`provider.md`](provider.md) §8); the Agent holds the management end. A User
-  Session hands out execution ends only. [now: one per session, made by the Session Provider and bound once,
-  `packages/session/src/entelia_session/provider.py:186-197`.]
-- **The runtime starts at the first command** [now, `sb/runtimes.py:108-123`] and is reused by later ones; never one
+  Session hands out execution ends only. [now: one per session, made by the Session Provider and bound once.]
+- **The runtime starts at the first command** [now] and is reused by later ones; never one
   per call or per turn. Each runtime has a `generation`; the next command checks that it reached the same one.
 - **A lost attached runtime** is rebuilt from the Workspace and reported `found: recreated`, `generation + 1`
-  [now as a `lost` count, `sb/__init__.py:234-243`]; what it held besides the Workspace's files is gone.
+  [now as a `lost` count]; what it held besides the Workspace's files is gone.
 - **A lost standalone runtime** is reported `runtime_lost {generation}` to that command and every later `run` or
   `start`; it is never re-created by the Sandbox (decided 27 December). Its owner disposes of the Sandbox and gets a
   new one if it still wants one [new].
@@ -260,10 +256,10 @@ by itself. A command is never run twice, also not after a Worker failure or with
 - **A Sandbox is attached to one Workspace scope for life.** When its owner's Workspace changes, the owner disposes
   of the Sandbox and makes a new one; it never rebinds.
 - **Who ends it:** the holder of the management end disposes of it. A caller lent an execution end gives that end
-  back. [now: the User Session's closer calls `dispose`, `packages/session/src/entelia_session/user.py:873-881`.]
+  back. [now: the User Session's closer calls `dispose`.]
 - **The executor ends by itself** once no end is left but its spawn end and its Workspace end, the runtime is
   disposed or was never made, nothing is in flight and no effect is unsettled; it gives both ends back and terminates
-  [now, `sb/__init__.py:188-193`]. An unsettled effect holds it [now, `tests/test_sandbox_calls.py:201`].
+  [now]. An unsettled effect holds it [now].
 - **Ending words** (README §6): `dispose` and `suspend`; no `stop`, `Stop` or `close`. A `Stop` sent to a Sandbox is
   ignored.
 
@@ -274,12 +270,12 @@ by itself. A command is never run twice, also not after a Worker failure or with
 | Field | Meaning | [now] |
 |---|---|---|
 | `isolation` | the least isolation required | none: the driver decides |
-| `cpu`, `memory_mb`, `disk_mb`, `processes` | runtime resources | container: 512 MB, 128 processes (`sb/runtimes.py:355-359`) |
-| `command_s` | the longest `run` | 30 s per Worker (`sb/runtimes.py:63`) |
-| `background_s` | the longest `start` | 3600 s per Worker (`sb/runtimes.py:201`) |
+| `cpu`, `memory_mb`, `disk_mb`, `processes` | runtime resources | container: 512 MB, 128 processes |
+| `command_s` | the longest `run` | 30 s per Worker |
+| `background_s` | the longest `start` | 3600 s per Worker |
 | `parallel` | background runs at once | unbounded |
-| `output_bytes` | kept of each stream | 8 KiB (`sb/bounded.py:11`) |
-| `copy_bytes` | largest attached scope for `copy` | 64 MiB per Worker (`sb/runtimes.py:64`) |
+| `output_bytes` | kept of each stream | 8 KiB |
+| `copy_bytes` | largest attached scope for `copy` | 64 MiB per Worker |
 | `idle_s`, `lifetime_s` | idle time before dormant; total runtime life | none |
 | `network` | `none`, `{allow: [host]}` or `open` | none (bwrap, container); the host's (process) |
 
@@ -295,9 +291,9 @@ by itself. A command is never run twice, also not after a Worker failure or with
 - **Runtimes per user** are limited by the backend (decided 27 December, [`provider.md`](provider.md) §9); a creation
   it refuses for that reason refuses the command `limit {name: "runtimes"}` and nothing ran.
 - **Output:** the last `output_bytes` of each stream, the rest dropped while it is read; a command is never blocked
-  on a full pipe [now, `sb/bounded.py:1-3`].
+  on a full pipe [now].
 - **Finished background runs:** the last 256 are kept on the runtime's host; an older one polls as `unknown_run`
-  [now, `sb/runtimes.py:171-179`].
+  [now].
 - **Waiting calls:** at most 32 accepted and unanswered; past that a request is left unread until there is room.
 - **What lasts:** project files in the Workspace; the working directory in the caller; command record, runtime
   identity and generation in the Sandbox until released or its end; installed packages, temporary files and processes
@@ -324,7 +320,7 @@ self.call(ctx, s.box, {"op": "run", "argv": ["python3", "-c", "print(2**64)"], "
 #           uncertain -> it may have run: do not repeat blindly
 ```
 
-Attached, over a Workspace scope given at creation: `examples/compositions/script_runner.py` writes a script
+Attached, over a Workspace scope given at creation: an executor writes a script
 through the Workspace, runs it with `{"op": "run", "argv": ["sh", "job.sh"], "dir": folder}` and reads its output
 back. It holds two ends and nothing else of SEL [now].
 
@@ -372,7 +368,7 @@ SEL's effect ledger (README §4).
 | S2 | `call {key, attach {mode, connection, kinds}}` | ws, or `binding` |
 | S3 | `release {below}` for our `attach` keys | ws |
 | S4 | a new execution end with the `narrow` reply; a resolver end with the `resolver` reply | the caller's end |
-| S5 | a Workspace end transferred back over the binder's end (refused `bind`) | the binder's end |
+| S5 | a Workspace end transferred back to the requester that sent it, over the end its `bind` came through (refused `bind`, B6); over itself only if that channel already came back | the `bind`'s `via`; else itself |
 | S6 | a settled resolver given back; a returned channel closed | itself |
 | S7 | at the end, the spawn end and the Workspace end given back | themselves |
 
@@ -391,7 +387,7 @@ last_lost}`, `attaching`, `spawn`, `ended`, and the Tool state. [new] format 5:
 | `ends` | dict[Endpoint, `"manage" \| "execute"`], `{handover: manage}` | each caller end's role | SF (`narrow` adds; a closed channel removes) | creation, `narrow` / channel closed | an end only while its channel is open | state bound |
 | `ws` | Endpoint \| null, creator's | the Workspace end | only SF `serve`, in the result commit (C5) of an accepted `bind`: `ws = binding` | creation or `bind` | set at most once; null iff standalone or unbound; never passed on | — |
 | `binding` [new] | Endpoint \| null, null | the end transferred with an accepted `bind`, held until its `attach` is answered | H4 (set); SF `serve` at the `bind`'s C5 (moved to `ws`); H11 (moved to `returns`); SF `serve` guard (f) (cleared when its channel came back) | accepted `bind` / `bind` answered | set only while that `bind` is in `attaching` or `work`; null whenever `ws` is set; never in `returns` at the same time | — |
-| `returns` [new] | list[`{end, via}`], [] | ends to give back over a caller's end (a refused `bind`) | H5, H11 (append), SF (transfer, remove) | refused `bind` / transferred | each `end` owned and in no other field | 32 |
+| `returns` [new] | list[`{end, via}`], [] | Workspace ends of refused `bind`s, to go back to the requester (B6 of 28 December): `via` is the end the `bind` call came through (`job.via`), never the Workspace channel | H5, H11 (append), SF (transfer, remove) | refused `bind` / transferred | each `end` owned and in no other field; `via` the `bind`'s own end | 32 |
 | `runtime` | `Runtime`, `{id, status: UNALLOCATED, generation: 0}` | the one runtime | SF (intent and result commits; self-dispose) | creation | `id` fixed before any outside call; transitions only as §5.2 | ~200 B |
 | `commands` [new] | dict[RunId, `Command {via, key, call_id, generation, status}`], {} | background runs started | SF (`start` result adds; `poll`, `cancel`, returned-end cancel update; `dispose` and self-dispose set every `running` one `cancelled`; removed when its poll is released, or cancelled with its end gone) | `start` / as said | running ones ≤ `policy.parallel`; each `via` in `ends` or holding an unsettled entry | `parallel` running + 256 ended |
 | `attaching` | list[`Attaching {job, asked, answer}`], [] | calls waiting for an attachment | H R1, R2 (append), H R7 (answer), SF (ask; remove when served) | read / served or refused | each job in `attaching` or `work`, never both [now, `:59-63`] | 32 (with `work`) |
@@ -418,13 +414,13 @@ before an intent, since an earlier call may have changed the state meanwhile (e.
 | H2 | Part I §4 | `call poll \| cancel` (R1) | execute, manage | own run, or manage [new] | not `ended` | `run` a `RunId`; in `commands` with `via` = this end, or manage | `rw` + `copy` `poll`: `attaching += Attaching(job)`; `cancel`, other `poll`: `work += job` [new; now every `poll` and `cancel` attaches, Gaps]; else `answers += refused(unknown_run \| bad_request)` | consume | `serve` |
 | H3 | Part I §4 | `call describe \| status \| suspend \| dispose \| narrow` (R1, R2) | per role | role allows | not `ended` | typed fields | `work += job` | consume | `serve` |
 | H4 | Part I §4 | `call bind {ws}` (R2) | manage | management, once | not `ended` | not standalone; `ws` and `binding` null; the end named by `ws` was transferred with the call | `binding =` that end; `attaching += Attaching(job)` | consume | `serve` (S2 through `binding`) |
-| H5 | Part I §4 | `call bind` refused | any | — | not `ended` | H4 failed | `answers += refused(not_permitted \| no_scope \| standalone \| not_bindable)`; if an end came with it: `returns += {end, via}` [new] | consume | `serve` (S5) |
+| H5 | Part I §4 | `call bind` refused | any | — | not `ended` | H4 failed | `answers += refused(not_permitted \| no_scope \| standalone \| not_bindable)`; if an end came with it: `returns += {end, via: job.via}` (back to the requester, B6) [new] | consume | `serve` (S5) |
 | H6 | Part I §3 | `call` without the role (R3) | execute, other | none | not `ended` | — | `answers += refused(no_scope)` (other) or `refused(not_permitted)` | consume | `serve` |
 | H7 | [`tool.md`](tool.md) §4.2 | settlement `call` (R4) | own end, resolver | rights and calls [now, `std/tool.py:149-153`] | not `ended` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `serve` (§5.3) |
 | H8 | README §1, §7 | malformed, unknown op, too large, released, repeat (R5) | any | — | any | shared [now, `std/keyed.py:146-165`] | `strays += 1`; `answers += refused(unknown_op \| too_large \| released)`; a repeat goes to `work` and is answered from the record | consume | `serve` |
 | H9 | README §7 | `call` that cannot be taken now (R6) | any | — | any | — | none | **defer**, until room is made (an answer sent, a call served), the waiting copy is served, or the earlier key is read | `serve` |
 | H10 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok`, check passes (R7) | the call's end | correlated: key in `calls`, same end and request | not `ended` | kind ∈ asked; `scope.mode` = `mode`; `connection` as asked [new] | `answer` set (the checked attachment); job to `work` [now, `:149-155`]; `ws` is not touched here | consume | `serve` |
-| H11 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok` failing the check, `refused` or `uncertain` (R7) | the call's end | correlated | not `ended` | — | remove the `Attaching`; `run`/`start`/`poll`: `answers += refused(attach_failed)` (not `ok`) or `refused(not_attachable {why})` (failed check) [now: `attach_failed`, `:156-157`]; `bind`: `answers += refused(not_attachable {why})`, `returns += {binding, via}`, `binding = null` [new] | consume; never answered | `serve` (S5) |
+| H11 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok` failing the check, `refused` or `uncertain` (R7) | the call's end | correlated | not `ended` | — | remove the `Attaching`; `run`/`start`/`poll`: `answers += refused(attach_failed)` (not `ok`) or `refused(not_attachable {why})` (failed check) [now: `attach_failed`, `:156-157`]; `bind`: `answers += refused(not_attachable {why})`, `returns += {binding, via: the bind job's via}` (the requester's end, not the Workspace channel the reply came on; B6 of 28 December), `binding = null` [new] | consume; never answered | `serve` (S5) |
 | H12 | README §8a | uncorrelated `reply` (R8) | any | — | any | — | `strays += 1` | consume; never answered | none |
 | H13 | README §1 | `release` (R9) | any | the end's own keys | any | shared [now, `std/record.py:70-81`] | `low` raised; released `DONE` entries dropped; malformed: `strays += 1` | consume; **defer** while a call of that end below `below` waits, until it is answered | `serve` |
 | H14 | Part I §8 | notices (R10) | any | — | any | — | `strays += 1` [new; now deferred for ever, `std/keyed.py:187-191`] | consume; never answered | none |
@@ -460,7 +456,9 @@ One control state, `serve` [now, `sb/__init__.py:161-174`]; the `ended` flag is 
    None holds → return unchanged (Rest).
 4. **Private state.** Reads all of §3; changes `setup`, `answers`, `returns`, `work`, `attaching`, `record`,
    `runtime`, `commands`, `ends`, `calls`, `resolvers`, `ended`.
-5. **Channel operations, in order.** (c) each reply (S1); each `returns` end transferred over its `via` (S5);
+5. **Channel operations, in order.** (c) each reply (S1); each `returns` end transferred over its `via` (S5), in the
+   same commit as the refusal it goes with; [new] if `via`'s channel has come back (the Sandbox holds both its ends),
+   the end is transferred over itself instead (back to the Workspace);
    (d) `uncertain` replies; (e) per call: its reply; `narrow`: `duplicate(via)`, `ends[new] = execute`, the reply
    carrying it (S4); `resolver`: as [`workspace.md`](workspace.md) II §5.1; (f) `call attach` (S2) [now, `:176-179`];
    (i) release keys (S3), give back settled resolvers, close returned channels (S6); (j) give back every end (S7).
@@ -642,13 +640,39 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 6. **Lost runtime.** Attached: `ensure` creates it again; `ok {…, runtime {generation 1, found recreated}}`.
    Standalone: `refused(runtime_lost {generation 0})`, runtime `LOST`; again on the next run; the owner: `dispose`.
 7. **Refused bind** [new]. Manage: `bind {ws: E}`. S: H4 → `binding = E`, `attaching`; C7 `call attach` on E. W:
-   `refused(no_scope)`. S: H11 `answers += not_attachable {why: no_scope}`, `returns += {E, via}`, `binding = null`;
-   (c) C1 reply and E transferred back over the binder's end. Accepted instead: H10 keeps the attachment; (e) C5
+   `refused(no_scope)`. S: H11 `answers += not_attachable {why: no_scope}`, `returns += {E, via: M}` (M, the
+   management end the `bind` came through), `binding = null`; (c) C1 reply and E transferred over M, back to the
+   requester (B6). Had the requester given M back first, E would go back over itself to the Workspace. Accepted instead: H10 keeps the attachment; (e) C5
    `ws = E`, `binding = null`, `ok {}`.
 8. **Owner gone** [new]. The last management end is given back while one execution end remains. S: (h) C6a
    `DISPOSING`; `dispose`; C6b `DISPOSED`; later `run` through the execution end: `refused(disposed)`.
 
 ## 9. [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I):
+- §3: `poll` and `cancel` check only the run ID: `sb/__init__.py:198-199`, `:261-267`; no Sandbox for a subagent
+  (since #7): `packages/agent/src/entelia_agent/harness.py:199-205`.
+- §4.1: `RunId` `sb/__init__.py:78-83`; `Output` `sb/runtimes.py:54-55`; `Changes` `sb/attachment.py:341-355`; `Found`
+  `sb/__init__.py:268-270`.
+- §4.2: `bind` `sb/__init__.py:226-232`; `run` `sb/__init__.py:200-202`, base `env` `sb/runtimes.py:44-51`, `exit: -1`
+  `sb/runtimes.py:87-88`; `start` `sb/__init__.py:271-274`, 3600 s `sb/runtimes.py:201`; `poll`
+  `sb/runtimes.py:230-259`; `cancel` `sb/__init__.py:266-267`; `status` `sb/__init__.py:222-225`; `dispose`
+  `sb/__init__.py:248-249`, `sb/runtimes.py:279-288`; settlement `std/tool.py`; mount `sb/runtimes.py:315`.
+- §4.3: proving an end `sb/runtimes.py:299-302`, `:322-340`, `:419-426`; container network `sb/runtimes.py:358`.
+- §5: `unresolved_effects` `std/tool.py:202`; `attach_failed` `sb/__init__.py:157`; `not_attachable` `:276-277`;
+  `out_of_scope` `:256-258`; `unknown` status `sb/runtimes.py:235-236`; `uncertain` on a failed write-back
+  `sb/__init__.py:278-279`, `exit: -1` `sb/runtimes.py:414`, `poll` `sb/__init__.py:261-265`.
+- §6: class `sb/__init__.py:106`; the manifest saved last `sb/attachment.py:429`; the tests that show `poll`
+  repeat-safe are §10 below.
+- §7: one at a time `std/tool.py:164-168`.
+- §8: one per session `packages/session/src/entelia_session/provider.py:186-197`; first command
+  `sb/runtimes.py:108-123`; `lost` count `sb/__init__.py:234-243`; the closer's `dispose`
+  `packages/session/src/entelia_session/user.py:873-881`; ending by itself `sb/__init__.py:188-193`, held by an
+  unsettled effect `tests/test_sandbox_calls.py:201`.
+- §9: container resources `sb/runtimes.py:355-359`; `command_s` `sb/runtimes.py:63`; `background_s`
+  `sb/runtimes.py:201`; `output_bytes` `sb/bounded.py:11`, never blocked `sb/bounded.py:1-3`; `copy_bytes`
+  `sb/runtimes.py:64`; finished runs `sb/runtimes.py:171-179`.
+- §10: the attached example is `examples/compositions/script_runner.py`.
 
 | # | Today | Proposed |
 |---|---|---|
@@ -706,7 +730,9 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 **Implementation tests** (against this Part II):
 
 - every handler row H1–H15: each refusal, each role, `unknown_run`, deferral with its condition, an `attach` answer in
-  any order with other calls, a refused `bind` giving its end back, notices and stray replies consumed;
+  any order with other calls, a refused `bind` (each reason, before and after its `attach`) sending its Workspace end
+  back to the requester over the `bind`'s own end in the commit of the refusal, and over itself when that end's
+  channel already came back (B6), notices and stray replies consumed;
 - `serve` per guard (a)–(j), with the Worker killed at each commit position C0–C7 and at each row of §5.1 item 10;
   every runtime transition of §5.2;
 - `bind`: `binding` set by H4 and moved to `ws` only at C5 or to `returns` by H11; a `run` while the `bind` is open
@@ -737,10 +763,8 @@ Provider or Agent (`tests/test_compositions.py:90-95` [now]).
 
 ## Open questions
 
-- **An end transferred with a `bind` refused before any `attach`** (`not_bindable`, `not_permitted`, `standalone`;
-  §4.2), to be listed in `open-questions.md`. Current design: it is given back over the caller's end at once, as for
-  `not_attachable`, so that no end is left in no field (Gaps). Owner to confirm, or to choose another disposal.
-
 Settled by the 27 December decisions: standalone runtime lost: `runtime_lost`, §8; `NotHere` apart from
 `unsupported_policy`, §9; `bind` through the management end, once, §4.2; runtimes per user limited by the backend,
 §9.
+Settled 28 December and written in above: B6 (the Workspace end of a refused `bind` goes back to the requester that sent
+it, over the `bind`'s own end; H5, H11, `returns`, S5).

@@ -114,6 +114,69 @@ model do not change.
   Provider, Session, Admin → Agent → outside-developer examples; each step done only when design, code and tests agree;
   Agent is the reference case for judging every service contract from the start. No SDK change found necessary.
 
+## Owner decisions of 28 December (the 25 questions on `a9419e5`)
+
+Accepting `Stop`, actually ending, and every outside resource being cleaned up are three different facts. A time limit
+never shows that an effect did not happen; a limit that needs real time uses the SDK's `RetryLater` with a stated time
+policy. No new shared protocol or SDK feature.
+
+- **A1** Model and MCP accept `Stop` only through the management end fixed at creation. **A2** Auth while stopping:
+  `refused(ending)`; looking up recorded results and settling effects stay allowed. **A3** Interaction while stopping:
+  a new `ask` is not shown; `refused(ending)`. **A4** no endless wait for a helper: a bounded number of `close` attempts
+  (time by `RetryLater` and a stated policy), then the helper is reported in `leftovers`, its duties and ends are
+  handed over or given back lawfully, and the Agent ends only if it carries no unsettled duty itself. **A5** a stopping
+  Configurator only finishes changes already in progress, safely. **A6** a Configurator may be stopped before `run`
+  through the management end fixed at creation. **A7** resources left by a failed session creation have their own
+  explicit bound. **A8** a session's ending result goes in `cleanup_required` and in the conversation record that can be
+  looked up.
+- **B1** Auth ending: settle what the store's evidence can settle first; hand the rest to the operator. **B2** Workspace
+  `close` with many entries: one final answer with `more`; the rest is taken by the existing listing (`unsettled`); the
+  Workspace does not end until the rest is handed over. No multi-answer `close`. **B3** a one-shot task answers only
+  after its effects are settled or lawfully handed over. **B4 (correction)** giving resolver ends back to a Tool is not
+  a hand-over of the duty: if the heir is gone, hand over to the stated managing party; with no one to take it, the
+  entries stay unsettled and the Agent does not end. A ledger record is not responsibility. **B5** `close` during a
+  task: the resolvers go to the task's caller by default. **B6** a refused Sandbox `bind`: the Workspace end goes back
+  to the requester that sent it.
+- **C1** an explicit `no_room` answer for the Admin User. Rejections are not stored without bound: the outside input API
+  or gateway limits admission; an accepted request has room for its result reserved. No SDK queue. **C2** Configurator
+  `status` and `lock` have a maximum size and page large lists (README §7).
+- **D1** a bound MCP's `describe` through an unbound end stays `unbound`; Registry metadata is not access. **D2** type
+  information that affects meaning is judged from committed state: a defined type is served; a Worker without its code
+  answers `NotHere`; a type outside the approved package set is refused by contract. **D3 (correction)** a child Provider
+  refusing a policy change: record the refusing Provider and its applied version; apply what can be applied above; answer
+  `ok` with the partial state and the Providers not applied (never `refused` once something applied); support an
+  explicit retry or a managed detachment; a withdrawal is complete only when every child applied it or was lawfully cut
+  off; ends already passed to a child are not claimed to lose authority at once. **D4** keep the credential reference
+  without a holder id, provided scope, expiry, resource and the trusted Worker set are checked and the deployment's trust
+  zone is stated; never described as holder-only isolation.
+- **E1** single Skills can be disabled: a per-Skill policy in the Agent's committed state, changed by `configure`, the
+  Agent's own context policy (not a Workspace or Skills-executor feature); it applies from the next inference. **E2** the
+  logical Sandbox is connected when the feature takes effect; the physical runtime on the first `run`/`start`, reused,
+  suspended or disposed by policy (approved). **E3** plan approval is optional, never a required step: the Model asks for
+  a bounded plan through an Agent built-in tool; the Agent records the candidate; a state function sends `ask`; a handler
+  records the answer; each later tool call is compared with the approved range. Never triggered just because an input is
+  large; no shared Plan standard. **E4** names approved: `inspect` parts `input`, `skills`, `helpers`; `agent__task`,
+  `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`, `agent__stop`, `agent__close`; the explicit limits
+  on Skills listed, loaded and ends held. `agent__` is the official General Agent's tool namespace toward its Model, not
+  an SEL-wide standard; a registered tool clashing with it is handled explicitly.
+- **F** `prefix: null` allowed for an upload whose scope no longer exists; an upload id is an identifier for management,
+  never authority.
+- **Final review** (next): only these points: Part I vs reference implementation kept apart; every handler states how it
+  turns input into state; every state function keeps the SDK activation meaning; every defer has a real condition;
+  ending and hand-over rules do not contradict; every state and resource has a valid lifetime and size bound; no needless
+  intermediate executor or shared protocol; the Agent is built from independent service contracts. Focus: Provider
+  partial application, the Agent's ending hand-over, Admin input admission.
+
+- **Names and numbers introduced to carry out the 28 December decisions (owner to confirm):** agent.md `handover`
+  notice, `agent__plan`, `skill__load`, `reserved_name`, `disabled_skills`; helper `close` waits 60/300/900 s; resolver
+  retries from 60 s doubling to 1 h. model.md/mcp.md/admin.md `manage` end. auth.md `ending_check`, 5 store-lookup
+  rounds 30–300 s. session.md `acknowledge` input, `keep_held` 16, `keep_created_total` 1,024. registry.md `approve`,
+  `not_approved`. admin.md 64-entry `notes` ring. provider.md `ok {complete, not_applied}`, `lagging_below`, `retry`,
+  `detach`. Outside this folder: `docs/spec/user-api.md` needs an `acknowledge` route; the supervisor relays `approve`
+  to Root.
+- **Final review (28 December):** eight points checked; four breaks found (Agent last-answer hand-over, Provider
+  `changes` trim, Session total cap, Admin reserved room) and fixed; code references moved out of every Part I.
+
 **Further corrections required before the contracts are final:**
 1. Sandbox `poll` is not a plain read: the first poll of a finished background command writes back to the Workspace;
    its repeat safety needs the sync and recovery steps verified.

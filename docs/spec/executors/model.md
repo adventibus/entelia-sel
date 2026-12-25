@@ -1,9 +1,9 @@
 # Model: one inference, one model, one backend
 
 **Status: first design, for approval before any code changes.** It builds on [`README.md`](README.md) and
-[`tool.md`](tool.md), and follows README §8 and §8a. **[now]** is the code at `entelia-sel` `2534320`, with a
-`file:line` reference; **[new]** is proposed. Formal and the Engine are not changed. Paths below are under
-`packages/model/src/entelia_model/` unless written in full.
+[`tool.md`](tool.md), and follows README §8 and §8a. **[now]** is the code at `entelia-sel` `2534320` (its
+`file:line` references are in Part II §II.9); **[new]** is proposed. Formal and the Engine are not changed. Paths
+in Part II are under `packages/model/src/entelia_model/` unless written in full.
 
 ---
 
@@ -12,16 +12,15 @@
 ## 1. Purpose
 
 - **What it does.** A Model executor answers one inference request with the next text and the tool calls the model
-  asks for. It serves one model on one backend, fixed when the executor is made [now, `__init__.py:49-54`].
+  asks for. It serves one model on one backend, fixed when the executor is made [now].
 - **What it does not do.**
-  - It keeps no conversation. Every request carries all the messages it needs [now, `__init__.py:1-5`].
-  - It never runs a tool. A tool call in its answer is data; what it means is the caller's [now, `protocol.py:9-11`].
+  - It keeps no conversation. Every request carries all the messages it needs [now].
+  - It never runs a tool. A tool call in its answer is data; what it means is the caller's [now].
   - It does not know who asks, or that an Agent exists.
-  - It does not choose or switch models, and never falls back to another backend [now, `targets.py:36-40`]. Using
+  - It does not choose or switch models, and never falls back to another backend [now]. Using
     another model means using another Model executor. [new] A provider's own fallback is asked for only if the
     creator set `fallback: true`; the answer always names the model that answered (decision F2).
-  - It writes no system text of its own. The caller's system text and tools go to the backend as given [now,
-    `claude.py:1-4`].
+  - It writes no system text of its own. The caller's system text and tools go to the backend as given [now].
 
 ## 2. Endpoint
 
@@ -30,14 +29,17 @@
 - **Duplicated:** a duplicate is an equal end; its calls are its own (`tool.md` §3).
 - **Given back:** a caller gives its end back when it is done; a Model with no end out holds nothing and no Worker [now].
 - **Ends in answers:** none, except resolver ends ([`tool.md`](tool.md) §2).
+- **The management end [new]** (decision A1 of 28 December) is the creator's, named at creation, or none; it is never
+  lent, and a duplicate of it is an ordinary calling end. It is the only end through which `Stop` is accepted (§8).
 
 ## 3. Authority
 
 - **Every end of a Model's channel carries the same rights:** `infer`, `describe` [new], and, where its class is not
   `read`, the settlement operations of [`tool.md`](tool.md) §4.2 for the calls made through that end.
 - **No scope and no principal.** A Model binds no authority to an end.
-- **No narrower end and no management end.** Ending a Model is its creator's business (a Provider, or whoever spawned
-  it).
+- **No narrower end.** [new] **One management end** (§2), for `describe` and the `Stop` notice only: `infer` and the
+  settlement operations through it are `refused(not_permitted)`. Ending a Model is its creator's business (a Provider,
+  or whoever spawned it), through that end.
 - **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model keeps no budget [now] and
   binds none to an end (decision C8 of 27 December): limiting spend is the Provider's policy (at creation) or the
   backend account's; an Agent manages its own task budget from the `usage` it is answered. There is no budget system
@@ -55,10 +57,10 @@
 | `system` | `str` | no, default `""` | the system text |
 | `messages` | `[Message]`, at least one | yes | the conversation so far, oldest first |
 | `tools` | `[Tool]` | no, default `[]` | the tools the model may ask for |
-| `stream` | `{ref: str, turn?: any}` | no | where text is shown while it is generated; a hint, not part of the call's identity [now, `__init__.py:97-98`] |
+| `stream` | `{ref: str, turn?: any}` | no | where text is shown while it is generated; a hint, not part of the call's identity [now] |
 | `wait_s` | `int`, 1..`retry_s` | no, default `retry_s` | [new] a shorter bound on the retries of passing failures for this request (§9); part of the call's identity (decision F4 of 27 December) |
 
-`Message` is one of [now, `protocol.py:25-42`]:
+`Message` is one of [now]:
 - `{role: "user", text: str}`; [new] or `{role: "user", parts: [Part]}`;
 - `{role: "assistant", text?: str, calls?: [Call]}`;
 - `{role: "tool", id: str, content: any}`, the result of the call with that `id`; [new] `error?: bool`, set when the
@@ -77,7 +79,7 @@ lists it in `describe.input_parts`. (Image input waits, by decision of 25 Decemb
 |---|---|---|
 | `text` | `str` | the model's text, all text parts joined |
 | `calls` | `[Call]` | the tool calls it asks for, in order |
-| `stop` | `"end" \| "tool" \| "refusal" \| "max_tokens"` | why it stopped [now, `protocol.py:22`] |
+| `stop` | `"end" \| "tool" \| "refusal" \| "max_tokens"` | why it stopped [now] |
 | `usage` | `{input_tokens: int, output_tokens: int, cache_read_tokens?: int, cache_write_tokens?: int} \| null` | [new] what the backend counted; `null` if it said nothing |
 | `model` | `str \| null` | [new] the model that answered, as the backend names it; it may differ from the executor's when the backend served a fallback |
 | `parts` | `[{type: "text", text} \| {type: "call", id, name, input}]` | [new] text and calls in the order the model gave them; `text` and `calls` stay, made from it |
@@ -103,19 +105,18 @@ lists it in `describe.input_parts`. (Image input waits, by decision of 25 Decemb
 ### 4.3 Settlement operations
 
 Only where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, and [new] `unsettled`, exactly as
-[`tool.md`](tool.md) §4.2. A `read` Model refuses them `unknown_call` [now, `std/src/entelia_std/tool.py:225-226`].
+[`tool.md`](tool.md) §4.2. A `read` Model refuses them `unknown_call` [now].
 `reconcile` is not offered (`unknown_op`).
 
 ## 5. Results
 
-**`infer`.** `stop` is `tool` when `calls` is not empty and the backend gave no other reason [now,
-`protocol.py:50-52`]. A model's refusal to answer is `ok` with `stop: "refusal"`, not a refusal of the call.
+**`infer`.** `stop` is `tool` when `calls` is not empty and the backend gave no other reason [now]. A model's refusal to answer is `ok` with `stop: "refusal"`, not a refusal of the call.
 
 | `why` | When | Status |
 |---|---|---|
-| `bad_request` | `system` not text, `messages` empty or not a list, `tools` not a list | [now, `protocol.py:27-29`]; [new] also `wait_s` not an integer in 1..`retry_s` |
-| `bad_message` | a message of none of the three forms | [now, `protocol.py:30-39`] |
-| `bad_tool` | a tool without a text `name` | [now, `protocol.py:40-41`] |
+| `bad_request` | `system` not text, `messages` empty or not a list, `tools` not a list | [now]; [new] also `wait_s` not an integer in 1..`retry_s` |
+| `bad_message` | a message of none of the three forms | [now] |
+| `bad_tool` | a tool without a text `name` | [now] |
 | `unsupported: <what>` | a part type, a message flag or an option this backend does not take (`describe` says which) | [new] |
 | `too_long` | the backend said the request exceeds its context | [new] |
 | `rate_limited` | the backend kept refusing for load past the retry bound (§9) | [new] |
@@ -124,11 +125,12 @@ Only where the class is not `read`: `check_effect`, `record_resolution`, `resolv
 | `rejected: <status>` | any other answer of the backend that it did nothing | [new]; replaces `backend_error` for this case |
 | `bad_response` | class `read` only: the backend answered something that cannot be read as a result | [new]; replaces `backend_error` for this case |
 | `unavailable` | class `read` only: the backend could not be reached or did not answer, past the retry bound | [new] |
-| `backend_error` | [now] every backend failure that is not passing (`__init__.py:120-122`, `__init__.py:126-128`) | replaced by the rows above |
-| `program_error` | [now] an unexpected exception, after 3 attempts, class `read` (`std/src/entelia_std/tool.py:358`) | [new] `bad_response` |
+| `backend_error` | [now] every backend failure that is not passing | replaced by the rows above |
+| `program_error` | [now] an unexpected exception, after 3 attempts, class `read` | [new] `bad_response` |
 
 Plus the envelope refusals of [`tool.md`](tool.md) §5 (`unknown_op`, `too_large`, `released`, `conflict`,
-`unresolved_effects`). `uncertain` only where the class is not `read`: the request was sent and no usable answer came,
+`unresolved_effects`), [new] `not_permitted` (an operation through the management end other than `describe`), and
+[new] `ending`: the Model accepted `Stop` (§8) and takes no new call; nothing was sent. `uncertain` only where the class is not `read`: the request was sent and no usable answer came,
 so the backend may have acted (charged, or done what a non-pure backend does). A `read` Model never answers
 `uncertain`.
 
@@ -143,13 +145,14 @@ so the backend may have acted (charged, or done what a non-pure backend does). A
 | `refused(too_long)` | shorten the conversation (a caller's compaction), then send under a new key |
 | `refused(rate_limited / unavailable)` | try later under a new key, or use another Model executor |
 | `refused(unauthorized / unknown_model / rejected)` | an operator's matter; another Model executor may serve |
+| `refused(ending)` [new] | nothing was sent; this Model takes no new call. Use another Model executor |
 | `uncertain {call_id}` (non-read classes only) | the backend may have acted. A new call under a new key accepts a second charge and is no evidence about the first. Close the first call `happened` (basis `statement`), the usual close for a Model, or settle it as [`tool.md`](tool.md) §6 says |
 
 ## 6. Effects
 
 - **Effect class.** The executor's own: `read` unless its creator asked for a stricter one, and never weaker than its
-  backend's driver promises; it only ever gets stricter [now, `__init__.py:54`, `__init__.py:78-89`]. For the shipped
-  drivers it is `read` [now, `claude.py:22`, `chat_completions.py:60`, `scripted.py:21`].
+  backend's driver promises; it only ever gets stricter [now]. For the shipped
+  drivers it is `read` [now].
 - **What class `read` covers here, exactly.** *Covered:* the request changes nothing that a later request or another
   party can observe through the backend: no stored conversation, file, tool run or other state. *Not covered, and may
   happen once per attempt:* billing and token quota (a request is charged each time it is sent: each retry within the
@@ -161,12 +164,12 @@ so the backend may have acted (charged, or done what a non-pure backend does). A
   have the same request and be answered `ok`. `inspected` needs a fence and evidence from the backend that decides
   what the request did.
 - **No fallback inside Entelia:** a Worker that cannot serve the executor's target leaves the call unanswered for
-  another Worker [now, `targets.py:36-40`]. [new] A backend that may itself answer with another model reports it in
+  another Worker [now]. [new] A backend that may itself answer with another model reports it in
   `model`.
 - **Streaming is a hint.** Text shown while it is generated is not committed and may differ from the answer; only the
-  answer counts [now, `__init__.py:34-46`].
+  answer counts [now].
 - **Kept:** each answer until its key is released. Only the operation of a request is kept in the effect ledger, never
-  what it says [now, `__init__.py:100-103`].
+  what it says [now].
 
 ## 7. Concurrency
 
@@ -179,9 +182,19 @@ so the backend may have acted (charged, or done what a non-pure backend does). A
 ## 8. Lifecycle
 
 - **Creation:** by a Provider or any creator, with `target`, `model`, `options`, the class and [new] `limits`,
-  `retry_s`, `fallback`, all fixed then.
-- **Ending words (README §6):** none accepted. A Model is ended by its creator. A notice it does not accept is read and
-  has no effect (`tool.md` §8).
+  `retry_s`, `fallback` and the management end (or none), all fixed then.
+- **Ending words (README §6)** [new] (decision A1 of 28 December): only the `Stop` notice, and only through the
+  management end. A `Stop` through any other end, a second `Stop`, and every other notice are read and have no effect
+  (`tool.md` §8); a Model created with no management end accepts no `Stop`. After `Stop` the Model takes no new call:
+  each is answered `refused(ending)`, except a repeat (its recorded answer) and, for classes other than `read`, the
+  settlement operations `check_effect`, `record_resolution`, `unsettled` (served, so callers can still settle
+  `uncertain` calls). Calls read before `Stop` are answered: one waiting out a passing failure (§9) is answered
+  `refused(ending)` at once, because its last attempt was not sent, was refused, or (class `read`) could change
+  nothing. Then every end is given back and the Model ends. A call that reaches an end after that comes back to its
+  sender unread (`returned`). Unsettled calls stay in the effect ledger, where the operator settles them (`tool.md`
+  §3); a Model has no `reconcile` that could settle them first. Accepting `Stop`, ending and the backend's own clean-up
+  are three facts: a Model holds no outside resource after its last answer, so ending leaves nothing to clean up
+  there.
 - **Lifetime and clean-up:** an answer leaves when its key is released or its end given back; nothing else outlasts a
   call (no conversation, no stream). Unsettled calls (non-read classes only) never leave by clean-up
   ([`tool.md`](tool.md) §8).
@@ -189,17 +202,15 @@ so the backend may have acted (charged, or done what a non-pure backend does). A
 ## 9. Limits
 
 - **Passing failures are retried, within a bound.** [now] a timeout, a lost connection or a status 408, 425, 429, 5xx,
-  529 is retried after a growing pause, with no bound; the caller waits (`targets.py:32-35`,
-  `std/src/entelia_std/runtime.py:125`). [new] Retried until `retry_s` (fixed at creation, default 600) has passed
+  529 is retried after a growing pause, with no bound; the caller waits. [new] Retried until `retry_s` (fixed at creation, default 600) has passed
   since the first attempt, or the request's `wait_s` if it gave a shorter one; then `refused(rate_limited)` for 429,
   else `refused(unavailable)` for `read` and `uncertain` for other classes. Every Worker applies the same bound to
   the call. [new] While one request waits between attempts, other requests of the same executor are served.
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger one is
-  `refused(result_too_large: …)` for `read` and cut to `ok {truncated, bytes}` for other classes [now,
-  `std/src/entelia_std/bounds.py:151-173`, `std/src/entelia_std/tool.py:222`].
+  `refused(result_too_large: …)` for `read` and cut to `ok {truncated, bytes}` for other classes [now].
 - **What may differ by backend**, said in `describe`: context and output limits, accepted input parts, whether tools
   and streaming are supported, which options are accepted, whether `usage` and `model` are reported, and the effect
-  class. The request and result forms are the same for every backend [now, `protocol.py:1-3`].
+  class. The request and result forms are the same for every backend [now].
 
 ## 10. Examples
 
@@ -222,14 +233,15 @@ def answered(self, ctx, key, call, out):              # handler: records the ans
         self.answer_later(ctx, job, out)          # uncertain is passed on, never made a refusal
 ```
 
-The same code serves any backend; `examples/compositions/analyst.py` is this pattern with a Workspace.
+The same code serves any backend.
 
 ---
 
 # Part II: reference implementation (`entelia/model`)
 
 `Model` is a [`tool.md`](tool.md) Part II `ToolService`: it reuses the shared bookkeeping, handlers H1–H15 and
-`serve`. What follows is Model's own: its rows, its state, the steps of `serve` that differ, and its backend.
+`serve`. What follows is Model's own: its rows, its state, the steps of `serve` that differ, [new] the control state
+`STOPPING` with its function `stopping`, and its backend.
 
 ## II.1 Contracts
 
@@ -241,7 +253,8 @@ The same code serves any backend; `examples/compositions/analyst.py` is this pat
 
 ## II.2 Message inventory
 
-**Received on any end** (every end is a calling end; resolver ends only for non-read classes):
+**Received on any end** (every end but the management end is a calling end; resolver ends only for non-read classes;
+[new] the management end, `manage`, takes `describe` and `Stop`):
 
 | Kind | Variants |
 |---|---|
@@ -251,11 +264,14 @@ The same code serves any backend; `examples/compositions/analyst.py` is this pat
 | `call` other op (`reconcile` included) | unknown op |
 | `release` | as `tool.md` §II.2 |
 | `reply` | always uncorrelated (a Model makes no calls) |
-| `Stop` | from its creator (for example a session's `U`, `session.md` §4.4) |
+| `Stop` | from its creator (for example a session's `U`, `session.md` §4.4): [new] through `manage` (accepted once), or through any other end (no effect) |
+| any `call` after `Stop` [new] | a repeat; a settlement call; any other (answered `ending`) |
+| `call` through `manage` [new] | `describe`; any other op (`not_permitted`) |
 | `withdraw {key}` | from a caller that stopped waiting |
 | other notices, uninterpretable bytes | as `tool.md` §II.2 |
 
-**Sent:** `reply` per call; resolver ends (non-read only); `close` of given-back channels.
+**Sent:** `reply` per call; resolver ends (non-read only); `close` of given-back channels; [new] in `stopping`, every
+end given back over itself.
 
 ## II.3 State schema
 
@@ -271,14 +287,18 @@ The same code serves any backend; `examples/compositions/analyst.py` is this pat
 | `limits` | `dict`, `{}` | [new] `context_tokens`, `output_tokens`, `input_parts`, `tools`, `streaming` (F1) | creator only | creation | constant |
 | `retry_s` | `int`, 600 | [new] the retry bound (F1) | creator only | creation | constant |
 | `fallback` | `bool`, `false` | [new] whether the provider's own fallback may be asked for | creator only | creation | constant |
+| `manage` | `Endpoint \| null`, `null` | [new] the management end (A1 of 28 December) | creator only; cleared when its channel closes | creation | never a calling end; ≤ 1 |
+| `phase` | `OPEN \| STOPPING`, `OPEN` | [new] the control state | M8a (`ctx.enter(STOPPING)`) | creation | only advances |
 | `retrying` | `list[Retry]`, `[]` | [new] `Retry {via, key, since: int, next: int}`: `since`, the first passing failure of a call not yet answered; `next`, the earliest time of its next attempt; both in ms from the Worker's clock (a backend fact, like the ledger's `at`) | `serve` on a passing failure (adds, or sets `next`; `since` never changes); removed when the call is settled or its channel closes | first passing failure / settled | one per job in `work`, so ≤ 32 |
 
 No conversation, secret or stream position is ever in the state.
 
 ## II.4 Handlers
 
-Model has no handler class of its own; these are the rows of `tool.md` §II.4 as they apply to Model's messages. All in
-control state `serve`. "Answer later" is recorded in `answers` and sent by `serve`.
+Model has no handler class of its own; these are the rows of `tool.md` §II.4 as they apply to Model's messages. M1–M5
+are taken in control state `OPEN`; [new] M12–M13 replace them in `STOPPING` (M11 in both, before M1); the others in
+both. "Answer later" is
+recorded in `answers` and sent by the state function (`serve` or `stopping`).
 
 | # | Contract | Message type | Endpoint | Authority | Validation | State mutation | Disposition | Then |
 |---|---|---|---|---|---|---|---|---|
@@ -289,9 +309,13 @@ control state `serve`. "Answer later" is recorded in `answers` and sent by `serv
 | M5 | §5 | `call`, other op | any | — | `op ∉ OPS` | answer later `unknown_op` (H4) | consume | `serve` sends |
 | M6 | `tool.md` §4.1 | `release` | calling | — | H9–H11 | as H11 | consume / defer by H10 | — |
 | M7 | README §8a | `reply` | any | — | never correlated | `strays += 1` (H13) | consume | — |
-| M8 | §8 | `Stop` | any | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume: a Model accepts no ending word | — |
+| M8 | §8 | `Stop` | any end but `manage`; or `manage` in `STOPPING` | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
+| M8a | §8 | `Stop` [new] | `manage` | management | well-formed; `phase = OPEN` | `ctx.enter(STOPPING)` | consume | `stopping` (next activation) |
 | M9 | `tool.md` §5 | `withdraw {key}` | calling | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition; [new] consume: the call is still served and answered | — |
 | M10 | — | other notices; uninterpretable | any | — | — | `strays += 1` [new for notices] | consume | — |
+| M11 | §3 | `call` other than `describe` [new] | `manage` | none for it | op ≠ `describe` | answer later `refused(not_permitted)` | consume | the state function sends |
+| M12 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as in `OPEN` | `phase = STOPPING` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `stopping` has served `work`) | `stopping` |
+| M13 | §8 | any other well-formed `call` (a new `infer` or `describe`, `resolver` included) [new] | any | — | `phase = STOPPING`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | `stopping` sends |
 
 ## II.5 State function `serve`
 
@@ -324,7 +348,7 @@ The `serve` of `tool.md` §II.5, with Model's steps marked.
    5. Other classes: the `idempotent`/`deduplicated`/`nonrepeatable` paths of `tool.md` §II.5 step 4, with the ledger
       keeping only `{op}` (`shown`, `__init__.py:100-101`) and no result body (`retain_results = False`).
    `describe` [new]: local; reads `model`, `limits`, `options`, `retry_s`, `fallback`, `effect`; **commit** with the reply.
-8. **Next control state.** Always `serve`.
+8. **Next control state.** `serve`; [new] M8a moves it to `STOPPING`.
 9. **Rest or release.** Rest as `tool.md`. `Unresolvable` (no such driver, service, secret or allowed endpoint): the
    activation ends with nothing committed; another Worker serves. [now] `Transient` ends the activation with nothing
    committed and no bound; [new] `RetryLater` once every job left in `work` waits for its `next` (step 4.4).
@@ -335,6 +359,38 @@ The `serve` of `tool.md` §II.5, with Model's steps marked.
 | during or after the inference, before its commit (`read`) | the call is read again and inferred again | paid again; the caller sees one answer |
 | after the `Retry` commit [new] | the same call, the same `since` and `next`: the bound is not restarted, and the calls behind it are served | — |
 | non-read class | as `tool.md` §II.5 item 10 | as there |
+
+## II.5a State function `stopping` (control state `STOPPING`) [new]
+
+1. **Meaning.** Finish what was read before `Stop`, then give every end back and end (A1 of 28 December).
+2. **Precondition.** `phase = STOPPING`, entered by M8a in an earlier activation.
+3. **Guards in priority order.** No end left: terminate → jobs in `work` with a `Retry`: answer `refused(ending)` →
+   nothing owed at activation start (`answers`, `work` and `INTENT` entries all empty before this function runs, so no
+   handler of this activation read anything needing an answer, and none deferred: H5 and H10 defer only while something
+   waits): give every end back → else owed answers → `INTENT` entries → calls in `work`.
+4. **State read and changed.** As `serve`; `work` grows only by M12; `retrying` only shrinks.
+5. **Channel operations.** `reply`; `close` of given-back channels; `transfer(e, via=e)` of every end it holds
+   (calling, resolver and `manage`); `ctx.terminate()`.
+6. **Backend operations.** Only for calls already read, as `serve` step 4 (no new attempt for a job with a `Retry`);
+   the ledger for settlement calls (non-read classes).
+7. **Execution order and commits.**
+   1. If no end is left: `ctx.terminate()`, the first and only commit of this activation. Ends.
+   2. Each job with a `Retry`: answer `refused(ending)`, remove the `Retry` and the job; for a non-read class the
+      call's reservation is closed as for a call refused before sending (`tool.md` §II.5). **Commit** with the replies.
+      Its last attempt was `NotSent`, `Rejected(rate_limited)`, or (class `read`) `Unknown(lost)` with no effect to
+      settle, so this refusal is not a guess about an effect.
+   3. If `answers`, `work` and `INTENT` entries were empty when this function began: give every end back; **commit**.
+      Ends. `UNCERTAIN` entries stay in the ledger, where the operator settles them (`tool.md` §3).
+   4. Otherwise steps 1–6 of `serve` for what is read (M12's repeats and settlement calls, M13's `refused(ending)`
+      answers, calls read before `Stop`), with their commits. Ends; the give-back waits for an activation that starts
+      with nothing owed.
+8. **Next control state.** `STOPPING`, until it terminates.
+9. **Rest or release.** Never at rest while it holds an end: after item 7.2 or 7.4 another activation follows; after
+   the give-back commit the next activation terminates. Callers that keep sending settlement calls keep the Model in
+   `STOPPING` as long as they send; each is answered.
+10. **Recovery.** Lost before a commit of 7.2 or 7.4: the next activation repeats it from what was committed (`serve`'s
+    item 10). Lost before the give-back commit: the messages are read again and 7.3 or 7.4 runs again. Lost after it:
+    the next activation finds no end and terminates.
 
 ## II.6 Backend interface
 
@@ -381,6 +437,8 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 ## II.7 Lifetime, clean-up, trust boundaries
 
 - `Kept` entries as `tool.md` §II.7; `retrying` entries leave with their call. Nothing else is kept per request.
+  [new] `manage` leaves when its channel closes; after that the Model can no longer be stopped and lives until its
+  creator's lifecycle ends it, as one created with no management end.
 - For class `read`, nothing is reserved in the effect ledger, and the Worker needs none (`__init__.py:74-76`).
 - Trust boundary: spend is limited only by the Provider's policy and the backend account (§3).
 
@@ -392,13 +450,29 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 3. **Passing failure:** `call(2, infer)` → 503 → [now] `Transient`, nothing committed, later `ok`. [new] `Retry {since}`
    committed, `RetryLater`; past `retry_s`: `refused(unavailable)`.
 4. **Stopped:** the caller stops waiting on its own side (or sends `withdraw`, read by M9 and ignored); the Model still
-   answers; the caller ignores the answer and releases the key.
+   answers; the caller ignores the answer and releases the key. [new] **Ended:** the creator sends `Stop` through
+   `manage`: M8a enters `STOPPING`. `stopping` answers a job waiting for its `Retry.next` `refused(ending)` (commit),
+   answers a call read before `Stop`, answers a new `infer` `refused(ending)` (M13) and a repeat from its record (M12);
+   in an activation that starts with nothing owed it gives every end back (commit); the next activation terminates. A
+   `Stop` through a duplicate of `manage` is read and changes nothing (M8).
 5. **Recovered:** Worker lost after the inference and before the commit → next Worker reads `call(3)` again → infers
    again → `ok` (possibly a different text). The caller sees one answer.
 6. **[new] Non-read class:** a service declared `idempotent` by the operator; the answer is lost after sending →
    `uncertain {call_id}`.
 
 ## II.9 [now] versus [new], and gaps
+
+**Where Part I's [now] statements are in the code** (moved out of Part I; `tool.py`, `bounds.py`, `runtime.py` are in
+`std/src/entelia_std/`):
+- §1: `__init__.py:49-54`, `__init__.py:1-5`, `protocol.py:9-11`, `targets.py:36-40`, `claude.py:1-4`.
+- §4.1: `__init__.py:97-98` (stream a hint), `protocol.py:25-42` (`Message`), `protocol.py:22` (`stop`).
+- §4.3: `tool.py:225-226`.
+- §5: `protocol.py:50-52`; `bad_request` `protocol.py:27-29`, `bad_message` `protocol.py:30-39`, `bad_tool`
+  `protocol.py:40-41`, `backend_error` `__init__.py:120-122` and `__init__.py:126-128`, `program_error` `tool.py:358`.
+- §6: `__init__.py:54`, `__init__.py:78-89`; shipped drivers `claude.py:22`, `chat_completions.py:60`, `scripted.py:21`;
+  `targets.py:36-40`, `__init__.py:34-46`, `__init__.py:100-103`.
+- §9: `targets.py:32-35`, `runtime.py:125`; `bounds.py:151-173`, `tool.py:222`; `protocol.py:1-3`.
+- §10: `examples/compositions/analyst.py` is the example's pattern with a Workspace.
 
 | # | [now] | [new] |
 |---|---|---|
@@ -416,7 +490,8 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 | 12 | limits and the retry wait would come from the Worker's configuration | `limits`, `retry_s` in state at creation (F1) |
 | 13 | no way to wait less than the retry bound for one request | optional `wait_s` ≤ `retry_s`, in the call's identity (F4) |
 | 14 | the request schema is checked in `invoke`, after the intent and the ledger reservation for a non-read class | checked by the handler (M2): nothing recorded |
-| 15 | `Stop` and `withdraw` deferred for ever (`keyed.py:187-191`) | read and ignored (M8, M9) |
+| 15 | `Stop` and `withdraw` deferred for ever (`keyed.py:187-191`) | `withdraw` read and ignored (M9); `Stop` accepted through `manage` only (M8a, `stopping`), elsewhere read and ignored (M8) |
+| 16 | no management end, never ends | `manage`; `OPEN`, `STOPPING`; `refused(ending)`, `not_permitted` through `manage` |
 
 **Gaps found in the code.**
 - **A `Stop` or `withdraw` that reaches a Model is never read** (`keyed.py:187-191`): the channel it came on can never be
@@ -440,8 +515,14 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 ## II.10 Tests
 
 **Implementation tests:**
-- one per row M1–M10: each schema refusal recorded by the handler with nothing sent and no ledger row (M2); `Stop` and
-  `withdraw` read, after which a given-back channel closes (M8, M9); an uncorrelated reply dropped with no reply (M7);
+- one per row M1–M13: each schema refusal recorded by the handler with nothing sent and no ledger row (M2); `Stop`
+  through a calling end or a duplicate of `manage`, and `withdraw`, read with no effect, after which a given-back
+  channel closes (M8, M9); `Stop` through `manage` enters `STOPPING` (M8a); `infer` through `manage` is
+  `not_permitted` (M11); after `Stop` a repeat answered from the record and a settlement call served (M12), a new call
+  `refused(ending)` and nothing left unread at the give-back (M13); an uncorrelated reply dropped with no reply (M7);
+- `stopping`: a job waiting for its `next` answered `ending` with no backend attempt; calls read before `Stop` answered;
+  every end given back in an activation that began with nothing owed; termination in the next; the Worker lost before
+  and after each commit;
 - `serve`: the class grows before the first serving and never after (a Worker whose driver promises `nonrepeatable`
   makes a `read` executor `nonrepeatable` for good); the retry bound from a committed `since`, kept across a lost
   Worker; `wait_s` shorter than `retry_s`; a call waiting for its `next` while a later call is served and answered;
@@ -454,6 +535,8 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 - each refusal of §5 from a crafted request; `wait_s` above `retry_s` is `bad_request`; the same key with another
   `wait_s` is `conflict`;
 - two Workers with different configuration give the same `describe` and the same retry outcome for one executor;
+- `Stop` through the management end ends the Model with every end given back; through any other end it changes
+  nothing; a call after the give-back comes back `returned`;
 - a summariser like §10 runs against the scripted driver, a fake `anthropic` and a fake `openai-compatible` server, with
   no caller change; no Registry, Provider or Agent; a Model restart is seen only as one of the three answers.
 
@@ -464,9 +547,7 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 Settled 26 December and written in above: F1 (`limits`, `retry_s` in state), F2 (bounded retries; `model` and
 `usage` in every answer; fallback only when the creator allows it), what class `read` covers. Settled 27 December and
 written in above: C8 (budgets by Provider and backend policy, no per-end limits for now, no SDK budget system), F4
-(optional `wait_s`).
+(optional `wait_s`). Settled 28 December and written in above: A1 (`Stop` only through the management end fixed at
+creation; `refused(ending)` after it; `stopping`).
 
-**Open (for the owner):** should a Model accept `Stop` from its creator? Part I says it accepts no ending word, while
-README §6 makes `Stop` the generic request to end, and a session's `U` waits for each child it stopped to give its end
-back (`user.py:638-643`). Part II reads and ignores it (M8): that no longer blocks the channel, but does not end the
-Model.
+No open question is left in this file.
