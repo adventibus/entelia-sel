@@ -22,23 +22,23 @@ parts are removed: the same call again finds the answer. Between the two steps t
 publishes the same bytes once more, as a repeated ``write`` does. So every one of these calls is
 ``idempotent`` (SEL4).
 
-**Bounds** (the Worker's configuration): ``max_file_bytes`` for one file; ``upload_bytes`` for all parts
-staged in one scope; ``OPEN`` uploads in one scope. Uploads with no new part for ``upload_ttl_s`` are
-removed, by a thread of every Worker that serves the storage."""
+**Bounds** (the executor's committed ``limits``, the same on every Worker): ``max_file_bytes`` for one file;
+``upload_bytes`` for all parts staged in one scope; ``OPEN`` uploads in one scope. Uploads with no new part for
+``upload_ttl_s`` are removed by ``sweep``, a guarded step of the Workspace's own state function (workspace.md §5.1
+(f)), never by a thread.
+
+**For management** (workspace.md §4.2): ``staged`` lists the uploads under way, each named by an ``id``
+``<scope dir>/<upload name>``, an identifier for the management end and never authority; ``cancel`` removes one."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
-import threading
 from typing import Any, Iterator, TypeGuard
 
 from entelia_std import bounds
 from entelia_std import protocol as P
-
-log = logging.getLogger("entelia_workspace.parts")
 
 STAGE = "/.entelia/uploads"
 ENDED = "ended"
@@ -49,16 +49,7 @@ NAME = re.compile(r"(\d{15})-(\d{7})")
 OPS = ("write_part", "write_end", "write_status", "write_cancel")
 
 
-def max_file(cfg: dict) -> int:
-    return int(cfg.get("max_file_bytes") or 256 << 20)
-
-
-def staged_most(cfg: dict) -> int:
-    return int(cfg.get("upload_bytes") or 2 * max_file(cfg))
-
-
-def ttl(cfg: dict) -> float:
-    return float(cfg.get("upload_ttl_s") or 24 * 3600)
+ID = re.compile(r"[0-9a-f]{24}/[0-9a-f]{32}")
 
 
 def part_most() -> int:
@@ -134,7 +125,7 @@ class Wrong(Exception):
     """What was sent is not the file announced: nothing was published."""
 
 
-def operate(store: Any, resource: str, prefix: str, path: str, req: dict, cfg: dict) -> dict:
+def operate(store: Any, resource: str, prefix: str, path: str, req: dict, limits: Any) -> dict:
     """One of ``OPS``, on a path already checked against the scope."""
     op, upload, size, sha = req["op"], req.get("upload"), req.get("size"), req.get("sha256")
     if not isinstance(upload, str) or not 0 < len(upload) <= 128 or not natural(size) \
@@ -142,8 +133,8 @@ def operate(store: Any, resource: str, prefix: str, path: str, req: dict, cfg: d
         return P.refused("bad_request")
     if not hasattr(store, "place"):
         return P.refused("not_supported: this storage takes no file in parts")
-    if size > max_file(cfg):
-        return P.refused(f"too_large: {size} bytes, at most {max_file(cfg)} in one file")
+    if size > limits.max_file_bytes:
+        return P.refused(f"too_large: {size} bytes, at most {limits.max_file_bytes} in one file")
     up = Upload(store, resource, prefix, path, req)
     if op == "write_cancel":
         up.remove()
@@ -151,7 +142,7 @@ def operate(store: Any, resource: str, prefix: str, path: str, req: dict, cfg: d
     ended = up.ended
     if op == "write_status":
         return P.ok({"next": size if ended else up.next, "ended": ended is not None, "part_bytes": part_most(),
-                     "max_bytes": max_file(cfg)})
+                     "max_bytes": limits.max_file_bytes})
     at = store.stat(resource, prefix, path)  # a link on the way, or a directory there: refused before any part is kept
     if at is not None and at["kind"] != "file":
         return P.refused("not_a_file")
@@ -159,12 +150,12 @@ def operate(store: Any, resource: str, prefix: str, path: str, req: dict, cfg: d
         if ended:
             up.drop_parts()  # a kill may have left some
         return ended or end(up, prefix, path, req)
-    return P.refused("ended") if ended else part(up, req, cfg)
+    return P.refused("ended") if ended else part(up, req, limits)
 
 
-def part(up: Upload, req: dict, cfg: dict) -> dict:
-    from . import _decoded
-    offset, data = req.get("offset"), _decoded(req.get("data"))
+def part(up: Upload, req: dict, limits: Any) -> dict:
+    from .requests import decoded
+    offset, data = req.get("offset"), decoded(req.get("data"))
     if not natural(offset) or not data:
         return P.refused("bad_request")
     if len(data) > part_most():
@@ -179,10 +170,10 @@ def part(up: Upload, req: dict, cfg: dict) -> dict:
         if up.name not in under_way and len(under_way) >= OPEN:
             return P.refused(f"too_many_uploads: {OPEN} are under way")
         staged = sum(size for names in up.uploads.values() for size, _ in names.values())
-        if staged + len(data) > staged_most(cfg):
-            return P.refused(f"quota: {staged} bytes are staged, at most {staged_most(cfg)}")
+        if staged + len(data) > limits.upload_bytes:
+            return P.refused(f"quota: {staged} bytes are staged, at most {limits.upload_bytes}")
     if not up.store.create(up.resource, "/", up.file(offset, len(data)), data):
-        return P.refused(f"conflict: another part was sent for {offset}")
+        return P.refused(f"part_conflict: another part was sent for {offset}")
     return P.ok({"next": max(here, offset + len(data)), "size": up.size})
 
 
@@ -232,33 +223,21 @@ def sweep(store: Any, resource: str, older_than: float) -> int:
     return len(old)
 
 
-_swept: dict[tuple, tuple[Any, str, float]] = {}
-_lock = threading.Lock()
-_wake = threading.Event()
+def staged(store: Any, resource: str) -> dict[str, tuple[int, float]]:
+    """Every upload staged in the storage, by its ``id``: the bytes of its files and the age of its newest one."""
+    out: dict[str, tuple[int, float]] = {}
+    for rel, size, age in store.tree(resource, STAGE):
+        upload = "/".join(rel.split("/")[:2])
+        if ID.fullmatch(upload):
+            n, newest = out.get(upload, (0, age))
+            out[upload] = (n + size, min(age, newest))
+    return out
 
 
-def keep_swept(key: tuple, store: Any, resource: str, cfg: dict) -> None:
-    """From now on this Worker removes the abandoned uploads of ``resource``."""
-    if not hasattr(store, "place"):
-        return
-    with _lock:
-        if not _swept:
-            threading.Thread(target=_sweeper, name="uploads", daemon=True).start()
-        _swept[key] = (store, resource, ttl(cfg))
-    _wake.set()
-
-
-def _sweeper() -> None:
-    while True:
-        with _lock:
-            now = list(_swept.values())
-        _wake.wait(min([3600.0, *(t / 4 for _, _, t in now)]))
-        _wake.clear()
-        with _lock:
-            now = list(_swept.values())
-        for store, resource, after in now:
-            try:
-                if n := sweep(store, resource, after):
-                    log.info("%d abandoned uploads removed from %s", n, resource)
-            except Exception as e:  # noqa: BLE001 — the storage away: the next round
-                log.warning("uploads of %s not swept: %s", resource, type(e).__name__)
+def cancel(store: Any, resource: str, id_: str) -> bool:
+    """Removes the upload ``id_`` (never a caller's file): whether something was staged."""
+    scope, name = id_.split("/")
+    if not any(rel.split("/")[0] == name for rel, _, _ in store.tree(resource, f"{STAGE}/{scope}")):
+        return False
+    store.remove(resource, f"{STAGE}/{id_}")
+    return True

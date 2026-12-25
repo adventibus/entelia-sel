@@ -79,6 +79,16 @@ class Unresolvable(NotHere):
     """This Worker cannot reach the storage the executor selected."""
 
 
+def facts(driver: str) -> Any:
+    """The class of the driver's backend, whose attributes are its declared facts (backend.py), the same on every
+    Worker that has the package; None for a Worker's own driver, which declares nothing here."""
+    spec = DRIVERS.get(driver)
+    if spec is None:
+        return None
+    module, _, name = spec.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
 def resolve(driver: str, resource: str, cfg: dict[str, Any]) -> Any:
     """The adapter serving ``(driver, resource)`` here, made once per configuration (its bindings) and driver."""
     spec = {**DRIVERS, **(cfg.get("storage_drivers") or {})}.get(driver)
@@ -99,5 +109,4 @@ def resolve(driver: str, resource: str, cfg: dict[str, Any]) -> Any:
                                f"{'unstamped' if found is None else repr(found)}")
         with _lock:
             _proven.add((key, resource))
-        parts.keep_swept((driver, resource, key[2]), adapter, resource, cfg)
     return adapter

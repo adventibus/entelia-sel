@@ -1,7 +1,72 @@
 {
  "params": {
+  "attach_excluded": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "conditional": {
+   "type": "boolean"
+  },
   "driver": {
    "type": "string"
+  },
+  "effect_class": {
+   "enum": [
+    "nonrepeatable",
+    "idempotent"
+   ]
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "glob_limit": {
+     "type": "integer"
+    },
+    "list_page": {
+     "type": "integer"
+    },
+    "max_file_bytes": {
+     "type": "integer"
+    },
+    "read_bytes": {
+     "type": "integer"
+    },
+    "search_bytes": {
+     "type": "integer"
+    },
+    "search_limit": {
+     "type": "integer"
+    },
+    "upload_bytes": {
+     "type": "integer"
+    },
+    "upload_ttl_s": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "read_bytes",
+    "list_page",
+    "glob_limit",
+    "search_limit",
+    "search_bytes",
+    "max_file_bytes",
+    "upload_bytes",
+    "upload_ttl_s"
+   ],
+   "type": "object"
+  },
+  "manage": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
   },
   "resource": {
    "type": "string"
@@ -32,10 +97,29 @@
  },
  "public": {},
  "state": {
+  "attach_excluded": [
+   "**/.entelia"
+  ],
+  "closer": null,
+  "conditional": false,
   "driver": "filesystem",
-  "format": 4,
+  "effect_class": "nonrepeatable",
+  "format": 5,
+  "limits": {
+   "glob_limit": 1000,
+   "list_page": 1000,
+   "max_file_bytes": 268435456,
+   "read_bytes": 1000000,
+   "search_bytes": 16777216,
+   "search_limit": 200,
+   "upload_bytes": 536870912,
+   "upload_ttl_s": 86400
+  },
+  "manage": null,
+  "phase": "serving",
   "resource": "",
-  "scopes": []
+  "scopes": [],
+  "swept_at": 0
  },
  "type": "std.workspace"
 }

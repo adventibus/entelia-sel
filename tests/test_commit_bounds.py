@@ -107,8 +107,9 @@ def test_a_read_above_the_bound_is_refused_with_its_size_and_read_in_parts(monke
     b = files(monkeypatch, 3_000_000, 1)
     got = b.ask("0", (1, {"op": "read", "path": "/users/u0/f"}), (2, {"op": "list", "path": "/users/u0/d"}))
     why = got[1]["refused"]
-    assert why.startswith("too_large: 3000000 bytes, at most ") and "offset and length" in why
-    assert got[2] == P.refused("too_large: 20000 names in one directory")
+    assert why["why"] == "too_large" and why["size"] == 3_000_000 and 0 < why["most"] < 3_000_000
+    page = got[2]["ok"]                     # a long directory is listed in pages (workspace.md §3)
+    assert 0 < len(page["names"]) < 20_000 and page["next"]
     at, key, read = 0, 3, 0
     while at < 3_000_000:
         b.send("0", P.Release(key))

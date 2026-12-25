@@ -10,7 +10,17 @@ The credentials come from the environment variables the configuration names, nev
 configuration, the program's state or a message. S3 has no links or mounts, so the physical target
 of a path is its key. The key is checked again here, after normalization, against the scope prefix
 the program already checked: the logical check is not the only one. Objects are written whole (a
-PUT is atomic); "directories" are key prefixes."""
+PUT is atomic); "directories" are key prefixes.
+
+**Declared facts** (workspace.md Part II §6): an ETag can recur (the same bytes give the same ETag), so no version is
+a permanent fence; no deadline for a PUT in flight; no deduplication by ``call_id``. A conditional replace is a PUT
+with ``If-Match`` (``If-None-Match: *`` for absent), carrying the request's ``call_id`` as the object metadata
+``entelia-call`` (``proof``). A conditional delete is not offered (``conditional_delete``: not every store honours
+``If-Match`` on DELETE), nor ``mkdir`` or ``move``.
+
+**One attempt per call.** The client never repeats a request by itself: a PUT that timed out and was sent again could
+land twice. **Failures** (README §3): a connection that was never made is ``NotSent``; a 4xx answer, or throttling,
+is ``Rejected("unavailable")`` (the store said it did nothing); a timeout after sending or a 5xx is ``Unknown``."""
 
 from __future__ import annotations
 
@@ -22,7 +32,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Iterator
 
-from .backend import OutOfScope, Unavailable
+from .backend import Conflict, Done, NotSent, OutOfScope, Rejected, Unknown
+
+TAG = "entelia-call"
 
 
 def _scoped(prefix: str, path: str) -> str:
@@ -37,29 +49,46 @@ def _scoped(prefix: str, path: str) -> str:
     return p
 
 
-def _unavailable(e: Exception) -> bool:
-    """A failure of the service, not an answer about the object: connection, timeout, 5xx, throttling."""
-    from botocore.exceptions import BotoCoreError, ClientError
+def _failure(e: Exception) -> Exception | None:
+    """What a failure of the service says (README §3); None for an answer about the object, handled by the caller."""
+    from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, EndpointConnectionError
     if isinstance(e, ClientError):
         status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-        return status >= 500 or e.response.get("Error", {}).get("Code") in ("SlowDown", "Throttling", "RequestTimeout")
-    return isinstance(e, BotoCoreError)
+        code = e.response.get("Error", {}).get("Code")
+        if code in ("SlowDown", "Throttling", "RequestLimitExceeded") or 400 <= status < 500:
+            return Rejected("unavailable")
+        return Unknown(f"{code}: {status}") if status >= 500 or code == "RequestTimeout" else None
+    if isinstance(e, (EndpointConnectionError, ConnectTimeoutError)):
+        return NotSent(str(e))
+    return Unknown(str(e)) if isinstance(e, BotoCoreError) else None
 
 
 def _guarded(method: Any) -> Any:
     def call(self: Any, *a: Any) -> Any:
         try:
             return method(self, *a)
-        except (OutOfScope, Unavailable):
+        except (OutOfScope, NotSent, Rejected, Unknown):
             raise
         except Exception as e:  # noqa: BLE001
-            if _unavailable(e):
-                raise Unavailable(str(e)) from None
+            said = _failure(e)
+            if said is not None:
+                raise said from None
             raise
     return call
 
 
 class S3Storage:
+    versions_return = True          # the same bytes give the same ETag
+    proof = True                    # object metadata ``entelia-call``
+    covers = "conditional_writers"
+    effect_deadline_ms = None
+    deduplicates = False
+    conditional_delete = False
+    move = "none"
+    kind = "s3/v1"
+    connections = ("copy",)
+    search = False                  # no search the store offers: a walk of GETs is not one
+
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.targets = dict(cfg.get("s3") or {})
         self._clients: dict[str, Any] = {}
@@ -79,7 +108,7 @@ class S3Storage:
                 "s3", endpoint_url=t.get("endpoint"), region_name=t.get("region", "us-east-1"),
                 aws_access_key_id=os.environ.get(t["access_key_env"]) if "access_key_env" in t else None,
                 aws_secret_access_key=os.environ.get(t["secret_key_env"]) if "secret_key_env" in t else None,
-                config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 3, "mode": "standard"}))
+                config=Config(s3={"addressing_style": "path"}, retries={"total_max_attempts": 1, "mode": "standard"}))
             self._clients[resource] = client
         return client, t["bucket"], t.get("root", "").strip("/")
 
@@ -108,17 +137,33 @@ class S3Storage:
 
     @_guarded
     def read_version(self, resource: str, prefix: str, path: str, offset: int, length: int) -> tuple[bytes, int, str] | None:
-        """The version is the object's ETag, of the very answer that has the bytes. Nothing is asked for
-        beyond the end, where S3 refuses a range."""
-        st = self.stat(resource, prefix, path)
-        if st is None or st["kind"] != "file":
+        """The bytes, the size and the ETag of one answer of the store. A range past the end (S3 refuses it) or of no
+        bytes is asked as a HEAD, whose size and ETag are then of one answer too."""
+        if length:
+            try:
+                got = self._object(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
+            except Exception as e:  # noqa: BLE001 — botocore's ClientError, by its code
+                if getattr(e, "response", {}).get("Error", {}).get("Code") != "InvalidRange":
+                    raise
+            else:
+                if got is None:
+                    return None
+                size = int(got["ContentRange"].rpartition("/")[2]) if got.get("ContentRange") else got["ContentLength"]
+                return got["Body"].read(), size, got["ETag"].strip('"')
+        head = self._head(resource, prefix, path)
+        return None if head is None else (b"", head["ContentLength"], head["ETag"].strip('"'))
+
+    def _head(self, resource: str, prefix: str, path: str) -> dict | None:
+        client, bucket, root = self._target(resource)
+        key = self._key(root, _scoped(prefix, path))
+        if not key:
             return None
-        if offset >= st["size"] or not length:
-            return b"", st["size"], st["version"]
-        got = self._object(resource, prefix, path, Range=f"bytes={offset}-{offset + length - 1}")
-        if got is None:
-            return None
-        return got["Body"].read(), int(got["ContentRange"].rpartition("/")[2]), got["ETag"].strip('"')
+        try:
+            return client.head_object(Bucket=bucket, Key=key)
+        except Exception as e:  # noqa: BLE001
+            if self._missing(e):
+                return None
+            raise
 
     def _get(self, resource: str, prefix: str, path: str, **ranged: str) -> bytes | None:
         got = self._object(resource, prefix, path, **ranged)
@@ -135,12 +180,13 @@ class S3Storage:
             raise
 
     @_guarded
-    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> None:
+    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> str | None:
         client, bucket, root = self._target(resource)
         p = _scoped(prefix, path)
         if p == "/":
             raise OutOfScope(path)
-        client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data.encode() if isinstance(data, str) else data)
+        out = client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data.encode() if isinstance(data, str) else data)
+        return out["ETag"].strip('"') if out.get("ETag") else None
 
     @_guarded
     def create(self, resource: str, prefix: str, path: str, data: str | bytes) -> bool:
@@ -148,6 +194,29 @@ class S3Storage:
         is a retry if it holds exactly ``data``."""
         data = data.encode() if isinstance(data, str) else data
         return self._put_new(resource, prefix, path, data) or self.read_bytes(resource, prefix, path) == data
+
+    @_guarded
+    def replace_if(self, resource: str, prefix: str, path: str, expected: str | None, data: bytes, tag: str) -> Done | Conflict:
+        """A PUT with ``If-Match`` the expected ETag, or ``If-None-Match: *`` for absent; 412 is a conflict."""
+        client, bucket, root = self._target(resource)
+        p = _scoped(prefix, path)
+        if p == "/":
+            raise OutOfScope(path)
+        cond = {"IfNoneMatch": "*"} if expected is None else {"IfMatch": f'"{expected}"'}
+        try:
+            out = client.put_object(Bucket=bucket, Key=self._key(root, p), Body=data, Metadata={TAG: tag}, **cond)
+        except Exception as e:  # noqa: BLE001
+            code = getattr(e, "response", {}).get("Error", {}).get("Code")
+            if code not in ("PreconditionFailed", "412", "ConditionalRequestConflict", "NoSuchKey"):
+                raise
+            head = self._head(resource, prefix, path)
+            return Conflict(None if head is None else head["ETag"].strip('"'))
+        return Done(out["ETag"].strip('"'))
+
+    @_guarded
+    def tag_of(self, resource: str, prefix: str, path: str) -> str | None:
+        head = self._head(resource, prefix, path)
+        return None if head is None else (head.get("Metadata") or {}).get(TAG)
 
     def _put_new(self, resource: str, prefix: str, path: str, body: Any) -> bool:
         client, bucket, root = self._target(resource)

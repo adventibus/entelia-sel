@@ -7,25 +7,35 @@ programs:
   - type: std.workspace
     entrypoint: "entelia_workspace:Workspace"
     init: init/std.workspace.json
-    state: {version: 4, accepts: [4, 4]}
-    description:  # what a caller sees (SEL8): grants nothing; the service checks scope and input
+    state: {version: 5, accepts: [5, 5]}
+    description:  # what a caller sees (SEL8): grants nothing; the service checks scope and input. Reference
+      # information for the file operations a model may use; `describe` (workspace.md §4.2) says what an end offers.
       kind: workspace
       operations:
         read:
-          description: Read a text file of the workspace; with encoding base64, any file, as its bytes in data. A file of more than about 1 MB is read in parts; give offset and length (in bytes), and go on from next.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, encoding: {type: string, enum: [base64]}, offset: {type: integer, minimum: 0}, length: {type: integer, minimum: 1}}}
+          description: Read a text file of the workspace; with encoding base64, any file, as its bytes in data. A file of more than about 1 MB is read in parts; give offset and length (in bytes), and go on from next; or give line and lines, and go on from next_line. The answer carries the file's version.
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, encoding: {type: string, enum: [base64]}, offset: {type: integer, minimum: 0}, length: {type: integer, minimum: 1}, line: {type: integer, minimum: 1}, lines: {type: integer, minimum: 1}}}
         list:
-          description: List the names in a directory of the workspace.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
+          description: List the names in a directory of the workspace; a long list is cut, go on from next with cursor.
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, limit: {type: integer, minimum: 1}, cursor: {type: string}}}
+        glob:
+          description: Find paths below path (default the whole scope) matching a pattern relative to it, with *, **, ? and [...]; go on from next with cursor.
+          input_schema: {type: object, required: [pattern], properties: {pattern: {type: string}, path: {type: string, description: absolute path}, limit: {type: integer, minimum: 1}, cursor: {type: string}}}
+        search:
+          description: Search the text files below path for lines containing query (regex true for a regular expression; glob to choose files); go on from next with cursor.
+          input_schema: {type: object, required: [query], properties: {query: {type: string}, path: {type: string, description: absolute path}, glob: {type: string}, regex: {type: boolean}, case: {type: boolean}, limit: {type: integer, minimum: 1}, cursor: {type: string}}}
         stat:
           description: Whether a path is a file (with its size) or a directory.
           input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
         write:
-          description: Write a text file (replacing it; parent directories are made); with encoding base64, the bytes in data.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, text: {type: string}, encoding: {type: string, enum: [base64]}, data: {type: string}}}
+          description: Write a text file (replacing it; parent directories are made); with encoding base64, the bytes in data. Where conditional changes are offered, expected_version writes only if the file is still at that version (null, only if absent).
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, text: {type: string}, encoding: {type: string, enum: [base64]}, data: {type: string}, expected_version: {type: [string, "null"]}}}
+        edit:
+          description: Where conditional changes are offered, replace exact text in a file at expected_version (the version a read answered); each old must match exactly once in that version.
+          input_schema: {type: object, required: [path, expected_version, edits], properties: {path: {type: string, description: absolute path}, expected_version: {type: string}, edits: {type: array, minItems: 1, items: {type: object, required: [old, new], properties: {old: {type: string}, new: {type: string}}}}}}
         delete:
           description: Delete a file.
-          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}}}
+          input_schema: {type: object, required: [path], properties: {path: {type: string, description: absolute path}, expected_version: {type: string}}}
 provides: [workspace/v1]
 requires: []
 permissions: [storage]  # requested, not granted

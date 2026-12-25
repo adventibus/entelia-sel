@@ -506,9 +506,15 @@ def _(m: Mutation) -> None:
     m.everywhere(lambda x: "r" if x == "rw" else x)  # every scope, narrowing and credential of the history
 
 
+def refusal_why(out: dict) -> str:
+    """A refusal's reason: typed (``{why, ...}``, format 5) or a text up to its ``:`` (as recorded before)."""
+    r = out.get("refused", "")
+    return r.get("why", "") if isinstance(r, dict) else str(r).split(":")[0]
+
+
 @case("a refusal that tells of a file outside the scope", SESSION, "workspace/W2/told")
 def _(m: Mutation) -> None:
-    c, (e, v) = m.find(wrote("std.workspace", test=lambda v: v["p"] == "reply" and str(v["out"].get("refused", "")).startswith("out_of_scope")))
+    c, (e, v) = m.find(wrote("std.workspace", test=lambda v: v["p"] == "reply" and refusal_why(v["out"]) == "out_of_scope"))
     m.state(c.actor, c.i, lambda x: [r.update(out={"refused": "not_found"}) for r in entries(x, e, v["key"])])
     m.message(c.i, e, lambda w: w == v, lambda w: w.update(out={"refused": "not_found"}))
 

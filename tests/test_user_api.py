@@ -34,7 +34,7 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
     assert unversioned(file(d, ALICE, sid, "r2", action="read", path="/users/alice/in/note.txt")) == {"ok": {"text": "hello"}}
     assert (d.dir / "ws" / "users" / "alice" / "in" / "report.pdf").read_bytes() == document(["uploaded"])
     # outside the principal's scope: refused by the Workspace, nothing written
-    assert file(d, ALICE, sid, "w3", action="write", path="/users/bob/x.txt", text="no") == {"refused": "out_of_scope: path must be absolute, within /users/alice"}
+    assert file(d, ALICE, sid, "w3", action="write", path="/users/bob/x.txt", text="no") == {"refused": {"why": "out_of_scope", "prefix": "/users/alice"}}
     assert not (d.dir / "ws" / "users" / "bob" / "x.txt").exists()
     assert file(d, ALICE, sid, "d1", action="delete", path="/users/alice/in/note.txt") == {"ok": {"deleted": True}}
     assert file(d, ALICE, sid, "s1", action="stat", path="/users/alice/in/note.txt") == {"refused": "not_found"}
@@ -50,7 +50,7 @@ def test_another_user_cannot_reach_a_sessions_files(deployment):
                        {"op": "file", "action": "read", "path": "/users/alice/notes/plan.md"})
     assert status == 404  # not bob's session: the gateway does not submit it
     bobs = d.session(BOB)
-    assert file(d, BOB, bobs, "x2", action="read", path="/users/alice/notes/plan.md") == {"refused": "out_of_scope: path must be absolute, within /users/bob"}
+    assert file(d, BOB, bobs, "x2", action="read", path="/users/alice/notes/plan.md") == {"refused": {"why": "out_of_scope", "prefix": "/users/bob"}}
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
