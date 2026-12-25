@@ -1,103 +1,130 @@
-# Open questions from the first design of the executor specifications
+# Owner decisions of 26 December (applied to the specifications)
 
-Collected from the thirteen specifications and their cross-review (25 December), merged and grouped. Each question names
-the files that raise it and gives a recommendation. Nothing here is decided until the owner says so. Questions that need
-Formal read before any design are marked **Formal**.
+The owner reviewed `d7203c7` and the questions below (with Formal `Tool`, `Registry`, `Auth`). These decisions now
+govern; the questions still open are listed further down. Contracts are still not final:
+they become final after the owner reads the specifications with these applied. Formal, Engine and the SDK execution
+model do not change.
 
-## A. Settling unknown effects
+- **A1 changed:** retry safety and whether the first effect happened are separate facts; a later `ok` never settles
+  the first call; a deadline or a gone process alone is no evidence (README §5, three things kept apart).
+- **A2:** no per-operation effect class; one class per Tool executor, the most demanding; per-operation repeat safety
+  may be published but does not change the Formal class.
+- **A3:** define the exact meaning of conditional changes and verify the backends' real guarantees first, then
+  measure; a plain overwrite is not assumed repeat-safe under concurrent callers.
+- **A4** `reconcile` and `unsettled`: yes. **A5:** keep a JSON-RPC error apart from whether an effect is settled.
+  **A6** Configurator hands back resolvers: yes. **A7** `disallowed`. **A8** `not_allowed` (Auth's `denied` renamed).
+- **B1:** plan approvals with an explicit input range. **B2:** expiry by uses and by turn; time expiry later.
+  **B3:** `expect` on `invoke`, stating the real guarantee (no atomic revision check unless the backend has one).
+  Approvals bind to the request actually sent, after path mapping and fixed fields.
+- **C1:** MCP `narrow`; `delegation: same` only under strict conditions; narrowing limits which tools, not what they
+  reach; a duplicate of a narrowed end must not regain the full set; no isolation claimed that the backend does not
+  enforce. **C2:** helpers ask through the parent Agent. **C3:** a Sandbox per Agent by default. **C4:** attach
+  prefix; scoped credentials where the backend can. **C5:** separate Workspace management end. **C6:** Auth revoke
+  and Session delegation revoke before production.
+- **D1:** approved with changes: `ListingRule`/`ToolEntry` stay small (no transformation language, no declarative
+  workflow); executors publish their own contract; the Agent keeps registered call data in state; optional SEL helpers
+  cut repeated mapping; complex tools are their own executors; `fixed`, `operation`, `credential`, `input_field` are
+  never overridden by model input; a developer using the standard Agent does not hand-write mappings for Workspace,
+  Sandbox or MCP. **D2:** the manifest is reference information only. **D3:** `refresh` under `converse`.
+- **E1:** `Stop` supported, not a forced kill; answer and ending are separate; leftovers reported. **E2:** Registry and
+  Provider `Stop` need the management right. **E3:** living for the system's lifetime is allowed; a normal ending is
+  still defined. **E4:** an unregistered end may be given back when no other name, management function or work in
+  progress depends on it; ends already passed on are unaffected; no keeping retired ends until system end.
+  **E5:** dispose of the owned Sandbox on a Workspace change. **E6:** Session Providers are made under the managed
+  Provider tree, and later policy changes are passed down and acknowledged; a withdrawal is not complete while any
+  child Provider has not applied it.
+- **F1:** settings that affect execution meaning are in committed state. **F2:** bounded retries; the answer names the
+  model used and the usage. **G1:** `cursor_stale` when the list changed.
+- **H1:** Auth is a resource-authority executor: requests `resource + scope`; references limited to principal,
+  resource and scope; refresh never widens; external authorization completes for exactly the requested scope; expiry
+  and revocation have public meaning; `refreshCredential` and `resolveAuthorization` (in Formal) are specified;
+  ordinary service calls are never forced through Auth.
+- **Model:** if a call that may bill twice is class `read`, state exactly which outside effects are covered or excluded.
+- **MCP:** a refreshed credential reference may count as the same call; a different principal or scope may not.
+- **Other:** Interaction `notify` yes; `steer` default `next`, never lost when racing the final answer; system
+  instructions changed at run time under a separate administrator right; Session without a Registry yes; `configure`
+  per conversation; channel `createSession` later; one Admin plan first; the supervisor as an explicit trust boundary;
+  S3 `search`/`move` only where supported; `.entelia` excluded by default; `direct` mounts do not overstate conditional
+  guarantees under concurrency; OpenSandbox trial checks duplicate creation and recovery; images wait.
 
-1. **How a repeat-safe `uncertain` is cleared** (tool, auth, workspace, sandbox). Recommendation: the caller retries under
-   a new key, then records `not_happened` or `happened` for the first call with basis `repeatable` (README §5). No
-   exemption from the bound, so nothing is forgotten.
-2. **Read-only operations at a `nonrepeatable` Tool** (MCP `list`, Sandbox `poll`) answering `refused(unavailable)` after
-   recovery, and intents per operation instead of per executor (tool, mcp, sandbox, workspace). **Formal** (T2/T3).
-   Recommendation: read Formal first; until then they answer `uncertain` and are closed as in A1.
-3. **Workspace effect class** (workspace, attachment). Recommendation: as the plan says: keep `idempotent`, write the
-   conditional-change backend contract, measure the `nonrepeatable` form, then decide; conditional changes only where a
-   system chooses them if the cost is high.
-4. **`reconcile` records the resolution itself; `unsettled` listing in the shared contract** (tool). Recommendation: yes to
-   both; `unsettled` lets a caller that lost a `call_id` reach its entries again.
-5. **MCP JSON-RPC errors other than −32601/−32602** (mcp). Recommendation: `ok {error: true, rpc_error}` when the server
-   answered; `uncertain` only when no usable answer came.
-6. **The Configurator hands back a resolver for an `uncertain` step** (admin). Recommendation: yes, in its run answer
-   (README §5 shape), so the operator can settle it.
+**Further corrections required before the contracts are final:**
+1. Sandbox `poll` is not a plain read: the first poll of a finished background command writes back to the Workspace;
+   its repeat safety needs the sync and recovery steps verified.
+2. On a Workspace change, the Agent's existing offers that hold the old Workspace's end must change too; define how
+   bindings, tool revisions, context sources and approvals are invalidated together.
+3. Attachment shows the real trust boundary: a holder's Worker that can reach the whole storage and keeps to its
+   promise by its own code is not storage-enforced isolation.
+4. Lifetimes: e.g. the Session Provider keeping every session record forever; every executor needs a lifetime and
+   clean-up policy for long normal use.
 
-7. **Name for a resolution the check does not allow** (tool). The aligned `tool.md` uses `disallowed: <why>` for
-   `record_resolution`, because `not_allowed` is kept for policy refusals. Recommendation: keep `disallowed`.
-8. **Auth's policy refusal `denied`** (auth). Recommendation: rename it `not_allowed`, which is the shared name for a policy refusal.
+Priorities: (1) outside effects and recovery; (2) core executors' public contracts; (3) authority, delegation and
+resource isolation; (4) the Agent's dynamic tools and context; (5) short, clear SDK examples for outside developers.
+Internal design precise; outside interfaces small. Document length is not the standard.
+
+---
+
+# Open questions still open
+
+Collected from the "Open questions" section of each specification after the 26 December decisions were applied,
+deduplicated and grouped. Each names the files that raise it. Nothing here is decided until the owner says so.
+`registry.md` and `admin.md` have none left.
+
+## A. Unknown effects
+
+1. **`inspected` only while fenced** (tool). Or also without a fence, for operations whose late landing is harmless?
+2. **`superseded` across ends** (tool, agent). `by` must be a call of the same end, so a holder of only a resolver
+   cannot supersede. Right, or may `by` name another end's call with the same request?
+3. **Workspace default class** (workspace, attachment). Chosen after the backends are verified and `nonrepeatable`
+   measured; should plain writes on a backend that accepts a key be `deduplicated`, with the `call_id` tag checked?
 
 ## B. Approvals
 
-1. **Plan approvals and the input digest** (agent, interaction). Recommendation: a plan approval names operations with an
-   explicit input pattern the person sees (no silent wildcard); a call outside the pattern asks again.
-2. **Expiry by time; approving an input that was cut for display** (interaction). Recommendation: expiry by uses only
-   until a committed time input exists; a cut input cannot be approved (the person must see all of it, or approve a
-   pattern under B1).
-3. **A tool changing between `list` and `invoke`** (mcp). Recommendation: `invoke` may carry `expect: <digest>`; a
-   mismatch is refused `tool_changed` before sending.
+1. **`"any"` in a plan `range`** (agent, interaction). Allowed for every field (shown), or refused for an operation
+   that is not `repeat_safe`?
+2. **A cut input** (interaction; the Agent never sends one, `agent.md` II.3.5). May the presenter fetch the whole
+   input, or is a cut input never approvable (approve a plan `range` instead)?
+3. **`expect` cost** (mcp, agent). One more `tools/list` per call: on every approved call, or only where the server is
+   known to change tools?
 
-## C. Narrowing and delegation
+## C. Authority, delegation and isolation
 
-1. **MCP `narrow {tools}`; `delegation: same` that nobody checks** (mcp, agent). Recommendation: MCP `narrow` now, because
-   subagent isolation depends on it; `same` is allowed only for services whose ends carry no authority of their own.
-2. **How helpers ask the user** (agent). Recommendation: the parent relays: a helper's question goes to its parent, which
-   asks through its own Interaction end.
-3. **Sandbox execution ends vs today's one shared session Sandbox; who may `bind`** (sandbox). Recommendation: one Sandbox
-   per Agent through a Provider (decided in the plan); the User Session hands out execution ends only.
-4. **Scoped credentials in the attachment (S3 STS); a narrower `attach` prefix** (attachment). Recommendation: prefix now;
-   scoped credentials where the backend offers them, stated in `describe`.
-5. **A Workspace management end** (workspace). Recommendation: yes, for operations that affect every holder (none today).
-6. **Auth `revoke`, admin hand-over; revoking a Session delegation** (auth, session). Recommendation: before production,
-   not now.
+1. **MCP `open` or `bound` by default** (mcp, agent, registry). A `bound` server is never found by name; is `open`
+   (with `same` under its strict condition) acceptable for servers that reach nothing?
+2. **How an `admin` end reaches a session's Agent** (agent, session). Handed to the Admin User at the session's
+   creation, or system instructions of session Agents change only through the target's `init`?
+3. **Who may `bind` a Sandbox** (sandbox). Only through the management end (this design), or only an already-bound
+   creation (`ws` in the initial state), as Formal's transfer after handover suggests?
+4. **Scoped credentials beyond S3** (attachment). Is `enforced: holder` acceptable on a filesystem in production, or
+   must the holder's storage access run in an isolated helper that sees only the prefix?
+5. **A credential in a commit** (attachment). A short-lived credential in the committed attachment answer, or fetched
+   out of band by the holder's Worker with a committed reference?
+6. **Auth scopes per store** (auth). Should `describe` list per resource which scopes the store can enforce?
+7. **Revoking the outside grant** (auth). Should `revoke` by principal also revoke OAuth tokens at the authorization
+   server where it can?
+8. **Per-end Model budgets** (model). Bound to an end, like a Workspace scope, or a Provider policy only?
 
 ## D. Discovery
 
-1. **MCP listing form** (agent). Settled by the cross-review: MCP stays as it is; the Agent's `listing` binding carries a
-   mapping rule.
-2. **A target declaring its optional operations** (session). Recommendation: yes, in its package manifest
-   (`session-target/v1` operations), so the Session refuses unknown ones before sending.
-3. **Which right `refresh` needs** (agent). Recommendation: `converse`.
+1. **A target's optional operations** (session). Declared in its package manifest (`session-target/v1` operations),
+   so a client can hide what will be refused?
 
-## E. Ending
+## E. Ending and lifetime
 
-1. **`Stop` sent to a target that does not end** (session). Recommendation: yes, after `close` was answered and the target
-   still lives past a bound; the Agent gets a `Stop` handler.
-2. **`stop` through an admin end only, or from any use end** (provider, registry). Recommendation: admin end only; a `stop`
-   from a use end is a stray and is dropped (counted).
-3. **Auth, Admin User and Configurator never end** (auth, admin). Recommendation: accept for the system's lifetime; state it.
-4. **Giving back the end of an unregistered name** (registry). **Formal** (R-2).
-5. **A lost standalone runtime; keeping the Sandbox on a Workspace switch** (sandbox, agent). Recommendation: refuse the
-   command (`lost`), never invent files; dispose of the old Sandbox on a switch (plan: a new Workspace means a new Sandbox).
-6. **The per-session Provider outside the withdrawal policy** (provider, admin, session). Recommendation: make it with
-   `prov` from a managed Provider so it inherits the policy; until then the Configurator's `acknowledged` says so.
+1. **Auth admin hand-over** (auth). When the Session Provider is replaced: a `grantAdmin`-like hand-over, or a new
+   Auth?
+2. **Withdrawn questions over a long life** (interaction). An Interaction per conversation, or a principal's
+   "withdrawn" answer submitted for each?
+3. **A retired session id** (session). Does the Engine refuse a second `session.<id>` alias, or does `SP` need another
+   guard than keeping every id?
+4. **A lost standalone runtime** (sandbox). Refuse the command (this design), or run it on a new empty runtime and
+   report `found: recreated, files: lost`?
 
-## F. Values read from Worker configuration
+## F. Backends and limits
 
-1. **`session_limits`, Model `describe`, Sandbox policy, runtimes per user** (session, model, sandbox, provider).
-   Recommendation: committed in the executor's state at creation, so every Worker decides the same input the same way.
-2. **Model retry default, where limits come from, fallback model, budgets per end** (model). Recommendation: a bounded
-   retry (`model_retry_s`), limits from `describe`, the answer names the model that answered.
-
-## G. Paging
-
-1. **Cursor stability** (registry). Recommendation: a cursor is valid until the list changes; then `cursor_stale`.
-
-## H. Auth
-
-1. **Credential scope σ, `refreshCredential`, `resolveAuthorization`, telling the expiry** (auth). **Formal** (SEL9).
-   Recommendation: compare with Formal SEL9 first.
-
-## I. Other
-
-- Interaction `notify` for one-way notices (interaction). Recommendation: yes, small.
-- Agent: the default `apply` of `steer`; who changes system instructions at run time (agent). Recommendation: `next`;
-  only the system's administrator.
-- Session: a User Session without a Registry; `configure` per conversation or as a default; `createSession` as a channel
-  request (session). Recommendation: Registry optional; per conversation; channel request later.
-- Admin: later plans; trusting the supervisor's statements (admin). Recommendation: one plan per system; the supervisor
-  is trusted as the operator's agent, stated.
-- Workspace on S3: `search` and `move` (workspace). Recommendation: offered only where `describe` says so.
-- Attachment: default exclusions; `direct` with conditional edits (attachment). Recommendation: `.entelia` always
-  excluded; no conditional edits through `direct`.
-- OpenSandbox: is lookup by our metadata enough instead of an idempotency key (sandbox). To find out in the trial.
-- Images in MCP and Model content (mcp). Waits (decided earlier).
+1. **Policy check at setup** (sandbox). A Worker that cannot enforce the committed policy answers nothing
+   (`NotHere`); is that the intended "refused at setup"?
+2. **Runtimes per user** (provider, sandbox). Counted by the backend (recommended) or by the Provider as an optional
+   `limit` in a policy?
+3. **`move` on S3** (workspace). Offer a non-atomic copy then delete with a stated partial result?
+4. **A shorter wait per Model request** (model). May a caller ask for less than `retry_s`, putting the wait in the
+   call's identity?

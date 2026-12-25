@@ -4,7 +4,7 @@
 contract). **[now]** is the code at `entelia-sel` `2534320` (state formats: `std.sessions` 4, `std.session` 6);
 **[new]** is proposed. Code references are to `packages/session/src/entelia_session/` unless another path is given.
 Formal reference: `entelia-formal/spec/sel.md`, "Session and the User executor". Nothing here changes Formal or the
-Engine.
+Engine. Revised 26 December with the owner's decisions (`open-questions.md`, top).
 
 Two executors, one file, because one makes the other:
 
@@ -25,18 +25,19 @@ states the executors' contract under it and refers there for status codes.
 **Session Provider.**
 - Takes `createSession` from an authenticated user, decides once which configured services that user may use, collects
   one end per service, and then, in one commit, makes the session: its registry `R` and its User Session `U`.
-- Keeps a record of every session it was asked for (`asking`, `created`, `denied`, `failed`). It keeps none of a
-  session's ends.
+- Keeps a record of the sessions it was asked for (`asking`, `created`, `denied`, `failed`), within its lifetime
+  policy (§5). It keeps none of a session's ends.
 - Does not: serve a session's requests, run tasks, know what any service does (its configuration says how to get each
   end), change the services of a session after creation, or end sessions.
-- **Executors made for a session are outside the withdrawal policy [now].** A `session` service (for example the
-  session's own `agents` Provider, or its Interaction) is spawned with only its `init` and `parent = U`
-  (`provider.py:227-228`): no `admin` end and an empty withdrawn list. A per-session `std.provider` therefore never
-  learns that the operator withdrew a type, and the Configurator's `acknowledged` (`admin.md`; `provider.md` open
-  question 3) can report a withdrawal complete while a session still makes that type; `sandbox.md` §5.1 (a Sandbox per
-  Agent, through a Provider) relies on that policy. **[new], proposed:** the
-  session's `agents` Provider is made by `prov` of a managed `std.provider` (it inherits that Provider's policy and
-  withdrawals) instead of as a `session` service. Open question 8.
+- **A session's Providers are made under the managed Provider tree [new].** A Provider a session needs (its `agents`
+  Provider, which also makes each Agent's Sandbox) is a `provisioned` service whose `call` is `prov` of a managed
+  `std.provider`. It starts with that Provider's withdrawn types, and every later withdrawal is passed down to it and
+  acknowledged by it (`provider.md` §3.3); a withdrawal is not complete while it has not applied it. Its handover
+  end `g` is its parent end (`provider.md` §2): `R` holds `g` as the entry and gives it back when `U` stops `R`, and
+  that ends the Provider (no `end` call is configured for it; it ends no child). `SP` refuses a
+  configuration with a `session` service whose type is a Provider. **[now]** such a Provider is a `session` service,
+  spawned with `parent = U`, no `admin` end and an empty withdrawn list (`provider.py:227-228`), so it never learns of
+  a withdrawal.
 
 **User Session.**
 - Takes the requests of one principal `u₀` and of the users `u₀` delegated to, each numbered, recorded once, and
@@ -50,7 +51,8 @@ states the executors' contract under it and refers there for status codes.
 - **Ending words (README §6):** `U` takes `stop {C}` (ends the conversation's current work; the target stays), `close
   {C}` (ends the conversation; the target hands over its duties and ends) and `end` (ends the session). It sends `close`
   to targets, the configured end call (for example `dispose`) to provisioned services, and the `Stop` notice to `R` and
-  to its own children; it does not send `Stop` to a target (open question 1).
+  to its own children. **[new]** A target that answered `close` but has not given its ends back is sent `Stop` (§3.4,
+  "Ending").
 - Does not: interpret task text or `input`, choose models or tools, run anything outside, decide approvals (the
   Interaction service and the asker do), or keep a history (the target archives one; `U`'s records go on release).
 
@@ -90,7 +92,10 @@ are internal; Part II §4 lists them by field.
 - **[now]** `U` has no keyed operations either (`OPS` empty): no executor calls `U`. Executors that `U` made reach it
   only through the replies and notices of the protocols it started (task calls, prompts).
 - **Delegation [now]:** `delegate {to, scope}` from `u₀` only, `scope ⊆ DELEGABLE` (`user.py:69`, `:392-403`). It
-  authorizes from the next commit on. There is no revocation [now].
+  authorizes from the next commit on.
+- **Revocation [new, required before production]:** `revoke {to, scope?}` from `u₀` only removes the named operations
+  (all, without `scope`) from `to`'s delegations from the next commit on. Requests already accepted from `to` go on and
+  are answered; their entries stay readable by `u₀`. [now] there is none.
 - **[new]** `DELEGABLE` gains `steer`, `configure` and `inspect`.
 
 ## 3. Operations
@@ -118,9 +123,13 @@ createSession { op: "createSession", session: str /^[a-z0-9]{8,32}$/, assertion:
   new random id for each `POST`, so a lost HTTP answer means one session may exist that the client never heard of; it
   is listed by `GET /v1/sessions`.
 - **Effect class:** `SP` calls no outside system. Its calls go to services, as ordinary keyed calls.
+- **Only the external input.** A session request as a channel request through `ρ` (Formal sel.md "Entry") is not
+  offered now; it may be added later with the same record.
 
 **Configuration (set at creation only, [now]):** `grants`, `services`, `descriptions`, `target`
-(`provider.py:125`). A configuration that `services_error` rejects is not a valid initial state
+(`provider.py:125`); **[new]** `limits` (`session_limits` for every `U` it makes, and its own record limits, §5),
+committed in `SP`'s state and copied into each `U`'s state at creation, so no Worker's configuration changes what an
+input means. A configuration that `services_error` rejects is not a valid initial state
 (`provider.py:95-120`, `:135-137`). Each service is one of:
 
 | `kind` | Fields | What the session gets |
@@ -172,8 +181,9 @@ operation may also be answered, as `U`'s own: `too_large` or `bad_request` (noth
 | `refresh` | `{C}` | the target | its reply | `unknown_conversation`, `closed` |
 | `resolve` | `{call_id, disposition: happened\|not_happened, evidence?, note?, C?}` | the target while it is open; else `U` decides | the target's reply, or `U`'s `ok {resolution}` | `unknown_effect`, `closed`, `already_resolved`, `bad_request`, and the Tool's refusals (`may_still_complete`, `evidence_required`, `contradicted`, …; `user-api.md` §3) |
 | `file` | `{action, path, …}` (`user.py:72-73`); principal only | the session's Workspace, through `U`'s own scoped end, with `origin` | the Workspace's reply, `uncertain` included | `bad_request`, `no_files`, `quota` |
-| `respond` | `{prompt, answer}`; **[new]** `answer` is `{choice, note?}` when the prompt has `choices` | `Respond` on the prompt's ι | the service's `Resolved` (`ok {answer, by}`) or `NotAdmitted` (`refused(why)`) | `unknown_prompt`, `not_authorized`, `not_responder` |
-| `delegate` | `{to: str, scope: [op]}`; principal only | — | — | `ok`, `denied`, `bad_request` |
+| `respond` | `{prompt, answer}`; **[new]** `answer` is `{choice, note?}` when the prompt has `choices` | `Respond` on the prompt's ι | the service's `Resolved` (`ok {answer, by}`) or `NotAdmitted` (`refused(why)`) | `unknown_prompt`, `not_permitted` [now `not_authorized`], `not_responder` |
+| `delegate` | `{to: str, scope: [op]}`; principal only | — | — | `ok`, `not_permitted` [now `denied`], `bad_request` |
+| **[new]** `revoke` | `{to: str, scope?: [op]}`; principal only | — | — | `ok {revoked: [op]}`, `not_permitted`, `bad_request` |
 | `end` | `{}`; principal only to begin it | — | — | `ok {}` or `ok {cleanup_required: {service: out}}` |
 | **[new]** `steer` | `{C, text?, input?}`, at least one | the target | its reply | `unknown_conversation`, `closed`, `bad_request` |
 | **[new]** `configure` | `{C, settings: object}` | the target, with only fields the target's `overrides` allow | its reply | `unknown_conversation`, `closed`, `bad_request`, `not_settable: <field>` |
@@ -222,7 +232,7 @@ This is the whole contract between `U` and a target. A developer writing a targe
 
 | Field | Type | Always | Meaning |
 |---|---|---|---|
-| `env` | `{endpoint: end}` | yes | a new, non-admin end to the session's registry `R` |
+| `env` | `{endpoint: end}` | if `U` has `r` | a new, non-admin end to the session's registry `R` |
 | `tools` | `{name: end}` | yes | one `derive`d end per scoped service whose `derive` was answered `ok` |
 | the target's `init` | as configured | yes | from the definition, `{principal}` filled in, overlaid by the user's settings (only `overrides` fields) |
 | `home` | str | if named in `session_fields` and `init.home` is a str | `<init.home>/conversations/<session>/<C>` |
@@ -231,7 +241,13 @@ This is the whole contract between `U` and a target. A developer writing a targe
 | `stream` | object | if named | the gateway stream reference for this conversation (not a secret) |
 
 `U` checks this against the target type's descriptor before spawning; if it does not fit, nothing is spawned, the
-derived ends are given back, and the request is `bad_target` (`user.py:801-806`).
+derived ends are given back, and the request is `bad_target` (`user.py:801-806`). [new] Every service whose plain
+duplicate carries nothing (a Workspace, Auth, an MCP with `ends: bound`) is configured `scoped`, never `shared`: an
+`R` entry of it would give ends that are answered `no_scope` or `unbound`.
+
+**A session without a Registry [new].** `r` is optional: a `U` made directly by a definition may have none (`SP`
+always makes one). Its targets are spawned without `env`; a target type whose descriptor requires `env` is then
+`bad_target`. [now] `U` makes no target without `r` (`user.py:777-778`).
 
 **Calls [now unless marked]:** each is a keyed `call {key, req}` from `U` through the spawn channel. The target answers
 each once, with the standard `reply`.
@@ -251,7 +267,7 @@ each once, with the standard `reply`.
 
 - **[now]** `building-on-sel.md` asks a target to answer `stop`, `close` and `refresh` with `ok {}` if they mean nothing
   to it. **[new]** a target may answer `refused(unknown_op)` to every optional operation; `U` records that as the
-  result, unchanged. Clients learn what a target supports this way; there is no `describe` (open question 4).
+  result, unchanged. Clients learn what a target supports this way; there is no `describe` (open question 1).
 - **Progress [new]:** a target that takes `inspect` answers from its committed state, without waiting for the current
   turn (it is not queued behind `message`):
 
@@ -277,9 +293,16 @@ each once, with the standard `reply`.
   `uncertain: [{call_id, tool?, req?}]`, `resolvers: [{ep, calls}]` and a truthy `more` (`user.py:528-557`;
   `agent.py`'s `more` is a count), and skips entries with no string `call_id` (`user.py:539`).
 - **Ending [now]:** after answering `task` (one-shot) or `close`, the target gives every end back (`transfer(e, e)`)
-  and terminates. `stop` ends only the current turn. `U` sends a target no `Stop` notice, and a target need not handle
-  one (open question 1). `U` closes the spawn channel when the target's end comes back (`user.py:663-671`). A target that
-  stays keeps the session from ending.
+  and terminates. `stop` ends only the current turn. `U` closes the spawn channel when the target's end comes back
+  (`user.py:663-671`).
+- **`Stop` [new]:** answering `close` and ending are two facts. During `end`, a target that has answered `close` (with
+  anything) and still holds its ends is sent the `Stop` notice on the spawn channel. A target should take it as
+  `close` (the standard Agent does, reporting `leftovers` and transferring resolvers in an `ended` notice that `U`
+  reads like an answer's `unknown`); Formal lets it refuse. `U` has no clock: `end` is answered with the conversation
+  named in `cleanup_required.conversations` as `stopping`, and `U` waits for the target. A later `end` from `u₀` is
+  the decision to leave it: `U` gives its own end of the spawn channel back over it and goes on ending; effects the
+  target never handed over are the operator's. [now] `U` sends no `Stop` to a target, and a
+  target that stays keeps the session from ending.
 - **Prompts [now]:** the target may ask the user through the session's Interaction service (found in `env`); it does
   not talk to `U` for that.
 
@@ -288,7 +311,7 @@ each once, with the standard `reply`.
 - **[now]** neither executor has a `describe` operation. What a session offers is its configuration: the names in `R`
   (a target lists them through `env`), the scoped `tools`, and `descs`.
 - **May differ by deployment:** which services a principal gets (`Allow(u, use:<name>)`), the target type, the
-  target's optional operations, `session_limits`.
+  target's optional operations, `limits` (fixed per session at creation).
 - **Do not differ:** the request record, its statuses, the answer meanings, the end of a session.
 
 ## 5. Guarantees and limits
@@ -305,9 +328,23 @@ each once, with the standard `reply`.
   (`lanes.py:99-107`).
 - **Lists [new]:** `GET …/effects` already says "the last 256". Every list the gateway returns states whether it was
   cut (README §7).
-- **What is kept [now]:** an entry until released; a settled prompt while a response names it and among the last 64;
-  an unsettled effect until settled. `SP` keeps every session's record forever, up to half a commit's payload
-  (`provider.py:149-152`; about 55,000 sessions).
+- **Limits are committed state [new]:** `session_limits` and the record limits below are in `SP`'s state and in each
+  `U`'s state from creation (F1). [now] handlers read them from the Worker's configuration (`lanes.py:55-65`,
+  `user.py:224-228`).
+- **Lifetime and clean-up [new].** Nothing in flight, pending or owed is dropped.
+  - `SP`: an `asking` record stays until it is decided. A `denied` or `failed` record (with nothing left to give back)
+    stays among the newest `keep_finished` (default 256). A `created` record stays among its principal's newest
+    `keep_created` (default 64); an older one leaves `SP`'s list, and the session itself is unaffected (still at its
+    alias). A retired id must never make a second session; whether the Engine's alias `session.<id>`, which stays
+    bound (§7), already refuses it is to be verified (open question 3). [now] `SP` keeps every record forever, up
+    to half a commit's payload (`provider.py:149-152`; about 55,000 sessions), then refuses every new session.
+  - `U`: an entry until released [now]; a settled prompt while a response names it and among the last 64 [now]; an
+    unsettled effect until settled [now]; [new] a `closed` conversation once no entry or effect names it; a `conflicts`
+    mark with its entry; a revoked delegation at once; at most 32 delegations. `U` ends with the session.
+- **Trust boundaries.** The assertion key and `Allow` policy are read from the Worker's configuration and trusted (a
+  Formal hypothesis, C3.7). What a reader sees of `U`'s committed data is filtered by the gateway's code
+  (`gateway.py:60-75`), outside the model: a reader with the Engine's raw view sees all of it. A target trusts `U`'s
+  `overrides` check; `U` trusts nothing a target says about itself.
 - **Idle [now]:** neither holds a Worker while nothing arrives. `U` keeps its ends to the session's executors until
   the end.
 
@@ -379,15 +416,16 @@ c.release("t1")
 | `services` | `list[dict]` | fixed; `services_error(services, grants) is None` |
 | `descriptions` | `dict` | fixed |
 | `target` | `dict` | fixed; has `type` |
-| `sessions` | `dict[str, Session{status, principal, allowed, left?}]` | never loses a key; `principal` and `allowed` never change; `status` changes only from `asking` (`provider.py:138-139`) |
+| `sessions` | `dict[str, Session{status, principal, allowed, left?}]` | `principal` and `allowed` never change; `status` changes only from `asking` (`provider.py:138-139`). [now] never loses a key; [new] a finished record leaves by §5's policy, never an `asking` one |
 | `making` | `dict[str, Making{ends, to_bind, bound}]` | `sid ∈ making ⇔ sessions[sid].status = asking` |
 | `refused` | `int` | only grows |
 | `calls`, `links`, `answers`, `next_key`, `strays` | from `ServiceState` | the keyed-call bookkeeping (`keyed.py:53-60`) |
 
 - **Initial:** the four configured fields; everything else empty.
 - **Rest:** `making` empty and no call outstanding. **Termination:** none; `SP` lives with the system.
-- **[new] format 5:** `Making.returning: list[Endpoint]` (ends of a failed session being given back) and
-  `Session.why: str | None` (the failing service and its refusal).
+- **[new] format 5:** `Making.returning: list[Endpoint]` (ends of a failed session being given back),
+  `Session.why: str | None` (the failing service and its refusal), `Session.n: int` (creation order, for retirement),
+  and `limits: {session_limits, keep_finished, keep_created}` fixed at creation.
 
 ### 1.2 `SessionState` (format 6 [now], `state.py:117-143`)
 
@@ -395,10 +433,10 @@ c.release("t1")
 |---|---|---|
 | `phase` | `Phase` | `open → ending → leaving → stopping → ended`, never back (`state.py:18-23`) |
 | `principal`, `session`, `alias` | `str` | never change (`user.py:250`) |
-| `r` | `Endpoint \| None` | owned while `open`/`ending`; `None` once `R` gave its end back |
+| `r` | `Endpoint \| None` | owned while `open`/`ending`; `None` once `R` gave its end back; [new] may be `None` from creation (no Registry) |
 | `joined` | `bool` | `Member` sent to `r` once |
 | `scoped`, `descs`, `children`, `closers`, `target` | from creation | `children` shrinks as each child ends |
-| `delegations` | `list[Delegation{to, scope}]` | only grows; added only by an admitted `delegate` |
+| `delegations` | `list[Delegation{to, scope}]` | added only by an admitted `delegate`; [now] only grows; [new] narrowed or removed by `revoke`, at most 32 |
 | `lanes` | `dict[str, Lane]` | `Lane{owner, kind, start, low, to, by, open, over, full}`; `start ≤ low ≤ to = start + 1024` |
 | `next_seq` | `int` | only grows; lanes do not overlap |
 | `requests` | `dict[str(seq), Request]` | status only forward; `digest` fixed; `out` fixed once `done` |
@@ -422,7 +460,10 @@ answer, conversation, ends, settings`. Once dispatched, long texts are replaced 
   - `Conversation.once: bool = False` (a task's conversation);
   - `Request.settings` used also by `configure`;
   - `Closer` unchanged; `Phase` unchanged;
-  - `ops` of the control lane gain `steer`, `inspect`; `DELEGABLE` gains `steer`, `configure`, `inspect`.
+  - `ops` of the control lane gain `steer`, `inspect`; `DELEGABLE` gains `steer`, `configure`, `inspect`;
+  - `limits` (copied from `SP` at creation; read instead of the Worker's `session_limits`);
+  - `Conversation.stopping: bool` (sent `Stop` during `end`); closed conversations removed once nothing names them;
+  - `revoke` taken like `delegate`.
 
 ## 2. Handlers
 
@@ -464,6 +505,10 @@ For each `sid` in `making`, in key order:
 | ask bind end | `bind` given, no bind end, none asked | keyed call to `bind.grant` | same | |
 | create | nothing to wait for | spawns `session` executors, `R`, `U`; transfers (`create`, `provider.py:210-243`) | **one** commit | `created`; `making[sid]` gone; `SP` holds none of the session's ends |
 
+**[new] retire.** After a decision, when finished records exceed `keep_finished`, or a principal's `created`
+records exceed `keep_created`, the oldest (by `n`) leave `sessions` in the same commit. A failed record leaves only
+once `returning` is empty.
+
 **[new] return on failure.** When a session fails, the ends it had (`ends`, `to_bind`) go to `returning`. The next
 `serve` sends the configured `end` call through each provisioned handover end that has one (as `U`'s closer would),
 then gives every end in `returning` back over itself (`transfer(e, e)`), so each service closes that channel. The
@@ -500,9 +545,12 @@ record keeps `left` and `why`. Today those ends stay with `SP` for ever, and a p
 - `make_agent` for a `task` also records `conversations[C] = Conversation(end, once=True)`; the `TASK` answer marks it
   `closed`. `end` does not send `close` to a `once` conversation; it waits for it, as today, and the user may `stop` it.
 - `relay` takes `steer`, `configure`, `inspect` like `message`. `configure` carries the checked `settings`.
-- `end` answers `ok {cleanup_required: {services?: {...}, conversations?: {C: out}}}`, naming each conversation whose
-  `close` was not answered `ok` (today such a conversation is marked `closed` and the session then waits for ever for
-  its target's end, `user.py:496-497`, `:623`).
+- `end` answers `ok {cleanup_required: {services?: {...}, conversations?: {C: out | "stopping"}}}`, naming each
+  conversation whose `close` was not answered `ok`, and each whose target answered but kept its ends: that target is
+  sent `Stop` (`stopping`). A second `end` gives `U`'s end of each `stopping` spawn channel back over it; `ending` then
+  goes on (today such a conversation is marked `closed` and the session waits for ever for its target's end,
+  `user.py:496-497`, `:623`).
+- `serve` takes `revoke` as its own answer, in the intake commit, like `delegate`.
 
 **Which step runs when several could:** `serve` always runs all steps in the order above in one activation; the
 order puts sending answers and freeing room first, prompts before work, and new targets before relays.
@@ -541,7 +589,7 @@ Neither executor has a backend. `SP` and `U` call only Entelia executors. What t
 - `authz.verify_assertion` (the assertion key) and `authz.allow` (the policy) from the Worker's configuration
   (`provider.py:148-158`, `user.py:137-147`). Formal treats the policy as an external hypothesis (C3.7).
 - **[now]** `session_limits` from the Worker's configuration in handlers (`lanes.py:55-65`, `user.py:224-228`). Two
-  Workers with different values decide the same input differently. See open question 3.
+  Workers with different values decide the same input differently. **[new]** read from committed `limits` only.
 - The stream of inference deltas lives in the gateway's memory, written by Model Workers (`gateway.py:546`,
   `:597`); never in a commit.
 
@@ -583,8 +631,8 @@ that same commit.
   → `U` lists `x` with its resolver → target ends → user `resolve {call_id: x, disposition: happened}` →
   `check_effect` → allowed → own `ok {resolution}` → `record_resolution` → `ok` → `x` leaves the list.
 - **[new] Unknown op.** `inspect {C}` to a target without it → relayed → `refused(unknown_op)` → the request's result.
-- **`SP` failed.** `scoped workspace` answers `ok`, `provisioned sandbox` answers `refused(denied)` → `failed`,
-  `left: [workspace]`; [new] the workspace end is given back, `why: "sandbox: denied"`.
+- **`SP` failed.** `scoped workspace` answers `ok`, `provisioned sandbox` answers `refused(not_allowed)` → `failed`,
+  `left: [workspace]`; [new] the workspace end is given back, `why: "sandbox: not_allowed"`.
 
 ## 8. [now] versus [new]
 
@@ -605,7 +653,12 @@ that same commit.
 | 13 | formats `std.sessions` 4, `std.session` 6 | 5 and 7; the old formats refused, as `docs/operations/formats.md` says |
 | 14 | a target's unknown effects read as `uncertain: [{call_id, tool?, req?}]`, `more` truthy (`user.py:528-557`) | README §5's `unknown`, `resolvers`, `more: bool`; `call_id: null` entries listed as the operator's |
 | 15 | `respond` passes any `answer` (`user.py:701-714`) | `{choice, note?}` for prompts with `choices`; `bad_answer`, `too_long` from the service |
-| 16 | the `agents` Provider is a `session` service with no `admin`, outside withdrawal (`provider.py:227-228`) | proposed: made by `prov` of a managed `std.provider` (open question 8) |
+| 16 | the `agents` Provider is a `session` service with no `admin`, outside withdrawal (`provider.py:227-228`) | `provisioned` by `prov` of a managed `std.provider`; withdrawals passed down and acknowledged; a `session` service of a Provider type refused |
+| 17 | `session_limits` read from the Worker's configuration (`lanes.py:61`, `user.py:227`) | committed `limits` in `SP` and `U` |
+| 18 | `SP` keeps every record (`provider.py:149-152`); closed conversations stay in `U` (`user.py:497`, `:519`) | §5's lifetime policy |
+| 19 | no revocation of a delegation | `revoke`, before production |
+| 20 | no `Stop` to a target; a target that stays blocks `end` | `Stop` after `close`; a second `end` leaves it |
+| 21 | no target without `r` (`user.py:777-778`) | `r` optional; targets without `env` |
 
 Documents that disagree with the code [now], to fix with this change:
 - `master-plan.md` C.4.11 and `programs.md` §7.2 give request stages `accepted → deriving → ready → dispatched → done`;
@@ -629,6 +682,12 @@ Contract tests (each handler's guard and postcondition, each transition's commit
   call and the give-back sends the end call once.
 - The Worker is lost after every commit of a task, a conversation, a resolve and an `end` (as
   `tests/test_compositions.py` does for the examples): no target spawned twice, no request dispatched twice.
+- Two Workers with different configured `session_limits` decide the same inputs alike (committed `limits`).
+- Long use: 10,000 sessions through `SP` and 1,000 conversations through one `U` keep accepting work; no `asking`
+  record, open entry or unsettled effect leaves.
+- `revoke` stops `to`'s next request; one already accepted is answered.
+- A target that answers `close` and stays: `Stop` is sent; a second `end` leaves it and the session ends.
+- A withdrawal at the managed Provider reaches a session's `agents` Provider and is acknowledged only after it.
 
 Isolation tests (README §8 Part II §9; master plan Part 0):
 - **From Part I alone:** a new target type written only from section 3.4 (`task`, `close`, everything else
@@ -639,7 +698,7 @@ Isolation tests (README §8 Part II §9; master plan Part 0):
 - **Independent implementation swapped in:** a second `std.session` written from Part I (lanes, record, relay) passes
   the same client and gateway tests; the gateway reads only the fields Part I names.
 - **Without Registry, Provider or Agent:** `U` created directly by a definition with a custom target (no `SP`); a
-  target that never uses `env`; no `std.agent` installed. (`U` without any `R` is open question 2.)
+  target that never uses `env`; no `std.agent` installed; `U` with no `r` at all.
 - **Failure through published answers only:** a target that answers `uncertain`, one that never answers (the request
   stays `dispatched`, other conversations go on), one whose Worker is replaced mid-turn, and a provisioned service
   whose end call is refused: each client sees only the answers of section 6.
@@ -648,26 +707,15 @@ Isolation tests (README §8 Part II §9; master plan Part 0):
 
 ## Open questions
 
-1. **Stopping a target that does not end.** A target that answers `close` with `refused` or never gives its ends back
-   keeps the session from ending. Should `U` send the existing `Stop` notice to it (as it does to its children), and
-   should `Stop` be part of `session-target/v1`? The standard Agent does not handle `Stop` today
-   (`packages/agent/src/entelia_agent/agent.py`, no `P.Stop` handler).
-2. **`U` without a registry.** Formal's Session has `R`, but the User executor contract alone does not need one. Should
-   `r` be optional, with targets then spawned without `env` where their descriptor allows? Today `U` makes no target
-   without `r` (`user.py:777-778`).
-3. **`session_limits` per Worker.** Handlers read them from the Worker's configuration. Commit them in `U`'s state at
-   creation (from `SP`'s configuration) so that every Worker decides alike?
-4. **Discovering a target's operations.** `unknown_op` is enough for one request. Should the target's package
-   declare its optional operations (for example `provides: [session-target/v1]` with a list) so a client can hide what
-   will be refused?
-5. **`configure` scope.** Per conversation only (proposed), or also a session default for later conversations?
-6. **Revoking a delegation.** There is none; is it needed before production?
-7. **The channel path of `createSession`.** Formal allows a session request as a channel request through `ρ`
-   (sel.md "Entry"). `SP` offers only the external input. Keep it so?
-8. **Per-session Providers and withdrawal.** The session's `agents` Provider is spawned with no `admin` and an empty
-   withdrawn list (`provider.py:227-228`), so it never learns of a withdrawal (section 1). Make it by `prov` of a managed
-   `std.provider` (proposed; it inherits the policy), or report it as outside withdrawal? (`provider.md` open
-   question 3.)
+Settled on 26 December and now contract text: `Stop` to a target (§3.4), `U` without a Registry (§3.4), committed
+limits (§5), `configure` per conversation (§3.3), `createSession` as external input only for now (§3.1), `revoke`
+before production (§2.2), a session's Providers under the managed tree and how they end (§1), the lifetime policy (§5).
+
+1. **Discovering a target's operations.** `unknown_op` is enough for one request. Should the target's package
+   declare its optional operations (`session-target/v1` operations in its manifest) so a client can hide what will be
+   refused?
+2. **A retired session id.** Does the Engine refuse a second executor with the alias `session.<id>`? If not, `SP`
+   needs another guard than keeping every id (for example ids that embed `n`).
 
 ## Gaps found in the code
 
@@ -679,8 +727,11 @@ Isolation tests (README §8 Part II §9; master plan Part 0):
 - `refused("result_too_large")` after a dispatch says "nothing changed" about a request that was carried out
   (`user.py:512-513`; acknowledged in `user-api.md` §3 but not consistent with README §2).
 - Handlers depend on the Worker's `session_limits` and policy (`lanes.py:61`, `user.py:227`).
+- `SP` keeps every session record, and `U` every closed conversation, for ever (`provider.py:149-152`, `user.py:497`).
+- A delegation cannot be revoked (`user.py:401`).
+- `U` sends no `Stop` to a target; a target that stays keeps the session in `ending` (`user.py:623`).
 - `CONTROL` is defined twice, in `lanes.py:29` and `client.py:22`; they must change together.
 - Status `making` is shown to clients but not documented in `user-api.md`.
-- The per-session `agents` Provider is outside the withdrawal policy (`provider.py:227-228`; open question 8).
+- The per-session `agents` Provider is outside the withdrawal policy (`provider.py:227-228`).
 - The master plan's and `programs.md`'s request stages, `programs.md`'s delegation scope, and `agent.md`'s
   conversation id disagree with the code (Part II §8).

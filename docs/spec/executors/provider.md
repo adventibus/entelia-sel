@@ -35,8 +35,11 @@ C6.1 E3) are those the code cites; nothing here changes Formal or the Engine.
 | End | What it carries | How it is obtained | A duplicate of it |
 |---|---|---|---|
 | **use end** | `prov`; **[new]** `describe` | from a Registry `lookup` of the Provider's entry, from a creator's grant, or as any end to it | a use end too |
-| **admin end** | `withdraw`, `allow`, `policy` | the field `admin` at creation: for a Provider made by a System Definition, the Admin User keeps the dual [now, `packages/core/src/entelia_core/definitions.py:172-181`]; for a Provider made by `prov` of `std.provider`, its parent Provider keeps the dual (`below`) [now, `provider.py:244-247`] | **a use end only.** The right is bound to the one end in state (`admin`, `provider.py:142-143`) |
-| **parent end** | the `Stop` notice | the field `parent` at creation (a Provider made for one session) | nothing beyond a use end |
+| **admin end** | `withdraw`, `allow`, `policy`; **[new]** the `Stop` notice | the field `admin` at creation: for a Provider made by a System Definition, the Admin User keeps the dual [now, `packages/core/src/entelia_core/definitions.py:172-181`]; for a Provider made by `prov` of `std.provider`, its parent Provider keeps the dual (`below`) [now, `provider.py:244-247`] | **a use end only.** The right is bound to the one end in state (`admin`, `provider.py:142-143`) |
+| **parent end** | the `Stop` notice | the field `parent` at creation. [new] For a Provider made by `prov` of `std.provider`, the template sets it to `{"$ref": "handover"}`, so whoever holds `g` (§3.1) holds it; [now] a Provider the Session Provider spawns for one session | nothing beyond a use end |
+
+- **`Stop` needs the management right:** the admin end or the parent end. From a use end it means nothing: [now]
+  left unread; [new] counted in `strays` and dropped, so the channel can close.
 
 - Authority comes from the end a request arrived through [now]. Nothing in `def` can grant anything.
 - There is no `narrow`. A narrower Provider is another Provider with fewer policies, made by `prov` of `std.provider`
@@ -81,10 +84,11 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 - **Result:** `ok {types: {type: {overrides: {field: schema}}}, withdrawn: [type], version: int, ops: {op: {revision:
   str}}, next?: text}`: what this Provider can make now and what a caller may set, in type order; `ops` gives each
   operation's revision (README §6). `next` is present if and only if `types` was cut; pass it as `cursor` for the
-  next page, which starts after the last type shown. A read; it grants nothing.
+  next page, which starts after the last type shown. A cursor carries `version`; after a policy change it is
+  `refused(cursor_stale)` and the caller starts again. A read; it grants nothing.
 - **Why:** a caller that holds only the Provider's end, with no Registry description, can learn what to ask. Model has
   `describe` for the same reason (master plan C.4.6).
-- **Refusals:** `bad_request` (a bad `limit` or `cursor`); otherwise none beyond the shared ones.
+- **Refusals:** `bad_request` (a bad `limit` or `cursor`), `cursor_stale`; otherwise none beyond the shared ones.
 
 ### 3.3 `withdraw`, `allow` (admin end)
 
@@ -92,7 +96,9 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 - **Rule:** a change applies only as the next version (`version = current + 1`). An older or equal version is
   acknowledged unchanged (a repeat). A later one is `refused(version_gap)`: read `policy` and send what is missing.
 - **Result:** `ok {version: int, withdrawn: [text]}`, sent only when **every Provider below** that is still held has
-  acknowledged this version: one acknowledgement covers the whole tree [now, `provider.py:254-265`].
+  applied and acknowledged this version: one acknowledgement covers the whole tree [now, `provider.py:254-265`]. A
+  withdrawal is **not complete** while any Provider below has not applied it; the answer waits (it is never sent on a
+  timeout), and `policy` shows who lags.
 - **Refusals:** `not_permitted` [new; now `not_admin`, `provider.py:143`], `bad_request`, `version_gap`.
 - **Effect:** later `prov` of a withdrawn type is refused. Nothing already made is ended.
 
@@ -106,7 +112,7 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 | Message | From | Meaning |
 |---|---|---|
 | `release {below}` | any caller | recorded `prov` answers below `below` go [now, `provider.py:177-181`] |
-| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | the `parent` end | end this Provider once nothing is left; from any other end it stays unread [now, `provider.py:183-187`] |
+| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | the `parent` end [now, `provider.py:183-187`] or the `admin` end [new] | end this Provider once nothing is passing; from a use end dropped (§2). [new] The parent end given back counts as `Stop`: its holder owns the relation (§6) and ends it so |
 
 ## 4. Capabilities
 
@@ -122,12 +128,20 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 - **Withdrawal is committed state**, never a file; a restore brings the policy back with the generation
   (`docs/spec/proposals/package-switch.md` C3).
 - **Inheritance.** A Provider made by `prov` of `std.provider` starts with this Provider's withdrawn types and version,
-  and receives every later change in version order [now, `provider.py:233`, `provider.py:254-262`]. A Provider
-  spawned any other way is outside the policy: today the per-session `agents` Provider is (Open question 3).
+  and receives every later change in version order [now, `provider.py:233`, `provider.py:254-262`].
+- **Every Provider of a system is in the managed tree [new].** It is made by the System Definition (with an admin
+  end) or by `prov` of `std.provider` under a managed Provider. Session Providers are made so
+  ([`session.md`](session.md) §1, §3.1): a policy change reaches them and their acknowledgement is part of the
+  parent's `ok`. [now: the per-session `agents` Provider is spawned by the Session Provider with no `admin` and an
+  empty withdrawn list, `packages/session/src/entelia_session/provider.py:228`, so it never learns of a withdrawal.]
 - **Bounds.** The state stays within the service limit; each request keeps `8 × SMALL` free for its answer
   [now, `provider.py:124-125`]; recorded answers go with released keys or a closed end.
-- **What is kept.** Policies and grants for the Provider's life; every change of the withdrawal policy (`changes`) for its
-  life [now, `provider.py:80`].
+- **Lifetime and clean-up.** Policies and grants for the Provider's life; recorded `prov` answers until released or
+  the caller's end closes; a Provider below until it gives its end back. `changes` [now: for the Provider's life,
+  `provider.py:80`]; [new] a change goes once every Provider below has acknowledged it (a new one starts from the
+  current `withdrawn`), and a change still passing is never dropped. Each child's spawn end goes when the child
+  gives its end back (Gaps). A Provider may live as long as the system; its normal ending is `Stop` (§3.5), which
+  ends no child. A session's Provider ends when the session gives its `g` back ([`session.md`](session.md) §1).
 
 ## 6. Failure and recovery as the caller sees it
 
@@ -152,8 +166,8 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
   `{"$ref": "grant:<name>"}` a new end to a grant, `{"$ref": "handover"}` the dual of `g` [now, `provider.py:3-11`].
 - **Giving back:** the caller gives `g` back to the child (it is the child's channel) when done. A caller gives its own
   end to the Provider back by `transfer(e, e)`; the Provider then closes that channel and forgets its records.
-- **Ending words** (README §6): a Provider accepts only the `Stop` notice, from its `parent` end (Open question 2:
-  also from `admin`); it ends the executor, never what it made. It takes no `stop` request, `close` or `dispose`.
+- **Ending words** (README §6): a Provider accepts only the `Stop` notice, from its `parent` or [new] `admin` end;
+  it ends the executor once nothing is passing, never what it made. It takes no `stop` request, `close` or `dispose`.
 - **On `Stop`:** every end goes back to the owner of its other end [now, `keyed.py:296-299`].
 
 ## 8. Use with no Agent
@@ -181,14 +195,14 @@ A program that was given a Sandbox end at creation skips the `prov` and is other
 |---|---|---|
 | `format` | `int = 3` | state format |
 | `phase` | `OPEN \| ENDED` | control state |
-| `stopping` | `bool` | `Stop` read from `parent` |
+| `stopping` | `bool` | `Stop` read from `parent` or [new] `admin` |
 | `grants` | `map[text, Endpoint]` | ends the templates may name; fixed at creation |
 | `policies` | `map[type, {init, overrides, all?}]` | fixed at creation; each checked when used (`bad_policy`) |
-| `parent` | `Endpoint \| None` | the only end `Stop` is accepted from |
+| `parent` | `Endpoint \| None` | `Stop` is accepted from it and [new] from `admin` |
 | `admin` | `Endpoint \| None` | the only end policy operations are accepted from |
 | `withdrawn` | `list[text]` (sorted) | types refused; equals the fold of `changes` over the initial set |
 | `policy_version` | `int ≥ 0` | the version of `withdrawn`; equals the last change's version |
-| `changes` | `list[Change{version, op, types}]` | every change applied here; versions consecutive |
+| `changes` | `list[Change{version, op, types}]` | [now] every change applied here; [new] those some Provider below has not acknowledged; versions consecutive |
 | `below` | `map[Endpoint, int]` | Providers made here → the version each acknowledged; each `≤ policy_version` |
 | `provs` | `list[Job]` | allowed when read, not yet served |
 | `passing` | `list[Passing{job, version}]` | changes applied, not yet acknowledged by all below |
@@ -199,7 +213,7 @@ A program that was given a Sandbox end at creation skips the `prov` and is other
   (`provider.py:118`).
 - **Rest:** `OPEN`, `provs` and `answers` empty; `passing` may wait for an answer from below; no Worker is held.
 - **Termination:** `ENDED` once `stopping`, nothing `passing` and `quiet` (`provider.py:204-206`); terminates when it
-  holds no end (`provider.py:208-211`). A Provider with no `parent` never ends [now] (Open question 2).
+  holds no end (`provider.py:208-211`). [now] a Provider with no `parent` never ends; [new] its admin end may stop it.
 
 ## 2. Handlers
 
@@ -211,7 +225,7 @@ A program that was given a Sandbox end at creation skips the `prov` and is other
 | `policy` | through `admin`: answered from state | `not_permitted` [new; now `not_admin`] | — |
 | `reply` (`provider.py:171-175`) | an acknowledgement from below raises `below[to]` | — | — |
 | `release` | drops records of that end below `below` | — | — |
-| `Stop` | from `parent`: `stopping = True` | — | from any other end: unread |
+| `Stop` | from `parent` or [new] `admin`, or [new] the parent end given back: `stopping = True` | [new] from a use end: `strays`, dropped | [now] from any other end: unread |
 
 Policy changes are decided in the handler [now, `provider.py:158-169`]: a change is state, and its answer waits in
 `passing` until the tree has it.
@@ -290,10 +304,11 @@ recovered
 | P1 | no way to ask a Provider what it can make | `describe` (§3.2), paged by README §7 |
 | P2 | every `def` problem is `not_allowed` (`policy.py:105-125`) | `bad_def: <field>`; `not_allowed` only for the type |
 | P3 | `def` required; a missing `def` is `not_allowed` | `def` optional, default `{}` |
-| P4 | a Provider with no `parent` never ends; `Stop` from others stays unread (`provider.py:183-187`) | `Stop` also accepted through `admin` (Open question 2) |
+| P4 | a Provider with no `parent` never ends; `Stop` from others stays unread (`provider.py:183-187`) | `Stop` also through `admin`; from a use end dropped |
 | P5 | requests not typed | a schema per operation, checked in `asked` (`bad_request`) |
 | P6 | a policy operation through a use end is `refused(not_admin)` (`provider.py:143`) | `not_permitted`, the shared name (README §6) |
-| P7 | the per-session `agents` Provider is spawned by the Session Provider with only `{init, parent}`: no `admin`, empty `withdrawn` (`packages/session/src/entelia_session/provider.py:228`) | made by `prov` of `std.provider` from a managed Provider, so it inherits the withdrawal policy (§5); proposed in [`session.md`](session.md) §1, §3.1 (Open question 3) |
+| P7 | the per-session `agents` Provider is spawned by the Session Provider with only `{init, parent}`: no `admin`, empty `withdrawn` (`packages/session/src/entelia_session/provider.py:228`) | made by `prov` of `std.provider` from a managed Provider, so it inherits and acknowledges the withdrawal policy (§5; [`session.md`](session.md) §1, §3.1) |
+| P8 | `changes` kept for the Provider's life (`provider.py:80`) | dropped once acknowledged by every Provider below |
 
 ## 9. Tests that prove it
 
@@ -315,7 +330,8 @@ values; no end at any depth; delayed provisioning refused and a restore brings t
   same answer.
 - P1: `describe` lists exactly the policies and withdrawn types, across pages with `next` iff cut; P2: each bad field
   is named; P6: a policy operation through a use end is `not_permitted`; P7: a withdrawal reaches a session's `agents`
-  Provider before the admin's `ok`.
+  Provider before the admin's `ok`, and the `ok` waits while it lags; P4: `Stop` through `admin` ends a root Provider,
+  through a use end is dropped; P8: after many changes, `changes` holds only unacknowledged ones.
 
 ---
 
@@ -326,19 +342,12 @@ values; no end at any depth; delayed provisioning refused and a restore brings t
    count live children per requesting end without new messages. But a child whose template does not name `self` never
    gives that end back before it terminates, and the count would be per Provider, not per user across Providers.
    Should the count be the backend's (recommended), or the Provider's, as a new optional `limit` in a policy?
-2. **Ending a Root Provider.** Today only a session's Provider can be stopped (by its `parent`). Should the admin end also
-   carry `Stop`? The master plan's edge criterion "every lent resource and right has one owner who ends it" suggests yes.
-3. **Session Providers and withdrawal.** The per-session `agents` Provider is spawned by the Session Provider with no
-   `admin` and an empty withdrawn list (`packages/session/src/entelia_session/provider.py:228`) [now], so it never
-   learns of a withdrawal, and a withdrawal can be reported complete (`acknowledged`, [`admin.md`](admin.md) §3.4)
-   while it still makes the type. Proposed
-   [new] (P7, recorded in [`session.md`](session.md) §1, §3.1): it is made by `prov` of `std.provider` from a managed
-   Provider and inherits the policy. Open: whether that is the form, or whether it is reported as outside withdrawal.
 
 ## Gaps found in the code
 
-- The session's own `agents` Provider is outside the withdrawal policy (Open question 3, P7).
+- The session's own `agents` Provider is outside the withdrawal policy (P7).
 - A `Stop` from a non-parent end is deferred forever and keeps its channel from closing (`provider.py:185-186`).
+- `changes` grows with every policy change for the Provider's life (`provider.py:80`) (P8).
 - The Provider holds each child's spawn end (only `g`, its duplicate, is transferred, `provider.py:241-250`). It goes only
   when the child gives its end back. `ProviderState` does not name these ends, so the state limit does not count them;
   a Provider with many long-lived children holds that many channels, unbounded by any stated limit (README §7).

@@ -30,14 +30,19 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
   Formal `H_K`: every credential with which a holder configures its implementation was read in an `ok` answer to
   `attach` through an end it owned.
 - **What it is not.**
-  - Not a secret. [now] the holder's own Worker configuration reaches the storage; the attachment names what part of
-    it the holder may touch (`ws/__init__.py:93-94`, `sb/attachment.py:3-6`). A short-lived scoped credential is a
-    possible later kind (Open questions).
+  - Not a secret, unless it carries a scoped credential (§3). [now] the holder's own Worker configuration reaches
+    the storage; the attachment names what part of it the holder may touch (`ws/__init__.py:93-94`,
+    `sb/attachment.py:3-6`).
   - Not an endpoint. No end travels in an attachment.
   - Not a lock, a lease or a subscription. It promises nothing about later changes by others.
   - Not revocable. Formal has no revocation of credentials; a restore does not withdraw one already used.
 - **Who uses it.** A Sandbox in `r` or `rw` mode. A standalone Sandbox never attaches. A Workspace with no holder
   works the same as one with many.
+- **The trust boundary.** An attachment **without** a scoped credential is a promise kept by the holder's own Worker
+  code: that Worker's storage configuration reaches the whole resource, and only its code keeps to the scope, the mode
+  and the excluded paths (`H_K`). That is trust in the holder's Workers, **not** isolation enforced by the storage.
+  Only a scoped credential (§3), or a runtime the holder's backend isolates (`H_S`), moves a limit to something that
+  enforces it on every path. Each attachment says which (`enforced`, §3).
 
 ## 2. Ends and authority
 
@@ -62,7 +67,9 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 
 **Request [new]:** `attach {prefix?: Path, mode: "r" | "rw", connection: "copy" | "direct", kinds: [str]}`
 
-- `prefix`: default the end's prefix; must be within it. `kinds`: what the holder can use, best first.
+- `prefix`: default the end's prefix; must be within it; a holder that needs less asks for less (Formal
+  `attach(σ')`). The standard Sandbox asks for its whole bound scope once per command (one manifest for the runtime's
+  life). `kinds`: what the holder can use, best first.
 
 **Result [new]:** `ok {attachment: Attachment}`
 
@@ -76,6 +83,8 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 | `versions_return` | bool | whether an old version can match again |
 | `conditional` | `{replace: bool, delete: bool}` | which conditional changes the storage supports for holders |
 | `proof` | bool | whether a change can carry a request tag (§7) |
+| `credential` | object \| null | [new, where the backend can] a short-lived credential the storage itself limits to `scope` (S3: STS session policy on the prefix, read-only for `r`), with `expires`; carried only in the answer to the holder (Open question 2) |
+| `enforced` | `"storage"` \| `"holder"` | `storage` only with `credential`; otherwise the holder's Worker keeps the scope |
 
 [now] `ok {driver, resource, prefix, mode}` for the end's whole scope (`ws/__init__.py:93-94`); the holder treats
 `driver` as the kind (`sb/attachment.py:293-301`) and applies the exclusions and rules from its own code.
@@ -83,8 +92,9 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 **Refusals:** `no_scope`; `beyond_scope` (prefix or mode wider than the end's); `no_common_kind {offered: [str]}`;
 `connection_unsupported {offered: [str]}`; `bad_request {field}`.
 
-- **Effect:** none outside; no storage call [new: today it passes through the issuer's invocation path, Part II §8
-  row 8]. Never `uncertain`. Repeat: yes.
+- **Effect:** none outside without a `credential`; no storage call [new: today it passes through the issuer's
+  invocation path, Part II §8 row 8]. Never `uncertain`. Repeat: yes. Issuing a credential calls the storage's
+  token service: a read for this contract (a lost one is simply asked again; it expires by itself).
 - **When the holder asks:** before **each** command or start that touches the files [now, `sb/__init__.py:142-147`,
   `:176-179`], and once at `bind` to check it [new]. So an end whose channel was closed, or a Workspace that now
   refuses, stops new commands; nothing else revokes.
@@ -141,6 +151,7 @@ over `ws/targets.py`, `ws/storage.py` and `sb/attachment.py`]:
 | conflict check | yes (§6) | none |
 | `r` enforced by | never writing back (and by isolation, if any) | the mount itself; a holder that cannot mount read-only refuses `r` with `direct` |
 | excluded paths | never copied | masked in the mount |
+| conditional changes of the issuer | atomic against the write-back | **not** atomic against commands: they write without the lock; the attachment says `conditional: {replace: false, delete: false}` for `direct` |
 | where it runs | anywhere the holder reaches the storage | only where that storage is mounted |
 | limit | the scope's size (64 MiB by default [now, `sb/runtimes.py:64`]) | the storage's |
 
@@ -175,7 +186,18 @@ over `ws/targets.py`, `ws/storage.py` and `sb/attachment.py`]:
 
 **Neither side covers outside programs.** On a filesystem, the lock is advisory: a program that writes into the
 directory without it is outside this contract [now, `ws/storage.py:18-22`]. With `direct`, the commands inside the
-runtime are such programs: an issuer's conditional change can race a command's plain write.
+runtime are such programs: an issuer's conditional change can race a command's plain write and lose it, and the
+issuer never claims otherwise (its `describe` names who is covered, [`workspace.md`](workspace.md) §3.4). The issuer
+does not learn of attachments to prevent this.
+
+**Excluded by default.** Every attachment excludes the issuer's own paths and `**/.entelia` (each user's private
+folder, so also Skill scripts there: a Skill's script is copied out before a command uses it). A creator may add
+paths, never remove these.
+
+**Lifetime and clean-up.** The issuer keeps nothing per attachment: the answer goes when its key is released. A
+holder's copy and manifest live with its runtime and go when the runtime is disposed. A credential ends at its
+`expires`; the holder asks again before each command, so none outlives the holder's use. Formal: an attachment
+already used is not withdrawn by a restore.
 
 ## 6. Failure and recovery, as each side sees it
 
@@ -232,9 +254,9 @@ the whole command `uncertain`, never `refused` ([`sandbox.md`](sandbox.md) §3.2
 tags each write-back with its command's `call_id`, so that a later `check_effect` can tell which files that command
 wrote.
 
-**Effect class:** the Workspace's is not decided yet ([`workspace.md`](workspace.md) §3.4 and its Open questions 1–2).
-The holder's write-back does not depend on that decision: it is conditional at the storage today, and it belongs to
-the holder's own `nonrepeatable` command.
+**Effect class:** the Workspace's is its own ([`workspace.md`](workspace.md) §3.1). The holder's write-back does not
+depend on it: it is conditional at the storage today, and it belongs to the holder's own `nonrepeatable` command or
+first poll ([`sandbox.md`](sandbox.md) §3.2, `poll`).
 
 ## 8. Use with no Agent
 
@@ -374,6 +396,8 @@ W is a commit of the Workspace (issuer), S of the Sandbox (holder), C of a calle
 | 10 | write-back accepts equal content as done, silently | the same, stated (§7), with a request tag where `proof` |
 | 11 | no stale rule for callers | §6 |
 | 12 | a refused `bind` is not possible to tell apart from a later `attach` refusal; `bind` does not check | `bind` checks with an `attach` and gives the end back on refusal |
+| 13 | no credential: every holder Worker reaches the whole resource | `credential` and `enforced: storage` where the backend can (S3 STS); otherwise `enforced: holder`, stated |
+| 14 | `attach` has no `prefix` | `prefix` within the end's |
 
 ## 9. Tests that prove it
 
@@ -392,23 +416,18 @@ W is a commit of the Workspace (issuer), S of the Sandbox (holder), C of a calle
 - **The plan's proof items here:** an edit seen by the Sandbox and a script's change seen by the Workspace, for `copy`
   and `direct`; two writers on one file; links leading outside the scope; writes through a read-only attachment.
 - **A Workspace never presumes a holder:** the full Workspace suite passes with no Sandbox package installed.
+- **Trust boundary:** with `enforced: storage`, a holder that tries a key outside the prefix, or a write through an
+  `r` credential, is refused by the storage itself; with `enforced: holder`, the test states that only the holder's
+  code stops it.
 
 ---
 
 ## Open questions
 
-1. **Real scoped credentials.** Today the holder's Worker can reach the whole resource; the scope is kept by the
-   holder's code (`H_K`, `H_S`). A kind that carries a short-lived credential limited to the prefix (S3 STS or a
-   presigned listing) would move that trust to the storage. Wanted, and for which backends?
-2. **Narrower `prefix` in `attach`:** Formal's `attach(σ')` allows a scope below the end's; the code attaches the whole
-   scope. Should the Sandbox attach only its `cwd`'s subtree per command (smaller copies), or keep one scope for the
-   runtime's life (one manifest)?
-3. **Excluded paths by default:** `**/.entelia` hides every user's private folder from commands, including Skill
-   scripts (programs.md §10 notes that a Skill's script must be copied out first). Keep that default?
-4. **`direct` and conditional edits:** a command in a `direct` runtime writes without the lock, so a Workspace `edit`
-   can lose a command's concurrent write. Accept and state it, or forbid `edit` on files under a `direct` attachment
-   while a command runs (the Workspace would have to know of attachments, which this design avoids)?
-5. **Effect class of conditional changes:** as [`workspace.md`](workspace.md) §3.4 and its Open questions 1–2.
+1. **Scoped credentials beyond S3:** a filesystem has no per-prefix token. Is `enforced: holder` acceptable there for
+   production, or must a filesystem holder run its storage access in an isolated helper that sees only the prefix?
+2. **A credential in a commit:** the attachment answer is committed in the holder's channel. Is a short-lived
+   credential acceptable there, or must it be fetched by the holder's Worker out of band with a committed reference?
 
 ## Gaps found in the code
 

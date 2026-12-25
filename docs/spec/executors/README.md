@@ -110,6 +110,11 @@ One executor has one class, the most demanding that any of its operations needs.
 | `deduplicated` | the same, with `call_id` as the backend's key | called again while the backend still knows the key; then `uncertain` |
 | `nonrepeatable` | after a commit of the intent, once | `uncertain`; never called again |
 
+**One class per Tool executor (Formal `Tool.effectClass`, kept).** A service whose operations differ takes the most
+demanding class (`spec/sel.md`: a nonrepeatable Workspace records an intent before reads too). A specification may
+publish per-operation repeat safety for callers; that never changes the executor's Formal class, and no per-operation
+effect system is added to the SDK. Pure internal computation is not an outside call.
+
 ```
 nonrepeatable:  read call → commit intent → reserve in ledger → call backend → commit result and reply
                                          └── Worker lost anywhere here ──→ next Worker: commit `uncertain` and reply
@@ -134,9 +139,30 @@ reproduced with `examples/compositions/word_count.py`: calls 65 to 70 were all r
 - the caller's state keeps each unsettled call: whose it is, its `call_id` and its request's name;
 - where the Tool can find out by itself (`reconcile`), the caller asks it to;
 - otherwise the caller hands a `resolver` to the one it answers.
-- **a caller that retries a repeat-safe operation still closes the old entry:** after the retry's answer it records
-  `not_happened` or `happened` for the first call (basis `repeatable`, where the operation's specification marks it
-  repeat-safe), so unsettled entries never pile up to the bound by retries.
+
+**Three things are kept apart (decided 26 December).** A second call's success is no evidence about the first.
+
+1. **What happened** is a fact about one call: `happened` or `not_happened`, recorded only with evidence about *that
+   call's* effect: the backend's own answer about the call (a lookup by `call_id`, a deduplication record, a version
+   written with the call's id), or the caller's inspection of what the call could have changed. A passed deadline, a
+   gone process or a later successful call is **not** such evidence by itself.
+2. **Whether the call can still take effect** (`fenced`): the backend's stated guarantee that the first call can no
+   longer land, such as a deadline the backend enforces by refusing late requests, an ended process that was the only
+   path, or a version condition that no longer holds. Fenced says nothing about whether it already happened.
+3. **Whether sending again is safe** (`repeat_safe`): a property the operation's specification states, given the
+   backend's guarantees and concurrent callers. A plain overwrite is not repeat-safe where another caller may write in
+   between, because a late first call could overwrite that change; a conditional change on a version is.
+
+A caller may send again under a new key when (3) holds and the first call is fenced or a late landing is harmless; the
+first entry stays unsettled. Such an entry is closed only by (1), or, when the first call is fenced and a later call
+with the same request was answered `ok`, by `superseded {by: call_id}`: a record that the effect is covered, **not** a
+claim that the first call did not happen. An entry that is neither decided nor fenced stays, counts against the bound
+and is listed (`unsettled`); nothing closes it by guess.
+
+The names every specification uses (`tool.md` §3.2): closings `happened`, `not_happened`, `superseded {by}`; bases
+`reconciled`, `never_started`, `no_effect` (an operation marked `effect_free`), `inspected` (with evidence, while
+fenced), `statement` (`happened` only, a decision) and `superseded`; fences `deadline`, `process_gone`, `version`,
+each Tool listing those it can establish in `describe.effects.fences`.
 
 **How a resolver travels: (a), decided 25 December.** Refusals and `uncertain` carry no endpoint [now, `programs.md` §2.1],
 and that stays. A Tool's own call still answers plain `uncertain`. A composite whose answer depends on an unknown effect it can
@@ -147,14 +173,17 @@ hand over answers `ok {…, unknown, resolvers, more?}`, transferring the resolv
 unknown:   [{call_id: str | null, what: {tool?: str, op?: str, request?: object}}]
 resolvers: [{ep: <end>, calls: [call_id]}]
 more:      bool            # present and true when the list was cut; the rest stays with the answerer
-``` Option (b), an endpoint on `uncertain`, would change a protocol rule and is not taken.
+```
+
+Option (b), an endpoint on `uncertain`, would change a protocol rule and is not taken.
 
 **The five questions, answered:**
 
 1. **Which outside call a resolver stands for:** exactly the `call_id`s the Tool named when it made it; it can do nothing
    else, and it names no other call [now].
 2. **Who observes and who decides:** the holder of a resolver may `check_effect` (observe) and `record_resolution`
-   (decide: `happened` or `not_happened`; whether a retry is safe follows from them [now]). The first decision recorded is
+   (decide: `happened`, `not_happened` [now] or `superseded` [new]; whether sending again is safe is `repeat_safe`,
+   not the decision). The first decision recorded is
    final; a later different one is `refused(already_resolved)` [now], kept apart from a key's `conflict`.
 3. **When the caller does not take it:** the composite keeps the duty. It keeps each unsettled entry in its own state, asks
    the Tool to `reconcile` where the Tool can find out alone, and lists the entry in its own answers (`unknown`) and in any
@@ -182,7 +211,8 @@ effect twice, so it may be done only after the first call is settled, or by some
   duplicate gets nothing; others give every end the same rights. Each specification states which. An executor never passes
   an end to someone who should have less unless the service's contract says that end carries less.
 - **Approvals bind to what they approve [new]:** the end (binding), the operation, the tool's revision, `input_digest`
-  (`sha256:` + hex of the JCS form of the whole input) and the `scope`, never a tool name alone. **`scope` means the
+  (`sha256:` + hex of the JCS form of the whole **request actually sent**, after path mapping and fixed fields, not the
+  model's raw input) and the `scope`, never a tool name alone. **`scope` means the
   authority of the end the call goes through, including its principal**; how long an approval lasts is `expires {uses,
   until?}`, a separate field. The approval's answer is `{choice, note?}`; the asker checks `choice == "approve"` and
   re-checks every bound field before sending.
@@ -191,12 +221,14 @@ effect twice, so it may be done only after the first call is settled, or by some
   `unbound` when the end carries no authority at all (a plain duplicate); `not_allowed` only for a policy that refuses what
   the end may otherwise ask (Provider); `conflict` only for a key reused with another request; `version_conflict
   {version}` when an `expected_version` does not hold; `unknown_op`, `bad_request`, `unavailable` as their names say.
-- **Ending words [new]:** `stop` ends the current work and keeps the executor; the `Stop` notice ends the executor;
+- **Ending words [new]:** `stop` ends the current work and keeps the executor; the `Stop` notice asks the executor to
+  end (Formal: a request, never a forced kill; that it was answered and that it ended are two facts, and resources not
+  cleaned up are reported);
   `close` ends it and hands over its duties (open calls, unknown effects, lent ends); `dispose` removes a resource the
   caller owns. Each specification says which it accepts.
 - **Revisions [new]:** where a `describe` exists, each operation (or, for MCP, each tool) has a `revision`
-  (`describe.ops[op].revision`, a string); every Tool's `describe` also has `effects` (its class and which operations are
-  repeat-safe).
+  (`describe.ops[op].revision`, a string); every Tool's `describe` also has `effects` (its class, which operations are
+  repeat-safe and effect-free, and its fences; `tool.md` §4).
 - **An answer about something another caller started needs that caller's end [new]:** otherwise it is `unknown`, as for one that
   never existed.
 
@@ -206,6 +238,13 @@ effect twice, so it may be done only after the first call is settled, or by some
 - **Every list says when it was cut [new], in one form:** request `{limit?: int, cursor?: str}`; answer has `next: str`
   if and only if it was cut, to pass as `cursor`. A cursor is stable only as the specification states.
 - **An idle executor holds no Worker [now]** and names every outside resource it still keeps [new].
+- **Every executor has a lifetime and clean-up policy [new]:** a maximum state is not enough. Each specification says
+  how finished records (results, sessions, ends, logs, retired entries) leave its state, so that long normal use keeps
+  accepting new work. Nothing in flight, pending or owed is dropped by clean-up.
+- **Trust boundaries are named [new]:** where a limit is kept only by a trusted Worker's own code (a Worker that could
+  reach more of a backend than it promises), the specification says so, and keeps it apart from a limit the backend
+  itself enforces. No isolation is claimed that the backend does not enforce on every path, including duplicates of a
+  narrowed end.
 
 ## 8. What every specification in this folder contains
 

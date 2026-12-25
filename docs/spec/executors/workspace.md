@@ -28,8 +28,10 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 
 ## 2. Ends and authority
 
-- **One kind of end: a scoped end** `{prefix, mode}`, `mode` is `r` or `rw` [now, `ws/__init__.py:22-25`]. There is no
-  management or admin end [now].
+- **Scoped ends** `{prefix, mode}`, `mode` is `r` or `rw` [now, `ws/__init__.py:22-25`], for using the files.
+- **One management end [new]** for what affects every holder (§3.2, *Management*); it reads and writes no file.
+  It is the creator's, named in the initial state, bound to that one end; a duplicate or transfer of a scoped end
+  never carries it, and `narrow`/`derive` never make it. [now: no management end.]
 - **Authority is the end the call came through** [now, `ws/__init__.py:88-91`]. Nothing in the request grants anything.
   A path outside the end's `prefix` is refused `out_of_scope`; so is every path of the deployment's own (§5).
 - **How a scoped end is obtained:**
@@ -61,24 +63,35 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/
 answer has no room) [now, `std/keyed.py:157-160`], `released`, `conflict` (same key, other request)
 [now, `std/record.py:102-108`], `no_scope`, `bad_request` [now]. `bad_request` names the field [new].
 
-**Effect class.** One class for the whole executor, fixed when it is created [new: see §3.4]:
-`idempotent` (today, and the default) or `nonrepeatable` (only a Workspace created with `conditional: true`).
-`describe.effects` names it and the repeat-safe operations (§3.3).
+**Effect class.** One class for the whole executor (Formal `Tool.effectClass`), committed at creation, named in
+`describe.effects` with the per-operation repeat safety of §3.3; that list never changes the class. `nonrepeatable`
+[new]: every operation, reads included, commits an intent first (Formal: the cost is commits, not a guarantee).
+`idempotent` [now, `ws/__init__.py:41`]: only for a Workspace whose creator states that no two writers share a path
+(one writer, or exclusive writes only), because a Worker's re-run of a plain write can overwrite another writer's
+later change. Which one is the default is decided after the backends' guarantees are verified and the
+`nonrepeatable` form is measured (§3.4, Open question 1).
 
 ### 3.2 Operations, one by one
 
-In the tables, "Repeat" says whether the caller may send the same request again under a **new** key after an
-`uncertain` without doing harm. A repeat under the **same** key always gets the recorded answer.
+"Repeat" is the operation's `repeat_safe` (README §5): whether sending the same request again under a **new** key
+can do no harm even if the first call lands late. It never says whether the first call happened; that entry stays
+until settled (§6). A repeat under the **same** key always gets the recorded answer.
 
-**`describe {}` [new]** → `{scope: {prefix, mode}, effects, ops, abilities, limits}`
+**`describe {}` [new]** → `{scope: {prefix, mode}, effects, ops, abilities, limits, offer}`
 
-- `effects`: as [`tool.md`](tool.md) §4: the class, and which operations are repeat-safe (the "Repeat: yes"
-  operations below; never a conditional change).
+- `effects`: as [`tool.md`](tool.md) §4: the class, the operations marked "Repeat: yes" below, reads as
+  `effect_free`, and `fences`: `version` where versions do not return, `deadline` where `effect_deadline_ms` is
+  declared.
 - `ops`: `{<op>: {revision: str}}` for every operation offered (README §6).
+- `offer`: `{tools: [ToolEntry]}` (`agent.md` I.3, "Standard bindings"), one entry per file operation this end may
+  use (`read`, `list`, `glob`, `search`, `write`, `edit`, `delete`, as offered): its `operation`, `input_schema`,
+  `answer: "result"`, `paths` (its path fields), `files: "changes"` for a change, and `revision` from `ops`. Data
+  only.
 - `abilities`: `versions: bool`, `versions_return: bool` (an old version can come back), `conditional: bool`
   (`expected_version`, `edit`), `proof: bool` (§3.4), `mkdir: bool`, `move: "atomic" | "none"`, `parts:
   {part_bytes, max_bytes} | null`, `search: bool`, `attachment: {kinds: [str], connections: ["copy" | "direct"]}`.
-- `limits`: `read_bytes`, `list_page`, `glob_limit`, `search_limit`, `search_bytes`.
+- `limits`: `read_bytes`, `list_page`, `glob_limit`, `search_limit`, `search_bytes`; committed at creation, so every
+  Worker answers one request alike [new; F1].
 - Refusals: common only. Changes nothing. Repeat: yes.
 
 **`stat {path: Path}`** → `{kind: "file" | "dir", size?: int, version?: Version}` [now, `ws/__init__.py:119-121`]
@@ -129,14 +142,16 @@ In the tables, "Repeat" says whether the caller may send the same request again 
 - [new] the answer carries the new `version` where the backend gives it.
 - Refusals: `read_only`, `out_of_scope`, `exists`, [new] `version_conflict {version}` (the current version, or null
   if absent), `unsupported`, `unavailable` (only when nothing was sent or the storage said it did nothing).
-- `uncertain` [new]: the storage was asked and gave no usable answer. Repeat: a plain write, yes (it converges, last
-  writer wins); an exclusive write, yes; a conditional write, no: re-read first (§6). After a repeat, the first
-  call's entry is closed (§6).
+- `uncertain` [new]: the storage was asked and gave no usable answer. Repeat: a plain write, **only where no other
+  writer may change the path meanwhile** (a late first write would overwrite that change); an exclusive write, yes
+  (it never replaces a file); a conditional write, yes where `versions_return` is false (a late first call fails its
+  condition), but a `version_conflict` on the repeat says nothing about the first call (§6).
 
 **`delete {path, expected_version?: Version}`** → `{deleted: bool}` [now, `ws/__init__.py:126-127`]
 
 - Deletes a file, never a directory. `deleted: false` when nothing was there.
-- [new] `expected_version`, as for `write`. Refusals as for `write`.
+- [new] `expected_version`, as for `write`. Refusals as for `write`. Repeat: plain, only with no other writer of the
+  path (a late delete removes a file written since); conditional, as for `write`.
 
 **`mkdir {path}` [new, optional]** → `{created: bool}`. Only where `abilities.mkdir` (not on S3, which has no
 directories); otherwise `refused(unsupported)`. Refusals: `read_only`, `out_of_scope`, `not_a_directory` (a file is
@@ -158,7 +173,8 @@ in the way). Repeat: yes.
 - Refusals, decided before anything is changed: `no_match {index}`, `ambiguous {index, count}`, `overlap {a, b}`,
   `version_conflict {version}` (the file is not at `expected_version`), `not_found`, `not_text`, `too_large`,
   `read_only`, `out_of_scope`, `unsupported`.
-- `uncertain`: the outcome is not known (§3.4). Repeat: no; re-read (§6).
+- `uncertain`: the outcome is not known (§3.4). Repeat: as a conditional `write`; usually the caller re-reads
+  instead (§6).
 
 **`narrow {prefix: Path, mode?: Mode}`** → `{ep}`, a new end transferred in the same commit [now, `ws/__init__.py:69-82`]
 
@@ -177,16 +193,23 @@ since `conflict` is kept for a reused key, README §6), `wrong_sha256`, `exists`
 `not_supported` [now, `ws/parts.py:137-207`]. All idempotent.
 
 **Settling an unknown effect: `check_effect`, `record_resolution`, `resolver`** [now, shared Tool code,
-`std/tool.py:224-285`; README §5]. Used only for a change answered `uncertain`.
+`std/tool.py:224-285`; README §5], `reconcile` and `unsettled` [new, [`tool.md`](tool.md)]. Reads are `effect_free` in `describe.effects`: a recovered
+read is closed with basis `no_effect`. A conditional change is closed by its proof (§3.4).
+
+**Management [new]** (management end only; elsewhere `not_permitted`): `holders {limit?, cursor?}` → `{scopes:
+[{prefix, mode, count}], next?}` (no ends shown); `uploads {limit?, cursor?}` → staged uploads with size and age, and
+`cancel_upload {id}`; `close {}`, the normal ending (§7). No operation drops another holder's scope: Formal has no
+scope revocation; a scope ends when its holder gives the end back.
 
 ### 3.3 Summary
 
-| Operation | Changes storage | Class it needs alone | Repeat-safe (`describe.effects`) | `uncertain` possible |
-|---|---|---|---|---|
-| `describe`, `stat`, `read`, `list`, `glob`, `search` | no | read | yes | only in a `nonrepeatable` Workspace (§3.4) |
-| `write`, `delete`, `mkdir` (plain or exclusive), parts | yes | idempotent | yes | [new] yes, when the storage gave no answer |
-| `write`/`delete`/`move` with `expected_version`, `edit` | yes | nonrepeatable (§3.4) | **no** | yes |
-| `narrow`, `derive`, `attach` | no (state only) | local | yes | no |
+| Operation | Changes storage | `repeat_safe` | `uncertain` possible |
+|---|---|---|---|
+| `describe`, `stat`, `read`, `list`, `glob`, `search` | no | yes | only in a `nonrepeatable` Workspace, after a lost Worker |
+| `write`, `delete` (plain) | yes | only with no other writer of the path | [new] yes |
+| exclusive `write`, `mkdir`, parts | yes | yes | [new] yes |
+| `write`/`delete`/`move` with `expected_version`, `edit` | yes | yes where versions do not return | yes |
+| `narrow`, `derive`, `attach`, management | no (state only) | yes | no |
 
 ### 3.4 Conditional changes [new]
 
@@ -212,15 +235,20 @@ request**:
 - it answers `not_happened` (basis `reconciled`) only when it knows the change was never sent;
 - otherwise the outcome stays `uncertain` until a resolver holder decides (README §5).
 
-**Who a conditional change is atomic against** (in `describe` and §4): Workspace Workers and attachment holders that
-follow [`attachment.md`](attachment.md), on every backend; on a filesystem **not** outside programs, whose writes are
-not covered; on S3 every writer that uses conditions, but not an unconditional PUT. Where `versions_return` (S3), an
-old version can match `expected_version` again.
+**Exact meaning.** `ok` means: at one moment the file was at `expected_version` (absent, for `null`) and this
+request replaced it, with nothing written in between by any **covered** writer. It promises nothing against an
+uncovered one. Covered (in `describe` and §4): Workspace Workers and `copy` attachment holders that follow
+[`attachment.md`](attachment.md); on S3 every writer that uses conditions. **Not covered:** outside programs on a
+filesystem (the lock is advisory), an unconditional S3 PUT, and the commands of a `direct` attachment, which write
+without the lock. Where `versions_return` (S3), an old version can match `expected_version` again.
 
-**Effect class: not decided yet, because of its cost** (Part II §3, Open question 1). What a caller sees: a Workspace
-that offers conditional changes is `nonrepeatable`, and there a read cut off by a crash is answered `uncertain` (read
-again under a new key, §6); one without them, such as the archive, stays `idempotent`. Until this is decided, an
-`idempotent` Workspace refuses `expected_version`, `move` with it and `edit` with `unsupported`.
+**Fenced** (README §5): a lost conditional change can no longer land once the file is at another version, where
+versions do not return. A later `ok` of the same request closes the first entry as `superseded {by}` only then.
+
+**Effect class.** A Workspace that offers conditional changes is `nonrepeatable` (§3.1); a read cut off by a lost
+Worker is answered `uncertain`, read again under a new key, and closed with basis `no_effect`. An `idempotent` Workspace
+refuses `expected_version`, `move` with it and `edit` with `unsupported`. **Before any is offered,** each backend's
+statements (Part II §5) are verified by its own tests, then the `nonrepeatable` cost is measured (Part II §3).
 
 ## 4. Capabilities
 
@@ -233,12 +261,12 @@ again under a new key, §6); one without them, such as the archive, stays `idemp
 | ranged reads | yes | yes | optional [now, `ws/backend.py:49-52`] |
 | `conditional`, `proof` | [new] yes; `proof` only where the filesystem has extended attributes | [new] yes | as declared |
 | conditional delete | [new] yes | [new] only where the store honours `If-Match` on DELETE; else `unsupported` | as declared |
-| conditional changes cover | [new] Workspace Workers and attachment holders, not outside programs | [new] every writer that uses conditions | as declared |
+| conditional changes cover | [new] Workspace Workers and `copy` holders; not outside programs or `direct` commands | [new] every writer that uses conditions | as declared |
 | `mkdir` | [new] yes | no | as declared |
-| `move` | [new] `atomic` within one filesystem | `none` | as declared |
+| `move` | [new] `atomic` within one filesystem | `none`: not offered (a copy and a delete are two changes) | as declared |
 | `parts` | yes | yes (one PUT, at most 5 GiB) [now, `ws/s3.py:205-222`] | only with `place` [now, `ws/parts.py:143-144`] |
 | links | never followed; a link on the way is `out_of_scope` [now, `ws/storage.py:5-10`] | none | must refuse a physical target outside the scope [now, `ws/backend.py:1-6`] |
-| `search` | [new] yes | [new] yes, bounded by `search_bytes` | optional |
+| `search` | [new] yes | [new] only where the deployment's store offers a search (declared); else `unsupported` | optional |
 
 ## 5. Guarantees and limits
 
@@ -257,8 +285,16 @@ again under a new key, §6); one without them, such as the archive, stays `idemp
   file, twice that staged per scope, 16 uploads under way, 32 answers kept, abandoned uploads removed after 24 h
   [now, `ws/parts.py:43-62`]. The state holds the scopes and the record; at the state bound a request is left unread
   (deferred), never lost [now, `std/keyed.py:161-163`].
-- **What is kept:** files, in the storage, until someone deletes them. A scope, until its channel is closed.
 - **A restore leaves the storage ahead:** restoring the Engine takes back commits, not files [now, programs.md §10.0].
+- **Lifetime and clean-up:** files stay in the storage until someone deletes them; the Workspace deletes none.
+  A scope goes when its channel is closed; a recorded answer when its key is released or its end given back; staged
+  parts of an upload untouched for 24 h are removed [now, `ws/parts.py:43-62`]. An unsettled entry, an upload still
+  being written and a call in flight are never dropped. The Workspace lives as long as the system may (it holds no
+  Worker while idle); its normal ending is `close` through the management end (§7).
+- **Trust boundary:** the scope check is the Workspace Worker's own code (Formal `H_scope`): its storage
+  configuration reaches the whole resource. Isolation between scopes is therefore kept by trusted Workspace Workers,
+  not enforced by the storage; the backend only refuses a physical target outside the prefix it is given
+  [now, `ws/backend.py:1-6`]. The filesystem writers' lock is advisory [now, `ws/storage.py:18-22`].
 
 ## 6. Failure and recovery, as the caller sees it
 
@@ -273,8 +309,8 @@ again under a new key, §6); one without them, such as the archive, stays `idemp
 | `refused(no_match | ambiguous | overlap)` | an `edit` that cannot apply; nothing changed | read again, make each `old` unique |
 | `refused(unavailable)` | nothing was sent, or the storage said it did nothing | send again later, a new key is fine |
 | `refused(unsupported)` | this Workspace or backend does not offer it | see `describe` |
-| `uncertain {call_id?}` | a change may or may not have landed | a plain or exclusive write, plain delete or `mkdir`: send it again under a new key, **then close the first call's entry**: `record_resolution` `not_happened` (basis `repeatable`) or `happened` (README §5). A conditional change: `check_effect` (it answers `happened` where the file carries the proof) or read the file and compare; if still unclear, keep the `call_id` and settle it (README §5); never send the same conditional change blindly |
-| `uncertain` on a read (only in a `nonrepeatable` Workspace) | the read was cut off by a crash | read again under a new key, then record `not_happened` (basis `repeatable`) for the first call |
+| `uncertain {call_id?}` | a change may or may not have landed | keep the `call_id`. Ask `check_effect`: a conditional change answers `happened` where the file carries the proof. Otherwise inspect the file. Send again under a new key only where the operation is repeat-safe for you (§3.3); a later `ok` does **not** settle the first call: its entry closes by evidence, or as `superseded {by}` once it is fenced (§3.4), and otherwise stays and is listed by `unsettled` (README §5) |
+| `uncertain` on a read (only in a `nonrepeatable` Workspace) | the read was cut off by a lost Worker | read again under a new key; the first entry closes with basis `no_effect` (a read changes nothing) |
 
 ## 7. Endpoint rules
 
@@ -286,7 +322,10 @@ again under a new key, §6); one without them, such as the archive, stays `idemp
 - **Passing on:** whoever holds a scoped end may transfer it; the receiver gets exactly that scope. To keep one's
   own access, `derive` first.
 - **What answers carry:** only `narrow`, `derive` and `resolver` answers carry an end. `attach` carries none.
-- **The Workspace itself never ends** [now]: it is long-lived; it holds no Worker while idle.
+- **Ending** [now: never ends]. [new] `close {}` through the management end: new calls are refused `ending`; calls in
+  flight are answered; resolvers of unsettled entries are transferred to the management end's holder in the answer
+  (README §5, item 5); then every scoped channel is given back and the executor terminates. Files are untouched.
+  Ending words (README §6): only `close`; no `stop`, `Stop` or `dispose`.
 
 ## 8. Use with no Agent
 
@@ -319,7 +358,10 @@ self.call(ctx, s.files, {"op": "edit", "path": "/users/a/notes.md", "expected_ve
 | `resource` | str | creator | the storage's identity, the same on every Worker [now, `ws/__init__.py:30`] |
 | `driver` | str | creator | `filesystem`, `s3` or a Worker's own [now, `:31`] |
 | `scopes` | list[`Scope {end, prefix, mode}`] | creator, `narrow`, `derive` | [now, `:32`]. Invariants: each `end` appears at most once [new: stated]; `prefix` is a normalized `Path`; `mode ∈ {r, rw}`; an entry exists only while its channel is open; a narrowed entry's scope was within its parent's when made |
-| `conditional` [new] | bool = false | creator | offers conditional changes; fixes the class: `nonrepeatable` if true, else `idempotent` |
+| `effect_class` [new] | `"idempotent" \| "nonrepeatable"` | creator | never changes; `idempotent` only with the creator's one-writer-per-path statement |
+| `conditional` [new] | bool = false | creator | offers conditional changes; requires `nonrepeatable` |
+| `manage` [new] | Endpoint \| null | creator | the management end; never in `scopes` |
+| `limits` [new] | `Limits` (Part I §3.2) | creator | never changes (F1) |
 | `attach_excluded` [new] | list[str] = `["**/.entelia"]` | creator | paths that no attachment gives ([`attachment.md`](attachment.md) §3) |
 | `record`, `work`, `low` | shared | — | the Tool record [now] |
 | `resolvers`, `ledger_id`, `ledger_seq` | shared | — | [now] |
@@ -328,7 +370,7 @@ self.call(ctx, s.files, {"op": "edit", "path": "/users/a/notes.md", "expected_ve
 - **Initial states:** any `resource`, `driver`, `scopes` (the creator's), every other field at its default
   [now, `std/keyed.py:111-115`].
 - **Rest:** `work` empty, no answers owed, no intent open. Rest holds no Worker.
-- **Termination:** none [now]. Entries go as channels close and keys are released.
+- **Termination:** [now] none. [new] after `close` (Part I §7). Entries go as channels close and keys are released.
 - **Bound:** the state limit (`bounds.state`) [now, `std/record.py:50`]; scopes are about 100 bytes each.
 - **Not in state:** file contents, parts, versions. File parts are staged in the storage [now, `ws/parts.py:13-16`].
 
@@ -362,10 +404,10 @@ costs a commit.
 
 | Class path | Commits | Postcondition |
 |---|---|---|
-| local (`narrow`, `derive`, [new] `attach`) | one: entry, duplicate + transfer, reply [now, `ws/__init__.py:69-82`] | `scopes` has the new entry exactly when the answer is `ok` |
+| local (`narrow`, `derive`, [new] `attach`, management) | one: entry, duplicate + transfer, reply [now, `ws/__init__.py:69-82`] | `scopes` has the new entry exactly when the answer is `ok` |
 | `idempotent` (reads, plain changes) | one: invoke during the transition, then entry, `done`, reply [now, `std/tool.py:191-197`] | the record holds the answer sent |
 | `idempotent`, backend `Unknown` on a change [new] | two: entry (`intent`) committed, then `uncertain` reply [mechanism now, `std/tool.py:194-196`] | `uncertain` only of a committed intent |
-| `nonrepeatable` (any operation of a `conditional` Workspace) [new] | two: intent with ledger reservation; then invoke once, `done` or `uncertain`, reply [now, `std/tool.py:199-216`] | never invoked by another activation |
+| `nonrepeatable` (every operation, reads included) [new] | two: intent with ledger reservation; then invoke once, `done` or `uncertain`, reply [now, `std/tool.py:199-216`] | never invoked by another activation |
 
 **Operation guards and postconditions** (in `invoke`, after the scope check [now, `ws/__init__.py:88-106`]):
 
@@ -395,19 +437,22 @@ REQUESTED --valid--> INTENT_COMMITTED --> APPLYING --> DONE | CONFLICT | UNCERTA
   `UNCERTAIN`: anything else after `INTENT_COMMITTED`: `uncertain {call_id}`.
 - **A Worker that finds an open intent never applies the change again** (H_NR). It answers `uncertain`.
 - `reconcile` [new, the shared hook `std/tool.py:87`]: `happened` if `tag_of` the current file is the call's
-  `call_id`; `not_happened` only if the ledger shows that the call was never reserved; otherwise `unknown`.
+  `call_id`; `not_happened` only if the ledger shows that the call was never reserved; `fenced` if the file is at
+  another version and `versions_return` is false (reported in `check_effect.fenced`; a later `ok` of the same
+  request may then close it as `superseded`); otherwise `unknown`. A read: `no_effect`.
 
-**Deciding the effect class, in order** (Part I §3.4; Open question 1). Formal gives each Tool one class, the
-strictest it needs (Formal `spec/sel.md`, Tool). Model and MCP already set the class per executor; the Workspace can
-too, from `conditional`. The cost of `nonrepeatable`: one more commit for every `read`, `stat` and `search`.
+**Deciding the default class, in order** (Part I §3.1; Open question 1). Formal gives each Tool one class, the
+most demanding it needs, and states that a Workspace with non-repeatable writes records an intent before each read
+too (`spec/sel.md`, Tool); no per-operation class is added. The cost of `nonrepeatable`: one more commit for every
+`read`, `stat`, `list` and `search`.
 
-1. keep today's `idempotent` form;
-2. write the exact backend contract for conditional changes (§5);
-3. measure the `nonrepeatable` form;
-4. if it costs too much, offer conditional changes only where a system chooses them (`conditional: true` at
-   creation).
+1. keep today's `idempotent` form [now], listed as a gap where paths are shared;
+2. verify each backend's statements (§5) with its own tests: conditional replace and delete, who is covered,
+   whether versions return, proof, `effect_deadline_ms`;
+3. measure the `nonrepeatable` form on the verified backends;
+4. then choose the default; a creator may always choose `nonrepeatable`.
 
-No separate edit executor and no Formal change are needed for any of the options.
+No separate edit executor and no Formal change are needed.
 
 **`edit` in detail [new].**
 
@@ -472,7 +517,9 @@ can no longer land; `None`: no such promise).
 
 **Tests at three levels** (C.10): the common contract for every backend [now, `tests/test_storage_contract.py`];
 each optional ability only where declared; each backend's own statements (a version that returns on S3; the lock
-not covering outside programs). Each kills a Worker between the backend call and the commit.
+not covering outside programs or `direct` commands; concurrent conditional writers on one file; a late write after
+`effect_deadline_ms` refused). Each kills a Worker between the backend call and the commit. **No declared fact is
+used by the Workspace until its test passes on that backend** (A3).
 
 ## 6. Worker realization
 
@@ -482,19 +529,20 @@ are one commit.
 | Worker lost | Then |
 |---|---|
 | before the backend call | the call is still in the journal unread-by-commit; the next activation serves it |
-| after the backend call, before the commit | the next activation calls again: harmless for reads; a plain write converges (last writer wins); an exclusive write answers `ok` when the content is the same [now, `ws/storage.py:209-211`] |
-| [new] backend `Unknown` on a change | intent committed, `uncertain` sent; the change may be repeated by the caller |
+| after the backend call, before the commit | the next activation calls again: harmless for reads; an exclusive write answers `ok` when the content is the same [now, `ws/storage.py:209-211`]; a plain write or delete is repeated, which **overwrites any change another writer made in between**: correct only under the one-writer statement of Part I §3.1 [gap today] |
+| [new] backend `Unknown` on a change | intent committed, `uncertain` sent; the caller settles it (Part I §6) |
 
-**`nonrepeatable` Workspace (conditional)** [new]:
+**`nonrepeatable` Workspace** [new]:
 
 | Worker lost | Then |
 |---|---|
 | before the intent commit | nothing happened; the next activation serves the call from the start |
 | after the intent commit, before the ledger reservation | the next activation closes the reservation and answers `uncertain`; `reconcile` can say `not_happened` (never reserved) |
-| after the reservation, before or during `replace_if` | `uncertain`; `reconcile`: `happened` if the file carries the `call_id`, else `unknown` |
-| after `replace_if` returned, before the result commit | `uncertain`; `reconcile`: `happened` by the tag; if the file was replaced since, `unknown` |
+| after the reservation, before or during `replace_if` | `uncertain`; `reconcile`: `happened` if the file carries the `call_id`; `fenced` if it is at another version that cannot return; else `unknown` |
+| after `replace_if` returned, before the result commit | `uncertain`; `reconcile`: `happened` by the tag; if the file was replaced since, `fenced` or `unknown` as above |
+| a plain write, after its intent | `uncertain`; never repeated by the Workspace; closed by evidence, or `superseded` once fenced (`effect_deadline_ms` passed, where declared) |
 | after the result commit | the recorded answer is sent again |
-| a read, after its intent | `uncertain`; the caller reads again under a new key and closes the first entry (basis `repeatable`) (Formal's stated cost) |
+| a read, after its intent | `uncertain`; the caller reads again under a new key; the first entry closes with `no_effect` (Formal's stated cost) |
 
 ## 7. Traces
 
@@ -513,9 +561,10 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 7. **Edit, Worker lost after the write** [new]. W1: intent; `replace_if` → `Done(v8)`; lost. W2: finds the intent;
    ledger `unsettled`; `reply uncertain {call_id}`. C: `check_effect` → `reconcile` finds `user.entelia.call =
    call_id` → `happened`; C records `happened`; the entry is `done`.
-8. **Write, storage gave no answer** [new]. W: `write` raises `Unknown`; commit the entry; `reply uncertain`. C sends
-   the plain write again under a new key; it converges; `ok`. C: `record_resolution` of the first `call_id`,
-   `not_happened`, basis `repeatable`; the entry is `done` and no longer counts against the bound.
+8. **Write, storage gave no answer** [new]. W: `write` raises `Unknown`; commit the entry; `reply uncertain`. C is
+   the path's only writer, so it sends the write again under a new key; `ok`. The first entry stays unsettled
+   (listed by `unsettled`) until the backend's `effect_deadline_ms` has passed (fenced); then C closes it as
+   `superseded {by}`. On a backend without that promise it stays until C decides it from evidence.
 9. **End given back.** C transfers its end over itself. W: holds both ends; `close`; drops the scope and its settled
    entries.
 
@@ -527,7 +576,7 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 | 2 | `list` refused `too_large` past one answer (`ws/__init__.py:116-117`) | paged: `{limit?, cursor?}` → `next` iff cut (README §7) |
 | 3 | no `describe`, `glob`, `search`, line reads | added (§3.2); `describe` carries `effects` and `ops[op].revision` |
 | 4 | `version` is only an observation; no compare-and-set (programs.md §10.0) | `expected_version`, `edit`, `move`, `mkdir`, where declared |
-| 5 | one class, `idempotent`, fixed in the type (`ws/__init__.py:41`) | `class_of` from the state's `conditional` [`std/tool.py:121-123` exists] |
+| 5 | one class, `idempotent`, fixed in the type (`ws/__init__.py:41`), though paths are shared | `class_of` from the committed `effect_class` [`std/tool.py:121-123` exists]; `idempotent` only with the one-writer statement |
 | 6 | non-UTF-8 text answers `not_found` (`ws/__init__.py:175-176`) | `not_text` |
 | 7 | `attach` takes no arguments and answers `{driver, resource, prefix, mode}` (`ws/__init__.py:93-94`); it goes through `invoke` and the ledger | `attach {prefix?, mode, connection, kinds}` answering a typed attachment; local ([`attachment.md`](attachment.md)) |
 | 8 | the `.entelia` exclusion for direct access is in the Sandbox's code (`packages/sandbox/src/entelia_sandbox/attachment.py:57-62`) | the issuer states it: `attach_excluded`, carried in the attachment |
@@ -536,6 +585,8 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 | 11 | no request proof stored with a file | `tag` with each conditional change, where `proof` |
 | 12 | `bad_request` and `no_scope` decided in a transition, after a commit of the call | in the handler |
 | 13 | a part sent twice for one offset is `refused(conflict: …)` (`ws/parts.py:185`) | `part_conflict`; `conflict` only for a reused key (README §6) |
+| 14 | no management end; the Workspace never ends | `manage` end: `holders`, `uploads`, `cancel_upload`, `close` |
+| 15 | limits are Worker configuration (`ws/__init__.py:144`) | committed `limits` (F1) |
 
 ## 9. Tests that prove it
 
@@ -547,6 +598,10 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 - **No `refused` hides an effect:** each backend is made to fail before, during and after a change; the answer is
   checked against the storage.
 - **Edit:** `no_match`, `ambiguous`, `overlap`, `version_conflict`; two writers on one file; a Worker lost at each row of §6.
+- **Concurrent writers:** a plain write lost and re-sent while another writer changes the path; the test shows the
+  overwrite in an `idempotent` Workspace and no overwrite through conditional changes.
+- **Lifetime:** many scopes made and given back, many keys released, abandoned uploads: the state returns to its
+  size at rest; unsettled entries survive `close` only as transferred resolvers.
 - **Isolation:**
   - an outside executor written from Part I alone reads, lists and edits with only a scoped end;
   - the Workspace's internal state is changed (for example `scopes` as a map, `conditional` added) with no change in
@@ -560,20 +615,10 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 
 ## Open questions
 
-1. **Effect class** (§3.4): decide after measuring, as the plan states. A further option for the owner: keep
-   `idempotent` and commit an intent only before a conditional change, re-running it on recovery where the backend
-   declares `versions_return: false` (a repeated conditional replace then has the same effect as one). Formal's
-   `idempotent` class assumes a repeat has the effect of one; whether a conditional replace on a filesystem meets
-   that, and whether a per-operation intent fits "one class per Tool", is a reading of Formal that the owner must
-   confirm. It would avoid the extra commit on every read.
-2. **Formal's restore paragraph** says the Workspace service is "non-repeatable or deduplicated when the storage
-   accepts the key"; the code is `idempotent`, with the last-writer-wins repeat documented in programs.md §10.0.
-   Is `idempotent` acceptable for plain writes, or should plain writes become `deduplicated` (the `call_id` as a tag
-   that a repeat checks)?
-3. **`search` on S3** reads objects through the Worker; is a bounded search enough, or should it be offered only
-   where an index exists?
-4. **`move` on S3:** not offered. Is a non-atomic `copy_then_delete` worth offering with a stated partial result?
-5. **No management end:** nobody can list or drop another holder's scope. Is that wanted for administrators?
+1. **Default effect class** (Part II §3): chosen after the backends are verified and `nonrepeatable` is measured.
+   Should plain writes on a backend that accepts a key become `deduplicated` instead (Formal's restore paragraph:
+   "non-repeatable or deduplicated when the storage accepts the key"), with the `call_id` tag checked on a repeat?
+2. **`move` on S3:** not offered. Is a non-atomic copy then delete worth offering with a stated partial result?
 
 ## Gaps found in the code
 
@@ -586,3 +631,5 @@ Each line is one commit of the Workspace (W) or of a caller (C).
 - The package description (`ws/entelia.yaml`) omits `narrow`, `derive`, `attach` and the parts operations, so a
   caller that learns operations from descriptions does not see them.
 - No invariant forbids two `scopes` entries for one end; `scope()` takes the first (`ws/__init__.py:65-67`).
+- The class is `idempotent` (`ws/__init__.py:41`) though several holders may share a path: a Worker lost after a
+  plain write repeats it and can overwrite another writer's later change.

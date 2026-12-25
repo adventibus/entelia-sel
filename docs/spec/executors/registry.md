@@ -22,7 +22,7 @@ changes Formal or the Engine.
     plain duplicate of the service's end gives; the service decides what that end may do.
   - It is not a way to get authority. A name grants nothing; a description grants nothing; an end from a `lookup` lets
     its holder ask, and the service may still refuse.
-  - It never takes back an end it has handed out. `unregister` only removes a name.
+  - It never takes back an end it has handed out. `unregister` removes a name; ends already passed on keep working.
   - It runs no backend and makes no outside call.
 - **It is never required.** Every other standard executor is used through an end its caller already holds. A caller
   that holds an end to a Workspace, Model, Sandbox, MCP, Auth or Interaction executor calls it directly and never
@@ -31,7 +31,8 @@ changes Formal or the Engine.
 - **Scoped services are not found here.** A Workspace or an Auth end carries authority in that service's state (a
   scope, a principal). A plain duplicate carries none, so a `lookup` of such a service gives an end that is answered
   `refused(no_scope)` by a Workspace [now, `packages/workspace/src/entelia_workspace/__init__.py:73`] and
-  `refused(unbound)` by Auth [now, `packages/auth/src/entelia_auth/__init__.py:85`]. Scoped ends are passed on by
+  `refused(unbound)` by Auth [now, `packages/auth/src/entelia_auth/__init__.py:85`] and by an MCP executor with
+  `ends: bound` [new, `mcp.md` §2]. Scoped ends are passed on by
   their holder, never through a lookup [now, the Session Provider keeps them out of `R`:
   `packages/session/src/entelia_session/provider.py:220`].
 
@@ -86,8 +87,10 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 - **Result [now]:** `ok {entries: [[name, desc | null], ...]}`, sorted by name: every entry whose description has every
   key of `filter` with an equal value [now, `registry.py:292-297`]. It shows the table as the answering commit leaves it.
   **[new]:** `ok {entries, next?: text}`; `next` is present if and only if the list was cut, and is passed back as
-  `cursor`. The next page starts after the last name shown (Open question 3).
-- **Refusals:** `bad_request` (`filter` not a map; **[new]** a bad `limit` or `cursor`).
+  `cursor`. The next page starts after the last name shown. **A cursor is valid until the table changes:** it carries
+  the table's version, and a cursor from an older version is `refused(cursor_stale)`; the caller lists again from the
+  start. So the pages of one listing are one committed table.
+- **Refusals:** `bad_request` (`filter` not a map; **[new]** a bad `limit` or `cursor`); **[new]** `cursor_stale`.
 - **Repeat:** harmless. Grants nothing: no endpoint is in a listing.
 - **Cut lists [now]:** a listing larger than a result is cut by the shared size rule into
   `ok {truncated: text, bytes: int}` (`keyed.py:242`, `bounds.fit`), which a caller cannot continue. **[new]:** paging
@@ -106,8 +109,13 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 ### 3.5 `unregister` (admin end)
 
 - **Request:** `{op: "unregister", name: text}`. **Result:** `ok {}`. **Refusals:** `not_permitted`, `not_found`, `conflict`.
-- The end stays with the Registry (`retired`) [now, `registry.py:309-316`]: unregistering is neither Stop nor revocation,
-  and ends handed out earlier keep working.
+- [now] the end stays with the Registry (`retired`) for its whole life (`registry.py:309-316`).
+- **[new] The end is given back** to the service (transferred over itself, so the service holds both ends and closes
+  the channel) once **nothing depends on it:** no other name holds that end, it is not an admin, migration or
+  environment end, and no request in progress uses it (a `create` grant or a forward). Until then it waits in `retired`,
+  and it goes at the first commit where those hold. Formal allows it: contract R lets a registry return any endpoint
+  that is not designated by an entry (`spec/core.md`, "Retention, derived"). Unregistering is neither `Stop` nor
+  revocation: ends handed out earlier by `lookup` are other channels and keep working.
 
 ### 3.6 `create` (admin end)
 
@@ -141,7 +149,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 |---|---|---|
 | `release {below}` | any caller | the caller will not use keys below `below`; recorded answers below it go [now, `registry.py:167-171`] |
 | `member`, `leave` | a member, through its environment end | join or leave the member record [now, `registry.py:179-186`] |
-| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | an admin end only | end this Registry once no member, forward or migration is left; from another end it stays unread [now, `registry.py:173-177`] |
+| `Stop` (wire tag `stop`, `std/src/entelia_std/protocol.py:64`) | an admin end only (the management right) | end this Registry once no member, forward or migration is left [now, `registry.py:173-177`]. From another end it means nothing: [now] it stays unread; [new] it is counted in `strays` and dropped, so the channel can close |
 | `offer`, `consent`, `moved` | registries, through migration ends | member migration (SEL5.5) |
 
 ## 4. Capabilities
@@ -160,9 +168,11 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 - **Bounds.** The whole state stays within the service limit (`keyed.py:96`, `bounds.service`); a request whose answer
   has no room is left unread and the caller waits [now, `keyed.py:125-128`, `keyed.py:161-163`]. A change keeps
   `2 × SMALL` free for its answer, `list` and `members` a full result [now, `registry.py:142-143`].
-- **What is kept.** Entries until `unregister`; retired ends while the Registry lives; recorded answers until released
-  or until the caller's end closes [now, `registry.py:371-374`].
-- **Cut lists:** [now] cut without a way on (§3.3); [new] paged.
+- **Lifetime and clean-up.** Entries until `unregister`; a retired end until nothing depends on it [new; now for the
+  Registry's life]; recorded answers until released or until the caller's end closes [now, `registry.py:371-374`];
+  a member until it leaves or its end is gone; offers and consents until the move ends. Nothing in progress is dropped.
+  A Registry may live as long as the system; its normal ending is `Stop` through an admin end.
+- **Cut lists:** [now] cut without a way on (§3.3); [new] paged, `cursor_stale` once the table changed.
 
 ## 6. Failure and recovery as the caller sees it
 
@@ -173,6 +183,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 | `refused(unavailable)` | the service is gone, or you are. Nothing changed. Do not retry the same lookup in a loop |
 | `refused(not_permitted)` | you sent a change through a use end. Nothing changed |
 | `refused(conflict)` | you reused a key with another request. Nothing changed by this call |
+| `refused(cursor_stale)` | the table changed since your first page; list again from the start |
 | any other refusal | nothing changed |
 
 - A lost Worker of the Registry never loses an answer: an unanswered request stays unread in the channel and is served
@@ -184,6 +195,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 - **Lending:** `lookup`, `resolve` and `grantAdmin` duplicate a channel and transfer the new end in the answering commit
   [now]. A refused request transfers nothing.
 - **What the Registry never does** (R-2): give back, close or transfer an end that is registered under a name.
+- **Giving back an unregistered end [new]:** as §3.5, only when nothing depends on it.
 - **Taking:** `register` takes the end transferred with the call; `create` takes the child's end.
 - **Giving back:** a caller gives a looked-up end back to the service, not to the Registry: it is a channel to the
   service. A caller gives its own end to the Registry back by `transfer(e, e)` when done; the Registry then closes that
@@ -223,9 +235,10 @@ Registry is involved (`examples/compositions/analyst.py` works that way).
 | `stopping` | `bool` | a `Stop` from an admin end was read; data only, ends nothing by itself |
 | `environment` | `Endpoint \| None` | the registry above; set at creation only |
 | `table` | `map[text, Entry{end, desc}]` | names are unique; every `end` was owned when entered |
+| `version` [new] | `int` | rises with every change of `table`; carried in cursors |
 | `admins` | `set[Endpoint]` | ends through which changes are accepted |
 | `members` | `set[Endpoint]` | ends that sent `member`; after each commit only ends still owned (`registry.py:220`) |
-| `retired` | `set[Endpoint]` | ends of unregistered names, still owned, not in `table` |
+| `retired` | `set[Endpoint]` | ends of unregistered names, still owned, not in `table`; [new] each still used by a request in progress, given back in the first commit where none uses it |
 | `migration` | `set[Endpoint]` | ends through which `offer` and `moved` are accepted |
 | `now` | `list[Job]` | requests to serve in the commit that reads them; **empty in every committed state** |
 | `upstream` | `list[Answer]` | answers from above to pass on in their reading commit; **empty in every committed state** |
@@ -249,7 +262,7 @@ Registry is involved (`examples/compositions/analyst.py` works that way).
 | `call`, in `asked` (`registry.py:154-162`) | lookups, resolves, lists, changes → `now`; `members`, `migrateOut` → `later` | `not_permitted` [new; now `not_admin`] for a change or record operation through a non-admin end; `bad_request` for a bad `budget` | a second change while one is already in `now` (one change per commit) |
 | `reply` (`keyed.py:168-175`, `registry.py:164-165`) | the matching forward → `upstream` | — (an answer to nothing is counted in `strays`) | — |
 | `release` | drops recorded answers of that end below `below` | — | — |
-| `Stop` | from an admin end: `stopping = True` | — | from any other end: left unread [now] |
+| `Stop` | from an admin end: `stopping = True` | [new] from any other end: counted in `strays`, dropped | [now] from any other end: left unread |
 | `member` / `leave` | add / remove the sending end | — | — |
 | `offer` | through a migration end, with a member end: a `Consent` (once per `mu`) | — | otherwise left unread |
 | `consent` | marks the matching offer `agreed` | — | — |
@@ -282,7 +295,7 @@ There is only one transition per control state, so no choice between transitions
 | Field | Held | Lent | Given back |
 |---|---|---|---|
 | `table[*].end` | yes, until migration detaches it | duplicates by `lookup` / `resolve`; duplicates or the end itself by `create` | never while registered (R-2) |
-| `retired` | yes | never | at the end, with every end |
+| `retired` | yes, until nothing depends on it | never | [new] to the service, over itself, once unused; [now] at the end |
 | `admins` | the Registry's side of admin channels | duplicate by `grantAdmin` | when the caller gives its end back |
 | `environment` | yes | never | at the end |
 | `members`, `migration` | yes | the member end, by `detach` only | at the end |
@@ -335,9 +348,11 @@ recovered
 | R1 | `list` answers every match; too large is cut into `{truncated, bytes}` (`registry.py:292-297`, `keyed.py:242`) | `limit`, `cursor`; `next` iff cut (§3.3, README §7) |
 | R2 | refusal reasons are checked in code paths; requests are not typed | a schema per operation, checked in `asked`; unknown fields refused `bad_request` |
 | R3 | `programs.md` §2.3 lists `register {mode?}`; the code ignores `mode` (`registry.py:302-307`) | drop `mode` from `programs.md`, or define it; this spec drops it |
-| R4 | `Stop` from a non-admin end stays unread forever (`registry.py:175-176`) | count it in `strays` and drop it, so the channel can close (Open question 2) |
+| R4 | `Stop` from a non-admin end stays unread forever (`registry.py:175-176`) | count it in `strays` and drop it, so the channel can close |
 | R5 | a repeat `lookup` makes another end | unchanged, documented (§3.1) as README §1 allows |
 | R6 | a change through a use end is `refused(not_admin)` (`registry.py:157`) | `not_permitted`, the shared name (README §6) |
+| R7 | `retired` ends kept for the Registry's life (`registry.py:315`) | given back once nothing depends on them (§3.5) |
+| R8 | no table version | `version`; `cursor_stale` |
 
 ## 9. Tests that prove it
 
@@ -359,18 +374,15 @@ moves no member; only an admin stops; `members` answers its view; a request with
   `refused(unavailable)` and goes on; a caller whose Registry Worker is lost at each commit gets the same answers.
 - R1: a listing of 1 000 entries is complete across pages and never `truncated`.
 - R2: each malformed request gets `bad_request` with nothing changed.
+- R4: a `Stop` through a use end is dropped and the channel can close. R7: an unregistered end goes back to the
+  service at once; one used by a waiting `create` goes back after it; a looked-up end keeps working. R8: a register
+  between two pages makes the second `cursor_stale`.
 
 ---
 
 ## Open questions
 
-1. **Retired ends.** `unregister` keeps the end for the Registry's whole life (`retired`). Should it give the end back
-   to the service, so that a service nobody can reach any more can end? R-2 forbids giving back a *registered* end; an
-   unregistered one is not covered. This touches what Formal R-2 means, so it is asked, not designed.
-2. **A `Stop` from a use end.** Leave it unread (today) or drop it as a stray (R4)? Dropping it lets the channel close;
-   leaving it keeps the message for an audit.
-3. **Paging stability.** Should a cursor be the last name shown (simple, stable under removals, may show names added
-   later) or a snapshot (needs state per cursor)? This spec proposes the last name.
+None left by the 26 December decisions.
 
 ## Gaps found in the code
 

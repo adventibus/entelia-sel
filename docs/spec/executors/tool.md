@@ -84,12 +84,13 @@ what a call may do if it is sent again, and so what the Tool does after losing i
 | Class | A repeat of the outside call… | After a lost Worker | `uncertain` from it means |
 |---|---|---|---|
 | `read` | has no outside effect (it may cost again, and may answer otherwise) | the call is made again | [new] never answered; a read that cannot be done is `refused(unavailable)` |
-| `idempotent` | leaves the same effect as once | made again | [new] the attempts failed in an unknown way; a new call is harmless (§3.2, basis `repeatable`) |
+| `idempotent` | leaves the same effect as once | made again | [new] the attempts failed in an unknown way. Whether a new call is safe is the operation's `repeat_safe` (§4), not the class |
 | `deduplicated` | is made once by the backend, while it remembers the call's key | made again with the same key while the backend remembers it; then `uncertain` | the backend's memory of the key has passed, or the attempts failed in an unknown way |
 | `nonrepeatable` | may do it twice | never made again: `uncertain` | the call may have run once, or not at all. It never runs again by itself |
 
 A caller does not need to know the class to use a Tool correctly; it only must handle the three answers as §6
-says. The class is reported where `describe` is offered (§4).
+says. The class is reported where `describe` is offered (§4). There is no per-operation class: an executor may publish
+per-operation `repeat_safe` and `effect_free` (§4), which never change its class (README §4).
 
 ### 3.2 The settlement contract (Tools of class other than `read`)
 
@@ -97,33 +98,50 @@ These operations are served through the calling end that made the call, or throu
 named. They invoke nothing outside except `reconcile`. A `read` Tool refuses them: `unknown_op` or `unknown_call`
 [now, `tool.py:96-97`, `tool.py:225-226`].
 
-**Dispositions.** Exactly two [now, `effects.py:679`]: `happened`, `not_happened`. What may follow is fixed by the
-disposition (`std/src/entelia_std/resolution.py:14`): after `happened`, nothing; after `not_happened`, a new call
-under a new key is allowed.
+**Three facts, kept apart (README §5).** A later call's success is never evidence about an earlier one.
+- **What happened** to this call: `happened` or `not_happened`, only on evidence about *this call's* effect.
+- **Fenced:** the backend guarantees the call can no longer take effect. It says nothing about whether it already did.
+- **Repeat-safe:** the operation's specification says a new call is safe to send, given the backend and concurrent
+  callers (§4). It says nothing about the first call.
+
+**Closings.** An unsettled call is closed by one of three [new: `superseded`; the other two now, `effects.py:679`]:
+`happened` (nothing may follow), `not_happened` (a new call under a new key is allowed,
+`std/src/entelia_std/resolution.py:14`), or `superseded {by: call_id}`: the call is fenced and `by`, a later call of the
+same end with the same request, was answered `ok`. `superseded` records that the effect is covered, **not** that the
+first call did not happen; nothing may follow it.
 
 #### `check_effect`: observe
 
-- **Request:** `{op: "check_effect", call_id: str, disposition: "happened" | "not_happened", evidence?: str (≤ 1024)}`.
+- **Request:** `{op: "check_effect", call_id: str, disposition: "happened" | "not_happened" | "superseded", by?: str,
+  evidence?: str (≤ 1024)}`; `by` only, and always, with `superseded`.
 - **Result:** `ok` with one of
-  - `{allowed: true, basis: str, at: int, result?: object}`;
-  - `{allowed: false, why: str, at: int, resolution?: object}`.
-  `at` is milliseconds since the epoch. `result` is what the Tool kept of the outside result, cut to 8 KiB, only for
-  `happened` with basis `statement` [now, `effects.py:714-715`, `effects.py:726-729`].
-- **`basis` when allowed [now, `effects.py:702-723`]:**
+  - `{allowed: true, basis: str, fenced: str | null, at: int, result?: object}`;
+  - `{allowed: false, why: str, fenced: str | null, at: int, resolution?: object}`.
+  `fenced` [new] names the fence that holds (below), or `null`. `at` is milliseconds since the epoch. `result` is what
+  the Tool kept of the outside result, cut to 8 KiB, only for `happened` with basis `statement` [now,
+  `effects.py:714-715`, `effects.py:726-729`].
+- **Fences [new as a separate fact]:** `deadline` (the backend refuses a request older than `effect_deadline_ms`, and
+  that has passed since the last attempt ended), `process_gone` (every local process of the call is proven ended and was
+  the only path to the effect), `version` (the call's version condition no longer holds at the backend). Each Tool
+  states in `describe.effects.fences` which it can establish.
+- **`basis` when allowed:**
 
-| `basis` | Allowed for | Means |
+| `basis` | Allows | Means |
 |---|---|---|
-| `reconciled` | the disposition the Tool found | the Tool asked its backend and it answered for this call |
-| `statement` | `happened` | the caller's own statement; always allowed |
-| `never_started` | `not_happened` | the call was never sent: its intent was closed before any attempt |
-| `deadline` | `not_happened` | the backend's stated deadline has passed since the last attempt ended |
-| `process_gone` | `not_happened`, with `evidence` | every local process of the call is proven ended, and the caller looked at what it changed |
-| `repeatable` [new] | `not_happened` | the class is `idempotent`, or the executor's specification marks the operation repeat-safe (`describe.effects.repeat_safe`): a new call leaves the same effect as once. A caller that retried such a call under a new key closes the first one with this basis (README §5) |
+| `reconciled` | the disposition the backend gave | the backend answered about this call: a lookup by `call_id`, a deduplication record, a version written with the call's id [now] |
+| `statement` | `happened` | the caller accepts that it happened. A decision, not evidence; always allowed, and it never permits a new call [now] |
+| `never_started` | `not_happened` | the intent was closed before any attempt: nothing was sent [now] |
+| `no_effect` [new] | `not_happened` | the operation is `effect_free` (§4): it has no outside effect at all |
+| `inspected` [new] | `not_happened`, with `evidence`, while fenced | the caller looked at everything the call could have changed and found it unchanged; the fence keeps it so |
+| `superseded` [new] | `superseded` | fenced, and `by` is a call of the same end with the same request, answered `ok` |
 
-- **`why` when not allowed [now]:** `already_resolved` (with the `resolution`), `not_uncertain` (the call is not
-  unsettled), `contradicted` (the backend says the other disposition), `evidence_required`, `may_still_complete`.
+  A passed deadline or a gone process is a fence only: alone it never allows `not_happened` [new]. [now] both do
+  (`effects.py:718-723`): see "Gaps".
+- **`why` when not allowed:** `already_resolved` (with the `resolution`), `not_uncertain` (the call is not unsettled),
+  `contradicted` (the backend says the other disposition), `evidence_required`, `may_still_complete` (not fenced) [now];
+  `not_superseding` [new] (`by` is not an `ok` call of this end with the same request).
 - **Refused:** `unknown_call` (no such call through this end, or not named by this resolver), `not_permitted`
-  (a resolver without `check`), `bad_request` [new] (no valid `disposition`).
+  (a resolver without `check`), `bad_request` [new] (no valid `disposition`, or `by` missing or extra).
 - **Repeat:** harmless. Its class is `read` in meaning; it is served as a local operation of the Tool.
 
 #### `record_resolution`: decide
@@ -131,15 +149,15 @@ under a new key is allowed.
 - **Request:** `{op: "record_resolution", call_id: str, resolution: Resolution}`, at most 16 KiB
   (`std/src/entelia_std/bounds.py:59`), where `Resolution` is
   `{resolution_id: str, call_id: str, disposition, by: str, under?: any, at: int, evidence?: str (≤ 1024), note?: str (≤ 1024), basis: str, retry: "none" | "new_call_allowed"}`
-  (`resolution.py:30-34`).
+  (`resolution.py:30-34`); [new] `disposition` may be `superseded`, with `superseded_by: call_id` and `retry: "none"`.
 - **Result:** `ok {recorded: resolution_id}`.
 - **Refused:** `unknown_call`; `not_permitted` (a resolver without `settle`); `bad_request` (no `resolution_id`, a
-  disposition outside the two, or too large); `already_resolved` (another `resolution_id` was recorded first: the
+  disposition outside the three, or too large); `already_resolved` (another `resolution_id` was recorded first: the
   first decision is final [now, `effects.py:481-494`, `effects.py:697-699`]); [new] `disallowed: <why>` when
   `check_effect` would not allow the same disposition now (not `not_allowed`, which README §6 keeps for a policy).
 - **After it:** the call itself, asked again under its key, is answered `ok {resolved: "happened"}` or
-  `refused("resolved: not_happened")` [now, `tool.py:242-244`]. The unsettled entry is gone, and with it its count
-  against the bound.
+  `refused("resolved: not_happened")` [now, `tool.py:242-244`], or [new] `ok {resolved: "superseded", by}`. The
+  unsettled entry is gone, and with it its count against the bound.
 - **Repeat:** the same `resolution_id` again is `ok {recorded}`, harmless. The decision is the caller's commit; the
   Tool only records it. Making `resolution_id` from the caller's own request identity makes every retry the same.
 
@@ -176,16 +194,23 @@ under a new key is allowed.
 ## 4. Capabilities
 
 - **[new] A Tool that offers `describe` includes `effects`:**
-  `{class: str, repeat_safe: [op], dedup_ttl_ms?: int, effect_deadline_ms?: int, reconcile: bool, process_evidence: bool, unresolved_limit: 64, retain_results: bool}`.
-  `repeat_safe` names the operations whose specification marks them safe to send again under a new key (every
-  operation of an `idempotent` Tool; read-only operations of a stricter one, such as MCP `list`). A value the backend
-  does not guarantee is absent, never guessed.
+  `{class: str, repeat_safe: [op], effect_free: [op], fences: [str], dedup_ttl_ms?: int, effect_deadline_ms?: int, reconcile: bool, unresolved_limit: 64, retain_results: bool}`.
+  - `repeat_safe`: operations safe to send again under a new key, given the backend's guarantees **and concurrent
+    callers**. A plain overwrite is not repeat-safe where another caller may write in between (a late first call would
+    undo that write); a change conditional on a version is. An `idempotent` class does not make every operation
+    repeat-safe.
+  - `effect_free`: operations with no outside effect at all (MCP `list`); a recovered one is closed with `no_effect`.
+    An operation that writes back anything, even on a first read (Sandbox `poll`), is not effect-free.
+  - `fences`: which fences of §3.2 this Tool can establish.
+  - A value the backend does not guarantee is absent, never guessed. Values that change what an answer means
+    (`effect_deadline_ms`, `dedup_ttl_ms`) are fixed in the executor's committed state at creation, not read from a
+    Worker's configuration (decision F1).
 - **[new] `revision`:** per operation, `describe.ops[op].revision`, a string: a digest of what the operation takes
   and does (its input schema and the Tool's class). It changes exactly when that changes. An approval binds to the
   endpoint, the operation, this revision, `input_digest` and the scope (README §6). An executor whose operations come
   from elsewhere gives the revision per tool where it lists them (MCP: each listed tool's `digest`, `mcp.md` §3.1).
 - **What may differ by backend:** the class (an executor may be stricter than its type, never weaker than its backend
-  needs), the deadline, the key memory, whether `reconcile` and process evidence exist.
+  needs), the deadline, the key memory, whether `reconcile` and each fence exist.
 
 ## 5. Guarantees and limits
 
@@ -203,6 +228,13 @@ under a new key is allowed.
   or unanswered; they are not refused or guessed. Operations that only read may still be served.
 - **Order:** answers come in any order; each matches by end, key and request.
 - **Not promised:** exactly once; the same result from a repeated `read`; rollback.
+- **Lifetime and clean-up.** A `DONE` record leaves when its key is released or its calling end is given back [now,
+  `record.py:70-81`, `record.py:115-118`]; a resolver goes back once its calls are settled; a settled ledger row is
+  removed by the operator's `prune`, only once no history or backup could execute it again [now,
+  `effects_admin.py:452-495`]. An unsettled entry, a call in `work` and an owed answer never leave by clean-up.
+- **Trust boundary.** The record, the bound and the fences are kept by the Tool's own Worker code. A fence
+  `deadline` is only as good as the backend's refusal of late requests; a Tool claims it only where the backend
+  enforces it on every path.
 
 ## 6. Failure and recovery as the caller sees it
 
@@ -210,19 +242,22 @@ under a new key is allowed.
 |---|---|
 | `ok` | Use the result. A failure the tool reported is inside it (an exit code, `error: true`) and is the caller's to judge |
 | `refused(why)` | Nothing happened outside. It may change the request, or send again under a **new** key |
-| `uncertain {call_id}` | It **owns the duty** to settle the call, until it hands it over. It keeps `call_id` in its state. For a repeat-safe operation (§4 `repeat_safe`) it may send again under a new key, and then closes the first call: `record_resolution` `not_happened` (basis `repeatable`) or `happened` |
+| `uncertain {call_id}` | It **owns the duty** to settle the call, until it hands it over. It keeps `call_id` in its state. A new call under a new key is never evidence about the first (below, step 4) |
 | `uncertain` with no `call_id` | Only from a Tool of class `read` or from an executor that keeps no record of outside calls (Interaction). Nothing can be settled: treat as unknown and decide alone |
 | no answer yet | Wait. A Tool never answers by a timeout of the caller. To stop waiting, the caller withdraws on its own side; the call may still complete |
 
 **Settling an `uncertain` call, in order:**
 1. If `describe` says `reconcile: true`, ask `reconcile`. A definite answer ends it.
-2. Otherwise decide `happened` or `not_happened`: `check_effect` with the disposition, then commit the decision in the
-   caller's own state, then `record_resolution` until it is `ok`.
+2. Otherwise close it as §3.2 allows: `check_effect` with the closing, then commit the decision in the caller's own
+   state, then `record_resolution` until it is `ok`. `happened` by `statement` is always possible.
 3. Or hand the duty to whoever the caller answers: ask a `resolver`, and pass it in an `ok` answer of its own in
    README §5's one shape, `{…, unknown: [{call_id, what: {tool?, op?, request?}}], resolvers: [{ep, calls}], more?}`,
    transferring the end in that commit. A caller that passes the resolver on keeps no duty for it.
-4. A caller that wants the effect again sends a new key **only after `not_happened`**, for a repeat-safe operation
-   (then closing the first call as above), or when it accepts that the effect may happen twice.
+4. A caller that wants the effect again sends under a new key only (a) after `not_happened`; (b) for a `repeat_safe`
+   operation whose first call is fenced or whose late landing is harmless: the first call **stays unsettled** until
+   decided, or, if fenced, closed `superseded {by}` once the new call is `ok`; or (c) when it accepts that the effect
+   may happen twice. An entry neither decided nor fenced stays, counts against the bound and is listed by
+   `unsettled`.
 
 **A composite** (an executor whose request is served by several calls) answers `refused` only if none of its calls
 changed anything outside; otherwise `ok` with what was done, naming unknown steps as above (README §2 rule 5).
@@ -454,7 +489,7 @@ refuse such a late call.
 
 | # | [now] | [new] |
 |---|---|---|
-| 1 | `idempotent` after 3 failed attempts: `refused(program_error)` though an attempt may have landed (`tool.py:355-358`) | `uncertain {call_id}`; `check_effect(not_happened)` allowed with basis `repeatable` |
+| 1 | `idempotent` after 3 failed attempts: `refused(program_error)` though an attempt may have landed (`tool.py:355-358`) | `uncertain {call_id}`, settled as any other (§3.2) |
 | 2 | backend failures are untyped exceptions | `NotSent` / `Rejected(kind)` / `Unknown` (§5) |
 | 3 | the 64 bound only for `nonrepeatable` (`tool.py:202`); `deduplicated` unsettled entries grow to the state bound | the bound for every class but `read` |
 | 4 | `record_resolution` does not check that the disposition is allowed (`effects.py:693-699`): the caller's `basis` is trusted | refused `disallowed: <why>` unless `check_effect` allows it at that moment |
@@ -464,8 +499,10 @@ refuse such a late call.
 | 8 | no `describe`; class known only from the package and initialization | `describe.effects` (with `repeat_safe`) and `describe.ops[op].revision` |
 | 9 | a repeated call whose entry is still `INTENT` is answered `uncertain` without `call_id` (`record.py:107`), and the real answer follows later under the same key | a repeat waits for the outcome: no reply until the entry is `DONE` or `UNCERTAIN`, then the one recorded answer (as `interaction.md` §3.1) |
 | 10 | an `uncertain` answer too large to record loses its `call_id` (`bounds.py:151-173`, `P.UNCERTAIN`) | keeps `{call_id}`; it is always small |
-| 11 | `docs/spec/programs.md` §2.2: "after `uncertain` … retries under a new key" | only after `not_happened`, or accepting a double effect |
-| 12 | basis `repeatable` does not exist; a repeat-safe retry leaves the first call unsettled, counting against the bound | basis `repeatable` for the `idempotent` class and for operations marked repeat-safe |
+| 11 | `docs/spec/programs.md` §2.2: "after `uncertain` … retries under a new key" | §6 step 4: after `not_happened`, for a repeat-safe operation that is fenced or harmless late, or accepting a double effect |
+| 12 | bases `deadline` and `process_gone` allow `not_happened` by themselves (`effects.py:718-723`) | fences only (`check_effect.fenced`); `not_happened` needs `inspected` evidence while fenced |
+| 13 | two closings; nothing records that a fenced call is covered by a later `ok` | `superseded {by}`, not a claim that the first call did not happen |
+| 14 | no way to close a recovered call of an operation with no outside effect but `happened` by statement | basis `no_effect` for `effect_free` operations |
 
 ## 9. Tests that prove it
 
@@ -476,6 +513,8 @@ refuse such a late call.
 - repeat with the same key and request; the same key with another request → `conflict`; a released key → `released`;
 - 64 unsettled through one end → `unresolved_effects` through it, another end still served, settlement still served;
 - `check_effect` for every `basis` and every `why`; `record_resolution` twice with different ids → `already_resolved`;
+- a passed deadline or a gone process alone never allows `not_happened`; `superseded` only when fenced and `by` is an
+  `ok` call of the same end with the same request; a new `ok` call never closes the first by itself;
 - resolvers: no widening, `already_given`, `too_many_resolvers`, return after the last settlement, a duplicated
   resolver where the first decision wins, a duplicate of the calling end that gets `unknown_call`;
 - release and closing never drop an unsettled entry.
@@ -493,21 +532,19 @@ refuse such a late call.
 
 ## Open questions
 
-1. **Clearing a repeat-safe `uncertain` (A1).** Is `uncertain` + basis `repeatable` (§3.2), closed by the caller after
-   its retry, the right form? The alternatives: an `idempotent` Tool keeps retrying (no answer) until it can say `ok`
-   or `refused`, which never asks the caller to settle anything but can wait forever; or repeat-safe operations are
-   exempt from the 64 bound; or (Auth) the Tool re-issues itself instead of answering `uncertain`.
-2. **`reconcile` recording by itself.** Should a definite `reconcile` record the resolution (as proposed), or only
-   report it, leaving the decision to the caller?
-3. **Should `unsettled` be part of the contract** or left to each executor's `inspect`?
-4. **Operations that only read at a `nonrepeatable` Tool** (MCP `list`, Sandbox `poll`) go through an intent and can
-   answer `uncertain`, which then counts against the bound. Formal gives a Tool one class. Whether a recovered intent
-   of such an operation may be answered `refused(unavailable)` instead needs a reading of Formal's T2/T3; I did not
-   design it.
+Settled 26 December and written in above: A1 (three facts, `superseded`, fences), A2 (one class; `repeat_safe` and
+`effect_free` per operation), A4 (`reconcile` records itself; `unsettled`), A7 (`disallowed`).
+
+1. **`inspected` only while fenced.** Without a fence the call may still land after the inspection, so §3.2 requires
+   one. Accept, or allow `inspected` without a fence for operations whose late landing is harmless?
+2. **`superseded` across ends.** `by` must be a call of the same end. A holder of only a resolver cannot make that
+   call, so it cannot supersede. Is that right, or may `by` name a call of another end with the same request?
 
 ## Gaps found in the code
 
 - `record_resolution` trusts the caller's `basis` and disposition; it does not re-run `check` (`effects.py:693-699`).
+- `check` allows `not_happened` on a passed deadline or a gone process alone (`effects.py:718-723`); a later call's
+  success is not used, but nothing records `superseded` either.
 - `check_effect` does not validate `disposition` (`effects.py:691-692`, `effects.py:716-717`).
 - The 64 bound is checked only in `serve_once` (`tool.py:202`).
 - `idempotent` answers `refused(program_error)` after attempts that may have landed (`tool.py:358`).

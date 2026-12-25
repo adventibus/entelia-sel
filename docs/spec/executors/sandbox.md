@@ -72,19 +72,23 @@ check the run ID but not who asks (`sb/__init__.py:198-199`, `:261-267`). Any ho
 does not allow the operation) [new]; `unresolved_effects` (64 unsettled effects through this end) [now,
 `std/tool.py:202`].
 
-**Effect class: `nonrepeatable`, for every operation** [now, `sb/__init__.py:106`]. An operation runs at most once.
-If the Sandbox's Worker is lost while one may have run, the answer is `uncertain`; a command is never run again by
-itself. Operations that start no process are repeat-safe (§3.3) and are listed so in `describe.effects`; after an
-`uncertain` the caller may send them again (§6).
+**Effect class: `nonrepeatable`, one class for the executor** [now, `sb/__init__.py:106`]. Every operation runs at
+most once. If the Sandbox's Worker is lost while one may have run, the answer is `uncertain`; nothing is run again by
+itself. Per-operation `repeat_safe` (§3.3, `describe.effects`) says only whether the caller may send again under a
+new key; it never settles the first call (§6).
 
 ### 3.2 Operations, one by one
 
 **`describe {}` [new]** → `{mode, connection: "copy" | "direct" | null, isolation, mount: str, policy, abilities,
-effects, ops}`
+effects, ops, offer}`
 
-- `effects`: as [`tool.md`](tool.md) §4: class `nonrepeatable`, and the repeat-safe operations (every operation but
-  `run` and `start`, §3.3).
+- `effects`: as [`tool.md`](tool.md) §4: class `nonrepeatable`, the repeat-safe and `effect_free` operations, and
+  the `fences` of §3.3.
 - `ops`: `{<op>: {revision: str}}` for every operation offered (README §6).
+- `offer`: `{tools: [ToolEntry]}` (`agent.md` I.3, "Standard bindings"): `run`, and where `background`, `start`,
+  `poll` and `cancel`, each with its `operation`, `input_schema`, `answer: "result"`, `paths` (`cwd`), `files:
+  "changes"` in an `rw` mode, `stop: {op: "cancel", field: "run"}` for `start`, and `revision` from `ops`. Data
+  only.
 - `isolation`: `none`, `namespaces`, `container`, `vm` (what the backend gives).
 - `mount`: where the attached scope appears inside the runtime (`/work` [now, `sb/runtimes.py:315`]).
 - `policy`: the effective limits (§5.4). `abilities`: `background`, `suspend`, `reclaim`, `proves_ended`
@@ -134,17 +138,25 @@ effects, ops}`
 **`poll {run: RunId}`** → `{status: "running"}` or `{status: "exited" | "cancelled", …RunResult}` or
 `{status: "lost"}` [now, `sb/runtimes.py:230-259`]
 
-- Once ended, the first `poll` writes changes back (`rw`, `copy`) and keeps the answer; later polls return it.
+- **Not a plain read.** The first `poll` that finds the run ended writes its changes back to the Workspace (`rw`,
+  `copy`) and keeps the answer; later polls return it. A poll of a running run, or of an `r` or `direct` Sandbox,
+  writes nothing.
 - `lost`: the run's waiter is gone with no exit (its host restarted); its effects are unknown.
 - Refusals: `unknown_run` [new: also for another end's run; now `{status: "unknown"}` as an `ok`,
   `sb/runtimes.py:235-236`].
-- `uncertain`: the Worker was lost during the poll (the write-back may have happened), or the write-back failed
-  [now, `sb/__init__.py:261-265`]. Repeat under a new key: yes, `poll` never starts a command.
+- `uncertain`: the Worker was lost during the poll (the write-back may have happened in part), or the write-back
+  failed [now, `sb/__init__.py:261-265`].
+- Repeat: **yes, on two conditions** to be shown by the tests of Part II §9 before `describe.effects` lists it:
+  every write-back file change is conditional on the version pulled before the command ([`attachment.md`](attachment.md)
+  §6), and the copy's manifest is saved only after the whole write-back [now, `sb/attachment.py:429`]. A repeated poll
+  then finishes what the first left; a late write of the first poll fails its condition. **Fenced:** once a later
+  poll has finished the write-back, every file the first could still write is at another version; where versions do
+  not return, its entry closes as `superseded {by}`. On S3 (versions can return) it stays until decided.
 
 **`cancel {run: RunId}`** → `{cancelled: bool}` [now, `sb/__init__.py:266-267`]
 
 - `true` if it was running and is stopped now; a cancelled run may have had effects: poll it for what it left.
-- Refusals: `unknown_run` [new]. Repeat: yes.
+- Refusals: `unknown_run` [new]. Repeat: yes. Fenced once the run has ended (a lost cancel can stop nothing more).
 
 **`status {}`** → `{mode, runtime: {status, generation, backend_id?}, commands: [{run, status}]}`
 
@@ -157,29 +169,36 @@ effects, ops}`
   stay where the backend keeps them. The next `run` resumes it (`found: resumed`).
 - Refusals: `busy {runs}` (a background run is running), `unsupported` (the backend cannot suspend), `disposed`.
 - `uncertain`: the Worker was lost during it; the runtime may be stopped or not; the next command checks (§5.2).
+  Repeat: yes, because the backend suspends only under the exclusion of §5.3, so a late suspend cannot stop a
+  running command. Its entry closes by the backend's evidence, or fenced only where the backend declares
+  `effect_deadline_ms`.
 
 **`dispose {}`** → `{disposed: bool}` [now, `sb/__init__.py:248-249`]
 
 - [new] management end only. Cancels every started run, removes the runtime; later runs are `disposed`
   [now, `sb/runtimes.py:279-288`].
-- `uncertain`: the Worker was lost during it; `dispose` may be sent again under a new key (removal is idempotent by
-  the runtime's ID), and the first call's entry is then closed (§6).
+- `uncertain`: the Worker was lost during it. Repeat: yes (removal is idempotent by the runtime's ID). Fenced once
+  the runtime is `DISPOSED` (no runtime of that ID is made again); the first entry then closes as `superseded {by}`.
 
 **`narrow {}` [new]** → `{ep}`: a new execution end, transferred in the same commit. Management end only.
 
 **`check_effect`, `record_resolution`, `resolver`** [now, `std/tool.py`]: settling an `uncertain` command (README §5).
-`reconcile` [new] answers `happened` only for a `cancel` or `dispose` that the backend shows done; a command's own
-outcome is never reconciled by the Sandbox.
+`reconcile` and `unsettled` [new, [`tool.md`](tool.md)]: `check_effect` reports a fence (`fenced`) for a `cancel` of
+an ended run, a `dispose` of a `DISPOSED` runtime and a `poll` whose write-back a later poll finished (versions not
+returning), so `superseded {by}` may close it; nothing is `happened` or `not_happened` from a later call's success.
+`describe`, `status`, `bind` and `narrow` are `effect_free` (closed with `no_effect`). A command's own outcome is never reconciled by the Sandbox.
 
 ### 3.3 Summary
 
-| Operation | Role | Starts a process | Repeat-safe: repeat after `uncertain` |
-|---|---|---|---|
-| `describe`, `status` | any | no | yes |
-| `bind`, `narrow` | management | no | yes |
-| `run`, `start` | execution | yes | **no** |
-| `poll`, `cancel` | execution (own runs) or management | no | yes |
-| `suspend`, `dispose` | management | no | yes |
+| Operation | Role | Outside effect | `repeat_safe` | Fenced when (fence) |
+|---|---|---|---|---|
+| `describe`, `status` | any | none | yes | — |
+| `bind`, `narrow` | management | none (state) | yes | — |
+| `run`, `start` | execution | a command | **no** | never by the Sandbox |
+| `poll` | execution (own runs) or management | the first write-back of an ended run | yes, once tested (§3.2) | a later poll finished the write-back (`version`) |
+| `cancel` | as `poll` | stops a run | yes | the run has ended (`process_gone`) |
+| `suspend` | management | stops processes | yes (backend exclusion) | where `effect_deadline_ms` is declared (`deadline`) |
+| `dispose` | management | removes the runtime | yes | the runtime is `DISPOSED` (`process_gone`) |
 
 ## 4. Capabilities
 
@@ -213,13 +232,22 @@ Three lifetimes, kept apart:
 
 - **The runtime starts at the first command** [now, `sb/runtimes.py:108-123`] and is reused by later ones; never one
   per call or per turn.
-- **Default [new]: one Sandbox per Agent,** obtained through a Provider when first needed (that Provider must be
-  inside the operator's withdrawal policy; today the per-session one is not, [`provider.md`](provider.md) Open
-  question 3). [now: one per session,
-  shared by its conversations, made by the Session Provider and bound once, `packages/session/src/entelia_session/provider.py:186-197`.]
+- **Default [new]: one Sandbox per Agent,** made by `prov` through a Provider in the managed tree when first needed
+  ([`provider.md`](provider.md) §5); the Agent holds the management end. A User Session hands out execution ends only,
+  never a Registry entry (a `lookup` gives a duplicate with no role). [now: one per session, shared by its
+  conversations, made by the Session Provider and bound once,
+  `packages/session/src/entelia_session/provider.py:186-197`.]
+- **A Sandbox is attached to one Workspace scope for life.** When its owner's Workspace changes, the owner disposes
+  of the Sandbox it owns and makes a new one for the new Workspace; it never rebinds.
 - **Who ends it:** the owner, the holder of the management end, disposes of it. A caller that was only lent an
   execution end gives that end back. [now: the User Session's closer calls `dispose` at the session's end,
   `packages/session/src/entelia_session/user.py:873-881`.]
+- **Lifetime and clean-up [new]:** a finished command's record goes when its key is released (an ended background
+  run's, after its poll is released); when the last management end is given back, the Sandbox disposes of the runtime
+  itself, as nobody else can, once no background run is running (or after its `timeout_s`); the backend removes the
+  runtime after `lifetime_s` where the policy sets one. A command in flight, an unsettled entry or unwritten changes
+  are never dropped: the runtime is not disposed while a write-back is owed. [now: a runtime whose owner never
+  disposes lives forever, Gaps.]
 
 ### 5.2 The runtime's states
 
@@ -280,6 +308,9 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 | `network` | `none`, `{allow: [host]}` or `open` | none (bwrap, container); the host's (process) |
 
 - **No network means no package install and no Git fetch.** Network access is an explicit, allowed choice.
+- **Committed, not per Worker (F1):** every field above, and the backend chosen for the driver, are in the state at
+  creation; no Worker reads a limit from its own configuration [new; now `command_s`, `background_s`, `copy_bytes`
+  are per Worker].
 - **A limit a backend cannot enforce is refused at setup, not ignored:** the first activation compares the policy
   with the backend's `describe` and commits `setup`; if a limit cannot be enforced, every later operation but
   `describe`, `status` and `dispose` is refused `unsupported_policy {name}`.
@@ -305,7 +336,16 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 | installed packages, temporary files, processes | the runtime | while the backend keeps the runtime; lost with it, and `generation` shows that |
 | secrets | Auth's store | never in a request, state or the runtime's `env` by request |
 
-### 5.7 Other guarantees and bounds
+### 5.7 Trust boundaries
+
+- **What the backend enforces:** the runtime's isolation (`describe.isolation`), and for `direct` the mount (read-only
+  for `r`). `process` enforces nothing: its commands run as the Worker's user and see the host; `r` holds only because
+  nothing is written back.
+- **What the Sandbox's own Worker code keeps:** in `copy`, the Worker reaches the storage with its own configuration
+  ([`attachment.md`](attachment.md) §5), so the scope, the excluded paths and the conditional write-back are kept by
+  trusted Sandbox Workers, not by the storage; the output cap; and on `process`, the command time.
+
+### 5.8 Other guarantees and bounds
 
 - **Order:** the Sandbox serves its calls one at a time, oldest first [now, `std/tool.py:164-168`]; a `run` holds the
   Worker for the command's time. Background runs proceed in parallel.
@@ -329,7 +369,7 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 | `refused(runtime_lost)` | standalone: the runtime and its files are gone | run again: a new, empty runtime |
 | `refused(runtime_unknown)` | the runtime's state cannot be told now | try later; the owner may `dispose` |
 | `uncertain {call_id}` after `run`/`start` | the command may have run, and may have changed files | do not run it again blindly: read the files it would change, or poll; then settle the `call_id` (README §5) |
-| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again under a new key; after its answer, close the first call's entry: `record_resolution` `not_happened` (basis `repeatable`) or `happened` (README §5), so retries never fill the 64-entry bound |
+| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again under a new key. The later `ok` does not settle the first call: `check_effect` closes it as `superseded {by}` once fenced (§3.3); otherwise it stays, listed by `unsettled`, until decided from evidence (README §5) |
 | `poll → lost` | the background run's host restarted; effects unknown | inspect the files; start again if wanted |
 
 **Files after any `rw` command:** the caller marks files it read before as stale, unless `changes.complete` lists
@@ -509,8 +549,12 @@ is idempotent by the runtime ID [now, `sb/runtimes.py:1-13`].
   proves an end only once the container is stopped. [new] `suspend` by stop; `direct` by a volume (`:ro` for `r`).
 - **OpenSandbox [new]:** its published API has listing by our own metadata, pause and resume, expiry renewal,
   read-only volumes, and background commands with status and logs. Idle pausing works only on some of its runtimes.
-  No idempotency key for creation was found, so `lookup` by metadata (`entelia.creation = <id>`) must be enough;
-  **the trial must show** that a creation lost before its answer is always found by that lookup, and how soon.
+  No idempotency key for creation was found, so `lookup` by metadata (`entelia.creation = <id>`) must be enough.
+  **The trial must show, before OpenSandbox is offered:** (1) no duplicate runtime: a creation lost before its
+  answer, then `ensure` again, leaves exactly one runtime for the ID, also when two Workers race; (2) recovery: that
+  lookup finds the lost creation, and how soon (until then `lookup` answers `Unknown`, so the command is refused
+  `runtime_unknown`, never duplicated); (3) a Worker lost during a command, a write-back and a `dispose`, each
+  recovered by §6.
 
 ## 6. Worker realization
 
@@ -525,6 +569,17 @@ is idempotent by the runtime ID [now, `sb/runtimes.py:1-13`].
 | while the command runs | `uncertain`; the command may still run; the bwrap one dies with its parent [now `--die-with-parent`]; its changes stay unwritten in the copy and the next command writes them back [now, `sb/runtimes.py:144-148`; tested `tests/test_sandbox_runtime.py:37`] |
 | during the write-back | `uncertain`; some files written; the next command's write-back finishes the rest, conditionally |
 | after the result commit | the recorded answer is sent again |
+
+**`poll` of an ended run (`rw`, `copy`)** [now, `sb/runtimes.py:230-259`; `sb/attachment.py:443-474`]:
+
+| Worker lost | Then |
+|---|---|
+| after the intent, before any write-back | `uncertain`; nothing written; the next poll writes back |
+| during the write-back | `uncertain`; some files written, each conditionally; the manifest is not yet saved, so the next poll compares again, skips files that already hold the command's content and writes the rest |
+| after the write-back, before the result commit | `uncertain`; the next poll finds every file already equal and answers the run's result |
+
+A late write of the lost poll (an S3 PUT still in flight) fails its condition once the next poll changed the file;
+where versions can return, it can still land with the command's own content, which the write-back promises anyway.
 
 **`dispose`, `suspend`:** lost after the intent → `uncertain`; idempotent by ID, so a new call finishes it.
 
@@ -573,6 +628,9 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 | 15 | one Sandbox per session, in the session's Registry under `sandbox` | one per Agent by default, through a Provider; the Registry entry would give `no_scope` |
 | 16 | the driver table is written twice (`sb/__init__.py:22-23`, `sb/runtimes.py:454-458`) | once |
 | 17 | `status` lists only `run` intents as running (`sb/__init__.py:223`) | own `commands` with their status |
+| 18 | policy limits read from each Worker's configuration (`sb/runtimes.py:63-64`, `:201`) | committed `policy` (F1) |
+| 19 | a runtime lives until someone calls `dispose` (`sb/__init__.py:192`) | disposed by the Sandbox when the last management end is given back; `lifetime_s` |
+| 20 | `poll` described and treated as a read | an effect (first write-back); `repeat_safe` only once the tests of §9 pass |
 
 ## 9. Tests that prove it
 
@@ -591,6 +649,10 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
   stops answering is `uncertain`.
 - **Reclaim exclusion:** a sweep and a `run` raced many times on one runtime; no command ends `uncertain` because of
   the sweep.
+- **Poll repeat safety (correction 1):** a Worker killed at each row of the `poll` table of §6, on `filesystem` and
+  `s3`, with another writer changing one of the files in between; the repeated poll never overwrites that change and
+  the run's changes end in the Workspace or as conflicts.
+- **Lifetime:** many Agents with Sandboxes created and ended; no runtime, folder, process or record left over.
 - **Isolation:**
   - an outside executor written from Part I alone runs a standalone computation and an attached build;
   - the Sandbox's internal state is changed (runtime fields, commands table) with no caller change;
@@ -603,17 +665,11 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 
 ## Open questions
 
-1. **Fail-closed roles break the session's shared `sandbox` Registry entry:** a `lookup` gives a duplicate with no
-   role. Either the Session moves to one Sandbox per Agent through a Provider (the plan's default) or the User
-   Session narrows execution ends and passes them as tools. Which, and when?
-2. **Standalone runtime lost:** refuse the command that finds it (this design), or run it on a new empty runtime and
+1. **Standalone runtime lost:** refuse the command that finds it (this design), or run it on a new empty runtime and
    report `found: recreated, files: lost`?
-3. **`poll` is `nonrepeatable`:** each poll costs an intent commit. It writes back once, so it is an effect; a cheaper
-   form would observe without effect and write back in a separate step. Worth it?
-4. **Policy check at setup:** different Workers may have different backends for one driver; a Worker that cannot
+2. **Policy check at setup:** different Workers may have different backends for one driver; a Worker that cannot
    enforce the committed policy answers nothing (`NotHere`). Is that the intended "refused at setup"?
-5. **OpenSandbox creation without an idempotency key:** is lookup by metadata acceptable if the trial shows a delay?
-6. **Who may `bind`:** Formal says scoped access reaches a Sandbox only by transfer after its handover; this design
+3. **Who may `bind`:** Formal says scoped access reaches a Sandbox only by transfer after its handover; this design
    allows `bind` only through the management end. Should an already-bound creation (`ws` in the initial state) be the
    only form?
 

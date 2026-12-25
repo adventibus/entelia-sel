@@ -15,7 +15,8 @@ Part I is all a caller needs. Nothing in Part II is needed to use Interaction.
 ## 1. Purpose and boundary
 
 Interaction puts **one question to a person** and gives the asker **one answer**, or tells it that no answer will
-come. Questions are plain questions, **approvals**, plan approvals, and consent requests. Nobody holds a Worker
+come. Questions are plain questions, **approvals**, plan approvals, and consent requests. [new] It also shows one-way
+notices that need no answer (`notify`). Nobody holds a Worker
 while a person thinks, for a minute or a month.
 
 It has two counterparts, each with its own contract:
@@ -31,7 +32,7 @@ It has two counterparts, each with its own contract:
 
 **It does not:**
 - authenticate people or decide by policy who may answer: that is the presenter's (`allowed`);
-- check an approval against the call it approves, or make that call: that is the asker's (§3.4);
+- check an approval against the call it approves, or make that call: that is the asker's (§3.5);
 - read free text as a decision: [new] approvals have typed choices;
 - time a question out: there is no timer; an asker that stops waiting withdraws;
 - choose a user interface. A different presenter (a chat bridge, a test driver) meets the same contract.
@@ -40,7 +41,7 @@ It has two counterparts, each with its own contract:
 
 | End | Who holds the far end | What it carries | A duplicate carries |
 |---|---|---|---|
-| **ask end** | an asker | `ask`; `withdraw` of calls made **through this end**; `describe` [new] | the same right to ask; nothing over calls made through other ends |
+| **ask end** | an asker | `ask`, `notify` [new]; `withdraw` of calls made **through this end**; `describe` [new] | the same right to ask; nothing over calls made through other ends |
 | **parent end** | the presenter, fixed at creation | the service makes ι across it; `stop` is accepted only from it | — (it is one end; the presenter does not duplicate it) |
 | **ι** (one per shown question) | the presenter | exactly one question: the prompt, the responses to it and their notices | — (made only by the service) |
 
@@ -68,13 +69,13 @@ It has two counterparts, each with its own contract:
 | `conversation` | `str \| null` | the conversation the asker works for, shown to the user |
 | `choices` [new] | `[str]`, 1–8 distinct, each ≤ 64 bytes | the answers allowed; default per kind (below). Absent for `question`: any answer |
 
-`about` by kind [now: `std/src/entelia_std/protocol.py:106-120`; approve extended [new], §3.4]:
+`about` by kind [now: `std/src/entelia_std/protocol.py:106-120`; approve extended [new], §3.5]:
 
 | `kind` | `about` | Default `choices` [new] |
 |---|---|---|
 | `question` | absent | none (free answer) |
-| `approve` | [now] `{tool, input, cut?}`; [new] §3.4 | `["approve", "deny"]` |
-| `plan` | `{plan: [{tool, reason}]}`, 1–20 steps; [new] each step also `{binding, operation, revision}` | `["approve", "deny"]` |
+| `approve` | [now] `{tool, input, cut?}`; [new] §3.5 | `["approve", "deny"]` |
+| `plan` | `{plan: [{tool, reason}]}`, 1–20 steps; [new] each step also `{binding, operation, revision, range, scope}` (§3.5) | `["approve", "deny"]` |
 | `authorize` | `{service, url}`, `url` `http(s)://` | `["done", "deny"]` |
 
 **Result:** `ok {answer, by}`. `by` is the user who answered (a delegate is recorded as the delegate). `answer` is
@@ -85,7 +86,7 @@ what they gave: any value for a free question; [new] `{choice: str, note?: str �
 
 | Reason | When | Anything shown? |
 |---|---|---|
-| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, [new] an approval whose `input_digest` does not match `input` (§3.4); or the service has no presenter | no |
+| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, [new] an approval whose `input_digest` does not match `input` (§3.5); or the service has no presenter | no |
 | `too_long` | the request is larger than `prompt()` bytes (34 815 at the default commit size) | no |
 | `withdrawn` | the asker withdrew it before it was shown | no |
 | shared | `unknown_op`, `too_large`, `conflict`, `released` | no |
@@ -126,12 +127,20 @@ result that resolves no question (SEL10 `ResultFromIdentity`).
 Giving the ask end back has the same effect as withdrawing every pending question asked through it, with no reply
 (nobody could read one).
 
-### 3.3 `describe` [new]
+### 3.3 `notify` [new]
 
-`{op: "describe"}` → `ok {kinds: [str], max_question_bytes: int, choices: true}`. A read of the service's own
-constants, for an asker that got its end without a Registry description.
+`{op: "notify", text: str, observers?: [str] | null, conversation?: str | null}` → `ok {}` in the commit that writes
+`show {text, observers, conversation}` to the presenter on the parent end. Nothing is answered and no ι is made; the
+presenter shows it to whom `observers` and its policy allow, and keeps it as long as it likes. Refusals: `bad_request`
+(also with no presenter), `too_long` (above `prompt()` bytes). Repeat: the recorded answer; shown once.
 
-### 3.4 Approvals [new]
+### 3.4 `describe` [new]
+
+`{op: "describe"}` → `ok {kinds: [str], max_question_bytes: int, choices: true, notify: true, ops: {<op>:
+{revision: str}}}` (README §6). A read of the
+service's own constants, for an asker that got its end without a Registry description.
+
+### 3.5 Approvals [new]
 
 An approval is the person's decision **bound to exactly what it approves**, never to a tool name alone.
 
@@ -143,11 +152,11 @@ An approval is the person's decision **bound to exactly what it approves**, neve
 | `binding` | `str` | the asker's own name for the endpoint the call will go to (for the Agent: service and binding number, e.g. `"mcp.github#3"`) |
 | `operation` | `str` | the operation that will be called |
 | `revision` | `str` | the tool's revision when asked (README §6; `agent.md` `offer_tool`) |
-| `input` | any | the input as shown; long texts may be cut |
+| `input` | any | the request that will be sent, as shown; long texts may be cut |
 | `cut` | `true`, optional | `input` was cut for showing |
-| `input_digest` | `"sha256:" + 64 hex` | of the canonical JSON (JCS, `entelia_std.jcs`) of the **whole** input that will be sent |
+| `input_digest` | `"sha256:" + 64 hex` | of the canonical JSON (JCS, `entelia_std.jcs`) of the **whole request actually sent**: after path mapping and fixed fields, not a model's raw input (README §6) |
 | `scope` | `str \| object \| null` | the authority of the end the call goes through, **including its principal**, as its service states it (for example a Workspace `{prefix, mode}`, an MCP end's credential principal), or `null` if it states none (README §6). Never a lifetime |
-| `expires` | `{uses: int ≥ 1, until?: str}` | how long the approval lasts, a separate field: how many calls it allows (default 1), and an asker label it lasts until (for example its turn) |
+| `expires` | `{uses: int ≥ 1, until?: str}` | how long the approval lasts, a separate field: how many calls it allows (default 1), and the asker's turn it lasts until (decision B2). No time expiry: transitions read no clock; it comes later with a committed time input |
 
 **What Interaction checks:** the shapes above; and, when `cut` is absent, that `input_digest` is the digest of
 `input`, else `bad_request`. It records them with the call, shows them unchanged, and returns `ok {answer: {choice,
@@ -159,19 +168,22 @@ state and transitions):
 1. the call goes to the same `binding`, `operation` and `revision`;
 2. the digest of the canonical input to be sent equals `input_digest`;
 3. the endpoint's scope is still `scope` (it has not been swapped or widened);
-4. a use is left, and `until` is still current.
+4. a use is left, and the turn named by `until` is still current.
 
 If any differs, the approval does not cover the call: the asker asks again. `deny`, `refused` and `uncertain` mean
 **not approved**. An approval is never moved to another tool, binding, revision or input.
 
-**Plan approvals** (`kind: plan`) [new]: each step names `{tool, reason, binding, operation, revision}`. The person
-approves operations, not inputs, for `until`. Whether that is allowed under the owner's rule "approvals bind to the
-input digest" is Open question 1.
+**Plan approvals** (`kind: plan`) [new, decision B1]: each step names `{tool, reason, binding, operation, revision,
+scope, range}`, and the plan has one `expires`. `range` is shown to the person exactly as checked: an object naming
+every field of the request that will be sent (except `op` and the credential field), each `{is: v}`, `{one_of: [v,
+…]}` (≤ 16), `{under: path}` (a path field, within that directory) or `"any"`, shown as such (`agent.md` I.5); a
+field it does not name must be absent. The asker checks steps 0, 1, 3 and 4 above, and instead of step 2 that the
+request to be sent lies in the step's `range`; a call outside it asks again.
 
 ## 4. Capabilities
 
 - [now] The Registry description is `kind: interaction` with the `ask` schema (`entelia.yaml:205-210`).
-- [new] `describe` (§3.3).
+- [new] `describe` (§3.4), `notify` (§3.3).
 - **Nothing differs by backend:** there is none. What differs is the presenter (how questions are shown and who may
   answer), which the asker never sees.
 
@@ -191,6 +203,17 @@ input digest" is Open question 1.
   presenter drops the settled prompt.
 - **No lists,** so nothing is cut.
 - **No order between questions.** Answers come in any order, matched by end and key.
+- **Lifetime and clean-up:**
+  - a resolved call leaves when its asker releases the key (or gives its end back) and its notices are written; its ι
+    when the presenter drops the settled prompt [now];
+  - a `notify` leaves with its key, like any answer; the presenter decides how long it shows it;
+  - a question **withdrawn after it was shown** stays recorded for the service's life: Formal's record retention never
+    removes a pending intent, and nothing outside needs settling (SEL10, "A question nobody answers"). It is ended by
+    a principal's answer that means "withdrawn", or by ending the service. A long-lived Interaction therefore grows
+    with withdrawn questions: see Open question 2;
+  - nothing pending or owed leaves by clean-up.
+- **Trust boundary:** who a responder is, and who may see a question, is the presenter's authentication and policy;
+  Interaction checks only that the principal the presenter names is admitted by the question.
 
 ## 6. Failure and recovery, as the caller sees it
 
@@ -198,7 +221,7 @@ input digest" is Open question 1.
 
 | Answer | What to do |
 |---|---|
-| `ok {answer, by}` | use it. For an approval: check §3.4 before sending, every time |
+| `ok {answer, by}` | use it. For an approval: check §3.5 before sending, every time |
 | `refused(bad_request \| too_long)` | the request is wrong; nothing was shown |
 | `refused(withdrawn)` | nothing was shown; ask again under a new key if still wanted |
 | `uncertain` | shown, never answered. Treat an approval as **not approved**. For `authorize`, ask Auth again (harmless). For a question, ask again under a new key if still needed |
@@ -219,7 +242,7 @@ input digest" is Open question 1.
 
 A presenter is any executor that holds the parent end. It must:
 - read `prompt {question, kind, about?, responders, observers, conversation, choices?}` on each new ι and keep ι
-  while the prompt is pending;
+  while the prompt is pending; [new] read `show {text, observers, conversation}` on the parent end and show it;
 - authenticate each person, apply its own policy (`allowed`), and show a prompt and its resolution only to
   people both its policy and the question's `observers` allow;
 - write **one `respond {iota, request, answer, principal}` at a time per prompt**, naming ι and a `request` of its
@@ -333,6 +356,8 @@ For whoever builds or replaces Interaction. A caller never needs it.
    - sends: `prompt` on ι;
    - state: `Kept(job)` with `INTENT`; `questions[ι] = Question(via, key)`;
    - commit: the intent, ι and the prompt are one commit. Postcondition: shown.
+   - [new] **`notify`**: guard as `ask`; sends `show` on the parent end; state: `Kept(job)` `DONE` with `ok {}`; one
+     commit with the reply. No ι, nothing in `questions`.
 4. **send notices**, as many commits as they need (`__init__.py:180-190`), **before** any ι is given back;
 5. **withdraw** (`__init__.py:167-178`): for each `INTENT` whose question is withdrawn, or whose asker is gone
    (`there` false), or when `STOPPING`; guard: the service holds ι and nothing is unread on ι. Channel: transfer ι
@@ -396,12 +421,14 @@ given back, `ENDED`, terminate.
 | Item | [now] | [new] |
 |---|---|---|
 | decisions | free text; the Agent reads "yes", "ok", … (`packages/agent/src/entelia_agent/harness.py:130`, `tools.py:233-250`) | `choices` and `{choice, note?}`; `bad_answer` |
-| approval binding | `about = {tool, input, cut?}` (`protocol.py:114-115`); the Agent's approval holds for its work item and is sent to whatever end `tools[service]` is at send time (`tools.py:160-165`) | `binding`, `operation`, `revision`, `input_digest`, `scope`, `expires`; the asker's checks of §3.4 |
-| plan approval | binds tool **names** for the rest of the turn (`tools.py:242-244`) | steps bind binding, operation, revision (Open question 1) |
+| approval binding | `about = {tool, input, cut?}` (`protocol.py:114-115`); the Agent's approval holds for its work item and is sent to whatever end `tools[service]` is at send time (`tools.py:160-165`) | `binding`, `operation`, `revision`, `input_digest`, `scope`, `expires`; the asker's checks of §3.5 |
+| plan approval | binds tool **names** for the rest of the turn (`tools.py:242-244`) | steps bind binding, operation, revision, scope and an explicit `range` |
+| one-way notice | none | `notify` → `show` on the parent end |
+| approval digest | — | over the request actually sent (README §6) |
 | repeat of a pending ask | `uncertain` at once, the answer later under the same key (`record.py:107`) | no reply until resolved or withdrawn |
 | answer size | not checked (`__init__.py:90`); kept twice, in the record and the notice | `too_long` above `prompt()` |
 | `stop` from a non-parent end | deferred for ever (`__init__.py:112-113`) | stray |
-| `describe` | none | §3.3 |
+| `describe` | none | §3.4 |
 | `not_admitted {why: withdrawn}` | coded (`__init__.py:93`) but unreachable: ι is given back only with nothing unread | removed from the list of notices, or kept as defensive |
 
 ## 9. Tests that prove it
@@ -413,7 +440,8 @@ given back, `ENDED`, terminate.
 - a resolution delivered across stop, Worker loss, release and the asker's end returned (I-12, lines 629-650);
 - [new] `bad_answer` and `too_long` leave the question pending; a repeat of a pending ask gets one reply only;
 - [new] an approval with a wrong `input_digest` is `bad_request`; the asker refuses to send a call whose binding,
-  revision, digest or scope changed after approval;
+  revision, digest or scope changed after approval, or, under a plan, whose request is outside `range`;
+- [new] `notify` is shown once, and a repeat gets the recorded `ok`;
 - a Worker lost after every commit (I-07).
 
 **Isolation:**
@@ -430,16 +458,14 @@ given back, `ENDED`, terminate.
 
 ## Open questions
 
-1. **Plan approvals and the input digest.** The owner's rule binds approvals to the input digest. A plan approves
-   operations whose inputs are not known yet. Keep plans as a weaker, explicitly named kind (operations within a
-   scope, for `until`), require each step to name its input, or drop plan approvals?
-2. **Expiry by time.** Transitions read no clock, so `expires` counts uses and an asker label. A wall-clock expiry
-   needs a time input (for example from the presenter's response or a gateway input). Is it needed?
-3. **One-way notices to people** ("the deploy finished"). Interaction answers questions only; a notice that needs no
-   answer has no form today. Add a `notify` operation (shown once, answered `ok` when written on its ι, settled by
-   the presenter dropping it), or leave notices to the conversation's own output?
-4. **A cut input.** When `cut` is set, the person approved a digest of an input they did not see whole. Should the
-   presenter be able to fetch the whole input, or should a cut approval be refused for some tools?
+Settled 26 December and written in above: B1 (plans with an explicit `range`), B2 (expiry by uses and turn; time
+later), `notify`, the digest over the request actually sent.
+
+1. **A cut input.** When `cut` is set, the person approved a digest of an input they did not see whole. Should the
+   presenter be able to fetch the whole input, or should a cut input never be approvable (approve a plan `range`
+   instead)?
+2. **Withdrawn questions over a long life.** They stay recorded until the service ends (Formal). Make an Interaction
+   per conversation, so it ends with it, or have the presenter submit a principal's "withdrawn" answer for each?
 
 ## Gaps found in the code
 

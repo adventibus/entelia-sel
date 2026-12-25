@@ -41,8 +41,9 @@ Two executors and one file format are specified together because they serve one 
      lifecycle operations: version switch, upgrade, withdrawal, uninstall [now, `configurator.py:45-75`].
   3. **Keeps the system's namespace**, made at bootstrap and never changed [now, `configurator.py:40-43`].
 - **What it does not do.**
-  - **It builds the first system only.** `run` is accepted once (`already_run`, `configurator.py:344`). A changed
-    System Definition is never applied to a running system: there is no second run, no diff and no reconcile. **An
+  - **It builds the first system only: one plan per system.** `run` is accepted once (`already_run`,
+    `configurator.py:344`). A changed System Definition is never applied to a running system: there is no second run,
+    no second Configurator, no diff and no reconcile. **An
     Agent's later changes never go through it.** They use the ordinary contracts: a Registry's admin operations by the
     holder of an admin end, a Provider's `prov`, an Agent's `offer_tool` (`agent.md`).
   - It undoes nothing. Configuration is not a transaction: steps done before a failure stay done.
@@ -51,6 +52,11 @@ Two executors and one file format are specified together because they serve one 
     does: it disables and issues Worker credentials (Engine E-10), relays withdrawals to every managed Provider through
     the Admin User, and tells the Configurator what it did [now, `supervisor.py:313-352`]. The Configurator keeps the
     committed decision.
+- **The supervisor is an explicit trust boundary.** It acts outside the system as the operator's agent, with the
+  operator's alias credential. What it states (`acknowledged`'s providers, `uninstall`'s `disabled`, `advance`'s
+  `evidence`) is recorded as its statement, named as such in `lock`, and never checked by the Configurator, which holds
+  no Provider admin end and reads no Engine list. A system that does not trust the operator's tool cannot rely on
+  `complete`, `uninstalled` or a switch's phases.
 - **It is never required to use another executor.** Every standard executor is used through an end its caller holds;
   the Configurator only makes the first ends.
 
@@ -71,7 +77,8 @@ Two executors and one file format are specified together because they serve one 
   - `root`: Root's first admin end, given at creation (`bootstrap.py:21-31`);
   - `<key>`: the end an answer to the call with that key named under `ep`;
   - `<key>:<name>`: each end an answer named under `left` (the Configurator's run answer), for example
-    `bootstrap:run:admin:<provider>`, a managed Provider's admin end.
+    `bootstrap:run:admin:<provider>`, a managed Provider's admin end;
+  - [new] `<key>:resolver:<i>`: each resolver end an answer named under `resolvers`.
 - What each held end may do is decided by the service behind it, not by the Admin User.
 
 ### 2.2 Configurator
@@ -117,7 +124,7 @@ outstanding or answered changes nothing [now, `admin.py:55-56`].
   - a delivery: `{id, deliver: true, to: name, registry: name, after?: [id]}`;
   - ids are unique and not `root`; every `after` names a step of the plan.
 - **Result:** once the run has ended, always `ok`:
-  `{phase: "done" | "failed", failed: id | null, steps: {id: "done" | "failed" | "waiting"}, ep: EndRef, left: {name: EndRef}}`.
+  `{phase: "done" | "failed", failed: id | null, steps: {id: "done" | "failed" | "waiting" | "uncertain"}, ep: EndRef, left: {name: EndRef}, unknown?, resolvers?, more?}`.
   `ep` (Root's admin end) and every end in `left` are transferred back in that commit [now, `configurator.py:445-459`].
   This is the composite rule (README §2, rule 5): the run answers for every step, and `refused` only if nothing was sent.
 - **Refusals:** `already_run`, `bad_plan`, `no_admin_end` (the `ep` was not received) [now, `configurator.py:344-347`].
@@ -126,9 +133,13 @@ outstanding or answered changes nothing [now, `admin.py:55-56`].
   answer waits until every sent step is answered [now, `configurator.py:381-383`, `configurator.py:405-409`]. A plan whose
   waiting steps can no longer start fails its first waiting step as `refused(blocked)` [now, `configurator.py:400-402`].
   **[new]** a step answered `uncertain` has the status `uncertain`, not `failed`, so the answer never turns an unknown
-  effect into a failure (README §2, rule 2). The run's answer then also names each such step in README §5's one shape,
-  `unknown: [{call_id: str | null, what: {op, request}}]` (`call_id` only where the step's answer gave one), with
-  `more: true` if the list was cut; it carries no `resolvers` (Open question 3).
+  effect into a failure (README §2, rule 2). The run's answer then names each such step in README §5's one shape,
+  `unknown: [{call_id: str | null, what: {tool?, op?, request?}}]`, `resolvers: [{ep, calls}]`, `more?`, and
+  **hands the resolvers back** in the same commit as `ep` and `left`: for a step whose answer gave a `call_id`, the
+  Configurator asks that Tool for a `resolver` through the step's end before answering; a resolver a composite
+  step's `ok {unknown, resolvers}` carried is passed on as it is. Having handed them back, it keeps no duty for them
+  (README §5, item 4). A step with no `call_id`, or whose Tool refuses the resolver, is listed with `call_id: null`;
+  the operator settles it through the step's end, returned in `left`.
 - **A step never answered** keeps the run open; `status` shows it.
 - **Repeat:** [now] a second `run`, under any key, is `already_run`. [new] the same key and request gets the recorded
   answer (§3.4).
@@ -158,7 +169,7 @@ The free-text refusals start with a fixed reason name: `incompatible: <detail>`.
 | `{op: "abandon", package, id}` | `ok {abandoned: id}` | `not_locked`, `no_such_switch`, `fenced` (from `fencing` on it only goes forward) | [now] a repeat is `no_such_switch`, or `not_locked` for an abandoned install; [new] the recorded answer |
 | `{op: "upgrade", package, manifest, digest}`: replace without fencing (a deployment without per-version credentials) | `ok {upgraded, version}` | `not_locked`, `switch_in_progress`, the `prepare` compatibility refusals | [now] applied again, harmless (same entry); [new] the recorded answer |
 | `{op: "withdraw" \| "allow", package}` | `ok {withdrawn \| allowed: package, policy: version}` | `not_locked` | already so: `ok` with no new version [now, `configurator.py:224-225`] |
-| `{op: "acknowledged", version, providers: [text]}`: the supervisor reports which managed Providers have the policy up to `version` | `ok {complete: int}` | `bad_request` | harmless (`max`) |
+| `{op: "acknowledged", version, providers: [text]}`: the supervisor reports which managed Providers have the policy up to `version` (each Provider's `ok` covers its whole tree below, session Providers included, [`provider.md`](provider.md) §3.3) | `ok {complete: int}` | `bad_request` | harmless (`max`) |
 | `{op: "uninstall", package, disabled: [text]}`: end hosting | `ok {uninstalled, types}` | `not_locked`, `not_withdrawn`, `not_acknowledged`, `switch_in_progress`, `in_plan`, `not_disabled` (checked last: the supervisor disables the credentials, then asks again) [now, `configurator.py:229-243`] | [now] a repeat is `not_locked`; [new] the recorded answer |
 
 - **Compatibility** [now, `lock.incompatible`]: the new version is the same package, keeps every type, reads every state
@@ -166,8 +177,7 @@ The free-text refusals start with a fixed reason name: `incompatible: <detail>`.
   another package, locked or uninstalled, is refused (one type, one implementation).
 - **Withdrawal survives versions.** A withdrawn package stays withdrawn on its new version, and types the new version
   adds are withdrawn too, as a new policy version the Providers must acknowledge [now, `configurator.py:188-198`].
-- **What the Configurator takes on trust.** `acknowledged`'s provider list, `uninstall`'s `disabled` list and `advance`'s
-  `evidence` are the supervisor's statements; the Configurator records them and cannot check them [now].
+- **What the Configurator takes on trust:** the supervisor's statements (§1.2, trust boundary) [now].
 - **Before a run** [now] these changes are accepted on an empty lock, and `run` then replaces the lock
   (`configurator.py:351`). [new] they are refused `not_configured` until `run` has been read.
 
@@ -216,22 +226,25 @@ Compile rules [now, `definitions.py:125-188`]:
   (`package-switch.md` C5).
 - **One switch per package at a time**, only at the `generation` the supervisor read [now, `configurator.py:261-264`].
 - **Admin keys are used once** [now, `admin.py:55`]. One order per commit [now, `admin.py:76-79`].
-- **Bounds.** [now] neither executor bounds what it keeps: the Admin User's `results` and `ends` grow with every input
-  (every supervisor command adds results under a fresh key,
+- **Lifetime and clean-up.** [now] neither executor bounds what it keeps: the Admin User's `results` and `ends` grow
+  with every input (every supervisor command adds results under a fresh key,
   `tools/packages/src/entelia_packages/engine.py:145-160`); the Configurator's `changes` grows with every lifecycle
-  request. **[new]** `forget` and `give_back` for the Admin User; the Configurator keeps the last 256 `changes` and states
-  its largest `plan` (the plan is read once, in one message, so it is bounded by the message limit).
+  request. **[new]** the Admin User drops results by `forget` and ends by `give_back` (the supervisor forgets each
+  result it has read); the Configurator keeps the last 256 `changes`, policy `log` entries at or below `complete` once
+  256 newer exist, and recorded answers until released; its `plan` and `steps` stay for `status` (bounded by the one
+  message that carried them). Never dropped: an outstanding call or order, a switch under way, a policy version not
+  yet `complete`.
 
 ## 6. Failure and recovery as the operator sees it
 
 | Answer | What to do |
 |---|---|
 | `run` → `ok {phase: done}` | the system is built; keep `ep` (Root's admin end) and `left` |
-| `run` → `ok {phase: failed, failed: id}` | read `status` for each step's `out`. Steps marked `done` happened. A step marked `uncertain` [new] may have happened: settle it with its service before acting. Build the rest by direct calls through the returned Root end; there is no second `run` |
+| `run` → `ok {phase: failed, failed: id}` | read `status` for each step's `out`. Steps marked `done` happened. A step marked `uncertain` [new] may have happened: settle it through the resolver handed back (or the step's end in `left`) before acting. Build the rest by direct calls through the returned Root end; there is no second `run` |
 | `refused(stale_generation)` | read `lock`, decide again with the new generation |
 | `refused(not_disabled)`, `not_acknowledged`, `no_evidence` | do the supervisor's step first (disable credentials, sync the Providers, read the Engine's list), then ask again |
 | `refused(in_plan)` | the system's own plan needs the package: withdraw or upgrade it, do not uninstall |
-| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key |
+| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key, unless the operation is `repeat_safe` and the call fenced (`tool.md` §6) |
 | no result yet | the call is outstanding; wait. A lost Worker never loses a result: the reply stays in the channel |
 
 ## 7. Endpoint rules
@@ -241,9 +254,14 @@ Compile rules [now, `definitions.py:125-188`]:
 - **Configurator:** takes Root's admin end with `run`; keeps every end an answer names under the step's id until a later
   step gives it; with `pair`, keeps both ends of a channel to itself (`<id>` and `<id>:peer`); returns everything with the
   run's answer, Root's end as `ep` and the rest in `left` [now, `configurator.py:372-383`, `configurator.py:445-459`].
-- Neither ever ends: both live with the system [now]. **Ending words** (README §6): neither accepts `stop`, `Stop`,
-  `close` or `dispose`; the Admin User answers every call `refused(unknown_op)`, and a `Stop` to the Configurator stays
-  unread (Open question 4).
+- **Ending.** [now] neither ever ends. [new] Both may live for the system's lifetime, and each has a normal ending
+  for a system that is taken down:
+  - **Configurator:** the `Stop` notice through the run end (the management right; from another end dropped, counted).
+    It then refuses lifecycle changes `ending`, waits until no run step is `sent` and no switch is between `fencing`
+    and `active` (an unfinished `prepared` switch is abandoned), gives back every end and terminates.
+  - **Admin User:** the operator's input `{op: "end", key}`: no new order is taken; once no call is outstanding, every
+    held end is given back and it terminates.
+  Ending words (README §6): only `Stop` (Configurator) and `end` (Admin User).
 
 ## 8. Use with no Agent
 
@@ -360,6 +378,7 @@ No Agent, Session or Model takes part.
 | Admin | `ends[*]` | until given with `give`, or [new] `give_back` | never otherwise |
 | Configurator | `ends["root"]` | during the run | back with the answer, as `ep` |
 | Configurator | `ends[<id>]`, `ends[<id>:peer]` | from the step's answer | to a later step's `give`, or back with the answer in `left` |
+| Configurator | `resolvers` [new] | from a Tool's `resolver` answer, or a step's composite answer | back with the run's answer, in `resolvers` |
 | Configurator | the run end | for its life | never |
 
 ## 5. Backend contract
@@ -418,7 +437,9 @@ recovered run
 | C3 | a step answered `uncertain` is `failed` (`configurator.py:375`) | status `uncertain`, and the step named in the run's `unknown` (README §5 shape) |
 | C4 | lifecycle changes accepted before `run`, then `run` replaces the lock (`configurator.py:351`) | `refused(not_configured)` before `run` |
 | C5 | `in_plan` matches a type as a substring of each step's JSON (`configurator.py:237`), so `std.ui` matches `std.uix` | match exact type names, as `definitions.types` walks them |
-| C6 | `changes` unbounded | the last 256 kept |
+| C6 | `changes` unbounded | the last 256 kept; `log` trimmed below `complete` |
+| C7 | an `uncertain` step hands nothing back | `resolvers` in the run's answer (§3.2) |
+| C8 | neither executor ends | Configurator `Stop` through the run end; Admin User `end` input |
 | D1 | nothing says a definition is applied once | stated (§1.2): no second run, no diff, no reconcile |
 
 ## 9. Tests that prove it
@@ -443,24 +464,15 @@ switch; in-plan uninstall refused); `tests/test_lock.py`, `tests/test_package_lo
   the step `uncertain` [new], and nothing is sent again.
 - C1: a change through a read end is `not_permitted`. C2: the same `prepare` key repeated gets the first answer.
   C4: `withdraw` before `run` is `not_configured`. C5: uninstalling a package whose type is a prefix of a planned type.
-  A1: `forget` and `give_back` shrink the state.
+  A1: `forget` and `give_back` shrink the state. C7: a plan step calling a `nonrepeatable` test Tool whose Worker is
+  lost: the run's answer carries a resolver for its `call_id`, and the operator settles it. C8: `Stop` waits for a
+  switch in `fencing`, then the Configurator terminates holding nothing.
 
 ---
 
 ## Open questions
 
-1. **Additions after the first system.** The operator holds Root's admin end after the run and could create a second
-   Configurator and run another plan. That second Configurator would have its own lock and namespace. Should a later plan
-   be allowed at all, and if so must it carry no `lock` or `namespace` (the first Configurator stays the system's only
-   lock)? This spec states only that a definition is never re-applied.
-2. **Trusting the supervisor.** `acknowledged`, `disabled` and `evidence` are taken as given (§3.4). The Configurator
-   could check `acknowledged` against Providers itself only if it held their admin ends, which it gives back by design
-   (`package-switch.md` C3 correction). Keep trust in the operator's tool, or move the relay into an executor?
-3. **An `uncertain` step.** With C3 the operator sees it, but the Configurator holds no resolver for it (a Registry, the
-   usual target, never answers `uncertain`; a plan may still call a Tool). Should the Configurator hand such a step's
-   resolver back in `left` when the Tool's answer names one (README §5, proposal (a))?
-4. **Ending.** Neither executor ever ends. Is that the intent for a system that is decommissioned, or should the Admin
-   User be able to stop the Configurator once the lock moves elsewhere?
+None left by the 26 December decisions. (Later plans, beyond the one plan per system, wait for a need.)
 
 ## Gaps found in the code
 
@@ -473,6 +485,5 @@ switch; in-plan uninstall refused); `tests/test_lock.py`, `tests/test_package_lo
 - `in_plan` is a substring test (C5).
 - The Configurator checks no end for lifecycle changes (C1).
 - The per-session `agents` Provider is outside the withdrawal policy, so `acknowledged` can report a withdrawal complete
-  while a session Provider still makes the type [now]. Proposed [new]: it is made by `prov` of `std.provider` from a
-  managed Provider and inherits the policy ([`provider.md`](provider.md) P7 and Open question 3;
-  [`session.md`](session.md) §1, §3.1).
+  while a session Provider still makes the type [now]. [new] it is made in the managed tree and its acknowledgement is
+  part of its parent's ([`provider.md`](provider.md) §5, P7; [`session.md`](session.md) §1, §3.1).
