@@ -43,9 +43,10 @@ def test_the_backend_converts_only():
         {"type": "tool_use", "id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}]})
     out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in harness.request(STATE).items()
                                                                   if k != "op"})
-    assert out == {"text": "", "calls": [{"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}],
-                   "stop": "tool"}
+    call = {"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}
+    assert out == {"text": "", "calls": [call], "stop": "tool", "usage": None, "model": None, "parts": [{"type": "call", **call}]}
     r = fake.requests[0]
+    assert "fallbacks" not in r  # the provider's fallback only where the executor's creator allowed it
     assert r["model"] == "claude-opus-5-5" and r["thinking"] == {"type": "adaptive"}
     assert r["system"] == harness.SYSTEM and r["tools"][0]["name"] == "workspace__read"
     assert r["messages"][0] == {"role": "user", "content": "summarize /notes.txt"}
@@ -65,3 +66,21 @@ def test_the_harness_reads_answers():
     assert harness.answer({"refused": "bad_request"}) == {"end": "the model failed: refused (bad_request)"}
     call = {"id": "x", "name": "ui__ask", "input": {}}
     assert harness.answer(ok(calls=[call], stop="tool")) == {"calls": [call], "text": ""}
+
+
+def test_the_backend_names_the_model_and_usage_and_asks_for_a_fallback_only_when_allowed():
+    """model.md §4.1, decision F2: ``model`` and ``usage`` in the answer; ``parts`` in the model's order."""
+    fake = Fake({"stop_reason": "end_turn", "model": "claude-fallback", "usage": {
+        "input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2},
+        "content": [{"type": "text", "text": "a"}, {"type": "tool_use", "id": "t1", "name": "x", "input": {}},
+                    {"type": "text", "text": "b"}]})
+    req = {"system": "", "messages": [{"role": "user", "parts": [{"type": "text", "text": "hi"}]},
+                                      {"role": "tool", "id": "t0", "content": "no", "error": True}],
+           "tools": [], "fallback": True}
+    out = ClaudeBackend({}, client=fake).infer("m", req)
+    assert out["model"] == "claude-fallback" and out["usage"] == {"input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 2}
+    assert [p["type"] for p in out["parts"]] == ["text", "call", "text"] and out["text"] == "ab" and out["stop"] == "tool"
+    r = fake.requests[0]
+    assert r["fallbacks"] == "default"
+    assert r["messages"][0] == {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    assert r["messages"][1]["content"][0]["is_error"] is True  # a tool result never joins a user's own text
