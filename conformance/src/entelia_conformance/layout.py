@@ -64,6 +64,12 @@ def auth(x: dict) -> dict:
                                  for b in x["bound"]]}
 
 
+def auth_grants(x: dict) -> dict:
+    """Format 5: an end's ``grants`` are shown by their resources (the scopes within them are the executor's own check)."""
+    return {**tool(x), "bound": [[b["end"], b["principal"], *([[g["resource"] for g in b["grants"]]] if b["grants"] is not None else [])]
+                                 for b in x["bound"]]}
+
+
 def workspace(x: dict) -> dict:
     return {**tool(x), "scopes": [[s["end"], s["prefix"], s["mode"]] for s in x["scopes"]]}
 
@@ -120,7 +126,7 @@ def agent(x: dict) -> dict:
 
 # By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
 FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {("std.registry", 3): registry, ("std.provider", 3): service, ("std.admin", 3): service, ("std.configurator", 4): service,
-         ("std.model", 3): tool, ("std.mcp", 4): tool, ("std.auth", 4): auth, ("std.workspace", 4): workspace,
+         ("std.model", 3): tool, ("std.mcp", 4): tool, ("std.auth", 4): auth, ("std.auth", 5): auth_grants, ("std.workspace", 4): workspace,
          ("std.sandbox", 4): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 

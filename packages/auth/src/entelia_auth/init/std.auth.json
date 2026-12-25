@@ -13,14 +13,34 @@
      "end": {
       "type": "endpoint"
      },
-     "principal": {
-      "type": "string"
-     },
-     "resources": {
+     "grants": {
       "anyOf": [
        {
         "items": {
-         "type": "string"
+         "additionalProperties": false,
+         "properties": {
+          "resource": {
+           "type": "string"
+          },
+          "scopes": {
+           "anyOf": [
+            {
+             "items": {
+              "type": "string"
+             },
+             "type": "array"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         },
+         "required": [
+          "resource",
+          "scopes"
+         ],
+         "type": "object"
         },
         "type": "array"
        },
@@ -28,27 +48,59 @@
         "type": "null"
        }
       ]
+     },
+     "made": {
+      "type": "integer"
+     },
+     "principal": {
+      "type": "string"
      }
     },
     "required": [
      "end",
      "principal",
-     "resources"
+     "grants",
+     "made"
     ],
     "type": "object"
    },
    "type": "array"
   },
+  "credential_ttl_s": {
+   "minimum": 1,
+   "type": "integer"
+  },
   "domain": {
    "type": "string"
+  },
+  "effect": {
+   "enum": [
+    "idempotent",
+    "nonrepeatable"
+   ]
+  },
+  "end_lookups": {
+   "minimum": 1,
+   "type": "integer"
+  },
+  "end_wait_s": {
+   "minimum": 0,
+   "type": "integer"
   }
  },
  "public": {},
  "state": {
   "admins": [],
   "bound": [],
+  "credential_ttl_s": 3600,
   "domain": "",
-  "format": 4
+  "effect": "idempotent",
+  "end_lookups": 5,
+  "end_wait_s": 30,
+  "ending_check": null,
+  "format": 5,
+  "pending": [],
+  "phase": "open"
  },
  "type": "std.auth"
 }
