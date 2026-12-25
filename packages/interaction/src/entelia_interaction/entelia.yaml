@@ -12,8 +12,14 @@ programs:
       kind: interaction
       operations:
         ask:
-          description: Ask the user a question and wait for the answer.
-          input_schema: {type: object, required: [question], properties: {question: {type: string}}}
+          description: Ask a person one question and wait for the answer; an approval binds to exactly the call it approves.
+          input_schema: {type: object, required: [question], properties: {question: {type: string}, kind: {type: string, enum: [question, approve, plan, authorize]}, about: {type: object}, responders: {type: [array, "null"], items: {type: string}}, observers: {type: [array, "null"], items: {type: string}}, conversation: {type: [string, "null"]}, choices: {type: array, items: {type: string}, minItems: 1, maxItems: 8}}}
+        notify:
+          description: Show a one-way notice that needs no answer.
+          input_schema: {type: object, required: [text], properties: {text: {type: string}, observers: {type: [array, "null"], items: {type: string}}, conversation: {type: [string, "null"]}}}
+        describe:
+          description: The service's own constants (kinds, the largest question, operation revisions).
+          input_schema: {type: object}
 provides: [interaction/v1]
 requires: []
 permissions: []  # requested, not granted
