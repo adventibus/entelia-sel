@@ -9,19 +9,120 @@
    ],
    "type": "string"
   },
+  "ends": {
+   "enum": [
+    "open",
+    "bound"
+   ],
+   "type": "string"
+  },
+  "fixed_tools": {
+   "anyOf": [
+    {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "type": "object"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "dedup_ttl_ms": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "effect_deadline_ms": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "repeat_safe_invoke": {
+     "type": "boolean"
+    },
+    "supersedable_invoke": {
+     "type": "boolean"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "manage": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "narrowed": {
+   "items": {
+    "additionalProperties": false,
+    "properties": {
+     "end": {
+      "type": "endpoint"
+     },
+     "tools": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "end"
+    ],
+    "type": "object"
+   },
+   "type": "array"
+  },
   "resource": {
    "type": "string"
   },
   "server": {
    "type": "string"
+  },
+  "timeout_s": {
+   "minimum": 1,
+   "type": "integer"
   }
  },
  "public": {},
  "state": {
   "effect": "nonrepeatable",
-  "format": 4,
+  "ends": "bound",
+  "fixed_tools": null,
+  "format": 5,
+  "limits": {},
+  "manage": null,
+  "narrowed": [],
   "resource": "mcp",
-  "server": ""
+  "server": "",
+  "timeout_s": 30
  },
  "type": "std.mcp"
 }
