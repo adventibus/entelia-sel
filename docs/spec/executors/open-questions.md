@@ -75,7 +75,7 @@ model do not change.
 - **Approved:** `superseded` and `inspected` under the conditions above; dropping an unauthorised `Stop`; passing a
   bound MCP end explicitly; the Agent's `relay` and `instruct` (relay through the parent must not become the required
   common path).
-- **Mismatches to fix:** agent.md II.3.5 Auth calls lack `scope`; agent.md/mcp.md ListingRule must pass `expect` to the
+- **Mismatches to fix** (section numbers as of `ef52bac`)**:** agent.md II.3.5 Auth calls lack `scope`; agent.md/mcp.md ListingRule must pass `expect` to the
   call; README/agent.md digest vs credential-reference exclusion (README now: only the reference is left out);
   workspace.md filesystem versions may recur; auth.md OAuth refresh and whole-principal revoke are not idempotent by
   assumption (a replayed revoke could kill a newer credential); agent.md II.3.9 waiting for no calls in flight before a
@@ -88,6 +88,31 @@ model do not change.
 - **Then tidy:** Part I a public contract usable alone; Part II state, handlers, transitions, invariants, recovery;
   shared rules once in README; remove repetition, never guarantees or failure conditions. Shortening is not the goal.
   After this, no further design expansion.
+
+## Owner direction of 27 December (implementation standard, on `dc36963`)
+
+- SEL standardizes interactions, not implementations; Part I is a protocol (OpenAPI-like), Part II is SEL's reference
+  implementation; protocol conformance tests and implementation tests are separate (README §0).
+- Every Part II is written in the order of README §8: contracts provided and required → message inventory → state
+  schema (every field and record) → complete handler table → each state function's ten items → backend interface →
+  lifetime → traces → gaps → tests. Execution rules in README §8a (handlers digest, state functions act; one state
+  function per activation, several commits allowed; nothing in Worker memory; every message kind has a policy, every
+  defer has a condition).
+- Agent: keep the seven control states; simplify `tend()` (helpers for pure work, sends and decisions in state
+  functions); bindings by id with `active_bindings` so old calls keep old bindings; source generations, not binding
+  revision, decide staleness; CLOSING table separating "turn ended" from "effects settled"; Skills discovery, loading
+  and invalidation as transitions over Workspace `list`/`search`/`read` (Workspace knows nothing of Skills); context
+  building a pure function with stated composition order and inspection of the real Model input; project instructions
+  never widen authority; Sandbox logical vs physical lifetime; subagents are Agents driven by `task`, `message`,
+  `steer`, `inspect`, `stop`, `close`; features enabled by setting + endpoint + state condition, plain Python; ToolEntry
+  stays name, description, endpoint, operation, input_schema, revision (+ approval and limited argument mapping); the
+  same Agent expresses Chat, Coding, MCP automation, multi-subagent and Edge configurations.
+- Model, MCP, Auth: reusing `ToolService` is allowed, but each spec states its own handlers and transitions.
+- Session/Agent: received ends are recorded by handlers; transfer and notices are done by state functions.
+- Code gap: `keyed.py`'s fallback defers known but unhandled messages with no condition; they can block closing.
+- Order of implementation: guidelines → Tool/effects → Model, Workspace, Auth, Interaction → Sandbox, MCP → Registry,
+  Provider, Session, Admin → Agent → outside-developer examples; each step done only when design, code and tests agree;
+  Agent is the reference case for judging every service contract from the start. No SDK change found necessary.
 
 **Further corrections required before the contracts are final:**
 1. Sandbox `poll` is not a plain read: the first poll of a finished background command writes back to the Workspace;
@@ -107,66 +132,237 @@ Internal design precise; outside interfaces small. Document length is not the st
 
 # Open questions still open
 
-Collected from the "Open questions" section of each specification after the 26 December decisions were applied,
-deduplicated and grouped. Each names the files that raise it. Nothing here is decided until the owner says so.
-`registry.md` and `admin.md` have none left.
+Collected from the "Open questions" and "Gaps found in the code" sections of all 13 specifications after the last fix
+rounds, deduplicated and grouped by topic, plus two questions raised in review reports. Each names the files that
+raise it and the interim design the specification states. Nothing here is decided until the owner says so. `tool.md`
+has no open question left.
 
-## A. Unknown effects
+## A. Ending and stopping
 
-1. **`inspected` only while fenced** (tool). Or also without a fence, for operations whose late landing is harmless?
-2. **`superseded` across ends** (tool, agent). `by` must be a call of the same end, so a holder of only a resolver
-   cannot supersede. Right, or may `by` name another end's call with the same request?
-3. **Workspace default class** (workspace, attachment). Chosen after the backends are verified and `nonrepeatable`
-   measured; should plain writes on a backend that accepts a key be `deduplicated`, with the `call_id` tag checked?
+1. **`Stop` to a Model or an MCP executor** (model, mcp). Part I: no ending word; README §6 makes `Stop` the generic
+   request to end, and a session's `U` waits for each child it stopped. Interim: read and ignored (M8, X10), so it no
+   longer blocks the channel but does not end the executor. Accept `Stop` from the creator?
+2. **A call sent to Auth after `Stop`** (auth). Interim: read and answered `refused(ending)` ([new] in Auth's Part I,
+   the name Workspace and the Configurator use); repeats and settlement still served until the give-back. Confirm the
+   name `ending`, and that settlement stays served until the give-back.
+3. **An `ask` read after `stop`** (interaction). Interim (Part I §8, §5.2 (d)): shown and withdrawn at once, asker gets
+   `uncertain`. Keep, or refuse it unshown, which needs a new Part I refusal (`withdrawn` means the asker withdrew)?
+4. **A helper that never answers `close`** (agent). Interim: the parent waits for ever (holding no Worker, shown in
+   `inspect`). Or give the helper's end back and end, reporting it in `leftovers`?
+5. **Changes while the Configurator ends** (admin). Interim (§8, B.4): after `Stop`, `advance` of a switch in
+   `fencing` or `activating` and `acknowledged` are still taken; every other change is `ending`. The contract, or
+   should `Stop` be refused until no switch is fenced?
+6. **Stopping an idle Configurator** (admin). Before `run` there is no run end, so no `Stop` is accepted. No interim:
+   stop through any end then, or never end before a run?
+7. **A failed session creation's end calls** (session). Interim: an `end` call answered `uncertain` or never answered
+   keeps the failed record (and the end) for ever, shown in the published record. Is that enough, or does such a
+   record count against a bound that refuses new sessions?
+8. **`ended` without a conversation** (session). `U` knows the conversation by the channel; `end` was already answered
+   `stopping`. No interim: a stopped target's `leftovers` in a later `end`'s `cleanup_required`, or only in the
+   published conversation record?
 
-## B. Approvals
+## B. Unsettled effects at the end of work
 
-1. **`"any"` in a plan `range`** (agent, interaction). Allowed for every field (shown), or refused for an operation
-   that is not `repeat_safe`?
-2. **A cut input** (interaction; the Agent never sends one, `agent.md` II.3.5). May the presenter fetch the whole
-   input, or is a cut input never approvable (approve a plan `range` instead)?
-3. **`expect` cost** (mcp, agent). One more `tools/list` per call: on every approved call, or only where the server is
-   known to change tools?
+1. **Unsettled calls at Auth's `Stop`** (auth). Interim: `stopping` gives every end back; `UNCERTAIN` calls stay in
+   the ledger for the operator and callers lose `reconcile` through Auth. Reconcile each by the store's `lookup` first
+   and report those still `unknown` (README §6)?
+2. **`close` with more unsettled entries than one answer holds** (workspace). README §5's `more: true` leaves the rest
+   with the answerer, but the Workspace then ends. No interim: refuse `close` (`unresolved_effects`) until the rest
+   fits, or several `close` answers before ending?
+3. **The `once` task's answer** (agent). Interim: only when every effect is settled or handed over (as [now]). Or the
+   text at the turn's end and the resolvers later by `unresolved`?
+4. **The heir goes away before taking the rest** (agent). Interim: after `more: true` the Agent waits in `CLOSING`;
+   if the heir's channel closes first, every resolver end still held goes back to its Tool (ledgers keep the entries)
+   and the Agent ends. Or should the rest go elsewhere (the owner end, an `ended` notice)?
+5. **`close` or `Stop` while a `task` runs** (agent). Interim: resolvers go with the `task`'s answer; the `close`
+   answer and `ended` name the same `unknown` without resolvers, `heir` is the `task`'s end. Or should the `close`
+   (the owner) get them?
+6. **The Workspace end sent with a refused `bind`** (sandbox; refused before any `attach`: `not_bindable`,
+   `not_permitted`, `standalone`, §4.2). Interim: given back over itself (the caller's end) at once, as for
+   `not_attachable`, so no end is left in no field. Confirm, or choose another disposal.
 
-## C. Authority, delegation and isolation
+## C. Bounds and sizes
 
-1. **MCP `open` or `bound` by default** (mcp, agent, registry). A `bound` server is never found by name; is `open`
-   (with `same` under its strict condition) acceptable for servers that reach nothing?
-2. **How an `admin` end reaches a session's Agent** (agent, session). Handed to the Admin User at the session's
-   creation, or system instructions of session Agents change only through the target's `init`?
-3. **Who may `bind` a Sandbox** (sandbox). Only through the management end (this design), or only an already-bound
-   creation (`ws` in the initial state), as Formal's transfer after handover suggests?
-4. **Scoped credentials beyond S3** (attachment). Is `enforced: holder` acceptable on a filesystem in production, or
-   must the holder's storage access run in an isolated helper that sees only the prefix?
-5. **A credential in a commit** (attachment). A short-lived credential in the committed attachment answer, or fetched
-   out of band by the holder's Worker with a committed reference?
-6. **Auth scopes per store** (auth). Should `describe` list per resource which scopes the store can enforce?
-7. **Revoking the outside grant** (auth). Should `revoke` by principal also revoke OAuth tokens at the authorization
-   server where it can?
-8. **Per-end Model budgets** (model). Bound to an end, like a Workspace scope, or a Provider policy only?
+1. **An Admin input with no room** (admin). Interim (A.3, A.4): at most 256 keys held; an order beyond is not taken,
+   nothing recorded, counted in `refused`; `forget` and `end` always taken. Is the count enough, or record a refusal
+   (a new name, `no_room`)?
+2. **`status` and `lock` sizes** (admin). Neither is bounded or paged (README §7). No interim: page them, cut them with
+   a stated mark, or state a maximum plan and lock size?
 
-## D. Discovery
+## D. Authority, discovery and committed state
 
-1. **A target's optional operations** (session). Declared in its package manifest (`session-target/v1` operations),
-   so a client can hide what will be refused?
+1. **`describe` through a plain end of a `bound` MCP executor** (mcp). Interim: `unbound` (X1), following Part I.
+   Should `describe` answer through it, so a holder from a Registry learns the executor is `bound`?
+2. **A type judged by the Worker's package set** (registry II.7, provider II.6). Interim: the serving Worker's
+   packages decide "type known here", so two Workers may judge differently. Take it from committed state (for example
+   the Configurator's lock), or accept the package set as a trust boundary?
+3. **A Provider below that refuses a change** (provider, P9). Interim: recorded in `refused_by`, not resent until the
+   next applied change, the admin's answer waits (a lagging `subs` version in `policy`), `passing` bounded at 32; a
+   `Stop` also waits. Or answer the admin naming the refusing Provider (a new refusal or field), and may `Stop` end a
+   Provider whose changes are refused below?
+4. **Whether a credential reference must name its holder** (attachment §4.2). Interim: the issuer mints it alone,
+   sealed with its key; the credential service redeems it for any Worker identity the deployment admits as a holder's
+   host, for exactly its scope and until `expires`.
 
-## E. Ending and lifetime
+## E. Agent configuration, behaviour and names
 
-1. **Auth admin hand-over** (auth). When the Session Provider is replaced: a `grantAdmin`-like hand-over, or a new
-   Auth?
-2. **Withdrawn questions over a long life** (interaction). An Interaction per conversation, or a principal's
-   "withdrawn" answer submitted for each?
-3. **A retired session id** (session). Does the Engine refuse a second `session.<id>` alias, or does `SP` need another
-   guard than keeping every id?
-4. **A lost standalone runtime** (sandbox). Refuse the command (this design), or run it on a new empty runtime and
-   report `found: recreated, files: lost`?
+1. **Disabling one Skill** (agent). Interim: Skills excluded only by the `skills` feature. A per-Skill list in the
+   settings (a new `configure` field)?
+2. **When the logical Sandbox is made** (agent). Interim: when `sandbox` is first effective, so its tools can be
+   shown; the runtime still starts at the first command. Or only at the Model's first command call?
+3. **When a plan approval is asked** (agent). Interim: never; `ask {kind: plan}` is not sent, so a request too large
+   for one question is `refused(not_approved: too_long)`. Which trigger (the Model through a tool, the owner, size)?
+4. **Names to confirm** (agent): `inspect` part `input` and its fields, `skills` and `helpers` in `inspect`, the Model
+   tools `agent__task`, `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`, `agent__stop`,
+   `agent__close`, and the limits `Skills listed`, `Skills loaded` and `ends to the Agent`.
 
-## F. Backends and limits
+## F. Part I field shapes
 
-1. **Policy check at setup** (sandbox). A Worker that cannot enforce the committed policy answers nothing
-   (`NotHere`); is that the intended "refused at setup"?
-2. **Runtimes per user** (provider, sandbox). Counted by the backend (recommended) or by the Provider as an optional
-   `limit` in a policy?
-3. **`move` on S3** (workspace). Offer a non-atomic copy then delete with a stated partial result?
-4. **A shorter wait per Model request** (model). May a caller ask for less than `retry_s`, putting the wait in the
-   call's identity?
+1. **`uploads` of a scope nobody holds any more** (workspace). Staging directories are named by a hash of the prefix
+   (`ws/parts.py:68-69`). Interim: `prefix: null` for such an upload. Allow `null` in Part I, or stage under a
+   readable name?
+
+## Code gaps found by the rewrite
+
+Shared:
+- `std/keyed.py:187-191`: every well-formed message without a handler (`Stop`, `withdraw`, `env`, `member`, …) is deferred with no condition and blocks closing its channel (`:272-273`); raised in every spec on `Service` (admin, agent, auth, interaction, mcp, model, provider, registry, sandbox, session, tool, workspace); each adds a consuming row.
+
+Admin and Configurator:
+- `tools/packages/src/entelia_packages/engine.py:145-160`: Admin `results` and `ends` unbounded; every supervisor command adds a fresh key.
+- `admin.py:59-62`: a malformed order with a valid key leaves no result; the tool waits until its timeout.
+- `admin.py:73`: the Admin User has no control field, so no state in which it can end.
+- `admin.py:49-62`: Admin inputs taken with no room check; a flood can push the state past `bounds.service`.
+- `configurator.py:327-339`: every Configurator operation through any end; no end checked for changes.
+- `configurator.py` (no keyed record): a repeated change is decided again (`stale_generation`, `not_locked`).
+- `configurator.py:375`: an `uncertain` step is `failed`, like a refused one; it hands nothing back.
+- `configurator.py:351`: changes before `run` are overwritten when `run` replaces the lock.
+- `configurator.py:237`: `in_plan` is a substring test (`std.ui` matches `std.uix`).
+- `configurator.py` (`changes`, `policy.log`): unbounded.
+- `configurator.py:341-347`: a refused `run` keeps Root's admin end, named in no field.
+- `configurator.py:453-456`: `answer_run` keeps `ends` for ever when the run's caller is gone.
+- `configurator.py:331-339`: `status` and `lock` answers recorded unbounded.
+
+Agent:
+- `agent.py:98`: any end that can send may `message`, `stop` or `close` the Agent; no `Stop` handler (`:98-112`).
+- `agent.py:214`: the tool table is rebuilt when the Model's answer is read; a schema changed during inference applies silently.
+- `harness.py:63`, `tools.py:241`: approval matched by tool name from free text; the approved input not checked again.
+- `tools.py:96`, `:98`, `harness.py:179`: MCP and Interaction have code paths of their own.
+- `context.py:59`: archive and working files share one binding.
+- `harness.py:199`: helpers receive every MCP service as a plain duplicate.
+- `discovery.py:134`: discovery answers carry no generation; an older listing overwrites a newer one.
+- `effects.py:133-137`: the unknown-effect field is `uncertain` with a count in `more`.
+- `discovery.py:57-63`: an unexpected `env` is deferred with no condition.
+- `std/keyed.py:161`: a repeat after its answer is served again; a repeated `task` runs twice.
+- `context.py:70-75`: an archive write that landed but was answered `uncertain` is refused `exists` on resend; compaction stops for good.
+- `tools.py:302-304`: a refused cancel of a started command is dropped with no leftover.
+- `agent.py:346`, `children.py:38`: `CLOSING` waits for every child with nothing reported.
+- `discovery.py:145-162`: a Skill's index entry is never invalidated; a loaded body has no version.
+- `agent.py:220-232`: `tend` sends from helpers in every phase, outside the state functions.
+
+Attachment:
+- `sb/attachment.py:1-62`, `:184-205`, `:280-290`: the holder duplicates the issuer's configuration, identity entry, lock and private-folder rule.
+- `sb/attachment.py:108-119`: `FsScope.write` and `FsScope.delete` are unconditional and take no lock.
+- `sb/attachment.py:376-378`: one-shot `materialize` filters `.entelia` differently from the manifest path.
+- `sb/attachment.py:54`, `:305-315`: storage identity checked once per process; a swapped storage is not noticed.
+
+Auth:
+- `auth/__init__.py:42`, `:78-80`: an admin end given back is never closed (`keyed.py:277-279`).
+- `auth/__init__.py:72-73`, `:84-85`: misleading refusals for a bad `principal` or `resource`; an empty `principal` accepted.
+- `auth/__init__.py` (bound ends): limited only by state bytes; a holder deriving in a loop makes every caller wait (`full`).
+- `credentials.py:106-118`: `LocalVault` never deletes expired grants.
+- `credentials.py` (grants): not written under a `call_id`; an `uncertain` call cannot be settled by evidence.
+- `credentials.py:115-117`: an OAuth reference resolves to the principal's one token whatever scope was consented.
+- `mcp-oauth.md` §2: disagrees with the code (pending authorizations, `authorization_required`).
+- `credentials.py:103`: reference lifetime from the Worker's configuration; two Workers may differ.
+
+Interaction:
+- `std/record.py:106`, `ui/__init__.py:126`: a repeated pending `ask` is answered `uncertain`, then the real answer comes as a second reply.
+- `ui/__init__.py:90`: a response's answer not size-checked and kept twice.
+- `ui/__init__.py:112-113`: a `stop` from a non-parent end deferred for ever.
+- `harness.py:130`: decisions read from free text by the Agent.
+- `tools.py:160-165`, `:242-244`: approval not bound to endpoint, revision or scope; a plan approval holds by tool name for the turn.
+- `ui/__init__.py:93`: `not_admitted {why: "withdrawn"}` cannot occur.
+- `ui/__init__.py:136-141`, `:167-178`: an `ask` read while stopping is shown and withdrawn in the same activation (current design; A.3).
+- `ui/__init__.py:73-94`: several `respond`s on one ι make one notice each, unbounded.
+
+MCP:
+- `mcp/__init__.py:131`: `tools/list` pagination ignored; tools after the first page missing.
+- `mcp/__init__.py:153-155`: non-text parts become `null`; `structuredContent` hidden when text exists.
+- `client.py:91-92`: a stdio command that cannot start answers `uncertain` or `program_error` though nothing was sent.
+- `http.py:85-86`, `mcp/__init__.py:151-152`: a connect error before sending is `refused(tool_error)`, like a tool failure.
+- `mcp/__init__.py:146-148`: `invoke` does not check `operation` and `input` types.
+- `mcp/__init__.py:118-119`: a same-key call with another principal's reference taken as the same call.
+- `backend.py:10-12`: the credentials comment does not match the code.
+
+Model:
+- `model.md` §II.3: the retry bound has no committed start time, so each Worker restarts it (fix: `Retry.since`).
+- `protocol.py:30-39`: `request_error` ignores fields beyond `text`; a `tool` message's `content` unchecked.
+- `model/__init__.py:110-112`: the request schema is checked after the intent; an invalid request is reserved in the ledger.
+- `claude.py:80-87`, `chat_completions.py:169-170`: an unreadable answer after 200 is `refused` for every class.
+- `targets.py:32-35`: 429 retried for ever.
+- `claude.py:96-97`: the anthropic driver may be answered by a fallback model silently.
+- `claude.py:70-71`: `temperature` on an anthropic target can never answer `ok`; not refused at creation.
+- `chat_completions.py:141-142`: streamed `openai-compatible` inferences do not ask for usage.
+
+Provider:
+- `session/provider.py:228`: the session's own `agents` Provider is outside the withdrawal policy (P7).
+- `provider.py:185-186`: a `Stop` from a non-parent end deferred with no condition.
+- `provider.py:80`: `changes` grows for the Provider's life.
+- `provider.py:171-175`, `:259-262`: a Provider below that refuses a change is asked again at once, for ever.
+- `provider.py:241-250`: each child's spawn end held, named in no field, unbounded by any stated limit.
+- `provider.py` (`made`): counts children; read only by tests.
+- `provider.py` (II.6): `prov` judged by the Worker's package set (D.2).
+
+Registry:
+- `registry.py:302-307`: `programs.md` §2.3 says `register` takes `mode?`; the code does not.
+- `registry.py:252`: `list` cuts a large listing into text that cannot be continued.
+- `registry.py:175-176`: a `Stop` from a non-admin end deferred with no condition.
+- `registry.py:192-193`: an `offer` from a non-migration end deferred with no condition.
+- `registry.py:315`: `retired` ends never released while the Registry lives.
+- `registry.py:179-186`: `member` taken from any end; `migrateOut` could transfer an entered end.
+- `registry.py` (II.7): `create` judged by the Worker's package set (D.2).
+
+Sandbox:
+- `sb/__init__.py:261-267`, `:248-249`: `poll`, `cancel`, `dispose`, `status` check no caller.
+- `sb/runtimes.py:414`, `sb/__init__.py:143-150`: a timed-out container CLI is `ok` exit -1, then write-back while the command may run.
+- `sb/runtimes.py:85-86`: a command that could not start is `ok` exit -1.
+- `sb/__init__.py:192`: `unreachable` needs the runtime disposed; an undisposed Sandbox never ends.
+- `sb/__init__.py:227-228`: a refused `bind` keeps the transferred Workspace end; the Sandbox can never end (B.6).
+- `sb/__init__.py:142-147`: `cancel` (and `poll` in `r`) asks for an attachment first; a silent Workspace blocks cancel.
+- `sb/__init__.py` (`attaching`): a job whose `attach` is never answered (Workspace channel closed) waits for ever.
+- `sandbox-runtime-lifecycle.md` §5.2: the runtime root is the Worker's local disk; another host cannot see started runs.
+- `sb/attachment.py:234-240`: `write_back` on S3 reads each whole object though the ETag is known.
+- `sb/runtimes.py` (`process` driver): runs as the Worker's user with the whole host filesystem; `r` not enforced.
+
+Session:
+- `session/provider.py:165-171`: a failed session's ends and a late answer's end stay owned and unnamed; a provisioned Sandbox never disposed.
+- `session/provider.py:149-152`: `SP` keeps every session record.
+- `user.py:819-823`: a running `task` cannot be stopped, steered or inspected.
+- `user.py:496-497`, `:623`: `close` answered by anything marks `closed`; a target that stays blocks `end`; no `Stop` sent.
+- `user.py:512-513`: `refused("result_too_large")` after a dispatch says nothing changed.
+- `lanes.py:61`, `user.py:227`, `:419`, `:722`: handlers depend on the Worker's `session_limits` and policy.
+- `user.py:497`, `:401`: `U` keeps every closed conversation; a delegation cannot be revoked.
+- `lanes.py:29`, `client.py:22`: `CONTROL` defined twice.
+- `user.py:463-468`: a returned `Respond` may stay unread while ι is given back; the prompt is never withdrawn (to verify).
+- `user.py:612`: `end` calls the state function `serve` as a helper.
+
+Tool:
+- `effects.py:693-699`: `record_resolution` trusts the caller's `basis` and disposition.
+- `effects.py:718-723`: `check` allows `not_happened` on a passed deadline or a gone process alone.
+- `effects.py:691-692`, `:716-717`: `check_effect` does not validate `disposition`.
+- `tool.py:202`: the 64 bound checked only in `serve_once`.
+- `tool.py:358`: `idempotent` answers `refused(program_error)` after attempts that may have landed.
+- `record.py:107`, `bounds.py:151-173`: a repeat on an `INTENT` entry and a cut `uncertain` answer lose the `call_id`.
+- (no file): no standard executor implements `reconcile`.
+
+Workspace:
+- `ws/__init__.py:105-106`: `refused(unavailable)` after a write or delete that may have landed.
+- `std/tool.py:337-358`: other change exceptions retried, then `refused(program_error)` though an attempt may have landed.
+- `ws/s3.py:193-201`: S3 `delete` is `stat` then `delete_object`; a file replaced in between is deleted.
+- `ws/s3.py:82`: the S3 client retries a timed-out PUT up to 3 times.
+- `ws/s3.py:109-121`: S3 `read` size from a `stat`, bytes from a later GET.
+- (package description, no line): omits `narrow`, `derive`, `attach` and the parts operations.
+- `ws/__init__.py:65-67`: no invariant forbids two `scopes` entries for one end; the first wins.
+- `ws/__init__.py:41`: class `idempotent` though paths are shared; a repeated plain write can overwrite a later one.
+- `ws/storage.py:93-95`: the filesystem version can recur.
+- `ws/parts.py:236-262`: abandoned uploads removed by a daemon thread outside any activation.

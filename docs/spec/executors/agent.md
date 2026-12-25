@@ -4,16 +4,19 @@
 (Part C, sections 5.5, 6, 7, 10, 12). **[now]** is the code at `entelia-sel` `2534320` (`packages/agent/src/entelia_agent`,
 cited as `agent.py:N`, `tools.py:N` and so on). **[new]** is proposed. `docs/spec/agent.md` describes today's Agent and
 stays as the record of what was built. This file says what the Agent becomes and how a caller uses it. Formal and the
-Engine are not changed. Revised 26 and 27 December with the owner's decisions (`open-questions.md`, top).
+Engine are not changed. Revised 26 and 27 December with the owner's decisions, and rewritten to the implementation
+standard of README §8 and §8a (`open-questions.md`, "Owner direction of 27 December").
 
 ---
 
 # Part I: public contract
 
-## I.1 Purpose and boundary
+Part I is enough to use the Agent, or to write a compatible one. It names no internal state, commit or transition.
+
+## I.1 Purpose
 
 - **What it is.** `std.agent` holds one conversation. It asks a Model what to do, calls the tools it was given, and
-  answers each request with a final text. It is an ordinary executor: state, handlers, transitions.
+  answers each request with a final text. It is an ordinary executor.
 - **What it needs.** One Model end. Everything else is optional: files, tools, Skills, a Sandbox, helpers, user
   approval, credentials, discovery, an archive.
 - **What it does not do.**
@@ -25,23 +28,136 @@ Engine are not changed. Revised 26 and 27 December with the owner's decisions (`
   - It does not settle an unknown outside effect by guessing, and never sends a call again by itself. It names the
     effect in its answer and hands over the right to settle it.
   - It is not a workflow runtime. A fixed sequence of steps is a plain executor, not an Agent; a complex tool is its own
-    executor, offered like any other.
+    executor, offered like any other. A tool entry is data, never an execution language.
 
-## I.2 Ends and authority
+### I.1.1 Features
+
+Each feature is a switch, separate from who supplies it. **A feature acts only while it is on and the binding it needs
+is bound**; `inspect` shows both (`features: {name: {on, effective}}`).
+
+| Feature | Needs binding | What it adds |
+|---|---|---|
+| `workspace` | `workspace` | Working directory; file tools from the Workspace's published offer (I.4.5) |
+| `instructions` | `workspace` for project files | Project instructions (such as `AGENTS.md`) in the Model's input |
+| `skills` | `workspace` | The Skill list; bodies loaded when the Model asks (I.1.2) |
+| `tools` | offers, `registry` | Offered tools and Registry candidates |
+| `listings` | `listing:<name>` | Tools read from listing sources through their listing rule (C.7 calls this "MCP") |
+| `sandbox` | `sandbox`, or a `provider` that makes one | Commands, through the Sandbox's published offer (I.8.4) |
+| `helpers` | a `provider` that makes Agents | Helper Agents the Model drives (I.1.4) |
+| `relay` | `helpers` and `interaction` | Helpers may ask the user through the parent (I.3.3); off by default |
+| `archive` | `archive` | The full transcript kept outside the Agent |
+| `compaction` | `model` | Old conversation replaced by a summary |
+
+Only the Model is required. Each feature may be turned on or off while the Agent runs (I.7). What may differ by binding
+(the Model's limits, the tools a listing gives, whether the Workspace reports versions) is read, never assumed.
+
+### I.1.2 Skills [new]
+
+- **A Skill is a folder with a `SKILL.md`** whose front matter gives `name` and `description`; the rest of the file is
+  its body. Skills are found below the locations named by the creation parameter `skills` (paths in the working
+  Workspace), through the Workspace's ordinary `list`, `glob`, `search` and `read`. The Workspace knows nothing of
+  Skills.
+- **The Skill list** (name, description) is part of the Model's input; a body enters it only when the Model loads it
+  with the Agent's own tool `skill__load {name}`. A loaded body stays in the input for the rest of the conversation
+  (never compacted) until it changes or is dropped.
+- **A Skill that changed is read again** before it is used: after a call that may have changed files under its
+  location, after `refresh`, or when a read shows another version. A Workspace switch drops every Skill and finds them
+  again in the new Workspace. With the `skills` feature off, no Skill is listed or loaded.
+- `inspect` lists every Skill with `{name, state: "listed" | "loaded" | "stale", version}`.
+
+### I.1.3 What the Model sees [new]
+
+The Model's input is built from the Agent's state alone, in this order:
+
+1. system instructions (the creation's, or `instruct`'s) and the Agent's fixed developer text;
+2. user instructions (`configure`);
+3. project instructions (files such as `AGENTS.md` in the working directory, when `instructions` is on);
+4. the Skill list;
+5. loaded Skill bodies;
+6. the conversation: the summary of compacted history, then the recent events;
+7. the current request and any `steer` guidance;
+8. tool definitions, and the results of the current round.
+
+Items 1, 2, 7 and 8 are never cut; if they do not fit the Model's limit, the turn ends `limit`. Items 3 to 5 are cut
+whole, last first, and the cut is named in the input and in `inspect`. Item 6 is compacted (I.9). **`inspect {parts:
+["input"]}` shows the input the Model really received** for the latest inference (I.4.1, `inspect`).
+
+**Project files and Skills never widen authority.** Their text is shown to the Model and nothing else: they cannot add
+or show a tool, change `approval`, a feature, a limit, a binding, a delegation or a right, and a Skill that names
+commands or scripts gets them run only through tools the Agent already shows, under the same approvals.
+
+### I.1.4 Helpers [new as a contract]
+
+A helper is another `std.agent` with this same contract, made through the `provider` binding for Agents. The Model
+drives it with the Agent's own tools, each mapped to one operation of the helper's Part I:
+
+| Model tool | Helper operation |
+|---|---|
+| `agent__task {text, input?, allow?, prefix?, write?}` | a new one-shot helper; its `task`; the result is its `TurnResult` |
+| `agent__start {prefix?, write?, allow?}` | a new long-lived helper; result `{helper}` |
+| `agent__message {helper, text, input?}` | `message`; the result is its `TurnResult` |
+| `agent__steer {helper, text, apply?}`, `agent__inspect {helper}`, `agent__stop {helper}`, `agent__close {helper}` | `steer`, `inspect`, `stop`, `close` |
+
+Several helpers may work in parallel (limit `helpers`), and a long-lived one stays across turns until closed. The
+parent keeps, per helper, only its end, the request it waits on, its last progress and result, and the ends still to
+give back. Unknown effects a helper reports become the parent's, with their resolvers (README §5).
+
+## I.2 Endpoint
 
 ### I.2.1 Ends to the Agent
 
 | End | How one gets it | What it carries |
 |---|---|---|
-| **Owner end** | Kept by whoever created the Agent (a User Session, a parent Agent, a Provider's requester) | Every operation |
-| **Narrowed end** [new] | `narrow {rights}` through an end that holds those rights; the new end comes in the `ok` | Only the operations named in `rights` |
-| **Heir end** | The end that received the Agent's last answer | `unresolved`, in addition to its own rights |
+| **Owner end** | Kept by whoever created the Agent (a User Session, a parent Agent, a Provider's requester) | Every use right (I.3) |
+| **Narrowed end** [new] | `narrow {rights}` through an end that holds those rights; the new end comes in the `ok` | Only the rights named |
+| **Admin end** [new] | With `admin: "separate"`, transferred to the creator in an `admin_end {end}` notice at creation | Only `admin` |
+| **Relay end** [new] | Made by a parent for its own helper, with `relay` on | Only `relay` |
+| **Heir end** | The end that received the Agent's last answer or `ended` notice | `unresolved`, in addition to its own rights |
 
-- **Authority comes from the end, not from the request.** The Agent keeps a table from end to rights in its state.
-- **A plain duplicate carries nothing** [new]. A duplicate made outside the Agent is not in the table: every request on it
-  is `refused(unbound)`. [now] every end that can send is served (`agent.py:98`).
-- **A narrowed end lacking a right** gets `refused(not_permitted)` for that operation (README §6).
-- **`narrow` never widens.** The rights asked must be a subset of the asking end's rights.
+- **A plain duplicate carries nothing** [new]. A duplicate made outside the Agent is not one the Agent made: every
+  request on it is `refused(unbound)`. [now] every end that can send is served (`agent.py:98`).
+- An end is given back by its holder as README §6 says; the Agent closes the channel.
+
+### I.2.2 Ends the Agent uses (bindings)
+
+A binding is an end the Agent holds for one role. Only the Model is required.
+
+| Binding | What it is for | Without it |
+|---|---|---|
+| `model` (**required**) | Inference, summaries, `describe` for limits (in the Model's own units, tokens) | Every `task` and `message` is `refused(init_failed: no model)` |
+| `workspace` | File tools (the Workspace's published offer), project instructions, Skills, the working directory | No file tools; only offered tools |
+| `archive` | The full transcript, written before compaction drops text | Compaction loses the original text (chosen knowingly; `inspect` says so) |
+| `registry` | Looking up services and reading their descriptions as tool candidates | Only bindings and offers given directly |
+| `interaction` | Asking the user: approvals, consent, the Model's questions | A call that needs approval is `refused(not_approved: no one to ask)` |
+| `auth` | Credential references for tools whose contract asks one (and the user's consent where Auth answers `ok {authorize}`); a derived end for a helper | Such a tool is `refused(no_credential)` |
+| `provider:<name>` | Making a Sandbox, a helper Agent or a Model | No Sandbox of its own, no helpers |
+| `sandbox` | Commands, through the Sandbox's own contract and published offer | No commands |
+| `listing:<name>` | A tool listing source (an MCP server is one), with the listing rule it publishes or one the binder gives (I.4.4) | Its tools are absent |
+| `offer:<id>` | The end of one `offer_tool` | That offer's tools are absent |
+
+- **Workspace and archive are separate bindings** [new]. Switching the working Workspace never moves the archive. [now]
+  both use `tools["workspace"]` (`context.py:59`, `agent.py:243`).
+- **Each binding is optional except `model`.** [now] a Workspace is required (`agent.py:243`, `docs/spec/agent.md` §4).
+- **`model` comes at creation, or by a named `lookup` through the `registry` binding** before the first turn (as a
+  session target, I.4.7) [now: `model_source`, `discovery.py:36`, `:89`].
+- **Every bound end is a new binding.** A role that gets another end has a new binding number; calls already sent stay
+  with the end they went to (I.7).
+
+### I.2.3 Ends received, given back and passed on
+
+- **Received:** with `task`, `configure` or `offer_tool`, transferred with the request; or in `lookup`, `prov`,
+  `narrow`, `derive` and `resolver` answers the Agent asked for.
+- **Given back.** Each binding's end goes back to its service when the binding is released and no call uses it. A
+  refused `task`, `configure` or `offer_tool` gives every end it carried back to the sender with the refusal. At its
+  end the Agent owns nothing.
+- **Passed on.** Only resolvers, with its answers; and to a helper, only what each binding's `delegation` allows
+  (I.3.3).
+
+## I.3 Authority
+
+### I.3.1 Rights
+
+Authority comes from the end a request arrived through, never from the request.
 
 | Right | Operations |
 |---|---|
@@ -52,52 +168,75 @@ Engine are not changed. Revised 26 and 27 December with the owner's decisions (`
 | `settle` | `resolve` |
 | `manage` | `close`, `narrow`; the `Stop` notice |
 | `admin` | `instruct` (system instructions) |
-| `relay` | `ask` (a helper's question to its parent, I.7) |
+| `relay` | `ask` (a helper's question to its parent, I.3.3) |
 
-The owner end holds the first six. `admin` comes from the creation parameter `admin` [new]:
-- `false` (the default): no end holds it; the system instructions are those of creation.
-- `true`: the owner end also holds it, for a creator that is itself the administrator (a plain executor, I.8).
-- `"separate"`: the owner end does **not** hold it. In its first commit the Agent makes one new end with only
-  `admin` and transfers it to its creator in an `admin_end {end}` notice on the creation channel. The creator passes
-  it on unused to whoever manages the Agent's system instructions. A User Session creates its Agents this way and
-  hands the end to the managing party (`session.md` §3.4, "Administration"); the managing party calls `instruct`
-  through it. User session rights and system administration are never held by one end.
+- The owner end holds the first six. `admin` comes from the creation parameter `admin` [new]:
+  - `false` (the default): no end holds it; the system instructions are those of creation.
+  - `true`: the owner end also holds it, for a creator that is itself the administrator (a plain executor, I.10).
+  - `"separate"`: the owner end does **not** hold it. At creation the Agent makes one end with only `admin` and
+    transfers it to its creator in an `admin_end {end}` notice. The creator passes it on unused to whoever manages the
+    system instructions. A User Session creates its Agents this way (`session.md` §4.4, "Administration"). User session
+    rights and system administration are never held by one end.
+- An end not made by the Agent gets `refused(unbound)`; an end lacking the operation's right gets
+  `refused(not_permitted)` (README §6).
+- **`narrow` never widens:** the rights asked must be a subset of the asking end's. The `admin` end cannot `narrow`
+  (it lacks `manage`). `relay` is held only by an end a parent makes for its own helper.
 
-The `admin` end cannot `narrow` (it lacks `manage`), and a plain duplicate of it carries nothing. `relay` is held
-only by the end a parent makes for its own helper, and only when the parent gives its helpers one (I.7).
+### I.3.2 Who may register tools
 
-### I.2.2 Ends the Agent uses (bindings)
+- An end with `offer` may offer, and may change or withdraw only offers with its own `source` made through that same
+  end.
+- The Agent itself registers entries from a listing source, a published offer or a Registry description that its owner
+  bound.
+- **The Model never can.** A tool name the Model writes grants nothing. A name already held by another source is
+  `refused(name_taken)`; nothing is shadowed silently.
+- Project files and Skills register nothing (I.1.3).
 
-A binding is an end the Agent holds for one role. Only the Model is required.
+### I.3.3 Delegation to helpers
 
-| Binding | What it is for | Without it |
-|---|---|---|
-| `model` (**required**) | Inference, summaries, `describe` for limits (in the Model's own units, tokens) | The Agent refuses every `task` and `message`: `init_failed: no model` |
-| `workspace` | File tools (the Workspace's published offer, I.3 "Standard bindings"), project instructions, Skills, the working directory | No file tools; only offered tools |
-| `archive` | The full transcript, written before compaction drops text | Compaction loses the original text (chosen knowingly; `inspect` says so) |
-| `registry` | Looking up services and reading their descriptions as tool candidates | Only bindings and offers given directly |
-| `interaction` | Asking the user: approvals, consent, the Model's questions | A call that needs approval is `refused(not_approved: no one to ask)` |
-| `auth` | Credential references for tools whose contract asks one (and the user's consent where Auth answers `ok {authorize}`); a derived end for a helper | Such a tool is `refused(no_credential)` |
-| `provider:<name>` | Making a Sandbox, a helper Agent or a Model | No Sandbox of its own, no helpers |
-| `sandbox` | Commands, through the Sandbox's own contract and published offer | No commands |
-| `listing:<name>` | A tool listing source (an MCP server is one), with the listing rule it publishes or one the binder gives (I.3, "Listings") | Its tools are absent |
-| `offer:<id>` | The end of one `offer_tool` | That offer's tools are absent |
+To a helper, the Agent passes only what each binding's `delegation` allows:
 
-- **Workspace and archive are separate bindings** [new]. Switching the working Workspace never moves the archive. [now]
-  both use `tools["workspace"]` (`context.py:59`, `agent.py:243`).
-- **Each binding is optional except `model`.** [now] a Workspace is required (`agent.py:243`, `docs/spec/agent.md` §4).
-- **`model` comes at creation, or by a named `lookup` through the `registry` binding** before the first turn (as a
-  session target, I.3) [now: `model_source`, `discovery.py:36`, `:89`].
+- `none` (default): no end to it is made for a helper;
+- `{narrow: {op, fields}}`: the Agent asks the service for a narrower end (`narrow` on a Workspace, `derive` on Auth,
+  `narrow {tools}` on MCP) and passes only that. Narrowing limits what the service's own contract limits: for MCP,
+  which tools, not what those tools reach;
+- `same`: the helper gets a duplicate, **only under strict conditions**, all checked when the binding or offer is
+  accepted (`bad_contract: delegation` otherwise): (1) the service's published contract says a duplicate carries
+  exactly the rights of the end duplicated, never more (a duplicate of a narrowed end keeps its narrowing); (2) the
+  end carries no authority of the parent's own: no Workspace or Sandbox scope, no credential reference; (3) whoever
+  binds it states it, and `inspect` shows it. The Model binding meets them; an MCP binding with a credential does not.
 
-## I.3 Operations
+- **What a helper gets:** the Model, a narrowed Workspace end, a derived Auth end, and any binding whose `delegation`
+  allows it. It never receives the parent's Sandbox or Interaction end. A helper that must run commands gets its own
+  Sandbox, bound to its narrowed Workspace end [new, later].
+- **Helpers may ask through the parent** [new; optional, not the common path]. A helper gets no `interaction` binding
+  by default: its calls that need approval are `refused(not_approved: no one to ask)`, and work that needs the user's
+  decisions stays with the parent. Only with `relay` on is the helper's `interaction` binding a relay end to the
+  parent. The parent takes the helper's `ask` (Interaction's request, unchanged), sends it through its own
+  `interaction` end with `tool` prefixed `"<helper>/"`, and answers the helper with Interaction's answer unchanged. The
+  parent approves nothing itself; the helper checks its own approvals. A relayed `ask` is withdrawn when the helper
+  withdraws it or ends; at most `parallel_calls` are open per helper. Without an `interaction` binding the parent
+  answers `refused(unavailable)`, which the helper takes as no.
+
+### I.3.4 Trust boundaries
+
+- **Kept by the Agent's own code** (its Worker is trusted for them): approvals and their re-check, the `allow` list,
+  which tools are shown, `delegation`, helper limits, the rule that the Model's input never overrides an entry, and
+  that project files and Skills grant nothing.
+- **Kept by the services:** a Workspace end's scope (by the Workspace), a narrowed MCP end's tool list (by MCP), a
+  credential's scope (by Auth), a Sandbox's attachment (by the Sandbox).
+- **Kept by nobody in the system:** what an MCP tool or other outside program reaches once called; the Agent claims no
+  isolation for it.
+
+## I.4 Operations
 
 Requests, answers and repeats follow README §1 and §2. The Agent itself never answers `uncertain` [new]: where an
 outside effect is unknown, it answers `ok` and names it (README §2 rule 5, §5).
 
-Shared types:
+### I.4.1 Types and operations
 
 ```
-EndRef      = the reference of an end transferred in the same commit as the request
+EndRef      = the reference of an end transferred with the request
 Unknown     = {call_id: str | null, what: {tool?: str, op?: str, request?: object}}    # README §5
 Resolver    = {ep: EndRef, calls: [call_id]}            # transferred with the answer (README §5)
 TurnResult  = {text: str,
@@ -111,51 +250,36 @@ TurnResult  = {text: str,
 `unknown`, `resolvers` and `more` are exactly README §5's shape. [now] the field is named `uncertain` and `more` is a
 count (`effects.py:133-137`).
 
-### `task {text?, input?, bindings?, allow?}` (right `converse`)
-
-- **Meaning:** a one-shot conversation. The Agent serves this one request and then closes. A helper Agent receives its
-  work this way.
+**`task {text?, input?, bindings?, allow?}`** (right `converse`)
+- A one-shot conversation: the Agent serves this one request and then closes. A helper receives its work this way.
 - `text?: str`, `input?: object`, at least one; together at most `message_chars` (`input` is shown to the Model as JSON
   after the text) [new: `input`; now `text` is required, `agent.py:128`]; `bindings?: {role: EndRef}` as in `configure`;
   `allow?: [str]` the only tool names it may show.
-- **Result:** `ok TurnResult`. This is also its last answer: it carries resolvers for every unknown effect.
-- **Refused:** `bad_request`, `too_long`, `busy`, `closed`, `init_failed: <why>`, `context_full`, `bad_binding`,
-  `not_permitted`.
-- **Composite rule:** `refused` only before any call went out. After that it is `ok` with `status` saying how it ended.
-- **Repeat:** harmless (the recorded answer).
+- **Result:** `ok TurnResult`, its last answer, carrying resolvers for every unknown effect. It comes once every call
+  the Agent sent has been answered.
+- **Composite rule:** `refused` only before any call went out; after that `ok` with `status` saying how it ended.
 
-### `message {text?, input?}` (right `converse`)
+**`message {text?, input?}`** (right `converse`)
+- One more user message in a long conversation (`text` and `input` as in `task`). Served one at a time, in the order
+  accepted.
+- **Result:** `ok TurnResult` when the turn ends. Unknown effects are named; resolvers come only with the last answer.
 
-- **Meaning:** one more user message in a long conversation (`text` and `input` as in `task`). Served one at a time, in
-  the order accepted.
-- **Result:** `ok TurnResult` (unknown effects named; resolvers come only with the last answer, to `close`).
-- **Refused:** `bad_request`, `too_long`, `busy`, `closed`, `init_failed: <why>`, `context_full`, `not_permitted`.
+**`steer {text?, input?, apply?}`** (right `converse`) [new]
+- Changes the current turn without stopping it. `apply: "now"` drops an inference in flight and asks again with the
+  guidance; `"next"` (the default) adds it to the next inference.
+- **Result:** `ok {applied: "now" | "next"}`. A `steer` answered `ok` is applied in that turn (I.7).
 
-### `steer {text?, input?, apply?}` (right `converse`) [new]
-
-- **Meaning:** change the current turn without stopping it. `apply: "now"` drops an inference in flight and asks again
-  with the guidance; `"next"` (the default when `apply` is absent) adds it to the next inference.
-- **Never lost when racing the final answer.** Commit order decides: a `steer` accepted before the commit that
-  answers the turn is applied in that turn. A final text from an inference that did not show it is not the answer; one
-  more inference is made with the guidance. With no inference left, the turn ends `status: "limit"`, `reason:
-  "steer_unapplied"`. A `steer` read after the answer's commit is `refused(no_turn)`.
-- **Result:** `ok {applied: "now" | "next"}`.
-- **Refused:** `no_turn` (nothing is running; send `message`), `too_long`, `closed`, `not_permitted`.
-- **Repeat:** harmless. Effect class: none outside.
-
-### `stop {}` (right `converse`)
-
-- **Meaning:** end the current turn; the Agent stays. Nothing new starts. Calls already sent are waited for;
-  commands they started are cancelled through their own contract; unknown effects are reported.
+**`stop {}`** (right `converse`)
+- Ends the current turn; the Agent stays. Nothing new starts. Calls already sent are waited for; commands they started
+  are cancelled through their own contract; unknown effects are reported.
 - **Result:** `ok {stopped: bool}` at once; the stopped turn's own request is answered with `status: "stopped"`.
-- **Refused:** `not_permitted` only.
 
-### `configure {…}` (right `configure`) [new]
+**`configure {…}`** (right `configure`) [new]
 
 ```
 configure {
   user_instructions?: str | null,
-  features?:  {feature: bool},                 # see I.4; "model" cannot be turned off
+  features?:  {feature: bool},                 # I.1.1; "model" cannot be turned off
   approval?:  [str],                           # tool names or "<prefix>*" whose calls need the user's yes
   limits?:    {limit: int},                    # each up to its ceiling
   working_dir?: str,                           # relative to the working Workspace's scope root
@@ -165,107 +289,126 @@ configure {
 ```
 
 - **Result:** `ok {revision: int, changed: [str], releasing: [role]}`. `releasing` lists bindings whose end goes back
-  once their last call ends.
-- **Refused:** `bad_request`, `unknown_feature`, `required` (turning `model` off, or releasing it with no new one),
-  `above_ceiling`, `bad_binding` (an `EndRef` not transferred with the call), `closed`, `not_permitted`. A refused
-  request changes nothing, and every end it carried is given back to the sender in the same commit.
-- **A Workspace switch** is `bindings: {workspace: <new end>}` (I.5, "A binding changes").
-- **A listing source** is bound as `bindings: {"listing:<name>": {end: EndRef, rule?: ListingRule}}` (see
-  "Listings" below); without `rule` the source's published rule is used; `bad_binding` also covers a malformed one.
-- **Settings are committed state.** Features, limits, `approval` and instructions are kept in the Agent's state from
-  creation and `configure`; no Worker configuration changes what a request means.
+  once their last call ends. A refused request changes nothing, and every end it carried comes back with the refusal.
+- A Workspace switch is `bindings: {workspace: <new end>}` (I.7). A listing source is bound as
+  `bindings: {"listing:<name>": {end: EndRef, rule?: ListingRule}}`; without `rule` the source's published rule is used.
+- Settings are part of the Agent's committed state from creation and `configure`; no Worker configuration changes what
+  a request means.
 
-### `instruct {system: str, apply?}` (right `admin`) [new]
+**`instruct {system: str, apply?}`** (right `admin`) [new]
+- Replaces the system instructions, at the next inference or, with `apply: "now"`, at once. **Result:** `ok {revision}`.
 
-- **Meaning:** replace the system instructions, at the next inference or, with `apply: "now"`, at once.
-- **Result:** `ok {revision: int}`. **Refused:** `too_long`, `closed`, `not_permitted`.
+**`inspect {parts?, limit?, cursor?}`** (right `observe`) [new]
+- **Result:** a committed summary, never a live stream: `ok {progress, phase, turn?: {seq, status, calls, inferences,
+  waiting_for: [str]}, features, bindings: [{role, binding, open_calls, releasing}], tools: [{name, source,
+  revision: str, hidden}], sources: [{name, status, version}], skills: [{name, state, version}], helpers: [{helper,
+  status, progress}], work: [{cid, tool, status}], unknown: [Unknown], limits, archive: bool, input?, next?: str}`.
+- `progress` is `session-target/v1`'s shape (`session.md` §4.4): `{status: "idle" | "working" | "waiting" |
+  "closing", summary: str (at most 2,048 characters, the last turn event), through: int (the transcript sequence)}`.
+  It is answered at once, never queued behind a turn.
+- `input` only with `parts: ["input"]`: `{inference: int, digest: str, sections: [{part, items, size, cut}],
+  request?: object, archived?: str}` for the latest inference. `digest` is `sha256:` of the JCS form of the request
+  sent; `sections` follow I.1.3's order with what each held and what was cut; `request` is the request exactly as sent
+  while that inference is still waiting; afterwards `archived` names its archive file when `archive` is on, and only
+  `digest` and `sections` remain otherwise. `request` is paged with `limit`, `cursor`, `next` (README §7).
+- Lists are cut and paged as README §7 says.
 
-### `inspect {parts?, limit?, cursor?}` (right `observe`) [new]
+**`offer_tool {offer}`** (right `offer`) [new]: the end named in `offer.endpoint` is transferred with the call (I.4.3).
+- **Result:** `ok {offer: str, revision: int, tools: [str]}`. The names are shown from the next inference.
+- **End ownership:** from the `ok`, the end is the Agent's. Tools of one offer share its end; separate offers keep
+  separate ends. A new revision with a new endpoint replaces the old binding; the old end goes back once no call uses
+  it. On every refusal the end comes back with the refusal.
 
-- **Result:** a committed summary, never a live stream:
-  `ok {progress, phase, turn?: {seq, status, calls, inferences, waiting_for: [str]}, features, bindings: [{role,
-  revision, open_calls, releasing}], tools: [{name, source, revision: str, hidden}], sources: [{name, status,
-  version}], work: [{cid, tool, status}], unknown: [Unknown], limits, archive: bool, next?: str}`.
-- `progress` is `session-target/v1`'s shape (`session.md` §3.4): `{status: "idle" | "working" | "waiting" |
-  "closing", summary: str (at most 2,048 characters, the last committed turn event), through: int (the transcript
-  `next_seq`)}`. It is answered from committed state, never queued behind a turn. `sources` lists stale offers
-  (I.5) with `status: "stale"`.
-- Lists are cut and paged as README §7 says (`limit`, `cursor`, `next`).
-- **Refused:** `bad_request` (bad cursor), `not_permitted`. Effect class `read`.
+**`withdraw_tool {source, names?}`** (right `offer`) [new]
+- The named tools (all of that source's, without `names`) are hidden from the `ok` on. A later call to one is refused
+  `tool_withdrawn` as its result. Calls already sent finish and are settled as usual. When no tool and no open call
+  uses the offer's end, it goes back to its service.
+- **Result:** `ok {withdrawn: [str], open_calls: int}`.
 
-### `offer_tool {offer}` (right `offer`) [new]
+**`refresh {}`** (right `converse`)
+- Reads the listings, Registry descriptions and Skills again before the next turn.
+- **Result:** `ok {tools: [str], skills: [str], services: [str], cut?: true}`: at most 256 names each; `cut` iff one was
+  cut, and `inspect` pages the rest.
 
-The end named in `offer.endpoint` is transferred with the call, in the same commit.
+**`resolve {call_id, disposition, evidence?, note?, by, under?}`** (right `settle`)
+- A person says what became of an unknown effect: `happened` or `not_happened`, with evidence about that call (README
+  §5). It says nothing about whether sending again is safe. `by` is the person; `under` (`"principal"` or
+  `"delegation"`, as a User Session sends it) is recorded and not otherwise interpreted.
+- **Result:** `ok {resolved: call_id}`. The first decision recorded is final.
+
+**`unresolved {}`** (heir end only)
+- **Result:** `ok {unknown, resolvers, more?}`: the rest of what did not fit in the last answer.
+
+**`narrow {rights}`** (right `manage`) [new]
+- **Result:** `ok {end: EndRef}`, a new end to the Agent with exactly `rights`, transferred with the answer.
+
+**`close {}`** (right `manage`)
+- Stops the turn, refuses what is queued, waits for every call sent, gives every end back, ends.
+- **Result:** answered last: `ok {unknown?, resolvers?, more?, leftovers?}` (`leftovers` as in I.8.2).
+
+**`ask {…}`** (right `relay`, a helper's relay end only): Interaction's `ask` request, answered with Interaction's
+answer unchanged (I.3.3).
+
+### I.4.2 Ending words (README §6)
+
+The Agent accepts `stop`, `close` and the `Stop` notice (I.8.2). It has no `dispose`: it owns no resource for a caller.
+
+### I.4.3 Offers and tool entries [new]
 
 ```
 Offer = {
   source:    str,                 # the offerer's name for this line of offers
   revision:  int >= 1,            # 1 first; each change is the next number
-  endpoint:  EndRef,              # the target endpoint
-  delegation?: "none" | "same" | {narrow: {op: str, fields: object}},    # default "none"; see I.7
+  endpoint:  EndRef,              # the target endpoint, shared by every entry of this offer
+  delegation?: "none" | "same" | {narrow: {op: str, fields: object}},    # default "none"; I.3.3
   follows?:  Role,                # the offer depends on this binding (e.g. a tool that reaches the Workspace)
   tools: [ToolEntry]              # 1 to 32
 }
 ToolEntry = {
+  # the tool itself
   name:          str,             # ^[A-Za-z0-9_-]{1,64}$, what the Model sees
   description:   str,             # at most 2 KiB
-  operation:     str,             # the req.op sent to the endpoint
+  operation:     str,             # the req.op sent to the offer's endpoint
+  input_schema:  JSON Schema of type object,
+  revision?:     str,             # the Tool's own revision of this operation: describe.ops[op].revision (README §6)
+  # limited mapping: data only
   fixed?:        object,          # fields sent with every call
   input_field?:  str,             # the Model's input goes under this field; absent: merged into req
-  input_schema:  JSON Schema of type object,
+  paths?:        [str],           # input fields that are paths: resolved against the working directory
+  credential?:   {resource: str, scope?: str, field: str},  # a credential reference for (resource, scope) goes in this field
   answer:        "result" | "content",
+  # approval
+  expect_field?: str,             # the request field that carries `revision` on an approved call (for MCP, "expect")
+  any_fields?:   {field: reason}, # fields the operation's specification lets a plan range leave open (I.6.2)
+  # effect hints
   effect_group?: str,             # operations that are one effect for the same input
   stop?:         {op: str, field: str},      # how something a call starts is stopped
-  credential?:   {resource: str, scope?: str, field: str},  # a credential reference for (resource, scope) is put in this field
-  paths?:        [str],           # input fields that are paths: resolved against the working directory
-  files?:        "none" | "changes",         # whether a call may change files of the working Workspace
-  revision?:     str,             # the Tool's own revision of this operation: describe.ops[op].revision (README §6)
-  expect_field?: str,             # the request field that carries `revision` on an approved call (for MCP, "expect")
-  any_fields?:   {field: reason}  # fields the operation's specification lets a plan range leave open (I.5)
+  files?:        "none" | "changes"          # whether a call may change files of the working Workspace
 }
 ```
 
-`Offer.revision` is the offerer's sequence number for its line of offers, used only to order changes; it is not a
-tool revision. The **tool revision** the Agent shows (in `inspect`) and binds approvals to is a string:
-`"<entry.revision or ->/<Agent's rev of the entry>"`, so a changed Tool and a changed offer both count as a change.
-
-- **The contract states, for each tool:** the target endpoint (`endpoint`), the operation (`operation` with `fixed`),
-  the input schema, the answer representation, and how it is stopped or credentialed. Nothing else about the service is
-  assumed. There is no transformation language and no workflow in an entry: a tool that needs more is its own
-  executor.
+- **An entry is the tool's contract and nothing more:** its endpoint (from the offer), operation, input schema and
+  revision; a limited argument mapping (`fixed`, `input_field`, `paths`, `credential`, `answer`); its approval fields;
+  and effect hints. There are no conditions, templates, loops or chained calls in an entry: a tool that needs more is
+  its own executor.
+- **The tool revision** the Agent shows and binds approvals to is a string `"<entry.revision or ->/<n>"`, where `n`
+  changes whenever the Agent's copy of the entry or its binding changes. `Offer.revision` only orders an offerer's
+  changes.
 - **The Model's input never overrides the entry.** `op`, the `fixed` fields, the `credential` field, the
   `expect_field` and the `input_field` are set by the entry. An input that names any of them (when merged into `req`) is
   `refused(bad_request)` as the call's result, never silently replaced.
-- **Answer representations:**
-  - `result`: the `ok` value is shown to the Model as JSON, cut to `result_chars`.
-  - `content`: the `ok` value is `{content: [part], error?: bool}`. Parts are shown in order. `error: true` is shown as a
-    failure the tool reported (README §2 rule 1). A part type the Model cannot take is named, never dropped.
-  - `refused` is shown with its reason; `uncertain` is shown with the fixed note that it may have happened and is not
-    repeated.
-- **An MCP server is no exception.** It is bound as a listing (below); MCP's own `list` answer is used unchanged.
-- **Who may register and change:**
-  - an end with right `offer` may offer, and may change or withdraw only offers with its own `source` made through
-    that same end;
-  - the Agent itself may register entries from a listing source or Registry description that its owner bound
-    (I.4), as its own transition;
-  - the Model never can. A tool name the Model writes grants nothing.
-  - A name already held by another source is `refused(name_taken)`. Nothing is shadowed silently.
-- **Result:** `ok {offer: str, revision: int, tools: [str]}`. The names are shown from the next inference.
-- **Refused:** `bad_contract: <field>`, `not_transferred` (the end was not transferred with the call), `name_taken`,
-  `stale_revision` (not the next revision of that source), `too_many_tools`, `feature_off` (the `tools` feature is off),
-  `closed`, `not_permitted`. On every refusal the end is given back to the offerer over the channel it came on, in the
-  commit of the refusal.
-- **End ownership:** from the `ok`, the end is the Agent's. **One end per offer:** tools of one offer share it; separate
-  offers keep separate ends. A new revision with a new endpoint replaces the old binding; the old end goes back to its
-  service once no call uses it.
-- **Repeat:** harmless. Effect class: none outside.
+- **The request sent** is `{op: operation, **fixed, <input, or input_field: input>, <credential.field>: ref,
+  <expect_field>: revision (approved calls only)}`, with `paths` resolved. Nothing else is added.
+- **Answer representations:** `result`: the `ok` value is shown to the Model as JSON, cut to `result_chars`;
+  `content`: the `ok` value is `{content: [part], error?: bool}`, parts shown in order, `error: true` shown as a failure
+  the tool reported (README §2 rule 1), a part type the Model cannot take named, never dropped. `refused` is shown with
+  its reason; `uncertain` with the fixed note that it may have happened and is not repeated.
 
-### Listings [new]
+### I.4.4 Listings [new]
 
-A `listing:<name>` binding is an end plus a **listing rule**: the one the source publishes (`describe.listing`), or
-one the binder gives (the owner's `configure`, a creator's `bindings`, a Registry description's `listing` field),
-which takes precedence. The rule says how the source's own list answer becomes `ToolEntry` items, so the source is
-used as it is and the Agent has no code for any kind of source:
+A `listing:<name>` binding is an end plus a **listing rule**: the one the source publishes (`describe.listing`), or one
+the binder gives (the owner's `configure`, a creator's `bindings`, a Registry description's `listing` field), which
+takes precedence. The rule says how the source's own list answer becomes `ToolEntry` items:
 
 ```
 ListingRule = {
@@ -274,7 +417,7 @@ ListingRule = {
   name_field:  str,                        # the listed tool's name goes into this request field, e.g. "operation"
   input_field?: str,                       # the Model's input goes under this field, e.g. "input"
   answer:      "result" | "content",
-  credential?: {resource: str, scope?: str, field: str},  # put on list and on every call, e.g. {resource: <MCP describe.resource>, field: "cred"}
+  credential?: {resource: str, scope?: str, field: str},  # put on list and on every call
   expect_field?: str,                      # where an approved call carries the listed item's revision, e.g. "expect"
   delegation?: "none" | "same" | {narrow: {op, fields}},   # as in Offer; default "none"
   prefix?:     str                         # Model-visible names are "<prefix>__<listed name>"; default "<name>"
@@ -283,247 +426,96 @@ ListingRule = {
 
 - Each listed item `{name, description, input_schema, digest?}` becomes a `ToolEntry` with `operation`,
   `fixed: {<name_field>: <listed name>}`, `input_field`, `answer`, `credential`, `expect_field` from the rule, and
-  `revision` from the item's own revision field (for MCP, its per-tool `digest`, `mcp.md` §3.1).
+  `revision` from the item's own revision field (for MCP, its per-tool `digest`, `mcp.md` §4.1).
 - For an MCP server the published rule is `{list_op: "list", operation: "invoke", name_field: "operation",
   input_field: "input", expect_field: "expect", answer: "content", credential: {resource: <describe.resource, default
-  "mcp">, field: "cred"}}` (`mcp.md` §3.3).
-- **`expect` by default on approved calls** [new, decision B3 of 27 December]. When an entry has `expect_field` and a
-  call to it needs approval, the Agent puts in that field the revision the approval was given for (the item's
-  `revision`, which the approval's tool revision contains). The source then refuses the call if the tool changed
-  (`tool_changed`, shown to the Model like the Agent's own `tool_changed`); the approval is not used. The check has
-  the source's stated limits: for MCP it is not atomic, one listing made just before the call (`mcp.md` §3.2). For a
-  server whose tools are guaranteed not to change (`tools_fixed`), MCP checks the field against its fixed digests
-  and lists nothing again, so the Agent sends it the same way at no extra cost. A call that needs no approval is sent
-  without it.
-- Entries are registered by the Agent's own transition, as source `listing:<name>`, with the same checks as an offer
-  (`name_taken` and `bad_contract` items are listed in `inspect`, never shown). The registered call data is kept in
-  the Agent's state (`ToolRec`), so every Worker sends the same request.
+  "mcp">, field: "cred"}}` (`mcp.md` §4.3). MCP's `list` answer is used unchanged.
+- **`expect` by default on approved calls** [decision B3 of 27 December]. When an entry has `expect_field` and a call to
+  it needs approval, the Agent puts in that field the revision the approval was given for. The source then refuses the
+  call if the tool changed (`tool_changed`, shown to the Model like the Agent's own); the approval is not used. The
+  check has the source's stated limits: for MCP it is not atomic, one listing made just before the call (`mcp.md`
+  §4.2, §5). For a server whose tools are guaranteed not to change (`tools_fixed`), MCP checks the field against its fixed
+  digests at no extra cost. A call that needs no approval is sent without it.
+- Entries are registered with the same checks as an offer; `name_taken` and `bad_contract` items are listed in
+  `inspect`, never shown to the Model.
 
-### Standard bindings: no hand-written mapping [new]
+### I.4.5 Standard bindings: no hand-written mapping [new]
 
 A developer using the standard Agent writes no `ToolEntry` or `ListingRule` for a Workspace, a Sandbox or an MCP
-server. **The service publishes its own default offer**, as part of its contract: the Workspace and the Sandbox in
-`describe.offer` (`{tools: [ToolEntry]}`, the same document a Registry description or a session's `descs` may
-carry), an MCP server in `describe.listing` (above). When the `workspace`, `sandbox` or a `listing:<name>` role is
-bound, the Agent reads it once and registers it against that binding's end, as source `binding:<role>`; a new end
-for the role means reading it again (I.5). An explicit `offer_tool` or rule replaces the published one. For a service
-that publishes none, an optional SEL helper (`entelia_std`) builds the document as data; the Agent never has
-service-specific tool code. **An MCP server with `ends: bound`** (`mcp.md` §2) is never bound from a Registry
-`lookup`, whose plain duplicate carries nothing: whoever binds the Agent passes an end that server made by `derive`
-or `narrow {tools}` (a User Session through `tools.<name>`, `session.md` §3.4).
+server. **The service publishes its own default offer** as part of its contract: the Workspace and the Sandbox in
+`describe.offer` (`{tools: [ToolEntry]}`, the same document a Registry description or a session's `descs` may carry),
+an MCP server in `describe.listing`. When the `workspace`, `sandbox` or a `listing:<name>` role is bound, the Agent
+reads it and registers it against that binding's end; a new end for the role means reading it again (I.7). An explicit
+`offer_tool` or rule replaces the published one. For a service that publishes none, an optional SEL helper
+(`entelia_std`) builds the document as data; the Agent never has service-specific tool code. **An MCP server with
+`ends: bound`** (`mcp.md` §3) is never bound from a Registry `lookup`, whose plain duplicate carries nothing: whoever
+binds the Agent passes an end that server made by `derive` or `narrow {tools}` (a User Session through
+`tools.<name>`, `session.md` §4.4).
 
-### `withdraw_tool {source, names?}` (right `offer`) [new]
+### I.4.6 Notices the Agent sends [new]
 
-- **Meaning:** the named tools (all of that source's, without `names`) are hidden from the commit of the `ok` on. A
-  later call to one is refused `tool_withdrawn`. Calls already sent finish and are settled as usual.
-- **Result:** `ok {withdrawn: [str], open_calls: int}`.
-- **End return:** when no tool and no open call uses the offer's end, the Agent gives it back to its service (README
-  §6).
-- **Refused:** `unknown_offer` (no such source from this end), `not_permitted`.
+| Notice | To | When |
+|---|---|---|
+| `admin_end {end}` | the creator, on the creation channel | at creation, with `admin: "separate"` |
+| `stale {source, role, binding}` | an offerer, on its offer channel | the binding its offer `follows` changed (I.7) |
+| `ended {unknown?, resolvers?, more?, leftovers}` | the end a `Stop` came on | when the Agent ends after `Stop` (I.8.2) |
 
-### `refresh {}` (right `converse`)
+### I.4.7 As a session target (`session-target/v1`) [new]
 
-- **Meaning:** read the listings, Registry descriptions and Skill index again before the next turn.
-- **Result:** `ok {tools: [str], skills: [str], services: [str], cut?: true}`: at most 256 names each; `cut` iff
-  one was cut, and `inspect` pages the rest (README §7).
-- **Refused:** `closed`, `stopped` (a `stop` arrived first), `not_permitted`. Effect class `read`.
-
-### `resolve {call_id, disposition, evidence?, note?, by, under?}` (right `settle`)
-
-- **Meaning:** a person says what became of an unknown effect: `disposition` is `happened` or `not_happened`, with
-  evidence about that call (README §5, "Three things are kept apart"). It says nothing about whether sending again is
-  safe. `by` is the person; `under` (`"principal"` or `"delegation"`, as a User Session sends it) is recorded with the
-  decision and not otherwise interpreted.
-- **Result:** `ok {resolved: call_id}`. The first decision recorded is final.
-- **Refused:** `bad_request`, `unknown_effect`, `already_resolved`, `closed`, `not_permitted`, or the Tool's own refusal of
-  the evidence.
-
-### `unresolved {}` (heir end only: the end that received the last answer or the `ended` notice)
-
-- **Result:** `ok {unknown, resolvers, more?}`: the rest of what did not fit in the last answer, in README §5's shape.
-- **Refused:** `not_yours`.
-
-### `narrow {rights}` (right `manage`) [new]
-
-- **Result:** `ok {end: EndRef}`, a new end to the Agent with exactly `rights`, transferred in the same commit.
-- **Refused:** `bad_request`, `wider` (a right the asking end lacks), `closed`, `not_permitted`.
-
-### `close {}` (right `manage`)
-
-- **Meaning:** stop the turn, refuse what is queued, wait for every call sent, give every end back, end.
-- **Result:** answered last: `ok {unknown?, resolvers?, more?, leftovers?}` (`leftovers` as for `Stop`, below).
-- **Refused:** `closing` (a second `close`), `not_permitted`.
-
-### Ending words (README §6)
-
-The Agent accepts `stop` and `close` (both above) and the `Stop` notice. It has no `dispose`: it owns no resource for
-a caller.
-
-**The `Stop` notice [new; now no handler in `agent.py`].** From an end with `manage`, `Stop` is taken as a `close`
-with no requester: the turn stops, queued work is refused `closed`, calls already sent are still waited for, every
-end goes back. It ends only when nothing it sent is open (README §6: read and ended are two facts). What `close`
-would have answered goes in an `ended {unknown?, resolvers?, more?, leftovers}` notice to the end `Stop` came on,
-transferring the resolvers (the rest by `unresolved` on that end). `leftovers: [{what, out}]` names what was not
-cleaned up: an owned Sandbox whose `dispose` was not `ok`, a started command whose cancel was not `ok`, a helper that
-did not end. A `Stop` from an end without `manage` is a stray (counted); during `CLOSING` it changes nothing.
-
-### As a session target (`session-target/v1`) [new]
-
-The Agent meets `session.md` §3.4 with no adapter. What a User Session sends maps to the Agent's own contract:
+The Agent meets `session.md` §4.4 with no adapter:
 
 | `U` sends | The Agent takes it as |
 |---|---|
 | `env` (an end to the session's Registry) | the `registry` binding; the `model` binding (and any other role the creation parameters name, such as `interaction`, `auth`, `provider:<name>`) is then obtained by a named `lookup` through it before the first turn, so `model` is not needed at creation in this case |
-| `tools.<name>` (derived ends) | the binding of the role `<name>` (`workspace`, `auth`, …); its tool entries, if any, from `descs.<name>` (I.3, "Listings") |
+| `tools.<name>` (derived ends) | the binding of the role `<name>` (`workspace`, `auth`, …); its tool entries, if any, from `descs.<name>` |
 | `once: true` | task mode: the conversation is the one `task` and the Agent closes after answering it |
 | `home`, `descs`, `stream` | the archive location, the services' descriptions, the stream reference for inference deltas |
-| the target's `init` | creation parameters (system instructions, features, limits, `approval`); `admin: "separate"` when `U` has a managing party (I.2.1) |
-| (Agent → `U`) `admin_end {end}` | the separate `admin` end, which `U` passes unused to the managing party (`session.md` §3.4, "Administration") |
-| `task`, `message`, `steer` with `{text?, input?}` | as I.3; `steer` without `apply` is `"next"` |
-| `configure {settings}` | `configure` with the fields of `settings`; only the user-settable fields (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `apply`). `bindings` inside `settings` is `refused(bad_request)`: bindings come only from `U`'s creation and from the owner end. `U`'s owner end never holds `admin`: no user request reaches `instruct` |
-| `inspect {}` | as I.3; the answer includes `progress` |
-| `resolve {…, by, under}` | as I.3; `under` accepted |
-| `stop`, `close`, `refresh`, `unresolved` | as I.3 |
-| the `Stop` notice (on the spawn channel, which holds `manage`) | as I.3, "Ending words" |
+| the target's `init` | creation parameters (system instructions, features, limits, `approval`, `skills`); `admin: "separate"` when `U` has a managing party |
+| (Agent → `U`) `admin_end {end}` | the separate `admin` end, which `U` passes unused to the managing party |
+| `task`, `message`, `steer` with `{text?, input?}` | as I.4.1; `steer` without `apply` is `"next"` |
+| `configure {settings}` | `configure` with the user-settable fields of `settings` (`user_instructions`, `features`, `approval`, `limits`, `working_dir`, `apply`). `bindings` inside `settings` is `refused(bad_request)`. `U`'s owner end never holds `admin` |
+| `inspect {}` | as I.4.1; the answer includes `progress` |
+| `resolve {…, by, under}` | as I.4.1; `under` accepted |
+| `stop`, `close`, `refresh`, `unresolved` | as I.4.1 |
+| the `Stop` notice (on the spawn channel, which holds `manage`) | as I.8.2 |
 
-- A missing `model` after the lookups makes every `task` and `message` `refused(init_failed: no model)`, as without
-  the binding.
-- The Agent answers every `session-target/v1` operation it does not have with `refused(unknown_op)`.
+- A missing `model` after the lookups makes every `task` and `message` `refused(init_failed: no model)`.
+- Every `session-target/v1` operation the Agent does not have is `refused(unknown_op)`.
 
-## I.4 Capabilities
+## I.5 Results
 
-`inspect` reports what is on. **Features** [new] are switches, each separate from who supplies it:
+### I.5.1 Refusals
 
-| Feature | Needs binding | What it adds |
+| Reason | Operations | Meaning |
 |---|---|---|
-| `workspace` | `workspace` | Project instructions; working directory; file tools from the Workspace's published offer (I.3) |
-| `instructions` | `workspace` for project files | System, user and project instructions |
-| `skills` | `workspace` or a Skills executor | The Skill index; bodies on request |
-| `tools` | offers, `registry` | Offered tools and Registry candidates |
-| `listings` | `listing:<name>` | Tools read from listing sources through their listing rule (C.7 calls this "MCP") |
-| `sandbox` | `sandbox` or a `provider` | Commands; a Sandbox of its own on first need |
-| `helpers` | a `provider` for Agents | Delegating a task to a helper Agent |
-| `relay` | `helpers` and `interaction` | Helpers may ask the user through the parent (I.7); off by default |
-| `archive` | `archive` | The full transcript kept outside state |
-| `compaction` | `model` | Old conversation replaced by a summary |
+| `bad_request` | all | malformed request; `inspect`: a bad cursor |
+| `too_long` | `task`, `message`, `steer`, `instruct` | above `message_chars` (or the system limit) |
+| `too_large` | all | the request is larger than any answer could carry |
+| `unknown_op` | all | the Agent has no such operation |
+| `unbound` | all | the end is a plain duplicate and carries nothing |
+| `not_permitted` | all | the end lacks the operation's right |
+| `conflict` | all | the key was used with another request |
+| `busy` | `task`, `message` | the inbox or the state has no room; nothing was done |
+| `closed` | all but `inspect`, `stop` | the Agent is closing or closed |
+| `closing` | `close` | a second `close` |
+| `init_failed: <why>` | `task`, `message` | the Model binding cannot be had |
+| `context_full` | `task`, `message` | the conversation cannot be made to fit before the turn starts |
+| `bad_binding` | `task`, `configure` | an `EndRef` not transferred with the call, or a malformed `Listed` |
+| `no_turn` | `steer` | nothing is running, or the turn was answered first |
+| `unknown_feature`, `required`, `above_ceiling` | `configure` | no such feature; turning `model` off or releasing it with no new one; a limit above its ceiling |
+| `bad_contract: <field>`, `not_transferred`, `name_taken`, `stale_revision`, `too_many_tools`, `feature_off` | `offer_tool` | the offer is invalid, its end was not transferred, a name is held, not the next revision, too many tools, `tools` is off |
+| `unknown_offer` | `withdraw_tool` | no such source from this end |
+| `stopped` | `refresh` | a `stop` arrived first |
+| `unknown_effect`, `already_resolved` | `resolve` | no such unknown effect; it was decided before; or the Tool's own refusal of the evidence |
+| `not_yours` | `unresolved` | not the heir end |
+| `wider` | `narrow` | a right the asking end lacks |
+| `unavailable` | `ask` | no `interaction` binding to relay to |
 
-- Only the Model is required. Each feature may be turned on or off while the Agent runs (I.5).
-- **What may differ by binding:** the Model's limits (from its `describe`), the tools a listing gives, whether the
-  Workspace reports versions. The Agent reads them; it does not assume them.
+**Results of the Model's calls** (shown to the Model and in `inspect`, never to the caller): `unknown_tool`,
+`tool_withdrawn`, `tool_changed`, `bad_request`, `uncertain_not_repeated`, `unresolved_effects`, `not_approved[: why]`,
+`not_authorized`, `no_credential`, `not_run`, `stopped`.
 
-## I.5 Guarantees and limits
-
-- **One turn at a time.** `message` and `task` are served in the order accepted. `stop`, `steer`, `inspect`,
-  `configure`, `instruct`, `offer_tool`, `withdraw_tool` and `Stop` are served while a turn runs.
-- **Changes take effect at defined points.**
-  - A tool offered or withdrawn: from the commit of its `ok`. An inference already sent keeps what it showed; a call it
-    returns to a changed tool is refused `tool_changed` and the Model is asked again with the new schema; a call to a
-    withdrawn one is refused `tool_withdrawn`.
-  - Instructions: at the next inference, or at once with `apply: "now"`.
-  - A feature turned off: no new request for it from that commit; open calls finish and are settled; its tools and text
-    leave the next context.
-- **A binding changes in one commit, with everything that depends on it** [new]. When a role gets a new end (or is
-  released), the same commit:
-  1. raises the binding's `rev`, so every tool revision of that role changes and the old end is `releasing` (it goes
-     back after its last call; answers on it are shown `late`);
-  2. hides the tools registered from the role's published offer and reads the new end's offer before the next
-     inference;
-  3. marks every offer with `follows: <role>` **stale**: its tools are hidden and the offerer is told by a `stale
-     {source, role, rev}` notice on its own channel; the offer comes back only with a new revision from the offerer
-     (or is withdrawn);
-  4. marks stale every context source the role supplies (project instructions, Skills, files read);
-  5. drops every approval bound to the old binding (an approval names `"<role>#<rev>"`, so none could match again);
-  6. refuses unsent work on the old end `tool_changed`; work already sent finishes and is settled as usual.
-
-  A **Workspace switch** additionally resets the working directory, closes helpers made with ends of the old
-  Workspace (their answers shown `late`), and disposes of a Sandbox the Agent made for it once its commands have ended
-  (one Sandbox per Agent and Workspace; installed packages are not kept). A Sandbox that was bound to the Agent, not
-  made by it, is not disposed of: its tools are hidden as in step 3 until the owner binds a Sandbox again.
-- **Nothing is dropped silently.** If instructions and tools alone do not fit the Model's limit, the turn ends with
-  that reason.
-- **Never compacted:** instructions, bindings, approvals, open work, unknown effects, the list of loaded Skills.
-- **Limits** (defaults from `harness.LIMITS`, `harness.py:21`; each has a ceiling, `harness.py:136`): tool calls per
-  turn 32, inferences per turn 40, calls in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1;
-  [new] offers 16, tools 128, sources 64. At a limit, the new request is refused; nothing held is forgotten.
-- **State is bounded** (`bounds.state`). The transcript leaves state when archived and summarized.
-- **Approvals bind to what they approve** [new]: README §6's rule, with Interaction's fields (`interaction.md` §3.5).
-  What the Agent puts in them:
-  - `binding` (`"<role>#<binding rev>"`), `operation`, `revision` (the tool revision string of I.3, so a changed offer
-    or a changed Tool both ask again), `scope` (the binding's end's authority as README §6 defines it, as its service states it, or `null`; for
-    an entry with `credential`, also the credential's `{principal, resource, scope}`, so a reference for another
-    principal or scope is not covered);
-  - `input_digest` (README §6) covers every field of the request (`op`, the `fixed` fields, the input, the
-    `expect_field`) after `paths` are mapped; the credential reference, obtained after the approval, is the one field
-    left out;
-  - `expires {uses, until?}`: a number of calls (default 1) and, optionally, `"turn:<seq>"`. There is no expiry by time
-    until a committed time input exists.
-
-  Which calls need approval is the owner's `approval` list. Only `choice == "approve"` is a yes; `deny`, any other
-  choice, `refused` and `uncertain` are no. Before a call is sent, the Agent re-checks every bound field against the
-  request it is about to send; any difference means asking again.
-- **A cut input is never approved** [decision B2 of 27 December]. The Agent always sends Interaction the whole
-  request (`input`, never `cut`; `interaction.md` §3.5). A request too large for one question (`too_long`) cannot be
-  approved by digest: it is covered only by a plan step whose `range` contains it, or the call is
-  `refused(not_approved: too_long)` as its result.
-- **Plan approvals carry an explicit input range** [new]. A plan step (`kind: plan`) names `binding`, `operation`,
-  `revision`, `scope` and `range` instead of `input_digest`. `range` names **every** field of the request to be sent
-  (except `op`, the credential reference and the `expect_field`, which `revision` fixes) with one of `{is: value}`,
-  `{one_of: [value]}` (≤ 16) or `{under: path}` (a mapped path field). The person sees each one
-  (`interaction.md` §3.5). A request with a field the range does not name, or outside it, is not covered and is
-  asked again. A plan step lasts `expires {uses, until: "turn:<seq>"}`, both shown.
-- **No open field by default** [decision B1 of 27 December]. A range never leaves a field open unless the entry's
-  `any_fields` names that field, with the reason its operation's specification gives (from the service's published
-  offer or the offerer's contract). Only then may the step use `{any: <reason>}` for it, shown with the reason.
-  Repeat safety is never such a reason, and the Agent refuses an offer or published entry whose `any_fields` gives
-  none (`bad_contract: any_fields`).
-- **Budgets are in the Model's units** [new]: the request is filled up to the Model's `describe` `context_tokens` less
-  `output_tokens` (`model.md` §3.2), estimated per text; `limits.request_chars` is used only when `describe` gives
-  `null`. Character limits (`message_chars`, `result_chars`) bound only what one message or result may be.
-- **The Agent manages only its own task budget** [decision C8 of 27 December]: the per-turn limits and the context
-  fill, both above. Spending across Agents is the Provider's and the Model backend's policy (`model.md`); the Agent
-  keeps no per-end Model limit and no budget of another executor, and the SDK has no budget system. A helper's
-  budget is its own Agent's, under the same rule.
-- **Unknown effects and sending again** [new: README §5, "Three things are kept apart"].
-  - The Agent never sends a call again by itself. An `uncertain` answer is recorded as an unsettled entry and shown to
-    the Model as "may have happened; not repeated".
-  - A later call with the same effect digest is `refused(uncertain_not_repeated)` while the entry is unsettled, unless
-    both hold: the Tool's `describe.effects.repeat_safe` names the operation, and the Tool's `check_effect` has
-    reported the first call **fenced** (`fenced` not `null`, `tool.md` §3.2). Then it is sent under a new key; the
-    first entry stays.
-  - An entry is closed only as README §5 allows: by evidence about that call (the Tool's `reconcile` or
-    `check_effect`, or a person's `resolve`), or by `superseded` (below).
-  - **`inspected`, as the Agent uses it** [decision A1 of 27 December]: the Agent never claims an inspection of its
-    own. What the Model saw (a file that looks unchanged, a listing) is not evidence that decides a call's effect. A
-    person's `resolve {disposition: not_happened, evidence}` is passed to the Tool's `check_effect`, which allows it
-    with basis `inspected` only while the call is fenced and only if the evidence decides the effect by the
-    operation's own rule; otherwise the Tool's refusal (`may_still_complete`, `evidence_required`, …) is the answer.
-  - **`superseded`, as the Agent uses it** [decision A2 of 27 December]: the Agent asks `check_effect {disposition:
-    superseded, by}` through the entry's resolver only when **all** hold: (1) the Tool reported the first call fenced;
-    (2) the later call went to the **same end**: the same binding at the same binding `rev` (after a binding change
-    the new end's calls never supersede the old end's), with the same `scope` and the same request (equal
-    `input_digest`); (3) the operation is in the Tool's `describe.effects.supersedable`; (4) the later call's result
-    is `ok` and not a reported failure (`error: true`, a non-zero exit, a partial result). The Tool judges (4) by the
-    operation's rule and may still answer `not_superseding`; then the entry stays. On `allowed`, the Agent records
-    it with `record_resolution` (`tool.md` §3.2).
-  - At the bound (64 unsettled), new calls that may have an effect are refused `unresolved_effects`; nothing is
-    forgotten.
-- **Lifetime and clean-up** [new]. What leaves state, and when; nothing in flight, pending or owed leaves:
-  - answered requests: on the caller's `release` (README §1);
-  - transcript events: once archived (or, with `archive` off, knowingly) and summarized;
-  - unsettled entries: only once settled and told, or handed over with their resolvers;
-  - approvals: when their uses or their turn are used up, or their binding changes;
-  - withdrawn or replaced offers and released bindings: once their end has gone back;
-  - helpers: when they have ended and their resolvers have been taken;
-  - files read: when stale, or beyond the newest `files_kept` (default 256).
-
-  The Agent itself ends after a `task`'s answer, after `close`, or after `Stop`, each only once nothing it sent is open.
-- **Trust boundaries.** Kept by the Agent's own code (its Worker is trusted for them): approvals and their re-check,
-  the `allow` list, which tools are shown, `delegation`, helper limits, the "never overridden" rule above. Kept by the
-  services: a Workspace end's scope (by the Workspace), a narrowed MCP end's tool list (by MCP), a credential's scope
-  (by Auth). Kept by **nobody in the system**: what an MCP tool or other outside program reaches once called; the
-  Agent claims no isolation for it.
-
-## I.6 Failure and recovery, as the caller sees it
+### I.5.2 What the caller does
 
 | Answer | What to do |
 |---|---|
@@ -532,651 +524,1108 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
 | `ok` with `unknown` | Settle each with `resolve`, or pass the `resolvers` on. Do not repeat the work before it is settled |
 | `refused(busy)` | Nothing was done. Send again later under a new key |
 | `refused(init_failed: …)` | The Model binding failed. `configure` a new `model` binding, or `close` |
-| `refused(not_permitted)` | The end lacks the right. Ask the owner for a narrowed end |
-| `refused(unbound)` | The end is a plain duplicate and carries nothing. Use an end the Agent made (`narrow`) |
-| `refused` on `offer_tool` | Nothing was registered; the end came back to you |
+| `refused(not_permitted)` / `refused(unbound)` | Ask the owner for a narrowed end |
+| `refused` on `offer_tool` or `configure` | Nothing was registered or changed; the ends came back |
 | `stale` notice (offerer) | The binding your offer follows changed; send a new revision bound to the new end, or withdraw |
 | `ended` notice (after `Stop`) | Settle or pass on `unknown`; report `leftovers` to whoever owns those resources |
 | no answer yet | Not a failure. The Agent holds no Worker while it waits |
 
-A Worker lost at any point changes nothing a caller sees: the next Worker continues from the last commit.
+A Worker lost at any point changes nothing a caller sees.
 
-## I.7 Endpoint rules
+## I.6 Effects
 
-- **Ends the Agent receives** come with `task`, `configure` or `offer_tool`, transferred in the same commit, or from
-  `lookup` and `prov` answers it asked for.
-- **Ends it gives back.** Each binding's end goes back to its service when the binding is released and no call uses it.
-  A refused `configure` or `offer_tool` gives its ends back to the sender. At its end the Agent owns nothing.
-- **Ends it passes on.** Only resolvers, with its answers; and to a helper, only what each binding's `delegation`
-  allows:
-  - `none` (default): no end to it is made for a helper;
-  - `{narrow: {op, fields}}`: the Agent asks the service for a narrower end (`narrow` on a Workspace, `derive` on Auth,
-    `narrow {tools}` on MCP) and passes only that. Narrowing limits what the service's own contract limits: for MCP,
-    which tools, not what those tools reach;
-  - `same`: the helper gets a duplicate, **only under strict conditions**, all checked when the binding or offer is
-    accepted (`bad_contract: delegation` otherwise): (1) the service's published contract says a duplicate carries
-    exactly the rights of the end duplicated, never more (a duplicate of a narrowed end keeps its narrowing); (2) the
-    end carries no authority of the parent's own: no Workspace or Sandbox scope, no credential reference;
-    (3) whoever binds it states it, and `inspect` shows it. The Model binding meets them; an MCP binding with a
-    credential does not.
-- **Helpers** [new as a contract; Sandbox route closed now]: a helper never receives the parent's Sandbox or
-  Interaction end. It gets the Model, a narrowed Workspace end, a derived Auth end, and any binding whose
-  `delegation` allows it. A helper that must run commands gets its own Sandbox, bound to its narrowed Workspace end.
-- **Helpers may ask through the parent** [new; optional, not the common path]. A helper gets no `interaction`
-  binding by default: its calls that need approval are `refused(not_approved: no one to ask)`, and work that needs
-  the user's decisions stays with the parent. Only with the `relay` feature on (I.4) is the helper's `interaction`
-  binding an end to the parent Agent with only the `relay` right, for an occasional question. The parent takes the
-  helper's `ask` (Interaction's request, unchanged), sends it through its own
-  `interaction` end with `tool` prefixed `"<helper>/"`, and answers the helper with Interaction's answer unchanged.
-  The parent approves nothing itself; the helper checks its own approvals. A relayed `ask` is withdrawn when the
-  helper withdraws it or ends; at most `parallel_calls` are open per helper. Without an `interaction` binding the
-  parent answers `refused(unavailable)`, which the helper takes as no.
+### I.6.1 The Agent's own
 
-## I.8 Use with no Session, Registry or Provider
+The Agent has no outside effect of its own; every effect is a call through a binding, under that service's contract.
+Its operations are effect-free except through the calls a turn makes. A turn's answer follows README §2 rule 5: `ok`
+with `status`, naming every unknown effect.
 
-A plain executor creates an Agent with a Model end only, offers it one tool, and gives it a task:
+### I.6.2 Approvals [new]
+
+README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which calls need approval is the owner's
+`approval` list.
+
+- **What an approval binds:** `binding` (`"<role>#<n>"`, the binding number of I.2.2), `operation`, `revision` (the tool
+  revision string, so a changed offer or a changed Tool both ask again), `scope` (the binding's end's authority as its
+  service states it, or `null`; for an entry with `credential`, also the credential's `{principal, resource, scope}`),
+  and `input_digest` over every field of the request to be sent (`op`, the `fixed` fields, the input, the
+  `expect_field`) after `paths` are mapped; the credential reference, obtained after the approval, is the one field left
+  out.
+- **How long:** `expires {uses, until?}`: a number of calls (default 1) and, optionally, `"turn:<seq>"`. No expiry by time
+  until a committed time input exists.
+- **Only `choice == "approve"` is a yes;** `deny`, any other choice, `refused` and `uncertain` are no. Before a call is
+  sent, every bound field is checked again against the request about to be sent; any difference means asking again.
+- **A cut input is never approved** [decision B2 of 27 December]. Interaction always gets the whole request. A request
+  too large for one question cannot be approved by digest: it is covered only by a plan step whose `range` contains it,
+  or the call is `refused(not_approved: too_long)` as its result.
+- **Plan approvals carry an explicit input range.** A plan step names `binding`, `operation`, `revision`, `scope` and
+  `range` instead of `input_digest`. `range` names **every** field of the request (except `op`, the credential
+  reference and the `expect_field`) with one of `{is: value}`, `{one_of: [value]}` (≤ 16) or `{under: path}` (a mapped
+  path field). A request with a field the range does not name, or outside it, is asked again. A plan step lasts
+  `expires {uses, until: "turn:<seq>"}`, both shown.
+- **No open field by default** [decision B1 of 27 December]. `{any: <reason>}` only for a field the entry's
+  `any_fields` names, with the reason its operation's specification gives. Repeat safety is never such a reason; an
+  offer or published entry whose `any_fields` gives none is refused `bad_contract: any_fields`.
+
+### I.6.3 Unknown effects and sending again (README §5)
+
+- The Agent never sends a call again by itself. An `uncertain` answer is kept as an unsettled entry and shown to the
+  Model as "may have happened; not repeated".
+- A later call with the same effect (same binding role, operation, fixed fields and input, or the same `effect_group`)
+  is `refused(uncertain_not_repeated)` while the entry is unsettled, unless the Tool's `describe.effects.repeat_safe`
+  names the operation **and** the Tool's `check_effect` has reported the first call fenced. Then it is sent under a new
+  key; the first entry stays.
+- An entry is closed only by evidence about that call (the Tool's `reconcile` or `check_effect`, or a person's
+  `resolve`), or by `superseded`.
+- **`inspected`** [decision A1 of 27 December]: the Agent never claims an inspection of its own. A person's `resolve
+  {disposition: not_happened, evidence}` is passed to the Tool's `check_effect`, which allows it only while the call is
+  fenced and only if the evidence decides the effect by the operation's own rule.
+- **`superseded`** [decision A2 of 27 December]: asked only when **all** hold: the Tool reported the first call fenced;
+  the later call went through the same binding (never a later binding of the role), with the same `scope` and the same
+  `input_digest`; the operation is in `describe.effects.supersedable`; the later result is `ok` and not a reported
+  failure. The Tool may still answer `not_superseding`; then the entry stays.
+- At most 64 unsettled entries. Room is reserved before sending: a call that could answer with an unknown effect is
+  sent only while unsettled entries plus such calls still open are fewer than 64, so every unknown effect is always
+  recorded. Without room, new calls that may have an effect are refused `unresolved_effects`, archive writes wait,
+  and a turn whose Model may have effects ends `limit`; nothing is forgotten.
+
+## I.7 Concurrency
+
+- **One turn at a time.** `message` and `task` are served in the order accepted. `stop`, `steer`, `inspect`,
+  `configure`, `instruct`, `offer_tool`, `withdraw_tool`, `resolve` and `Stop` are served while a turn runs.
+- **Repeats:** the same key and request gets the recorded answer until the caller releases the key (README §1).
+- **`steer` is never lost to the final answer.** A `steer` answered `ok` is applied in that turn: a final text from an
+  inference that did not show it is not the answer; one more inference is made. With no inference left, the turn ends
+  `status: "limit"`, `reason: "steer_unapplied"`. A `steer` that arrives after the turn's answer is `refused(no_turn)`.
+- **Changes take effect at defined points.**
+  - A tool offered or withdrawn: from its `ok`. An inference already sent keeps what it showed; a call it returns to a
+    changed tool is refused `tool_changed` and the Model is asked again with the new schema; a call to a withdrawn one
+    is refused `tool_withdrawn`.
+  - Instructions: at the next inference, or at once with `apply: "now"`.
+  - A feature turned off: no new request for it; open calls finish and are settled; its tools and text leave the next
+    input.
+- **A binding changes at once, with everything that depends on it** [new]. A `configure` never waits for calls in
+  flight. From its `ok` on, when a role gets a new end (or is released):
+  1. the role has a new binding number, so every tool revision of that role changes; calls already sent stay with the
+     old end, are answered there, and their answers are reported as of the old binding (`late` if their turn is over);
+     the old end goes back after its last call;
+  2. the role's published tools are read again from the new end before the next inference;
+  3. every offer with `follows: <role>` is stale: its tools are hidden and the offerer gets a `stale` notice; it comes
+     back only with a new revision (or is withdrawn);
+  4. every context source the role supplies (project instructions, Skills, files read) is read again before use;
+  5. approvals naming the old binding never match again;
+  6. work not yet sent on the old end is refused `tool_changed`.
+- **A Workspace switch additionally** resets the working directory, closes helpers made with ends of the old
+  Workspace, finds Skills again, and re-attaches the Sandbox explicitly: a Sandbox the Agent made is disposed of once
+  its commands have ended and a new one is made for the new Workspace when next needed; a Sandbox that was bound to the
+  Agent is hidden until the owner binds a Sandbox again (I.8.4).
+- **Sources can change under the same end.** Files and Skills may change while the Workspace end stays the same: the
+  Agent reads a context source again after anything that may have changed it (a call with `files: "changes"`,
+  `refresh`, a differing version) and never uses an answer read for an older state of that source.
+
+## I.8 Lifecycle
+
+### I.8.1 Creation
+
+Creation parameters: `bindings` (`{role: EndRef}`, ends transferred with the spawn; `model` unless a session target
+looks it up), `system`, `features`, `limits`, `approval`, `skills` (Skill locations), `once`, `home`, `stream`,
+`admin`, and the session-target inputs of I.4.7. No Workspace is required. With `admin: "separate"` the `admin_end`
+notice is the first thing the Agent sends.
+
+### I.8.2 Stop, close and ending
+
+- **`stop`** ends the current turn only (I.4.1).
+- **`close`** stops the turn, refuses queued work `closed`, waits for every call sent, cancels started commands,
+  closes helpers, gives every end back, then answers last and ends.
+- **The `Stop` notice [new; now no handler in `agent.py`].** From an end with `manage`, `Stop` is taken as a `close`
+  with no requester. It ends only when nothing it sent is open (README §6: read and ended are two facts). What `close`
+  would have answered goes in an `ended {unknown?, resolvers?, more?, leftovers}` notice to the end `Stop` came on,
+  transferring the resolvers (the rest by `unresolved` on that end). A `Stop` from an end without `manage` is dropped.
+- **`leftovers: [{what, out}]`** names what was not cleaned up: an owned Sandbox whose `dispose` was not `ok`, a started
+  command whose cancel was not `ok`, a helper whose `close` was refused.
+- **A refused `task` [new].** A `task` refused (`bad_request`, `too_long`, `busy`, `bad_binding`, `init_failed`) by an
+  Agent that has never had a turn and holds no unknown effect ends the Agent: it was made for that one task, nothing
+  went out, and nothing is answered last. In any other case a refused `task` is only refused.
+- **The Agent ends** after a `task`'s answer, after `close`, after `Stop`, or after a refused `task` as above, each only
+  once nothing it sent is open and every resolver is handed over.
+
+### I.8.3 Turn ended and effects settled are two facts
+
+A turn's answer (`message`) means the turn ended; it does not mean every effect is settled. A call still open when a
+turn is answered (after `stop`) is answered later: its result enters the transcript as `late`, and an unknown effect it
+produced is named in the next answer, in `inspect`, and with the last answer's resolvers. A `task`'s answer is the
+last one, so it comes only once every call is answered.
+
+### I.8.4 Sandbox lifetimes [new]
+
+- **Logical:** one Sandbox per Agent and Workspace. The Agent makes it through its `provider` binding when the
+  `sandbox` feature is first effective (attached to the working Workspace, or standalone with no Workspace), and holds
+  its management end. A Sandbox bound by the owner is used as it is and never disposed of by the Agent.
+- **Physical:** the runtime is the Sandbox's business: made at its first command, reused by later ones, released when
+  idle by the backend's policy (`sandbox.md` §7, §8). The Agent never decides it.
+- **Workspace switch:** the Agent never rebinds a Sandbox. It disposes of the one it made once its commands have ended
+  and makes a new one for the new Workspace (I.7).
+- **Ending:** the Agent disposes of the Sandbox it made before it ends; a `dispose` that is not `ok` is a leftover.
+
+### I.8.5 Lifetime and clean-up [new]
+
+What leaves the Agent, and when; nothing in flight, pending or owed leaves:
+- answered requests: on the caller's `release` (README §1);
+- transcript events: once archived (or, with `archive` off, knowingly) and summarized;
+- unsettled entries: only once settled and told, or handed over with their resolvers;
+- approvals: when their uses or their turn are used up, or their binding changes;
+- withdrawn or replaced offers and released bindings: once their end has gone back;
+- helpers: when they have ended and their resolvers have been taken;
+- Skills: when stale and not read again, on a Workspace switch, or with `skills` off;
+- files read: when stale, or beyond the newest `files_kept` (default 256).
+
+## I.9 Limits
+
+- **Limits** (defaults from `harness.LIMITS`, `harness.py:21`; each has a ceiling, `harness.py:136`): tool calls per
+  turn 32, inferences per turn 40, calls in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1;
+  [new] offers 16, tools 128, sources 64, Skills listed 64, Skills loaded 8, ends to the Agent 64. At a limit, the new
+  request is refused; nothing held is forgotten.
+- **Budgets are in the Model's units** [new]: the input is filled up to the Model's `describe` `context_tokens` less
+  `output_tokens` (`model.md` §4.2), estimated per text; `limits.request_chars` is used only when `describe` gives
+  `null`. Character limits (`message_chars`, `result_chars`) bound only what one message or result may be.
+- **The Agent manages only its own task budget** [decision C8 of 27 December]: the per-turn limits and the context
+  fill. Spending across Agents is the Provider's and the Model backend's policy; the Agent keeps no per-end Model limit
+  and no budget of another executor. A helper's budget is its own.
+- **Nothing is dropped silently.** If the never-cut items of I.1.3 do not fit, the turn ends with that reason.
+- **Never compacted:** instructions, bindings, approvals, open work, unknown effects, loaded Skill bodies.
+- **State is bounded** (`bounds.state`). The transcript leaves state when archived and summarized. Lists are paged
+  (README §7).
+
+## I.10 Examples
+
+A plain executor creates an Agent with a Model end only, offers it one tool, and gives it a task. No Session, Registry
+or Provider is involved:
 
 ```python
-@state
-def serve(self, ctx):
-    s = ctx.state
-    if s.agent is None:
-        model = ctx.duplicate(s.model)                      # an end to a Model the caller holds
+class Asker(StandardExecutor[AskerState]):
+    type = "example.asker"
+    control_field = "phase"
+
+    @handle(P.Reply)
+    def answered(self, ctx, m):                     # handlers only record
+        if m.key == 1:
+            ctx.state.result = m.out                # ok TurnResult, or refused: nothing was done
+
+    @state(Phase.START)
+    def start(self, ctx):
+        s = ctx.state
+        model = ctx.duplicate(s.model)                      # a Model end duplicates with the same rights
         s.agent = ctx.spawn("std.agent", lambda me: {"bindings": {"model": P.ref(model)}})
         ctx.transfer(model, via=s.agent)
         counter = ctx.duplicate(s.counter)                  # our own word-count executor
         ctx.transfer(counter, via=s.agent)
-        self.call(ctx, s.agent, {"op": "offer_tool", "offer": {
+        ctx.send(s.agent, P.Call(0, {"op": "offer_tool", "offer": {
             "source": "wc", "revision": 1, "endpoint": P.ref(counter),
             "tools": [{"name": "count_words", "description": "Count words in a text.",
                        "operation": "count", "input_schema": {"type": "object",
                        "properties": {"text": {"type": "string"}}, "required": ["text"]},
-                       "answer": "result"}]}}, "offer")
-        self.call(ctx, s.agent, {"op": "task", "text": "How many words are in 'to be or not to be'?"}, "task")
-    self.tend(ctx)
+                       "answer": "result"}]}}))
+        ctx.send(s.agent, P.Call(1, {"op": "task", "text": "How many words are in 'to be or not to be'?"}))
+        ctx.enter(Phase.WAIT)                               # WAIT has no function: it rests until answers come
 ```
 
-The caller handles three answers to `task`: `ok` with a `status`, `refused` (nothing was done), and names in `unknown`
+The caller handles three outcomes of `task`: `ok` with a `status`, `refused` (nothing was done), and names in `unknown`
 (here none, since `count` only reads).
 
 ---
 
-# Part II: internal design
+# Part II: reference implementation
 
-## II.1 State
+Binding on SEL's `std.agent` only. Written in README §8's order, under README §8a's rules: handlers digest messages
+into state; state functions decide, send and commit; one state function per activation; nothing in Worker memory.
 
-`AgentState` extends `ServiceState` (`keyed.py:53`: `calls`, `answers`, `links`, `next_key`, `strays`).
+## II.1 Contracts
 
-### II.1.1 Fields
+**Provided:** Part I; `session-target/v1` (`session.md` §4.4); the notices of I.4.6.
 
-| Field | Type | Meaning and invariant |
+**Required**, by role and operation (each from that executor's Part I only):
+
+| Role | Executor | Operations the Agent sends |
 |---|---|---|
-| `phase` | `Phase` | `IDLE PREPARE INFER ACT COMPACT CLOSING ENDED` |
-| `rights` | `dict[Endpoint, set[Right]]` | Ends to the Agent and their rights. The creation end has the six use rights, and `admin` only with `admin: true`. Only `narrow`, the separate `admin` end (`admin: "separate"`, made in the first commit) and a helper's `relay` end add an entry. No end holds both `admin` and a use right unless `admin: true` |
-| `features` | `dict[Feature, bool]` | `model` always true |
-| `bindings` | `dict[Role, Binding]` | One end per role; a `listing:<name>` binding also holds its `ListingRule` |
-| `instructions` | `{system: Text, user: Text, apply_now: bool}` | `Text = {text: str, rev: int}`. `system` from the creation parameters and `instruct` only |
-| `sources` | `dict[str, Source]` | What the context is built from (II.1.3) |
-| `offers` | `dict[str, Offer]` | By offer id `o<n>` |
-| `tools` | `dict[str, ToolRec]` | By name; names unique |
-| `approval` | `list[str]` | The owner's names and `<prefix>*` |
-| `approvals` | `list[Approval]` | Granted, with a use left, their turn current and their binding rev current |
-| `relayed` | `dict[str, Relay]` | Helpers' asks sent on through `interaction`: `{helper, key, ask_key}` |
-| `settings` | as `harness.LIMITS` and features | Committed at creation and by `configure`; never read from Worker configuration |
-| `inbox` | `list[Job]` | `message`, `task`, `refresh`, in order; at most `limits.inbox` |
-| `turn` | `Turn \| None` | Exists exactly in `PREPARE INFER ACT COMPACT` while serving a message or task |
-| `inference` | `Inference \| None` | The one inference in flight; exists exactly in `INFER` |
-| `work` | `dict[str, Work]` | The Model's calls of this turn and earlier ones still open |
-| `started` | `list[Started]` | Things calls started that must be stopped [now `state.py:113`] |
-| `helpers` | `dict[str, Child]` | [now `children`, `state.py:131`] |
-| `working_dir` | `dict[Role, str]` | Per Workspace binding; grants nothing |
-| `files_read` | `dict[str, FileSeen]` | By full path: `{binding_rev, version, stale}` |
-| `events`, `next_seq`, `summary`, `summary_through`, `archived_through`, `archive_head` | as [now] `state.py:202–207` | The transcript window |
-| `compaction` | `Compaction \| None` | Exists exactly in `COMPACT` |
-| `uncertain`, `settled`, `heir`, `askers`, `closer` | as [now] `state.py:197–219` | Unknown effects and the last answer |
-| `revision` | `int` | Raised by every `configure` that changes something |
+| `model` | Model (`model.md`) | `describe`; `infer` (turns and summaries) |
+| `workspace` | Workspace (`workspace.md`) | `describe`; `list`, `glob`, `search`, `read`, `stat` (project instructions, Skills); `narrow` (helpers, the Sandbox); the published offer's operations for the Model |
+| `archive` | Workspace | `write {exclusive: true}` |
+| `registry` | Registry (`registry.md`) | `lookup`, `list` |
+| `interaction` | Interaction (`interaction.md`) | `ask` (`approve`, `plan`, `authorize`; relayed asks); the `withdraw` message |
+| `auth` | Auth (`auth.md`) | `acquireCredential {resource, scope}`, `resolveAuthorization`, `derive` |
+| `provider:<name>` | Provider (`provider.md`) | `prov` (`std.sandbox`, `std.agent`, `std.model`) |
+| `sandbox` | Sandbox (`sandbox.md`) | `describe`; `bind` (management end, once); the published offer's operations; stop operations; `dispose` |
+| `listing:<name>` | MCP (`mcp.md`) or any listing source | `describe`; the rule's `list_op` and `operation`; `narrow {tools}` |
+| `offer:<id>` | any Tool (`tool.md`) | the entries' operations and `stop` operations |
+| any Tool binding | `tool.md` §4.2 | `resolver`, `check_effect`, `record_resolution`, `reconcile` |
+| a helper | `std.agent` (this Part I) | `configure`, `task`, `message`, `steer`, `inspect`, `stop`, `close`, `unresolved` |
 
-### II.1.2 Records
+## II.2 Message inventory
+
+**Received.**
+
+| # | Message | Endpoint |
+|---|---|---|
+| R1 | `call` with each operation of I.4.1 | ends to the Agent (`rights`) |
+| R2 | `call` with an unknown op, too large, from an end not in `rights`, lacking the right | ends to the Agent |
+| R3 | `call` repeated: same key and request (recorded or being served), same key with another request | ends to the Agent |
+| R4 | `call` that cannot be taken yet: no room in the inbox, the waiting list, the records of its end, or the state | ends to the Agent |
+| R5 | malformed `call` (not a call's shape), uninterpretable bytes | any |
+| R6 | `release {below}` | ends to the Agent |
+| R7 | `Stop` notice, from an end with or without `manage` | ends to the Agent |
+| R8 | `withdraw {key}` | a relay end (a helper withdrawing a relayed `ask`); any other end |
+| R9 | `env {ep}` | the creation channel (session target), first time; any other time |
+| R10 | `reply` to a call the Agent sent, by purpose (II.3, `Purpose`) | the binding end or helper end it was sent to |
+| R11 | `reply` that matches no pending call (key unknown, another end, another request) | any |
+| R12 | our own `call` returned unread (both ends of its channel are ours) | a returned channel |
+| R13 | `ended` notice | a helper end (after the parent's `Stop`) |
+| R14 | any other well-formed standard message (`member`, `leave`, `offer`, `consent`, `moved`, `prompt`, `respond`, `resolved`, `not_admitted`, a `stale` or `admin_end` not expected) | any |
+| R15 | an end transferred with a request (`task`, `configure`, `offer_tool`) or in an answer | the request's or answer's channel |
+
+**Sent.** Replies to every taken call; `release` to every service (shared bookkeeping); `call`s of II.1; the
+`withdraw` message (to `interaction`, for a question nobody waits for; for a relayed ask the helper withdrew); `Stop`
+(to a helper's end, only as the parent's own `Stop` passes down); the notices of I.4.6; `member` and `leave` to a
+session's Registry (SEL5.4); transfers: resolvers with the last answer, narrowed ends, the admin end, ends back to the
+sender of a refused request, binding ends back to their service, ends passed to helpers, a narrowed Workspace end to
+the Sandbox's `bind`.
+
+## II.3 State schema
+
+`AgentState` extends `ServiceState` (`keyed.py:53`): `next_key`, `calls: dict[CallId, Pending]` (end, request; used for
+correlation and `release`), `links`, `answers` (queued replies: every reply, the turn's `TurnResult` and the last
+answer included, goes through `answers` so that U1 writes its `records` entry with it; ≤ 32 per end, as `records`),
+`strays`. These keep their shared meaning.
+
+### II.3.1 Types
 
 ```
-Binding   = {end: Endpoint, rev: int, open: int, owned: bool, releasing: bool,
-             delegation: "none" | "same" | {narrow: {op, fields}}, offer: str | None}
-             # rev: raised when the role gets a new end. open: calls outstanding on it.
-             # owned: the Agent made the resource behind it (a provisioned Sandbox): disposed of before giving back.
-Offer     = {via: Endpoint, source: str, revision: int, role: Role, tools: [str], follows: Role | None,
-             stale: int | None}     # stale: the followed binding's rev that made it stale; tools hidden
-ToolRec   = {entry: ToolEntry, role: Role, rev: int, source: str, hidden: bool}
-             # rev: raised whenever entry or role changes. hidden: withdrawn, or its feature off.
-Inference = {id: int, turn: int, instr_rev: (int, int), shown: dict[str, (Role, int, int)], obsolete: bool}
-             # shown: tool name -> (role, binding rev, tool rev) as sent
-Turn      = {job: Job, seq: int, calls: int, inferences: int, stopped: bool, end: str | None,
-             status: TurnStatus, steer: [str], steer_shown: int, once: bool}
-             # steer_shown: how many of steer the last inference showed; a final text with fewer is not final
-Work      = {cid: str, turn: int, tool: str, role: Role, binding_rev: int, tool_rev: int, req: dict,
-             digest: str, input_digest: str, status: WorkStatus, approval: Approval | None, consents: int}
-             # digest: the repeat guard of (role, operation, fixed, input) [now harness.py:482];
-             # input_digest: as in I.5 (README §6), bound by approvals
-WorkStatus = CHECKED | ASKING | APPROVED | CREDENTIAL | CONSENT | SENT
-Approval  = {binding: str, operation: str, revision: str, input_digest: str | None, range: Range | None,
-             scope: object | str | null, expires: {uses: int, until?: str}, used: int}
-             # exactly one of input_digest (a single call) and range (a plan step, I.5)
-Range     = {field: {is: v} | {one_of: [v]} | {under: path} | {any: reason}}
-             # every field of the request but op, the credential reference and expect_field;
-             # {any: reason} only for a field the entry's any_fields names, with its reason (I.5)
-Unsettled = as [now] state.py `uncertain` entries, plus  fenced: bool, superseded_by: str | None
-Source    = {kind: str, supplier: Role, version: str | None, status: due|asked|held|stale|failed,
-             required: bool, limit: int, asked_rev: int}
-Compaction = {through: int, archived: bool, asked: bool}
-Child     = as [now] state.py:131, plus  passes: dict[Role, "dup" | "narrowed" | "derived"]
+Phase     = IDLE | PREPARE | INFER | ACT | COMPACT | CLOSING | ENDED
+Role      = "model" | "workspace" | "archive" | "registry" | "interaction" | "auth" | "sandbox"
+            | "provider:<name>" | "listing:<name>" | "offer:<id>"
+BindingId = int                # from next_binding; never reused; shown as "<role>#<id>"
+CallId    = int                # the key of a call the Agent sent (ServiceState.next_key); never reused
+Right     = "converse" | "configure" | "observe" | "offer" | "settle" | "manage" | "admin" | "relay"
+Text      = {text: str, rev: int}
+Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE | SKILL_INDEX | SKILL_BODY
+          | INFER | SUMMARY | ARCHIVE | APPROVE | AUTHORIZE | CREDENTIAL | INVOKE | STOP_STARTED
+          | WS_NARROW | BIND | DISPOSE | HELPER | RELAY | RESOLVER | CHECK | RECORD | RECONCILE
 ```
 
-- `Pending.about` (`keyed.py:40`) carries, for every call, `"<purpose>:<name>:<rev>"`. `rev` is the binding, source or
-  inference revision the answer must still match (II.2.3). The shared `Pending` type is unchanged.
+### II.3.2 Fields
 
-### II.1.3 Sources
+| Field | Type | Initial | Fact | Changed by | Created / removed | Invariant, max |
+|---|---|---|---|---|---|---|
+| `phase` | `Phase` | `IDLE` | the control state | `ctx.enter` in state functions only | – | `CLOSING` leads only to `ENDED` |
+| `rights` | `dict[Endpoint, set[Right]]` | `{creation end: use rights, + admin if admin is true}` | ends to the Agent and their rights | IDLE (admin end), U3 (`narrow`), ACT (relay end) | removed when its channel closes | no end holds `admin` and a use right unless `admin` is true; ≤ 64 |
+| `admin_due` | `bool` | `admin == "separate"` | the admin end is still to be made | IDLE step 2 | – | true only before the first answer |
+| `records` | `dict[Endpoint, dict[str, Rec]]` | `{}` | answers sent, kept for repeats | U1 (written with the reply); `release` handler | removed below `below`, or with the channel | ≤ 32 per end |
+| `settings` | `Settings` | creation parameters | features, limits, `approval`, `allow`, `once`, `admin`, `stream`, `home`, `skills`, `working_dir` | `configure` handler; `task` handler (H5: `once = true` and `allow`, once, before any turn) | – | each limit ≤ its ceiling; `features.model` true |
+| `revision` | `int` | 0 | configuration revision | `configure` handler | – | +1 per changing `configure` |
+| `instructions` | `{system: Text, user: Text}` | creation | the instruction texts | `instruct`, `configure` handlers | – | `system` only from creation and `instruct`; `system` ≤ the system limit, `user` ≤ `message_chars` |
+| `bindings` | `dict[BindingId, Binding]` | from creation `bindings` | every end held for a role, current or releasing | handlers (`configure`, `task`, `offer_tool`, answers of `lookup`/`prov`, `dispose`); CLOSING C11; U8 (removal) | a binding leaves when U8 has given its end back | ≤ 64 + releasing ones |
+| `active_bindings` | `dict[Role, BindingId]` | one per creation role | the current binding of each role | the same handlers | – | each value is in `bindings`, with that role, not `RELEASING`/`DISPOSE_DUE`/`DISPOSING` |
+| `next_binding` | `int` | count of creation roles | – | wherever a binding is made | – | greater than every `BindingId` |
+| `sources` | `dict[str, Source]` | all `DUE` (II.3.4) | what context is built from | handlers (invalidate, answers); PREPARE (asked) | a source leaves with its supplier binding | ≤ 64 |
+| `offers`, `next_offer` | `dict[str, Offer]`, `int` | `{}`, 0 | accepted offers by id `o<n>` | `offer_tool`, `withdraw_tool`, `configure` handlers | leaves when its end has gone back | ≤ 16 |
+| `tools` | `dict[str, ToolRec]` | `{}` | the tool table by Model-visible name | handlers (offers, listings, published offers, features) | leaves with its offer or binding | names unique; ≤ 128 |
+| `skills` | `dict[str, Skill]` | `{}` | the Skill index and loaded bodies | `SKILL_*` answer handlers; invalidation | II.5.10 | ≤ 64 listed, ≤ 8 loaded |
+| `skill_notes` | `list[str]` | `[]` | Skills dropped or unloaded since the last inference, to be told to the Model | Skill handlers, binding change (drop, unload); PREPARE row 14 (cleared in the `infer` commit) | cleared when shown | ≤ 64 (beyond: one note "and others") |
+| `approvals` | `list[Approval]` | `[]` | granted approvals with uses left; plan steps are approvals with `range` | approval answer handler; ACT (use); invalidation | removed when used up, its turn ends or its binding is not active | ≤ 64 |
+| `credentials` | `dict[(str, str), CredRef]` | `{}` | credential references obtained, by `(resource, scope)` | H42 (kept); binding change of `auth` (all removed) | removed with the `auth` binding; beyond the max the oldest not named by unsent work | ≤ 32 |
+| `inbox` | `list[Job]` | `[]` | `task`, `message`, `refresh` accepted, in order | handlers; IDLE (head taken); CLOSING (refused) | – | ≤ `limits.inbox` |
+| `refresh` | `{job: Job, stopped: bool} \| None` | `None` | the `refresh` being served; `stopped`: a `stop` arrived while it is served | IDLE (made); stop handler (`stopped`); PREPARE rows 1, 9 (removed) | – | set only in `PREPARE` without `turn` |
+| `turn` | `Turn \| None` | `None` | the turn being served | IDLE (made); turn answer (removed) | – | set exactly in `PREPARE INFER ACT COMPACT` |
+| `inference` | `Inference \| None` | `None` | the one inference in flight | PREPARE (made); handlers (`answer`, `obsolete`); INFER (removed) | – | set exactly in `INFER` |
+| `compaction` | `Compaction \| None` | `None` | the summary being made | PREPARE (made); handlers; COMPACT (removed) | – | set exactly in `COMPACT` |
+| `work`, `next_work` | `dict[str, Work]`, `int` | `{}`, 0 | the Model's calls not yet in the transcript | INFER (made); ACT; result handlers (removed) | removed when its result is an event | ≤ 2 × `turn_tool_calls` |
+| `pending` | `dict[CallId, PendingCall]` | `{}` | what each call sent is for, and for which binding and generation | the state function that sends (same commit); the answer's handler (removed) | – | keys equal `calls` keys |
+| `started`, `next_started` | `list[Started]`, `int` | `[]`, 0 | things calls started that may need stopping, by `id` | invoke handler; stop and close handlers (`due`); U6 (`sent`); stop answer handler H44 (removed, matched by `PendingCall.started`) | removed when its stop answer is in | ≤ 32 |
+| `helpers`, `next_helper` | `dict[str, Child]`, `int` | `{}`, 0 | helper Agents | ACT; helper answer handlers (set the `*_due` flags); U9 (clears them; removes a `release_due` helper); CLOSING | removed by U9 when `release_due` | ≤ `limits.helpers` live |
+| `relayed` | `dict[str, Relay]` | `{}` | helpers' asks passed to `interaction` | `ask` handler; U4; answers; `withdraw` handler (H24) | removed when answered to the helper, or withdrawn by it | ≤ `parallel_calls` per helper |
+| `withdrawals` | `list[CallId]` | `[]` | questions to withdraw | handlers (stop, work gone, relay withdrawn); U4 | removed when sent | each names a pending `APPROVE`/`AUTHORIZE`/`RELAY` call |
+| `notices` | `list[Notice]` | `[]` | notices to send (`stale`, `admin_end`) | handlers; IDLE; U2 | removed when sent | ≤ 16 |
+| `returns` | `list[{end, via}]` | `[]` | ends to give back: to the sender of a refused request, or over the channel an end came on in an answer not kept (II.4, rule for ends) | handlers | removed by U1 (in the commit of the refusal, if any) | each `end` owned; ≤ 64 |
+| `narrows` | `list[{job, rights}]` | `[]` | accepted `narrow` requests; `rights` decided by H18 (a subset of the asking end's) | `narrow` handler; U3 | removed when answered, or when the asking end's channel closes | ≤ 8 |
+| `working_dir` | `str` | `settings.working_dir` | the working directory in the current Workspace | `configure`; Workspace switch (reset) | – | grants nothing |
+| `files_read` | `dict[str, FileSeen]` | `{}` | files the Model read, by path | invoke handler; invalidation | stale ones, or beyond `files_kept` | ≤ `files_kept` |
+| `events`, `next_seq`, `summary`, `summary_through`, `archived_through`, `archive_head` | as [now] `state.py:202–207`, each event with `archive: Archive` | empty | the transcript window | turn steps, handlers, COMPACT; U7 (`SENT`); H39 (`ACKED`, `FAILED`, `NEW` again) | events leave when summarized | `summary_through ≤ archived_through` with `archive` on; events within half of `bounds.state` (II.7) |
+| `last_input` | `InputReport \| None` | `None` | what the latest inference received | PREPARE (with the `infer` send) | replaced by the next | one section per part of I.1.3 |
+| `unsettled`, `settled` | `list[Unsettled]`, `list[str]` | `[]` | unknown effects; the last 64 settled ids | invoke, helper, Model and archive handlers; `resolve` handler; effect answers (all set `next`, `end_due`); binding change and CLOSING C8 (`end_due`); U5 (clears what it sent) | II.5.10 | `len(unsettled) + reserved ≤ 64`: `reserved` (pure) counts pending calls that may answer `uncertain` with an effect (an `invoke` whose operation may have an effect or start something, a turn `infer` to a Model not of class `read`, an archive `write`) plus `started` entries (their stop may answer `uncertain`; an `invoke` answer that starts something moves its reservation to the `Started`, and an `uncertain` one starts nothing). `room = 64 − len(unsettled) − reserved`; such a call is sent only with `room > 0`, so H37, H39, H43 and H44 always have a place for an `uncertain`. **Inheriting from a helper** (H46, H47, C5) takes at most `room` entries with their resolvers; the rest stays with the helper, as README §5's `more` allows: `unresolved_due` is set and the helper is not released until all are taken, so the bound holds without dropping any entry |
+| `heir`, `askers` | `Endpoint \| None`, `list[Job]` | `None`, `[]` | who got the last answer; `unresolved` waiting | last answer; `unresolved` handler; U1 (answered); `heir` cleared when its channel closes | – | ≤ 8 askers |
+| `last_sent` | `bool` | `False` | the last answer was sent | the last answer's commit (CLOSING) | – | true only in `CLOSING` (C13) and `ENDED` |
+| `closer` | `Closer \| None` | `None` | what ends the Agent, answered last | `close` (`job`), `Stop` (`stop`) and refused-`task` (H6) handlers; turn answer (`task`, II.5.8) | – | set ⇒ phase `CLOSING` or about to enter it; each field set at most once |
+| `leftovers` | `list[{what, out}]` | `[]` | what could not be cleaned up | stop, dispose, helper `close` answers | sent with the last answer | ≤ 32 (beyond: counted in one entry) |
+| `joined`, `init_failed` | `bool`, `str \| None` | `False`, `None` | `member` sent; the Model cannot be had | U2; `lookup`/`prov` handler for `model` | – | – |
 
-| Source | Supplier | Becomes `stale` when | Required |
+### II.3.3 Records
+
+```
+Rec        = {req: dict, out: dict}
+Settings   = {features: dict[str, bool], limits: dict[str, int], approval: [str], allow: [str] | None,
+              once: bool, admin: "none" | "owner" | "separate", stream: str, home: str, skills: [str],
+              working_dir: str}
+Binding    = {role: Role, end: Endpoint | None, status: WANTED | ASKED | ACTIVE | RELEASING | DISPOSE_DUE | DISPOSING | FAILED,
+             # RELEASING: give the end back once invariant 6 holds; DISPOSE_DUE: dispose first (owned, not yet
+             # disposed); both set by whoever releases the binding, never chosen by U8, and in the same mutation
+             # the binding leaves `active_bindings` (if it is there) and every tool of it is hidden
+              owned: bool,                         # the Agent made the resource (a Sandbox): disposed of before giving back
+              delegation: "none" | "same" | {narrow: {op, fields}},
+              rule: ListingRule | None, offer: str | None,
+              name: str | None,                    # looked up by this name (session target), or made by `prov`
+              sandbox: SandboxUse | None, why: str | None}
+SandboxUse = {ws: BindingId | None,                # the Workspace binding it is attached to; None: standalone.
+                                                   # Set by H30 when the `sandbox` binding is made
+                                                   # (`active_bindings.get("workspace")`), never changed: a Workspace
+                                                   # switch disposes this Sandbox and its successor's H30 sets its own
+              attach: NONE | NARROWING | NARROWED | BINDING | BOUND | FAILED,
+              ws_end: Endpoint | None}             # the narrowed Workspace end: set by H45 (NARROWED), cleared by
+                                                   # the `bind` send that transfers it (BINDING)
+Source     = {supplier: BindingId | None, gen: int, asked: int | None, held: int | None,
+              version: str | None, failed: str | None, required: bool, cursor: str | None}
+             # gen: raised by every invalidation. asked/held: the gen a request was sent for / an answer was kept for.
+             # stale ⇔ held != gen; due ⇔ stale and asked != gen
+Offer      = {via: Endpoint, source: str, revision: int, binding: BindingId, tools: [str],
+              follows: Role | None, stale: BindingId | None}
+ToolRec    = {entry: ToolEntry, binding: BindingId | None,        # None: the Agent's own tool
+              source: str, rev: int, hidden: str | None}          # rev: +1 on every change of entry or binding
+Skill      = {location: str, description: str, version: str | None, binding: BindingId, gen: int,
+              state: LISTED | LOADING | LOADED | STALE, body: str | None, body_version: str | None}
+Turn       = {job: Job, seq: int, calls: int, inferences: int, stopped: bool, end: str | None,
+              status: completed | stopped | limit | failed, steer: [str], compact_failed: bool}
+Inference  = {id: int, turn: int, shown: dict[str, (BindingId | None, int)],   # tool -> (binding, ToolRec.rev)
+              instr: (int, int), steer_shown: int, obsolete: bool, answer: dict | None}
+Compaction = {id: int, through: int, asked: bool, answer: dict | None}
+Work       = {cid: str, turn: int, tool: str, binding: BindingId | None, tool_rev: int, req: dict,
+              digest: str, input_digest: str, scope: object | None,
+              status: CHECKED | ASKING | APPROVED | CREDENTIAL | CONSENT | CONSENTING | AUTHORIZED | SENT | OWN,
+              approval: Approval | None, consents: int, auth_pending: object | None, helper: str | None}
+             # CHECKED: checks passed; APPROVED: its approval held; CREDENTIAL: acquireCredential or
+             # resolveAuthorization out; CONSENT: an authorize ask due; CONSENTING: it is out; AUTHORIZED:
+             # resolveAuthorization {auth_pending} due. A credential reference returns it to CHECKED/APPROVED.
+             # OWN: an Agent's own tool (skill__load, agent__*), moved on by its own calls
+PendingCall = {purpose: Purpose, binding: BindingId | None, gen: int,
+               work: str | None, helper: str | None, effect: str | None, source: str | None,
+               started: int | None}                # STOP_STARTED: the `Started.id`
+             # gen: the generation it is for: the source's gen, the inference id, the compaction id; 0 otherwise
+Approval   = {binding: str, operation: str, revision: str, input_digest: str | None, range: Range | None,
+              scope: object | None, expires: {uses: int, until?: str}, used: int}
+Range      = {field: {is: v} | {one_of: [v]} | {under: path} | {any: reason}}
+Unsettled  = {call_id: str | None, binding: BindingId, what: {tool, op, request (cut)}, digest: str,
+              input_digest: str, scope: object | None, end: Endpoint | None,   # end: a resolver
+              asked_end: bool, told: bool, given: bool, fenced: bool,
+              resolving: Job | None, decision: dict | None, reconciled: bool,
+              next: RECONCILE | CHECK | RECORD | None,   # the evidence step due and not yet sent (U5 sends, clears)
+              candidate: str | None,                     # a later call's call_id to check as superseding
+              end_due: bool}                             # a resolver end is due (U5 asks once per binding)
+             # next is set by the handler of the step before: H43/H37/H39 (RECONCILE where offered), H16
+             # (CHECK for resolving), H43 (CHECK with candidate, if next is None; else kept for later), H49
+             # (RECORD after allowed; CHECK for a waiting candidate; None otherwise)
+Child      = {end: Endpoint | None, status: MAKING | READY | WORKING | CLOSING | ENDED, once: bool,
+              task: str | None,                    # the work cid waiting on it
+              progress: dict | None, result: dict | None,
+              give_back: [Endpoint],               # ends made for it, not yet passed or returned
+              close_due: bool, stop_due: bool, unresolved_due: bool,
+              release_due: bool}                   # ENDED, nothing pending to it, resolvers taken: U9 returns
+                                                   # give_back, closes its end, removes the entry
+Started    = {id: int, binding: BindingId, req: dict, turn: int, due: bool, sent: bool}
+Relay      = {helper: str, job: Job, call: CallId | None}
+Closer     = {job: Job | None, task: {job: Job, result: TurnResult} | None, stop: Endpoint | None}
+             # job: the `close`; task: the `task` whose turn ended, with its result; stop: a Stop's end. All None: a refused
+             # one-shot `task` (H6), nothing to answer last
+Notice     = {to: Endpoint, msg: dict}
+FileSeen   = {binding: BindingId, version: str | None, stale: bool}
+CredRef    = {ref: str, principal: str, binding: BindingId}   # binding: the `auth` binding it came from
+Archive    = NEW | SENT | ACKED | FAILED | None                # None with `archive` off
+InputReport = {inference: int, digest: str, sections: [{part, items, size, cut}], archived: str | None}
+```
+
+### II.3.4 Sources
+
+| Source | Supplier | Invalidated (`gen + 1`) when | Required |
 |---|---|---|---|
-| `instr.system` | creation parameter | never | yes |
-| `instr.user` | owner's `configure` | the owner changes it | yes |
-| `instr.project` | `workspace` | working dir or Workspace changes; the Agent edits such a file; a call with `files: changes` ran | no |
-| `skills.index` | `workspace` or Skills executor | `refresh`, a switch, a change under the Skills folder | no |
-| `skill:<name>` | same | its file changes | no |
-| `model.limits` | `model` (`describe`) | the `model` binding changes | yes |
-| `listing:<name>` | that binding | `refresh`, a list-changed notice, an `unknown_tool` answer | no |
-| `registry.list` | `registry` | `refresh`, the binding changes | no |
-| `binding:<role>` (published offer or rule) | that binding (`describe`) | the binding changes, `refresh` | no |
-| `file:<path>` (files read) | `workspace` | a call with `files: changes` whose answer does not list every change; a switch | no |
+| `describe:<binding>` | that binding (`describe`) | the binding is made; `refresh` | yes for `model` |
+| `instr.project` | `workspace` | working dir or Workspace changes; a Model call with `files: "changes"` ran; a read shows another version | no |
+| `skills.index` | `workspace` | `refresh`; a Workspace switch; a call with `files: "changes"` touching a Skill location (or naming no path) | no |
+| `skill:<name>` | `workspace` | the index entry changed; the conditions of `skills.index`; a read shows another version | no |
+| `listing:<name>` | that binding | `refresh`; a `tool_changed` or `unknown_tool` answer from the source; the binding changes | no |
+| `registry.list` | `registry` | `refresh`; the binding changes | no |
 
-`PREPARE` asks only for sources that are `due` or `stale` and needed by this turn. Entering it never re-reads
-everything.
+A new supplier binding makes its sources anew with `gen` one higher than before, so no answer for the old binding can
+match. PREPARE asks only for sources that are due and needed by this turn.
 
-### II.1.4 Invariants (checked at every commit, as `check` does now, `agent.py:57`)
+### II.3.5 Invariants (checked by `check` at every commit, as now `agent.py:57`)
 
 1. `turn` is set exactly in `PREPARE INFER ACT COMPACT`; `inference` exactly in `INFER`; `compaction` exactly in `COMPACT`.
 2. `CLOSING` and `ENDED` are never left except `CLOSING → ENDED`.
-3. At most one inference and one summary are outstanding.
-4. Work is `SENT` exactly when a call for it is outstanding [now `agent.py:67`].
-5. A `SENT` work's `binding_rev` and `tool_rev` equal those its inference showed, or the tool was not changed before it
-   was sent.
-6. `Binding.open` equals the number of outstanding calls to its end.
-7. A binding's end is given back only with `open = 0` and no tool of it visible.
-8. Every tool name maps to one `ToolRec`; every visible `ToolRec.role` has a binding.
-9. An offer's end is held exactly while its offer exists or calls on it are open.
-10. `summary_through ≤ archived_through` when `archive` is on [now `agent.py:69`]; with it off, compaction drops text and
-    `inspect` says so.
-11. An unknown effect leaves `uncertain` only as settled [now `agent.py:71`].
-12. `SENT` work has an `approval` matching it whenever its tool needs approval.
-13. A stopped turn has only `SENT` work.
-14. No tool of a stale offer is visible; no approval names a binding rev other than the current one.
-15. Every Model-input field of a `SENT` request is outside `op`, `fixed`, the credential field and `input_field`.
+3. At most one `INFER` and one `SUMMARY` call are pending.
+4. `pending` and `calls` have the same keys. A work is `SENT` exactly when an `INVOKE` call names it.
+5. Every `pending[k].binding` is in `bindings`; a binding is `RELEASING`, `DISPOSE_DUE` or `DISPOSING` only if it is
+   not active.
+6. A binding's end is given back only with no pending call on it, no visible tool of it, and every unsettled entry on it
+   holding a resolver or refused one.
+7. Every tool name maps to one `ToolRec`; every visible `ToolRec.binding` is active.
+8. A `SENT` work's `binding` and `tool_rev` equal those its inference showed.
+9. `SENT` work has an `approval` matching it whenever its tool needs approval.
+10. A stopped turn has only `SENT` or `OWN` work.
+11. No tool of a stale offer is visible; no approval names a binding that is not active.
+12. Every Model-input field of a `SENT` request is outside `op`, `fixed`, the credential field and `input_field`.
+13. For every source, `held ≤ gen` and `asked ≤ gen`.
+14. A `LOADED` Skill has `body` and was read for its current `gen`.
+15. An unknown effect leaves `unsettled` only as settled or given (now `agent.py:71`).
+16. `summary_through ≤ archived_through` when `archive` is on (now `agent.py:69`).
+17. `records` holds only answers that were sent.
+18. `last_sent` ⇒ `pending` and `bindings` are empty and `closer`'s answers are queued or sent.
+19. A helper with `end` None is `MAKING` with its `prov` pending, or `ENDED`.
 
-### II.1.5 Initial state, rest and termination
+### II.3.6 Feature conditions (plain Python)
 
-- **Initial:** `phase = IDLE`; `bindings` from the creation parameters; `sources` all `due`; `features` from the
-  parameters, `model` true. No Workspace is required. With `admin: "separate"`, the first commit makes the `admin`
-  end, enters it in `rights` and transfers it to the creator in `admin_end {end}` (I.2.1).
-- **Rest:** an activation ends with nothing to send. The Agent holds no Worker in any phase while it waits for answers.
-- **Termination:** in `ENDED` with no ends, `terminate` [now `agent.py:368`]. `ENDED` is reached from `close`, a
-  one-shot `task`'s answer or `Stop`, only with no call open and every resolver handed over (I.5, "Lifetime").
+A feature is enabled by a setting, an endpoint and a state condition, written as plain pure functions; every guard that
+needs a feature calls one. No registry of features:
 
-## II.2 Handlers
+```python
+def active(s, role):                 # the role's current binding, if its end is held
+    b = s.bindings.get(s.active_bindings.get(role))
+    return b if b is not None and b.status is ACTIVE else None
 
-### II.2.1 Requests
+def skills_on(s):    return s.settings.features["skills"] and active(s, "workspace") and bool(s.settings.skills)
+def project_on(s):   return s.settings.features["instructions"] and active(s, "workspace")
+def sandbox_on(s):   return s.settings.features["sandbox"] and (active(s, "sandbox") or sandbox_provider(s))
+def helpers_on(s):   return s.settings.features["helpers"] and agent_provider(s) and s.settings.limits["depth"] > 0
+def relay_on(s):     return helpers_on(s) and s.settings.features["relay"] and active(s, "interaction")
+def archive_on(s):   return s.settings.features["archive"] and active(s, "archive")
+def compact_on(s):   return s.settings.features["compaction"] and not s.turn.compact_failed
+```
 
-Common steps [now `keyed.py:147`]: too large → `refused(too_large)`; unknown op → `refused(unknown_op)`; no room or the
-same call being served → defer. Then, per operation, after the rights check (`unbound` for an end not in `rights`,
-`not_permitted` for one lacking the operation's right):
+## II.4 Handlers
 
-| Op | Accept | Refuse | Defer |
+**Shared steps for every `call`** (`keyed.py:146`, extended), in this order: not a call's shape → stray; our own call
+returned unread (R12) → its pending entry is taken as answered `refused(returned)`; too large → `too_large`; op not in
+`OPS` → `unknown_op`; end not in `rights` → `unbound`; right missing → `not_permitted`; same key with a record → the
+recorded answer if the request is equal, else `conflict`; same key being served → defer until it is answered; no room
+in `answers` or `records` of the end → defer until an answer is sent or a `release` arrives; then the operation's row.
+"Queue" means appending to `answers`; U1 sends it.
+
+Abbreviations: *any* = every control state; *live* = not `CLOSING`/`ENDED`; refusals in a live-only row are `closed`
+in `CLOSING` and `ENDED`.
+
+**Handlers never call `ctx.enter`.** The last column names what acts on the record: a U step, or a guard of the
+current control state's function (which moves on by its own guards, so no precondition is broken).
+
+**Ends in answers.** An end carried by an answer is kept only as its row says. An end in an answer that is consumed
+without being kept (uncorrelated, not current, its work, entry or binding gone: H28, H29, H30, H37, H40, H46, H48, H49)
+goes to `returns` with `via` the channel it came on, except a Workspace end returned by a refused Sandbox `bind`, which
+goes back over itself (H45); U1 gives it back. An end in a relayed answer goes on to the helper
+with it (H48).
+
+| # | Contract | Message | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Acted on by |
+|---|---|---|---|---|---|---|---|---|---|
+| H1 | README §1 | malformed call, bytes | any | – | any | shape | `strays += 1` | consume | – |
+| H2 | README §1 | call: unknown op, too large, unbound, not permitted, conflict | rights end | – | any | shared steps | refusal queued | consume | U1 |
+| H3 | README §1 | call repeated, recorded | rights end | as first | any | same request | recorded answer queued | consume | U1 |
+| H4 | README §1 | call repeated, being served; no room | rights end | as first | any | – | none | defer: until answered; until room | – |
+| H5 | I.4.1 `task` | `{text?, input?, bindings?, allow?}` | rights end | `converse` | live | form; size; ends of `bindings` owned; no turn and empty inbox | `settings.once = true`, `settings.allow`; bindings made (II.5.10); job to `inbox` | consume | IDLE guard 6 |
+| H6 | I.4.1 `task` refused | as H5 | rights end | `converse` | any | `bad_request`, `too_long`, `closed`, `busy`, `bad_binding` | refusal queued; carried ends to `returns`; in a live state, when the Agent has never had a turn (`next_seq == 0`), has no unsettled entry, an empty inbox and no `closer`: `closer = {}` (the refused one-shot `task` ends the Agent, I.8.2; nothing went out, nothing to answer last, no resolver needs an heir); otherwise only the refusal | consume | U1; IDLE guard 2 |
+| H7 | I.4.1 `message` | `{text?, input?}` | rights end | `converse` | live | form; size; inbox room and state under half full, else `busy` | job to `inbox` | consume | IDLE guard 6 |
+| H8 | I.4.1 `steer` | `{text?, input?, apply?}` | rights end | `converse` | live | a turn not yet answered, else `no_turn`; size | `turn.steer` += text; with `now` in `INFER`: `inference.obsolete`; `ok {applied}` queued | consume | U1; INFER guards 2, 6 |
+| H9 | I.4.1 `stop` | `{}` | rights end | `converse` | any | – | II.5.12 stop rules; `ok {stopped}` queued | consume | U1; the current state's stop guard |
+| H10 | I.4.1 `configure` | `configure {…}` | rights end | `configure` | live | form; features known; limits ≤ ceilings; ends owned; `model` kept | settings, instructions, features applied; bindings changed (II.5.10); `ok {revision, changed, releasing}` queued; on refusal carried ends to `returns` | consume | U1; the current state's guards |
+| H11 | I.4.1 `instruct` | `{system, apply?}` | rights end | `admin` | live | size | `instructions.system` new `rev`; with `now` in `INFER`: `inference.obsolete`; `ok` queued | consume | U1; INFER guard 2 |
+| H12 | I.4.1 `inspect` | `{parts?, limit?, cursor?}` | rights end | `observe` | any | cursor | answer computed from state (pure) queued; `input` from `last_input` and, while pending, the `INFER` call's request | consume | U1 |
+| H13 | I.4.3 `offer_tool` | `{offer}` | rights end | `offer` | live | in order: `feature_off`, `not_transferred`, `bad_contract`, `stale_revision`, `name_taken`, `too_many_tools` | offer, binding `offer:<id>` and `ToolRec`s made; `ok` queued; on refusal the end to `returns` | consume | U1 |
+| H14 | I.4.1 `withdraw_tool` | `{source, names?}` | rights end | `offer` | live | offer of this end and source | tools `hidden = "withdrawn"`; with no tool left, the binding removed from `active_bindings` and `RELEASING` (same mutation); `ok` queued | consume | U1; U8 |
+| H15 | I.4.1 `refresh` | `{}` | rights end | `converse` | live | inbox room | job to `inbox` | consume; no room: defer until IDLE takes an inbox head | IDLE guard 3 |
+| H16 | I.4.1 `resolve` | `{call_id, disposition, …}` | rights end | `settle` | live | form; entry exists, not decided | `resolving = job`; `next = CHECK` | consume; defer while the entry has `resolving` set or a step of it pending, until that answer is in | U5 |
+| H17 | I.4.1 `unresolved` | `{}` | heir end | – | any | end is `heir`, else `not_yours` | job to `askers` | consume; at 8 askers defer until one is answered | U1 (answered from what is left), CLOSING C13 |
+| H18 | I.4.1 `narrow` | `{rights}` | rights end | `manage` | live | subset of the asking end's rights, else `wider` | `{job, rights}` to `narrows` (the rights are decided here) | consume; at 8 `narrows` defer until one is answered; at 64 `rights` defer until an end to the Agent leaves | U3 |
+| H19 | I.4.1 `close` | `{}` | rights end | `manage` | any | `closer.job` unset, else `closing` | with `last_sent`: `refused(closed)` queued, `closer` unchanged (a repeat of the answered `close` gets its record, H3); otherwise `closer.job = job` (a `closer` made if none); stop rules; every `started` due; every helper `close_due` | consume | the current state's `closer` guard |
+| H20 | I.3.3 `ask` | Interaction's `ask` | relay end | `relay` | live | helper exists | `relayed` entry; with no `interaction`: `refused(unavailable)` queued | consume; at `parallel_calls` entries for that helper defer until one of them is answered or withdrawn | U4 |
+| H21 | README §1 | `release {below}` | rights end | – | any | – | `records[end]` below dropped | consume | – |
+| H22 | I.8.2 | `Stop` | rights end with `manage` | `manage` | any | – | with `last_sent`: nothing (a notice is never answered), `closer` unchanged; otherwise `closer.stop = end` if unset (a `closer` made if none); as H19 | consume | the current state's `closer` guard |
+| H23 | I.8.2 | `Stop` | other end | – | any | – | `strays += 1` | consume | – |
+| H24 | I.3.3 | `withdraw {key}` | relay end | `relay` | any | a `relayed` entry with that job, else `strays += 1` | its call sent: the call to `withdrawals`; not yet sent: the entry removed. No reply to a withdrawal | consume | U4 |
+| H25 | README §1 | `withdraw`, R14 messages | other ends | – | any | – | `strays += 1` | consume | – |
+| H26 | I.4.7 | `env {ep}` | creation channel, first | – | any | end owned | `registry` binding made; named roles `WANTED` | consume | PREPARE row 3 (at the next turn) |
+| H27 | I.4.7 | `env` | otherwise | – | any | – | `strays += 1` | consume | – |
+| H28 | README §1 | reply, uncorrelated (R11) | any | – | any | key, end, request | `strays += 1`; ends to `returns` | consume | U1 |
+| H29 | model/ws/… `describe` | reply | binding end | – | any | `pending.gen == source.gen`, binding active | `model` limits; the published offer or listing rule registered as source `binding:<role>`; source `held`; refused: `failed` | consume; not current: drop | PREPARE |
+| H30 | registry `lookup`, provider `prov` | reply | registry, provider | – | any | binding still `ASKED` | end owned → binding `ACTIVE`, sources made (for `sandbox`: `sandbox = {ws: active_bindings.get("workspace"), attach: NONE, ws_end: None}`); in `CLOSING`: instead, in one mutation, removed from `active_bindings`, no tool registered, `RELEASING` (`DISPOSE_DUE` if `owned`); refused → `FAILED` (`model`: `init_failed`); binding gone → end to `returns` | consume | PREPARE; in `CLOSING` U8 |
+| H31 | listing `list_op` | reply | listing end | – | any | gen current | items validated as entries (pure); `cursor = next`; when the last page is in: `held = gen` | consume; stale: drop (an older listing never overwrites a newer) | PREPARE |
+| H32 | registry `list` | reply | registry | – | any | gen current | services and candidate entries; `cursor = next`; when the last page is in: `held` | as H31 | PREPARE |
+| H33 | Workspace `read` (project) | reply | workspace | – | any | gen current | project text and version kept; `held` | as H31 | PREPARE |
+| H34 | Workspace `list`/`glob`/`search` (Skill locate) | reply | workspace | – | any | gen current | names found; each new or changed name `skill:<n>` due; names gone removed and added to `skill_notes`; `held` | as H31 | PREPARE |
+| H35 | Workspace `read` (Skill front matter) | reply | workspace | – | any | gen current | `Skill{LISTED, description, version}` or excluded (invalid front matter, in `inspect`) | as H31 | PREPARE |
+| H36 | Workspace `read` (Skill body) | reply | workspace | – | any | gen current, work exists | `body`, `body_version`, `LOADED` (the oldest loaded one unloaded beyond 8, added to `skill_notes`); the `skill__load` result recorded; a different version also refreshes `description` | consume; stale: drop, work stays `OWN` (read again) | ACT |
+| H37 | Model `infer` (turn) | reply | model | – | any | `pending.gen == inference.id` | `inference.answer = out` | consume; else drop (an `uncertain` from a Model not of class `read` becomes an unsettled entry, `next = RECONCILE` where offered) | INFER |
+| H38 | Model `infer` (summary) | reply | model | – | any | `pending.gen == compaction.id` | `compaction.answer = out` | consume; else drop | COMPACT |
+| H39 | archive `write` | reply | archive | – | any | event exists | `ok` or `refused(exists)` → `ACKED`; other `refused` → `FAILED`; `uncertain` → unsettled entry, event `NEW` again (an exclusive write of the same bytes to the same digest-named path: a late first landing is harmless, II.5.10) | consume | U7; COMPACT |
+| H40 | Interaction `ask` (approve, plan) | reply | interaction | – | any | work exists, `ASKING`, same call | `choice == "approve"` and fields equal to those asked → `Approval`, `APPROVED`; otherwise `refused(not_approved)` as the call's result | consume; work gone: drop | ACT |
+| H41 | Interaction `ask` (authorize) | reply | interaction | – | any | work `CONSENTING`, same call | `done` → `AUTHORIZED`; otherwise `not_authorized` result | consume; else drop | ACT guard 3 |
+| H42 | Auth `acquireCredential`, `resolveAuthorization` | reply | auth | – | any | a work `CREDENTIAL` for `(resource, scope)`, same call | `ok {ref}` → `credentials[(resource, scope)] = {ref, principal, binding}` (exactly the asked pair), work back to `APPROVED` if it has an approval, else `CHECKED`; `ok {authorize, pending}` → `auth_pending`, `CONSENT`; refused → `no_credential` result | consume; work gone: a reference is still kept | ACT |
+| H43 | any Tool operation (`invoke`) | reply | the work's binding (any status) | – | any | work exists | result event (`late` if its turn is over or its binding is not active); `uncertain` → `Unsettled` on the work's binding (`next = RECONCILE` where the binding's `describe` offers it; `end_due` if the binding is not active); a `stop` field → `Started {id: next_started}`; `files: "changes"` → files read stale, project and Skill sources invalidated; a source `tool_changed` → listing invalidated; an `ok` meeting every condition of I.6.3's `superseded` for a fenced entry → that entry's `candidate = call_id`, and `next = CHECK` if `next` is None and no step of it is pending | consume | ACT; U5; U6 |
+| H44 | stop operation | reply | the started binding | – | any | `PendingCall.started` names an entry | `ok` → entry gone; `refused` → leftover, entry gone; `uncertain` → unsettled and leftover, entry gone | consume | – |
+| H45 | Workspace `narrow`, Sandbox `bind`, `dispose` | reply | workspace, sandbox | – | any | binding exists | `narrow` `ok` → `ws_end`, `NARROWED`; `bind` `ok` → `BOUND`; refused (either) → `attach FAILED`; the Workspace end a refused `bind` returns (`sandbox.md` H11, over the Agent's management end) goes to `returns` with `via` = that end itself (`transfer(end, via=end)`: back to the Workspace, never to the Sandbox); `dispose` answered → `RELEASING` (U8 gives it back), not `ok` → also leftover | consume; binding gone: ends to `returns` (a returned Workspace end with `via` = itself) | PREPARE row 7; U8 |
+| H46 | helper operations | reply | provider, workspace, auth, helper end | – | any | helper exists | `prov` → `end` (in `CLOSING`, or with `close_due` set: `close_due` stays, U9 closes it); refused `prov` → `ENDED`; `narrow`/`derive` → `give_back`; `task`/`message` → `result`, work result, inherit unknown and resolvers; `inspect` → `progress`; `close` → `ENDED`, inherit; refused `close` → leftover, `ENDED`; `more` → `unresolved_due`; `unresolved` answer → inherit, `unresolved_due` again if `more`. A helper `ENDED` with nothing pending to it and `unresolved_due` false → `release_due` | consume | ACT; U9 |
+| H47 | I.4.1 `ended` from a helper | notice | helper end | – | any | helper exists | `ENDED`; inherit; `more` → `unresolved_due`; else, with nothing pending to it, `release_due` | consume | U9 |
+| H48 | relayed `ask` | reply | interaction | – | any | `relayed` entry | the answer queued to the helper unchanged, with its ends | consume; entry gone: drop | U1 |
+| H49 | `resolver`, `check_effect`, `record_resolution`, `reconcile` | reply | Tool binding | – | any | entry exists | `resolver` → `end` kept for each entry it covers (refused: those entries named without one); `reconcile` definite → settled, else `reconciled`; `check_effect` → `fenced`; `allowed` → decision kept, `next = RECORD`; not allowed → the `resolve` answered with the refusal, or a checked `candidate` cleared; `record_resolution` `ok` → settled, `resolve` answered. With no step left: `next = CHECK` if `candidate` is set, else None | consume | U5; U1 |
+
+Every answer, current or not, removes its `pending` entry. No answer or notice is ever answered with an error.
+
+## II.5 State functions
+
+Every state function starts with the same upkeep block U, written out in it (not hidden in a helper that sends): each
+step selects, with a pure function, what the state already records as due, sends it, and changes only the records of
+that sending. Then the function's own guards decide.
+
+### II.5.1 Upkeep U
+
+| Step | Selects (pure) | Sends | Commit |
 |---|---|---|---|
-| `task`, `message` | well formed (`text` or `input`), not closing, inbox has room → `inbox` | `bad_request`, `too_long`, `closed`, `busy`, `bad_binding` | state over half full |
-| `steer` | a turn exists → `turn.steer`; with `now` in `INFER`: `inference.obsolete = true` | `no_turn`, `too_long`, `closed` | — |
-| `stop` | always: `ok {stopped}` queued; `stop_turn` (II.3.8) | — | — |
-| `configure` | valid; ends named are owned → applied in the next transition's commit (II.3.9), whatever is in flight | as I.3; ends given back | another `configure` read in the same activation and not yet applied |
-| `instruct` | → `instr.system` new `rev`; with `now` in `INFER`: `inference.obsolete` | `too_long`, `closed` | — |
-| `ask` (`relay` end) | the helper exists, room → `relayed`, sent in the next transition | `unavailable` (no `interaction`), `busy` | — |
-| `inspect` | always → answered in the next transition | `bad_request` | — |
-| `offer_tool` | valid entry list; end owned; source and revision fit; names free → `offers_due` | as I.3; end given back | a withdraw of the same source not done |
-| `withdraw_tool` | offer of this end and source exists → tools hidden now | `unknown_offer` | — |
-| `refresh` | → `inbox` | `closed` | — |
-| `resolve` | as [now `effects.py:41`] | as [now] | the same effect is being decided |
-| `unresolved` | heir end → `askers` | `not_yours` | — |
-| `narrow` | rights ⊆ asking end's → `narrows_due` | `wider`, `bad_request`, `closed` | — |
-| `close` | first one → `closer`; `stop_turn` | `closing` | — |
+| U1 | queued `answers`; `returns`; `askers` | each reply, and its `records` entry; each returned end `transfer(end, via)` in the same commit as its refusal; each asker's `ok {unknown, resolvers, more}` from what is left, its resolver ends transferred, those entries `given` | paced (`keyed.py:203`) |
+| U2 | `notices`; `member` not yet sent to a session Registry | each notice (transferring an `admin_end` end) | with U1 |
+| U3 | `narrows` | per entry: a new end to the Agent, its `rights` entry with exactly the recorded rights, `ok {end}` with the end transferred | one per entry |
+| U4 | `withdrawals`; `relayed` without a call | `withdraw {key}` to `interaction`; relayed `ask` calls with their `pending` | with U1 |
+| U5 | unsettled entries with `next` set and no step of theirs pending; entries with `end_due` and not `asked_end` | `reconcile`, `check_effect` (for `resolving`, or with `candidate`) or `record_resolution` as `next` names, then `next = None`; one `resolver` per binding for its `end_due` entries, `asked_end = true` | with U1 |
+| U6 | `started` with `due` and not `sent` | the stop operation with `PendingCall.started = id`, `sent = true` | with U1 |
+| U7 | events `NEW`, with `archive` on, while `room > 0` (II.3.2; each write takes one) | `write {path, text, exclusive: true}` per event (path from the event's sequence and digest), event `SENT` | paced |
+| U8 | bindings `RELEASING` or `DISPOSE_DUE` meeting invariant 6 (and, for `DISPOSE_DUE`, no `started` on it) | `DISPOSE_DUE`: `dispose`, `DISPOSING`; `RELEASING`: `transfer(end, via=end)` and the binding removed; returned channels closed (`keyed.py:268`) | with U1 |
+| U9 | helpers with `close_due`, `stop_due` or `unresolved_due` and an `end`; helpers `release_due` | `close`, `stop`, `unresolved` to the helper, each flag cleared as sent; `release_due`: ends in `give_back` returned, the helper's end closed, entry removed | with U1 |
+| U10 | keys to release | `release {below}` (`keyed.py:218`) | with U1 |
 
-`offer_tool` validation, in order: `feature_off`, `not_transferred`, `bad_contract: <field>` (schema, name pattern,
-`answer` value, `stop.op` among the entry's own operations, `credential` with no `auth` feature is accepted but each call
-is refused later), `stale_revision`, `name_taken`, `too_many_tools`.
+U never decides anything new: each send, its kind and its target were decided by a handler or an earlier state
+function and recorded in a field named above (`next`, `end_due`, `RELEASING`/`DISPOSE_DUE`, the helper flags, the
+rights in `narrows`). U only groups what is recorded (one `resolver` per binding) and checks invariant 6 before giving
+an end back. **U's commits are each recoverable**: a commit holds the sends with the records that say they were sent.
 
-### II.2.2 Notices
+### II.5.2 `IDLE`
 
-- `Env` (an end to a Registry) [now `discovery.py:57`]: becomes the `registry` binding.
-- A list-changed notice from a listing binding: `sources["listing:<name>"].status = stale`.
-- `give` notice of an end coming back to the Agent: the channel is closed when nothing names it [now `keyed.py:268`].
-- `Stop` [new]: from an end with `manage`, as a `close` with no requester (`closer = stop:<end>`); otherwise a stray.
-  [now] not handled, it stays unread.
+1. **Meaning:** no turn; the Agent waits for work and keeps up what is due.
+2. **Precondition:** `turn`, `inference`, `compaction` are `None`.
+3. **Guards, in order:**
+   1. `admin_due` → make the admin end, enter it in `rights` with `{admin}`, notice `admin_end` to `notices`; `admin_due = False`.
+   2. `closer` set (by `close`, `Stop`, a refused one-shot `task`, or a `task`'s turn answer) → enter `CLOSING`.
+   3. inbox head is `refresh` → `refresh = {job: head, stopped: false}`; invalidate `listing:*`, `registry.list`, `skills.index`; enter `PREPARE`.
+   4. inbox head is `task`/`message` and `init_failed` → refuse it `init_failed: <why>` (queued); a `task`: `closer = {}`
+      under the same limit as H6 (never had a turn, no unsettled entry).
+   5. inbox head is `task`/`message` and the state is more than half full while archiving or a summary can still free
+      it → rest.
+   6. inbox head is `task`/`message` → `turn` made (`seq = next_seq`), user event appended; enter `PREPARE`.
+   7. otherwise → rest.
+4. **State:** reads `inbox`, `closer`, `init_failed`, `admin_due`; changes `turn`, `events`, `inbox`, `refresh`,
+   `rights`, `admin_due`, `notices`, `closer`.
+5. **Channels:** U; the `admin_end` notice (through U2 in the same activation).
+6. **Backend:** none.
+7. **Commits:** U's; then one commit for the chosen guard (with `enter`).
+8. **Next:** `PREPARE`, `CLOSING`, or `IDLE`.
+9. **Rest:** U sent nothing and guard 7 (or 5) holds.
+10. **Recovery:** lost before the guard's commit: the messages are unread again or the inbox unchanged; the same guard
+    holds again. After it: `PREPARE` runs.
 
-### II.2.3 Answers: the late-answer rule
+### II.5.3 `PREPARE`
 
-Every answer changes state only if what it was for is still current. The handler compares `Pending.about`'s `rev` with
-the state:
+1. **Meaning:** make every context source this turn needs current, then build the Model's input and send it.
+2. **Precondition:** `turn` set (or `refresh` set, no `turn`); no `INFER` call pending.
+3. **Guards: the activation table.** After U, the first rows that hold stop the activation; rows 3 to 7 all send in one
+   commit when several hold. Rows 1, 2 and 9 cover a `refresh` (no `turn`); rows 10 to 14 need a `turn`. The
+   inference limit (row 10) is checked before anything is built, so a turn about to end at its limit is never
+   compacted.
 
-| Purpose | Current when | If not current |
+| # | Guard | Action | Commit | Next |
+|---|---|---|---|---|
+| 1 | with `turn`: `closer` set or `turn.stopped`. With `refresh`: `closer` set or `refresh.stopped` | `turn`: `turn.end`, status `stopped`. `refresh`: `refused(closed)` (with `closer`) or `refused(stopped)` queued; `refresh = None` | `turn`: answer the turn (II.5.8). `refresh`: one | `IDLE` / `CLOSING` |
+| 2 | with `turn`: a required source failed (`model` cannot be had, its `describe` refused) | status `failed` | answer the turn | `IDLE` / `CLOSING` |
+| 3 | a needed role is `WANTED` (a session target's `model` by name; a Sandbox to make, II.5.11) | `lookup {name}` to `registry`, or `prov` to the provider; binding `ASKED` | same commit as the send, with its `PendingCall` | rest |
+| 4 | stale Workspace source needed (`instr.project`, a loaded Skill's body, a binding's `describe`) | read request (`read`, `stat`, `describe`); `source.asked = gen` | same | rest |
+| 5 | Skill index needed (`skills_on`, `skills.index` due) | locate: `list {path}` per Skill location (or `glob "*/SKILL.md"`, or `search` where offered); for each due `skill:<n>`: `read {path, length: 4096}` | same | rest |
+| 6 | listing changed (`listing:*` due, or a page with `cursor`); `registry.list` due (or a page with `cursor`) with `registry` active and the `tools` feature on | the rule's `list_op {cursor?}`; Registry `list {cursor?}` | same | rest |
+| 7 | Sandbox to attach (II.5.11): only the step due for the current `attach` | `attach NONE` (owned, `ACTIVE`, `ws` set): Workspace `narrow`, `NARROWING`. `attach NARROWED`: Sandbox `bind {ws: ws_end}` with `ws_end` transferred, `ws_end = None`, `BINDING` | same | rest |
+| 8 | answers missing (a needed source `asked == gen` and not `held`) | none | none | rest |
+| 9 | sources ready, no turn (`refresh`) | `ok {tools, skills, services, cut?}` queued from what is held (a failed source contributes nothing; `inspect` names it); `refresh = None` | one | `IDLE` |
+| 10 | `turn.inferences` at its limit | status `limit` | answer the turn | `IDLE` / `CLOSING` |
+| 11 | sources ready | `build_input(s)` (pure, II.5.13) → request and report | – | – |
+| 12 | over budget and `compact_on` and something to cut | `compaction = {id, through: cut(s)}` | one | `COMPACT` |
+| 13 | over budget otherwise; or the Model is not of class `read` and `room` is 0 (II.3.2) | status `limit`, reason `context_full` (or `unresolved_effects`) | answer the turn | `IDLE` / `CLOSING` |
+| 14 | built | `infer` to `model` with its `PendingCall {INFER, gen: inference.id}`; `inference` with `shown`, `instr`, `steer_shown`; `last_input`; `turn.inferences += 1`; `skill_notes` cleared (they are in this input) | one, with the send | `INFER` |
+
+4. **State:** reads sources, bindings, tools, skills, transcript, instructions; changes `sources.asked`, bindings
+   (`ASKED`, `attach`, `ws_end`), `inference`, `last_input`, `compaction`, `turn`, `refresh`, `skill_notes`.
+5. **Channels:** U; the requests of rows 3–7; `infer`.
+6. **Backend:** none.
+7. **Commits:** U's; one commit for rows 3–7 together; one for the row that ends the activation.
+8. **Next:** `INFER`, `COMPACT`, `IDLE`, `CLOSING`, or stays.
+9. **Rest:** row 8, with U and rows 3–7 sending nothing.
+10. **Recovery:** lost before the asks' commit: nothing sent, the same rows hold. After it: answers come, matched by
+    `gen`; row 7's `bind` is sent only after the `narrow` answer is committed (`NARROWED`), so a lost Worker never
+    sends `bind` without the end. Lost before row 1's, 9's or 12's commit: nothing sent; the same row holds again.
+    Lost before row 14's commit: nothing sent; built again from the same state (the build is pure).
+
+### II.5.4 `INFER`
+
+1. **Meaning:** one inference is in flight; act on its answer.
+2. **Precondition:** `inference` set; its `INFER` call pending or its answer recorded.
+3. **Guards, in order:**
+   1. `closer` set or `turn.stopped` → `inference = None` (its answer, if it comes, is dropped by H37); status `stopped`; answer the turn.
+   2. `inference.obsolete` (`steer now`, `instruct`/`configure` with `apply: now`) → `inference = None`; enter `PREPARE`.
+   3. no answer yet → rest.
+   4. answer `refused`, `uncertain` or unusable → status `failed`; answer the turn.
+   5. final text and `steer_shown == len(turn.steer)` → answer event; status `completed`; answer the turn.
+   6. final text and a `steer` not shown → assistant event kept; if inferences are left, enter `PREPARE`; else status
+      `limit`, reason `steer_unapplied`; answer the turn.
+   7. calls and `turn.calls + n > limit` → each call's result `refused(not_run)`; status `limit`; answer the turn.
+   8. calls → assistant event; one `Work` per call, checked (II.5.5 checks 1–6, pure) at this commit; enter `ACT`.
+4. **State:** reads `inference`, `turn`, `tools`, `approvals`, `unsettled`; changes `events`, `work`, `turn`.
+5. **Channels:** U; the turn's answer (II.5.8).
+6. **Backend:** none.
+7. **Commits:** U's; one commit for the guard taken.
+8. **Next:** `ACT`, `PREPARE`, `IDLE`, `CLOSING`, or stays.
+9. **Rest:** guard 3 with U sending nothing. No Worker is held while the Model works.
+10. **Recovery:** lost after the `infer` commit: `INFER` with `inference` set waits; nothing is sent twice. Lost after
+    the answer was read but before the guard's commit: the answer is unread again.
+
+### II.5.5 `ACT`
+
+1. **Meaning:** carry the Model's calls of this round to their results.
+2. **Precondition:** `turn` set; work of this turn exists or has just been answered.
+3. **Checks at the commit that creates a work** (pure, in order):
+   1. the name is in `tools` and visible, else `refused(unknown_tool)` or `refused(tool_withdrawn)`;
+   2. `ToolRec.rev` and the binding equal what `inference.shown` recorded, else `refused(tool_changed)`;
+   3. the input matches the schema and names none of `op`, the `fixed` fields, the credential field and
+      `input_field`, else `refused(bad_request)`;
+   4. `paths` resolved against `working_dir`; the Workspace still checks scope;
+   5. `digest` of `(role, operation, fixed, canonical input)` or of the `effect_group`; equal to an unsettled entry's →
+      `refused(uncertain_not_repeated)` unless `repeat_safe` and `fenced` (I.6.3); `input_digest` of the request to be
+      sent (with the `expect_field` if it needs approval); an operation that may have an effect or start something
+      with no `room` (II.3.2) → `refused(unresolved_effects)`;
+   6. approval needed and no `Approval` matching `binding`, `operation`, `revision`, `scope`, and `input_digest` (or
+      the request within `range`) with a use left and `until` current → it will be asked.
+4. **Guards, in order, then per work in call order:**
+   1. `closer` set or `turn.stopped` → unsent work `refused(stopped)`; its questions to `withdrawals`; `started` of the
+      turn `due`; helpers with work of the turn `stop_due`. When no work of the turn is unsent: answer the turn
+      `stopped` (`SENT` work stays and is answered later, I.8.3).
+   2. per `CHECKED` work needing approval: `interaction` active and the request fits one question → `ask {kind:
+      approve, tool, binding, operation, revision, input, input_digest, scope, expires}` (the whole request), `ASKING`;
+      an `approvals` entry with `range` (a plan step) covers it → it uses that step, `APPROVED`; too large →
+      `refused(not_approved: too_long)`; no `interaction` → `refused(not_approved: no one to ask)`. This design asks
+      no `kind: plan` itself (open question 6).
+   3. credentials, per work with `credential`: `CHECKED` (no approval needed) or `APPROVED`, and no `credentials` entry
+      for its `(resource, scope)` → `acquireCredential {resource, scope}`, `CREDENTIAL`. `CONSENT` with `consents < 2`
+      and `interaction` → `ask {kind: authorize}`, `consents += 1`, `CONSENTING`; `CONSENT` otherwise →
+      `refused(not_authorized)`. `AUTHORIZED` → `resolveAuthorization {pending: auth_pending}`, `CREDENTIAL`.
+   4. per work ready (`CHECKED` needing no approval, or `APPROVED`; and no credential needed or a `credentials` entry
+      held for it), with fewer than `parallel_calls` sent: every bound field of the approval
+      re-checked against the request now (credential principal, resource, scope among `scope`) and a use left
+      (`used += 1`); binding active → send the request (I.4.3), `SENT`.
+   5. per `OWN` work: `skill__load` → `read` the body (II.5.10); `agent__*` → the helper step (II.5.12).
+   6. no work of the turn left → enter `PREPARE`.
+   7. otherwise → rest.
+5. **State:** reads `work`, `tools`, `bindings`, `approvals`, `credentials`, `helpers`; changes `work`, `approvals`,
+   `helpers`, `withdrawals`, `started`.
+6. **Channels:** U; `ask`, `acquireCredential`, `resolveAuthorization`, the Tool calls, helper calls, Skill reads,
+   each with its `PendingCall` in the same commit.
+7. **Backend:** none.
+8. **Commits:** U's; one commit holding every send of guards 2–5 (paced if large); one for guard 6 or the turn answer.
+   Results are recorded in the order they arrive and shown to the Model in call order.
+9. **Next:** `PREPARE`, `IDLE`, `CLOSING`, or stays.
+10. **Rest / recovery:** rest when nothing is ready and U sent nothing. Lost before a send's commit: the work is still
+    `CHECKED`/`APPROVED`, and the next Worker sends it once. Lost after: the call is out and `SENT`; its answer comes.
+
+### II.5.6 `COMPACT`
+
+1. **Meaning:** replace the oldest whole rounds by a summary, archived first when `archive` is on.
+2. **Precondition:** `compaction` set, `turn` set.
+3. **Guards, in order:**
+   1. `closer` set or `turn.stopped` → `compaction = None` (a late summary is dropped by H38); status `stopped`; answer the turn.
+   2. `archive_on` and an event up to `through` not `acked` → rest (U7 writes; H39 acknowledges).
+   3. an event up to `through` `failed` (archive refused, not `exists`) → `turn.compact_failed`; `compaction = None`; enter `PREPARE`.
+   4. not `asked` → summary `infer` to `model` with `PendingCall {SUMMARY, gen: compaction.id}`; `asked`; rest.
+   5. no answer yet → rest.
+   6. answer `ok` with a text → events up to `through` replaced by the summary; `compaction = None`; enter `PREPARE`.
+   7. answer `refused`, `uncertain` or unusable → nothing replaced; `turn.compact_failed`; `compaction = None`; enter
+      `PREPARE` (which ends the turn `limit` if still over budget).
+4. **State:** reads `events`, `compaction`; changes `events`, `summary`, `summary_through`, `compaction`, `turn`.
+5. **Channels:** U (archive writes); the summary `infer`.
+6. **Backend:** none.
+7. **Commits:** U's; one for guard 4; one for guards 3, 6, 7.
+8. **Next:** `PREPARE`, `IDLE`, `CLOSING`, or stays.
+9. **Rest:** guards 2, 4, 5. Messages arriving meanwhile stay in `inbox`; they are not events yet.
+10. **Recovery:** lost before guard 4's commit: nothing sent. A summary answer is matched by `compaction.id`; after a
+    stop or a second compaction it cannot replace the wrong events.
+
+### II.5.7 `CLOSING`
+
+1. **Meaning:** nothing new starts; wait until every effect is settled or handed over, then answer last and give
+   every end back.
+2. **Precondition:** `closer` set; `turn` and `refresh` are `None`.
+3. **Guards: the closing table.** After U: while `last_sent` is false, each row of C1–C11a that holds acts, and C12
+   only when none holds; while `last_sent` is true, only C13.
+
+| # | Guard | Action | Waits for |
+|---|---|---|---|
+| C1 | inbox not empty | each job `refused(closed)` queued | – |
+| C2 | an inference or summary pending | none (its answer is dropped) | its answer |
+| C3 | `SENT` work | none; its result is recorded `late`, an `uncertain` becomes unsettled | its answer |
+| C4 | `started` not stopped | all `due` (U6 sends) | stop answers; refused → leftover |
+| C5 | a helper entry left | not `ENDED`: `close_due` (U9 sends `close` once it holds the helper's `end`; a `MAKING` helper waits for its `prov`, C11a) | `close` answer: `ok` → inherit; refused → leftover; none → waits (II.5.14, R4); then U9 releases it (`release_due`: `give_back` returned, end closed) |
+| C6 | a question to `interaction` pending | to `withdrawals` (U4) | its answer (`refused(withdrawn)`, `uncertain` or the answer) |
+| C7 | relayed asks | withdrawn; the helper is closing too | their answers |
+| C8 | unsettled entry without a resolver end and not `asked_end`, on a binding still held | `end_due` (U5 asks) | the answer; refused → named without a resolver ("the operator has them") |
+| C9 | a `resolve` being decided | none | its `check_effect`/`record_resolution` answers |
+| C10 | events `SENT`, or `NEW` while `room > 0`, with `archive` on | U7 writes | acks; events still `NEW` with no room once nothing else waits are named in one leftover `{what: "archive <first>–<last>", out: unresolved_effects}` |
+| C11 | an owned Sandbox not given back | in one mutation: removed from `active_bindings`, its tools hidden, `DISPOSE_DUE` (U8 disposes once no command of it is open and invariant 6 holds) | `dispose` answer; not `ok` → leftover |
+| C11a | any other `pending` entry: a `lookup`/`prov` with its binding `ASKED`, a source read (`describe`, `list`, `read`, `stat`, Registry `list`), `acquireCredential`/`resolveAuthorization`, Workspace `narrow`/Sandbox `bind`, a helper's `prov`/`narrow`/`derive`, a `reconcile` | none; the answer is taken by its handler: a late `lookup`/`prov` end goes `RELEASING` (`DISPOSE_DUE` if owned) and back by U8 (H30); a late helper `end` is closed by U9 (`close_due`, H46); a late narrowed or derived end goes to `give_back` and is returned with the helper; a late `ws_end` is given back with the last answer; a late credential reference is kept and unused | its answer |
+| C12 | none of the above and `pending` empty | the **last answer** (below) | – |
+| C13 | `last_sent` | `askers` answered by U1 from what is left; when no unsettled entry is left ungiven: enter `ENDED`; when `heir`'s channel has closed (`heir` None): every resolver end still held given back to its Tool (`transfer(end, via=end)`), enter `ENDED` (open question 7) | `unresolved` from `heir` (H17) |
+
+   **The last answer, one commit:** queued to `answers` (U1 sends it with its `records` entry, in the next activation):
+   to `closer.task` its `TurnResult`, to `closer.job` (`close`) `ok {unknown, resolvers?, more, leftovers}`, and to
+   `closer.stop` the `ended` notice (to `notices`), each that is set. The resolver ends go with exactly one of them:
+   the `task` answer if set, else the `close` answer, else `ended`; the others name the same `unknown` without
+   resolvers (open question 8). `heir` is that answer's end; the entries it carries `given`. `leave` sent to a session
+   Registry, if `member` was sent, before its end is given back; every tool hidden; every binding end and a held `ws_end` given back
+   (`transfer(end, via=end)`; with `pending` empty and C8 done, invariant 6 holds), `bindings` emptied;
+   `last_sent = true`; with `more` false enter `ENDED`, otherwise stay for C13.
+4. **State:** reads everything that can be open; changes `inbox`, `started`, `helpers`, `withdrawals`, `unsettled`,
+   `bindings`, `active_bindings`, `tools`, `leftovers`, `answers`, `notices`, `heir`, `last_sent`.
+5. **Channels:** U; the last answer or `ended` (through U1, U2); transfers.
+6. **Backend:** none.
+7. **Commits:** U's; one for the actions of C1–C11a that hold, together (refusals queued, `due` flags, `withdrawals`,
+   `end_due`, C11's release); one for the last answer and the give-backs; one for C13's exit.
+8. **Next:** `ENDED`.
+9. **Rest:** any of C2–C11a, or C13, waiting, with U sending nothing.
+10. **Recovery:** every wait is on committed records; a lost Worker resumes from them. Lost before the last answer's
+    commit: nothing was sent; the same commit is made again. Lost after it: `last_sent` is committed, so C1–C12 never
+    run again and no second last answer is made; U1 sends the queued answers once (their `records` entries say so).
+
+**Turn ended and effects settled are kept apart:**
+
+| Event | Turn ended (the user told) | Effects settled |
 |---|---|---|
-| `infer` | `inference.id` matches and not `obsolete` | Dropped; the call is settled |
-| `summary` | `compaction` exists for the same `through` | Dropped |
-| `source` (listing, Skill, file, describe) | `Source.asked_rev` matches the supplier binding's `rev` | Dropped; a newer listing never loses to an older one |
-| `invoke` | the work exists | The result enters the transcript marked `late`; an `uncertain` is still recorded |
-| `ask` (approval, consent) | the work exists and is `ASKING` | Withdrawn notice sent [now `tools.py:205`] |
-| `credential` | a work for that role waits | Kept in `creds` |
-| relayed `ask` | the `relayed` entry exists | Its answer goes to the helper unchanged; otherwise dropped and the question withdrawn |
-| `resolver`, `check_effect`, `record_resolution` | as [now `effects.py`] | as [now] |
-| helper stages | as [now `children.py:131`] | as [now] |
+| `message` turn, final text | the reply, queued at INFER's commit and sent by the next U1 | at once if nothing is open; otherwise later, reported in the next answers |
+| `stop` during `ACT` | the reply with `stopped` once nothing of the turn is unsent | when every `SENT` call answers and every unknown effect is settled or handed over |
+| `once` task | the turn ends; the user is told only in CLOSING's last answer | before the last answer: every call answered, every resolver here |
+| `close`, `Stop` | the running turn is answered `stopped` | before the last answer or `ended` |
 
-Every answer, current or not, lowers `Binding.open` of the end it came on.
+### II.5.8 Answering the turn (a step inside `PREPARE`, `INFER`, `ACT`, `COMPACT`)
 
-## II.3 Transitions and control states
+In one commit: answer event appended; for a `message` turn, its `TurnResult` queued to `answers` with every unknown
+effect not told yet (each marked `told`); U1 of the next activation sends it and writes its `records` entry, so a
+repeat gets the same answer. For a `task`, `closer.task = {job, result: TurnResult}` (the `closer` made if none, its
+`job` and `stop` kept), and CLOSING answers it last (II.5.7). Then `turn = None`; enter `CLOSING` if `closer` is set,
+else `IDLE`. A text over half an answer is cut with `truncated`; the whole is in the transcript.
 
-```
-IDLE --inbox has task/message--> PREPARE      IDLE --inbox has refresh--> PREPARE (no turn)
-PREPARE --ready, turn--> INFER                PREPARE --ready, no turn (refresh)--> IDLE
-PREPARE --too large--> COMPACT --done or failed--> PREPARE
-INFER --calls--> ACT                          INFER --final text--> IDLE (or CLOSING if once)
-INFER --obsolete--> PREPARE                   ACT --round settled--> PREPARE
-PREPARE, INFER, ACT, COMPACT --stopped--> IDLE once nothing of the turn is unsent
-any --close--> CLOSING --nothing left--> ENDED
-```
+### II.5.9 `ENDED`
 
-One control-state function per activation; several commits inside it are allowed; `ctx.enter` ends it [now SDK rule].
-`tend` (II.3.1) runs at the start of every state's function.
+1. **Meaning:** everything is handed over; end once no peer holds an end to the Agent.
+2. **Precondition:** no binding, no pending call; `last_sent`.
+3. **Guards, in order:** U1, U2 and U10 only (the queued last answer and `ended` notice; queued answers: `refused(closed)` for calls arriving now, recorded answers
+   for repeats, `inspect`, `unresolved` from `heir`, each with its `records` entry; releases); then returned channels
+   left → close them; no endpoint left → `terminate`; otherwise rest. No other U step has anything to send: nothing
+   can be due without a binding, a helper or an unsettled entry not given.
+4. **State:** `answers`, `records`, `askers` (U1). 5. **Channels:** replies, `close`. 6. **Backend:** none.
+7. **Commits:** U1's; `terminate` only in the first commit of an activation (SDK §4.1); closing channels is one
+   commit, and the next activation terminates.
+8. **Next:** none. 9. **Rest:** an end still held by a peer, with nothing queued. 10. **Recovery:** idempotent; U1's
+   records say what was sent.
 
-### II.3.1 `tend` (every state)
+### II.5.10 Flows across states
 
-In this order, each paced by `paced` [now `keyed.py:203`]:
-1. send queued answers, release keys, close returned channels [now `keyed.py:287`];
-2. apply accepted `offer_tool`, `withdraw_tool`, `narrow`, `inspect` answers (II.3.10, II.3.11);
-3. withdraw questions nobody waits for [now `tools.py:205`]; send relayed asks and pass their answers on; send `stale`
-   notices to offerers (I.5);
-4. stop what is due in `started` [now `tools.py:221`];
-5. move helpers on [now `children.py:27`];
-6. settle effects [now `effects.py:56`]; [new] a `check_effect` answer with `fenced` set sets the entry's `fenced`;
-   a due `superseded` is recorded through the entry's resolver (`check_effect`, then `record_resolution`);
-7. archive new events, if `archive` is on [now `context.py:54`];
-8. give back ends of released bindings with `open = 0` and no visible tool; dispose of an `owned` Sandbox first.
+**Binding change** (H5, H10, H13, H26, H30; never waits for calls in flight). In the handler's mutation:
+- a new `BindingId` for the role; `active_bindings[role]` set to it; the old binding `RELEASING` (`DISPOSE_DUE` if
+  owned; U8 acts once invariant 6 holds) with every tool of it hidden; its unsettled entries without a resolver end `end_due`; pending calls keep
+  their old `binding`, and their answers are matched by it; for `auth`, `credentials` emptied;
+- every `ToolRec` of the role gets the new binding and `rev + 1`; the role's published-offer tools hidden; a
+  `describe:<new>` source made due;
+- offers with `follows: <role>`: `stale = new id`, tools hidden, a `stale` notice to `notices`;
+- sources the role supplies made anew (`gen + 1`); `files_read` of the old binding stale;
+- approvals naming the old binding removed; unsent work on it `refused(tool_changed)`;
+- **Workspace switch also:** `working_dir` reset; Skills dropped (named in `skill_notes`) and `skills.index` due;
+  helpers holding ends derived from the old Workspace `close_due`; an owned Sandbox removed from `active_bindings`, its
+  tools hidden, `DISPOSE_DUE`, and a new `sandbox` binding `WANTED` (made at next need; its H30 sets `sandbox.ws` to the
+  new Workspace binding, so a Sandbox is only ever attached to the Workspace current when it was made);
+- **feature off:** its tools `hidden = "feature"`; its sources leave the next input; open calls finish;
+- **user instructions:** `instructions.user` new `rev`; with `apply: now` in `INFER`, `inference.obsolete`.
 
-### II.3.2 `IDLE`
+**Skills** (Workspace calls only; the Workspace knows nothing of Skills):
 
-| Transition | Guard | Sends | Commit | Post |
-|---|---|---|---|---|
-| begin turn | inbox head is `task`/`message`; no `failed`; not `closer` | — | `turn` set; user event appended | enter `PREPARE` |
-| begin refresh | inbox head is `refresh` | — | listing, registry and Skill sources marked `stale` | enter `PREPARE` |
-| turn away | `model` binding failed | `refused(init_failed: …)` | inbox head removed | stays `IDLE` |
-| close | `closer` set, or `once` answered | — | — | enter `CLOSING` |
+| Transition | When | Calls | Records |
+|---|---|---|---|
+| locate | `skills.index` due and `skills_on` | `list {path}` per location (`glob`/`search` where offered) | names found |
+| index | a new or changed name | `read {path: <loc>/<n>/SKILL.md, length: 4096}` | `{name, description, location, version}`, `LISTED` |
+| select | the Model calls `skill__load {name}` | none (a work `OWN`) | the work names the Skill |
+| load body | selected and not `LOADED` for its `gen` | `read {path}` | `body`, `body_version`, `LOADED` (≤ 8 loaded; the oldest unloaded first, named in `skill_notes`) |
+| invalidate | a `files: "changes"` call under a location (or naming no path), `refresh`, a read with another version | none | `gen + 1`: `LOADED` → `STALE`, read again before the next inference (PREPARE row 4) |
+| drop | Workspace switch; the file is gone | none | entry removed; its name to `skill_notes`, told in the next input |
+| exclude | `skills` off | none | entries removed; `skill__load` hidden |
 
-### II.3.3 `PREPARE`
+**Archive writes.** The one internal write: an exclusive write of an immutable, digest-named event file. An `uncertain`
+answer is an unsettled entry like any other; writing the same bytes again under a new key is harmless (a late first
+landing writes the same bytes to the same path), and `ok` or `refused(exists)` acknowledges the event.
 
-| Transition | Guard | Sends | Commit | Post |
-|---|---|---|---|---|
-| ask sources | a needed source is `due` or `stale`, its supplier bound, feature on | one call per source, together | sources `asked` with `asked_rev` | rest until answers |
-| register candidates | a listing, registry or published-offer answer arrived | — | entries validated as an offer from source `listing:<name>` / `registry:<name>` / `binding:<role>`; invalid ones listed in `inspect` | — |
-| fail optional | an optional source `failed` | — | noted for the context | — |
-| fail required | a required source `failed` | — | `turn.end`, status `failed` | answer, enter `IDLE` |
-| compact | ready, request over budget, `compaction` feature on, something to cut | — | `compaction` set | enter `COMPACT` |
-| too large | ready, request over budget, nothing to cut, or compaction off | — | `turn.end = "context is full"`, status `limit` | answer, enter `IDLE` |
-| infer | ready (no needed source `due` or `asked`), within budget, `inferences < limit` | `infer` to `model` | `inference` recorded with `shown` and `instr_rev` | enter `INFER` |
-| refresh done | no turn, ready | `ok {tools, skills, services}` | refresh answered | enter `IDLE` |
+**Unsettled entries** leave only as I.8.5 says: settled (by `reconcile`, `check_effect` and `record_resolution`, or
+`superseded`), then told; or given with their resolver in a last answer.
 
-**Building the request (pure, from state).** The Model's limit in its own units (`describe`'s `context_tokens` less
-`output_tokens`, each text's size estimated in tokens; only when `describe` gives `null`, `limits.request_chars` less
-`output_chars`) is filled in this order: (1) system, user and project instructions; (2) visible tool schemas; (3) open
-work and unknown effects; (4) recent conversation; (5) loaded Skill bodies; (6) older results. If (1) and (2) do not
-fit, the turn ends; nothing is dropped silently. (4) to (6) are cut from the oldest. [now] one fixed system text
-(`harness.py:41`) and a size check over everything (`harness.py:171`).
+### II.5.11 Sandbox binding (no new control state)
 
-### II.3.4 `INFER`
+The logical Sandbox is the `sandbox` binding; its progress is `Binding.status` and `SandboxUse.attach`, moved by
+handlers H30 and H45 and by PREPARE rows 3 and 7:
 
-| Transition | Guard | Sends | Commit | Post |
-|---|---|---|---|---|
-| obsolete | `inference.obsolete` (steer now, user instructions with `apply: now`) | — | `inference = None`; its answer will be dropped | enter `PREPARE` |
-| final | answer with no calls, `turn.steer_shown = len(turn.steer)` | — | answer event; `turn.end` | answer the turn (II.3.7) |
-| steer pending | answer with no calls, a `steer` not shown | — | answer event kept as assistant text | enter `PREPARE` (one more inference; at the limit, `status: limit`, `reason: steer_unapplied`) |
-| calls | answer with calls, `turn.calls + n ≤ limit` | — | assistant event; one `Work` per call, `CHECKED` (II.3.5) | enter `ACT` |
-| over limit | `turn.calls + n > limit` | — | each call `refused(not_run)`; `turn.end` with status `limit` | answer the turn |
-| model failed | `refused` or unusable | — | `turn.end`, status `failed` | answer the turn |
+| Step | Guard | Call | Next |
+|---|---|---|---|
+| make | `sandbox` feature on, no `sandbox` binding, a Sandbox provider active | `prov {type: std.sandbox, def: {mode}}` (`mode` `rw`/`r` with a Workspace, `standalone` without) | `ASKED` → `ACTIVE`, `owned` |
+| narrow | `ACTIVE`, `owned`, `ws` set, `attach NONE` | Workspace `narrow {prefix: scope root, mode}` | `NARROWING` → `NARROWED` with `ws_end` (H45) |
+| bind | `attach NARROWED` (a later activation than the narrow) | `bind {ws: ws_end}` through the management end, the end transferred, `ws_end = None` | `BINDING` → `BOUND` (H45) |
+| use | `BOUND`, or standalone | `describe` (published offer) | tools registered |
+| re-attach | Workspace switch | none: the binding leaves `active_bindings`, tools hidden, `DISPOSE_DUE`; a new binding `WANTED` (`ws` set at its H30) | made at next need |
+| release | `DISPOSE_DUE`, no command open (U8) | `dispose`, `DISPOSING` | `RELEASING` (H45), given back by U8; not `ok` → leftover |
 
-### II.3.5 `ACT`
+The runtime behind it (made at its first command, reused, released idle) is the Sandbox's own (`sandbox.md` §8).
 
-Each piece of work moves `CHECKED → (ASKING → APPROVED) → (CREDENTIAL →) SENT → result`. Unrelated work runs in
-parallel up to `parallel_calls`.
+### II.5.12 Helpers and stop
 
-**Check, at the commit that creates the work:**
-1. the name is in `tools` and not hidden, else `refused(unknown_tool)` or `refused(tool_withdrawn)`;
-2. `ToolRec.rev` and the binding `rev` equal what `inference.shown` recorded, else `refused(tool_changed)`;
-3. the input matches the schema and names none of `op`, the `fixed` fields, the credential field and `input_field`,
-   else `refused(bad_request)`;
-4. `paths` fields resolved against `working_dir`; the Workspace still checks scope;
-5. `digest` of `(role, operation, fixed, canonical input)`, or of the `effect_group` [now `harness.py:482`]; a digest
-   of an unsettled entry → `refused(uncertain_not_repeated)` [now `tools.py:105`], unless the operation is in the
-   Tool's `describe.effects.repeat_safe` and the entry is `fenced` [new] (I.5); for approvals, `input_digest` (I.5)
-   of the request to be sent, with the `expect_field` if the call needs approval;
-6. approval needed (the owner's `approval` names it) and no `Approval` matching `binding`, `operation`, `revision`,
-   `scope`, and `input_digest` (or the request within `range`), with a use left and `until` current → `ASKING`.
+**Helpers.** Each `agent__*` call is an `OWN` work moved by ACT; each step is one call with its `PendingCall
+{HELPER, helper}`:
 
-| Transition | Guard | Sends | Commit | Post |
-|---|---|---|---|---|
-| ask | `CHECKED` needing approval, `interaction` bound, the request fits one question | `ask {kind: approve, tool, binding, operation, revision, input, input_digest, scope, expires}` (`interaction.md` §3.5); `input` is the whole request to be sent, never cut | `ASKING`; the asked fields kept | — |
-| too long to approve | needing approval, the request larger than one question, no plan step covers it | — | `refused(not_approved: too_long)` as the call's result | — |
-| no one to ask | needing approval, no `interaction` | — | `refused(not_approved: no one to ask)` | — |
-| approved | `ok {answer: {choice: "approve"}}`, and the work's current fields equal those asked | — | `Approval` recorded from the asked fields; `APPROVED` | — |
-| not approved | any other choice, `refused`, `uncertain` | — | `refused(not_approved)` as the call's result | — |
-| credential | entry has `credential`, none held for its `(resource, scope)` | `acquireCredential {resource, scope}` to `auth` (`scope` from the entry; absent: Auth's default for the resource, `auth.md` §3.2) | `CREDENTIAL` | — |
-| consent | `CREDENTIAL` answered `ok {authorize: url, pending}`, `consents < 2` [now `tools.py:24`], `interaction` bound | `ask {kind: authorize, about: {service, url}}` | `CONSENT`; `consents += 1` | on `done`: `resolveAuthorization {pending}` under a new key (`auth.md` §3.3); the reference must be for exactly the asked `(resource, scope)` |
-| not authorized | `ok {authorize}` with no `interaction`, or `consents` used up, or the consent answer is not `done` | — | `refused(not_authorized)` as the call's result [now `tools.py:154`] | — |
-| send | `CHECKED`/`APPROVED` ready, every bound field of the approval re-checked (the credential's principal, resource and scope among `scope`) and a use left (`used += 1`), binding owned, room | the call to the binding's end | `SENT`; `open += 1` | — |
-| result | answer to a `SENT` work | — | result event; `uncertain` recorded if so; `stop` entry kept if the answer has the field; files marked stale if `files: changes`; a `tool_changed` refusal from the source (`expect`) shown as the Agent's own; an `ok` that is not a reported failure, for a repeat of a fenced entry through the same binding rev with the same `scope` and `input_digest`, of a `supersedable` operation → `superseded_by` set and a `superseded {by}` check due (I.5) | — |
-| round settled | no work of the turn left | — | — | enter `PREPARE` |
+| Model tool | Steps |
+|---|---|
+| `agent__task` | `prov {type: std.agent, def: {limits with depth - 1, once: true, features}}` → `end`; Workspace `narrow {prefix, mode}` and Auth `derive {resources}` (each per `delegation`) → `give_back`; relay end made if `relay_on`; `task {text, input, allow, bindings}` with those ends transferred → `WORKING`; answer → work result, inherit unknown and resolvers; the helper ends by itself |
+| `agent__start` | the same without `once` and without `task`: `configure {bindings}` → `READY`; result `{helper}` |
+| `agent__message` | `message` → `WORKING`; answer → result |
+| `agent__steer`, `agent__inspect`, `agent__stop` | `steer`, `inspect` (→ `progress`), `stop` |
+| `agent__close` | `close_due`; answer → inherit; `ENDED` |
 
-The request sent is `{op: entry.operation, **entry.fixed, <input or input_field: input>, <credential.field>: ref,
-<expect_field>: entry.revision (approved calls only)}`. The Agent adds nothing else. Results are recorded in the
-order they arrive and shown to the Model in call order.
+At most `limits.helpers` live helpers; calls to helpers count against `parallel_calls`. A setup step refused: ends in
+`give_back` returned, a helper already made `close_due`, the work's result is the refusal.
 
-### II.3.6 `COMPACT`
+**Stop rules** (H9, H19, H22; recorded by the handler, done by the state function):
 
-| Transition | Guard | Sends | Commit | Post |
-|---|---|---|---|---|
-| archive first | `archive` on and chosen events not yet acknowledged | `write` to `archive` | — | rest |
-| summarize | chosen events archived (or `archive` off) | `infer` summary to `model` | `compaction.asked` | rest |
-| replace | summary answer current | — | exactly those events replaced by the summary | enter `PREPARE` |
-| failed | summary refused or unusable | — | nothing changes; `compact_failed` for this turn | enter `PREPARE` (which then ends the turn if still too large) |
-
-Messages arriving meanwhile are kept in `inbox`; they are not events yet.
-
-### II.3.7 Answering the turn
-
-In one commit: answer event appended, `TurnResult` sent with unknown effects not told yet, `turn = None`. A one-shot
-Agent answers only when every call it sent is answered and every resolver is here [now `agent.py:317`]; then enters
-`CLOSING`.
-
-### II.3.8 Stop
-
-| State | Effect |
+| State | Recorded |
 |---|---|
 | `IDLE` | `ok {stopped: false}` |
-| `PREPARE`, `COMPACT` | answers awaited and dropped as not current; turn ends `stopped` |
-| `INFER` | `inference.obsolete`; turn ends `stopped` |
-| `ACT` | unsent work `refused(stopped)`; questions withdrawn; `started` entries of the turn due; helpers told to close; unknown effects reported in the turn's answer |
-| `CLOSING` | nothing changes |
+| `PREPARE` without `turn` (a `refresh` served) | `ok {stopped: true}`; `refresh.stopped` (row 1 answers the `refresh` `refused(stopped)`) |
+| `PREPARE` with `turn`, `COMPACT` | `turn.stopped`; answers awaited are dropped as not current |
+| `INFER` | `turn.stopped`; `inference.obsolete` |
+| `ACT` | `turn.stopped`; unsent work refused `stopped`, questions withdrawn, `started` of the turn due, helpers working for it `stop_due` |
+| `CLOSING`, `ENDED` | `ok {stopped: false}`; nothing else |
 
-[now `tools.py:48`, `agent.py:149`].
+**Which rule wins** when several hold: `close` and `Stop` before `stop` before `steer now` before anything of the turn;
+within a state, the order of its guards; replies before new requests.
 
-### II.3.9 `configure` applied
+### II.5.13 Context building (pure)
 
-In one commit, at once: a change **never waits for calls in flight to end** [decision of 27 December, a mismatch
-fixed]. It is a dynamic binding change, as in I.5:
-- **calls already sent keep their old binding and revision.** Each was recorded with its role, `binding_rev` and
-  `tool_rev` (`Work`), and its end stays held (`releasing`) until its last answer; its answer is matched by that
-  revision (II.2.3): shown `late` if the binding moved on, its `uncertain` recorded against the old binding, its
-  resolver kept. An old call is never re-sent on the new end and never supersedes, or is superseded by, a call on it;
-- **new calls use the new binding** from the commit on: they are checked against the new `rev` and need approvals
-  naming it;
-- the only wait is for the end itself: the old end goes back once its open count is 0 (`tend` step 8), and an owned
-  Sandbox is disposed of once its own commands have ended. Neither delays the change.
+`build_input(s) -> (request, report)` reads only state and returns the `infer` request and the `InputReport`:
 
-What changes, in that commit:
-- **user instructions:** `instr.user` new `rev`; with `apply: now` in `INFER`, `inference.obsolete`;
-- **features:** guards of that feature become false; its tools `hidden`; its sources leave the next request;
-- **bindings:** the six steps of I.5 "A binding changes", in this one commit: `rev + 1`; old end `releasing`;
-  `binding:<role>` tools hidden and that source `due`; offers with `follows: <role>` get `stale = rev` and a `stale`
-  notice queued; supplied sources `stale`; approvals naming the old rev removed; unsent work on it `tool_changed`;
-- **Workspace switch:** additionally `files_read` emptied, `working_dir` reset, helpers holding old Workspace ends
-  told to close, an `owned` Sandbox `releasing` (disposed of once its commands have ended); the `sandbox` feature
-  provisions a new one on first need;
-- **working dir:** the Agent's own state for the current Workspace binding; project instructions `stale`.
+1. `system`: the developer text and `instructions.system`; `instructions.user`; project instructions (each file
+   labelled as project content); the Skill list (name, description); loaded Skill bodies; in this order, with headers.
+2. `messages`: the summary (as the first message), the recent events (user, assistant with calls, tool results with
+   `error` where the tool reported one, `late` results marked), the current request, then the `steer` guidance not yet
+   shown.
+3. `tools`: the visible `ToolRec`s (name, description, input schema), the Agent's own tools last.
+4. Budget: the Model's `context_tokens − output_tokens` (or `request_chars − output_chars`); items 1, 2, 7, 8 of I.1.3
+   are kept; project instructions, the Skill list and bodies are cut whole, last first, each cut named; the
+   conversation over budget is the caller's to compact (PREPARE row 12).
 
-### II.3.10 `offer_tool`, commit by commit (C.6)
+### II.5.14 Races
 
-1. **Offerer, one commit:** duplicates its channel to the Tool service (or has the service issue a scoped end),
-   transfers that end to the Agent, sends `offer_tool`.
-2. **Agent handler:** checks II.2.1; owns the end; records the offer as due. Refusal → an answer queued and the end
-   marked for return.
-3. **Agent transition, one commit:** binding `offer:<id>` with the end, `ToolRec` per entry, `ok {offer, revision,
-   tools}`. For a refusal: `transfer(end, via=offer channel)` with the `give` notice, and `refused(…)`.
-4. **Next inference:** recorded with each shown name, its binding rev and tool rev.
-5. **Model calls it:** checked against the current table (II.3.5), sent to the recorded binding. The Tool answers as to
-   any caller.
-6. **`withdraw_tool`:** hidden and refused from that commit on; calls already sent finish; the end goes back to its
-   service once unused (`tend` step 8).
+| Race | What decides | Outcome |
+|---|---|---|
+| `stop`/`Stop` then a late Model answer | the stop handler marks the turn; INFER's guard 1 precedes guard 5; H37 drops an answer whose `inference.id` is gone | the turn is `stopped`; the answer never becomes calls or a final text, whatever the order of the two messages in one activation |
+| an `uncertain` tool result at turn end | the turn is answered once nothing is unsent (`stop`) or after all results (normal); H43 records a late `uncertain` | the entry is named in the next answer, `inspect` and the last answer's resolvers (I.8.3) |
+| old Workspace calls after a switch | `PendingCall.binding` | the answer counts for the old binding: shown `late`, `files_read` not updated, an `uncertain` kept on the old binding, whose end is kept until a resolver for it is held (invariant 6); never resent, never supersedes or is superseded by a new-binding call |
+| a helper not answering `close` | nothing in the system forces an answer (no time input) | the parent stays in `CLOSING`, holding no Worker; `inspect` shows `waiting_for: ["helper <n>: close"]`; owner question Q1 |
+| `steer` racing the final answer | H8 runs before INFER's function in the same activation, or in an earlier one | `steer_shown < len(steer)` makes the final text not final |
+| `configure` during an inference | `inference.shown` | calls to changed tools refused `tool_changed`; others go ahead |
+| a summary answer after `stop` | `compaction.id` | dropped |
+| an approval answer after the work was stopped | the work is gone | dropped; the question had been withdrawn |
 
-### II.3.11 Which transition runs when several could
+## II.6 Backend interface
 
-`close` and `Stop` before `stop` before `steer now` before anything of the turn; within a state, the order of the tables above;
-answers to the caller before new requests; inside `tend`, the order of II.3.1.
+The Agent has no backend: every outside effect is a call to a binding, under that service's contract. Its
+counterparts never decide the Agent's control state, the messages it sends, any widening of an end's authority, or
+when it commits. What it requires of them is II.1, with README §2's three answers and §3's mapping on their side.
 
-### II.3.12 Helpers (C.5.5)
+## II.7 Lifetime, clean-up and trust boundaries
 
-As [now `children.py`]: `PROVISION → NARROW → DERIVE → START → RUN → (REST →) RETURN`. What the helper's own Registry
-holds is decided per binding by its `delegation`, not by a list in the Agent's code [new]:
+Clean-up as I.8.5, each by the step named in II.3.2's "Created / removed" column. Trust boundaries as I.3.4. The state
+stays within `bounds.state`: at half full new `task`/`message` are `busy`; the transcript leaves as it is archived and
+summarized.
 
-| Binding | Passed as |
-|---|---|
-| `model` | `same` (it reaches no files) |
-| `workspace` | `narrow {prefix, mode}` by the Workspace |
-| `auth` | `derive {resources}` by Auth |
-| `sandbox` | never; a helper that needs commands gets its own Sandbox bound to its narrowed Workspace end [new, later] |
-| `interaction` | none by default; with the `relay` feature on, an end to the parent with only `relay` (I.7) [new; now never] |
-| an offer or listing | its `delegation`; default `none` |
+## II.8 Traces
 
-[now] every MCP service is passed as a plain duplicate (`harness.py:199`). `2534320` closed only the Sandbox route; an
-MCP server that itself offers file access or execution still reaches beyond the helper's `prefix`. Under this design an
-MCP binding is passed only through `narrow {tools}` (or `same` under I.7's conditions), with the limit I.7 states.
-Each route gets its own test (II.9).
+**T1, normal turn.** `message` read (H7) → IDLE commit: turn, user event → PREPARE commit: `describe` to model, `list`
+to `listing:files` → answers (H29, H31) → PREPARE commit: inference sent (`shown = {files__read: (b3, 1)}`) → INFER:
+answer with one call → commit: work `CHECKED` → ACT commit: sent → answer (H43) → ACT: round done → PREPARE commit:
+inference → INFER: final text → commit: `ok {text, status: completed}`, IDLE.
 
-## II.4 Ends held, lent and given back
+**T2, refused offer.** `offer_tool` with `name_taken` (H13): end to `returns`, refusal queued. U1 commit: transfer back
+and `refused(name_taken)` together.
 
-| Field | Ends | Obtained | Given back |
-|---|---|---|---|
-| `rights` keys | ends to the Agent | creation; `narrow` | the peer gives them back; closed when both ends are here |
-| `bindings[*].end` | ends to services | creation, `configure`, `offer_tool`, `lookup`, `prov` | to the service, when released and unused (`transfer(e, via=e)`) |
-| refused offers and configures | the carried ends | the request | to the sender, over the request's channel |
-| `helpers[*].end/files/auth/registry` | as [now `children.py`] | as [now] | as [now] |
-| `uncertain[*].end` | resolvers | Tools, helpers | passed to the heir with the last answer |
+**T3, partly failed.** Two calls: `ok` and `uncertain {call_id: c9}`. Turn answer: `ok {text, status: completed,
+unknown: [{call_id: c9, …}]}`. The same digest is refused later; `resolve` settles it (H16, U5, H49).
 
-At `ENDED` the Agent owns nothing [now `agent.py:364`].
+**T4, stopped in ACT.** One `SENT` (a Sandbox `start`), one `ASKING`. `stop` (H9): unsent refused, withdrawal recorded.
+ACT commit: `withdraw` sent, turn answered `stopped`, IDLE. The `start` answers `run: r1` (H43): `late`, `Started` due
+→ IDLE's U6 sends `cancel {run: r1}`.
 
-## II.5 Backend contract
+**T5, recovered.** Worker lost after PREPARE's `infer` commit. Next Worker: INFER with `inference` set; it rests.
+Nothing is sent twice.
 
-The Agent has no backend. Every outside effect is a call to a binding, under that service's contract. What the Agent
-requires of its counterparts:
-- each answers `ok`, `refused` or `uncertain` with README §2's meanings;
-- a Tool that offers resolvers answers `resolver`, `check_effect`, `record_resolution` (README §5); one that does not
-  leaves its unknown effects to the operator;
-- the Model answers `describe` [new, C.4.6]; without it, `limits.request_chars` is used;
-- a listing source answers its `list_op` with items `{name, description, input_schema, <revision field>?}`, as its own
-  contract states; the binding's `ListingRule` maps them (I.3). MCP's `list` is used unchanged (`mcp.md` §3.1);
-- Auth answers `acquireCredential` with `ok {cred}` or `ok {authorize: url}` (`auth.md` §3); Interaction answers
-  approvals with `{choice, note?}` (`interaction.md` §3.5).
+**T6, Workspace switch.** `configure {bindings: {workspace: E2}}` in ACT with one open `read` on E1 (`b2`), an
+approval for `workspace#2`, offer o3 `follows: workspace`, an owned Sandbox. H10: `b4` active, `b2` `RELEASING`,
+`binding:workspace` tools hidden, o3 stale with a notice, approval removed, Skills dropped, Sandbox `RELEASING`, new
+Sandbox `WANTED`. The `read` answers on E1: `late`. PREPARE reads E2's `describe` and the Skills; U8 disposes of the old
+Sandbox and gives E1 back.
 
-## II.6 Worker realization
+**T7, `Stop` with an open call.** `Stop` on the owner end during ACT, one `SENT` call (H22). ACT: turn stopped →
+CLOSING. The call answers `uncertain {call_id: c4}`; `resolver` asked (C8); the owned Sandbox's `dispose` answers
+`refused`. Last commit: `ended {unknown: [c4], resolvers: [...], leftovers: [{what: "sandbox", out: {refused: …}}]}`;
+ends given back; ENDED.
 
-The Agent never calls a backend, so every outside effect is a message sent in a commit. A Worker lost before a commit
-leaves nothing sent; the next Worker reads the same messages and decides the same.
+**T8, steer racing the final answer.** `steer` accepted (H8) while an inference that did not show it is out; the
+inference answers with final text: not final; PREPARE sends one more inference with the guidance.
 
-| Lost just before the commit that … | What follows |
-|---|---|
-| records an accepted `offer_tool` | The message is still unread; the end is still in the channel. The next Worker accepts it again |
-| sends the inference | Nothing sent; `PREPARE` runs again and sends it |
-| sends a call to a Tool | Nothing sent; the work is still `CHECKED`/`APPROVED`; sent by the next Worker |
-| records a Tool's answer | The answer is still unread; read again. The Tool's own effect is the Tool's to account for |
-| answers the turn | The answer is not sent; the next Worker sends it |
-| gives an end back | The end is still held; given back by the next Worker |
+**T9, Skill changed.** `skill__load {name: "deploy"}` → body read, `LOADED v1`. A Sandbox command with `files: changes`
+under the Skill location → `skills.index` and `skill:deploy` `gen + 1`. PREPARE row 4: read again → `v2`; the body
+replaced and the Model told.
 
-A Worker lost after a commit loses nothing: the commit holds the sends.
+**T10, compaction failed.** PREPARE over budget → COMPACT: summary `refused`. `compact_failed`; PREPARE still over
+budget → turn `limit`, reason `context_full`. Nothing removed.
 
-## II.7 Traces
+**T11, parallel helpers.** The Model calls `agent__task` twice: two `prov`s in one commit; each helper's `task` sent as
+its ends arrive; answers arrive in either order; results shown in call order.
 
-**T1, normal turn.** `message` read → IDLE commit: turn, user event → PREPARE commit: `describe` to model, `list` to
-`listing:files` → answers → PREPARE commit: tools registered, inference sent (`shown = {files__read: (offer:o1, 1, 1)}`)
-→ INFER: answer with one call → commit: work `CHECKED` → ACT commit: sent → answer `ok` → commit: result event → PREPARE
-commit: inference → INFER: final text → commit: answer `ok {text, status: completed}`, IDLE.
-
-**T2, offer then use.** Offerer commit: dup + transfer + `offer_tool`. Agent handler accepts. Agent commit: binding
-`offer:o2`, `ok {offer: o2, revision: 1, tools: [count_words]}`. Next PREPARE shows it.
-
-**T3, refused offer.** `offer_tool` with `name_taken`. Agent commit: `transfer(end, via=offer channel)` with `give`,
-`refused(name_taken)`. Nothing else changed.
-
-**T4, tool changed during an inference.** INFER in flight shows `count_words` rev 1. `offer_tool` revision 2 changes its
-schema: commit, rev 2. Inference answers with a call to `count_words` → `refused(tool_changed)` as its result; other
-calls of the same answer go ahead; next PREPARE shows rev 2.
-
-**T5, stopped in ACT.** Two works: one `SENT` (a Sandbox `start`), one `ASKING`. `stop` → commit: `ok {stopped: true}`,
-the asking work `refused(stopped)`, its question withdrawn. The `start` answers with `run: r1` → commit: result `late`,
-`started` entry due → `tend` sends `cancel {run: r1}`. Turn answered `status: stopped`.
-
-**T6, partly failed.** Two calls: `ok` and `uncertain {call_id: c9}`. Turn answer: `ok {text, status: completed,
-unknown: [{call_id: c9, what: {tool: …}}]}`. The same digest is refused later; `resolve` settles it.
-
-**T7, Worker lost after the inference was sent.** Commit with the inference; Worker lost. Next Worker: `INFER` with
-`inference` set; it waits. Nothing is sent twice.
-
-**T8, Workspace switch.** `configure {bindings: {workspace: E2}}` in ACT with one open `read` on E1, an approval for
-`workspace#1`, and offer o3 with `follows: workspace`. One commit: binding rev 2, E1 `releasing`, `binding:workspace`
-tools hidden and due, o3 stale with a `stale` notice queued, the approval removed, `files_read` emptied. The `read`
-answers: shown `late`. PREPARE reads E2's `describe.offer`. `tend`: E1 given back.
-
-**T9, feature off.** `configure {features: {listings: false}}`: commit hides those tools; an open `invoke` finishes and is
-recorded; the next request has no such tools.
-
-**T10, `Stop` with an open call.** `Stop` on the owner end during ACT, one `SENT` call. Commit: `closer = stop`, turn
-stopped. The call answers `uncertain {call_id: c4}`; the owned Sandbox's `dispose` answers `refused`. Commit: `ended
-{unknown: [c4], resolvers: [...], leftovers: [{what: "sandbox", out: {refused: …}}]}` to the owner end; ends given back;
-`ENDED`.
-
-**T11, steer racing the final answer.** `steer {text}` is accepted while an inference that did not show it is out.
-The inference answers with final text: not final (`steer_shown < 1`); PREPARE sends one more inference with the
-guidance; its final text answers the turn.
-
-## II.8 [now] versus [new]
+## II.9 [now] versus [new], and gaps found in the code
 
 | Point | [now] | [new] |
 |---|---|---|
-| Control states | `STARTING IDLE WORKING CLOSING ENDED` (`state.py:17`) | `IDLE PREPARE INFER ACT COMPACT CLOSING ENDED` |
+| Control states | `STARTING IDLE WORKING CLOSING ENDED` (`state.py:17`) | `IDLE PREPARE INFER ACT COMPACT CLOSING ENDED`, one function each |
+| Upkeep | `tend` runs discovery, compaction, children and effects in every phase (`agent.py:220-232`) | U sends only what is recorded; every decision in a state function |
+| Bindings | `tools: dict[str, Endpoint]` by service name (`state.py:170`) | `bindings` by id, `active_bindings` by role; calls keep their binding |
+| Correlation | `Pending.about` strings (`keyed.py:40`); turn seq for inference only (`agent.py:178`) | `pending: dict[CallId, PendingCall]` with binding and generation |
+| Staleness | discovery once, again on `refresh` (`discovery.py:25`) | source generations; answers for an older generation dropped |
+| Skills | front matter read once, no version (`discovery.py:145-162`) | locate, index, select, load, invalidate, drop, exclude (II.5.10) |
+| Context | one fixed system text (`harness.py:41`), one size check (`harness.py:171`) | pure `build_input` in I.1.3's order; `inspect` input |
 | Workspace | required (`agent.py:243`) | optional; separate `archive` binding |
 | Model source | fixed at creation (`agent.py:33`, `discovery.py:89`) | a binding; `configure` may replace it |
-| Instructions | one constant text (`harness.py:41`) | system, user, project, versioned sources |
-| Discovery | everything at start and on `refresh` (`discovery.py:25`, `agent.py:262`) | sources `due`/`stale`, asked only when needed |
-| Authority over the Agent | every end served; only `unresolved` checked (`agent.py:105`) | rights per end; `narrow` |
+| Authority over the Agent | every end served; only `unresolved` checked (`agent.py:105`) | rights per end; `narrow`; admin end |
 | Tool table | recomputed from descriptions each time (`harness.py:228`) | `tools` with revisions; `tool_changed`, `tool_withdrawn` |
-| MCP | special code: `interface: mcp` (`harness.py:179`), `mcp` flag (`tools.py:96`), credential (`tools.py:161`, `:280`) | a `listing:<name>` binding with a `ListingRule`; MCP's `list` unchanged |
-| File, command and MCP tools | from the `operations` of the Registry description or `descs` (`harness.py:228-240`); MCP by special code | the service's published offer (`describe.offer`, `describe.listing`); no hand-written mapping |
-| Session target | init `env`, `tools`, `once`, `home`, `descs`, `stream`, `model_source` (`agent.py:49`); `text` required (`agent.py:128`) | I.3 "As a session target": the same inputs mapped to bindings; `input`, `under`, `inspect.progress` |
-| Unknown-effect shape | `uncertain`, `more: int` (`effects.py:133-137`) | `unknown`, `resolvers`, `more: bool` (README §5) |
-| Dispositions | `happened`, `not_happened` (`std/src/entelia_std/resolution.py:14`) | unchanged; no `retry_ok` |
-| Budget units | characters (`harness.py:171`) | the Model's `describe` tokens; characters only as fallback |
-| Consent | `ui` asks with `authorize`, 2 rounds (`tools.py:24`, `:153-162`) | the same through the `interaction` binding, as `CONSENT` |
-| Interaction | special case for `ask` (`tools.py:98`) | a binding; the Model's question is an offered tool |
-| Offering | none | `offer_tool`, `withdraw_tool` |
-| Approval | by tool name pattern (`harness.py:63`); answer read as free text (`tools.py:241`); a plan binds tool names for the turn (`tools.py:242-244`) | Interaction's fields `binding`, `operation`, `revision`, `input_digest` of the whole request sent (only the credential reference left out), `scope` (with the credential's principal, resource and scope), `expires {uses, until: turn}`; plan steps with an explicit `range`, no open field unless `any_fields` names it; never a cut input; answer `{choice}`; re-checked before sending; `expect` on approved listing calls |
-| Steer, configure, inspect, instruct | `unknown_op` | operations; `steer` never lost to the final answer; `instruct` under `admin` |
-| Same effect again | always `uncertain_not_repeated` while unsettled (`tools.py:105`) | also sent when `repeat_safe` and fenced; closed by evidence or `superseded` |
-| `Stop` | no handler (`agent.py:98-112`) | taken from a `manage` end as `close`; `ended` notice with `leftovers` |
-| Helper questions | none: a helper has no Interaction | optional: relayed through the parent with the `relay` feature on; none by default |
-| Changing system instructions | impossible: one constant text (`harness.py:41`) | `instruct` through a separate `admin` end (`admin: "separate"`), passed by a User Session to the managing party |
-| Credentials | `acquireCredential {resource: <service>}`, no scope (`tools.py:203`) | `{resource, scope}`; consent completed by `resolveAuthorization` |
-| Configuration change | none | at once, never waiting for calls in flight; old calls keep their binding and revision (II.3.9) |
-| Binding change | none | one commit invalidating tools, `follows` offers, sources and approvals (I.5) |
-| Late answers | turn seq check for inference only (`agent.py:178`) | revision on every call (II.2.3) |
+| MCP, Interaction | special code (`harness.py:179`, `tools.py:96`, `:98`, `:161`, `:280`) | a listing binding with a `ListingRule`; Interaction a binding |
+| Standard tools | from Registry `operations` (`harness.py:228-240`) | the service's published offer |
+| Approval | by tool name; free-text answer; plan binds names (`harness.py:63`, `tools.py:241-244`) | I.6.2 |
+| Helpers | one-shot, a Registry made per child (`children.py:105-127`) | Agents driven by their Part I; bindings passed by `task`/`configure`; long-lived and parallel |
+| Sandbox | one per session (`provider.py:186-197`) | one per Agent, made and attached through binding state; re-attached on a switch |
+| Steer, configure, inspect, instruct | `unknown_op` | operations |
+| Repeats | served again after the answer (no record) | `records` until `release` |
+| `Stop` | no handler (`agent.py:98-112`) | taken from a `manage` end; `ended` with `leftovers` |
+| Unknown-effect shape | `uncertain`, `more: int` (`effects.py:133-137`) | `unknown`, `resolvers`, `more: bool` |
+| Credentials | `acquireCredential {resource}` (`tools.py:203`) | `{resource, scope}`; `resolveAuthorization` |
 | Compaction | in `tend` in any phase (`context.py:77`) | the `COMPACT` state |
-| Budget | one size check (`harness.py:171`) | fill order (II.3.3) |
-| Working dir, files read | none | per binding; staleness after `files: changes` |
-| Helper services | every MCP service duplicated (`harness.py:199`) | per binding `delegation` |
 | Turn status | text only (`agent.py:327`) | `status` and `reason` |
-| Feature off | none | II.3.9 |
 
-## II.9 Tests that prove it
+**Gaps found in the code** (each with its row or step above):
+- Any end that can send may `message`, `stop` or `close` the Agent (`agent.py:98`).
+- The tool table is rebuilt when the Model's answer is read (`agent.py:214`): a schema changed during the inference is
+  applied silently.
+- Approval is matched by tool name and read from free text; the input approved is not checked again before sending
+  (`harness.py:63`, `tools.py:241`).
+- MCP and Interaction have code paths of their own (`tools.py:96`, `:98`, `harness.py:179`).
+- Archive and working files share one binding (`context.py:59`).
+- Helpers receive every MCP service as a plain duplicate (`harness.py:199`).
+- Discovery answers carry no generation (`discovery.py:134`): an older listing overwrites a newer one.
+- The unknown-effect field is `uncertain` with a count in `more` (`effects.py:133-137`).
+- No `Stop` handler (`agent.py:98-112`), and helpers have no way to ask the user.
+- **[new found]** `keyed.py:187-191` defers every well-formed message without a handler, with no condition: for the
+  Agent a `Stop`, a `withdraw`, a `member` or a stray `leave` stays unread for ever and blocks closing that channel
+  (H22–H25 consume them).
+- **[new found]** `discovery.py:57-63` defers an `env` that is not the expected first one, with no condition (H27).
+- **[new found]** A repeat after its answer is served as a new request: `keyed.py:161` checks only waiting jobs and
+  the Agent keeps no record, so a repeated `task` runs twice, against README §1 (H3, `records`).
+- **[new found]** An archive write that landed but was answered `uncertain` or lost is sent again and refused
+  `exists`, which counts as `failed` (`context.py:70-75`); it is retried at every message (`agent.py:267-269`) and,
+  since `summary_through ≤ archived_through`, compaction stops for good (H39).
+- **[new found]** A refused cancel of a started command is dropped with no leftover (`tools.py:302-304`; H44).
+- **[new found]** `CLOSING` waits for every child with nothing reported (`agent.py:346`, `children.py:38`); a child
+  that never answers `close` keeps the parent alive invisibly (II.5.14; Q1).
+- **[new found]** A Skill's index entry is never invalidated: a changed or deleted `SKILL.md` keeps its old
+  description, and a loaded body has no version (`discovery.py:145-162`; II.5.10).
+- **[new found]** `tend` sends from helpers called inside it in every phase (`agent.py:220-232`): discovery,
+  compaction and child steps are decisions not visible in the state functions (II.5.1).
 
-**Per handler and transition:** guard and postcondition of each row of II.2 and II.3, including late, reordered and
-duplicate answers, and a Worker lost after every commit with the outcome unchanged.
+## II.10 Tests
 
-**Offering:** offer, revise, withdraw with an open call; refused offer gives the end back; one end per offer; end given
-back only when unused; the Model cannot add a tool.
+**Implementation tests** (against Part II):
+- every handler row H1–H49: guard, mutation, disposition; late, reordered and duplicate answers; every defer taken
+  when its condition holds; no message left unread for ever; no reply to an answer or notice;
+- every state function: each guard in priority order; each commit position with the Worker lost right after it, the
+  outcome unchanged; the PREPARE activation table row by row; the closing table row by row;
+- binding change (T6) with an open call, a `follows` offer, an approval, a helper and an owned Sandbox, in one commit
+  while the call is open; the old call answered afterwards on the old binding;
+- source generations: an older listing, Skill read or project read never overwrites a newer one; only due sources
+  asked; Skills: locate, index, load, invalidate after a `files: changes` call, drop on a switch, exclude when off;
+- context: `build_input` order and cuts; `inspect` input equal to the request sent (digest);
+- races of II.5.14; Compact failure (T10); archive `exists` after an `uncertain`;
+- approvals, unknown effects and helpers as I.6 and I.1.4 state; the four checks of `superseded`; `inspected` never
+  claimed by the Agent; bounded state over 200 turns with repeated offers, switches and helpers.
 
-**Approvals:** an approval for one request does not cover another, including one that differs only after path mapping
-or in a `fixed` field; a tool revised after approval asks again; a plan step covers only requests inside its `range`
-and only for its turn. Only `choice == "approve"` is a yes; a changed `scope` (including a credential for another
-principal or scope) or a used-up `expires` asks again; a renewed reference of the same principal and scope does not. A
-range with an open field not named in `any_fields` is never sent; a request too large for one question is not asked
-by digest. An approved listing call carries `expect`; a tool changed at the source is refused `tool_changed` there.
+**Protocol conformance tests** (from Part I alone, outside the Agent): every operation's answers and refusals; rights
+and `unbound`; repeats and `release`; `steer` never lost; `stop`, `close` and `Stop` with `ended` and `leftovers`; the
+session-target mapping; a Tool and an MCP server written from their Part I offered and used with no Agent change; I.10
+runs without Registry, Provider or Session.
 
-**Unknown effects:** an `uncertain` call is never sent again by the Agent; a repeat is refused unless `repeat_safe`
-and fenced; a later `ok` closes the first only as `superseded`, and never when it went through another end (a binding
-changed in between), with another `scope`, for an operation not `supersedable`, or reported a failure; a deadline
-alone closes nothing; the Agent never records `inspected` without a person's evidence and the Tool's `allowed`.
+**Isolation:** counterparts with other internal states and commit counts; a swapped Tool implementation gives equal
+traces; each counterpart answers `refused`, `uncertain` or restarts mid-call; a helper reaches no file outside its
+`prefix` through any binding it was given (Workspace, Auth, MCP with `none` and `narrow {tools}`, Interaction by
+relay); `same` refused for a binding with a scope or credential.
 
-**Binding change and ending:** a Workspace switch with an open call, a `follows` offer, an approval and a helper
-(T8), applied in one commit while the call is open, the call answered on the old end afterwards; a Model input
-naming `op` or a `fixed` field is refused; `Stop` with an open call and a failed dispose (T10);
-`steer` racing the final answer (T11); a Worker lost after each of these commits.
+## II.11 No SDK change
 
-**Session target and listings:** a User Session runs the Agent from `session.md` §3.4 alone (`env` lookup of `model`,
-`tools`, `once`, `input`, `under`, `inspect.progress`, `configure {settings}` with `bindings` refused); an MCP server
-bound with its `ListingRule` is used with MCP's `list` unchanged; a consent round (`ok {authorize}`) is asked through
-`interaction` and gives up after two.
+Checked against SDK `docs/spec/sdk.md` §4: handlers use only `ctx.state`, `ctx.via`, `ctx.owns`, `ctx.view` and
+`ctx.defer` (H4, H16, each with its condition); state functions use `send`, `duplicate`, `transfer`, `close`, `commit`,
+`enter`, `terminate`; several commits per activation are §4.2's; resting is §4.3's empty commit; dictionaries keyed by
+`Endpoint` and `int` and sets are §4.6 types. Nothing waits on time, so `RetryLater` is not needed; the Agent takes no
+external inputs, so `@on_input` is not used. The new notices (`admin_end`, `stale`, `ended`) are `entelia_std` message
+types. **No SDK change is needed.**
 
-**Context:** only `due`/`stale` sources asked; an older listing does not overwrite a newer one; budget order; a summary
-failure changes nothing; nothing in the "never compacted" list leaves state.
+## II.12 One Agent, five configurations
 
-**Isolation (README §8, master plan Part 0):**
-- **A new Tool from Part I alone:** an executor written from Part I is offered and used, with no Agent change. The same
-  for an MCP server.
-- **Counterpart internals changed:** a Workspace and an MCP server with different internal states and commit counts;
-  no Agent change.
-- **Swapped implementation:** an independently written executor with the same contract replaces the Tool; the Agent's
-  traces are equal.
-- **Used without Registry, Provider or Session:** I.8 runs.
-- **Counterpart failure and restart:** each binding answers `refused`, `uncertain`, or restarts mid-call; the Agent acts
-  only on the published answers.
-- **Helper routes:** a helper reaches no file outside its `prefix` through any binding it was given, one test per route
-  (Workspace, Auth, MCP with `none` and `narrow {tools}`, Interaction by relay); `same` is refused for a binding that
-  carries a scope or a credential; a duplicate of a narrowed MCP end lists no other tool.
+The same `std.agent`, with no code of its own per case; only bindings, features and settings differ:
 
-**Practical (C.10):** chat only; document analysis; research with helpers; a multi-file coding task with a Skill and an
-approval; bounded state over 200 turns with repeated offers, switches and helpers.
+| Configuration | Bindings | Features on | What happens |
+|---|---|---|---|
+| **Chat** | `model` | `compaction` (optionally `archive` with an `archive` binding) | PREPARE asks only `describe:model`; every round is INFER → answer |
+| **Coding** | `model`, `workspace`, `provider:sandbox` (or `sandbox`), `interaction` | `workspace`, `instructions`, `skills`, `sandbox`, `compaction`, `archive`; `approval: ["sandbox__*", "workspace__write"]` | project instructions and Skills from the Workspace; a Sandbox made and attached at first need; approvals through Interaction; a switch re-attaches |
+| **MCP automation** | `model`, `listing:<server>` (a `bound` server's derived end), `auth` | `listings`; `once` | a plain executor sends one `task`; the listing rule maps MCP's `list`; approved calls carry `expect`; unknown effects come back with resolvers |
+| **Multi-subagent** | `model`, `workspace`, `provider:agents`, `interaction` | `helpers` (`relay` optional), `limits.helpers` > 1 | the Model starts parallel helpers with `agent__task`/`agent__start`, talks to long-lived ones with `agent__message`/`agent__steer`, and closes them; each helper is this same Agent |
+| **Edge** | `model` (a local Model), optionally `workspace` (a local Workspace) | `workspace`, `compaction`; no `archive`, `registry`, `provider` or `interaction` | small limits; no approvals asked (calls needing one are refused `not_approved: no one to ask`); runs with no Session, Registry or Provider (I.10) |
 
 ---
 
 ## Open questions
 
-Settled on 26 December and now contract text: plan approvals with a range (I.5), `refresh` under `converse`, helpers
-asking through the parent and `delegation: same` conditions (I.7), `steer` and `apply` default `next` (I.3), the
-Sandbox disposed of on a Workspace switch (I.5), `instruct` under `admin` (I.3), `Stop` (I.3, "Ending words").
+Settled on 26 and 27 December and now contract text: see `open-questions.md` and the decisions cited in Part I.
 
-Settled on 27 December and now contract text: the separate `admin` end a User Session passes to the managing party
-(C2, I.2.1); no open plan field by default (B1, I.5); a cut input never approved (B2, I.5); `expect` on approved
-listing calls (B3, I.3 "Listings"); `inspected` and `superseded` as the Agent uses them (A1, A2, I.5); the Agent's
-own task budget only (C8, I.5); `relay` optional (I.7); the digest over the whole request without only the credential
-reference, Auth calls with `scope`, and configuration changes that never wait for calls in flight (II.3.5, II.3.9).
-
-None left.
-
-## Gaps found in the code
-
-- Any end that can send may `message`, `stop` or `close` the Agent; there is no per-end right (`agent.py:98`).
-- The tool table is rebuilt from current state when the Model's answer is read (`agent.py:214`): a schema that changed
-  during the inference is applied silently.
-- Approval is matched by tool name only and read from free text (`harness.py:63`, `tools.py:241`); the input approved is
-  not checked again before sending.
-- MCP and Interaction have code paths of their own (`tools.py:96`, `tools.py:98`, `harness.py:179`), so a new kind of
-  Tool would need Agent code.
-- Archive and working files share one binding (`context.py:59`); a project switch would move the archive.
-- Helpers receive every MCP service as a plain duplicate (`harness.py:199`), so a server with file or execution access
-  is outside the helper's `prefix`.
-- Discovery answers carry no revision (`discovery.py:134`): a listing that arrives after a newer one overwrites it.
-- The answer field for unknown effects is `uncertain` with a count in `more` (`effects.py:133-137`), unlike README §5's
-  `unknown` and `more: bool`.
-- The Agent has no `Stop` handler (`agent.py:98-112`); a session target that never closes keeps its session from
-  ending.
-- A `steer`-like correction cannot reach a turn; a plan approval binds tool names for the turn, not inputs
-  (`tools.py:242-244`).
-- Helpers have no way to ask the user; they receive no Interaction end and no relay.
+Raised by this rewrite, not settled here:
+1. **A helper that never answers `close`.** This design waits for ever (holding no Worker, shown in `inspect`). Or may
+   the parent give the helper's end back and end, reporting the helper in `leftovers` (its resolvers then lost to the
+   parent; the Tools' ledgers keep the entries)?
+2. **Disabling one Skill.** This design excludes Skills only by the `skills` feature. Is a per-Skill list in the
+   settings wanted (a new `configure` field)?
+3. **The `once` task's answer.** It comes only when every effect is settled or handed over (as [now]). Or the text at
+   the turn's end and the resolvers later by `unresolved`?
+4. **When the logical Sandbox is made.** This design makes it when `sandbox` is first effective, so that its published
+   tools can be shown; the runtime still starts at the first command. Acceptable, or only at the Model's first command
+   call (which needs the tool list before the Sandbox exists)?
+5. **Names introduced (owner to confirm):** `inspect` part `input` and its fields, `skills` and `helpers` in
+   `inspect`, the Model tools `agent__task`, `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`,
+   `agent__stop`, `agent__close`, the limits `Skills listed`, `Skills loaded` and `ends to the Agent`.
+6. **When a plan approval is asked.** Nothing in Part I says who proposes a plan (the Model through a tool, the owner,
+   a request too large for one question). This design never sends `ask {kind: plan}`; `approvals` can hold plan steps
+   (`range` set) and ACT uses one that covers a work, but none arises, so a request too large for one question is
+   `refused(not_approved: too_long)`. Which trigger is wanted?
+7. **The heir goes away before taking the rest.** After a last answer with `more: true`, this design waits in
+   `CLOSING` (C13) for `unresolved`, holding no Worker. If the heir's channel closes first, it gives every resolver end
+   it still holds back to its Tool (the Tools' ledgers keep the entries) and ends. Acceptable, or should the rest go
+   elsewhere (the owner end, an `ended` notice)?
+8. **`close` or `Stop` while a `task` runs.** Both the `task` and the `close` are answered last, in one commit, but
+   resolver ends can go only once. This design gives them with the `task`'s answer (its contract says it carries
+   resolvers for every unknown effect); the `close` answer and `ended` name the same `unknown` without resolvers, and
+   `heir` is the `task`'s end. Or should the `close` (the owner) get them?

@@ -12,6 +12,20 @@ master plan (`tmp/notes/master-plan.md`, Part 0 and C.4.1).
 
 **Simple contracts. Rich composition. Explicit execution.**
 
+> **SEL standardizes executor interactions, not executor implementations.** Any executor satisfying the published
+> protocol and behavioral guarantees is a compatible implementation, regardless of its language, SDK, private state,
+> handlers, transitions, or backend.
+
+- **Three things are kept apart:** the *public contract* (Part I: a communication protocol, like an OpenAPI
+  description, binding on every compatible implementation); the *reference implementation* (Part II: SEL's own
+  executor, designed precisely, binding only on SEL); and the *SDK* (a general tool for the Entelia execution model).
+  Typed message classes are offered for convenience, never required: the same contract can be implemented with the
+  Python SDK, the raw level, or another language.
+- **Two kinds of test:** *protocol conformance* checks an executor from outside against Part I; *implementation tests*
+  check SEL's state, handlers, transitions and recovery against Part II.
+- **The contract is external stable; the implementation is replaceable.** Complexity is solved inside an executor;
+  interactions between executors stay simple.
+
 - **What is standardised is the meaning of an interaction, not how an executor is built.** The answers, the authority
   rules, the endpoint rules and the recovery promises below are the standard. No executor is required to use a shared
   Tool class, a shared state layout or any `entelia_std` helper; those are conveniences.
@@ -164,7 +178,7 @@ failed command or a partial sync can be `ok`); and the operation's specification
 `superseded` records that the effect is covered, **not** a claim that the first call did not happen. An entry that is neither decided nor fenced stays, counts against the bound
 and is listed (`unsettled`); nothing closes it by guess.
 
-The names every specification uses (`tool.md` §3.2): closings `happened`, `not_happened`, `superseded {by}`; bases
+The names every specification uses (`tool.md` §5, §6): closings `happened`, `not_happened`, `superseded {by}`; bases
 `reconciled`, `never_started`, `no_effect` (an operation marked `effect_free`), `inspected` (with evidence, while
 fenced), `statement` (`happened` only, a decision) and `superseded`; fences `deadline`, `process_gone`, `version`,
 each Tool listing those it can establish in `describe.effects.fences`.
@@ -237,7 +251,7 @@ scope are inside the digest through `scope`, so a renewal for another principal 
   caller owns. Each specification says which it accepts.
 - **Revisions [new]:** where a `describe` exists, each operation (or, for MCP, each tool) has a `revision`
   (`describe.ops[op].revision`, a string); every Tool's `describe` also has `effects` (its class, which operations are
-  repeat-safe and effect-free, and its fences; `tool.md` §4).
+  repeat-safe and effect-free, and its fences; `tool.md` §4.3).
 - **An answer about something another caller started needs that caller's end [new]:** otherwise it is `unknown`, as for one that
   never existed.
 
@@ -257,37 +271,78 @@ scope are inside the digest through `scope`, so a renewal for another principal 
 
 ## 8. What every specification in this folder contains
 
-Every file `<executor>.md` has two parts, kept apart. **Part I must be enough to use the executor; nobody needs Part II to
-call it.** Part II is written in full for whoever builds or replaces the executor.
+Every file `<executor>.md` has two parts, kept apart. **Part I is enough to use, or to re-implement compatibly, the
+executor; nobody needs Part II for that.** Part II is the design of SEL's reference implementation. Files that describe
+several executors (`session.md`, `admin.md`) repeat Part II per executor; `attachment.md` is a contract between two
+executors and has Part I only, plus what each side must hold.
 
-**Part I: public contract**
-1. Purpose and boundary: what it does, and what it explicitly does not.
-2. Ends and authority: which ends exist (use, manage, admin), what each carries, how one is obtained, what a duplicate
-   carries, how narrower ends are made.
-3. Operations: for each, the typed request, the result, every refusal reason, what `uncertain` means for it, whether a
-   repeat is harmless, and its effect class.
-4. Capabilities: what `describe` (where offered) reports, and what may differ by backend.
-5. Guarantees and limits: ordering, bounds, cut lists, what is kept and for how long.
-6. Failure and recovery as the caller sees it: what to do on each answer.
-7. Endpoint rules: lending, giving back, closing, what is passed in answers.
-8. Use with no Agent: a short example.
+**Part I: public contract** (no internal state names, commit counts or orders)
+1. **Purpose:** what it does and what it explicitly does not.
+2. **Endpoint:** how an end is obtained, passed, duplicated and given back.
+3. **Authority:** what each kind of end may do and its limits.
+4. **Operations:** for each, the exact request and answer types (wire form).
+5. **Results:** what `ok`, every `refused` reason and `uncertain` mean for each operation.
+6. **Effects:** outside effects, effect class, repeat safety, fences, what the caller does on each answer.
+7. **Concurrency:** parallel requests, repeats, ordering.
+8. **Lifecycle:** creation, `stop`, `Stop`, `close`, ending, what is reported.
+9. **Limits:** answer sizes, paging, resource bounds.
+10. **Examples:** use from an independent outside executor, with no Agent.
 
-**Part II: internal design**
-1. State: every field, its type, invariants, initial states, rest and termination.
-2. Handlers: accept, refuse and defer, per message.
-3. Transitions and control states: guard, sends, commit boundary, postcondition; which runs when several could.
-4. Ends held, lent and given back, by field.
-5. Backend contract: what a backend must guarantee (`NotSent`, `Rejected`, `Unknown`), optional abilities, stated limits.
-6. Worker realization: the outside call against the commits, with the Worker lost at each point.
-7. Traces: normal, refused, partly failed, stopped, recovered.
-8. [now] versus [new]: every difference from the code, with file references.
-9. Tests that prove it, including isolation: used from Part I alone, internals changed with no caller change, the backend
-   swapped, used without Registry, Provider or Agent, failures handled by the published answers only.
+**Part II: reference implementation**, written in this order, each step derived from the one before:
+1. **Contracts:** *provided* (Part I) and *required* (each other executor's Part I it calls, by operation).
+2. **Message inventory:** every message it can receive (requests, answers, notices, outside inputs, unknown or
+   malformed ones) and every message it sends, by endpoint.
+3. **State schema:** for every field and every record inside it: type and initial value; the fact it represents; which
+   handler or transition changes it; when it is created and removed; invariants; maximum size.
+4. **Handlers:** one row per received message kind: *Contract*, *Message type* (wire schema), *Endpoint*, *Authority*,
+   *Control state* in which it is taken, *Validation* (form and correlation: endpoint, key and request must match a
+   pending record), *State mutation*, *Disposition* (consume, or defer with the condition under which it will be taken),
+   *Subsequent transition* (which state function acts on it).
+5. **State functions:** for each `@state`: (1) meaning; (2) precondition at activation start; (3) guards in priority
+   order; (4) private state read and changed; (5) channel operations; (6) backend operations; (7) exact commit
+   positions; (8) choice of the next control state; (9) rest or release conditions; (10) recovery if the Worker is lost
+   at each point. A diagram alone is not enough: the order of execution is shown.
+6. **Backend interface** (where there is one): operations, results (`NotSent`, `Rejected`, `Unknown`), guarantees,
+   stated limits. A backend never decides the next control state, the messages to other executors, any widening of an
+   end's authority, or when Entelia commits.
+7. **Lifetime and clean-up; trust boundaries** (§7).
+8. **Traces:** normal, refused, partly failed, stopped, recovered.
+9. **[now] versus [new]** with file references, and **gaps found in the code**.
+10. **Tests:** implementation tests for every handler row and state function, recovery at every commit; protocol
+    conformance tests from Part I alone; isolation (internals changed with no caller change, backend swapped, used
+    without Registry, Provider or Agent).
 
-**The files:** `workspace.md`, `sandbox.md`, `attachment.md` (how a Sandbox uses a Workspace without either depending on
-the other's internals), `model.md`, `tool.md` (the shared effect contract), `mcp.md`, `auth.md`, `interaction.md`,
-`registry.md`, `provider.md`, `session.md` (Session Provider and User Session), `admin.md` (Admin and Configurator),
-`agent.md` (the general Agent, including `offer_tool`). The questions left for the owner are merged in `open-questions.md`.
+## 8a. How SEL's reference implementations are built (SDK `docs/spec/sdk.md` §4, entelia #61)
+
+**Handlers digest information; state functions act on it.** Private state joins the two.
+
+- **One activation:** each observed message goes to its handler once, then each outside input; then the function of
+  the control state runs **once**; then what is left is committed and the right released. State functions are never
+  chained inside one activation: `ctx.enter(S)` ends the activation after its commit, and `S` runs in a later one.
+- **A handler** validates the form, the endpoint's authority and the correlation (endpoint, key, request), interprets
+  the meaning of an outside result, and changes private state only. It may `ctx.enter`. It never calls a backend,
+  sends, spawns, transfers, closes or commits, and never runs a state function. What must be sent, withdrawn, passed on
+  or closed because of a message is **recorded** by the handler and **done** by a state function (possibly in the same
+  commit).
+- **A state function** decides from state, re-checks conditions, calls the backend, performs channel operations,
+  commits (an activation may commit several times; **every committed state must be recoverable on its own**), and
+  chooses the next control state. A backend's synchronous return value is handled in the state function that called
+  it; it is not turned into a message.
+- **Nothing lives in the instance or the Worker's memory** between commits: no progress, no callbacks.
+- **Every message kind has a policy;** that is not the same as consuming everything at once. A defer always names the
+  condition under which the message will be taken; a message that can never be taken is consumed (and recorded if
+  needed), never left unread, because an unread message blocks giving back or closing the channel. Answers and notices
+  are never answered with an error (no reply loops); an unknown or uncorrelated answer is consumed and, if useful,
+  recorded.
+- **Simple executors need one state function** (`serve`); control states are added only where execution really has
+  phases.
+- **Helpers are allowed** for pure lookups and computation. Sending, passing ends and execution decisions stay visible
+  in the state function. No dispatcher, scheduler, workflow engine, state-machine DSL, Agent runtime, static Agent YAML,
+  implicit multi-executor client, multi-activation abstraction, hidden commit or hidden retry.
+- **Shared code** (typed messages and results, keyed request bookkeeping, pure endpoint checks, invariant checks,
+  effect-recovery helpers, test and trace tools) is factored out only after it actually repeats, and never makes a
+  public contract into a class to inherit. Reusing shared code does not excuse a specification from stating its own
+  handlers and transitions.
 
 ## 9. What the first three examples showed
 
