@@ -41,8 +41,11 @@ log = logging.getLogger("entelia_std")
 
 _default: dict[str, Any] = {}  # outside any Worker's activation (tools, tests)
 _worker_config: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("entelia_std_config", default=None)
-_backends: dict[tuple[int, str], Any] = {}  # (configuration, kind) → backend
+# (configuration, kind) → (that configuration, its backend): the entry keeps the configuration alive, so its id is never
+# another's while the entry lasts, and a hit is checked to be the very same object (a reused id never gets a stale one)
+_backends: dict[tuple[int, str], tuple[dict, Any]] = {}
 _lock = threading.Lock()
+_configured = 0  # how often ``configure`` changed the default configuration in place
 
 
 def current_right() -> int | None:
@@ -94,11 +97,19 @@ def setting(name: str) -> Any:
 
 def configure(values: dict[str, Any]) -> None:
     """The default configuration, used outside any Worker (tools and tests)."""
+    global _configured
     _default.clear()
     _default.update(values)
     with _lock:
+        _configured += 1
         for k in [k for k in _backends if k[0] == id(_default)]:
             del _backends[k]
+
+
+def generation() -> int:
+    """Changes whenever ``configure`` changes the default configuration in place: a cache keyed on a configuration's
+    identity includes it, so that an object made from the old values is never given for the new ones."""
+    return _configured
 
 
 def backend(kind: str, default: str, cfg: dict[str, Any] | None = None) -> Any:
@@ -109,10 +120,12 @@ def backend(kind: str, default: str, cfg: dict[str, Any] | None = None) -> Any:
     cfg = config() if cfg is None else cfg
     spec = (cfg.get("backends") or {}).get(kind, default)
     with _lock:
-        b = _backends.get((id(cfg), kind))
-        if b is None:
-            module, _, name = spec.partition(":")
-            b = _backends[(id(cfg), kind)] = getattr(importlib.import_module(module), name)(cfg)
+        got = _backends.get((id(cfg), kind))
+        if got is not None and got[0] is cfg:
+            return got[1]
+        module, _, name = spec.partition(":")
+        b = getattr(importlib.import_module(module), name)(cfg)
+        _backends[(id(cfg), kind)] = (cfg, b)
     return b
 
 

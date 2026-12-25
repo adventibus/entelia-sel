@@ -29,6 +29,7 @@ serves it. Another backend or resource is never used in its place.
 
 from __future__ import annotations
 
+from entelia_std import runtime
 from entelia_std.runtime import NotHere
 
 import importlib
@@ -94,12 +95,15 @@ def resolve(driver: str, resource: str, cfg: dict[str, Any]) -> Any:
     spec = {**DRIVERS, **(cfg.get("storage_drivers") or {})}.get(driver)
     if spec is None:
         raise Unresolvable(f"this Worker has no storage driver {driver!r}")
-    key = (id(cfg), driver, json.dumps([cfg.get("storage"), cfg.get("s3")], sort_keys=True, default=str))
+    key = (id(cfg), runtime.generation(), driver, json.dumps([cfg.get("storage"), cfg.get("s3")], sort_keys=True, default=str))
     with _lock:
-        adapter = _adapters.get(key)
-        if adapter is None:
+        got = _adapters.get(key)       # (the configuration, kept alive with its entry so that its id is no other's; the adapter)
+        if got is not None and got[0] is cfg:
+            adapter = got[1]
+        else:
             module, _, name = spec.partition(":")
-            adapter = _adapters[key] = getattr(importlib.import_module(module), name)(cfg)
+            adapter = getattr(importlib.import_module(module), name)(cfg)
+            _adapters[key] = (cfg, adapter)
     if not adapter.serves(resource):
         raise Unresolvable(f"this Worker binds no {driver} storage {resource!r}")
     if (key, resource) not in _proven:  # once per binding: the storage behind it says who it is

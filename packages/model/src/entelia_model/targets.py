@@ -55,7 +55,7 @@ import threading
 import urllib.parse
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from entelia_std import credentials
+from entelia_std import credentials, runtime
 from entelia_std.tool import CLASSES, NotSent, Rejected, Unknown, stricter
 
 if TYPE_CHECKING:
@@ -189,11 +189,13 @@ def resolve(target: dict, cfg: dict[str, Any]) -> Any:
     driver = target.get("driver") if isinstance(target, dict) else None
     made = load(driver, cfg)
     conn = connection(target, cfg)
-    key = (id(cfg), driver, json.dumps(conn, sort_keys=True))
+    key = (id(cfg), runtime.generation(), driver, json.dumps(conn, sort_keys=True))
     with _lock:
-        adapter = _adapters.get(key)
-        if adapter is None:
-            adapter = _adapters[key] = made(cfg, conn)
+        got = _adapters.get(key)       # (the configuration, kept alive with its entry so that its id is no other's; the adapter)
+        if got is not None and got[0] is cfg:
+            return got[1]
+        adapter = made(cfg, conn)
+        _adapters[key] = (cfg, adapter)
     return adapter
 
 
