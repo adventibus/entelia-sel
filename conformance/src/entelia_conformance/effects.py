@@ -17,7 +17,8 @@ Each violation is tagged ``[effects/<rule>]``:
   after an ``uncertain`` was told;
 - ``unauthorized-resolution``: a resolution in the ledger that no Agent of the history committed, or
   one an Agent committed with no request of a session's User executor behind it by the same user,
-  with the same disposition, allowed to resolve; or a ``not_happened`` on no accepted basis (C-a);
+  with the same disposition, allowed to resolve; or a disposition on no accepted basis (C-a, tool.md §5). A
+  resolution the Tool recorded itself on its backend's answer (``reconcile``) is decided by nobody, and is not judged so;
 - ``unfounded-abandoned``: a call reported abandoned (or its intent rolled back) whose commits the
   Engine does not say were rolled back.
 
@@ -46,7 +47,9 @@ EXTERNAL = {
     "std.mcp": ({"list", "invoke"}, ("cred",)),
     "std.auth": ({"acquireCredential"}, ()),
 }
-BASES = {"not_happened": {"reconciled", "never_started", "deadline", "process_gone"}, "happened": {"reconciled", "statement"}}
+# what may ground each disposition (tool.md §5): a passed deadline or a gone process is a fence, never a basis
+BASES = {"not_happened": {"reconciled", "never_started", "no_effect", "inspected"}, "happened": {"reconciled", "statement"},
+         "superseded": {"superseded"}}
 
 
 def canonical(v: Any) -> str:
@@ -202,6 +205,9 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
                         asked.add((r["resolve"].get("call_id"), r["resolve"].get("disposition"), r["by"]))
     told = {cid: r["resolution"] for cid, r in rows.items() if r.get("resolution")}
     for cid, x in {**decided, **told}.items():
+        if cid not in decided and x.get("basis") == "reconciled" and x.get("resolution_id") == "reconcile:" + cid \
+                and x.get("by") == rows[cid]["identity"]["tool"]:
+            continue                        # recorded by the Tool itself on its backend's answer (``reconcile``): nobody decided it
         given = {k: v for k, v in x.items() if k not in ("evidence", "note")} if cid in brief else x
         if cid in told and decided.get(cid) != given:
             if cid in decided or not restored:

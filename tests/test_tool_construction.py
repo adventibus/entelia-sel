@@ -218,7 +218,9 @@ def test_a_request_that_fails_is_answered_after_some_attempts_and_the_next_is_se
         return P.ok({"text": what})
     b = bench(types.new_class("T", (ToolService[ToolState],), {}, lambda ns: ns.update(
         {"type": "t.t", "OPS": frozenset({"do"}), "effect": effect, "invoke": invoke})))
-    assert b.ask("a", (1, do("bad")), (2, do("good"))) == {1: P.refused("program_error"), 2: P.ok({"text": "good"})}
+    got = b.ask("a", (1, do("bad")), (2, do("good")))
+    # README §2: a read that cannot be done changed nothing; an attempt of an effect may have landed (tool.md II.9 #1)
+    assert got[1] == (P.refused("unavailable") if effect == "read" else P.uncertain(next(k.call_id for k in b.state.record if k.job.key == 1))) and got[2] == P.ok({"text": "good"})
     assert tried["bad"] == runtime.FAILURES
     b.send("a", (3, do("busy")))
     for _ in range(5):
@@ -285,7 +287,9 @@ def resolver(b: Bench, who, key: int, calls: list, rights: list) -> dict:
 
 
 def settle(call: str, what: str = "not_happened", id_: str = "r1") -> dict:
-    return {"op": "record_resolution", "call_id": call, "resolution": {"resolution_id": id_, "disposition": what, "by": "alice"}}
+    """A decision as ``check`` allows it: ``not_happened`` on the evidence looked at while the call is fenced."""
+    return {"op": "record_resolution", "call_id": call, "resolution": {"resolution_id": id_, "disposition": what, "by": "alice",
+                                                                       **({"evidence": "looked"} if what == "not_happened" else {})}}
 
 
 def check(call: str) -> dict:

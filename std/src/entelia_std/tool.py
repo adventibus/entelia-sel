@@ -20,7 +20,12 @@ Every effect but a read is also reserved in SEL's ledger before it starts (``eff
 docs/spec/proposals/external-effects.md), which no restore takes back.
 
 Who may say what happened is who holds the channel of the call. With ``resolver`` a holder gets a channel that
-can do only that, for the calls and the rights it names: to keep it, or to give it to someone else."""
+can do only that, for the calls and the rights it names: to keep it, or to give it to someone else. ``unsettled``
+lists what is still open; ``reconcile`` lets the Tool find out by itself, where its backend can tell; ``describe``
+says what the Tool promises of its effects (docs/spec/executors/tool.md, Part I §4.2, §4.3; Part II).
+
+A backend says how it failed (README §3): ``NotSent`` (nothing reached the other system), ``Rejected(kind)`` (it
+answered that it did nothing) or ``Unknown`` (sent, and no usable answer); any other exception counts as ``Unknown``."""
 
 from __future__ import annotations
 
@@ -34,14 +39,34 @@ from entelia.standard import HandlerContext, StandardExecutor, State, Transition
 
 from . import bounds, effects, runtime
 from . import protocol as P
+from .jcs import sha256
 from .keyed import Job
 from .record import Kept, Recorded, RecordState, St
 
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")       # least to most demanding
 UNRESOLVED = 64                             # per calling end
 RESOLVERS = 256                             # live resolver channels; at the limit no new one is made
-RIGHTS = {"check_effect": "check", "record_resolution": "settle"}
-EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver"})     # about an effect, not one
+RIGHTS = {"check_effect": "check", "record_resolution": "settle", "reconcile": "settle"}
+EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver", "reconcile", "unsettled"})     # about an effect, not one: the settlement contract
+SHARED = frozenset({"describe"})            # every Tool's, of every class
+PAGE = 64                                   # calls in one answer of ``unsettled``
+UNSETTLED_BYTES = bounds.SMALL + PAGE * 512 # its answer: a call's name, key (128 characters at most), operation and time each
+
+
+class NotSent(Exception):
+    """Nothing of the call reached the other system."""
+
+
+class Rejected(Exception):
+    """The other system answered that it did nothing: refused with ``kind``."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+class Unknown(Exception):
+    """Sent, and no usable answer came: it may have taken effect."""
 
 log = logging.getLogger("entelia_std")
 
@@ -49,6 +74,12 @@ log = logging.getLogger("entelia_std")
 def unresolved(s: Any, via: Endpoint) -> int:
     """The unsettled effects of the calls made through ``via``: one caller's unknown outcomes stop only its own."""
     return sum(k.st is not St.DONE and k.job.via == via for k in s.record)
+
+
+def is_page(req: dict) -> bool:
+    """``{limit?: 1..64, cursor?: str}`` (README §7)."""
+    limit, cursor = req.get("limit", PAGE), req.get("cursor")
+    return type(limit) is int and 1 <= limit <= PAGE and (cursor is None or isinstance(cursor, str) and cursor.isdigit() and len(cursor) <= 20)
 
 
 class Resolver(State):                      # what the holder of the other end may do: this, and nothing else
@@ -77,15 +108,23 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     LOCAL: frozenset[str] = frozenset()
     READS: frozenset[str] = frozenset()
     HISTORY: tuple[str, ...] = (*Recorded.HISTORY, "resolvers")
+    # What its specification states per operation (tool.md §4.3), published by ``describe``; none of them changes the class.
+    REPEAT_SAFE: frozenset[str] = frozenset()   # safe to send again under a new key, given the backend and concurrent callers
+    EFFECT_FREE: frozenset[str] = frozenset()   # no outside effect at all (``READS`` are also): ``not_happened`` on ``no_effect``
+    SUPERSEDABLE: frozenset[str] = frozenset()  # superseding is safe, by the rule ``achieved`` gives
 
-    # What it declares of its effects (external-effects.md X1, C-a, C-g): a value, or a method of the state.
-    # None: the backend guarantees nothing, and nothing is assumed.
+    # What it declares of its effects (external-effects.md X1, C-a, C-g): a value, or a method of the state, never of a
+    # Worker's configuration: what changes an answer's meaning is fixed when the executor is made, and the same on every
+    # Worker (tool.md §4.3, F1). None: the backend guarantees nothing, and nothing is assumed.
     client_wait_ms: Any = None              # how long this Worker waits for an answer: evidence of nothing
     effect_deadline_ms: Any = None          # after it the **backend** guarantees that the operation can complete no more
     dedup_ttl_ms: Any = None                # how long the **backend** knows an idempotency key (``deduplicated``)
     retain_results: Any = True              # False: the ledger keeps digests of results, never bodies
-    reconcile: Any = None                   # ``(state, call_id, row)`` → happened | not_happened | unknown, where the service can say
+    reconcile: Any = None                   # ``(state, call_id, row)`` → happened | not_happened | unknown, where the service can say;
+                                            # asked again, the same definite answer, and nothing more done (tool.md II.6)
     gone: Any = None                        # ``(state, row)`` → whether all that the call ran on this host is proven ended; None: no telling
+    outdated: Any = None                    # ``(state, row)`` → whether the call's version condition no longer holds, at a backend whose
+                                            # versions never come back (the fence ``version``); None: no such fence
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)
@@ -93,6 +132,9 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             raise TypeError(f"{cls.__name__}: effect is one of {CLASSES}; LOCAL and READS are parts of OPS, with nothing in common")
         if cls.effect == "nonrepeatable" and cls.READS:
             raise TypeError(f"{cls.__name__}: every result of a nonrepeatable Tool comes from an intent (T2): it has no READS")
+        if not cls.REPEAT_SAFE | cls.EFFECT_FREE | cls.SUPERSEDABLE <= cls.OPS - EFFECT_OPS - SHARED:
+            raise TypeError(f"{cls.__name__}: REPEAT_SAFE, EFFECT_FREE and SUPERSEDABLE are operations of its own")
+        cls.OPS, cls.LOCAL = cls.OPS | SHARED, cls.LOCAL | SHARED
         if cls.effect != "read":
             cls.OPS, cls.LOCAL = cls.OPS | EFFECT_OPS, cls.LOCAL | EFFECT_OPS
 
@@ -135,12 +177,42 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         """What the ledger keeps of a request for the operator to read (its digest is always kept)."""
         return self.identified(req)
 
+    def achieved(self, s: Any, wanted: dict, req: dict, result: Any) -> bool:
+        """Whether the recorded ``ok`` result of the later call ``req`` shows the effect that the request ``wanted`` of a
+        ``SUPERSEDABLE`` operation asked for achieved (an ``ok`` alone does not: a failed command or a tool's ``error: true``
+        can be ``ok``)."""
+        return False
+
+    def op_schema(self, op: str) -> Any:
+        """What the operation takes, for its ``revision``: its input schema, where the Tool states one."""
+        return None
+
+    def declared(self, s: Any, name: str) -> Any:
+        v = getattr(self, name)
+        return v(s) if callable(v) else v
+
     def answer_bytes(self, req: dict) -> int:
         """The most its answer to ``req`` takes."""
         return bounds.RESOLUTION if req["op"] in EFFECT_OPS else bounds.result()
 
+    def answer_room(self, req: dict) -> int:
+        """``answer_bytes``, except for the operations every Tool shares, whose answers are its own to bound."""
+        if req["op"] == "unsettled":
+            return UNSETTLED_BYTES
+        if req["op"] == "describe":
+            return bounds.result()
+        return bounds.RESOLUTION if req["op"] in EFFECT_OPS else self.answer_bytes(req)
+
     def room(self, req: dict) -> int:
-        return bounds.SMALL + self.answer_bytes(req)
+        return bounds.SMALL + self.answer_room(req)
+
+    def affects(self, s: Any, job: Job) -> bool:
+        """Whether a call may have an outside effect: what the bound of unsettled calls stops (tool.md §9)."""
+        op = job.req["op"]
+        return self.class_of(s) != "read" and op not in self.LOCAL | self.READS | self.EFFECT_FREE
+
+    def over_bound(self, s: Any, job: Job) -> bool:
+        return self.affects(s, job) and unresolved(s, job.via) >= UNRESOLVED
 
     # ---- what arrives -------------------------------------------------------------------------
     def needs(self, s):
@@ -188,6 +260,8 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return
         if self.class_of(s) == "nonrepeatable":
             return self.serve_once(ctx, job, local)
+        if self.over_bound(s, job):         # nothing recorded, nothing reserved
+            return self.reply(ctx, job, P.refused("unresolved_effects"))
         k = Kept(job)
         s.record.append(k)
         out = self.act_local(ctx, job) if local else self.invoke_again(ctx, k)
@@ -199,7 +273,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def serve_once(self, ctx: TransitionContext[T], job, local):
         s = ctx.state
         if not local:
-            why = self.unfit(s, job) or ("unresolved_effects" if unresolved(s, job.via) >= UNRESOLVED else None)
+            why = self.unfit(s, job) or ("unresolved_effects" if self.over_bound(s, job) else None)
             if why:
                 return self.reply(ctx, job, P.refused(why))
             self.reachable(s, job)
@@ -219,29 +293,86 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         """The answer recorded is the answer sent."""
         if P.outcome(out) == "uncertain":
             out = P.uncertain(k.call_id)
-        super().settle(ctx, k, bounds.fit(out, self.answer_bytes(k.job.req), ran=self.class_of(ctx.state) != "read"))
+        super().settle(ctx, k, bounds.fit(out, self.answer_room(k.job.req), ran=self.class_of(ctx.state) != "read"))
 
     def act_local(self, ctx: TransitionContext[T], job):
-        if job.req["op"] in EFFECT_OPS and self.class_of(ctx.state) == "read":
+        s, op = ctx.state, job.req["op"]
+        if op == "describe":
+            return P.ok(self.described(s))
+        if op in EFFECT_OPS and self.class_of(s) == "read":
             return P.refused("unknown_call")        # it has no effects, and perhaps no ledger
-        if job.req["op"] == "resolver":
+        if op == "resolver":
             return self.make_resolver(ctx, job)
-        if job.req["op"] in P.EFFECT_OPS:
-            r = ctx.state.resolvers.get(job.via)
-            with effects.reported():        # the ledger knows the channel of the call; ``asked`` has checked this one
-                out = effects.serve(self, ctx.state, Job(r.of, job.key, job.req) if r else job)
-            if job.req["op"] == "record_resolution" and P.outcome(out) == "ok":
-                for r in ctx.state.resolvers.values():
-                    r.calls = [c for c in r.calls if c != job.req["call_id"]]
-                for k in ctx.state.record:
-                    if k.call_id == job.req["call_id"] and k.st is St.UNCERTAIN:
-                        self.resolved(k, job.req["resolution"]["disposition"])
+        r = s.resolvers.get(job.via)
+        of = r.of if r else job.via         # the ledger knows the channel of the call; ``asked`` has checked this one
+        if op == "unsettled":
+            return self.list_unsettled(s, of, r, job.req)
+        if op in EFFECT_OPS:
+            with effects.reported():
+                out, kept = effects.serve(self, s, Job(of, job.key, job.req))
+            if kept is not None:            # written to the ledger before this commit, which holds the state and the answer
+                self.adopt(s, job.req["call_id"], kept)
             return out
         return self.local(ctx, job)
 
-    def resolved(self, k: Kept, said: str):
+    def adopt(self, s, call_id: str, resolution: dict):
+        """The ledger's resolution of ``call_id``: the call is settled, and named by no resolver any more."""
+        for r in s.resolvers.values():
+            r.calls = [c for c in r.calls if c != call_id]
+        for k in s.record:
+            if k.call_id == call_id and k.st is St.UNCERTAIN:
+                self.resolved(k, resolution)
+
+    def resolved(self, k: Kept, resolution: dict):
         """What the same call is answered from now on."""
-        k.st, k.out = St.DONE, P.ok({"resolved": said}) if said == "happened" else P.refused("resolved: " + said)
+        said = resolution["disposition"]
+        k.st = St.DONE
+        k.out = P.ok({"resolved": "happened"}) if said == "happened" else \
+            P.ok({"resolved": "superseded", "by": resolution.get("superseded_by")}) if said == "superseded" else P.refused("resolved: " + said)
+
+    def list_unsettled(self, s, of: Endpoint, r: Resolver | None, req: dict) -> dict:
+        """The unsettled calls of the end ``of`` (through a resolver: those it names), oldest first by their reservation in
+        the ledger, from after ``cursor``; ``next`` if and only if more are left. A cursor is a reservation's number:
+        valid as long as the ledger is, and a call settled meanwhile is simply not listed again."""
+        if not is_page(req):
+            return P.refused("bad_request")
+        limit, after = req.get("limit", PAGE), int(req.get("cursor") or 0)
+        held = effects.ledger()
+        with effects.reported():
+            held.usable(s.ledger_id, s.ledger_seq, fenced=False)
+            found = []
+            for k in s.record:
+                if k.job.via == of and k.st is not St.DONE and k.call_id and (r is None or k.call_id in r.calls):
+                    row = held.row(k.call_id)
+                    if row is not None and row["seq"] > after:
+                        found.append((row["seq"], row["reserved_at"], k))
+        found.sort(key=lambda x: x[0])
+        page = found[:limit]
+        out: dict = {"calls": [{"call_id": k.call_id, "key": k.job.key, "op": k.job.req["op"], "since": at} for _, at, k in page]}
+        if len(found) > limit:
+            out["next"] = str(page[-1][0])
+        return P.ok(out)
+
+    def fences(self, s) -> list[str]:
+        """The fences it can establish (tool.md §6), each permanent."""
+        return [f for f, can in (("deadline", self.declared(s, "effect_deadline_ms") is not None),
+                                 ("process_gone", callable(self.gone)), ("version", callable(self.outdated))) if can]
+
+    def revision(self, s, op: str) -> str:
+        """What the operation takes and does: its input schema and the Tool's class. An approval binds to it (README §6)."""
+        return "sha256:" + sha256({"op": op, "input": self.op_schema(op), "class": self.class_of(s)})
+
+    def described(self, s) -> dict:
+        """``describe``: ``effects`` and ``ops[op].revision`` (tool.md §4.3). A value the backend does not guarantee is
+        absent. An executor adds what its own specification describes."""
+        own = sorted(self.OPS - self.LOCAL) + sorted(self.LOCAL - EFFECT_OPS - SHARED)
+        effects_ = {"class": self.class_of(s), "repeat_safe": sorted(self.REPEAT_SAFE), "effect_free": sorted(self.EFFECT_FREE | self.READS),
+                    "supersedable": sorted(self.SUPERSEDABLE), "fences": self.fences(s), "reconcile": callable(self.reconcile),
+                    "unresolved_limit": UNRESOLVED, "retain_results": self.declared(s, "retain_results") is not False}
+        for name in ("dedup_ttl_ms", "effect_deadline_ms"):
+            if (v := self.declared(s, name)) is not None:
+                effects_[name] = v
+        return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}}
 
     def told_by_the_operator(self, ctx: TransitionContext[T]):
         """An effect whose caller is gone can be settled only in the ledger, by an operator: it is looked up here."""
@@ -252,13 +383,13 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             except effects.Unusable:
                 return
             if row is not None and row["resolution"] is not None:
-                self.resolved(k, row["resolution"]["disposition"])
+                self.adopt(ctx.state, k.call_id, row["resolution"])
 
     # ---- who may say what happened to an effect -----------------------------------------------
     def beyond(self, r: Resolver, req) -> str | None:
         """Why the holder of this resolver may not ask this. A call it was not given is as one that never was."""
-        if req["op"] == "resolver":
-            return None                     # ``make_resolver`` gives no more than ``r`` has
+        if req["op"] in ("resolver", "unsettled"):
+            return None                     # ``make_resolver`` gives no more than ``r`` has; ``unsettled`` lists only its calls
         if RIGHTS.get(req["op"]) not in r.rights:
             return "not_permitted"
         return None if req.get("call_id") in r.calls else "unknown_call"
@@ -321,7 +452,13 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return call.run(lambda: self.invoke(s, k.job), now)
         except ActivationOver:              # the right ended: nothing can be committed. The next activation closes the intent
             raise
-        except Exception as e:              # it started: never repeated
+        except NotSent:                     # nothing reached the other system (README §3): refused, and nothing to settle
+            call.told("done", now)
+            return P.refused("unavailable")
+        except Rejected as e:               # the other system did nothing
+            call.told("done", now)
+            return P.refused(e.kind)
+        except Exception as e:              # it started (``Unknown``, or anything else): never repeated
             log.warning("%s: an invocation failed: %s: %s", self.type, type(e).__name__, str(e)[:300])
             log.debug("where", exc_info=True)
             call.told("uncertain", now)
@@ -329,15 +466,18 @@ class ToolService(Recorded[T], StandardExecutor[T]):
 
     def invoke_again(self, ctx: TransitionContext[T], k) -> dict | None:
         """For the classes that may be repeated. ``None``: not any more (its idempotency key has expired).
-        What fails ``FAILURES`` times, each time otherwise than for a while, is the request's fault or the
-        package's, and is answered: it would keep every later call waiting. An idempotent call may be made again by anybody.
-        Not so a deduplicated one, for another call has another key: what became of it nobody knows."""
+        ``NotSent`` is served later; ``Rejected(kind)`` is ``refused(kind)``. What fails ``FAILURES`` times otherwise
+        (``Unknown``, or any other exception, each time otherwise than for a while) is answered, for it would keep every
+        later call waiting: a read, which changed nothing, ``refused(unavailable)``; a call that may have landed,
+        ``uncertain`` (README §2: never ``refused`` after a possible effect)."""
         s, job, reserved = ctx.state, k.job, None
+        read = self.class_of(s) == "read" or job.req["op"] in self.READS
         self.reachable(s, job)
         for attempt in range(1, runtime.FAILURES + 1):
             try:
-                if self.class_of(s) == "read" or job.req["op"] in self.READS:
-                    return self.invoke(s, job)
+                if read:
+                    out = self.invoke(s, job)
+                    return P.refused("unavailable") if P.is_answer(out) and P.outcome(out) == "uncertain" else out
                 call = self.ledger_call(s, k)
                 k.call_id = call.call_id
                 if not self.reserve(s, call):
@@ -346,16 +486,22 @@ class ToolService(Recorded[T], StandardExecutor[T]):
                 return call.run(lambda: self.invoke(s, job), list(runtime.current_commit()))
             except (Transient, ActivationOver):
                 raise                       # later, or on another Worker (``NotHere``): nothing is recorded
+            except NotSent as e:
+                raise Transient(f"not sent: {e}"[:300]) from e      # nothing reached it: later, nothing recorded
+            except Rejected as e:
+                if reserved is not None:
+                    reserved.told("done", list(runtime.current_commit()))
+                return P.refused(e.kind)
             except Exception as e:
                 if runtime.transient(e):
                     raise Transient(f"{type(e).__name__}: {e}"[:300]) from e
                 log.warning("%s: an invocation failed (%d of %d)", self.type, attempt, runtime.FAILURES,
                             exc_info=attempt == runtime.FAILURES)
                 time.sleep(0.1 * attempt)
-        unknown = reserved is not None and self.class_of(s) == "deduplicated"
-        if reserved is not None:
-            reserved.told("uncertain" if unknown else "done", list(runtime.current_commit()))
-        return P.uncertain(k.call_id) if unknown else P.refused("program_error")
+        if reserved is None:                # nothing was sent
+            return P.refused("unavailable")
+        reserved.told("uncertain", list(runtime.current_commit()))
+        return P.uncertain(k.call_id)
 
     def recover(self, ctx: TransitionContext[T], k):
         """An intent this activation did not make. A local operation is simply done now; an invocation may

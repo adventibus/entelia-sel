@@ -10,13 +10,15 @@ from . import protocol as P
 from .jcs import sha256
 
 TEXT_MAX = 1024     # characters of evidence and of a note
-# what may follow each disposition: never a repetition, only a new call, with a new key
-RETRY = {"happened": "none", "not_happened": "new_call_allowed"}
+# what may follow each disposition: never a repetition, only a new call, with a new key. ``superseded`` (tool.md §6)
+# is decided only by the end that made the later call, never asked of a decider here (``well_formed``)
+RETRY = {"happened": "none", "not_happened": "new_call_allowed", "superseded": "none"}
+ASKED = ("happened", "not_happened")
 
 
 def well_formed(req: dict) -> bool:
     """``{call_id, disposition, evidence?, note?}``, texts of a bounded length."""
-    return isinstance(req.get("call_id"), str) and req.get("disposition") in RETRY \
+    return isinstance(req.get("call_id"), str) and req.get("disposition") in ASKED \
         and all(v is None or isinstance(v, str) and len(v) <= TEXT_MAX for v in (req["call_id"], req.get("evidence"), req.get("note")))
 
 

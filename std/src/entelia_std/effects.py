@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import bounds, decimals, process, runtime
+from . import bounds, decimals, process, resolution, runtime
 from . import protocol as P
 from .jcs import jcs, sha256
 from .keyed import Job
@@ -673,54 +673,169 @@ class Call:
             log.warning("the end of %s was not recorded: %s", self.call_id, e.why)
 
 
-# ---- resolving an uncertain call (X4, C-a, C-c) ---------------------------------------------------------
+# ---- settling an uncertain call (tool.md §4.2, §5, §6) ---------------------------------------------------------
+#
+# Three facts are kept apart (tool.md §6): what happened to this call (``happened``, ``not_happened``: only on
+# evidence about this call), whether it is fenced (it can no longer land: ``deadline``, ``process_gone``,
+# ``version``; a fence is never evidence by itself), and whether its operation is repeat-safe (the Tool's
+# ``REPEAT_SAFE``, which no answer here depends on).
 
 
-DISPOSITIONS = ("happened", "not_happened")
+DISPOSITIONS = ("happened", "not_happened", "superseded")
 
 
-def serve(tool: Any, s: Any, job: Job) -> dict:
-    """``check_effect`` (whether a resolution may be made, and on what evidence) and
-    ``record_resolution`` (the Agent's committed decision, recorded), for the holder of the end the
-    call was made through, and nobody else."""
+def hook(tool: Any, name: str) -> Any:
+    """A hook the Tool gives (``reconcile``, ``gone``, ``outdated``), or None."""
+    f = getattr(tool, name, None) if tool is not None else None
+    return f if callable(f) else None
+
+
+def ops_of(tool: Any, name: str) -> frozenset:
+    """A set of operations the Tool declares (``EFFECT_FREE``, ``READS``, ``SUPERSEDABLE``); none if it says nothing."""
+    return frozenset(getattr(tool, name, None) or ()) if tool is not None else frozenset()
+
+
+def serve(tool: Any, s: Any, job: Job) -> tuple[dict, dict | None]:
+    """``check_effect``, ``record_resolution`` and ``reconcile``, through the end the call was made through
+    (``job.via``; a resolver's calls are asked as of that end), and nobody else: ``(answer, resolution)``, the
+    resolution being the one the ledger keeps for the call when the state is to take it (``ToolService.adopt``).
+    The ledger is written, if at all, before the caller commits: asked again, the same is answered."""
     req, held = job.req, ledger()
     held.usable(s.ledger_id, s.ledger_seq, fenced=False)
+    if req["op"] == "reconcile" and hook(tool, "reconcile") is None:
+        return P.refused("unsupported"), None
     row = held.seen(req["call_id"]) if isinstance(req.get("call_id"), str) else None
     if row is None or row["identity"]["end"] != P.ref(job.via) or row["identity"]["tool"] != (runtime.executor() or "local"):
-        return P.refused("unknown_call")
+        return P.refused("unknown_call"), None
     if req["op"] == "check_effect":
-        return P.ok({**check(tool, s, row, req.get("disposition"), req.get("evidence")), "at": now_ms()})
+        if not checkable(req):
+            return P.refused("bad_request"), None
+        return P.ok({**check(tool, s, row, req["disposition"], req.get("evidence"), req.get("by")), "at": now_ms()}), None
+    if req["op"] == "reconcile":
+        return reconciled(tool, s, held, row)
     given = req.get("resolution")
-    if not isinstance(given, dict) or not isinstance(given.get("resolution_id"), str) \
-            or given.get("disposition") not in DISPOSITIONS or bounds.size(given) > bounds.RESOLUTION:
-        return P.refused("bad_request")
-    kept = held.resolve(row["call_id"], given)
-    return P.ok({"recorded": kept["resolution_id"]}) if kept["resolution_id"] == given["resolution_id"] \
+    if not is_resolution(given, row["call_id"]):
+        return P.refused("bad_request"), None
+    if row["resolution"] is None:
+        allowed = check(tool, s, row, given["disposition"], given.get("evidence"), given.get("superseded_by"))
+        if not allowed["allowed"]:
+            return P.refused(f"disallowed: {allowed['why']}"), None
+    kept = held.resolve(row["call_id"], given)      # the first one recorded stays
+    out = P.ok({"recorded": kept["resolution_id"]}) if kept["resolution_id"] == given["resolution_id"] \
         else P.refused("already_resolved")
+    return out, kept
 
 
-def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any) -> dict:
-    """``{allowed, why | basis, …}``. ``not_happened`` is allowed only if the invocation cannot
-    complete any more, by evidence of the backend (C-a): never by a timeout of ours, a Worker that
-    died or a row that ended ``failed``."""
-    if row["resolution"] is not None:
-        return {"allowed": False, "why": "already_resolved", "resolution": row["resolution"]}
-    if not row["results"] or row["results"][-1][0] != "uncertain":
-        return {"allowed": False, "why": "not_uncertain"}
-    found = tool.reconcile(s, row["call_id"], row) if callable(getattr(tool, "reconcile", None)) else "unknown"
-    if found in DISPOSITIONS:
-        return {"allowed": True, "basis": "reconciled"} if found == disposition \
-            else {"allowed": False, "why": "contradicted"}
-    if disposition == "happened":  # the principal's statement; what the ledger kept of the result goes with it
-        return {"allowed": True, "basis": "statement", **({"result": shown_result(row)} if row["body"] else {})}
-    if row.get("never_started"):
-        return {"allowed": True, "basis": "never_started"}
+def checkable(req: dict) -> bool:
+    """``{call_id, disposition, by?, evidence?}``: ``by``, a call's name, only and always with ``superseded``."""
+    d, by, ev = req.get("disposition"), req.get("by"), req.get("evidence")
+    return d in DISPOSITIONS and (isinstance(by, str) if d == "superseded" else by is None) \
+        and (ev is None or isinstance(ev, str) and len(ev) <= resolution.TEXT_MAX)
+
+
+def is_resolution(given: Any, call_id: str) -> bool:
+    """A ``Resolution`` (tool.md §4.2) as far as the Tool depends on it: its id, a disposition of the three, of
+    this call, ``superseded_by`` only and always with ``superseded``, a ``retry`` that fits it, within its size."""
+    if not isinstance(given, dict) or not isinstance(given.get("resolution_id"), str) or given.get("disposition") not in DISPOSITIONS:
+        return False
+    d, by = given["disposition"], given.get("superseded_by")
+    return given.get("call_id", call_id) == call_id and (isinstance(by, str) if d == "superseded" else by is None) \
+        and given.get("retry", resolution.RETRY[d]) == resolution.RETRY[d] \
+        and all(given.get(t) is None or isinstance(given[t], str) and len(given[t]) <= resolution.TEXT_MAX for t in ("evidence", "note")) \
+        and bounds.size(given) <= bounds.RESOLUTION
+
+
+def uncertain(row: dict) -> bool:
+    return bool(row["results"]) and row["results"][-1][0] == "uncertain"
+
+
+def fence(tool: Any, s: Any, row: dict) -> str | None:
+    """The fence that holds for the call (tool.md §6), or None. Each is permanent: ``deadline``, the backend's
+    own refusal of a request older than the deadline declared for the call, passed since its last attempt
+    ended; ``process_gone``, every local process of it proven ended (``gone``); ``version``, its version
+    condition no longer holding at a backend whose versions never come back (``outdated``)."""
     if passed_deadline(row):
-        return {"allowed": True, "basis": "deadline"}
-    if callable(getattr(tool, "gone", None)) and workers_done(row) and tool.gone(s, row) is True:
-        # nothing of it runs any more; what it changed has to have been looked at (C-a)
-        return {"allowed": True, "basis": "process_gone"} if evidence else {"allowed": False, "why": "evidence_required"}
-    return {"allowed": False, "why": "may_still_complete"}
+        return "deadline"
+    gone = hook(tool, "gone")
+    if gone is not None and workers_done(row) and gone(s, row) is True:
+        return "process_gone"
+    outdated = hook(tool, "outdated")
+    if outdated is not None and outdated(s, row) is True:
+        return "version"
+    return None
+
+
+def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any = None, by: Any = None) -> dict:
+    """``{allowed: True, basis, fenced, result?}`` or ``{allowed: False, why, fenced, resolution?}``. ``not_happened``
+    only on evidence about this call: the backend's (``reconciled``), nothing sent (``never_started``), no outside
+    effect at all (``no_effect``), or the caller's inspection while the call is fenced (``inspected``); never a
+    timeout, a gone Worker or a passed deadline alone. ``superseded`` only under every condition of tool.md §6."""
+    fenced = fence(tool, s, row)
+
+    def said(**x: Any) -> dict:
+        return {**x, "fenced": fenced}
+    if row["resolution"] is not None:
+        return said(allowed=False, why="already_resolved", resolution=row["resolution"])
+    if not uncertain(row):
+        return said(allowed=False, why="not_uncertain")
+    reconcile = hook(tool, "reconcile")
+    found = reconcile(s, row["call_id"], row) if reconcile is not None and disposition != "superseded" else "unknown"
+    if found in ("happened", "not_happened"):
+        return said(allowed=True, basis="reconciled") if found == disposition else said(allowed=False, why="contradicted")
+    if disposition == "happened":  # the principal's statement; what the ledger kept of the result goes with it
+        return said(allowed=True, basis="statement", **({"result": shown_result(row)} if row["body"] else {}))
+    if disposition == "not_happened":
+        if row.get("never_started"):
+            return said(allowed=True, basis="never_started")
+        if row["identity"]["op"] in ops_of(tool, "EFFECT_FREE") | ops_of(tool, "READS"):
+            return said(allowed=True, basis="no_effect")
+        if fenced is None:
+            return said(allowed=False, why="may_still_complete")
+        return said(allowed=True, basis="inspected") if evidence else said(allowed=False, why="evidence_required")
+    if fenced is None:
+        return said(allowed=False, why="may_still_complete")
+    return said(allowed=True, basis="superseded") if superseding(tool, s, row, by) else said(allowed=False, why="not_superseding")
+
+
+def superseding(tool: Any, s: Any, row: dict, by: Any) -> bool:
+    """``by`` covers the call (tool.md §6, "Closings"): its operation is ``SUPERSEDABLE``; ``by`` is a later call of the
+    same Tool through the same end, of the same operation and target (resource and scope), settled by the backend's
+    own answer, not by a resolution; and that answer, as recorded, shows the effect the first call asked for achieved
+    (``achieved``)."""
+    op, achieved = row["identity"]["op"], getattr(tool, "achieved", None)
+    if op not in ops_of(tool, "SUPERSEDABLE") or not callable(achieved) or not isinstance(by, str) or by == row["call_id"]:
+        return False
+    later = ledger().row(by)
+    if later is None or later["resolution"] is not None or later["seq"] <= row["seq"] or uncertain(later) \
+            or {k: later["identity"][k] for k in ("tool", "end", "op", "target")} != {k: row["identity"][k] for k in ("tool", "end", "op", "target")}:
+        return False
+    record = getattr(s, "record", ())
+    first = next((k for k in record if k.call_id == row["call_id"]), None)
+    kept = next((k for k in record if k.call_id == by and P.ref(k.job.via) == row["identity"]["end"]), None)
+    return first is not None and kept is not None and kept.out is not None and P.outcome(kept.out) == "ok" \
+        and achieved(s, first.job.req, kept.job.req, kept.out["ok"]) is True
+
+
+def reconciled(tool: Any, s: Any, held: Ledger, row: dict) -> tuple[dict, dict | None]:
+    """``reconcile``: the Tool asks its backend about the call, once, and records a definite answer itself. Asked
+    again after a lost Worker, the ledger's resolution answers and the backend is not asked."""
+    if row["resolution"] is not None:
+        return P.ok({"disposition": row["resolution"]["disposition"]}), row["resolution"]
+    if not uncertain(row):
+        return P.refused("unknown_call"), None
+    try:
+        found = tool.reconcile(s, row["call_id"], row)
+    except runtime.NotHere:
+        raise                               # another Worker asks
+    except Exception as e:  # noqa: BLE001 — a backend that cannot be read: unknown, never a guess
+        log.warning("reconcile of %s: %s", row["call_id"], type(e).__name__)
+        found = "unknown"
+    if found not in ("happened", "not_happened"):
+        return P.ok({"disposition": "unknown"}), None
+    kept = held.resolve(row["call_id"], {
+        "resolution_id": "reconcile:" + row["call_id"], "call_id": row["call_id"], "disposition": found,
+        "by": runtime.executor() or "local", "at": now_ms(), "basis": "reconciled", "retry": resolution.RETRY[found]})
+    return P.ok({"disposition": kept["disposition"]}), kept
 
 
 def shown_result(row: dict) -> dict:

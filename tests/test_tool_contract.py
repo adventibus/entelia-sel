@@ -6,7 +6,7 @@ import types
 
 import pytest
 from entelia_std import runtime
-from entelia_std.tool import EFFECT_OPS, ToolService, ToolState
+from entelia_std.tool import EFFECT_OPS, SHARED, ToolService, ToolState
 
 OPS = frozenset({"a", "b"})
 
@@ -25,8 +25,8 @@ def test_a_tool_that_contradicts_itself_is_no_class(said):
 
 def test_a_tool_that_says_nothing_is_nonrepeatable_and_every_tool_with_effects_answers_about_them():
     silent = tool()
-    assert silent.effect == "nonrepeatable" and silent.OPS == OPS | EFFECT_OPS
-    assert tool(effect="read").OPS == OPS
+    assert silent.effect == "nonrepeatable" and silent.OPS == OPS | EFFECT_OPS | SHARED
+    assert tool(effect="read").OPS == OPS | SHARED  # ``describe``: every Tool says what it promises of its effects
 
 
 def test_an_ended_activation_starts_no_invocation(monkeypatch):

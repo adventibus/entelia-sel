@@ -412,7 +412,7 @@ def effects_world() -> tuple[dict, list, dict]:
     fine, e2 = row(2, ["ls"], "done", [[7, 2]])
     gone, _ = row(3, ["cp"], "done", [[6, 1]], provenance={"intent": "rolled_back"})
     unsure["resolution"] = {"resolution_id": "x", "call_id": unsure["call_id"], "disposition": "not_happened", "by": "alice",
-                            "basis": "process_gone"}
+                            "basis": "inspected"}
     asked = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "resolve",
              "resolve": {"call_id": unsure["call_id"], "disposition": "not_happened"}}
     agent = {"resolutions": [{"call_id": unsure["call_id"], "st": "acked", "resolution": dict(unsure["resolution"])}]}

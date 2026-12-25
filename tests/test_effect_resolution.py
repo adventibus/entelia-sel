@@ -190,8 +190,9 @@ def test_only_the_end_that_made_a_call_checks_or_resolves_it(effect_ledger, monk
     check = {"op": "check_effect", "call_id": call_id, "disposition": "not_happened", "evidence": "looked"}
     assert b.ask("b", (1, check)) == {1: P.refused("unknown_call")}
     out = b.ask("a", (2, check))[2]
-    assert out["ok"].pop("at") and out == P.ok({"allowed": True, "basis": "process_gone"})
-    kept = {"resolution_id": "r1", "disposition": "not_happened", "by": "alice"}
+    # a gone process is a fence, never evidence: what decides is the caller's inspection while it holds (tool.md §5)
+    assert out["ok"].pop("at") and out == P.ok({"allowed": True, "basis": "inspected", "fenced": "process_gone"})
+    kept = {"resolution_id": "r1", "disposition": "not_happened", "by": "alice", "evidence": "looked"}
     record = {"op": "record_resolution", "call_id": call_id, "resolution": kept}
     assert b.ask("b", (2, record)) == {2: P.refused("unknown_call")} and ledger.row(call_id)["resolution"] is None
     effects_admin.fence(ledger, "op", "test")

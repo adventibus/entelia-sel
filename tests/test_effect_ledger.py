@@ -368,7 +368,7 @@ def test_an_effect_already_told_uncertain_can_still_be_settled_after_its_row_was
     now = held(effect_ledger)
     effects_admin.unfence(now, "op")
     row = now.row(c.call_id)
-    assert effects.check(None, None, row, "happened", None) == {"allowed": True, "basis": "statement"}
+    assert effects.check(None, None, row, "happened", None) == {"allowed": True, "basis": "statement", "fenced": None}
     assert effects.check(None, None, row, "not_happened", "seen")["why"] == "may_still_complete"
     with pytest.raises(NeverAgain):
         call(1, s=s).reserve()
@@ -438,8 +438,9 @@ def test_provenance_is_by_the_commits_never_by_a_missing_record(effect_ledger):
 
 
 def test_ca_not_happened_needs_evidence_of_the_backend(effect_ledger, tmp_path, monkeypatch):
-    """C-a, EF-11: a Worker killed while the remote call goes on, a client's timeout, a row ``failed``:
-    none allows it. A declared deadline does once passed, a service's own check at once."""
+    """C-a, EF-11, tool.md §5, §6: a Worker killed while the remote call goes on, a client's timeout, a row ``failed``:
+    none allows it. A passed declared deadline and a gone process are fences only: with them the caller's inspection
+    (``inspected``) allows it, never the fence alone. A service's own check allows it at once."""
     ledger = held(effect_ledger)
     p = start(effect_ledger, tmp_path, key=1, crash="called")
     p.communicate(timeout=60)
@@ -447,7 +448,7 @@ def test_ca_not_happened_needs_evidence_of_the_backend(effect_ledger, tmp_path, 
     c.unsettled([9, 1])
     check = lambda t, cid, d="not_happened", ev="looked": effects.check(t, state(), ledger.seen(cid), d, ev)  # noqa: E731
     remote = tool()
-    assert check(remote, c.call_id) == {"allowed": False, "why": "may_still_complete"}
+    assert check(remote, c.call_id) == {"allowed": False, "why": "may_still_complete", "fenced": None}
     failed = call(2, client_wait_ms=10, effect_deadline_ms=60_000)
     failed.reserve()
     with pytest.raises(TimeoutError):
@@ -457,16 +458,17 @@ def test_ca_not_happened_needs_evidence_of_the_backend(effect_ledger, tmp_path, 
     assert check(remote, failed.call_id)["why"] == "may_still_complete"
     now = effects.now_ms()
     monkeypatch.setattr(effects, "now_ms", lambda: now + 61_000)
-    assert check(remote, failed.call_id) == {"allowed": True, "basis": "deadline"}
+    assert check(remote, failed.call_id, ev=None) == {"allowed": False, "why": "evidence_required", "fenced": "deadline"}
+    assert check(remote, failed.call_id) == {"allowed": True, "basis": "inspected", "fenced": "deadline"}
     assert check(remote, c.call_id)["why"] == "may_still_complete"  # it declares none
     for found, want in (("not_happened", {"allowed": True, "basis": "reconciled"}), ("unknown", None),
                         ("happened", {"allowed": False, "why": "contradicted"})):
         got = check(tool(reconcile=lambda s, cid, row, found=found: found), c.call_id)
-        assert got == (want or {"allowed": False, "why": "may_still_complete"})
+        assert got == {**(want or {"allowed": False, "why": "may_still_complete"}), "fenced": None}
     # a local process tree proven gone, and the resource looked at
     local = tool(gone=lambda s, row: True)
-    assert check(local, c.call_id, ev=None) == {"allowed": False, "why": "evidence_required"}
-    assert check(local, c.call_id) == {"allowed": True, "basis": "process_gone"}
+    assert check(local, c.call_id, ev=None) == {"allowed": False, "why": "evidence_required", "fenced": "process_gone"}
+    assert check(local, c.call_id) == {"allowed": True, "basis": "inspected", "fenced": "process_gone"}
     assert check(tool(gone=lambda s, row: None), c.call_id)["why"] == "may_still_complete"
 
 
