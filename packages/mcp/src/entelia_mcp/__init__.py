@@ -77,23 +77,15 @@ def trusted(server: str, cfg: dict[str, Any]) -> dict[str, Any]:
 
 def whose(server: str, resource: str, reference: Any) -> dict | None:
     """``{principal, scope}`` that a credential reference stands for at ``resource`` in the server's trust domain, read
-    from the store: never the secret. ``None`` if the store has no such grant. ``StoreUnavailable`` if it cannot be read.
-
-    The store's backends have no public operation for this yet (the report of this change asks for
-    ``credentials.grant``); the grant record is read as the local and OpenBao vaults keep it."""
-    if not isinstance(reference, str) or not reference.startswith("cred-") or len(reference) != 29:
-        return None
+    from the store (``credentials.grant``): never the secret. ``None`` if the store has no such grant.
+    ``StoreUnavailable`` if it cannot be read."""
     cfg = trusted(server, runtime.config())
     try:
-        read = getattr(credentials.store(cfg), "_read", None)
-        grant = read(reference) if callable(read) else None
+        return credentials.grant(reference, resource, cfg)
     except credentials.StoreUnavailable:
         raise
     except (RuntimeError, OSError, ValueError):     # a Worker with no store of grants: it resolves none either
         return None
-    if not isinstance(grant, dict) or grant.get("resource") != resource or grant.get("issuer") != credentials.issuer(cfg):
-        return None
-    return {"principal": grant.get("principal"), "scope": grant.get("scope")}
 
 
 # ---- what a listing and an answer carry ------------------------------------------------------------------------

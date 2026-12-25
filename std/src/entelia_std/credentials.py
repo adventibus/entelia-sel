@@ -57,6 +57,11 @@ class CredentialBackend(Protocol):
         """The secret ι grants for ``resource``, or ``None``."""
         ...
 
+    def grant(self, reference: Any, resource: str) -> dict | None:
+        """``{principal, scope}`` that ι stands for at ``resource``, never the secret; ``None`` if it names no grant
+        of this issuer for ``resource``."""
+        ...
+
     def revoke(self, reference: Any) -> None:
         """ι resolves no more."""
         ...
@@ -116,6 +121,16 @@ class Vault:
         if oauth.configured(self.cfg, resource) is not None:  # the principal's own token, never another's
             return oauth.token(self.cfg, resource, grant["principal"])
         return self.secret(resource)
+
+    def grant(self, reference: Any, resource: str) -> dict | None:
+        """``{principal, scope}`` that ι stands for at ``resource`` in this trust domain: never the secret. ``None``
+        if ι is not a reference, or names no grant of this issuer for ``resource``."""
+        if not _reference(reference):
+            return None
+        grant = self._read(reference)
+        if grant is None or grant.get("resource") != resource or grant.get("issuer") != issuer(self.cfg):
+            return None
+        return {"principal": grant.get("principal"), "scope": grant.get("scope")}
 
     def revoke(self, reference: Any) -> None:
         if _reference(reference):
@@ -255,6 +270,12 @@ def issue(resource: str, principal: str, cfg: dict[str, Any] | None = None) -> s
 
 def resolve(reference: Any, resource: str, cfg: dict[str, Any] | None = None) -> str | None:
     return store(cfg).resolve(reference, resource)
+
+
+def grant(reference: Any, resource: str, cfg: dict[str, Any] | None = None) -> dict | None:
+    """``{principal, scope}`` of the grant ι stands for at ``resource`` (issuer-bound, never the secret), or ``None``;
+    ``StoreUnavailable`` if the store cannot be read."""
+    return store(cfg).grant(reference, resource)
 
 
 def revoke(reference: Any) -> None:
