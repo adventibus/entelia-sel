@@ -9,7 +9,8 @@ import pytest
 from entelia.standard import StandardExecutor, State, handle, state
 from entelia.testing.system import System, crash_everywhere
 from entelia.wire import Dup, Endpoint, Init, View, Write
-from entelia_interaction import InteractionState, Phase, Prompt, Show, UserInteraction, described
+from entelia_interaction import InteractionState, Phase, UserInteraction, described
+from entelia_std.protocol import Prompt, Show
 from entelia_std import bounds, jcs
 from entelia_std import protocol as P
 from entelia_std.keyed import Job

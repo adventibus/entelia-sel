@@ -9,7 +9,7 @@ grounded.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from entelia import Message
 from entelia.wire import Endpoint
@@ -101,6 +101,15 @@ class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     kind: str = "question"  # what is asked (``is_about``): set by the code that asks, never by a model
     about: Any = None  # the fields of that kind, to show as they are; the question says the same in words
     conversation: Any = None  # the conversation the asker works for
+    choices: Any = None  # the answers the asker accepts (interaction.md §4.1); written only when given, so a reader
+    # that knows no ``choices`` still reads every question that names none (the kind's default applies)
+    omit_defaults: ClassVar[tuple[str, ...]] = ("choices",)
+
+
+class Show(StdMessage, tag="show"):  # interaction.md §4.3 ``notify``: a one-way notice on the asker's parent end
+    text: str
+    observers: Any = None
+    conversation: Any = None
 
 
 def is_about(kind: Any, about: Any) -> bool:

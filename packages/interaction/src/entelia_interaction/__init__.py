@@ -7,7 +7,7 @@ terminates."""
 from __future__ import annotations
 
 import enum
-from typing import Any, ClassVar
+from typing import Any
 
 from entelia import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
@@ -17,29 +17,7 @@ from entelia_std.keyed import Job
 from entelia_std.record import Kept, Recorded, RecordState, St
 
 
-# ---- what is shown (Part I §4.6) -------------------------------------------------------------------------
-
-
-class Prompt(P.StdMessage, tag="prompt"):
-    """``prompt {question, kind, about?, responders, observers, conversation, choices?}`` on ι. ``choices`` is written
-    only when the asker gave them; absent, the kind's default applies (Part I §4.1), so a presenter that reads the
-    shared ``Prompt`` still reads every question that names no choices of its own."""
-    omit_defaults: ClassVar[tuple[str, ...]] = ("choices",)
-    question: str
-    responders: Any = None
-    observers: Any = None
-    kind: str = "question"
-    about: Any = None
-    conversation: Any = None
-    choices: Any = None
-
-
-class Show(P.StdMessage, tag="show"):
-    """``show {text, observers, conversation}`` on the parent end: a one-way notice (``notify``, Part I §4.3)."""
-    text: str
-    observers: Any = None
-    conversation: Any = None
-
+# ---- what is shown (Part I §4.6): the shared messages ``P.Prompt`` (``choices`` written only when given) and ``P.Show``
 
 # ---- what a request may say (Part I §4.1, §4.5): pure checks -------------------------------------------------
 
@@ -356,14 +334,14 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         elif bounds.size(req) > bounds.prompt():
             self.reply(ctx, job, P.refused("too_long"))
         elif op == "notify":
-            ctx.send(s.parent, Show(req["text"], req.get("observers"), req.get("conversation")))
+            ctx.send(s.parent, P.Show(req["text"], req.get("observers"), req.get("conversation")))
             s.record.append(Kept(job))      # shown = recorded, as a question is (C1)
             ctx.commit()
             self.answer_known(ctx)                # C1': its ``ok`` (SEL4 T2: a non-repeatable result follows its intent)
         else:
             only = {f: None if (us := req.get(f)) is None else sorted(set(us)) for f in ("responders", "observers")}
             iota = ctx.duplicate(s.parent)
-            ctx.send(iota, Prompt(req["question"], **only, kind=req.get("kind", "question"), about=req.get("about"),
+            ctx.send(iota, P.Prompt(req["question"], **only, kind=req.get("kind", "question"), about=req.get("about"),
                                   conversation=req.get("conversation"), choices=req.get("choices")))
             s.record.append(Kept(job))
             s.questions[iota] = Question(job.via, job.key)
