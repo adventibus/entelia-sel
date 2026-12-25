@@ -13,11 +13,13 @@ The transport is a function ``call(method, path, body) -> (status, answer)`` for
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import secrets
 import time
 from typing import Any, Callable
 
-CONTROL = ("respond", "stop", "close", "end")  # the requests a control lane takes (R9)
+CONTROL = ("respond", "stop", "close", "end", "resolve")  # the requests a control lane takes (R9)
 
 Call = Callable[[str, str, "dict | None"], "tuple[int, dict]"]
 
@@ -47,14 +49,16 @@ class SessionClient:
     def generation(self) -> int | None:
         return self.view()[1].get("generation")
 
-    def lane(self, kind: str) -> list:
+    def lane(self, kind: str, own: str | None = None) -> list:
         """The open lane of ``kind``, reserved when there is none or it is full. One reserve is
         repeated with the same id and ``at`` until it is granted; a ``409`` (another reserve took
         the number, or a restore) starts again with a new id at the new ``next_seq``."""
-        held = self.lanes.get(kind)
+        name = own or kind
+        held = self.lanes.get(name)
         if held is not None and held[1] < held[2]:
             return held
-        deadline, asked = time.monotonic() + self.lane_timeout_s, {}
+        deadline = time.monotonic() + self.lane_timeout_s
+        asked: dict[str, Any] = {}  # the reserve repeated: its lane id and body
         while True:
             if not asked:
                 status, view = self.view()
@@ -64,8 +68,8 @@ class SessionClient:
                          "body": {"at": view["next_seq"], "generation": view["generation"], "kind": kind}}
             status, out = self.call("PUT", f"/lanes/{asked['lane']}", asked["body"])
             if status == 200:
-                self.lanes[kind] = [out["lane"], out["next"], out["to"]]
-                return self.lanes[kind]
+                self.lanes[name] = [out["lane"], out["next"], out["to"]]
+                return self.lanes[name]
             if status == 409:
                 asked = {}
             elif status != 202:
@@ -84,15 +88,15 @@ class SessionClient:
 
     # ---- requests (R3) -----------------------------------------------------------------------------
 
-    def post(self, label: str, body: dict) -> tuple[int, dict]:
+    def post(self, label: str, body: dict, own: str | None = None) -> tuple[int, dict]:
         """A new request labelled ``label``: ``(status, answer)`` of the gateway. If its lane is gone
         (``409 lane``, e.g. removed by a restore), it goes into a new lane: a new request, never a
-        resend of one whose outcome is unknown."""
+        resend of one whose outcome is unknown. ``own``: the name of a work lane apart from the others."""
         try:
-            status, out = self._send(label, body)
+            status, out = self._send(label, body, own)
             if (status, out) == (409, {"error": "lane"}):
-                self.lanes.pop(self.kind(body), None)
-                status, out = self._send(label, body)
+                self.lanes.pop(own or self.kind(body), None)
+                status, out = self._send(label, body, own)
         except Refused as e:
             return e.status, e.answer
         return status, out
@@ -101,8 +105,8 @@ class SessionClient:
     def kind(body: dict) -> str:
         return "control" if body.get("op", "task") in CONTROL else "work"
 
-    def _send(self, label: str, body: dict) -> tuple[int, dict]:
-        lane = self.lane(self.kind(body))
+    def _send(self, label: str, body: dict, own: str | None = None) -> tuple[int, dict]:
+        lane = self.lane(self.kind(body), own)
         seq = lane[1]
         lane[1] += 1
         self.sent[label] = (lane[0], seq)
@@ -122,6 +126,17 @@ class SessionClient:
     def respond(self, label: str, prompt: str, answer: Any) -> tuple[int, dict]:
         """``respond`` to a prompt: a control request."""
         return self.post(label, {"op": "respond", "prompt": prompt, "answer": answer})
+
+    def effects(self) -> dict:
+        """``GET …/effects``: the session's unresolved uncertain effects, and those a restore abandoned."""
+        return self.call("GET", "/effects", None)[1]
+
+    def resolve(self, label: str, call_id: str, disposition: str, evidence: str | None = None,
+                note: str | None = None) -> tuple[int, dict]:
+        """``resolve`` an uncertain effect: a control request, decided once (external-effects.md X4)."""
+        return self.post(label, {"op": "resolve", "call_id": call_id, "disposition": disposition,
+                                 **({"evidence": evidence} if evidence is not None else {}),
+                                 **({"note": note} if note is not None else {})})
 
     def status(self, label: str) -> dict:
         """The request's status; ``unknown`` (with the generation and journal length read now) for
@@ -151,6 +166,58 @@ class SessionClient:
         """``low`` of the lane holding the request labelled ``label`` (None: no such lane now)."""
         lane = self.sent[label][0]
         return next((ln["low"] for ln in self.view()[1].get("lanes", []) if ln["lane"] == lane), None)
+
+    # ---- files of any size (docs/spec/user-api.md, Files) -----------------------------------------------
+
+    def file(self, action: str, path: str, timeout_s: float = 60.0, **fields: Any) -> dict:
+        """One ``file`` request and its result, released once read. ``Refused`` if it is not taken, or if a
+        restore left its outcome unknown (``unknown`` before that: the session has not read it yet). These requests
+        have a lane of their own: to release one is to release all before it, and another's result may be unread."""
+        label = f"file-{secrets.token_hex(8)}"
+        deadline, generation = time.monotonic() + timeout_s, self.generation()
+        while (sent := self.post(label, {"op": "file", "action": action, "path": path, **fields}, own="files"))[0] == 429:
+            if time.monotonic() > deadline:  # no room until something of the session is released
+                raise Refused(*sent)
+            time.sleep(self.poll_s)
+        if sent[0] != 202:
+            raise Refused(*sent)
+        while (out := self.status(label))["status"] != "done":
+            if out["status"] in ("refused", "retired") or out["status"] == "unknown" and out.get("generation") != generation:
+                raise Refused(409, out)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"file {action} {path}")
+            time.sleep(self.poll_s)
+        self.release(label)
+        del self.sent[label]
+        return out["result"]
+
+    def upload(self, path: str, data: bytes, upload: str | None = None, exclusive: bool = False, part: int | None = None) -> dict:
+        """Writes ``data`` in parts; the file appears whole, at the end. Given the same ``upload`` id and
+        data again (after a failure, also by another client), it continues where the storage stands.
+        ``part``: the bytes in one part, if fewer than the largest allowed."""
+        said: dict[str, Any] = {"upload": upload or secrets.token_hex(16), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        at = self.file("write_status", path, **said)
+        size = min(part or len(data), at["ok"]["part_bytes"]) if "ok" in at else 0
+        while "ok" in at and at["ok"]["next"] < len(data):
+            n = at["ok"]["next"]
+            at = self.file("write_part", path, **said, offset=n, data=base64.b64encode(data[n:n + size]).decode())
+        return self.file("write_end", path, **said, exclusive=exclusive) if "ok" in at else at
+
+    def download(self, path: str) -> bytes | None:
+        """A file, read in ranges that are all of one version of it (begun again when it changes); None
+        if there is none."""
+        while True:
+            got, version = b"", None
+            while True:
+                out = self.file("read", path, encoding="base64", offset=len(got))
+                if "ok" not in out:
+                    return None
+                version = version or out["ok"]["version"]
+                if out["ok"]["version"] != version:
+                    break
+                got += base64.b64decode(out["ok"]["data"])
+                if len(got) >= out["ok"]["size"]:
+                    return got
 
     # ---- release (R4) ------------------------------------------------------------------------------
 

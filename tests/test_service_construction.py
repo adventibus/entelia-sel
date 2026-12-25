@@ -1,71 +1,164 @@
-"""The remaining constructions (production.md A2; programs.md §17), on the program alone: Model
-(read: invoked in the reading commit, repeated from the record), MCP (the configured effect
-class), Auth (ends bound by the service; credentials under the binding). The Agent: ``test_agent.py``."""
+"""Model (the class of effect is its driver's word), MCP (the server's, configured) and Auth (ends bound by the
+service; credentials under the binding), each in one process without a server. The Agent: ``test_agent.py``."""
 
 from __future__ import annotations
+
+import json
+from types import SimpleNamespace
 
 import pytest
 from entelia import initialization
 from entelia.initialization import InitError
-from entelia.program import translate
-from entelia.wire import Endpoint, Init, Payload, View
-from entelia_auth import Auth, AuthState
+from entelia.testing.system import Crash
+from entelia_auth import Auth, AuthState, Bound
 from entelia_mcp import Mcp, McpState
-from entelia_model import Model, ModelState
+from entelia_mcp.backend import Unresolvable
+from entelia_model import Model, ModelState, targets
+from entelia_model.protocol import result
+from entelia_std import credentials, effects, runtime
 from entelia_std import protocol as P
-
-from test_core_construction import calls, written
-
-A, B, ENV = (Endpoint(Init(i), "+") for i in range(3))
-NAMES = {"a": A, "b": B, "env": ENV}
-
-
-def issued(s) -> list:
-    """The service's own ends of the bindings it issued (``issue_end``): it holds them, as nobody
-    in these tests gives the far end back (a binding of a closed end is forgotten, Forgets)."""
-    out = []
-    for f in ("bound", "scopes"):
-        for b in (s.get(f) if isinstance(s, dict) else getattr(s, f, None)) or []:
-            out.append(P.ep(b[0]) if isinstance(b[0], dict) else b[0])
-    return out
-
-
-def settle(program, s, x=7, **chans: Payload):
-    commits = []
-    while True:
-        view = View(program.typed_state(s), {**{e: Payload([]) for e in issued(s)},
-                                             **{e: chans.get(n, Payload([])) for n, e in NAMES.items()}})
-        c = translate(program, view, x=x, n=1, trace=True)
-        chans = {}
-        if c.kind != "step":
-            return s, commits
-        commits.append(c)
-        s = c.states[-1]
-
+from entelia_std.effects import Ledger
+from inprocess import Bench, judged
 
 INFER = {"op": "infer", "messages": [{"role": "user", "text": "hi"}]}
 
 
-# ---- Model ------------------------------------------------------------------------------------------
-
-def test_model_invokes_in_the_reading_commit_and_repeats_from_the_record(monkeypatch):
-    seen = []
-    monkeypatch.setattr(Model, "invoke", lambda self, s, job: seen.append(job["key"]) or P.ok({"stop": "end"}))
-    s, commits = settle(Model(), ModelState(), a=calls((1, INFER)))
-    assert len(commits) == 1 and seen == [1]  # read, invoked, recorded and answered in one commit
-    assert [e["st"] for e in s.record] == ["done"] and [m.out for m in written(commits, A)] == [P.ok({"stop": "end"})]
-    s, commits = settle(Model(), s, a=calls((1, INFER)))  # the same call again: the record answers
-    assert seen == [1] and [m.out for m in written(commits, A)] == [P.ok({"stop": "end"})]
-    s, commits = settle(Model(), s, a=calls((1, {**INFER, "messages": []})))  # another request, same key
-    assert seen == [1] and [m.out for m in written(commits, A)] == [P.refused("conflict")]
+# ---- Model ------------------------------------------------------------------------------------------------
 
 
-def test_model_refuses_a_bad_request_without_a_backend(monkeypatch):
-    from entelia_model import targets
-    monkeypatch.setattr(targets, "resolve", lambda *a: pytest.fail("no backend for a bad request"))
-    s, commits = settle(Model(), ModelState(), a=calls((1, {"op": "infer"})))
-    [out] = [m.out for m in written(commits, A)]
-    assert P.outcome(out) == "refused"
+class Driver:
+    """One that says nothing of what a request sent again may do."""
+    sent: list = []
+
+    def __init__(self, cfg, conn) -> None:
+        pass
+
+    def infer(self, model, request):
+        self.sent.append(effects.current_call_id())
+        if request["messages"][0]["text"] == "dies":
+            raise OSError("the connection broke")
+        return result("said")
+
+
+class ReadDriver(Driver):
+    effect = "read"
+
+
+class ActingDriver(Driver):
+    effect = "nonrepeatable"
+
+
+class DedupDriver(Driver):
+    effect = "deduplicated"
+    dedup = {"ttl_ms": 60_000, "equal": "the key and the body; another body is refused", "failed": "it may have run; the key returns its first result"}
+
+
+class VagueDriver(Driver):
+    effect = "deduplicated"
+    dedup = {"ttl_ms": 60_000, "equal": "the key"}  # not what a failed answer means
+
+
+DRIVERS = {"read": "ReadDriver", "acting": "ActingDriver", "dedup": "DedupDriver", "vague": "VagueDriver"}
+
+
+@pytest.fixture
+def drivers(effect_ledger):
+    Driver.sent.clear()
+    cfg = {**effect_ledger, "model_drivers": {n: f"{__name__}:{c}" for n, c in DRIVERS.items()},
+           "model_services": {"plain": {}, "agentic": {"effect": "nonrepeatable"}}}
+    runtime.configure(cfg)
+    yield cfg
+    runtime.configure({})
+
+
+def model(driver: str = "read", **target) -> Bench:
+    return Bench(Model, lambda own: ModelState(target={"driver": driver, **target}))
+
+
+def test_a_model_is_asked_in_the_commit_that_reads_the_request_and_answers_again_from_the_record(drivers):
+    b = model()
+    assert b.ask("a", (1, INFER)) == {1: P.ok(result("said"))} and len(b.commits) == 1
+    assert b.ask("a", (1, INFER)) == {1: P.ok(result("said"))} and Driver.sent == [None]
+    judged(b.s)
+    assert b.ask("a", (1, {**INFER, "system": "other"})) == {1: P.refused("conflict")}
+
+
+def test_a_bad_request_needs_no_backend(drivers, monkeypatch):
+    b = model()
+    monkeypatch.setattr(ReadDriver, "infer", lambda *a: pytest.fail("asked"))
+    assert P.outcome(b.ask("a", (1, {"op": "infer"}))[1]) == "refused"
+
+
+def test_the_drivers_word_decides_what_a_crash_means(drivers):
+    """Read: sent again. Deduplicated: again, under the same key. Nonrepeatable: ``uncertain``, never again."""
+    for driver, effect in (("read", "read"), ("dedup", "deduplicated"), ("acting", "nonrepeatable"), ("vague", "nonrepeatable")):
+        Driver.sent.clear()
+        b = model(driver)
+        b.send("a", (1, {**INFER, "system": driver}))
+        real = b.s.apply
+        if effect != "nonrepeatable":
+            def lost(act, steps, after, inputs):  # the Worker dies after the request, before its commit
+                b.s.apply = real
+                raise Crash()
+            b.s.apply = lost
+        else:
+            b.s.crash_at = len(b.s.journal) + 1  # right after its intent
+        with pytest.raises(Crash):
+            b.s.run()
+        [out] = b.ask("a").values()
+        assert b.state.effect == effect
+        if effect == "nonrepeatable":
+            assert P.outcome(out) == "uncertain" and Driver.sent == [], driver
+        else:
+            assert "ok" in out and len(Driver.sent) == 2 and Driver.sent[0] == Driver.sent[1]
+            assert (Driver.sent[0] is None) == (effect == "read")
+
+
+def test_the_class_is_never_loosened(drivers):
+    """What was promised when the executor was made, or for any call since, holds on every Worker."""
+    b = model("acting")
+    b.ask("a", (1, INFER))
+    runtime.configure({**drivers, "model_drivers": {**drivers["model_drivers"], "acting": f"{__name__}:ReadDriver"}})  # a later version says more
+    b.ask("a", (2, INFER))
+    assert b.state.effect == "nonrepeatable"
+    assert [k for k, _ in b.kept()] and all(k.call_id for k in b.state.record)
+    asked = Bench(Model, lambda own: ModelState(target={"driver": "read"}, effect="idempotent"))  # its creator asked for more
+    asked.ask("a", (1, INFER))
+    assert asked.state.effect == "idempotent"
+    with pytest.raises(InitError):
+        initialization.build(Model.descriptor(), {"effect": "harmless"})
+
+
+def test_an_operator_may_only_make_a_service_stricter(drivers):
+    assert targets.promise({"driver": "read", "service": "agentic"}, drivers).effect == "nonrepeatable"
+    assert targets.promise({"driver": "read", "service": "plain"}, drivers).effect == "read"
+    drivers["model_services"]["agentic"]["effect"] = "read"
+    assert targets.promise({"driver": "acting", "service": "agentic"}, drivers).effect == "nonrepeatable"
+    assert targets.promise({"driver": "dedup"}, drivers) == targets.Promise("deduplicated", 60_000)
+    assert targets.promise({"driver": "vague"}, drivers) == targets.Promise("nonrepeatable")
+
+
+def test_a_driver_that_says_nothing_is_not_loaded(drivers):
+    drivers["model_drivers"]["silent"] = f"{__name__}:Driver"
+    with pytest.raises(targets.Unresolvable, match="does not say"):
+        Model().check_worker(SimpleNamespace(cfg=drivers))  # as a Worker starts
+    b = model("silent")
+    b.send("a", (1, INFER))
+    with pytest.raises(targets.Unresolvable):
+        b.s.run()
+    assert b.commits == [] and Driver.sent == []
+
+
+def test_every_driver_of_the_package_says_what_it_promises():
+    assert {targets.promise({"driver": d}, {}).effect for d in targets.DRIVERS} == {"read"}
+
+
+def test_a_request_that_may_have_acted_and_failed_is_uncertain(drivers):
+    b = model("acting")
+    [out] = b.ask("a", (1, {"op": "infer", "messages": [{"role": "user", "text": "dies"}]})).values()
+    assert P.uncertain_call(out) and len(Driver.sent) == 1
+    row = Ledger(drivers["effect_ledger"], drivers["system_namespace"]).row(P.uncertain_call(out))
+    assert row["req"]["shown"] == {"op": "infer"}  # no conversation in the ledger
 
 
 # ---- MCP: the configured effect class ---------------------------------------------------------------------
@@ -73,32 +166,27 @@ def test_model_refuses_a_bad_request_without_a_backend(monkeypatch):
 CALL = {"op": "invoke", "operation": "word_stats", "input": {"text": "a b"}, "cred": "cred-x"}
 
 
-def test_mcp_is_nonrepeatable_unless_configured(monkeypatch):
-    from entelia_std import runtime
-
-    class Activation:
-        right, ended, lease_ms, lease_left_ms = 7, False, 3000, 3000
-
-    monkeypatch.setattr(runtime, "current", lambda: Activation())
-    monkeypatch.setattr(runtime, "config", lambda: {"mcp_servers": {"tools": {"command": ["true"]}}})  # reachable here
-    seen = []
-    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: seen.append(job["key"]) or P.ok({"content": ["2"]}))
-    s, commits = settle(Mcp(), McpState(server="tools"), a=calls((1, CALL)))
-    assert [len(written([c], A)) for c in commits] == [0, 1]  # the intent first, the invocation later
-    assert [e["st"] for e in s.record] == ["done"] and s.record[0]["x"] == 7 and seen == [1]
-    s, commits = settle(Mcp(), McpState(server="tools", effect="deduplicated"), a=calls((1, CALL)))
-    assert len(commits) == 1 and [e["st"] for e in s.record] == ["done"]  # invoked in the reading commit
+def mcp(effect: str | None = None) -> Bench:
+    return Bench(Mcp, lambda own: McpState(server="tools", **({"effect": effect} if effect else {})))
 
 
-def test_an_unreachable_mcp_server_is_never_intended_nor_answered(monkeypatch):
-    """No fallback (production.md C4): a server this Worker does not configure stops the
-    computation before the intent: nothing recorded, nothing answered."""
-    from entelia_mcp.backend import Unresolvable
-    from entelia_std import runtime
-    monkeypatch.setattr(runtime, "config", lambda: {})
-    with pytest.raises(Exception) as e:
-        settle(Mcp(), McpState(server="tools"), a=calls((1, CALL)))
-    assert isinstance(e.value, Unresolvable) or "no MCP server" in str(e.value)
+def test_mcp_is_nonrepeatable_unless_configured(monkeypatch, effect_ledger):
+    runtime.configure({**effect_ledger, "mcp_servers": {"tools": {"command": ["true"], "dedup_ttl_ms": 60_000}}})
+    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: P.ok({"content": ["2"]}))
+    for effect, commits in ((None, 2), ("deduplicated", 1), ("read", 1)):
+        b = mcp(effect)
+        assert "ok" in b.ask("a", (commits, {**CALL, "input": {"e": effect}}))[commits] and len(b.commits) == commits
+        judged(b.s)
+
+
+def test_an_unreachable_mcp_server_is_never_intended_nor_answered():
+    """No fallback (production.md C4): a server this Worker does not configure stops the computation."""
+    runtime.configure({})
+    b = mcp()
+    b.send("a", (1, CALL))
+    with pytest.raises(Unresolvable):
+        b.s.run()
+    assert b.commits == []
 
 
 def test_mcp_descriptor_refuses_an_unknown_class():
@@ -109,81 +197,11 @@ def test_mcp_descriptor_refuses_an_unknown_class():
         initialization.build(d, {"server": "s", "effect": "whatever"})
 
 
-# ---- Auth -------------------------------------------------------------------------------------------------
-
-def test_auth_binds_ends_only_through_admins_and_bound_ends(monkeypatch):
-    from entelia_auth import authz, credentials
-    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: (p, a) == ("alice", "credential:mcp"))
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{principal}-{resource}")
-    s0 = AuthState(admins=[A])
-    s, commits = settle(Auth(), s0, a=calls((1, {"op": "session", "principal": "alice"})),
-                        b=calls((1, {"op": "session", "principal": "mallory"})))
-    outs = {m.key if st == A else ("b", m.key): m.out for st in (A, B) for m in written(commits, st)}
-    assert P.outcome(outs[1]) == "ok" and outs[("b", 1)] == P.refused("not_allowed")
-    [[end, principal]] = s.bound
-    assert principal == "alice" and P.ep(end).dual == P.ep(P.ok_end(outs[1]))  # the caller gets the far end
-    bound = P.ep(end)
-    view = View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), bound: calls((1, {"op": "acquireCredential",
-                                                                                           "resource": "mcp"}))})
-    c = translate(Auth(), view, x=7, n=1, trace=True)
-    assert [m.out for m in written([c], bound)] == [P.ok({"cred": "cred-alice-mcp"})]
-    s2, commits = settle(Auth(), s, a=calls((2, {"op": "acquireCredential", "resource": "mcp"})))
-    assert [m.out for m in written(commits, A)] == [P.refused("unbound")]  # the admin end is not bound
-
-
-def test_two_auth_executors_of_different_trust_domains_never_share_a_credential(tmp_path):
-    """Gate 34–35 (M2-E: per-executor trust domains, issuer-bound references). One Worker, two Auth
-    executors: ``corp`` and ``lab``, each with its own issuer, policy and credential store, and a
-    third domain ``lab-shared`` that keeps its grants in ``corp``'s very store. Each issues only
-    under its own policy; a reference resolves only where its own issuer is trusted, store shared
-    or not; an executor naming a domain the Worker does not have is never answered."""
-    import json
-    from entelia_std import credentials, runtime
-
-    def domain(name, store, allowed):
-        (tmp_path / f"{name}-secrets.json").write_text(json.dumps({"mcp": f"{name}-secret"}))
-        return {"credential_issuer": f"https://{name}.example", "vault_dir": str(tmp_path / store),
-                "resource_secrets_file": str(tmp_path / f"{name}-secrets.json"),
-                "policy": {"allow": {p: ["credential:mcp"] for p in allowed}}}
-    cfg = {"trust_domains": {"corp": domain("corp", "corp-vault", ["alice"]),
-                             "lab": domain("lab", "lab-vault", ["alice", "bob"]),
-                             "lab-shared": domain("lab", "corp-vault", ["alice", "bob"])}}
-    runtime.configure(cfg)
-    try:
-        def acquire(name, principal):
-            s, _ = settle(Auth(), AuthState(admins=[A], domain=name), a=calls((1, {"op": "session", "principal": principal})))
-            [[end, _p]] = s.bound
-            c = translate(Auth(), View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), P.ep(end): calls(
-                (1, {"op": "acquireCredential", "resource": "mcp"}))}), x=7, n=1, trace=True)
-            [out] = [m.out for m in written([c], P.ep(end))]
-            return out
-        assert acquire("lab", "bob")["ok"]["cred"].startswith("cred-")
-        assert acquire("corp", "bob") == P.refused("denied")  # corp's policy, not lab's
-        corp, lab, shared = (acquire(d, "alice")["ok"]["cred"] for d in ("corp", "lab", "lab-shared"))
-        at = {d: cfg["trust_domains"][d] for d in cfg["trust_domains"]}
-        assert credentials.resolve(corp, "mcp", at["corp"]) == "corp-secret"
-        assert credentials.resolve(lab, "mcp", at["lab"]) == "lab-secret"
-        assert credentials.resolve(corp, "mcp", at["lab"]) is None  # another store
-        assert credentials.resolve(lab, "mcp", at["corp"]) is None
-        assert (tmp_path / "corp-vault" / shared).exists()  # the same store as corp's ...
-        assert credentials.resolve(shared, "mcp", at["corp"]) is None  # ... and another issuer: refused
-        assert credentials.resolve(corp, "mcp", at["lab-shared"]) is None
-        assert credentials.resolve(shared, "mcp", at["lab-shared"]) == "lab-secret"
-        with pytest.raises(Exception) as e:  # no such domain here: nothing recorded, nothing answered
-            settle(Auth(), AuthState(admins=[A], domain="elsewhere"), a=calls((1, {"op": "session", "principal": "alice"})))
-            acquire("elsewhere", "alice")
-        assert isinstance(e.value, credentials.UnknownDomain) or "elsewhere" in str(e.value)
-    finally:
-        runtime.configure({})
-
-
-def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypatch, tmp_path):
+def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypatch, tmp_path, effect_ledger):
     """The consuming side of gate 34: an MCP server's calls resolve references in the trust domain
     its connection names; one from another domain is ``bad_credential``, sent nowhere; a domain the
     Worker does not have makes the server unresolvable."""
-    import json
-    from entelia_mcp.backend import Unresolvable
-    from entelia_std import credentials, runtime
+    import entelia_mcp.client
     (tmp_path / "s.json").write_text(json.dumps({"mcp": "the-secret"}))
     corp = {"credential_issuer": "https://corp.example", "vault_dir": str(tmp_path / "v"),
             "resource_secrets_file": str(tmp_path / "s.json")}
@@ -194,118 +212,102 @@ def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypat
         def session(self, server, msgs, secret):
             sent.append(secret)
             return [{"result": {"content": [{"text": "done"}]}}]
-    import entelia_mcp.client
     monkeypatch.setattr(entelia_mcp.client, "StdioClient", lambda cfg: Client())
-    cfg = {"trust_domains": {"corp": corp, "lab": lab}, "mcp_servers": {"tools": {"trust_domain": "corp"}}}
-    monkeypatch.setattr(runtime, "config", lambda: cfg)
-
-    rights = iter(range(9100, 9200))  # each settle its own activation: the runtime keeps one start per right
-
-    class Activation:
-        ended, lease_ms, lease_left_ms = False, 3000, 3000
-
-        def __init__(self, right):
-            self.right = right
-    current = []
-    monkeypatch.setattr(runtime, "current", lambda: current[-1])
+    cfg = {**effect_ledger, "trust_domains": {"corp": corp, "lab": lab}, "mcp_servers": {"tools": {"trust_domain": "corp"}}}
+    runtime.configure(cfg)
     good, other = credentials.issue("mcp", "alice", corp), credentials.issue("mcp", "alice", lab)
-    for cred, want in ((good, P.ok({"content": ["done"]})), (other, P.refused("bad_credential"))):
-        current.append(Activation(next(rights)))
-        s, commits = settle(Mcp(), McpState(server="tools"), a=calls((1, {**CALL, "cred": cred})))
-        assert [m.out for m in written(commits, A)] == [want]
+    b = mcp()
+    assert b.ask("a", (1, {**CALL, "cred": good}), (2, {**CALL, "cred": other})) == \
+        {1: P.ok({"content": ["done"]}), 2: P.refused("bad_credential")}
     assert sent == ["the-secret"]
     cfg["mcp_servers"]["tools"]["trust_domain"] = "elsewhere"
-    with pytest.raises(Exception) as e:
-        settle(Mcp(), McpState(server="tools"), a=calls((2, {**CALL, "cred": good})))
-    assert isinstance(e.value, Unresolvable) or "trust domain" in str(e.value)
+    b.send("a", (3, {**CALL, "cred": good}))
+    with pytest.raises(Unresolvable):
+        b.s.run()
 
 
-def test_a_derived_auth_end_is_restricted_to_at_most_its_parents_resources(monkeypatch):
-    """B5 (agent.md §5.7): ``derive`` with ``resources`` makes an end of the same principal that
-    acquires credentials only for those resources, and never more than the deriving end's."""
-    from entelia_auth import authz, credentials
+# ---- Auth -------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def issued(monkeypatch, effect_ledger):
+    from entelia_auth import authz
     monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: p == "alice")
     monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{principal}-{resource}")
-    s, commits = settle(Auth(), AuthState(admins=[A]), a=calls((1, {"op": "session", "principal": "alice"})))
-    top = P.ep(s.bound[0][0])
-
-    n = iter(range(10, 100))
-
-    def ask(s, end, key, req):  # each commit at its own position: the new ends' names differ
-        view = View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), end: calls((key, req))})
-        c = translate(Auth(), view, x=next(n), n=1, trace=True)
-        return c.states[-1], [m.out for m in written([c], end)]
-
-    s, [out] = ask(s, top, 2, {"op": "derive", "resources": ["mcp", "web"]})
-    child = next(P.ep(b[0]) for b in s.bound if P.ep(b[0]).dual == P.ep(P.ok_end(out)))
-    assert s.bound[-1][1:] == ["alice", ["mcp", "web"]]
-    s, outs = ask(s, child, 1, {"op": "acquireCredential", "resource": "mcp"})
-    assert outs == [P.ok({"cred": "cred-alice-mcp"})]
-    s, outs = ask(s, child, 2, {"op": "acquireCredential", "resource": "mail"})
-    assert outs == [P.refused("denied")]
-    s, [out] = ask(s, child, 3, {"op": "derive", "resources": ["web", "mail"]})  # never widened
-    assert s.bound[-1][1:] == ["alice", ["web"]]
-    s, outs = ask(s, child, 4, {"op": "derive", "resources": "mcp"})
-    assert outs == [P.refused("bad_request")]
-    s, outs = ask(s, top, 3, {"op": "acquireCredential", "resource": "mail"})
-    assert outs == [P.ok({"cred": "cred-alice-mail"})]  # the parent's own end is unchanged
 
 
-# ---- Tool record release (SEL4 T0′, docs/spec/proposals/tool-record-release.md) ---------------------
-
-def release(b: int) -> Payload:
-    return P.Release(b).payload()
+def auth(**kw) -> Bench:
+    return Bench(Auth, lambda own: AuthState(admins=[own.a], **kw))
 
 
-def test_a_release_drops_the_entries_below_it_and_refuses_released_keys(monkeypatch):
-    """T0′: ``release(b)`` through an end raises its ``low`` to ``max(low, b)`` and drops that
-    end's entries below it, not another end's; a released key is refused ``released`` and not
-    recorded; ``low`` never decreases; at or above ``low`` the T0 laws hold (a repeated key gets
-    its recorded answer)."""
-    from entelia_auth import authz, credentials
-    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: True)
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{resource}")
-    s, _ = settle(Auth(), AuthState(admins=[A]), a=calls((0, {"op": "session", "principal": "alice"})))
-    bound = P.ep(s.bound[0][0])
-    n = iter(range(10, 200))
-
-    def step(s, payload_for_bound=None, payload_for_a=None):
-        view = View(Auth().typed_state(s), {A: payload_for_a or Payload([]), B: Payload([]),
-                                            bound: payload_for_bound or Payload([])})
-        commits = []
-        while True:
-            c = translate(Auth(), view, x=next(n), n=1, trace=True)
-            if c.kind != "step":
-                return s, commits
-            commits.append(c)
-            s = c.states[-1]
-            view = View(Auth().typed_state(s), {A: Payload([]), B: Payload([]), bound: Payload([])})
-
-    req = {"op": "acquireCredential", "resource": "r"}
-    s, _ = step(s, calls(*[(k, req) for k in range(10)]))
-    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == list(range(10))
-    s, _ = step(s, release(8))
-    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == [8, 9]
-    assert any(e["via"] == P.ref(A) for e in s.record)  # the admin end's entry stays
-    s, commits = step(s, calls((3, req), (9, req)))
-    outs = {m.key: m.out for m in written(commits, bound)}
-    assert outs == {3: P.refused("released"), 9: P.ok({"cred": "cred-r"})}
-    assert sorted(e["key"] for e in s.record if e["via"] == P.ref(bound)) == [8, 9]  # 3 not recorded
-    s, _ = step(s, release(4))  # never lowered
-    assert s.low == [[P.ref(bound), 8]]
+def session(b: Bench, principal: str = "alice", key: int = 1):
+    """The end a ``session`` for ``principal`` gives."""
+    return P.ep(P.ok_end(b.ask("a", (key, {"op": "session", "principal": principal}))[key]))
 
 
-def test_a_release_waits_while_a_call_below_it_is_still_served(monkeypatch):
-    """T0′ creates no entry below ``low``: a release covering a call still in ``work`` stays
-    unread in that commit (the call is served and recorded first) and is read in the next one."""
-    from entelia_auth import authz
-    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: True)
-    s0 = AuthState(admins=[A], work=[{"via": P.ref(A), "key": 2, "req": {"op": "session", "principal": "alice"},
-                                      "status": "accepted"}])
-    view = View(Auth().typed_state(s0), {A: release(5), B: Payload([]), ENV: Payload([])})
-    c = translate(Auth(), view, x=3, n=1, trace=True)
-    s1 = c.states[-1]
-    assert s1.low == [] and [e["key"] for e in s1.record] == [2]  # served, recorded, release not read
-    view = View(Auth().typed_state(s1), {A: release(5), B: Payload([]), ENV: Payload([])})
-    c = translate(Auth(), view, x=4, n=1, trace=True)
-    assert c.states[-1].low == [[P.ref(A), 5]] and c.states[-1].record == []
+def acquire(resource: str) -> dict:
+    return {"op": "acquireCredential", "resource": resource}
+
+
+def test_auth_binds_ends_only_through_admins_and_bound_ends(issued):
+    b = auth()
+    assert b.ask("b", (1, {"op": "session", "principal": "mallory"}), (2, {"op": "derive"}), (3, acquire("mcp"))) == \
+        {1: P.refused("not_allowed"), 2: P.refused("not_allowed"), 3: P.refused("unbound")}
+    mine = session(b)
+    assert b.state.bound == [Bound(mine.dual, "alice")]  # the caller has the other end
+    assert b.ask(mine, (1, acquire("mcp"))) == {1: P.ok({"cred": "cred-alice-mcp"})}
+    assert b.ask("a", (2, acquire("mcp"))) == {2: P.refused("unbound")}  # the admin end is not bound
+    bobs = session(b, "bob", 3)
+    assert b.ask(bobs, (1, acquire("mcp"))) == {1: P.refused("denied")}
+    b.give_back(mine)
+    assert b.state.bound == [Bound(bobs.dual, "bob")]  # a binding goes with its channel
+
+
+def test_a_derived_end_is_restricted_to_at_most_its_parents_resources(issued):
+    """B5 (agent.md §5.7): an end of the same principal, for those resources only."""
+    b = auth()
+    top = session(b)
+
+    def derive(end, key, resources):
+        return b.ask(end, (key, {"op": "derive", "resources": resources}))[key]
+    child = P.ep(P.ok_end(derive(top, 2, ["mcp", "web"])))
+    assert b.ask(child, (1, acquire("mcp")), (2, acquire("mail"))) == {1: P.ok({"cred": "cred-alice-mcp"}), 2: P.refused("denied")}
+    less = P.ep(P.ok_end(derive(child, 3, ["web", "mail"])))  # never widened
+    assert next(k for k in b.state.bound if k.end == less.dual).resources == ["web"]
+    assert derive(child, 4, "mcp") == P.refused("bad_request")
+    assert b.ask(top, (3, acquire("mail"))) == {3: P.ok({"cred": "cred-alice-mail"})}  # the parent's own is unchanged
+
+
+def test_two_auth_executors_of_different_trust_domains_never_share_a_credential(tmp_path, effect_ledger):
+    """Gate 34–35 (M2-E: per-executor trust domains, issuer-bound references). One Worker, two Auth
+    executors: ``corp`` and ``lab``, each with its own issuer, policy and credential store, and a
+    third domain ``lab-shared`` that keeps its grants in ``corp``'s very store. Each issues only
+    under its own policy; a reference resolves only where its own issuer is trusted, store shared
+    or not; an executor naming a domain the Worker does not have is never answered."""
+    def domain(name, store, allowed):
+        (tmp_path / f"{name}-secrets.json").write_text(json.dumps({"mcp": f"{name}-secret"}))
+        return {"credential_issuer": f"https://{name}.example", "vault_dir": str(tmp_path / store),
+                "resource_secrets_file": str(tmp_path / f"{name}-secrets.json"),
+                "policy": {"allow": {p: ["credential:mcp"] for p in allowed}}}
+    at = {"corp": domain("corp", "corp-vault", ["alice"]), "lab": domain("lab", "lab-vault", ["alice", "bob"]),
+          "lab-shared": domain("lab", "corp-vault", ["alice", "bob"])}
+    runtime.configure({"trust_domains": at, **effect_ledger})
+    try:
+        def get(name, principal):
+            b = auth(domain=name)
+            return b.ask(session(b, principal), (1, acquire("mcp")))[1]
+        assert get("lab", "bob")["ok"]["cred"].startswith("cred-")
+        assert get("corp", "bob") == P.refused("denied")  # corp's policy, not lab's
+        corp, lab, shared = (get(d, "alice")["ok"]["cred"] for d in ("corp", "lab", "lab-shared"))
+        assert credentials.resolve(corp, "mcp", at["corp"]) == "corp-secret"
+        assert credentials.resolve(lab, "mcp", at["lab"]) == "lab-secret"
+        assert credentials.resolve(corp, "mcp", at["lab"]) is None  # another store
+        assert credentials.resolve(lab, "mcp", at["corp"]) is None
+        assert (tmp_path / "corp-vault" / shared).exists()  # the same store as corp's ...
+        assert credentials.resolve(shared, "mcp", at["corp"]) is None  # ... and another issuer: refused
+        assert credentials.resolve(corp, "mcp", at["lab-shared"]) is None
+        assert credentials.resolve(shared, "mcp", at["lab-shared"]) == "lab-secret"
+        with pytest.raises(credentials.UnknownDomain):
+            get("elsewhere", "alice")
+    finally:
+        runtime.configure({})

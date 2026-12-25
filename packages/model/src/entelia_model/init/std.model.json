@@ -1,5 +1,14 @@
 {
  "params": {
+  "effect": {
+   "enum": [
+    "read",
+    "idempotent",
+    "deduplicated",
+    "nonrepeatable"
+   ],
+   "type": "string"
+  },
   "model": {
    "type": "string"
   },
@@ -22,6 +31,26 @@
      "maximum": 200000,
      "minimum": 1,
      "type": "integer"
+    },
+    "temperature": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "additionalProperties": false,
+       "properties": {
+        "$number": {
+         "maxLength": 256,
+         "type": "string"
+        }
+       },
+       "required": [
+        "$number"
+       ],
+       "type": "object"
+      }
+     ]
     }
    },
    "type": "object"
@@ -82,7 +111,8 @@
   }
  },
  "state": {
-  "env": null,
+  "effect": "read",
+  "format": 3,
   "model": "echo",
   "options": {},
   "target": {

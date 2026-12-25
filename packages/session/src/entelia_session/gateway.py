@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -32,38 +33,57 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 import httpx
-from entelia_std import authz
+from entelia import codec
+from entelia.wire import Payload
+from entelia_std import authz, bounds, decimals, effects, lock
 from entelia_std import protocol as P
-from entelia_std.protocol import state_of
 
 from . import lanes as L
 from .oidc import Oidc
-from .user import observation, prompt_id, settled_for_release
+from .state import Phase, Prompt, SessionState, Stage, most, observation, prompt_id, prompt_of, settled_for_release
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
-def visible_prompt(p: dict, principal: str) -> bool:
+def visible_prompt(p: Prompt, principal: str) -> bool:
     """``Visible`` (R7): shown to a user U's own policy admits (``allowed``) and the question does
     (``mayObserve``: its ``observers``, by default its responders)."""
-    return principal in p["allowed"] and P.may_observe(p, principal)
+    return principal in p.allowed and P.may_observe({"responders": p.responders, "observers": p.observers}, principal)
 
 
-def request_view(x: dict, seq: str, principal: str) -> dict:
+def result_view(out: dict | None) -> dict | None:
+    """An Agent's last answer also gives ``U`` the channels to settle its unknown effects: not the user's concern."""
+    ok = out.get("ok") if isinstance(out, dict) else None
+    return {"ok": {k: v for k, v in ok.items() if k != "resolvers"}} if isinstance(ok, dict) and "resolvers" in ok else out
+
+
+def request_view(x: SessionState, seq: str, principal: str) -> dict:
     """What ``principal`` is shown of request ``seq``: its ``status``; its ``result`` once done (``own``:
     U's own answer, not a task result); and, apart from it, for a response with no result, its
     ``observation`` of a settled question. A resolution is shown only to the question's observers,
     and to the responder who gave it."""
-    r = x["requests"][seq]
-    p = next((p for p in x["prompts"] if r["op"] == "respond" and prompt_id(p["iota"]) == r.get("prompt")), None)
+    r = x.requests[seq]
+    p = prompt_of(x, r.prompt) if r.op == "respond" else None
     may = p is None or visible_prompt(p, principal)
-    seen = observation(x["prompts"], r)
+    seen = observation(x, r)
     if seen is not None and not may:
         seen = {"status": seen["status"]}
-    return {"status": r["status"],
-            **({"result": r["out"]} if r["status"] == "done" and (may or r["by"] == principal) else {}),
-            **({"own": True} if r.get("own") else {}),
+    return {"status": r.status.value,
+            **({"result": result_view(r.out)} if r.status is Stage.DONE and (may or r.by == principal) else {}),
+            **({"own": True} if r.own else {}),
             **({"observation": seen} if seen is not None else {})}
+
+
+log = logging.getLogger("entelia_session")
+
+
+class OtherFormat(Exception):
+    """The system's states are of a format this code does not read (docs/operations/formats.md): nothing is
+    answered from them, and nothing is submitted."""
+
+    def __init__(self, why: dict) -> None:
+        super().__init__(lock.told(why))
+        self.why = why
 
 
 class Gateway:
@@ -81,6 +101,7 @@ class Gateway:
         self.stream_seq: dict[str, int] = {}  # session → the next delta's sequence number (never reused)
         self.stream_known: dict[str, float] = {}  # session → when its existence was last read from the Engine
         self.stream_last: dict[str, float] = {}  # session → when its last delta came
+        self._stream_key: tuple[str | None, float] | None = None  # the key and when it was read (stream_key)
         self.stream_swept = time.monotonic()
         self.stream_cv = threading.Condition()
         # finding #10: bounded requests (body size, how many at once)
@@ -123,7 +144,7 @@ class Gateway:
         """Stores an input for ``alias``. With ``generation`` it is fenced (Engine E-09): refused
         (409) in the transaction that would store it if the generation has changed, and never taken
         after a restore (request-identity.md §5)."""
-        raw = base64.b64encode(json.dumps(body).encode()).decode()
+        raw = base64.b64encode(decimals.dumps(body).encode()).decode()
         r = self.http.post(f"/v1/external/{alias}/inputs",
                            json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
                            headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
@@ -139,7 +160,10 @@ class Gateway:
         if r.status_code != 200:
             return None
         body = r.json()
-        decoded = state_of(body["data"])
+        decoded = codec.decode_typed(Payload.from_json(body["data"]))
+        why = lock.unreadable(*decoded) if decoded else None
+        if why:
+            raise OtherFormat(why)
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
                 decoded if decoded else None)
 
@@ -149,15 +173,15 @@ class Gateway:
         return self.policy.allow(principal, f"session:{op}")
 
     @staticmethod
-    def delegated(x: dict, principal: str, op: str | None = None) -> bool:
-        return any(u == principal and (op is None or op in scope) for u, scope in x.get("delegations", []))
+    def delegated(x: SessionState, principal: str, op: str | None = None) -> bool:
+        return any(d.to == principal and (op is None or op in d.scope) for d in x.delegations)
 
     @classmethod
-    def acts(cls, x: dict, principal: str, op: str) -> bool:
+    def acts(cls, x: SessionState, principal: str, op: str) -> bool:
         """The principal, or a delegate whose scope names ``op`` (R7; ``U`` checks it again)."""
-        return principal == x["principal"] or cls.delegated(x, principal, op)
+        return principal == x.principal or cls.delegated(x, principal, op)
 
-    def session_state(self, sid: str, principal: str) -> tuple[dict, dict] | None:
+    def session_state(self, sid: str, principal: str) -> tuple[dict, SessionState] | None:
         """``U``'s state if the session is visible to the principal, else ``None``."""
         alias = f"session.{sid}"
         if not re.fullmatch(r"[a-z0-9]{8,32}", sid):
@@ -165,11 +189,14 @@ class Gateway:
         got = self.data(alias)  # an unbound alias answers 404: nothing
         if got is None or got[1] is None:
             return None
-        meta, (t, x) = got
+        meta, (t, value) = got
+        x = SessionState.from_value(value) if t == "std.session" else None
         # the alias is trusted only for the User executor of this session (user-api.md §2.2)
-        if t != "std.session" or not isinstance(x, dict) or x.get("session") != sid or x.get("alias") != alias:
+        if t == "std.session" and not isinstance(x, SessionState):
+            raise RuntimeError(f"{alias} holds no state of std.session")
+        if x is None or x.session != sid or x.alias != alias:
             return None
-        if x.get("principal") != principal and not self.delegated(x, principal):
+        if x.principal != principal and not self.delegated(x, principal):
             return None
         return meta, x
 
@@ -178,6 +205,7 @@ class Gateway:
     def create_session(self, principal: str) -> tuple[int, dict]:
         if not self.policy.allow(principal, "createSession"):  # the Provider refuses it regardless
             return 403, {"error": "forbidden"}
+        self.data("sessions")  # of a format this code reads, or nothing is submitted
         sid = secrets.token_hex(8)
         assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
@@ -209,7 +237,7 @@ class Gateway:
                 continue
             live = self.session_state(sid, principal)
             if live is not None:
-                ended = bool(live[1].get("ending"))
+                ended = live[1].phase is not Phase.OPEN
                 out.append({"session": sid, "ready": not ended, "ended": ended})
             elif self.ended(sid):
                 gone.add(sid)
@@ -229,20 +257,19 @@ class Gateway:
         got = self.session_state(sid, principal)
         if got is None:
             return 404, {"error": "unknown_session"}
-        ended = bool(got[1].get("ending"))  # its end admitted: it takes no new work (kept to answer it)
+        ended = got[1].phase is not Phase.OPEN  # its end admitted: it takes no new work (kept to answer it)
         return 200, {"ready": not ended, "ended": ended, **got[0]}
 
     # ---- lanes and numbered requests (request-identity.md §4) -------------------------------------
 
     def limits(self) -> dict[str, int]:
-        given = self.cfg.get("session_limits") or {}
-        return {k: int(given.get(k, v)) for k, v in L.DEFAULTS.items()}
+        return L.limits(self.cfg)
 
     @staticmethod
-    def lane_view(lane_id: str, ln: dict, requests: dict) -> dict:
-        held = [r["seq"] for r in requests.values() if r.get("lane") == lane_id]
-        return {"lane": lane_id, **{k: ln[k] for k in ("owner", "kind", "from", "low", "to", "open")},
-                "next": max(held) + 1 if held else ln["low"]}
+    def lane_view(lane_id: str, ln: L.Lane, requests: dict) -> dict:
+        held = [r.seq for r in requests.values() if r.lane == lane_id]
+        return {"lane": lane_id, "owner": ln.owner, "kind": ln.kind, "from": ln.start, "low": ln.low, "to": ln.to, "open": ln.open,
+                "next": max(held) + 1 if held else ln.low}
 
     def get_lanes(self, principal: str, sid: str) -> tuple[int, dict]:
         """``next_seq`` and the caller's lanes (the principal sees all), with the generation."""
@@ -250,9 +277,9 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        lanes = [self.lane_view(i, ln, x["requests"]) for i, ln in sorted(x.get("lanes", {}).items())
-                 if principal in (ln["owner"], x["principal"])]
-        return 200, {"next_seq": x.get("next_seq", 0), "lanes": lanes, **meta}
+        lanes = [self.lane_view(i, ln, x.requests) for i, ln in sorted(x.lanes.items())
+                 if principal in (ln.owner, x.principal)]
+        return 200, {"next_seq": x.next_seq, "lanes": lanes, **meta}
 
     @staticmethod
     def fenced(body: dict, meta: dict) -> tuple[int, dict] | None:
@@ -279,18 +306,18 @@ class Gateway:
             return 400, {"error": "bad_request"}
         if not self.allowed(principal, "reserve") or not self.acts(x, principal, "reserve"):
             return 403, {"error": "forbidden"}
-        ln = x.get("lanes", {}).get(lane_id)
+        ln = x.lanes.get(lane_id)
         if ln is not None:
-            if ln["owner"] != principal or ln["kind"] != kind:
+            if ln.owner != principal or ln.kind != kind:
                 return 409, {"error": "lane"}
-            if ln["from"] != at:
+            if ln.start != at:
                 return 409, {"error": "stale"}
-            return 200, {**self.lane_view(lane_id, ln, x["requests"]), **meta}
-        if at != x.get("next_seq", 0):
-            return 409, {"error": "stale", "next_seq": x.get("next_seq", 0)}
-        lim, mine = self.limits(), [ln for ln in x.get("lanes", {}).values() if ln["owner"] == principal]
-        if kind == "work" and (sum(ln["open"] and ln["kind"] == "work" for ln in mine) >= lim["open_work_lanes"]
-                               or sum(ln["kind"] == "work" for ln in x.get("lanes", {}).values()) >= lim["work_lanes"]):
+            return 200, {**self.lane_view(lane_id, ln, x.requests), **meta}
+        if at != x.next_seq:
+            return 409, {"error": "stale", "next_seq": x.next_seq}
+        lim, mine = self.limits(), [ln for ln in x.lanes.values() if ln.owner == principal]
+        if kind == "work" and (sum(ln.open and ln.kind == "work" for ln in mine) >= lim["open_work_lanes"]
+                               or sum(ln.kind == "work" for ln in x.lanes.values()) >= lim["work_lanes"]):
             return 429, {"error": "lanes"}
         return self.send(principal, sid, {"op": "reserve", "lane": lane_id, "at": at, "kind": kind}, meta,
                          {"lane": lane_id})
@@ -304,8 +331,8 @@ class Gateway:
         refused = self.fenced(body, meta)
         if refused is not None:
             return refused
-        ln = x.get("lanes", {}).get(lane_id)
-        if ln is None or principal not in (ln["owner"], x["principal"]):
+        ln = x.lanes.get(lane_id)
+        if ln is None or principal not in (ln.owner, x.principal):
             return 409, {"error": "lane"}
         if not self.allowed(principal, "lane_close") or not self.acts(x, principal, "lane_close"):
             return 403, {"error": "forbidden"}
@@ -318,18 +345,18 @@ class Gateway:
             return 409, {"error": "generation_changed"}
         return (202, answer) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
 
-    def release_lane(self, principal: str, meta: dict, x: dict, sid: str, body: dict) -> tuple[int, dict]:
+    def release_lane(self, principal: str, meta: dict, x: SessionState, sid: str, body: dict) -> tuple[int, dict]:
         """R4: the lane's owner or the principal; settled entries under ``below`` only."""
         lane_id, below = body.get("lane"), body.get("below")
-        ln = x.get("lanes", {}).get(lane_id) if isinstance(lane_id, str) else None
-        if ln is None or principal not in (ln["owner"], x["principal"]):
+        ln = x.lanes.get(lane_id) if isinstance(lane_id, str) else None
+        if ln is None or principal not in (ln.owner, x.principal):
             return 409, {"error": "lane"}
-        if not isinstance(below, int) or isinstance(below, bool) or below > ln["to"]:
+        if not isinstance(below, int) or isinstance(below, bool) or below > ln.to:
             return 400, {"error": "bad_request"}
-        if below <= ln["low"]:
-            return 200, {"lane": lane_id, "low": ln["low"]}
-        if any(r.get("lane") == lane_id and r["seq"] < below and not settled_for_release(x["prompts"], r)
-               for r in x["requests"].values()):
+        if below <= ln.low:
+            return 200, {"lane": lane_id, "low": ln.low}
+        if any(r.lane == lane_id and r.seq < below and not settled_for_release(x, r)
+               for r in x.requests.values()):
             return 409, {"error": "unsettled"}
         if not self.allowed(principal, "release") or not self.acts(x, principal, "release"):
             return 403, {"error": "forbidden"}
@@ -349,15 +376,17 @@ class Gateway:
             return refused
         if op == "release":
             return self.release_lane(principal, meta, x, sid, body)
-        ln = x.get("lanes", {}).get(body.get("lane")) if isinstance(body.get("lane"), str) else None
-        if ln is None or ln["owner"] != principal or seq >= ln["to"] or seq < ln["from"] \
-                or ln["kind"] != L.kind_of(op):
+        assert isinstance(seq, int)  # checked above for every op but release
+        lane = body.get("lane")
+        ln = x.lanes.get(lane) if isinstance(lane, str) else None
+        if ln is None or ln.owner != principal or seq >= ln.to or seq < ln.start \
+                or ln.kind != L.kind_of(op):
             return 409, {"error": "lane"}
-        if seq < ln["low"]:
+        if seq < ln.low:
             return 409, {"error": "released"}  # never sent again (U refuses it too)
-        if not ln["open"]:
+        if not ln.open:
             return 409, {"error": "closed"}
-        if x.get("ending") and op not in ("respond", "end"):
+        if x.phase is not Phase.OPEN and op not in ("respond", "end"):
             return 409, {"error": "ended"}  # R9: after end no new work; stop and close have nothing to do
         key = body.get("key")
         if key is not None and (not isinstance(key, str) or not KEY.match(key)):
@@ -368,22 +397,22 @@ class Gateway:
                 and not self.policy.allow(principal, "delegate-to:" + body["to"]):
             return 403, {"error": "forbidden"}  # U refuses it regardless
         value = {k: v for k, v in body.items() if k not in ("assertion", "generation")}
-        if not self.room(x, value):
+        if not bounds.representable(value):  # text that is not Unicode, or nested too deep: never committed
+            return 400, {"error": "bad_request"}
+        if bounds.size(value) > most(op, self.cfg):
+            return 413, {"error": "too_large", "max_bytes": most(op, self.cfg)}
+        if str(seq) not in x.requests and not self.room(x, value):  # a retry needs none
             return 429, {"error": "quota"}  # R9: nothing submitted; a release frees room
         return self.send(principal, sid, value, meta, {"seq": seq})
 
-    def room(self, x: dict, value: dict) -> bool:
+    def room(self, x: SessionState, value: dict) -> bool:
         """R9, answered early from the session's committed state (``U`` decides when it takes the
         input): work stops the headroom below the limits, control may use the rest, the session's
         first ``end`` always passes. ``session_limits`` is the same deployment setting the Workers
         read."""
-        if value["op"] == "end" and not x.get("ending"):
+        if value["op"] == "end" and x.phase is Phase.OPEN:
             return True
-        lim, requests = self.limits(), x["requests"].values()
-        entries, size = len(requests) + 1, sum(L.entry_bytes(r) for r in requests) + L.entry_bytes(value)
-        if L.kind_of(value["op"]) == "work":
-            return entries <= lim["entries"] - lim["control_headroom"] and size <= lim["bytes"] - lim["bytes_headroom"]
-        return entries <= lim["entries"] and size <= lim["bytes"]
+        return L.room(x.requests, bounds.size(x.to_value()), value, self.cfg)
 
     def get_request(self, principal: str, sid: str, lane_id: str, seq_text: str) -> tuple[int, dict]:
         """A request's status, named by its lane (a restore can hand the same numbers to another
@@ -393,18 +422,20 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        ln = x.get("lanes", {}).get(lane_id)
+        ln = x.lanes.get(lane_id)
         seq = int(seq_text) if seq_text.isdigit() else None
-        r = x["requests"].get(seq_text) if seq is not None else None
-        visible = principal == x["principal"] or (ln is not None and ln["owner"] == principal)
-        if ln is None or seq is None or not visible or not ln["from"] <= seq < ln["to"]:
+        r = x.requests.get(seq_text) if seq is not None else None
+        visible = principal == x.principal or (ln is not None and ln.owner == principal)
+        if ln is None or seq is None or not visible or not ln.start <= seq < ln.to:
             return 200, {"status": "unknown", **meta}
-        if r is not None and r.get("lane") == lane_id:
+        if r is not None and r.lane == lane_id:
             status = {**request_view(x, seq_text, principal),
-                      **({"conversation": r["conversation"]} if "conversation" in r else {}),
-                      **({"conflict": True} if seq_text in x["conflicts"] else {})}
-        elif seq < ln["low"]:
+                      **({"conversation": r.conversation} if r.conversation is not None else {}),
+                      **({"conflict": True} if seq_text in x.conflicts else {})}
+        elif seq < ln.low:
             status = {"status": "retired"}
+        elif L.marked(ln, seq):  # R9: U had no room for it; nothing was done, and it may be sent again
+            status = {"status": "refused", "reason": "quota"}
         else:
             status = {"status": "unknown"}
         return 200, {**status, **meta}
@@ -414,16 +445,39 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        if principal != x["principal"] and not (self.delegated(x, principal, "respond")
+        if principal != x.principal and not (self.delegated(x, principal, "respond")
                                                 and self.allowed(principal, "respond")):
             return 200, {"prompts": [], **meta}
         # R6, R7 (interaction-lifecycle.md): ``U``'s committed mirror, each prompt to the users who
         # may observe it: allowed by U's policy when U took it, and by the question. ``pending`` is "not resolved as of U's last read";
         # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
-        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "status": p["status"],
-                    **({"answer": p["answer"], "by": p["by"]} if p["status"] == "resolved" else {})}
-                   for p in x["prompts"] if visible_prompt(p, principal)]
+        prompts = [{"prompt": prompt_id(p.iota), "kind": p.kind, "conversation": p.conversation,
+                    "question": p.question, **(p.about or {}), "status": p.status,
+                    **({"answer": p.answer, "by": p.by} if p.status == "resolved" else {})}
+                   for p in x.prompts if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
+
+    def get_effects(self, principal: str, sid: str) -> tuple[int, dict]:
+        """External effects (external-effects.md X3, X4), for the principal and a delegate granted
+        ``resolve``. ``unresolved``: the session's effects answered ``uncertain``, as of ``U``'s last
+        read; ``resolvable``: its Agent is there to decide, or gave ``U`` the channel to settle it. ``effects_abandoned``: what the operator's last reconciliation found of this session's
+        effects after a restore; None if this gateway has no ledger to ask."""
+        got = self.session_state(sid, principal)
+        if got is None:
+            return 404, {"error": "unknown_session"}
+        meta, x = got
+        if not self.acts(x, principal, "resolve"):
+            return 403, {"error": "forbidden"}
+        open_ = {c for c, v in x.conversations.items() if v.status == "open"}
+        unresolved = [{"call_id": e.call_id, "conversation": e.conversation, "tool": e.tool, "req": e.req,
+                       "resolvable": e.decision is None and (e.conversation in open_ or e.end is not None)} for e in x.effects]
+        return 200, {"unresolved": unresolved, "effects_abandoned": self.abandoned(sid), **meta}
+
+    def abandoned(self, sid: str) -> list[dict] | None:
+        try:
+            return effects.abandoned(effects.ledger(self.cfg), sid)
+        except effects.Unusable:
+            return None
 
     # ---- HTTP ------------------------------------------------------------------------------------
 
@@ -470,8 +524,11 @@ class Gateway:
             with self.stream_cv:
                 if now - self.stream_last.get(sid, now) <= self.STREAM_IDLE_S:
                     continue  # a delta came meanwhile
-                for m in (self.streams, self.stream_known, self.stream_last, *((self.stream_seq,) if ended else ())):
-                    m.pop(sid, None)
+                self.streams.pop(sid, None)
+                self.stream_known.pop(sid, None)
+                self.stream_last.pop(sid, None)
+                if ended:
+                    self.stream_seq.pop(sid, None)
 
     STREAM_KEY_S = 30.0
 
@@ -492,11 +549,12 @@ class Gateway:
         from entelia_std import credentials, stream
         ref, key = body.get("ref"), self.stream_key(credentials)
         sid = stream.session_of(ref)
-        if key and sid is not None and bearer and not hmac.compare_digest(bearer, stream.credential(key, ref)) \
-                and time.monotonic() - self._stream_key[1] > 1.0:  # perhaps rotated: read again, once a second at most
+        # a session is only named by a text reference: isinstance(ref, str) holds whenever sid is not None
+        if key and sid is not None and isinstance(ref, str) and bearer and not hmac.compare_digest(bearer, stream.credential(key, ref)) \
+                and (read := self._stream_key) is not None and time.monotonic() - read[1] > 1.0:  # perhaps rotated: read again, once a second at most
             self._stream_key = None
             key = self.stream_key(credentials)
-        if not key or sid is None or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
+        if not key or sid is None or not isinstance(ref, str) or not bearer or not hmac.compare_digest(bearer, stream.credential(key, ref)):
             return 401, {"error": "unauthorized"}
         self.stream_sweep()
         if time.monotonic() - self.stream_known.get(sid, -1e9) > self.STREAM_RECHECK_S:
@@ -504,7 +562,7 @@ class Gateway:
             if not self.session_exists(sid):
                 return 404, {"error": "unknown_session"}
             self.stream_known[sid] = time.monotonic()
-        event = {k: body[k] for k in ("turn", "n", "delta", "end") if k in body}
+        event = {"conversation": stream.conversation_of(ref), **{k: body[k] for k in ("turn", "n", "delta", "end") if k in body}}
         with self.stream_cv:
             seq = self.stream_seq.get(sid, 0)
             self.stream_seq[sid] = seq + 1
@@ -565,6 +623,12 @@ class Gateway:
             return self.get_request(principal, rest[0], rest[2], rest[4])
         if method == "GET" and len(rest) == 2 and rest[1] == "prompts":
             return self.get_prompts(principal, rest[0])
+        if method == "GET" and len(rest) == 2 and rest[1] == "effects":
+            return self.get_effects(principal, rest[0])
+        if method == "POST" and len(rest) == 3 and rest[1] == "effects":
+            return self.post_request(principal, rest[0], {
+                **{k: body[k] for k in ("lane", "seq", "generation", "key", "conversation", "disposition", "evidence",
+                                        "note") if k in body}, "op": "resolve", "call_id": rest[2]})
         if method == "POST" and len(rest) == 3 and rest[1] == "prompts":
             return self.post_request(principal, rest[0], {**{k: body.get(k) for k in ("lane", "seq", "generation", "key")
                                                              if k in body},
@@ -581,7 +645,7 @@ class Gateway:
             timeout = float(gateway.cfg.get("request_timeout_s", 30))
 
             def _reply(self, status: int, out: dict, **headers: str) -> None:
-                raw = json.dumps(out).encode()
+                raw = decimals.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -608,7 +672,7 @@ class Gateway:
                     self.close_connection = True
                     return self._reply(413, {"error": "too_large", "max_body_bytes": gateway.max_body})
                 try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = decimals.loads(self.rfile.read(n) or b"{}")
                 except ValueError:
                     body = None
                 auth = self.headers.get("Authorization", "")
@@ -616,14 +680,17 @@ class Gateway:
                 m = re.fullmatch(r"/v1/sessions/([a-z0-9]+)/stream(?:\?(.*))?", self.path)
                 if method == "GET" and m:
                     return self._stream(bearer, m.group(1), parse_qs(m.group(2) or ""))
-                if not isinstance(body, dict):
+                if not decimals.is_object(body):
                     status, out = 400, {"error": "bad_body"}
                 else:
                     try:
                         status, out = gateway.route(method, self.path, bearer, body)
                     except httpx.HTTPError as e:
                         status, out = 502, {"error": str(e)}
-                raw = json.dumps(out).encode()
+                    except OtherFormat as e:
+                        log.error("refused: %s", e)
+                        status, out = 503, {"error": "state_format", **e.why}
+                raw = decimals.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -637,16 +704,13 @@ class Gateway:
                     start, wait = int(q.get("from", ["0"])[0]), min(float(q.get("wait", ["0"])[0]), 30.0)
                 except ValueError:
                     start, wait = -1, 0.0
-                events = gateway.stream_events(principal, sid, start, wait) if principal and start >= 0 else None
+                try:
+                    events = gateway.stream_events(principal, sid, start, wait) if principal and start >= 0 else None
+                except OtherFormat as e:
+                    return self._reply(503, {"error": "state_format", **e.why})
                 if events is None:
-                    raw = json.dumps({"error": "not_found"}).encode()
-                    self.send_response(404)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-                raw = "".join(f"id: {e['id']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+                    return self._reply(404, {"error": "not_found"})
+                raw = "".join(f"id: {e['id']}\ndata: {decimals.dumps(e)}\n\n" for e in events).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(raw)))
@@ -672,7 +736,6 @@ def main(argv: list[str] | None = None) -> None:
     """``python -m entelia_session.gateway <config.json> [host:port]``: the gateway as a process (the
     reference deployment); it grants itself the ``sessions`` alias and serves until stopped."""
     import argparse
-    import logging
     a = argparse.ArgumentParser(prog="entelia-gateway", description=main.__doc__)
     a.add_argument("config", type=Path)
     a.add_argument("listen", nargs="?", default="127.0.0.1:8090")
@@ -682,7 +745,7 @@ def main(argv: list[str] | None = None) -> None:
     gw.alias_token("sessions")
     host, _, port = args.listen.rpartition(":")
     http = gw.server(host or "127.0.0.1", int(port))
-    logging.getLogger("entelia_session").info("gateway on http://%s:%s", *http.server_address[:2])
+    log.info("gateway on http://%s:%s", *http.server_address[:2])
     http.serve_forever()
 
 

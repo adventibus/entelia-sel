@@ -17,20 +17,24 @@ import threading
 
 import pypdfium2 as pdfium
 from entelia_std import protocol as P
+from entelia_std.keyed import Job
 from entelia_std.tool import ToolService, ToolState
 
 MAX_BYTES = 20 * 1024 * 1024
 PDFIUM = threading.Lock()  # one PDFium call at a time in this process
 
 
-class Pdf(ToolService):
-    type = "acme.pdf"
-    State = ToolState
-    EFFECT = "read"
-    OPS = {"text": "invoke"}
+class PdfState(ToolState):
+    format: int = 3
 
-    def invoke(self, s: ToolState, job: dict) -> dict:
-        data = job["req"].get("data")
+
+class Pdf(ToolService[PdfState]):
+    type = "acme.pdf"
+    effect = "read"
+    OPS = frozenset({"text"})
+
+    def invoke(self, s: PdfState, job: Job) -> dict:
+        data = job.req.get("data")
         if not isinstance(data, str) or len(data) > MAX_BYTES * 4 // 3 + 4:
             return P.refused("bad_request")
         try:

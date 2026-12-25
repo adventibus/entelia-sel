@@ -7,6 +7,11 @@ purges artifacts only inside a verified quiesced boundary (C4), and reconciles a
 disaster recovery with new credentials only (C5). It holds no state of its own that matters: every
 decision is read back from the Configurator and the Engine, so a crashed run is simply run again.
 
+This is SEL's package lifecycle, not the package standard's: installing and hosting a package needs no SEL
+(``entelia.host``, entelia ``worker-package.md`` §11, with the rules of ``entelia.artifacts``). What this supervisor
+adds is SEL's: the lock the Configurator commits, switches by its phases, and the withdrawal policy of SEL's
+providers. Without a Configurator it refuses (``no Configurator``); a system without SEL uses ``entelia.host``.
+
 **Credentials** (C1). One per ``(package, version, digest)``, named
 ``pkg-<package>@<version>@<digest8>@<epoch>`` (``/`` written ``.``; ``<epoch>`` random, so a name is
 never used twice) with the package's program types as its classes. Its token is generated here,
@@ -172,10 +177,13 @@ class Supervisor:
         h = {"package": package, "version": version, "digest": digest, "credential": name,
              "token_file": str(self.token_path(name)), "worker": name}
         path = self.handoff_path(package)
-        if not path.exists() or json.loads(path.read_text()) != h:
+        before = json.loads(path.read_text()) if path.exists() else None
+        if before != h:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(h, indent=1))
             tmp.replace(path)
+        if before is not None and before["credential"] != name:
+            self.token_path(before["credential"]).unlink(missing_ok=True)  # replaced: never handed again
         if self.on_handoff is not None:
             self.on_handoff(h)
         self.point("handoff")
@@ -186,6 +194,8 @@ class Supervisor:
         if path.exists():
             h = json.loads(path.read_text())
             path.unlink()
+            if h["credential"] not in {c["name"] for c in self.credential_list() if c["state"] == "enabled"}:
+                self.token_path(h["credential"]).unlink(missing_ok=True)
             if self.on_withdrawn is not None:
                 self.on_withdrawn(h)
 
@@ -198,13 +208,16 @@ class Supervisor:
         bad = [n for n in names if listed.get(n, {}).get("state") != "disabled" or listed[n].get("rights")]
         if bad:
             raise ToolError(f"the Engine does not show these disabled without rights: {bad}")
+        handed = {json.loads(f.read_text())["credential"] for f in (self.home / "handoff").glob("*.json")}
         for n in names:
-            self.token_path(n).unlink(missing_ok=True)
+            if n not in handed:     # a hand-off keeps its token until it is replaced or withdrawn: a Worker
+                self.token_path(n).unlink(missing_ok=True)  # started from it again is refused and gives up
         return names
 
     def fence(self, package: str, keep: str | None = None) -> list[str]:
         """Every credential of ``package`` but those of prefix ``keep`` disabled; their names (the
-        ones disabled before included)."""
+        ones disabled before included). The fence is the credential: a Worker still running under one
+        is refused by the Engine from the disable on, whatever it does, and gives up (worker.md §4.4)."""
         mine = [c for c in self.credential_list() if c["name"].startswith(package_prefix(package))
                 and (keep is None or not c["name"].startswith(keep))]
         self.disable([c["name"] for c in mine if c["state"] == "enabled"])
@@ -234,7 +247,9 @@ class Supervisor:
                     str(manifest["metadata"]["version"]), digest):
                 raise ToolError(f"{package}: switch {sw['id']} to {sw['to']['version']} is in progress")
             out = self.drive(package, sw["id"])
-            pol = self.configurator()["policy"]
+            st = self.configurator()
+            assert st is not None  # found above; a Configurator is never removed
+            pol = st["policy"]
             if pol["complete"] < pol["version"]:  # a withdrawn package's new version added types
                 out["policy"] = self.sync_policy()
             return out
@@ -315,6 +330,7 @@ class Supervisor:
         """Every managed provider brought to the Configurator's policy, in version order, then its
         acknowledgements committed: the withdrawal is complete only once all acknowledged."""
         st = self.configurator()
+        assert st is not None  # its callers run on a system with its Configurator
         pol = st["policy"]
         acked = []
         for name, end in sorted(self.managed_providers().items()):
@@ -366,7 +382,9 @@ class Supervisor:
             self.point("uninstall:fenced")
             out = self.call({"op": "uninstall", "package": package, "disabled": disabled})
             if "ok" not in out:  # the lock changed meanwhile: it still hosts the package, so it is served
-                now = self.configurator()["lock"].get(package)
+                conf = self.configurator()
+                assert conf is not None  # it has just answered the call
+                now = conf["lock"].get(package)
                 if now is not None and now.get("version") is not None and not now.get("switch"):
                     self.issue(package, now["version"], now.get("digest"), list(now["types"]))
                 raise ToolError(f"uninstall {package}: {out}")
@@ -517,7 +535,7 @@ class Supervisor:
                 else:
                     loose.add(t)
 
-        empty = {"lock": {}, "uninstalled": {}, "changes": []}
+        empty: dict[str, Any] = {"lock": {}, "uninstalled": {}, "changes": []}
         now = self.configurator() or empty
         point(now, [e["type"] for e in self.engine.executors()])
         then, types = empty, []
@@ -547,6 +565,7 @@ class Supervisor:
 
     def unstage(self) -> list[str]:
         """The wheels a purge set aside and did not finish with, put back (a killed run)."""
+        assert self.cfg.artifacts is not None  # purge, its only caller, has checked it
         staged = Path(self.cfg.artifacts) / ".purging"
         back = sorted(staged.glob("*.whl")) if staged.exists() else []
         for w in back:

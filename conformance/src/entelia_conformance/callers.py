@@ -30,14 +30,14 @@ class CallerDiscipline(Contract):
     def __init__(self) -> None:
         super().__init__()
         self.sent: dict[tuple, dict] = {}  # (end, κ) → the request written
-        self.by_end: dict[str, set] = {}  # end → keys written
+        self.by_end: dict[str | None, set] = {}  # end → keys written
         self.answered: set[tuple] = set()  # (end, κ) whose reply was read
-        self.released: dict[str, int] = {}
+        self.released: dict[str | None, int] = {}
 
     def step(self, c: Commit) -> None:
-        for e, m in c.reads:
+        for p, m in c.reads:
             if m["p"] == "reply":
-                self.answered.add((e, m["key"]))
+                self.answered.add((p, m["key"]))
         for e, m in c.writes:
             if m["p"] == "call":
                 k, q = m["key"], m["req"]
@@ -59,7 +59,7 @@ class CallerDiscipline(Contract):
                 self.released[e] = max(self.released.get(e, 0), b)
             elif m["p"] == "reply" and outcome(m["out"]) == "ok":
                 self.met["ok reply written"] += 1
-                if not c.call_read(e, m["key"], lambda q, m=m: q == m["req"]):
+                if not c.call_read(e, m["key"], lambda q: q == m["req"]):
                     self.fail("reply-ungrounded", c, f"reply({m['key']}, ok) through {e} answers no call it read there")
         if c.final is None or c.view is None:
             return

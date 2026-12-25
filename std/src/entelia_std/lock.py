@@ -1,7 +1,13 @@
 """The system's package lock (proposals/package-lifecycle.md §1).
 
-A lock entry is ``{version, digest, types: {type: state_version}}`` for each package. The
+A lock entry is ``{version, digest, types: {type: state_version}, states: {type: [state_version]}, …}`` for
+each package: ``types`` the locked version's, ``states`` every version its executors may still hold (each version
+locked before: an executor that has not run since keeps its state). The
 Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` change it.
+
+The rules of the package standard (digest, state versions, compatible replacement) are entelia's
+(``entelia.artifacts``, worker-package.md §9); this module adds SEL's lock and what SEL requires of a
+replacement on top (its protocol, effect classes and operations).
 
 - **Digest.** The package's own files, as ``path,sha256=…`` lines (a wheel's RECORD format), sorted
   and hashed. From a wheel, it is read from the wheel. From an installed package, every file is
@@ -9,74 +15,74 @@ Configurator holds the committed lock, and its ``upgrade`` and ``uninstall`` cha
   run.
 - **State version.** Each program's manifest entry may declare ``state: {version: N, accepts: [M,
   N]}``: the version of the states its code writes, and the range it reads. Without it, version 1
-  and accepts [1, 1].
+  and accepts [1, 1]. Each committed state says its own version too (``format``), so code that is
+  given no lock finds out from the first state it reads (``unreadable``).
 - **Compatible upgrade.** For every type of the locked package, the new manifest still has the
-  type, and its ``accepts`` contains the locked state version (existing states keep their
-  meaning). It keeps every operation, and each new input schema requires no field the old one did
+  type, and its ``accepts`` contains every state version in ``states`` (existing states keep their
+  meaning); the new entry keeps them (``successor``). It keeps every operation, and each new input schema requires no field the old one did
   not and keeps every old property with the same type (pending operations keep their meaning).
 - **Hosting.** A Worker given a lock hosts a package only if its installed version and digest are
-  the locked ones.
+  the locked ones and its code reads every state version in ``states``.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import importlib.metadata as md
-import importlib.util
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import yaml
 
-def _digest(lines: list[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+from entelia import artifacts
+from entelia.artifacts import ArtifactError as LockError  # an installed package whose files differ from its record
+from entelia.artifacts import installed_digest, state_version, successor, wheel_digest
 
-
-def wheel_digest(wheel: Path, module: str) -> str:
-    with zipfile.ZipFile(wheel) as z:
-        record = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
-        lines = [ln for ln in z.read(record).decode().splitlines() if ln.startswith(f"{module}/") and ",sha256=" in ln]
-    return _digest([ln.rsplit(",", 1)[0] for ln in lines])
+__all__ = ["LockError", "entry", "hosting_problems", "incompatible", "installed_digest", "restore_problems",
+           "state_version", "successor", "told", "unreadable", "wheel_digest"]
 
 
-class LockError(Exception):
-    """An installed package whose files differ from its record, or that is not the locked one."""
+@lru_cache(maxsize=None)
+def _reads(type_: str) -> tuple[int, int] | None:
+    """The state versions the installed code of ``type_`` reads; None: not a type whose states say
+    theirs, or its code is not here."""
+    from entelia import packages
+    try:
+        package, _ = packages.spec(type_)
+        state = getattr(packages.program(type_), "State")  # any program class: one without a State is caught below
+        if "format" not in state.field_schemas():
+            return None
+    except (packages.PackageError, AttributeError):
+        return None
+    lo, hi = state_version(next(p for p in package.manifest["programs"] if p["type"] == type_))[1]
+    return lo, hi
 
 
-def installed_digest(module: str) -> str:
-    """The digest of an installed package's files as they are on disk (each checked against its
-    RECORD entry)."""
-    spec = importlib.util.find_spec(module)
-    origin = Path(spec.origin).resolve() if spec is not None and spec.origin else None
-    dists = [d for d in md.distributions()
-             if any(str(f) == f"{module}/__init__.py" and Path(f.locate()).resolve() == origin for f in d.files or [])]
-    if len(dists) != 1:  # the distribution whose record has the module that would be imported
-        raise LockError(f"{module}: not one installed distribution for {origin} ({[d.metadata['Name'] for d in dists]})")
-    dist = dists[0]
-    lines = []
-    for f in dist.files or []:
-        if not str(f).startswith(f"{module}/") or f.hash is None or f.hash.mode != "sha256":
-            continue
-        actual = base64.urlsafe_b64encode(hashlib.sha256(Path(f.locate()).read_bytes()).digest()).rstrip(b"=").decode()
-        if actual != f.hash.value:
-            raise LockError(f"{module}: {f} differs from its record")
-        lines.append(f"{f},sha256={actual}")
-    return _digest(lines)
+def unreadable(type_: str, state: Any) -> dict | None:
+    """``{type, found, accepts}`` if the code here does not read this committed state of ``type_``: it
+    is of another version, or says none (``found``: None). ``None`` if it does, or if this is not
+    known here."""
+    reads = _reads(type_)
+    if reads is None:
+        return None
+    found = state.get("format") if isinstance(state, dict) else None
+    if type(found) is int and reads[0] <= found <= reads[1]:
+        return None
+    return {"type": type_, "found": found, "accepts": list(reads)}
 
 
-def state_version(program: dict) -> tuple[int, list[int]]:
-    st = program.get("state") if isinstance(program.get("state"), dict) else {}
-    version = st.get("version", 1)
-    accepts = st.get("accepts", [version, version])
-    return version, accepts
+def told(why: dict) -> str:
+    """``unreadable``'s answer in words."""
+    lo, hi = why["accepts"]
+    found = "of no recorded format" if why["found"] is None else f"of format {why['found']}"
+    return (f"{why['type']}: its states are {found}, this code reads {lo if lo == hi else f'{lo} to {hi}'}; "
+            "the data is unchanged (docs/operations/formats.md)")
 
 
 def entry(manifest: dict, digest: str) -> dict:
     """A package's lock entry: its version, digest, each type's state version and operations'
     input schemas (what an upgrade must keep)."""
-    return {"name": manifest["metadata"]["name"], "version": str(manifest["metadata"]["version"]), "digest": digest,
-            "types": {p["type"]: state_version(p)[0] for p in manifest.get("programs", [])},
+    return {**artifacts.entry(manifest, digest),
             "ops": {p["type"]: {op: spec.get("input_schema") or {}
                                 for op, spec in ((p.get("description") or {}).get("operations") or {}).items()}
                     for p in manifest.get("programs", [])},
@@ -144,17 +150,10 @@ def incompatible(locked: dict, new_manifest: dict) -> str | None:
     """Why ``new_manifest`` cannot replace the locked package; None if it can. Conservative: what
     cannot be shown compatible from the manifests (state versions, the SEL protocol, each type's
     declared effect class, each operation and its input schema) is refused."""
-    if new_manifest.get("metadata", {}).get("name") != locked["name"]:
-        return "another package"
+    if why := artifacts.incompatible(locked, new_manifest):  # the package standard's rule: types and state versions
+        return why
     if "interop" in locked and (new_manifest.get("interop") or {}) != locked["interop"]:
         return "its protocol (interop) changed"
-    programs = {p["type"]: p for p in new_manifest.get("programs", [])}
-    for t, v in locked["types"].items():
-        if t not in programs:
-            return f"type {t} removed"
-        lo, hi = state_version(programs[t])[1]
-        if not lo <= v <= hi:
-            return f"type {t}: state version {v} not accepted ({lo}..{hi})"
     for t, effect in (locked.get("effects") or {}).items():
         if effect != entry(new_manifest, "")["effects"].get(t):
             return f"type {t}: its effect class changed"
@@ -177,6 +176,14 @@ def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
         if want is None:
             bad.append(f"{p.name}: not in the system's lock")
             continue
+        held = want.get("states")
+        if not isinstance(held, dict):
+            bad.append(f"{p.name}: its lock entry records no state versions (an earlier lock format: lock it again)")
+            continue
+        for t, sp in ((sp["type"], sp) for sp in p.manifest.get("programs", [])):
+            (lo, hi) = state_version(sp)[1]
+            if stranded := [v for v in held.get(t, []) if not lo <= v <= hi]:
+                bad.append(told({"type": t, "found": stranded[0], "accepts": [lo, hi]}))
         if str(p.version) != want["version"]:
             bad.append(f"{p.name}: version {p.version}, locked {want['version']}")
             continue
@@ -192,15 +199,38 @@ def hosting_problems(lock: dict, packages: list[Any]) -> list[str]:
 
 def restore_problems(lock: dict, wheels: Path) -> list[str]:
     """Before Workers resume on a restored generation: every package its lock names must be
-    available as a wheel with the locked digest (``wheels``: the operator's artifacts)."""
+    available as a wheel with the locked digest (``wheels``: the operator's artifacts). A wheel is a
+    package's when the manifest it carries names that package and version: its file name is its
+    distribution's, which need not follow the package's name (``ge/graph`` may come as
+    ``graph_engineering-….whl``)."""
+    carried: dict[tuple[str, str], list[Path]] = {}
+    unreadable = []                         # not a zip, or a manifest that is no YAML mapping: reported, never raised
+    for w in sorted(wheels.glob("*.whl")):
+        try:
+            manifest = artifacts.wheel_manifest(w)
+        except LockError:
+            continue                        # not a Worker Package: the SDK, the library
+        except (zipfile.BadZipFile, yaml.YAMLError, OSError) as e:
+            unreadable.append(f"{w.name}: {type(e).__name__}")
+            continue
+        meta = manifest.get("metadata") if isinstance(manifest, dict) else None
+        if not isinstance(meta, dict):
+            unreadable.append(f"{w.name}: a manifest without metadata")
+            continue
+        carried.setdefault((str(meta.get("name")), str(meta.get("version"))), []).append(w)
     bad = []
     for name, want in sorted(lock.items()):
-        dist = name.split("/", 1)[1] if name.startswith("entelia/") else name.replace("/", "-")
-        dist = f"entelia-{dist}" if name.startswith("entelia/") else dist
-        module = dist.replace("-", "_")
-        found = [w for w in sorted(wheels.glob(f"{module}-{want['version']}-*.whl"))]
+        found = carried.get((name, str(want["version"])), [])
         if not found:
-            bad.append(f"{name} {want['version']}: no wheel")
-        elif want.get("digest") and all(wheel_digest(w, module) != want["digest"] for w in found):
-            bad.append(f"{name} {want['version']}: no wheel with the locked digest")
+            bad.append(f"{name} {want['version']}: no wheel" + (f" (unreadable: {'; '.join(unreadable)})" if unreadable else ""))
+            continue
+        digests, broken = [], []
+        for w in found:
+            try:
+                digests.append(wheel_digest(w))
+            except (LockError, zipfile.BadZipFile, OSError) as e:   # a file differs from the wheel's RECORD, or none is there
+                broken.append(str(e))
+        if want.get("digest") and want["digest"] not in digests:
+            bad.append(f"{name} {want['version']}: no wheel with the locked digest"
+                       + (f" ({'; '.join(broken)})" if broken else ""))
     return bad

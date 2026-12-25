@@ -84,7 +84,7 @@ def test_pools_run_their_own_types_and_recover_after_replacement(deployment):
     time.sleep(4)  # two leases: the Sandbox is offerable, but no Worker left hosts its type
 
     def sandbox_runs() -> list[dict]:
-        return [e for _, t, x, _ in d.states() if t == "std.sandbox" for e in x["record"] if e["req"]["op"] == "run"]
+        return [e for _, t, x, _ in d.states() if t == "std.sandbox" for e in x["record"] if e["job"]["req"]["op"] == "run"]
     assert [e["st"] for e in sandbox_runs()] == ["intent"], sandbox_runs()
     assert d.request(ALICE, sid, "t1")["status"] == "dispatched"
 

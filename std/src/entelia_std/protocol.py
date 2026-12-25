@@ -3,7 +3,8 @@
 Every message is one deterministic-CBOR map with a text field ``"p"``. Requests travel in the
 envelope ``call(κ, q)``; the answer ``reply(κ, q, out)`` carries the request it answers, so Core's
 ``ans`` (C3.4) is a function of the reply alone and SEL3's keyed association holds per key.
-``out`` is ``{"ok": r}``, ``{"refused": why}`` or ``{"uncertain": None}``: only ``ok`` is grounded.
+``out`` is ``{"ok": r}``, ``{"refused": why}`` or ``{"uncertain": None | {"call_id"}}``: only ``ok`` is
+grounded.
 """
 
 from __future__ import annotations
@@ -97,6 +98,26 @@ class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     question: str
     responders: Any = None  # mayRespond: the users the asker accepts an answer from; None: anybody
     observers: Any = None  # mayObserve: the users who may see the question and its resolution; None: as responders
+    kind: str = "question"  # what is asked (``is_about``): set by the code that asks, never by a model
+    about: Any = None  # the fields of that kind, to show as they are; the question says the same in words
+    conversation: Any = None  # the conversation the asker works for
+
+
+def is_about(kind: Any, about: Any) -> bool:
+    """``about`` has the fields of ``kind``: ``question`` none; ``approve`` ``{tool, input, cut?}``;
+    ``plan`` ``{plan: [{tool, reason}]}``; ``authorize`` ``{service, url}``, a web address."""
+    if kind == "question":
+        return about is None
+    if not isinstance(about, dict):
+        return False
+    text = lambda d, *fs: all(isinstance(d.get(f), str) for f in fs)  # noqa: E731
+    if kind == "approve":
+        return text(about, "tool") and set(about) in ({"tool", "input"}, {"tool", "input", "cut"})
+    if kind == "plan":
+        return set(about) == {"plan"} and isinstance(about["plan"], list) and bool(about["plan"]) \
+            and all(isinstance(x, dict) and set(x) == {"tool", "reason"} and text(x, "tool", "reason") for x in about["plan"])
+    return kind == "authorize" and set(about) == {"service", "url"} and text(about, "service", "url") \
+        and about["url"].startswith(("https://", "http://"))
 
 
 class Respond(StdMessage, tag="respond"):  # SEL10 ``response μ = (ι, u, r)``: the answer, through ι
@@ -157,7 +178,11 @@ def is_call(m: Call) -> bool:
 
 
 def is_reply(m: Reply) -> bool:
-    return is_key(m.key) and len(m.out) == 1 and next(iter(m.out)) in ("ok", "refused", "uncertain")
+    return is_key(m.key) and is_answer(m.out)
+
+
+def is_answer(out: Any) -> bool:
+    return isinstance(out, dict) and len(out) == 1 and next(iter(out)) in ("ok", "refused", "uncertain")
 
 
 def ok(result: Any = None) -> dict:
@@ -169,6 +194,20 @@ def refused(why: str) -> dict:
 
 
 UNCERTAIN = {"uncertain": None}
+
+
+def uncertain(call_id: str | None) -> dict:
+    """``uncertain``, naming the external call whose effect is not known (external-effects.md X1, X4)."""
+    return {"uncertain": {"call_id": call_id}} if call_id else UNCERTAIN
+
+
+EFFECT_OPS = ("check_effect", "record_resolution")  # what the holder of an uncertain call asks its Tool (X4)
+
+
+def uncertain_call(out: dict) -> str | None:
+    """The ``call_id`` an ``uncertain`` answer names."""
+    v = out.get("uncertain")
+    return v["call_id"] if isinstance(v, dict) and isinstance(v.get("call_id"), str) else None
 
 
 def outcome(out: dict) -> str:
@@ -184,6 +223,11 @@ def ok_end(out: dict) -> Any:
 # ---- RegistryRef (C6.0) ------------------------------------------------------------------------
 
 SELF = {"self": True}
+ENV_SCHEMA = {"anyOf": [{"type": "null"}, {"enum": [SELF]},
+                        {"type": "object", "properties": {"endpoint": {"type": "endpoint"}},
+                         "required": ["endpoint"], "additionalProperties": False},
+                        {"type": "object", "properties": {"pending": {"type": "endpoint"}},
+                         "required": ["pending"], "additionalProperties": False}]}
 
 
 def endpoint_env(e: Ref) -> dict:
@@ -211,7 +255,7 @@ def env_ref(e: Any) -> Ref | None:
 def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
     """``(type, state)`` of executor data as the External API returns it (``[{msg, count}]``), the
     state complete: fields encoded only when they differ from their defaults (``omit_defaults``,
-    production.md A4) are filled in with their defaults when the type's code is known here."""
+    production.md A4) are filled in with their defaults when the type's code is known here and reads its format."""
     from entelia import codec, packages
     from entelia.wire import Payload
 
@@ -223,9 +267,11 @@ def state_of(data_json: list[dict]) -> tuple[str, Any] | None:
         cls = packages.program(type_)
     except Exception:  # noqa: BLE001 — a type whose code is not installed here: as it is
         return got
-    state = getattr(cls, "State", None)
-    omitted = state._omitted() if state is not None and hasattr(state, "_omitted") else {}
-    if not omitted:
+    state = getattr(cls, "State", None)  # any program class: it may have no State
+    if state is None or not hasattr(state, "_omitted"):
         return got
-    codecs = state._field_codecs()
+    omitted = state._omitted()
+    codecs = state._field_codecs() if omitted else {}
+    if not omitted or "format" in codecs and value.get("format") != state().format:
+        return got  # nothing left out; or of another format, whose defaults this code does not know
     return type_, {**{n: codecs[n].encode(d) for n, d in omitted.items()}, **value}

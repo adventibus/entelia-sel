@@ -8,13 +8,19 @@ journal (security.md §2). Configuration: ``claude_effort``
 
 from __future__ import annotations
 
-import json
 from typing import Any
+
+from entelia.errors import Transient
+from entelia_std import decimals
 
 from .protocol import result
 
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
 
 class ClaudeBackend:
+    effect = "read"  # the Messages API, with no tools but the caller's own: a request only answers; it is charged each time
+
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any] | None = None, client: Any = None) -> None:
         self.effort = cfg.get("claude_effort", "medium")
         self.conn = conn or {}
@@ -27,7 +33,7 @@ class ClaudeBackend:
                 from .targets import Unresolvable
                 raise Unresolvable("an anthropic target needs a service with a secret, or one configured ambient")
             given = {k: v for k, v in (("api_key", self.conn.get("secret")), ("base_url", self.conn.get("endpoint"))) if v}
-            self._client = anthropic.Anthropic(**given)
+            self._client = anthropic.Anthropic(max_retries=0, **given)   # the Tool decides what is sent again, and has it in its ledger
         return self._client
 
     @staticmethod
@@ -45,7 +51,7 @@ class ClaudeBackend:
             else:
                 block = {"type": "tool_result", "tool_use_id": m["id"],
                          "content": m["content"] if isinstance(m["content"], str)
-                         else json.dumps(m["content"], sort_keys=True)}
+                         else decimals.dumps(m["content"], sort_keys=True)}
                 if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
                     out[-1]["content"].append(block)
                 else:
@@ -61,29 +67,34 @@ class ClaudeBackend:
         from entelia_std import runtime
 
         from .targets import BackendError
+        if "temperature" in (request.get("options") or {}):
+            raise BackendError("a temperature with adaptive thinking: the API takes none")
         try:
             response = self._create(client, model, request, tools)
         except anthropic.APIConnectionError as e:  # timeouts included: tried again (finding #6)
-            raise runtime.Transient(type(e).__name__) from None
+            raise Transient(type(e).__name__) from None
         except anthropic.APIStatusError as e:
             if e.status_code in runtime.TRANSIENT_STATUS:
-                raise runtime.Transient(f"HTTP {e.status_code}") from None
+                raise Transient(f"HTTP {e.status_code}") from None
             raise BackendError(f"HTTP {e.status_code}") from None
-        text = "".join(b.text for b in response.content if b.type == "text")
-        calls = [{"id": b.id, "name": b.name, "input": b.input if isinstance(b.input, dict) else {}}
-                 for b in response.content if b.type == "tool_use"]
-        stop = {"refusal": "refusal", "max_tokens": "max_tokens"}.get(response.stop_reason)
+        try:
+            answer = decimals.loads(response)
+            blocks = answer["content"]
+            text = "".join(b["text"] for b in blocks if b["type"] == "text")
+            calls = [{"id": b["id"], "name": b["name"], "input": b["input"] if decimals.is_object(b.get("input")) else {}}
+                     for b in blocks if b["type"] == "tool_use"]
+        except (KeyError, TypeError, ValueError) as e:
+            raise BackendError(f"the response is not an inference result: {e}") from None
+        stop = {"refusal": "refusal", "max_tokens": "max_tokens"}.get(answer.get("stop_reason"))
         return result(text, calls, stop)
 
     def _create(self, client: Any, model: str, request: dict, tools: list) -> Any:
-        return client.beta.messages.create(
-            model=model,
-            max_tokens=(request.get("options") or {}).get("maxTokens", 16000),
-            thinking={"type": "adaptive"},
-            output_config={"effort": self.effort},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            **({"system": request["system"]} if request.get("system") else {}),
-            **({"tools": tools} if tools else {}),
-            messages=self.messages(request),
-        )
+        """The response's text. The body goes as our own JSON text, and the answer is read from its text:
+        the SDK's Python floats would round a number."""
+        options = request.get("options") or {}
+        body = {"model": model, "max_tokens": options.get("maxTokens", 16000), "thinking": {"type": "adaptive"},
+                "output_config": {"effort": self.effort}, "fallbacks": "default",
+                **({"system": request["system"]} if request.get("system") else {}),
+                **({"tools": tools} if tools else {}), "messages": self.messages(request)}
+        return client.post("/v1/messages", content=decimals.dumps(body).encode(), cast_to=str, options={
+            "headers": {"Content-Type": "application/json", "anthropic-beta": FALLBACK_BETA}})

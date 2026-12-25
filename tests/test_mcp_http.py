@@ -15,10 +15,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from entelia.wire import Endpoint, Init
 from entelia_mcp import Mcp, McpState, connect
 from entelia_mcp.backend import Uncertain, Unresolvable
 from entelia_mcp.http import HttpClient
 from entelia_std import protocol as P
+from entelia_std.keyed import Job
 from entelia_std import runtime
 
 HERE = Path(__file__).resolve().parent
@@ -95,7 +97,7 @@ def test_the_program_answers_over_http(server, monkeypatch):
     runtime.configure(cfg(url, secrets))
     try:
         s, mcp = McpState(server="tools"), Mcp()
-        job = lambda req: {"via": {"chan": {"init": 0}, "sign": "+"}, "key": 1, "req": req}  # noqa: E731
+        job = lambda req: Job(Endpoint(Init(0), "+"), 1, req)  # noqa: E731
         assert [t["name"] for t in mcp.invoke(s, job({"op": "list"}))["ok"]["tools"]] == ["word_stats"]
         ok = mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {"text": "x y"}, "cred": "cred-ok"}))
         assert ok == P.ok({"content": ["words: 2"]})
@@ -120,6 +122,53 @@ def test_a_call_whose_response_is_lost_is_uncertain(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_a_call_that_waited_for_a_session_closed_meanwhile_goes_in_a_new_one(server):
+    """The first call's response is lost: its session is closed. The second was waiting for it, so nothing of
+    it was sent: it is made, not ``uncertain``."""
+    import threading
+    import entelia_mcp.http as H
+    url, secrets = server
+    token = json.loads(secrets.read_text())["mcp"]
+    client, _ = connect("tools", cfg(url, secrets))
+    client.session("tools", [_call("k1")], token)
+    [s] = [s for (u, _), s in H._POOL.items() if u == url]
+    got, entered, go_on = [], threading.Event(), threading.Event()
+
+    def lost(req):
+        entered.set()
+        go_on.wait(10)
+        raise Uncertain("lost")
+    s.request = lost
+
+    def first():
+        with pytest.raises(Uncertain):
+            client.session("tools", [_call("k2")], token)
+    a = threading.Thread(target=first)
+    b = threading.Thread(target=lambda: got.extend(client.session("tools", [_call("k3")], token)))
+    a.start()
+    assert entered.wait(10)
+    b.start()
+    time.sleep(0.3)  # waiting for the same session
+    go_on.set()
+    a.join(10)
+    b.join(10)
+    assert got and got[0]["result"]["content"][0]["text"] == "words: 2"
+
+
+@pytest.mark.parametrize("failure, why", [("store", "store_unavailable"), ("oauth", "bad_credential")])
+def test_a_credential_that_cannot_be_had_is_refused_before_anything_is_sent(monkeypatch, failure, why):
+    from entelia_std import credentials, oauth
+    def resolve(*a):
+        raise credentials.StoreUnavailable("down") if failure == "store" else oauth.OAuthError("no client secret here")
+    monkeypatch.setattr(credentials, "resolve", resolve)
+    runtime.configure({"mcp_servers": {"tools": {"transport": "http", "url": f"http://127.0.0.1:{free_port()}/mcp"}}})
+    try:
+        job = Job(Endpoint(Init(0), "+"), 1, {"op": "invoke", "operation": "x", "input": {}, "cred": "c"})
+        assert Mcp().invoke(McpState(server="tools"), job) == P.refused(why)
+    finally:
+        runtime.configure({})
 
 
 def test_an_unreachable_server_is_an_error_answer_nothing_sent(tmp_path):

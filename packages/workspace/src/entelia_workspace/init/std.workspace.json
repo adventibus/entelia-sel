@@ -8,7 +8,24 @@
   },
   "scopes": {
    "items": {
-    "type": "array"
+    "additionalProperties": false,
+    "properties": {
+     "end": {
+      "type": "endpoint"
+     },
+     "mode": {
+      "type": "string"
+     },
+     "prefix": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "end",
+     "prefix",
+     "mode"
+    ],
+    "type": "object"
    },
    "type": "array"
   }
@@ -16,7 +33,7 @@
  "public": {},
  "state": {
   "driver": "filesystem",
-  "env": null,
+  "format": 4,
   "resource": "",
   "scopes": []
  },

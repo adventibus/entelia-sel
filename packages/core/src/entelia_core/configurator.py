@@ -37,6 +37,11 @@ as ``blocked``. A sent step that is never answered keeps the run open: ``status`
 
 ``status`` (read) answers the run's phase and every step's status.
 
+**The system's namespace** (proposals/external-effects.md X1): ``run`` carries ``namespace``, a random
+id made at bootstrap. It is committed here once and never changed; every Worker's configuration
+names it (``system_namespace``), and it is part of the identity of every external call.
+``namespace`` (read) answers it.
+
 **The package lock** (proposals/package-lifecycle.md §1, package-switch.md C2–C5;
 ``entelia_std.lock``). ``run`` may carry ``lock``: one entry per package, ``{name, version, digest,
 types, ops}``. It is committed with the run. ``lock`` (read) answers it with its ``generation`` (a
@@ -54,7 +59,9 @@ artifacts a restore to that point needs), refusals included.
   to, phase}``. ``prepare {package, manifest, digest, generation}`` starts it, only at the
   ``generation`` the supervisor read and with no switch of the package in progress, and only if the
   new manifest is compatible (``lock.incompatible``, against the locked entry or, for a package
-  installed again, its last entry). ``advance {package, id, phase, evidence?}`` moves it ``prepared
+  installed again, its last entry: every state version its executors may hold, the entry's ``states``) and
+  brings no type of another package, locked or uninstalled (their executors stay). The new entry keeps
+  those ``states`` (``lock.successor``). ``advance {package, id, phase, evidence?}`` moves it ``prepared
   → fencing`` (the entry becomes ``to``), ``fencing → activating`` (``evidence``: the ``from``
   credentials the Engine shows disabled) and ``activating → active`` (the switch ends). Advancing
   to the phase already reached answers it again (the supervisor is idempotent per phase).
@@ -67,38 +74,52 @@ artifacts a restore to that point needs), refusals included.
   to ``uninstalled`` (the ``unhostable`` report and a later install read it). Nothing is deleted
   and no executor is ended.
 
-**Construction** (construction-review.md R3; sdk.md §7.5): the control is ``phase``, with the
-graph ``idle → running → done`` and ``running → failing → failed``. Each step is a keyed machine
-over ``st``, with the edges ``waiting → sent → done | failed``, ``waiting → done`` (an environment
-delivery) and ``waiting → failed`` (blocked). The handlers observe: a ``run`` admitted in ``idle``
-starts the run in that same step (the reservation: a second ``run`` sees ``running`` and is
-refused); a step's reply is read only as the answer to its own call. The transitions act: send a
-step, block, finish. Answers decided by handlers go out through ``Server`` (``Answers``); replies through
-``Caller``; malformed messages are counted by ``Invalid``.
+**Control.** ``idle → running → done``, or ``running → failing → failed``. A step goes ``waiting → sent → done |
+failed``, ``waiting → done`` (a delivery) or ``waiting → failed`` (blocked), never back; it is ``sent`` exactly
+while its call is outstanding (``check``). ``run`` enters ``running`` in the commit that reads it, so a second
+one finds it taken.
 """
 
 from __future__ import annotations
 
+import enum
 import json
 from typing import Any
 
-from entelia import ABSENT, OWN, Endpoint, Keyed, handle, invariant, transition
+from entelia.raw import Endpoint
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, state
 from entelia_std import protocol as P
-from entelia_std.base import Standard, StdState
-from entelia_std.fragments import Answers, Caller, Invalid, Server
+from entelia_std.keyed import Job, Service, ServiceState
 
-class ConfiguratorState(StdState):
-    phase: str = "idle"  # idle, running, failing (draining sent steps), done, failed
+
+class Phase(enum.Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    FAILING = "failing"                     # a step failed: no other is sent, and the sent ones are awaited
+    DONE = "done"
+    FAILED = "failed"
+
+
+class Step(State):
+    st: str = "waiting"                     # then sent, then done or failed; a step may be done or failed unsent
+    out: dict | None = None
+
+
+class ConfiguratorState(ServiceState):
+    omit_defaults = (*ServiceState.omit_defaults, "namespace")
+    format: int = 4
+    phase: Phase = Phase.IDLE
     plan: list = []
-    steps: dict = {}  # id → {"st": waiting | sent | done | failed, "out": answer}
-    ends: dict[str, Endpoint] = {}  # by name: "root", and the ends answers gave, by step id
-    run: dict | None = None  # the run call, until it is answered
-    failed: str | None = None  # the id of the step that failed the run
-    lock: dict = {}  # package → its lock entry (entelia_std.lock), with ``switch`` while one is in progress
-    changes: list = []  # {op, package, out, entry?}: every change of the lock asked, in order
-    generation: int = 0  # increased by every change of the lock, the policy or a switch
+    steps: dict[str, Step] = {}
+    ends: dict[str, Endpoint] = {}          # by name: "root", and the ends answers gave, by step id
+    run: Job | None = None                  # until it is answered
+    failed: str | None = None               # the id of the step that failed the run
+    lock: dict = {}                         # package -> its lock entry (entelia_std.lock), with ``switch`` while one is in progress
+    changes: list = []                      # {op, package, out, entry?}: every change of the lock asked, in order
+    generation: int = 0                     # raised by every change of the lock, the policy or a switch
     policy: dict = {"version": 0, "withdrawn": [], "log": [], "complete": 0, "acked": []}
-    uninstalled: dict = {}  # package → its last entry
+    uninstalled: dict = {}                  # package -> its last entry
+    namespace: str = ""                     # the system's, made at its bootstrap, fixed (external-effects.md X1)
 
 
 def plan_error(plan: Any) -> bool:
@@ -119,55 +140,22 @@ def plan_error(plan: Any) -> bool:
     return not all(a in ids for st in plan for a in st.get("after", []))
 
 
-def ready(g: Any) -> dict | None:
-    """The first waiting step whose predecessors are done and whose ends are owned."""
-    s = g.state
-    for st in s.plan:
-        if s.steps[st["id"]]["st"] != "waiting" or any(s.steps[a]["st"] != "done" for a in st.get("after", [])):
-            continue
-        names = [st["to"], st["registry"]] if st.get("deliver") else [st["to"], *([st["give"]] if st.get("give") else [])]
-        if all(n in s.ends and g.owns(s.ends[n]) for n in names):
-            return st
-    return None
-
-
-def all_done(g: Any) -> bool:
-    return bool(g.state.steps) and all(v["st"] == "done" for v in g.state.steps.values())
-
-
-def drained(g: Any) -> bool:
-    """No sent step left unanswered."""
-    return all(v["st"] != "sent" for v in g.state.steps.values())
-
-
-def blocked(g: Any) -> bool:
-    """Nothing sent and unanswered, nothing ready, and some step still waiting."""
-    sts = [v["st"] for v in g.state.steps.values()]
-    return "sent" not in sts and "waiting" in sts and ready(g) is None
-
-
-def run_refusal(c: Any, req: dict) -> str | None:
-    """Why ``run`` cannot start now, or ``None``."""
-    if c.state.phase != "idle" or c.state.run is not None:
-        return "already_run"
-    if plan_error(req.get("plan")):
-        return "bad_plan"
-    root = P.ep(req.get("ep"))
-    return None if root is not None and c.owns(root) else "no_admin_end"
-
-
-def is_op(op: str) -> Any:
-    return lambda c, m: P.is_call(m) and m.req["op"] == op
-
-
 LOCK_OPS = ("upgrade", "uninstall", "withdraw", "allow", "acknowledged", "prepare", "advance", "abandon")
-OPS = {"run", "status", "lock", *LOCK_OPS}
+OPS = {"run", "status", "lock", "namespace", *LOCK_OPS}
 PHASES = ("prepared", "fencing", "activating", "active")
 
 
-def _compatible(locked: dict | None, req: dict) -> tuple[dict | None, dict | None]:
+def _others_types(s: ConfiguratorState, name: str) -> set[str]:
+    """The types of every other package the system has recorded, locked (and switching to) or uninstalled: their
+    executors stay, so none of these may become another package's (one type, one implementation)."""
+    entries = [e for n, e in s.lock.items() if n != name] + [e for n, e in s.uninstalled.items() if n != name]
+    entries += [e["switch"]["to"] for e in entries if isinstance(e.get("switch"), dict) and e["switch"].get("to")]
+    return {t for e in entries for t in e.get("types") or {}}
+
+
+def _compatible(s: ConfiguratorState, locked: dict | None, req: dict) -> tuple[dict | None, dict | None]:
     """``(refusal, new entry)`` for ``req``'s manifest and digest over ``locked`` (None: nothing to
-    keep compatible with)."""
+    keep compatible with). The new entry keeps every state version ``locked``'s executors may hold."""
     from entelia_std import lock as L
     manifest, digest = req.get("manifest"), req.get("digest")
     if not isinstance(manifest, dict) or not isinstance(digest, str):
@@ -179,9 +167,11 @@ def _compatible(locked: dict | None, req: dict) -> tuple[dict | None, dict | Non
         return P.refused("bad_manifest"), None
     if new["name"] != req.get("package"):
         return P.refused("incompatible: another package"), None
+    if clash := sorted(set(new["types"]) & _others_types(s, new["name"])):
+        return P.refused(f"incompatible: types of another package: {clash}"), None
     if why is not None:
         return P.refused(f"incompatible: {why}"), None
-    return None, new
+    return None, new if locked is None else L.successor(locked, new)
 
 
 def _policy(s: ConfiguratorState, op: str, types: list[str]) -> int:
@@ -228,6 +218,7 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
         return _prepare(s, req, name, locked)
     if locked is None:
         return P.refused("not_locked")
+    assert isinstance(name, str)  # locked is only found under a text name
     sw = locked.get("switch")
     if op in ("withdraw", "allow"):  # provisioning only; nothing is ended or removed
         if bool(locked.get("withdrawn")) == (op == "withdraw"):  # already so: no new version
@@ -255,9 +246,10 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
     # upgrade: no fencing (a deployment without per-version credentials)
     if sw is not None:
         return P.refused("switch_in_progress")
-    why, new = _compatible(locked, req)
+    why, new = _compatible(s, locked, req)
     if why is not None:
         return why
+    assert new is not None  # _compatible gives one of the two
     new = _keep_withdrawn(s, locked, new)
     s.lock = {**s.lock, name: new}
     return P.ok({"upgraded": name, "version": new["version"]})
@@ -270,7 +262,7 @@ def _prepare(s: ConfiguratorState, req: dict, name: Any, locked: dict | None) ->
         return P.refused("stale_generation")  # another change since the supervisor read the lock
     if locked is not None and locked.get("switch") is not None:
         return P.refused("switch_in_progress")
-    why, new = _compatible(locked if locked is not None else s.uninstalled.get(name), req)
+    why, new = _compatible(s, locked if locked is not None else s.uninstalled.get(name), req)
     if why is not None:
         return why
     sw = {"id": s.generation + 1, "phase": "prepared", "to": new,
@@ -314,148 +306,154 @@ def _advance(s: ConfiguratorState, req: dict, name: str, locked: dict) -> dict:
     return P.ok({"switch": entry.get("switch") or {**sw, "phase": "active"}})
 
 
-STEP_EDGES = {"steps": [("waiting", "sent"), ("waiting", "done")]}
+MOVES = {"waiting": {"sent", "done", "failed"}, "sent": {"done", "failed"}}
 
 
-class Configurator(Standard):
+class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorState]):
     type = "std.configurator"
-    State = ConfiguratorState
-    uses_env = False
-    INIT = ()  # one initial state: idle, no plan
+    control_field = "phase"
+    OPS = frozenset(OPS)
 
-    control = "phase"
-    keyed = (Keyed("steps", status="st"),)
-    fragments = (Server(OPS), OWN, Caller, Invalid)
+    def check(self, before, after):
+        """A step is ``sent`` exactly while its call is outstanding, and only moves forward."""
+        return super().check(before, after) and {c.about for c in after.calls.values()} == {i for i, v in after.steps.items() if v.st == "sent"} \
+            and (before is None or not before.steps or before.steps.keys() == after.steps.keys() and all(
+                v.st == before.steps[i].st or v.st in MOVES.get(before.steps[i].st, ()) for i, v in after.steps.items()))
 
-    @invariant
-    def sent_steps_are_outstanding(self, s: ConfiguratorState) -> bool:
-        """A step is ``sent`` exactly while its call is outstanding."""
-        return {k["step"] for k in s.calls if k.get("purpose") == "step"} == \
-            {i for i, v in s.steps.items() if v["st"] == "sent"}
+    def needs(self, s):
+        return super().needs(s) | set(s.ends.values()) | ({s.run.via} if s.run else set())
 
-    # ---- observations -----------------------------------------------------------------------
+    # ---- what arrives -------------------------------------------------------------------------
+    def asked(self, ctx: HandlerContext[ConfiguratorState], job):
+        s, op = ctx.state, job.req["op"]
+        if op == "run":
+            return self.start(ctx, job)
+        if op == "lock":
+            out = P.ok({"lock": s.lock, "generation": s.generation, "policy": s.policy, "uninstalled": s.uninstalled})
+        elif op == "namespace":
+            out = P.ok({"namespace": s.namespace})
+        elif op == "status":
+            out = P.ok({"phase": s.phase.value, "steps": {i: v.to_value() for i, v in s.steps.items()}, "failed": s.failed})
+        else:
+            out = self.change_lock(s, job.req)
+        self.answer_later(ctx, job, out)
 
-    @handle(P.Call, source="idle", target="running", moves={"steps": [(ABSENT, "waiting")]},
-            when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is None)
-    def start(self, c: Any, m: P.Call) -> None:
-        """Admits ``run`` and reserves the run in the same step."""
-        s = c.state
-        s.ends = {"root": P.ep(m.req["ep"])}
-        s.plan = m.req["plan"]
-        s.steps = {st["id"]: {"st": "waiting", "out": None} for st in s.plan}
-        s.run = {"via": P.ref(c.via), "key": m.key, "req": m.req}
-        s.lock = m.req.get("lock") if isinstance(m.req.get("lock"), dict) else {}
+    def start(self, ctx: HandlerContext[ConfiguratorState], job):
+        s, req = ctx.state, job.req
+        root = P.ep(req.get("ep"))
+        why = "already_run" if s.phase != Phase.IDLE else "bad_plan" if plan_error(req.get("plan")) \
+            else None if ctx.owns(root) else "no_admin_end"
+        if why is not None:
+            return self.answer_later(ctx, job, P.refused(why))
+        assert root is not None  # owned, or why is set
+        s.run, s.plan, s.ends = job, req["plan"], {"root": root}
+        s.steps = {st["id"]: Step() for st in s.plan}
+        s.lock = req["lock"] if isinstance(req.get("lock"), dict) else {}
+        s.namespace = s.namespace or (req["namespace"] if isinstance(req.get("namespace"), str) else "")
         s.changes = [{"op": "run", "package": n, "out": P.ok(), "entry": [{"version": e.get("version"), "digest": e.get("digest")}]}
-                     for n, e in sorted(s.lock.items()) if isinstance(e, dict)]  # the run's lock, for retention (C4)
+                     for n, e in sorted(s.lock.items()) if isinstance(e, dict)]     # the run's lock, for retention (C4)
+        ctx.enter(Phase.RUNNING)
 
-    @handle(P.Call, when=lambda c, m: is_op("run")(c, m) and run_refusal(c, m.req) is not None)
-    def refuse_run(self, c: Any, m: P.Call) -> None:
-        Answers.queue(c, P.ref(c.via), m.key, m.req, P.refused(run_refusal(c, m.req)))
-
-    @handle(P.Call, when=is_op("lock"))
-    def read_lock(self, c: Any, m: P.Call) -> None:
-        s = c.state
-        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"lock": s.lock, "generation": s.generation, "policy": s.policy,
-                                                           "uninstalled": s.uninstalled}))
-
-    @handle(P.Call, when=lambda c, m: any(is_op(o)(c, m) for o in LOCK_OPS))
-    def change_lock(self, c: Any, m: P.Call) -> None:
-        """A change of the lock, the policy or a switch, decided and committed in this step."""
-        s = c.state
+    def change_lock(self, s, req) -> dict:
+        """A change of the lock, the policy or a switch, decided and made where it is read; every one asked is recorded."""
         before = (s.lock, s.policy)
-        out = lock_change(s, m.req)
-        name = m.req.get("package")
-        change = {"op": m.req["op"], "package": name, "out": out}
+        out = lock_change(s, req)
+        name = req.get("package")
+        change = {"op": req["op"], "package": name, "out": out}
         if P.outcome(out) == "ok" and (s.lock, s.policy) != before:
             s.generation += 1
             entry = s.lock.get(name) if isinstance(name, str) else None
-            if entry is not None:  # what a restore to this point hosts or switches to (retention, C4)
-                change["entry"] = [{k: entry[k] for k in ("version", "digest")},
-                                   *([{k: entry["switch"]["to"][k] for k in ("version", "digest")}]
-                                     if entry.get("switch") else [])]
+            if entry is not None:           # what a restore to this point hosts or switches to (retention, C4)
+                hosted = [entry, *([entry["switch"]["to"]] if entry.get("switch") else [])]
+                change["entry"] = [{k: e[k] for k in ("version", "digest")} for e in hosted]
         s.changes = [*s.changes, change]
-        Answers.queue(c, P.ref(c.via), m.key, m.req, out)
+        return out
 
-    @handle(P.Call, when=is_op("status"))
-    def status(self, c: Any, m: P.Call) -> None:
-        s = c.state
-        Answers.queue(c, P.ref(c.via), m.key, m.req, P.ok({"phase": s.phase, "steps": s.steps, "failed": s.failed}))
+    def answered(self, ctx: HandlerContext[ConfiguratorState], key, call, out):
+        s, id_ = ctx.state, call.about
+        ok = P.outcome(out) == "ok"
+        s.steps[id_] = Step("done" if ok else "failed", out)
+        end = P.ep(P.ok_end(out))
+        if ok and end is not None and ctx.owns(end):
+            s.ends[id_] = end
+            if next(st for st in s.plan if st["id"] == id_).get("pair") and ctx.owns(end.dual):
+                s.ends[f"{id_}:peer"] = end.dual    # a channel to itself: both ends kept (C3)
+        if not ok and s.failed is None:
+            s.failed = id_
+            ctx.enter(Phase.FAILING)
 
-    @handle(P.Reply, moves={"steps": [("sent", "done")]},
-            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) == "ok"))
-    def step_done(self, c: Any, m: P.Reply) -> None:
-        s, sid = c.state, Caller.take(c, m)["step"]
-        s.steps[sid] = {"st": "done", "out": m.out}
-        end = P.ep(P.ok_end(m.out))
-        if end is not None and c.owns(end):
-            s.ends[sid] = end
-            step = next(st for st in s.plan if st["id"] == sid)
-            if step.get("pair") and c.owns(end.dual):  # a channel to itself: both ends kept (C3)
-                s.ends[f"{sid}:peer"] = end.dual
+    # ---- what it does -------------------------------------------------------------------------
+    @state(Phase.IDLE)
+    def idle(self, ctx: TransitionContext[ConfiguratorState]):
+        self.tend(ctx)
 
-    @handle(P.Reply, source="running", target="failing", moves={"steps": [("sent", "failed")]},
-            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) != "ok"))
-    def step_failed(self, c: Any, m: P.Reply) -> None:
-        """The first failure: no further step is sent."""
-        s, sid = c.state, Caller.take(c, m)["step"]
-        s.steps[sid] = {"st": "failed", "out": m.out}
-        s.failed = sid
-
-    @handle(P.Reply, source="failing", moves={"steps": [("sent", "failed")]},
-            when=Caller.replies("step", lambda c, call, m: P.outcome(m.out) != "ok"))
-    def another_failed(self, c: Any, m: P.Reply) -> None:
-        sid = Caller.take(c, m)["step"]
-        c.state.steps[sid] = {"st": "failed", "out": m.out}
-
-    # ---- operations -------------------------------------------------------------------------
-
-    @transition(source="running", moves=STEP_EDGES, when=lambda g: ready(g) is not None)
-    def send_step(self, tx: Any) -> None:
-        s = tx.state
-        st = ready(tx)
-        to = s.ends[st["to"]]
-        if st.get("deliver"):
-            d = tx.dup(s.ends[st["registry"]])
-            tx.xfer(d, to)
-            tx.send(to, P.Env(P.ref(d)))
-            s.steps[st["id"]] = {"st": "done", "out": P.ok({"d": P.ref(d)})}
+    @state(Phase.RUNNING)
+    def running(self, ctx: TransitionContext[ConfiguratorState]):
+        s = ctx.state
+        while (step := self.ready(ctx)) is not None:    # one a commit
+            self.take(ctx, step)
+            ctx.commit()
+        self.tend(ctx)
+        left = [i for i, v in s.steps.items() if v.st == "waiting"]
+        if any(v.st == "sent" for v in s.steps.values()):
             return
-        req = st["req"]
-        if st.get("give"):
-            give = s.ends.pop(st["give"])
-            req = {**req, "ep": P.ref(give)}
-            tx.xfer(give, to)
-        s.steps[st["id"]] = {"st": "sent", "out": None}
-        Caller.send(tx, to, req, "step", step=st["id"])
+        if left:                            # nothing is under way, and nothing can go on
+            s.failed, s.steps[left[0]] = left[0], Step("failed", P.refused("blocked"))
+            return ctx.enter(Phase.FAILING)
+        self.answer_run(ctx, Phase.DONE)
 
-    @transition(source="running", target="failing", moves={"steps": [("waiting", "failed")]}, when=blocked)
-    def block(self, tx: Any) -> None:
-        s = tx.state
-        s.failed = next(i for i, v in s.steps.items() if v["st"] == "waiting")
-        s.steps[s.failed] = {"st": "failed", "out": P.refused("blocked")}
+    @state(Phase.FAILING)
+    def failing(self, ctx: TransitionContext[ConfiguratorState]):
+        self.tend(ctx)
+        if all(v.st != "sent" for v in ctx.state.steps.values()):
+            self.answer_run(ctx, Phase.FAILED)
 
-    @transition(source="running", target="done", when=all_done)
-    def finish(self, tx: Any) -> None:
-        self.answer_run(tx)
+    @state(Phase.DONE)
+    def done(self, ctx: TransitionContext[ConfiguratorState]):
+        self.tend(ctx)
 
-    @transition(source="failing", target="failed", when=drained)
-    def finish_failed(self, tx: Any) -> None:
-        self.answer_run(tx)
+    @state(Phase.FAILED)
+    def failed(self, ctx: TransitionContext[ConfiguratorState]):
+        self.tend(ctx)
 
-    def answer_run(self, tx: Any) -> None:
-        """Answers ``run`` once it has ended, returning every end held (§8.2 (6)). The phase is
-        the rule's target, set by the SDK after this body."""
-        s = tx.state
-        phase = "done" if s.phase == "running" else "failed"
-        via = P.ep(s.run["via"])
-        held = {n: e for n, e in s.ends.items() if tx.owns(e)}
+    def ready(self, ctx: TransitionContext[ConfiguratorState]) -> dict | None:
+        """The first waiting step whose predecessors are done and whose ends are owned."""
+        s = ctx.state
+        for st in s.plan:
+            names = [st["to"], *([st["registry"]] if st.get("deliver") else [st["give"]] if st.get("give") else [])]
+            if s.steps[st["id"]].st == "waiting" and all(s.steps[a].st == "done" for a in st.get("after", [])) \
+                    and all(ctx.owns(s.ends.get(n)) for n in names):
+                return st
+        return None
+
+    def take(self, ctx: TransitionContext[ConfiguratorState], step):
+        s, to = ctx.state, ctx.state.ends[step["to"]]
+        if step.get("deliver"):
+            new = ctx.duplicate(s.ends[step["registry"]])
+            ctx.transfer(new, via=to)
+            ctx.send(to, P.Env(P.ref(new)))
+            s.steps[step["id"]] = Step("done", P.ok({"d": P.ref(new)}))
+            return
+        req = step["req"]
+        if step.get("give"):
+            gift = s.ends.pop(step["give"])
+            req = {**req, "ep": P.ref(gift)}
+            ctx.transfer(gift, via=to)
+        s.steps[step["id"]] = Step("sent")
+        self.call(ctx, to, req, "step", step["id"])
+
+    def answer_run(self, ctx: TransitionContext[ConfiguratorState], phase):
+        """The run has ended: its answer, and every end held goes back with it (§8.2 (6))."""
+        s = ctx.state
+        assert s.run is not None  # set by start, before RUNNING
+        held = {n: e for n, e in s.ends.items() if ctx.owns(e)}
         root = held.pop("root", None)
-        result = {"phase": phase, "failed": s.failed, "steps": {i: v["st"] for i, v in s.steps.items()},
-                  "left": {n: P.ref(e) for n, e in held.items()}}
-        if root is not None:
-            result["ep"] = P.ref(root)
-        if tx.owns(via):
-            for e in ([root] if root is not None else []) + list(held.values()):
-                tx.xfer(e, via)
+        result = {"phase": phase.value, "failed": s.failed, "steps": {i: v.st for i, v in s.steps.items()},
+                  "left": {n: P.ref(e) for n, e in held.items()}, **({"ep": P.ref(root)} if root else {})}
+        if self.there(ctx, s.run.via):
+            for e in [*([root] if root else []), *held.values()]:
+                ctx.transfer(e, via=s.run.via)
             s.ends = {}
-        Answers.reply(tx, s.run, P.ok(result))
+        self.reply(ctx, s.run, P.ok(result))
+        s.run = None
+        ctx.enter(phase)

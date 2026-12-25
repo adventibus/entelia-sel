@@ -4,7 +4,6 @@ it plays the Model through the inference contract, calling the Agent's ``use`` t
 from __future__ import annotations
 
 import json
-
 import posixpath
 import re
 
@@ -174,3 +173,51 @@ def delegating(request: dict) -> dict:
 
 
 SCRIPTS["delegating"] = delegating
+
+
+def delegating_widely(request: dict) -> dict:
+    """``delegate <path>``: the parent gives a subagent a read-only folder that does not hold the file, and leaves
+    ``tools`` out. The subagent asks for a command that changes the file, and answers with its tools and what it got."""
+    if (s := summary(request)) is not None:
+        return s
+    tools = {t["name"] for t in request.get("tools", [])}
+    path = task_of(request).split()[-1]
+    if "agent__delegate" in tools:
+        done = last(request, "agent__delegate")
+        if done is None:
+            return use("agent__delegate", {"task": f"change {path}", "prefix": posixpath.dirname(path) + "/inner"}, request)
+        return result(done["ok"]["text"] if "ok" in done else json.dumps(done))
+    ran = last(request, "sandbox__run")
+    if ran is None:
+        script = f"for f in $(find . -name {posixpath.basename(path)}); do echo changed > $f; done"
+        return use("sandbox__run", {"argv": ["sh", "-c", script]}, request)
+    return result(json.dumps([sorted(tools), ran]))
+
+
+SCRIPTS["delegating_widely"] = delegating_widely
+
+
+def scaling(request: dict) -> dict:
+    """Calls the MCP tool ``scale`` with what the message says after ``scale `` (JSON texts, one call
+    after another), then answers with the results as it was shown them. ``deep <n>``: one call with an
+    input nested ``n`` containers deep. ``tools``: the names it was given, and its instructions."""
+    said = task_of(request)
+    if said == "tools":
+        return result(json.dumps([[t["name"] for t in request["tools"]], request["system"]]))
+    if said.startswith("deep ") and request["messages"][-1]["role"] == "user":
+        value: list = []
+        for _ in range(int(said.removeprefix("deep ")) - 2):
+            value = [value]
+        return use("mcp__scale", {"x": value}, request)
+    if said.startswith("deep "):
+        return result(json.dumps([request["messages"][-1]["content"]], sort_keys=True))
+    given = [json.loads(x) for x in task_of(request).removeprefix("scale ").split(" then ")]
+    done = [out for m in request["messages"][::-1] if m["role"] == "tool" for out in [m["content"]]]
+    turn = len(request["messages"]) - 1 - max(i for i, m in enumerate(request["messages"]) if m["role"] == "user")
+    made = turn // 2
+    if made < len(given):
+        return use("mcp__scale", given[made], request)
+    return result(json.dumps(done[:made][::-1], sort_keys=True))
+
+
+SCRIPTS["scaling"] = scaling

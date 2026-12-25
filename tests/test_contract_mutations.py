@@ -14,13 +14,14 @@ import inspect
 import json
 import re
 from collections.abc import Callable
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import pytest
-from entelia import codec
+from entelia import codec, packages
 from entelia.wire import b64, unb64
-from entelia_conformance import saved
+from entelia_conformance import checks, saved
 from entelia_conformance.commits import Commit, Contract, commits, dual, end, ok, outcome
 from entelia_conformance.contracts import checked
 from entelia_std.authz import LocalPolicy
@@ -28,6 +29,8 @@ from entelia_std.authz import LocalPolicy
 HERE = Path(__file__).parent / "histories"
 SESSION, OVER, LOST, TWO = "session", "session-over", "worker-lost", "two-sessions"
 BURST, MIGRATION = "registry-burst", "registry-migration"
+RESOLVED = "effect-resolved"  # a killed run, resolved by the user (external-effects.md C-c)
+PARTS = "file-parts"  # an upload one session began and another continued and ended
 CASES: dict[str, tuple] = {}
 
 
@@ -46,6 +49,13 @@ def ref(e: str) -> dict:
     parts = e[:-1].split(":")
     chan = {"init": int(parts[1])} if parts[0] == "init" else {"alloc": [int(p) for p in parts[1:]]}
     return {"chan": chan, "sign": e[-1]}
+
+
+@functools.cache
+def plain(type_: str) -> dict:
+    """What the fields that a state of the type may leave out stand for."""
+    s = packages.program(type_).State()
+    return {f.name: v for f in fields(s) if isinstance(v := getattr(s, f.name), (dict, list, str, int, bool, type(None)))}
 
 
 class Mutation:
@@ -78,8 +88,8 @@ class Mutation:
                     s["init"] = self._typed(s["init"], change)
                 elif r["actor"] == who:
                     for f in ("data", "rest"):
-                        if f in s and s["op"] in ("comp", "write"):
-                            s[f] = self._typed(s[f], change)
+                        if f in s and s["op"] in ("comp", "write"):  # (and perhaps the state of a child about to be made)
+                            s[f] = [*self._typed(s[f][:1], change), *s[f][1:]]
 
     @staticmethod
     def _typed(payload: list, change: Callable[[dict], None]) -> list:
@@ -87,8 +97,11 @@ class Mutation:
         for m in payload:
             v = codec.decode(unb64(m["msg"]))
             if isinstance(v, dict) and set(v) == {"type", "state"}:
-                change(v["state"])
-                m = {**m, "msg": b64(codec.encode(v))}
+                x = {**copy.deepcopy(plain(v["type"])), **v["state"]}  # a first state says only what its creator gave
+                before = copy.deepcopy(x)
+                change(x)
+                if x != before:
+                    m = {**m, "msg": b64(codec.encode({**v, "state": x}))}
             out.append(m)
         return out
 
@@ -147,10 +160,7 @@ class Mutation:
     def insert(self, i: int, who: str, change: Callable[[dict], None] = lambda x: None, *steps: dict) -> None:
         """One more commit of ``who`` just before commit ``i``: these steps, then its state changed."""
         c = next(c for c in self.commits() if c.i == i)
-        kind, x = c.before.states[who]
-        x = copy.deepcopy(x)
-        change(x)
-        comp = {"op": "comp", "actor": who, "data": [{"msg": b64(codec.encode({"type": kind, "state": x})), "count": 1}]}
+        comp = {"op": "comp", "actor": who, "data": self._typed(c.before.data[who], change)}
         self.doc["records"].insert(i - 1, {**self.doc["records"][i - 1], "actor": who, "steps": [*steps, comp]})
 
     def earlier(self, i: int, e: str, test: Callable[[dict], bool]) -> None:
@@ -167,7 +177,10 @@ class Mutation:
         raise AssertionError("no such read")
 
     def _last(self, i: int) -> list:
-        return next(s.get("data", s.get("rest")) for s in reversed(self.steps(i)) if s["op"] in ("comp", "write"))
+        """The actor's state where commit ``i`` ends."""
+        who = self.doc["records"][i - 1]["actor"]
+        return next(s.get("data", s.get("rest")) for k in range(i, 0, -1) if self.doc["records"][k - 1]["actor"] == who
+                    for s in reversed(self.steps(k)) if s["op"] in ("comp", "write"))
 
 
 def case(name: str, history: str, *rules: str) -> Callable:
@@ -179,15 +192,21 @@ def case(name: str, history: str, *rules: str) -> Callable:
     return add
 
 
-@pytest.mark.parametrize("name", [SESSION, OVER, LOST, TWO, BURST, MIGRATION])
+@pytest.mark.parametrize("name", [SESSION, OVER, LOST, TWO, BURST, MIGRATION, RESOLVED, PARTS])
 def test_the_histories_satisfy_every_contract(name):
     assert found(original(name))[0] == []
 
 
-def entry_of(x: dict, e: str, k: Any) -> dict:
-    return next(r for r in x["record"] if end(r["via"]) == e and r["key"] == k)
+def of(r: dict) -> tuple[str, Any]:
+    """The call a job, or what holds one, is of: ``(end, key)``. (A mutation changes a state as its program keeps
+    it; ``c.view`` and ``c.final`` are in the form the checkers read, ``conformance/layout.py``.)"""
+    j = r.get("job", r)
+    return end(j["via"]), j["key"]
 
 
+def entries(x: dict, e: str, k: Any) -> list[dict]:
+    """The state's record of that call."""
+    return [r for r in x.get("record", []) if of(r) == (e, k)]
 
 
 def is_call(m: dict, *ops: str) -> bool:
@@ -218,13 +237,14 @@ def result_entry(c: Commit) -> Any:
 
 
 def without(x: dict, e: str, k: Any) -> None:
-    x["record"] = [r for r in x.get("record", []) if (end(r["via"]), r["key"]) != (e, k)]
+    if "record" in x:
+        x["record"] = [r for r in x["record"] if of(r) != (e, k)]
 
 
 @case("a result removed while its end is open and its key unreleased", SESSION, "tool-contract/entry-removed")
 def _(m: Mutation) -> None:
     c, (e, k) = m.find(result_entry)
-    m.state(c.actor, c.i + 1, lambda x: without(x, e, k) if "record" in x else None)
+    m.state(c.actor, c.i + 1, lambda x: without(x, e, k))
 
 
 @case("an intent removed by the release of its key", LOST, "tool-contract/intent-removed")
@@ -235,43 +255,53 @@ def _(m: Mutation) -> None:
 
 @case("an intent removed with its closed channel", LOST, "tool-contract/intent-removed")
 def _(m: Mutation) -> None:
-    c, e = m.find(lambda c: c.type == "std.sandbox" and c.final and next(
-        (r for r in c.view.get("record", []) if r["st"] == "uncertain" and end(r["via"])[:-1] in c.closes), None))
-    m.state(c.actor, c.i, lambda x: without(x, end(e["via"]), e["key"]))
+    """The channel came back when its Agent ended, and stays open for the effect nobody has settled."""
+    i, who, r = [(c.i, c.actor, r) for c in m.commits() if c.type == "std.sandbox" for r in c.view.get("record", []) if r["st"] == "uncertain"
+                 and {c.before.channels[end(r["via"])[:-1]][sign]["owner"] for sign in "+-"} == {c.actor}][-1]
+    m.insert(i, who, lambda x: without(x, *of(r)), {"op": "close", "chan": r["via"]["chan"]})
+    m.state(who, i + 1, lambda x: without(x, *of(r)))
 
 
 @case("a recorded result changed", SESSION, "tool-contract/entry-changed")
 def _(m: Mutation) -> None:
     c, (e, k) = m.find(result_entry)
-    m.state(c.actor, c.i + 1, lambda x: [r.update(out={"ok": {"text": "another"}}) for r in x.get("record", []) if (end(r["via"]), r["key"]) == (e, k)])
+    m.state(c.actor, c.i + 1, lambda x: [r.update(out={"ok": {"text": "another"}}) for r in entries(x, e, k)])
 
 
-def copied(x: dict, e: str, k: Any, **other: Any) -> None:
-    """A second entry like the one for ``(e, k)``, with some fields of its own."""
-    for r in [r for r in x.get("record", []) if (end(r["via"]), r["key"]) == (e, k)]:
-        x["record"].append({**copy.deepcopy(r), **other})
+def copied(x: dict, e: str, k: Any, key: Any = None) -> None:
+    """A second entry like the one for ``(e, k)``, or like it for another key."""
+    for r in entries(x, e, k):
+        x["record"].append(copy.deepcopy(r))
+        if key is not None:
+            x["record"][-1]["job"]["key"] = key
+
+
+def kept(r: dict) -> dict:
+    """An entry, from the form the checkers read, as a program keeps it."""
+    return {"job": {f: r[f] for f in ("via", "key", "req")}, "st": r["st"], "out": r["out"], "call_id": r.get("call_id"), "made": [], "given": {}}
 
 
 @case("an entry for a key the caller released", SESSION, "tool-contract/new-entry")
 def _(m: Mutation) -> None:
     c, r = m.find(lambda c: c.type == "std.workspace" and c.final and next(
         (r for r in c.view["record"] for v, b in c.final.get("low", []) if v == r["via"] and r["key"] < b), None))
-    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(copy.deepcopy(r)))
+    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(kept(r)))
 
 
-@case("an entry for a channel closed earlier", SESSION, "tool-contract/new-entry")
+@case("an entry for a channel closed earlier", SESSION, "tool-contract/new-entry", "workspace/W2")
 def _(m: Mutation) -> None:
+    """Such an end has no scope either (W2)."""
     c, r = m.find(lambda c: c.type == "std.workspace" and c.final and next(
         (r for r in c.view["record"] if end(r["via"])[:-1] in c.closes), None))
-    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(copy.deepcopy(r)))
+    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(kept(r)))
 
 
 @case("an entry for a call never read", SESSION, "tool-contract/new-entry")
 def _(m: Mutation) -> None:
     c, (e, k) = m.find(result_entry)
     m.state(c.actor, c.i, lambda x: copied(x, e, k, key=k + 1000), until=c.i + 1)
-    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(
-        {"via": ref(e), "key": k + 1000, **{f: v for f, v in entry_of(c.final, e, k).items() if f not in ("via", "key")}}))
+    like = next(r for r in c.final["record"] if of(r) == (e, k))
+    m.state(c.actor, c.i + 1, lambda x: x.setdefault("record", []).append(kept({**like, "key": k + 1000})))
 
 
 @case("two entries for one call", SESSION, "tool-contract/decode")
@@ -288,17 +318,11 @@ def raised(c: Commit) -> Any:
     return next(((end(v), b) for v, b in c.final.get("low", []) if b > low.get(end(v), 0)), None)
 
 
-def bound(x: dict, e: str, b: int) -> None:
-    for v in x.get("low", []):
-        if end(v[0]) == e:
-            v[1] = b
-
-
 @case("the released keys fall", SESSION, "tool-contract/released-fell")
 def _(m: Mutation) -> None:
     c, (e, b) = m.find(raised)
     i = m.last(c.actor, lambda x: x.get("low"))
-    m.state(c.actor, i, lambda x: x.get("low") and bound(x, end(x["low"][0][0]), x["low"][0][1] - 1))
+    m.state(c.actor, i, lambda x: x.get("low") and x["low"].update({k: b - 1 for k, b in list(x["low"].items())[:1]}))
 
 
 @case("keys released with no release read", SESSION, "tool-contract/released-unread")
@@ -324,6 +348,13 @@ def _(m: Mutation) -> None:
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.sandbox", test=lambda v: is_ok(v, "bind")))
     m.state(c.actor, c.i - 1, lambda x: without(x, e, v["key"]), until=c.i)
+
+
+@case("a question about an effect answered at once", RESOLVED, "tool-contract/result")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(wrote("std.sandbox", test=lambda v: is_ok(v, "check_effect")))
+    started, _ = m.find(lambda d: d.actor == c.actor and d.final and any(r["key"] == v["key"] and r["st"] == "intent" for r in d.final.get("record", [])))
+    m.state(c.actor, started.i, lambda x: without(x, e, v["key"]), until=c.i)
 
 
 @case("uncertain answered for a settled call", SESSION, "tool-contract/uncertain")
@@ -363,17 +394,18 @@ def _(m: Mutation) -> None:
 def _(m: Mutation) -> None:
     def waiting(x: dict) -> list:
         return [k["key"] for k in x.get("calls", []) if k["purpose"] == "ctx.archive"]
-    c, _ = m.find(lambda c: c.type == "std.agent" and c.final and waiting(c.view) and waiting(c.view) == waiting(c.final))
+    c, _ = m.find(lambda c: c.type == "std.agent" and c.final and waiting(c.view) and waiting(c.view) == waiting(c.final)
+                  and any(s["op"] == "comp" for s in c.steps))
     k = waiting(c.view)[0]
     back, _ = m.find(lambda d: d.i > c.i and d.actor == c.actor and any(v["p"] == "reply" and v["key"] == k for _, v in d.reads))
-    m.state(c.actor, c.i, lambda x: x.update(calls=[q for q in x.get("calls", []) if q["key"] != k]), until=back.i)
+    m.state(c.actor, c.i, lambda x: x["calls"].pop(str(k), None), until=back.i)
 
 
 @case("a call recorded and never written", SESSION, "caller/call-unsent")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.agent", test=lambda v: is_call(v, "list")))
     for s in m.steps(c.i):
-        if s["op"] == "write" and end(s["ep"]) == e:
+        if s["op"] == "write" and end(s["ep"]) == e and codec.decode(unb64(s["value"][0]["msg"])) == v:
             m.steps(c.i).remove(s)
             return
 
@@ -384,18 +416,22 @@ def narrowing(c: Commit) -> Any:
     return c.type == "std.workspace" and next(((e, v) for e, v in c.writes if is_ok(v, "narrow")), None)
 
 
+def scope(e: str, prefix: str, mode: str = "rw") -> dict:
+    return {"end": ref(e), "prefix": prefix, "mode": mode}
+
+
 def rescope(e: str, prefix: str) -> Callable[[dict], None]:
     def change(x: dict) -> None:
         for s in x["scopes"]:
-            if end(s[0]) == e:
-                s[1] = prefix
+            if end(s["end"]) == e:
+                s["prefix"] = prefix
     return change
 
 
 @case("a scope widened after it was given", SESSION, "workspace/W0/changed")
 def _(m: Mutation) -> None:
     c, _ = m.find(narrowing)
-    m.state(c.actor, m.last(c.actor), lambda x: x["scopes"][-1].__setitem__(1, "/"))
+    m.state(c.actor, m.last(c.actor), lambda x: x["scopes"][-1].update(prefix="/"))
 
 
 @case("a scope removed while its channel is open", SESSION, "workspace/W0/removed")
@@ -407,21 +443,21 @@ def _(m: Mutation) -> None:
 @case("a scope given to an end no narrowing made", SESSION, "workspace/W0/new")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(narrowing)
-    m.state(c.actor, c.i + 1, lambda x: x["scopes"].append([ref("alloc:15:9:9+"), "/users/alice", "rw"]))
+    m.state(c.actor, c.i + 1, lambda x: x["scopes"].append(scope("alloc:15:9:9+", "/users/alice")))
 
 
 @case("a scope given to an end whose channel was closed", SESSION, "workspace/W0/new")
 def _(m: Mutation) -> None:
     c, gone = m.find(lambda c: c.type == "std.workspace" and c.final and next(
         (s for s in c.view["scopes"] if s not in c.final["scopes"] and c.closed_by(end(s[0]))), None))
-    m.state(c.actor, c.i + 1, lambda x: x["scopes"].append(copy.deepcopy(gone)))
+    m.state(c.actor, c.i + 1, lambda x: x["scopes"].append(scope(end(gone[0]), gone[1], gone[2])))
 
 
 @case("a Workspace created with a scope for an end that is not its own", SESSION, "workspace/W0/initial")
 def _(m: Mutation) -> None:
     c, (_, child) = m.find(lambda c: next((s for s in c.spawns if c.after.states.get(s[1], ("",))[0] == "std.workspace"), None))
     first, _ = m.find(lambda d: d.actor == child)
-    m.state(child, c.i, lambda x: x["scopes"].append([ref("init:0+"), "/", "rw"]), until=len(m.doc["records"]) + 1)
+    m.state(child, c.i, lambda x: x["scopes"].append(scope("init:0+", "/")), until=len(m.doc["records"]) + 1)
     assert first.i > c.i
 
 
@@ -444,8 +480,7 @@ def _(m: Mutation) -> None:
     """The scope's record and the result state one narrowing (W0, W1): both report it, and so does
     T1, for the reply that names the end the record does not."""
     c, (e, v) = m.find(narrowing)
-    m.state(c.actor, c.i, lambda x: [r["out"]["ok"].update(ep=ref("alloc:15:9:9-")) for r in x.get("record", [])
-                                     if (end(r["via"]), r["key"]) == (e, v["key"])])
+    m.state(c.actor, c.i, lambda x: [r["out"]["ok"].update(ep=ref("alloc:15:9:9-")) for r in entries(x, e, v["key"])])
 
 
 @case("a narrowing recorded with another scope than it asked for", OVER, "workspace/W0/new", "workspace/W1")
@@ -474,18 +509,58 @@ def _(m: Mutation) -> None:
 @case("a refusal that tells of a file outside the scope", SESSION, "workspace/W2/told")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.workspace", test=lambda v: v["p"] == "reply" and str(v["out"].get("refused", "")).startswith("out_of_scope")))
-    m.state(c.actor, c.i, lambda x: [r.update(out={"refused": "not_found"}) for r in x.get("record", []) if (end(r["via"]), r["key"]) == (e, v["key"])])
+    m.state(c.actor, c.i, lambda x: [r.update(out={"refused": "not_found"}) for r in entries(x, e, v["key"])])
     m.message(c.i, e, lambda w: w == v, lambda w: w.update(out={"refused": "not_found"}))
 
 
 @case("a credential for more than the end's scope", SESSION, "workspace/W3")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(operation("attach"))
-    m.state(c.actor, c.i, lambda x: [r["out"]["ok"].update(prefix="/users") for r in x.get("record", []) if (end(r["via"]), r["key"]) == (e, v["key"])])
+    m.state(c.actor, c.i, lambda x: [r["out"]["ok"].update(prefix="/users") for r in entries(x, e, v["key"])])
     m.message(c.i, e, lambda w: w == v, lambda w: w["out"]["ok"].update(prefix="/users"))
     used = {"prefix": "/users"}  # and the Sandbox uses what it was given
     s, _ = m.find(lambda d: d.type == "std.sandbox" and any(is_ok(w, "attach") for _, w in d.reads))
-    m.state(s.actor, s.i, lambda x: [r["attached"].update(used) for r in [*x.get("record", []), *x.get("work", [])] if "attached" in r])
+    m.state(s.actor, s.i, lambda x: [r["given"].update(used) for r in x.get("record", []) if r["given"]])
+
+
+def accepted(op: str, last: bool = False) -> Callable[[Commit], Any]:
+    return wrote("std.workspace", test=lambda v: is_ok(v, op) and (not last or v["out"]["ok"]["next"] == v["req"]["size"]))
+
+
+@case("a file said to be whole that is not the one announced", PARTS, "workspace/parts/whole")
+def _(m: Mutation) -> None:
+    """Its first part had other bytes, and nobody asked the storage where the upload stands."""
+    _, (_, v) = m.find(accepted("write_part"))
+    up, other = v["req"], b64(b"x" * len(unb64(v["req"]["data"])))
+    stands = {"next": v["out"]["ok"]["next"]}
+
+    def change(x: Any) -> Any:
+        if isinstance(x, dict) and x.get("data") == up["data"]:
+            return {**x, "data": other}
+        if isinstance(x, dict) and "part_bytes" in x and x["next"] == stands["next"]:
+            return {**x, "next": 0}
+        return x if not isinstance(x, str) or "the next part starts at" not in x else "unavailable"
+    m.everywhere(lambda x: {k: change(w) for k, w in change(x).items()} if isinstance(x, dict) else x)
+
+
+@case("a file said to be whole with a part missing", PARTS, "workspace/parts/whole")
+def _(m: Mutation) -> None:
+    """The last part's answer is a refusal, everywhere it was told."""
+    _, (_, v) = m.find(accepted("write_part", last=True))
+    m.everywhere(lambda x: {"refused": "unavailable"} if x == v["out"] else x)
+
+
+@case("a part kept beyond the file's end", PARTS, "workspace/parts/kept")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(accepted("write_part"))
+    out = {"ok": {**v["out"]["ok"], "next": v["out"]["ok"]["next"] - 1}}
+    m.everywhere(lambda x: out if x == v["out"] else x)
+
+
+@case("a part written through a read-only end", PARTS, "workspace/W2", "workspace/W2/told")  # its refusals tell of the storage
+def _(m: Mutation) -> None:
+    m.find(accepted("write_part"))
+    m.everywhere(lambda x: "r" if x == "rw" else x)
 
 
 # ---- SEL5, SEL8: the registry ------------------------------------------------------------------------
@@ -503,8 +578,41 @@ def _(m: Mutation) -> None:
         m.earlier(c.i + k, e, lambda w, v=v: w == v)
 
 
+def entered(c: Commit) -> Any:
+    """A name the commit brings into a registry's table."""
+    if c.type != "std.registry" or c.final is None:
+        return None
+    return next((n for n, *_ in c.final.get("D", []) if n not in {m for m, *_ in c.view.get("D", [])}), None)
+
+
+@case("a name leads to an end no request named", SESSION, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, name = m.find(entered)
+    m.state(c.actor, c.i, lambda x: name in x["table"] and x["table"][name].update(end=x["admins"][0]), until=c.i + 1)
+
+
+@case("a name that is gone with no unregister", SESSION, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, name = m.find(entered)
+    later = next(d for d in m.commits() if d.i > c.i and d.actor == c.actor and any(s["op"] == "comp" for s in d.steps))
+    m.state(c.actor, later.i, lambda x: x["table"].pop(name, None), until=later.i + 1)
+
+
+@case("an administrator's end that is gone and still owned", BURST, "registry/obligation")
+def _(m: Mutation) -> None:
+    c, _ = m.find(lambda c: c.type == "std.registry" and c.final and len((c.view or {}).get("admins", [])) > 1)
+    gone = c.final["admins"][-1]
+    m.state(c.actor, c.i, lambda x: x.update(admins=[a for a in x["admins"] if a != gone]))
+
+
 def resolving(c: Commit) -> Any:
     return c.type == "std.registry" and next(((e, v) for e, v in c.writes if is_ok(v, "resolve", "lookup")), None)
+
+
+@case("a request read and left for a later commit", BURST, "registry/in-commit")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(read("std.registry", test=is_call))
+    m.state(c.actor, c.i, lambda x: x["now"].append({"via": ref(e), "key": v["key"], "req": v["req"]}), until=c.i + 1)
 
 
 @case("a binding to another end than the entry's", BURST, "registry/resolve")
@@ -529,20 +637,21 @@ def _(m: Mutation) -> None:
     reader = c
     m.unread(reader.i, e, lambda w: w == v)
     k = v["key"]
-    m.state(c.actor, c.i, lambda x: x.update(calls=[q for q in x.get("calls", []) if q["key"] != k]))
+    m.state(c.actor, c.i, lambda x: (x["calls"].pop(str(k), None), x["forwards"].pop(str(k), None)))
     for s in list(m.steps(c.i)):  # and the reply to the requester is written by the next commit
         if s["op"] == "write" and any(is_ok(codec.decode(unb64(w["msg"])), "resolve") for w in s["value"]):
             m.steps(c.i).remove(s)
             later = next(d.i for d in m.commits() if d.actor == c.actor and d.i > c.i)
-            m.steps(later).append(s)
+            m.steps(later).append({**s, "rest": m._last(later)})
             m.steps(later).append(next(x for x in m.steps(c.i) if x["op"] == "xfer"))
             return
 
 
-@case("not_found for a name in the table", BURST, "registry/resolve")
+@case("not_found for a name in the table", BURST, "registry/resolve", "registry/obligation", "registry/forward")
 def _(m: Mutation) -> None:
+    """The name is not forwarded then either: the commit forwards other resolves of it."""
     c, (e, v) = m.find(wrote("std.registry", test=lambda v: v["p"] == "reply" and v["out"] == {"refused": "not_found"}))
-    m.state(c.actor, 1, lambda x: x["D"].append([v["req"]["name"], x["admins"][0], "dup"]))
+    m.insert(c.i, c.actor, lambda x: x["table"].update({v["req"]["name"]: {"end": x["admins"][0], "desc": None}}))
 
 
 def forwarding(c: Commit) -> Any:
@@ -565,26 +674,43 @@ def _(m: Mutation) -> None:
         q["budget"] += 1
     m.message(c.i, e, lambda w: is_call(w) and w["key"] == k, lambda w: more(w["req"]))
     up, _ = m.find(read("std.registry", test=lambda w: is_call(w, "resolve") and w["key"] == k and w["req"]["budget"] == v["req"]["budget"] + 1))
-    m.everywhere(lambda x: {**x, "req": {**x["req"], "budget": v["req"]["budget"] + 1}}
-                 if isinstance(x, dict) and x.get("key") == k and x.get("req") == v["req"] else x)
+
+    def change(x: Any) -> Any:
+        """What names the forward: a message or a job by its key, the registry's calls by theirs."""
+        if isinstance(x, dict) and x.get("key") == k and x.get("req") == v["req"]:
+            more(x["req"])
+        if isinstance(x, dict) and isinstance(x.get("calls"), dict) and x["calls"].get(str(k), {}).get("req") == v["req"]:
+            more(x["calls"][str(k)]["req"])
+        return x
+    m.everywhere(change)
     assert up
+
+
+def forward_again(k: int) -> Callable[[dict], None]:
+    """The forward ``k`` a second time, under another key, and outstanding from then on."""
+    again: dict[str, Any] = {}
+
+    def change(x: dict) -> None:
+        for f in ("calls", "forwards"):
+            if str(k) in x[f]:
+                again.setdefault(f, copy.deepcopy(x[f][str(k)]))
+            if f in again:
+                x[f][str(k + 500)] = again[f]
+    return change
 
 
 @case("two forwards for one resolve", BURST, "registry/forward")
 def _(m: Mutation) -> None:
     c, (e, v) = m.find(forwarding)
-    again = {**v, "key": v["key"] + 500}
-    call = next(q for q in c.final["calls"] if q["key"] == v["key"])
-    m.write(c.i, e, again)
-    m.state(c.actor, c.i, lambda x: x.setdefault("calls", []).append({**copy.deepcopy(call), "key": again["key"]}))
+    m.write(c.i, e, {**v, "key": v["key"] + 500})
+    m.state(c.actor, c.i, forward_again(v["key"]))
 
 
 @case("a forward recorded and never written", BURST, "registry/forward-record", "caller/call-unsent")
 def _(m: Mutation) -> None:
     """``F`` is the registry's outstanding calls: both contracts read the one record."""
     c, (e, v) = m.find(forwarding)
-    call = next(q for q in c.final["calls"] if q["key"] == v["key"])
-    m.state(c.actor, c.i, lambda x: x.setdefault("calls", []).append({**copy.deepcopy(call), "key": v["key"] + 500}))
+    m.state(c.actor, c.i, forward_again(v["key"]))
 
 
 @case("a forward under a key used before", BURST, "registry/forward-key")
@@ -599,10 +725,14 @@ def _(m: Mutation) -> None:
     last = next(d for d in m.commits() if d.i == i)
     assert not last.view.get("calls")
     value = [{"msg": b64(codec.encode(asked)), "count": 1}]
-    m.insert(i, c.actor, lambda x: x.setdefault("calls", []).append(call),
+
+    def asked_again(x: dict) -> None:
+        x["calls"][str(v["key"])] = {"to": ref(e), "req": v["req"], "purpose": call["purpose"], "about": ""}
+        x["forwards"][str(v["key"])] = {"via": ref(end(via)), "key": k, "req": asked["req"]}
+    m.insert(i, c.actor, asked_again,
              {"op": "read", "ep": ref(dual(end(via))), "rest": [], "value": value},
              {"op": "write", "ep": ref(e), "rest": [], "value": [{"msg": b64(codec.encode(v)), "count": 1}]})
-    m.state(c.actor, i + 1, lambda x: x.setdefault("calls", []).append(call))
+    m.state(c.actor, i + 1, asked_again)
 
 
 @case("an entry missing from a listing", BURST, "registry/list")
@@ -633,7 +763,7 @@ def _(m: Mutation) -> None:
 @case("a member removed while it is one", MIGRATION, "registry/member")
 def _(m: Mutation) -> None:
     c, _ = m.find(read("std.registry", test=lambda v: v["p"] == "leave"))
-    m.insert(c.i, c.actor, lambda x: x.update(members=[]))
+    m.insert(c.i, c.actor, lambda x: x["members"].clear())
 
 
 @case("members answered with one missing", MIGRATION, "registry/members")
@@ -672,20 +802,22 @@ def _(m: Mutation) -> None:
 @case("a consent to an offer never read", MIGRATION, "registry/consent")
 def _(m: Mutation) -> None:
     c, (q, v) = m.find(lambda c: migrating(c, "consent"))
-    m.unread(c.i, q, lambda w: w.get("p") == "offer")
+    d, _ = m.find(read("std.registry", test=lambda w: w["p"] == "offer" and w["mu"] == v["mu"]))
+    m.unread(d.i, q, lambda w: w.get("p") == "offer")
 
 
 @case("a member end detached with no consent read", MIGRATION, "registry/detach", "registry/moved")
 def _(m: Mutation) -> None:
     """Detach and ``moved`` are one commit's, and each names the consent (SEL5.5)."""
     c, (q, v) = m.find(lambda c: migrating(c, "moved"))
-    m.unread(c.i, q, lambda w: w.get("p") == "consent")
+    d, _ = m.find(read("std.registry", test=lambda w: w["p"] == "consent" and w["mu"] == v["mu"]))
+    m.unread(d.i, q, lambda w: w.get("p") == "consent")
 
 
-@case("a member end transferred with an alias kept", MIGRATION, "registry/detach")
+@case("a member end transferred with an alias kept", MIGRATION, "registry/detach", "registry/obligation")
 def _(m: Mutation) -> None:
     c, (q, v) = m.find(lambda c: migrating(c, "moved"))
-    m.state(c.actor, c.i, lambda x: x["D"].append(["alias", v["ep"], "dup"]))
+    m.state(c.actor, c.i, lambda x: x["table"].update(alias={"end": v["ep"], "desc": None}))
 
 
 @case("moved written without the transfer", MIGRATION, "registry/moved")
@@ -697,7 +829,7 @@ def _(m: Mutation) -> None:
 @case("a member attached with no consent of its own", MIGRATION, "registry/member")
 def _(m: Mutation) -> None:
     c, _ = m.find(read("std.registry", test=lambda v: v["p"] == "moved"))
-    m.insert(c.i, c.actor, lambda x: x.update(consents=[]))
+    m.insert(c.i, c.actor, lambda x: x["consents"].clear())
 
 
 # ---- SEL9: Auth --------------------------------------------------------------------------------------
@@ -706,11 +838,11 @@ def credential(c: Commit) -> Any:
     return c.type == "std.auth" and next(((e, v) for e, v in c.writes if is_ok(v, "acquireCredential")), None)
 
 
-def rebound(e: str, *value: Any) -> Callable[[dict], None]:
+def rebound(e: str, principal: str, resources: list | None = None) -> Callable[[dict], None]:
     def change(x: dict) -> None:
         for b in x["bound"]:
-            if end(b[0]) == e:
-                b[1:] = value
+            if end(b["end"]) == e:
+                b.update(principal=principal, resources=resources)
     return change
 
 
@@ -750,7 +882,7 @@ def _(m: Mutation) -> None:
 @case("a binding changed after it was made", SESSION, "auth/binding")
 def _(m: Mutation) -> None:
     c, _ = m.find(credential)
-    m.state(c.actor, m.last(c.actor, lambda x: x["bound"]), lambda x: x["bound"] and x["bound"][0].__setitem__(1, "mallory"))
+    m.state(c.actor, m.last(c.actor, lambda x: x["bound"]), lambda x: x["bound"] and x["bound"][0].update(principal="mallory"))
 
 
 @case("a binding removed while its channel is open", SESSION, "auth/binding")
@@ -762,7 +894,7 @@ def _(m: Mutation) -> None:
 @case("an Auth created with a binding of an end that is not its own", SESSION, "auth/initial")
 def _(m: Mutation) -> None:
     c, (_, child) = m.find(lambda c: next((s for s in c.spawns if c.after.states.get(s[1], ("",))[0] == "std.auth"), None))
-    m.state(child, c.i, lambda x: x.setdefault("bound", []).append([ref("init:0+"), "alice"]))
+    m.state(child, c.i, lambda x: x["bound"].append({"end": ref("init:0+"), "principal": "alice", "resources": None}))
 
 
 # ---- SEL12: the Sandbox ------------------------------------------------------------------------------
@@ -772,7 +904,7 @@ def _(m: Mutation) -> None:
     c, (e, v) = m.find(wrote("std.sandbox", test=lambda v: is_ok(v, "bind")))
     m.message(c.call_read(e, v["key"])[0][0], e, lambda w: is_call(w, "bind"), lambda w: w["req"].update(op="other"), read=True)
     # (the Tool's record rests on that read too: it keeps the request it names)
-    m.state(c.actor, c.i - 1, lambda x: [r["req"].update(op="other") for r in [*x.get("record", []), *x.get("work", [])] if r["key"] == v["key"]])
+    m.state(c.actor, c.i - 1, lambda x: [r["job"]["req"].update(op="other") for r in x.get("record", []) if r["job"]["key"] == v["key"]])
     m.message(c.i, e, lambda w: w == v, lambda w: w["req"].update(op="other"))
     m.everywhere(lambda x: {**x, "op": "other"} if isinstance(x, dict) and x.get("op") == "bind" and x.get("ws") == v["req"]["ws"] else x)
 
@@ -797,7 +929,7 @@ def attached(c: Commit) -> Any:
 @case("an invocation attached with a credential it was not given", SESSION, "sandbox/credential")
 def _(m: Mutation) -> None:
     c, r = m.find(attached)
-    m.state(c.actor, c.i, lambda x: [q["attached"].update(resource="another") for q in x.get("record", []) if "attached" in q])
+    m.state(c.actor, c.i, lambda x: [q["given"].update(resource="another") for q in x.get("record", []) if q["given"]])
 
 
 @case("a command in a directory outside its credential", SESSION, "sandbox/attached")
@@ -809,7 +941,7 @@ def _(m: Mutation) -> None:
 @case("a command done with no credential", SESSION, "sandbox/attached")
 def _(m: Mutation) -> None:
     c, r = m.find(attached)
-    m.state(c.actor, c.i, lambda x: [q.pop("attached", None) for q in x.get("record", [])])
+    m.state(c.actor, c.i, lambda x: [q.update(given={}) for q in x.get("record", [])])
 
 
 # ---- SEL13: the Agent --------------------------------------------------------------------------------
@@ -858,6 +990,31 @@ def _(m: Mutation) -> None:
     m.state(c.actor, c.i, event(e["seq"], content={"ok": {"exit": 0}}))
 
 
+@case("an effect resolved otherwise than its user said", RESOLVED, "agent/A1/resolution")
+def _(m: Mutation) -> None:
+    c, e = m.find(added("user", lambda e: "resolves" in e))
+    other = {"happened": "not_happened", "not_happened": "happened"}
+
+    def change(x: dict) -> None:
+        for u in x.get("uncertain", []):
+            if u.get("decision"):
+                u["decision"]["disposition"] = other[u["decision"]["disposition"]]
+    m.state(c.actor, c.i, change)
+
+
+@case("an effect resolved against the Tool's answer", RESOLVED, "agent/A1/resolution")
+def _(m: Mutation) -> None:
+    c, _ = m.find(added("user", lambda e: "resolves" in e))
+    e, v = next((e, v) for e, v in c.reads if is_ok(v, "check_effect"))
+    m.message(c.i, e, lambda w: w == v, lambda w: w["out"]["ok"].update(allowed=False), read=True)
+
+
+@case("a statement about an effect that nobody resolves", RESOLVED, "agent/A1/resolution")
+def _(m: Mutation) -> None:
+    c, e = m.find(added("user", lambda e: "resolves" not in e))
+    m.state(c.actor, c.i, event(e["seq"], resolves="a" * 64))
+
+
 @case("an earlier event rewritten", SESSION, "agent/A1/changed")
 def _(m: Mutation) -> None:
     c, e = m.find(added("assistant"))
@@ -902,10 +1059,58 @@ def _(m: Mutation) -> None:
     m.everywhere(lambda x: {**x, "out": {"ok": {**v["out"]["ok"], "text": "another"}}} if isinstance(x, dict) and x.get("out") == v["out"] else x)
 
 
+def asked_by_model(c: Commit) -> Any:
+    """The Model's question (``ui__ask``) written by its Agent: ``(end, message)``."""
+    return wrote("std.agent", test=lambda v: is_call(v, "ask"))(c)
+
+
+@case("the Model's question told as an approval", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "sandbox__run", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+
+
+@case("an approval that names another tool", SESSION, "agent/asks")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(asked_by_model)
+    req = {**v["req"], "kind": "approve", "about": {"tool": "another", "input": {}}}
+    m.everywhere(lambda x: {**x, "req": req} if isinstance(x, dict) and x.get("req") == v["req"] else x)
+    m.state(c.actor, c.i, lambda x: [k.update(purpose="tool.approve") for k in x.get("calls", {}).values() if k["req"] == req], until=c.i + 1)
+
+
+def sent_to_mcp(c: Commit) -> Any:
+    """A call of an MCP tool, written by its Agent: ``(end, message)``."""
+    return wrote("std.agent", test=lambda v: is_call(v, "invoke"))(c)
+
+
+@case("an MCP tool sent another input than the Model gave", SESSION, "agent/sent")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(sent_to_mcp)
+    changed = {**v["req"]["input"], "factor": {"$number": "0.5"}}
+    m.everywhere(lambda x: {**x, "input": changed} if isinstance(x, dict) and x.get("op") == "invoke" else x)
+
+
+@case("a value carried as a number that is none", SESSION, "values/number")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(sent_to_mcp)
+    given = v["req"]["input"]
+    m.everywhere(lambda x: {"factor": {"$number": "a half"}} if x == given else x)
+
+
+@case("an answer cut that had room", SESSION, "agent/A2")
+def _(m: Mutation) -> None:
+    c, (e, v) = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))
+    text = v["out"]["ok"]["text"]
+    out = {"ok": {**v["out"]["ok"], "text": text[:2], "truncated": {"chars": len(text), "kept": 2}}}
+    m.message(c.i, e, lambda w: w == v, lambda w: w.update(out=out))
+    m.everywhere(lambda x: {**x, "out": out} if isinstance(x, dict) and x.get("out") == v["out"] else x)
+
+
 @case("an answer to a message that is not the turn's", SESSION, "agent/A2")
 def _(m: Mutation) -> None:
     c, _ = m.find(wrote("std.agent", test=lambda v: is_ok(v, "task", "message")))
-    m.insert(c.i, c.actor, lambda x: [q.update(st="queued") for q in x["inbox"]])
+    m.insert(c.i, c.actor, lambda x: x["turn"]["job"].update(key=x["turn"]["job"]["key"] + 500))
 
 
 # ---- SEL7.3: the session's bindings and results ------------------------------------------------------
@@ -915,7 +1120,7 @@ def finished(c: Commit) -> Any:
     if c.type != "std.session" or c.final is None:
         return None
     old = c.view.get("requests", {})
-    return next(((k, r) for k, r in c.final.get("requests", {}).items() if r["status"] == "done"
+    return next(((k, r) for k, r in c.final.get("requests", {}).items() if r["status"] == "done" and r["op"] in ("task", "message")
                  and old.get(k, {}).get("status") == "dispatched"), None)
 
 
@@ -953,6 +1158,64 @@ def _(m: Mutation) -> None:
     c, k = m.find(lambda c: c.type == "std.session" and c.final and next(
         (k for k in c.final.get("conversations", {}) if k not in c.view.get("conversations", {})), None))
     m.state(c.actor, c.i, lambda x: k in x.get("conversations", {}) and x["conversations"][k].update(end=ref("alloc:15:9:9-")))
+
+
+# ---- R9: the bytes of a commit -----------------------------------------------------------------------
+
+def outstanding(c: Commit) -> Any:
+    """A request dispatched at the end of a commit, with room reserved for its answer; the commit
+    restates its state at most twice, so that a larger state alone is within its limit."""
+    if c.type != "std.session" or c.final is None or sum(s["op"] in ("comp", "write", "spawn") for s in c.steps) > 2:
+        return None
+    return next((k for k, r in c.final.get("requests", {}).items() if r["op"] in ("task", "message") and r["status"] == "dispatched"), None)
+
+
+@case("a commit over the Engine's limit", SESSION, "bounds/commit")
+def _(m: Mutation) -> None:
+    c, (e, _) = m.find(wrote("std.session", test=is_call))
+    m.write(c.i, e, {"junk": "j" * (12 << 20)})  # no standard message: no contract but this one sees it
+
+
+@case("a state that leaves no room for a commit", SESSION, "bounds/state")
+def _(m: Mutation) -> None:
+    c, _ = m.find(outstanding)
+    m.state(c.actor, c.i, lambda x: x.setdefault("descs", {}).update(big={"text": "d" * (3 << 20)}), until=c.i + 1)
+
+
+@case("a request whose answer has no room", SESSION, "bounds/reserved")
+def _(m: Mutation) -> None:
+    c, _ = m.find(outstanding)
+    free = checks.STATE - checks.held_bytes(c.final) - checks.ANSWER // 2
+    m.state(c.actor, c.i, lambda x: x.setdefault("descs", {}).update(big={"text": "d" * free}), until=c.i + 1)
+
+
+@case("an operation started with no room for its outcome", RESOLVED, "bounds/outcome")
+def _(m: Mutation) -> None:
+    c, _ = m.find(lambda c: c.type == "std.sandbox" and c.final is not None
+                  and any(e["st"] == "intent" and e["req"]["op"] == "run" for e in c.final.get("record") or []))
+    free = checks.STATE - len(codec.encode({"type": c.type, "state": c.final})) - checks.RESULT // 2
+    m.state(c.actor, c.i, lambda x: x.update(padding="d" * free), until=c.i + 1)
+
+
+@case("a request's text kept once it is dispatched", SESSION, "bounds/content")
+def _(m: Mutation) -> None:
+    c, k = m.find(outstanding)
+    m.state(c.actor, c.i, lambda x: k in x.get("requests", {}) and x["requests"][k].update(text="t" * 300), until=c.i + 1)
+
+
+@case("an answer above its room recorded", SESSION, "bounds/result")
+def _(m: Mutation) -> None:
+    c, (k, r) = m.find(finished)
+    e, v = next((e, v) for e, v in c.reads if v["p"] == "reply" and v["out"] == r["out"])
+    out = {"ok": {"text": "z" * checks.room_of({**r, "status": "dispatched"})}}
+    m.message(c.i, e, lambda w: w == v, lambda w: w.update(out=out), read=True)
+    m.state(c.actor, c.i, lambda x: k in x["requests"] and x["requests"][k].update(out=out))
+
+
+@case("an answer within its room said to be too large", SESSION, "session/result")
+def _(m: Mutation) -> None:
+    c, (k, r) = m.find(finished)
+    m.state(c.actor, c.i, lambda x: k in x["requests"] and x["requests"][k].update(out={"refused": "result_too_large"}, own=True))
 
 
 @pytest.mark.parametrize("name", list(CASES))

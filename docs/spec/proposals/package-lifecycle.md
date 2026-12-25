@@ -76,7 +76,7 @@ polls the committed answer.
   store; the Configurator records it as given.
 - §2: implemented as written. The target's `overrides` lists what a user may set; the standard
   definition allows `limits` only.
-- §3: `entelia_std/stream.py`. The reference is `stream:<session>`; U gives it to its Agents, and
+- §3: `entelia_std/stream.py`. The reference is `stream:<session>:<conversation>` (since 2026-12-17; the session's alone before); U gives it to its Agents, and
   the contract checks that an Agent holds only its own session's. The credential is HMAC(reference)
   under the store's `stream_key` (no per-session issue, no secret in state). The Model posts deltas
   when its backend has `infer_stream`: the scripted one, and the OpenAI-compatible one with `stream:
@@ -133,7 +133,7 @@ polls the committed answer.
     without the disabled list: a package that is not withdrawn, not acknowledged, in a switch, or
     named by the system's plan (`in_plan`) is refused before anything is disabled. `--dry-run`
     shows the executors that would wait.
-  - `unhostable` lists the executors of uninstalled types, with their pending calls.
+  - `unhostable` lists the executors of uninstalled types, with the requests they have read and the calls they made (`tasks`), and `executable: true` for one with something to take: a call sent to it waits in its channel, unread, so it is not among its `tasks`.
   - `purge` refuses outside a quiesced boundary: an enabled credential, or the unrestricted
     `worker_token_file` accepted (E10-08). Inside it, it stages the candidates, checks the
     boundary, the credential names and the executor types again, then deletes. A change seen

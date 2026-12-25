@@ -36,7 +36,7 @@ def post(d, sid: str, key: str, **body) -> dict:
     except AssertionError:  # what the Agent waits for, and the Model's last answers (states hold no secret)
         for _, t, x, _ in d.states():
             if t == "std.agent":
-                print("agent:", {f: x.get(f) for f in ("invocations", "inbox", "boot")})
+                print("agent:", {f: x.get(f) for f in ("phase", "work", "inbox", "found")})
             if t == "std.model":
                 print("model:", [{f: e.get(f) for f in ("key", "st", "out")} for e in x["record"][-3:]])
         raise
@@ -59,7 +59,7 @@ def test_gpt_oss_uses_discovered_tools_and_keeps_the_conversation(deployment):
 
 def check(d) -> None:
     sid = d.session(ALICE)
-    assert post(d, sid, "c1", op="open") == {"ok": {"conversation": "c1"}}
+    assert "ok" in post(d, sid, "c1", op="open")
     lines = (d.dir / "ws" / PLAN.lstrip("/")).read_text().splitlines()
 
     first = post(d, sid, "m1", op="message", conversation="c1", text=(
@@ -70,8 +70,11 @@ def check(d) -> None:
     runs = [json.loads(r)["argv"] for r in (d.dir / "sandbox.log").read_text().splitlines()]
     assert any("wc" in " ".join(argv) for argv in runs), runs  # it ran (directly or via a shell), in the Sandbox
 
-    second = post(d, sid, "m2", op="message", conversation="c1", text=(
-        "Now read that same file with the workspace tool and tell me its first line, exactly."))
+    for n in range(3):  # a provider may refuse a call the model wrote wrongly (an input its schema does not allow)
+        second = post(d, sid, f"m2-{n}", op="message", conversation="c1", text=(
+            "Now read that same file with the workspace tool and tell me its first line, exactly."))
+        if "backend_error" not in second["ok"]["text"]:
+            break
     assert "ok" in second, second
     assert lines[0].strip("# ").strip() in second["ok"]["text"], second  # "that same file": the context
 

@@ -5,16 +5,18 @@ Worker's (``targets.connection``); the model and options are the executor's."""
 from __future__ import annotations
 
 import http.client
-import json
 import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from .protocol import result
-from entelia_std import runtime
+from entelia.errors import Transient
+from entelia_std import decimals, runtime
 
+from .protocol import result
 from .targets import BackendError
 
+# what reading an answer of another shape raises, or one that is no JSON or nested without end
+UNREADABLE = (KeyError, IndexError, TypeError, AttributeError, ValueError)
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
 
 
@@ -23,9 +25,9 @@ def _arguments(text: str) -> Any:
     complete object followed only by closing brackets is that object. Anything else that is not
     one JSON text raises ValueError (not an inference result)."""
     try:
-        return json.loads(text or "{}")
+        return decimals.loads(text or "{}")
     except ValueError:
-        obj, i = json.JSONDecoder().raw_decode(text.strip())
+        obj, i = decimals.decoder.raw_decode(text.strip())
         if text.strip()[i:].strip(" \n\t}]"):
             raise
         return obj
@@ -41,7 +43,7 @@ def _once(arguments: str) -> str:
     """A call's streamed arguments as one JSON text. Some providers send the complete arguments
     again in a later chunk; the same object twice is that object. Different objects at one index
     are not one call: left as they are, they are refused as not an inference result."""
-    dec, objs, i = json.JSONDecoder(), [], 0
+    dec, objs, i = decimals.decoder, [], 0
     text = arguments.strip()
     try:
         while i < len(text):
@@ -51,10 +53,12 @@ def _once(arguments: str) -> str:
                 i += 1
     except ValueError:
         return arguments
-    return json.dumps(objs[0]) if len(objs) > 1 and all(o == objs[0] for o in objs) else arguments
+    return decimals.dumps(objs[0]) if len(objs) > 1 and all(o == objs[0] for o in objs) else arguments
 
 
 class ChatCompletions:
+    effect = "read"  # the protocol's completions only answer; a service that acts by itself is declared by its operator (``model_services.<name>.effect``)
+
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any]) -> None:
         if not conn.get("endpoint"):
             raise ValueError("an openai-compatible target needs a service or an endpoint")
@@ -70,11 +74,11 @@ class ChatCompletions:
                 out.append({"role": "user", "content": m["text"]})
             elif m["role"] == "assistant":
                 calls = [{"id": c["id"], "type": "function",
-                          "function": {"name": c["name"], "arguments": json.dumps(c["input"], sort_keys=True)}}
+                          "function": {"name": c["name"], "arguments": decimals.dumps(c["input"], sort_keys=True)}}
                          for c in m.get("calls", [])]
                 out.append({"role": "assistant", "content": m.get("text") or None, **({"tool_calls": calls} if calls else {})})
             else:
-                content = m["content"] if isinstance(m["content"], str) else json.dumps(m["content"], sort_keys=True)
+                content = m["content"] if isinstance(m["content"], str) else decimals.dumps(m["content"], sort_keys=True)
                 out.append({"role": "tool", "tool_call_id": m["id"], "content": content})
         return out
 
@@ -88,12 +92,14 @@ class ChatCompletions:
 
     @staticmethod
     def _assembled(lines: Any, on_delta: Callable[[str], None]) -> dict:
-        text, calls, finish = [], {}, None
+        calls: dict[int, list[dict[str, Any]]] = {}  # tool call fragments by their index in the stream
+        text, finish, done = [], None, False
         for raw in lines:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
+            done = done or line == "data: [DONE]"
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
-            chunk = json.loads(line[5:])
+            chunk = decimals.loads(line[5:], constants=True)
             if isinstance(chunk.get("error"), dict):  # an error sent in the stream (after a 200)
                 raise BackendError(f"the backend failed in the stream: {str(chunk['error'].get('message'))[:300]}")
             choice = (chunk.get("choices") or [{}])[0]
@@ -111,6 +117,8 @@ class ChatCompletions:
                 acc["function"]["name"] += f.get("name") or ""
                 acc["function"]["arguments"] += f.get("arguments") or ""
             finish = choice.get("finish_reason") or finish
+        if finish is None and not done:
+            raise Transient("the stream ended before the answer did")
         for at in calls.values():
             for acc in at:
                 acc["function"]["arguments"] = _once(acc["function"]["arguments"])
@@ -127,22 +135,24 @@ class ChatCompletions:
             body["tools"] = tools
         if "maxTokens" in (request.get("options") or {}):
             body["max_tokens"] = request["options"]["maxTokens"]
+        if "temperature" in (request.get("options") or {}):
+            body["temperature"] = request["options"]["temperature"]
         headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.secret}"} if self.secret else {})}
         if on_delta is not None:
             body["stream"] = True
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        req = urllib.request.Request(self.url, data=decimals.dumps(body).encode(), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
                 try:
-                    answer = json.loads(r.read()) if on_delta is None else self._assembled(r, on_delta)
-                except ValueError as e:
+                    answer = decimals.loads(r.read(), constants=True) if on_delta is None else self._assembled(r, on_delta)
+                except UNREADABLE as e:
                     raise BackendError(f"the response is not an inference result: {e}") from None
         except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
             if e.code in runtime.TRANSIENT_STATUS:
-                raise runtime.Transient(f"HTTP {e.code}") from None
+                raise Transient(f"HTTP {e.code}") from None
             raise BackendError(f"HTTP {e.code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:  # timeouts included
-            raise runtime.Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
+            raise Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
         try:
             choice = answer["choices"][0]
             msg = choice.get("message") or {}
@@ -150,12 +160,12 @@ class ChatCompletions:
             for c in msg.get("tool_calls") or []:
                 args = _arguments(c["function"].get("arguments") or "{}")
                 name = _name(c["function"].get("name"))
-                if not isinstance(args, dict) or not isinstance(c.get("id"), str) or not isinstance(name, str):
+                if not decimals.is_object(args) or not isinstance(c.get("id"), str) or not isinstance(name, str):
                     raise ValueError("not a call")
                 calls.append({"id": c["id"], "name": name, "input": args})
             text = msg.get("content") or ""
             if not isinstance(text, str):
                 raise ValueError("not a text")
-        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
+        except UNREADABLE as e:
             raise BackendError(f"the response is not an inference result: {e}") from None
         return result(text, calls, STOPS.get(choice.get("finish_reason")))

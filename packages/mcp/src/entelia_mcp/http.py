@@ -31,15 +31,16 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import json
 import threading
 import time
 from typing import Any
 
 import httpx
 
+from entelia_std import decimals
+
 from .backend import Uncertain
-from .client import PROTOCOL
+from .client import PROTOCOL, answers
 
 
 def _sse_messages(text: str) -> list[dict]:
@@ -49,7 +50,7 @@ def _sse_messages(text: str) -> list[dict]:
             data.append(line[5:].lstrip(" "))
         elif line == "" and data:
             try:
-                out.append(json.loads("\n".join(data)))
+                out.append(decimals.loads("\n".join(data), constants=True))
             except ValueError:
                 pass
             data = []
@@ -59,10 +60,10 @@ def _sse_messages(text: str) -> list[dict]:
 def _answer(r: httpx.Response, id_: int) -> dict | None:
     kind = r.headers.get("content-type", "")
     try:
-        messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [r.json()]
+        messages = _sse_messages(r.text) if kind.startswith("text/event-stream") else [decimals.loads(r.content, constants=True)]
     except ValueError:
         return None
-    return next((m for m in messages if isinstance(m, dict) and m.get("id") == id_), None)
+    return next((m for m in messages if answers(m, id_)), None)
 
 
 class _Session:
@@ -76,11 +77,11 @@ class _Session:
         self.next_id = 1
         self.used = time.monotonic()
         self.lock = threading.Lock()
-        self.open = False
+        self.open = self.closed = False
 
     def post(self, message: dict, sent_matters: bool) -> tuple[httpx.Response | None, dict | None]:
         try:
-            r = self.http.post(self.url, json=message, headers=self.headers)
+            r = self.http.post(self.url, content=decimals.dumps(message).encode(), headers=self.headers)
         except httpx.ConnectError as e:  # nothing reached the server
             return None, {"error": {"message": f"cannot connect: {type(e).__name__}"}}
         except httpx.HTTPError as e:
@@ -102,6 +103,7 @@ class _Session:
         r, err = self.post(init, sent_matters=False)
         if err is not None:
             return err
+        assert r is not None  # post has a response whenever it has no error
         answer = _answer(r, 0) if r.status_code < 400 else None
         if answer is None or "result" not in answer:
             return answer or {"error": {"message": f"initialize: HTTP {r.status_code}"}}
@@ -120,6 +122,7 @@ class _Session:
             r, err = self.post(msg, sent_matters=True)
             if err is not None:
                 return err
+            assert r is not None  # post has a response whenever it has no error
             if r.status_code == 404 and "Mcp-Session-Id" in self.headers and not attempt:
                 # the server ended the session; it did not process the request: open it again
                 self.open = False
@@ -138,7 +141,7 @@ class _Session:
                 self.http.delete(self.url, headers=self.headers)
             except httpx.HTTPError:
                 pass
-        self.open = False
+        self.open, self.closed = False, True
         self.http.close()
 
 
@@ -176,12 +179,19 @@ class HttpClient:
     def session(self, server: str, requests: list[dict], secret: str | None) -> list[dict]:
         self._expire()
         key = (self.url, hashlib.sha256((secret or "").encode()).hexdigest())
+        while (answers := self._in_session(key, requests, secret)) is None:
+            pass  # closed while we waited for it: nothing was sent, and the next one is new
+        return answers
+
+    def _in_session(self, key: tuple[str, str], requests: list[dict], secret: str | None) -> list[dict] | None:
         with _POOL_LOCK:
             s = _POOL.get(key)
             if s is None:
                 s = _POOL[key] = _Session(self.url, self.timeout_s, secret)
             s.used = time.monotonic()  # taken: never idle to _expire before its lock is held (F.3 audit)
         with s.lock:
+            if s.closed:
+                return None
             s.used = time.monotonic()
             if not s.open and (failed := s.initialize()) is not None:
                 return [failed for _ in requests]

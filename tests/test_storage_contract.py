@@ -11,6 +11,7 @@ from entelia_workspace import Workspace
 from entelia_workspace.backend import OutOfScope, Unavailable
 from entelia_workspace.storage import LocalStorage
 
+from fixtures.files import unversioned
 from fixtures.minio import free_port, minio, s3_storage  # noqa: F401
 
 
@@ -36,6 +37,14 @@ def test_written_text_reads_back_and_is_replaced_whole(store):
     assert store.read("users", A, "/u/alice/notes") is None  # a directory is not text
 
 
+def test_a_range_of_a_file_is_read_alone(store):
+    text = "0123456789" * 10
+    store.write("users", "/users/alice", "/users/alice/r.txt", text)
+    part = lambda at, n, path="r.txt": store.read_range("users", "/users/alice", f"/users/alice/{path}", at, n)  # noqa: E731
+    assert part(0, 5) == b"01234" and part(95, 50) == b"56789" and part(99, 1) == b"9"
+    assert part(0, 5, "absent.txt") is None
+
+
 def test_listing_names_the_immediate_children(store):
     for p in ("/u/alice/a/x.txt", "/u/alice/a/b/y.txt", "/u/alice/a/b/z.txt", "/u/alice/ab.txt"):
         store.write("users", A, p, "t")
@@ -46,7 +55,7 @@ def test_listing_names_the_immediate_children(store):
 
 def test_stat_tells_files_from_directories_and_missing(store):
     store.write("users", A, "/u/alice/d/f.txt", "12345")
-    assert store.stat("users", A, "/u/alice/d/f.txt") == {"kind": "file", "size": 5}
+    assert unversioned(store.stat("users", A, "/u/alice/d/f.txt")) == {"kind": "file", "size": 5}
     assert store.stat("users", A, "/u/alice/d") == {"kind": "dir"}
     assert store.stat("users", A, "/u/alice/nothing") is None
 
@@ -80,7 +89,7 @@ def test_the_program_answers_through_the_backend(store):
     """The Workspace's operations over this backend, read-only scopes included."""
     op = lambda mode, req: Workspace.operate(store, "users", A, mode, req["path"], req)  # noqa: E731
     assert op("rw", {"op": "write", "path": "/u/alice/t.txt", "text": "hi"}) == P.ok()
-    assert op("r", {"op": "read", "path": "/u/alice/t.txt"}) == P.ok({"text": "hi"})
+    assert unversioned(op("r", {"op": "read", "path": "/u/alice/t.txt"})) == P.ok({"text": "hi"})
     assert op("r", {"op": "write", "path": "/u/alice/t.txt", "text": "no"}) == P.refused("read_only")
     assert op("r", {"op": "list", "path": "/u/alice"}) == P.ok({"names": ["t.txt"]})
 
@@ -159,7 +168,7 @@ def test_one_worker_serves_executors_of_different_backends(minio, tmp_path):
                 targets.resolve(driver, resource, runtime.config())
         # a replacement Worker binding the same resource names reaches the same storage
         runtime.configure({"storage": {"local-users": str(tmp_path / "local")}, "s3": dict(s3.targets)})
-        assert run(ob, {"op": "read", "path": "/u/alice/x"}) == P.ok({"text": "in the bucket"})
+        assert unversioned(run(ob, {"op": "read", "path": "/u/alice/x"})) == P.ok({"text": "in the bucket"})
     finally:
         runtime.configure({})
 
@@ -177,7 +186,7 @@ def test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it(mi
     by_name = {**s3.targets["users"], "endpoint": minio["url"].replace("127.0.0.1", "localhost")}
     for t in (s3.targets["users"], by_name):
         store = targets.resolve("s3", "users", {"s3": {"users": t}})
-        assert Workspace.operate(store, "users", A, "rw", "/u/alice/x", {"op": "read", "path": "/u/alice/x"}) == \
+        assert unversioned(Workspace.operate(store, "users", A, "rw", "/u/alice/x", {"op": "read", "path": "/u/alice/x"})) == \
             P.ok({"text": "the one"})
     for wrong in ("ident-other", "ident-unstamped"):  # the same bucket, another root: another storage
         other = s3_storage(minio["url"], root=wrong)
@@ -198,15 +207,18 @@ def test_a_resource_is_served_by_its_own_identity_never_by_a_name_bound_to_it(mi
 def test_the_identity_entry_is_never_a_users_file(monkeypatch, tmp_path):
     """The root scope's holder neither sees, reads, writes nor deletes the identity entry."""
     from entelia_std import runtime
+    from entelia.wire import Endpoint, Init
+    from entelia_std.keyed import Job
+    from types import SimpleNamespace
     from entelia_workspace import WorkspaceState
     (tmp_path / "w").mkdir()
     (tmp_path / "w" / ".entelia-resource").write_text('{"resource": "users"}')
     (tmp_path / "w" / "a.txt").write_text("a")
     runtime.configure({"storage": {"users": str(tmp_path / "w")}})
-    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: ("end", "/", "rw")))  # the root scope
+    monkeypatch.setattr(Workspace, "scope", staticmethod(lambda s, via: SimpleNamespace(prefix="/", mode="rw")))  # the root scope
     try:
         ws, s = Workspace(), WorkspaceState(resource="users", driver="filesystem")
-        call = lambda req: ws.invoke(s, {"via": "end", "req": req})  # noqa: E731
+        call = lambda req: ws.invoke(s, Job(Endpoint(Init(0), "+"), 1, req))  # noqa: E731
         assert call({"op": "list", "path": "/"}) == P.ok({"names": ["a.txt"]})
         for req in ({"op": "read", "path": "/.entelia-resource"}, {"op": "write", "path": "/.entelia-resource", "text": "x"},
                     {"op": "delete", "path": "/.entelia-resource"}, {"op": "stat", "path": "/.entelia-resource/x"}):

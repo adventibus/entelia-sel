@@ -39,6 +39,7 @@ from entelia_core.bootstrap import DEFINITION, bootstrap, m0
 from entelia_core.definitions import load  # noqa: E402
 from entelia_session.client import SessionClient  # noqa: E402
 from entelia_session.gateway import Gateway  # noqa: E402
+from entelia_std import decimals, effects, effects_admin  # noqa: E402
 from entelia_std.protocol import state_of  # noqa: E402
 
 DEFINITIONS = HERE.parent / "definitions"
@@ -46,7 +47,7 @@ DEFINITIONS = HERE.parent / "definitions"
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave", "tok-erin": "erin"}
 SESSION = ["session:task", "session:respond", "session:open", "session:message", "session:stop", "session:close", "session:refresh", "session:file",
-           "session:end", "session:reserve", "session:release", "session:lane_close"]  # the lanes: request-identity.md R7
+           "session:resolve", "session:end", "session:reserve", "session:release", "session:lane_close"]  # the lanes: request-identity.md R7
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:models", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
               "use:acme", "use:docs", "use:agents", "credential:mcp", *SESSION, "session:delegate"],  # docs: test_extensibility
@@ -87,16 +88,22 @@ class Deployment:
     clients: dict = field(default_factory=dict)  # (token, session) → SessionClient
     submitted: list = field(default_factory=list)  # every input sent to a session's U: {alias, id, by, body}
     gateway: Any = None
+    lost_in_gap: list = field(default_factory=list)  # the rows of calls the test made and then lost with the ledger
+    forgotten: bool = False  # the test checked the history itself, then had the Engine forget it
 
     def worker_env(self, pool: str) -> dict:
         """A pool's environment: the acme pool alone has acme's code; every other Worker knows the
         package by its metadata only (a copy of its manifest and descriptor, ENTELIA_CATALOG)."""
+        # A Worker on the tests' interpreter imports what the tests import (their PYTHONPATH: the SDK and SEL under
+        # test), never whatever that interpreter has installed; one in a package's environment imports only that.
+        inherited = [os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else []
         if pool in THIRD_PARTY:
-            return {**os.environ, "PYTHONPATH": f"{HERE}:{HERE / 'thirdparty'}"}
-        if self.envs is not None:  # the package's own environment; the tests' fixtures only from here
+            return {**os.environ, "PYTHONPATH": os.pathsep.join([str(HERE), str(HERE / "thirdparty"), *inherited])}
+        if self.envs is not None and (self.envs / pool).is_dir():  # the package's own environment; the tests' fixtures only from here
             env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")}
             return {**env, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": self.catalogs()}
-        return {**os.environ, "PYTHONPATH": str(HERE), "ENTELIA_CATALOG": str(self.dir / "catalog" / "acme_echo")}
+        catalog = self.catalogs() if self.envs is not None else str(self.dir / "catalog" / "acme_echo")
+        return {**os.environ, "PYTHONPATH": os.pathsep.join([str(HERE), *inherited]), "ENTELIA_CATALOG": catalog}
 
     def worker_cfg(self, pool: str) -> Path:
         """The Worker configuration; a Worker from an artifact environment also gets the system's
@@ -121,7 +128,7 @@ class Deployment:
         return os.pathsep.join([*known, str(self.dir / "catalog" / "acme_echo")])
 
     def python(self, pool: str) -> str:
-        if self.envs is not None and pool in self.pools:  # every pool of an artifacts deployment
+        if self.envs is not None and (self.envs / pool).is_dir():  # every pool of an artifacts deployment
             return str(self.envs / pool / "bin" / "python")
         return sys.executable
 
@@ -222,7 +229,21 @@ class Deployment:
         records = self.records()
         retained.keep(retained.reader(self.server)[0], records[:len(h) - 1], policy=POLICY)
         taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
-        return checks.all_checks(h, policy.allow, records, taken)  # records past J≤len(h)-1 are never read
+        return checks.all_checks(h, policy.allow, records, taken) + self.effect_violations(h, policy.allow)
+
+    def effect_violations(self, h: Any, allow: Any) -> list[str]:
+        """The effect ledger against the history, the services' logs and the Engine's outcomes."""
+        from entelia_conformance import effects as checker
+        cfg = json.loads(self.cfg.read_text())
+        engine = effects_admin.Engine(self.server.direct_url, self.server.token("admin.token"), self.server.token("worker.token"))
+        executed = []
+        for log, field_ in (("sandbox.log", "call_id"), ("mcp-started.log", "key"), ("mcp.log", "key")):
+            path = self.dir / log
+            if path.exists() and not (log == "mcp.log" and (self.dir / "mcp-started.log").exists()):
+                executed += [v for line in path.read_text().splitlines() if (v := json.loads(line).get(field_))]
+        return checker.ledger(checker.dump(cfg["effect_ledger"]), h, allow, executed,
+                              lambda x, n: engine.outcome(x, n)["status"], restored=engine.point()["generation"] > 0,  # the first is 0
+                              lost=self.lost_in_gap)
 
     # ---- the input evidence of request-identity.md §7 -----------------------------------------------
 
@@ -250,6 +271,10 @@ class Deployment:
         r = _CLIENT.request(method, self.gateway_url + path, json=body or {}, timeout=60,
                             headers={"Authorization": f"Bearer {token}"})
         return r.status_code, r.json()
+
+    def gateway_text(self, token: str, path: str) -> str:
+        """A GET's answer as the text it is (a number as it is written)."""
+        return _CLIENT.get(self.gateway_url + path, headers={"Authorization": f"Bearer {token}"}).text
 
     def session(self, token: str) -> str:
         status, body = self.call("POST", "/v1/sessions", token)
@@ -363,14 +388,15 @@ def supervise(dep: "Deployment") -> None:
                                 on_handoff=handed, on_withdrawn=withdrawn, log=lambda m: None)
 
 
-def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0) -> dict:
+def configure(server: Any, admin_token: str, plan: list[dict], lock: dict | None = None, timeout: float = 90.0,
+              namespace: str | None = None) -> dict:
     """The Admin User's bootstrap calls (``standard.bootstrap``), each stage awaited; the answers."""
     admin = {"Authorization": f"Bearer {admin_token}"}
 
     def results():
         return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
 
-    for stage in bootstrap(plan, lock):
+    for stage in bootstrap(plan, lock, namespace):
         for c in stage:
             raw = base64.b64encode(json.dumps(c).encode()).decode()
             httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
@@ -484,6 +510,8 @@ def deployment(request, start_server, tmp_path: Path):
     mcp_tools: dict = {"command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
     mcp_proc, oauth, procs, dep_dex = None, {}, [], None
     gateway_port = _free_port()  # known before the Workers' configuration: the OAuth redirect names it
+    if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] == "numbers":
+        mcp_tools = {"command": [sys.executable, str(HERE / "number_mcp_server.py"), str(d)]}
     if (m := request.node.get_closest_marker("mcp")) is not None and m.args[0] in ("http", "oauth"):
         import socket
         with socket.socket() as sock:
@@ -517,10 +545,18 @@ def deployment(request, start_server, tmp_path: Path):
     supervised = request.node.get_closest_marker("supervised") is not None
     if supervised:  # every Worker under a per-version credential the package supervisor issues (E-10)
         has_e10(request)
+    # the Engine's limit for one request, when a test sets it: the same for the Workers and the gateway
+    commit_bytes = (m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {}).get("max_request_bytes")
     server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200,
-                                 **({"server.unrestricted_worker_token": False} if supervised else {})},
+                                 **({"server.unrestricted_worker_token": False} if supervised else {}),
+                                 **({"server.max_request_bytes": commit_bytes} if commit_bytes else {})},
                           oracle=request.node.get_closest_marker("scale") is None
                           and request.node.get_closest_marker("store_replaced") is None)
+    # what the operator makes before any Worker starts: the system's namespace, and its effect ledger
+    namespace, ledger = effects.new_namespace(), d / "effects" / "tools.sqlite"
+    effects_admin.init(ledger, namespace, effects_admin.now_of(
+        effects_admin.Engine(server.direct_url, server.token("admin.token"))))
+    effect_ledger = {"effect_ledger": str(ledger), "system_namespace": namespace}
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
@@ -535,6 +571,7 @@ def deployment(request, start_server, tmp_path: Path):
                            "inference-b": {"endpoint": inference["inference-b"][1], "secret": "inference-b"},
                            "openrouter": {"endpoint": "https://openrouter.ai/api/v1", "secret": "openrouter"}},
         "sandbox_drivers": sandbox_drivers, "sandbox_root": str(d / "sandboxes"),
+        **effect_ledger, "health_dir": str(d / "health"),
         "stream_url": f"http://127.0.0.1:{gateway_port}",  # streamed output (entelia_std.stream)
         **(m.args[0] if (m := request.node.get_closest_marker("worker_config")) is not None else {})}))
     identity: dict = {"users_file": str(d / "users.json")}
@@ -547,17 +584,19 @@ def deployment(request, start_server, tmp_path: Path):
                              "principal_claim": "preferred_username"}}
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), **identity,
-                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store})
+                  "vault_dir": str(d / "vault"), "oauth": oauth, **secret_store, **effect_ledger,
+                  **({"max_request_bytes": commit_bytes} if commit_bytes else {})})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server(port=gateway_port)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep_storage = storage
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}", admin_token=gw.alias_token("admin"))
     dep.gateway = gw
+    request.addfinalizer(lambda: [p.kill() for p in dep.workers.values() if p.poll() is None])  # also if the setup fails later
 
     def submit(alias: str, body: dict, generation: int | None = None) -> int:
         """The gateway's submit, recording each input to a ``U`` for the checker (§7 evidence)."""
-        raw = base64.b64encode(json.dumps(body).encode()).decode()
+        raw = base64.b64encode(decimals.dumps(body).encode()).decode()
         r = gw.http.post(f"/v1/external/{alias}/inputs",
                          json={"input": raw, **({"expected_generation": generation} if generation is not None else {})},
                          headers={"Authorization": f"Bearer {gw.alias_token(alias)}"})
@@ -610,11 +649,12 @@ def deployment(request, start_server, tmp_path: Path):
         else:
             os.environ["ENTELIA_CATALOG"] = known
     configure(server, dep.admin_token, plan,
-              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None)
+              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None,
+              namespace=namespace)
     if dep.envs is not None:
         dep.export_lock()
-    if supervised:  # the Session Provider binds its alias at its first activation, on its own Worker
-        until(lambda: any(e["alias"] == "sessions" for e in dep.server.admin().exposure()["exposure"]), 60, "sessions bound")
+    # the Session Provider binds its alias at its first activation: until then no session can be asked for
+    until(lambda: any(e["alias"] == "sessions" for e in dep.server.admin().exposure()["exposure"]), 60, "sessions bound")
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
@@ -630,7 +670,7 @@ def deployment(request, start_server, tmp_path: Path):
                                capture_output=True, text=True, check=False)
         for c in found.stdout.split():
             subprocess.run(["docker", "rm", "-f", c], capture_output=True, check=False)
-    problems += [f"contract: {v}" for v in dep.contract_violations()]
+    problems += [f"contract: {v}" for v in ([] if dep.forgotten else dep.contract_violations())]
     # production.md C5: no configured secret anywhere in the history, the states or the logs
     configured = [v for v in json.loads((d / "secrets.json").read_text()).values() if isinstance(v, str)]
     problems += [f"secret leaked into {w}" for w in secret_leaks(dep, configured + scanned)]

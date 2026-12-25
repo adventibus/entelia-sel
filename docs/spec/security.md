@@ -58,9 +58,11 @@ cannot tell a secret from data. So the obligation lies with the programs and the
 |---|---|---|
 | $H_{\mathcal F_T}$ effect classes | each Tool declares one class; a service with mixed operations takes the most demanding | correctness of the external function |
 | $H_{\mathrm{NR}}$ | invocation only in the introducing activation (`programs.md` §5) | that an invocation under way when the right is lost did not happen |
-| Deduplicated class | idempotency key `(spawn channel, end, κ)` passed to the external service | that the service honours it ($H_{\mathcal F_T}$) |
+| Deduplicated class | the call's `call_id` as idempotency key, passed to the external service | that the service honours it ($H_{\mathcal F_T}$) |
 | Uncertain outcome | the Tool answers `uncertain` for an open intent; callers retry with a new key | exactly-once; that the earlier effect did or did not happen |
 | Restore | journal semantics only; the gateway shows the retained state; a result observed before a restore may disappear | undo of any external effect, workspace content, issued credential or sandbox runtime (SEL11, SEL12) |
+| External effects across a restore | every invocation of a class other than `read` is reserved first in a ledger outside the store (`programs.md` §5.1); none is repeated beyond its class; abandoned ones are reported; an `uncertain` one is settled by the user, on evidence | exactly-once; external rollback; unrestricted live restore; that a ledger and its head file both put back to one earlier moment are noticed |
+| The ledger's contents | requests (without credentials or file contents) and results up to 64 KiB: restricted operational data, mode 0600, read only by the operator's command, removed with their row, never logged | encryption at rest |
 | Worker failure | committed state survives; uncommitted computation is lost and recomputed | liveness: that a Worker comes back, a reply arrives, a question is answered |
 
 ## 5. Resources and isolation

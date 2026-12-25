@@ -1,15 +1,5 @@
 {
  "params": {
-  "closing": {
-   "anyOf": [
-    {
-     "type": "string"
-    },
-    {
-     "type": "null"
-    }
-   ]
-  },
   "driver": {
    "type": "string"
   },
@@ -36,9 +26,8 @@
  },
  "public": {},
  "state": {
-  "closing": null,
   "driver": "bwrap",
-  "env": null,
+  "format": 4,
   "spawn": null,
   "ws": null
  },

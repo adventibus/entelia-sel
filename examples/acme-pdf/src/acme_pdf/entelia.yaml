@@ -7,6 +7,7 @@ programs:
   - type: acme.pdf
     entrypoint: "acme_pdf:Pdf"
     init: init/acme.pdf.json
+    state: {version: 3, accepts: [3, 3]}
     description:
       kind: pdf
       operations:

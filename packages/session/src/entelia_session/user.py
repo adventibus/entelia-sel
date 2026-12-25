@@ -1,58 +1,140 @@
-"""The User executor (SEL7, SEL9; docs/spec/programs.md §8).
+"""The User executor (SEL7, SEL9; docs/spec/programs.md §8): one for each session, exposed by its Worker as
+``session.<id>``.
 
-**User executor** ``U`` (exposed by its Worker as ``session.<id>``): ingress record I0–I4 keyed by
-the request's ``seq`` in a lane (proposals/request-identity.md, revision 5; ``lanes.py``); a request
-is committed only if BoundAuthorized: the assertion verifies to a
-principal ``u``, ``Allow(u, session:<op>)`` holds, and ``u`` is ``U``'s principal or holds a recorded
-delegation covering the operation (delegations are added only by the principal's admitted
-``delegate`` request). A task goes to a new executor of the configured ``target`` type: for it, ``U``
-asks each scoped service for a new end of the same scope (``derive``), then in one commit creates it
-with a new end to ``R`` as its environment and those ends as its tools, and sends the task. Prompts
-of the session's questions are kept for the user, each named by its channel ι (never reused, so a
-stale response after a restore names no prompt and is refused); a response goes through ι, carrying
-the responder. Everything a user may see is in ``U``'s committed data (K4 egress, SEL21.4).
-"""
+**What a client asks** is recorded once, under its number in a lane (I0–I4; proposals/request-identity.md,
+``lanes``), and only if it is BoundAuthorized: the assertion verifies to a principal ``u``,
+``Allow(u, session:<op>)`` holds, and ``u`` is the session's principal or holds a recorded delegation for the
+operation. A request goes ``accepted → [making →] dispatched → done``, and only the answer to its own dispatch
+makes it done, except for what ``U`` answers by itself (``own``).
+
+**A task** goes to a new Agent (``target``). ``U`` asks each scoped service for a new end of the same scope, and
+for the user's settings; then one commit makes the Agent, with a new end to the registry as its environment and
+those ends as its tools, and sends the task. A conversation (``open``) is the same, and stays.
+
+**A question** of the session is mirrored for the user, named by its channel ι (interaction-lifecycle.md). A
+response goes through ι with its responder, one at a time; the service's reply resolves the question.
+
+**An effect of unknown outcome** (external-effects.md X4) is listed until somebody says what happened. While its
+Agent is there, the decision is the Agent's. An Agent that ends gives ``U`` the channel to settle it, and the
+decision is then ``U``'s: checked with the Tool, committed with its answer, and told to the ledger.
+
+**The end** (``end``): what runs is finished, conversations are closed, the provisioned services told, and the
+client told what could not be cleaned up. When all of that is released, ``U`` stops the registry, then the
+session's own executors, gives every end back and terminates: in this order no two executors hand back the two
+ends of one channel at once. Its alias stays bound in the Engine (engine.md §13).
+
+Everything a user may see is in what ``U`` has committed (K4 egress, SEL21.4)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+from collections.abc import Iterable, Iterator
 from typing import Any
 
-from entelia import (
-    ABSENT,
-    OWN,
-    Endpoint,
-    Idle,
-    Keyed,
-    handle,
-    on_input,
-    packages,
-    transition,
-)
+from entelia import packages
 from entelia.initialization import InitError
-from entelia_std import authz, runtime
+from entelia.raw import Endpoint
+from entelia.standard import HandlerContext, StandardExecutor, TransitionContext, handle, on_input, state
+from entelia_std import authz, bounds, decimals, resolution, runtime, stream
 from entelia_std import protocol as P
-from entelia_std.base import Standard, StdState, json_input
-from entelia_std.fragments import Caller, Environment, Invalid, Server
+from entelia_std.inputs import json_input
+from entelia_std.keyed import Pending, Service
 
 from . import lanes as L
+from .state import (
+    SETTLED,
+    Conversation,
+    Delegation,
+    Phase,
+    Prompt,
+    Request,
+    SessionState,
+    Stage,
+    Unresolved,
+    Untold,
+    most,
+    prompt_id,
+    prompt_of,
+    settled_for_release,
+)
+
+log = logging.getLogger("entelia_session")
+
+PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
+STARTS = ("task", "open")                   # the requests that make an Agent
+RELAYED = ("message", "stop", "close", "refresh", "resolve")    # calls to an open conversation's Agent
+# the requests a delegation may cover (its scope σ); reserve, release and lane_close only if named (R7)
+DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh", "resolve", "reserve", "release", "lane_close")
+UNCOMPARED = ("assertion", "key", "generation")     # R3: "equal" compares every other field (numbers by value)
+# ``file``: the session's own Workspace scope; ``write_…``: a file in parts (programs.md §10.1)
+FILE_ACTIONS = ("read", "write", "list", "stat", "delete", "write_part", "write_end", "write_status", "write_cancel")
+FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive", "offset", "length", "upload", "size", "sha256")
+SETTINGS_MAX = 4096                         # characters of a user's settings file
+SETTLED_PROMPTS = 64                        # R5: the settled prompts kept for the prompt list (``session_limits.settled_prompts``)
+EFFECTS = 256                               # unresolved effects of a session: with so many, no new work is begun
+ORDER = list(Stage)
 
 
-UNCOMPARED = ("assertion", "key", "generation")  # R3: "equal" compares every other field
+class For:
+    """What a call of ours is for; ``about`` is the request's number, unless another is said."""
+    DERIVE = "derive"
+    SETTINGS = "settings"
+    TASK = "task"
+    CONVERSATION = "conv"
+    FILE = "file"
+    CLOSE = "conv.end"                      # a conversation, by the session's end
+    CLOSER = "session.close"                # a service's name
+    CHECK = "effect.check"                  # a ``call_id``
+    RECORD = "effect.record"                # a ``call_id``
+    UNTOLD = "unresolved"                   # a conversation
+
+
+OF_A_REQUEST = (For.DERIVE, For.SETTINGS, For.TASK, For.CONVERSATION, For.FILE)
+
+
+# ---- what is asked ------------------------------------------------------------------------------------------
 
 
 def digest(req: dict) -> str:
-    return hashlib.sha256(json.dumps({k: v for k, v in req.items() if k not in UNCOMPARED},
+    return hashlib.sha256(json.dumps(decimals.normal({k: v for k, v in req.items() if k not in UNCOMPARED}),
                                      sort_keys=True).encode()).hexdigest()
 
 
-PROBE = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape of a state is checked
-# the requests a delegation may cover (its scope σ); reserve, release and lane_close only if named (R7)
-DELEGABLE = ("task", "respond", "open", "message", "stop", "close", "refresh", "reserve", "release", "lane_close")
+def brief(value: Any) -> Any:
+    """What is kept of a request once it is dispatched: its fields, each long text replaced by its
+    length and digest. The text itself is in the outstanding call, and nowhere once it is answered."""
+    if isinstance(value, dict):
+        return {k: brief(v) for k, v in value.items()}
+    if isinstance(value, str) and len(value) > 256:
+        return {"sha256": hashlib.sha256(value.encode()).hexdigest(), "chars": len(value)}
+    return value
 
 
-def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
+def asked_of(value: dict) -> tuple[Any, Any] | None:
+    """A ``task``'s or ``message``'s ``(text, input)``: a text, a structured input (a JSON object, for the target to
+    read), or both; ``None`` if neither is given as such. U forwards them unchanged and reads neither."""
+    text, given = value.get("text"), value.get("input")
+    if text is not None and not isinstance(text, str) or given is not None and not isinstance(given, dict):
+        return None
+    return (text, given) if text is not None or given is not None else None
+
+
+def said_of(r: Any) -> dict:
+    """What a ``task`` or ``message`` gives its target: the text and the structured input, those given."""
+    return {**({"text": r.text} if r.text is not None else {}), **({"input": r.input} if r.input is not None else {})}
+
+
+def digest_of(value: Any) -> Any:
+    """What is kept of a structured input once it is dispatched: its digest and size."""
+    if value is None:
+        return None
+    b = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
+
+
+def admitted(s: SessionState, claims: dict | None, op: Any) -> str | None:
     """``BoundAuthorized_{u0,Del}`` (SEL7.3): the principal ``u`` the assertion authenticates
     (``Auth(k) = (u, c)``), if ``Allow(u, c, q)`` and either ``u = u0`` or a recorded delegation
     ``(u, σ)`` covers ``q``; else ``None``. ``q`` is the request's operation, and ``Allow`` is asked
@@ -62,205 +144,34 @@ def admitted(s: Any, claims: dict | None, op: Any) -> str | None:
     u = claims["sub"]
     if not authz.allow(u, f"session:{op}"):
         return None
-    if u == s.principal or any(d == u and op in scope for d, scope in L.viewed_delegations(s)):
-        return u
-    return None
-
-
-def is_count(x: Any) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
-
-
-def own(out: dict) -> dict:
-    """``U``'s own answer to a request it dispatches to nobody: a refusal, or a decision that is its
-    own (a delegation, a conversation opened, the session ended). Marked so, and kept apart from a
-    task result, which only a reply read for a dispatched request gives (``ResultsGrounded``)."""
-    return {"status": "done", "out": out, "own": True}
-
-
-SETTLED_PROMPTS = 64  # R5: the settled prompts kept for the prompt list (``session_limits.settled_prompts``)
-
-
-def settled_prompts() -> int:
-    """R5's ``settled_prompts``: the deployment's ``session_limits`` value, at least 1, so that a
-    prompt's settled status is always committed before the prompt is dropped."""
-    given = (runtime.config().get("session_limits") or {}).get("settled_prompts", SETTLED_PROMPTS)
-    return max(int(given), 1)
-
-
-def allowed_responders(s: Any) -> list[str]:
-    """R7: ``A = Obs = {u₀} ∪ {u | (u, σ) ∈ Del, respond ∈ σ}``, from the commit's view."""
-    return sorted({s.principal, *(d for d, scope in L.viewed_delegations(s) if "respond" in scope)})
-
-
-def prompt_of(s: Any, pid: Any) -> dict | None:
-    return next((p for p in s.prompts if prompt_id(p["iota"]) == pid), None)
-
-
-def settle(s: Any, p: dict, status: str, **resolved: Any) -> None:
-    """R3, R4: the prompt settles. No response gets anything from it: what one without a result sees
-    of its question is an observation (``observation``)."""
-    s.settled += 1
-    p.update(status=status, settled=s.settled, **resolved)
-
-
-def observation(prompts: list, r: dict) -> dict | None:
-    """What a response with no result sees of its question, once it is settled: ``already_resolved``
-    with the service's ``resolution``, or ``withdrawn``. Not a result: nothing was answered to the
-    response (``ResultsGrounded``), and its entry stays as it is (I0)."""
-    if r["op"] != "respond" or r["status"] == "done":
-        return None
-    p = next((p for p in prompts if prompt_id(p["iota"]) == r.get("prompt")), None)
-    if p is None or p["status"] == "pending":
-        return None
-    if p["status"] == "withdrawn":
-        return {"status": "withdrawn"}
-    return {"status": "already_resolved", "resolution": {"answer": p["answer"], "by": p["by"]}}
-
-
-def settled_for_release(prompts: list, r: dict) -> bool:
-    """Nothing more will happen to the request: done, or a response to a settled question."""
-    return r["status"] == "done" or observation(prompts, r) is not None
-
-
-def running(s: Any) -> bool:
-    """A request is still being carried out (a dispatched response to a withdrawn question is not:
-    nobody will reply to it)."""
-    return any(r["status"] in ("deriving", "ready", "dispatched") and not settled_for_release(s.prompts, r)
-               for r in s.requests.values())
-
-
-def answered(s: Any, seq: Any, prompt: dict, out: dict) -> None:
-    """``reply μ = (κ, r)``: the result of the dispatched response the message names."""
-    r = s.requests.get(str(seq))
-    if r is not None and r["op"] == "respond" and r["status"] == "dispatched" and r["prompt"] == prompt_id(prompt["iota"]):
-        r.update(status="done", out=out)
-
-
-def told_on(c: Any, m: Any) -> dict | None:
-    """The prompt whose ι the message names and came on (``+``/``-``: ``U``'s end of it)."""
-    return next((p for p in c.state.prompts if p["iota"] == P.ref(c.via)), None) if P.names_channel(c.via, m) else None
-
-
-def dispatchable(g: Any) -> str | None:
-    """R2, R3: the first ``accepted`` response (lowest seq) to a pending prompt no response was
-    written for yet, whose ι ``U`` holds."""
-    s = g.state
-    for k in sorted((k for k, r in s.requests.items() if r["op"] == "respond" and r["status"] == "accepted"), key=int):
-        p = prompt_of(s, s.requests[k]["prompt"])
-        if p is not None and p["status"] == "pending" and p.get("sent") is None and g.owns(P.ep(p["iota"])):
-            return k
-    return None
-
-
-def whole(g: Any, iota: Any) -> bool:
-    """ι's two ends are both here, with nothing unread on either (R4)."""
-    e = P.ep(iota)
-    ends = g.view.endpoints
-    return e in ends and e.dual in ends and not len(ends[e]) and not len(ends[e.dual])
-
-
-def withdrawable(g: Any) -> dict | None:
-    return next((p for p in g.state.prompts if p["status"] == "pending" and whole(g, p["iota"])), None)
-
-
-def droppable(g: Any) -> dict | None:
-    """R5: a settled prompt no unreleased response names, outside the last ``settled_prompts``,
-    whose ι ``U`` can close (both ends, nothing unread) or give back (its own end only)."""
-    s, keep = g.state, settled_prompts()
-    for p in s.prompts:
-        if p["status"] == "pending" or p["settled"] > s.settled - keep:
-            continue
-        pid = prompt_id(p["iota"])
-        if any(r["op"] == "respond" and r.get("prompt") == pid for r in s.requests.values()):
-            continue
-        e = P.ep(p["iota"])
-        if whole(g, p["iota"]) or (g.owns(e) and e.dual not in g.view.endpoints):
-            return p
-    return None
-
-
-def prompt_id(iota: P.Ref) -> str:
-    """A prompt's external identity: the name of its channel ι, allocated once and never again,
-    restores included (CEM G3), so no later prompt can take it."""
-    (kind, parts), = iota["chan"].items()
-    return ".".join([kind, *map(str, parts if isinstance(parts, list) else [parts])])
-
-
-class SessionState(StdState):
-    principal: str = ""
-    session: str = ""
-    alias: str = ""
-    r: Endpoint | None = None  # e⁺ toward the session's registry R: its first admin end
-    scoped: dict[str, Endpoint] = {}  # the session's scoped ends, by service name
-    children: dict[str, Endpoint] = {}  # the executors made for the session (their parent is U)
-    target: dict = {"type": "std.agent"}  # what tasks go to: a type taking ``env`` and ``tools``,
-    # and ``init``: further initialization parameters of every task's executor (e.g. its model_source)
-    delegations: list = []  # [principal, scope]
-    requests: dict = {}  # the ingress record, by the decimal form of the request's seq (R1)
-    conflicts: list = []  # seqs (decimal) that received a different request (R3)
-    next_seq: int = 0  # the first number never handed out (R2)
-    lanes: dict = {}  # lane id → {owner, kind, from, low, to, by, open, over} (R2, R4, R5, R10)
-    fresh: list = []  # what this commit's intake made, not yet in its view (R0; lanes.py)
-    # SEL10 mirror (interaction-lifecycle.md R1–R7): {iota, question, status: pending|resolved|withdrawn,
-    # allowed: whom U's own policy admits, fixed when the prompt was taken; responders, observers: the
-    # question's own restrictions (None: none, and as responders); sent: the seq whose Respond is
-    # written and not refused (R3); answer?, by?: as the service resolved it; settled?: its settling
-    # number (R5)}
-    prompts: list = []
-    settled: int = 0  # prompts settled so far (R5: the last ``settled_prompts`` of them are kept)
-    refused: int = 0
-    descs: dict = {}  # the scoped services' descriptions (the Provider's), given to each Agent
-    conversations: dict = {}  # id (the opening request's key) → {status: open|closing|closed, end}
-    spawned: list = []  # U's ends of the channels to the Agents it made, until each ends (closed then)
-    ending: bool = False  # an ``end`` request was admitted: nothing new is opened or sent
-    # the provisioned services whose configuration names an end call (``end``, e.g. a Sandbox's
-    # dispose): U's own end to each, the call, and whether it was sent/answered at the session's end
-    # name → {end, call, st, out?}. st: held, sent, then what the answer showed: settled (ok),
-    # refused (U may send it again at a later ``end``) or uncertain (reported, never repeated)
-    closers: dict = {}
-    # the session's own ending once it is over (ended, every request released): None, then
-    # registry (R stopped), children (its own executors stopped), ended (every end given back)
-    closing: str | None = None
-
-
-SETTLED = ("settled", "refused", "uncertain")  # a closer whose answer came (or cannot come)
-
-
-def first(g: Any, status: str, *ops: str) -> str | None:
-    """The first request (the lowest seq, R1) in ``status`` of one of the operations ``ops``."""
-    return min((k for k, r in g.state.requests.items() if r["status"] == status and r["op"] in ops),
-               key=int, default=None)
-
-
-def first_where(requests: dict, test: Any) -> str | None:
-    return min((k for k, r in requests.items() if test(r)), key=int, default=None)
-
-
-REQUEST_EDGES = {"requests": [(ABSENT, "accepted"), (ABSENT, "done"),
-                              ("done", ABSENT), ("accepted", ABSENT), ("dispatched", ABSENT)]}  # → ABSENT: a release
-STARTS = ("task", "open")  # the requests that make an Agent
-RELAYED = ("message", "stop", "close", "refresh")  # calls to an open conversation's Agent
-AFTER_END = ("respond",)  # the only requests admitted once ``end`` is (cleanup retries of ``end`` apart)
-FILE_ACTIONS = ("read", "write", "list", "stat", "delete")  # ``file``: the session's own Workspace scope
-FILE_FIELDS = ("path", "encoding", "text", "data", "exclusive")
-FILE_MAX = 1 << 20  # characters of text or base64 data a ``file`` request may carry (it is committed)
+    return u if u == s.principal or any(d.to == u and op in d.scope for d in L.viewed_delegations(s)) else None
 
 
 def file_request(value: dict) -> dict | None:
     """A ``file`` request's call to the Workspace (``action`` and its fields), or None if malformed.
-    The Workspace checks the path against the session's scope; this only bounds the size."""
+    The Workspace checks the path against the session's scope."""
     action = value.get("action")
     if action not in FILE_ACTIONS or not isinstance(value.get("path"), str):
         return None
-    req = {"op": action, **{k: value[k] for k in FILE_FIELDS if k in value}}
-    if any(isinstance(req.get(k), str) and len(req[k]) > FILE_MAX for k in ("text", "data")):
-        return None
-    return req
+    return {"op": action, **{k: value[k] for k in FILE_FIELDS if k in value}}
 
 
-SETTINGS_MAX = 4096  # characters of a user's settings file
-JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int, "number": (int, float)}
+def resolve_request(value: dict) -> dict | None:
+    """A ``resolve``'s fields, or None if malformed."""
+    given = {k: value[k] for k in ("call_id", "disposition", "evidence", "note") if value.get(k) is not None}
+    return given if resolution.well_formed(given) else None
+
+
+# ---- a target and a user's settings -----------------------------------------------------------------------------
+
+
+def is_json_type(v: Any, type_: Any) -> bool:
+    """``v`` is of the JSON type a target's ``overrides`` name."""
+    if type_ == "object":
+        return decimals.is_object(v)
+    if type_ in ("integer", "number"):
+        return isinstance(v, int) and not isinstance(v, bool) or type_ == "number" and decimals.is_number(v)
+    return isinstance(v, {"array": list, "string": str, "boolean": bool}.get(type_, ()))
 
 
 def user_settings(target: dict, out: Any) -> dict:
@@ -271,522 +182,699 @@ def user_settings(target: dict, out: Any) -> dict:
     if not isinstance(text, str) or len(text) > SETTINGS_MAX:
         return {}
     try:
-        doc = json.loads(text)
+        doc = decimals.loads(text)
     except ValueError:
         return {}
     allowed = target.get("overrides") or {}
-    return {k: v for k, v in doc.items() if k in allowed and isinstance(v, JSON_TYPES.get(allowed[k].get("type"), ()))
-            and not (allowed[k].get("type") in ("integer", "number") and isinstance(v, bool))} \
+    return {k: v for k, v in doc.items() if k in allowed and is_json_type(v, allowed[k].get("type")) and bounds.representable(v)} \
         if isinstance(doc, dict) else {}
 
 
+SESSION_FIELDS = ("home", "descs", "once", "stream")     # what a target may ask the session to add (``session_fields``)
+
+
+def session_fields(target: dict) -> list[str]:
+    """What the target's definition asks the session to add to its initialization (``session_fields``): only the
+    fields it names, never inferred from its other fields. ``home`` needs a ``home`` in its ``init``."""
+    named = target.get("session_fields")
+    return [f for f in SESSION_FIELDS if isinstance(named, list) and f in named
+            and (f != "home" or isinstance((target.get("init") or {}).get("home"), str))]
+
+
 def settings_path(target: dict) -> str | None:
+    """A user's settings file, under the target's ``home``: only for a target given ``home`` that lets a user set
+    something (``overrides``)."""
     home = (target.get("init") or {}).get("home")
-    return f"{home.rstrip('/')}/settings.json" if isinstance(home, str) and target.get("overrides") else None
+    return f"{home.rstrip('/')}/settings.json" if isinstance(home, str) and "home" in session_fields(target) \
+        and target.get("overrides") else None
 
 
-def file_store(s: Any) -> str | None:
-    """The session's scoped service that is a workspace (by its description's kind)."""
-    return next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
+def agent_init(s: SessionState, conversation: str, op: str) -> dict:
+    """The target's initialization: the configured fields, and those its definition asks for (``session_fields``):
+    ``home``, its conversation's archive under the configured ``home`` (by session, then conversation); ``descs``, the
+    scoped services' descriptions; ``once``, whether it is a one-shot task; ``stream``, the gateway stream reference
+    (the conversation's, not a secret)."""
+    given = dict(s.target.get("init") or {})
+    added = {"home": lambda: f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}",
+             "descs": lambda: dict(s.descs), "once": lambda: op == "task",
+             "stream": lambda: stream.reference(s.session, conversation)}
+    return given | {f: added[f]() for f in session_fields(s.target)}
 
 
-def reclaimable(g: Any, e: Any) -> bool:
-    """A spawn channel whose Agent has ended: both ends ours, nothing unread, no call outstanding."""
-    end = P.ep(e)
-    return g.owns(end) and g.owns(end.dual) and not len(g.view.endpoints[end]) \
-        and not len(g.view.endpoints[end.dual]) and not any(c["via"] == e for c in g.state.calls)
+def settled_prompts() -> int:
+    """R5's ``settled_prompts``: the deployment's ``session_limits`` value, at least 1, so that a
+    prompt's settled status is always committed before the prompt is dropped."""
+    given = (runtime.config().get("session_limits") or {}).get("settled_prompts", SETTLED_PROMPTS)
+    return max(int(given), 1)
 
 
-class UserSession(Standard):
-    """**Construction** (construction-review.md R3): the ingress record is a keyed machine per
-    client key, over ``requests[key].status``: ``ABSENT → accepted | done`` at intake (I0–I2), a task
-    ``accepted → deriving | ready → dispatched → done``, a response ``accepted → dispatched →
-    done``, done only by the service's reply naming it (one never dispatched stays ``accepted``, one
-    nobody replied to ``dispatched``, until its lane is released), and ``ready → done`` when
-    the target refuses its initialization (``bad_target``). Prompts are a keyed machine by their
-    channel ι, mirroring the service (interaction-lifecycle.md R1–R5): ``ABSENT → pending →
-    resolved | withdrawn → ABSENT``. A task waits for ``R`` (its
-    admin end) to be owned; nothing else waits for it."""
+# ---- the executor -------------------------------------------------------------------------------------------------
 
+
+class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     type = "std.session"
-    State = SessionState
-    idle = Idle.RELEASE  # exposed: never rests (K4)
-    uses_env = False
-    keyed = (Keyed("requests", status="status"), Keyed("prompts", status="status", key=lambda p: prompt_id(p["iota"])),
-             Keyed("conversations", status="status"))
-    fragments = (Server(set()), OWN, Caller, Environment, Invalid)
+    control_field = "phase"
+    INIT = ("principal", "session", "alias", "r", "scoped", "descs", "children", "closers", "target")
+    # an Agent, the registry, an executor of the session, or a Tool done with a resolver gives its end back: that says it
+    # has ended, and ``closed`` is what follows from it
+    HISTORY = ("links", "spawned", "conversations", "r", "children", "effects", "untold", "prompts")
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
         return x.get("alias") if isinstance(x, dict) else None
 
-    @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves=REQUEST_EDGES)
-    def take_input(self, c: Any, body: bytes) -> None:
+    def check(self, before: SessionState | None, after: SessionState) -> bool:
+        """A request only goes forward, and what was answered stays (I0, I2); who the session is for is fixed."""
+        if before is None:
+            return super().check(None, after)
+        return (before.principal, before.session, before.alias) == (after.principal, after.session, after.alias) \
+            and before.next_seq <= after.next_seq and all(
+                r.digest == old.digest and ORDER.index(old.status) <= ORDER.index(r.status)
+                and (old.status is not Stage.DONE or r.out == old.out)
+                for k, r in after.requests.items() if (old := before.requests.get(k)) is not None)
+
+    def needs(self, s: SessionState) -> set:
+        needed = super().needs(s) | {*s.scoped.values(), *(c.end for c in s.closers.values()),
+                                     *(e for r in s.requests.values() for e in r.ends.values() if e is not None)}
+        return needed | {s.r, *s.children.values(), *(p.iota for p in s.prompts)} if s.phase in (Phase.OPEN, Phase.ENDING) else needed
+
+    # ---- requests, as they come --------------------------------------------------------------------------------
+
+    @on_input()
+    def take_input(self, ctx: HandlerContext[SessionState], body: bytes) -> None:
         """One input, in the commit's input order (R0). Lane operations first (R2, R4, R10), then a
         numbered request (R3): placed in a lane of the view, authorized by the view's delegations,
         within R9's limits; otherwise nothing but the ``refused`` count changes."""
-        value, s = json_input(body), c.state
-        claims = authz.verify_assertion(value.get("assertion"), s.alias)
-        op = value.get("op")
-        u = admitted(s, claims, op)
-        if op in ("reserve", "lane_close", "release"):
-            busy = {str(call.get("request")) for call in s.calls}
-            taken = u is not None and (
-                L.reserve(s, u, value.get("lane"), value.get("at"), value.get("kind", "work")) if op == "reserve"
-                else L.lane_close(s, u, value.get("lane")) if op == "lane_close"
-                else L.release(s, u, value.get("lane"), value.get("below"), busy,
-                               lambda r: settled_for_release(s.prompts, r)))
-            if not taken:
-                s.refused += 1
+        value, s = json_input(body), ctx.state
+        if value is None:                   # not BoundAuthorized (R3, R7)
+            s.refused += 1
             return
-        seq, lane, key = value.get("seq"), value.get("lane"), value.get("key")
-        if u is None or (key is not None and not (isinstance(key, str) and P.is_key(key))) \
+        op = value["op"]                    # json_input gives a text op
+        u = admitted(s, authz.verify_assertion(value.get("assertion"), s.alias), op)
+        if u is None:                       # not BoundAuthorized (R3, R7)
+            s.refused += 1
+        elif op in ("reserve", "lane_close", "release"):
+            s.refused += not self.lane_operation(s, u, op, value)
+        else:
+            self.take_request(ctx, u, op, value)
+
+    @staticmethod
+    def lane_operation(s: SessionState, u: str, op: str, value: dict) -> bool:
+        if op == "reserve":
+            return L.reserve(s, u, value.get("lane"), value.get("at"), value.get("kind", "work"), s.phase is not Phase.OPEN)
+        if op == "lane_close":
+            return L.lane_close(s, u, value.get("lane"))
+        busy = {c.about for c in s.calls.values() if c.purpose in OF_A_REQUEST}
+        return L.release(s, u, value.get("lane"), value.get("below"), busy, lambda r: settled_for_release(s, r))
+
+    def take_request(self, ctx: HandlerContext[SessionState], u: str, op: str, value: dict) -> None:
+        s, seq, lane, key = ctx.state, value.get("seq"), value.get("lane"), value.get("key")
+        if key is not None and not (isinstance(key, str) and P.is_key(key) and bounds.representable(key)) \
                 or not L.placed(s, u, lane, seq, op):
-            s.refused += 1  # unsequenced, outside the requester's lane, or not BoundAuthorized (R3, R6)
+            s.refused += 1                  # unsequenced, or outside the requester's lane (R3, R6)
             return
+        assert isinstance(lane, str) and isinstance(seq, int)  # placed: a lane of the view, a number in it
         k, d = str(seq), digest(value)
-        if k in s.requests:  # I2: a retry changes nothing; a different request is a conflict
-            if s.requests[k]["digest"] != d and k not in s.conflicts:
+        if k in s.requests:                 # I2: a retry changes nothing; a different request is a conflict
+            if s.requests[k].digest != d and k not in s.conflicts:
                 s.conflicts.append(k)
             return
-        retry = [n for n, cl in s.closers.items() if cl["st"] == "refused" and cl.get("retry")]
-        cleanup = s.ending and op == "end" and u == s.principal and retry \
-            and not any(r["op"] == "end" and r["status"] == "accepted" for r in s.requests.values())
-        if s.ending and op not in AFTER_END and not cleanup:
-            s.refused += 1  # R9: after end, no new work, and stop or close has nothing left to do
+        ending = s.phase is not Phase.OPEN
+        again = [c for c in s.closers.values() if c.st == "refused" and c.retry] if ending and op == "end" and u == s.principal \
+            and not any(r.op == "end" and r.status is Stage.ACCEPTED for r in s.requests.values()) else []
+        if ending and op != "respond" and not again:
+            s.refused += 1                  # R9: after end, no new work, and stop or close has nothing left to do
             return
-        entry = {"op": op, "by": u, "digest": d, "out": None, "seq": seq, "lane": lane,
-                 **({"key": key} if key is not None else {})}
-        first_end = op == "end" and not s.ending
-        if not L.room(s, op, entry, first_end):
-            s.refused += 1  # R9: nothing accepted is touched
+        asked = {f: v for f, v in value.items() if f != "assertion"}
+        kept = bounds.representable(asked) and bounds.size(asked) <= most(op)
+        if not (op == "end" and not ending) \
+                and not L.room(s.requests, bounds.size(s.to_value()), asked if kept else {"op": op, "action": "stat"}):
+            s.refused += 1                  # R9: nothing accepted is touched; the lane tells the number was refused
+            L.mark(s.lanes[lane], seq, True)
             return
-        self.intake(s, k, value, u, entry, retry if cleanup else [])
-        if settled_for_release(s.prompts, s.requests[k]):  # in this commit: not so in its view (R4)
+        L.mark(s.lanes[lane], seq, False)
+        r = s.requests[k] = Request(op, u, d, seq, lane, key=key)
+        if not kept:                        # none of it is kept: a value no commit can hold, or one too large
+            self.say(r, P.refused("too_large" if bounds.representable(asked) else "bad_request"))
+        elif again:                         # only the refused ones, never an uncertain one
+            for c in again:
+                c.st = "held"
+        elif (out := self.take(s, r, value)) is not None:
+            self.say(r, out)
+        if settled_for_release(s, r):       # in this commit: not so in its view (R4)
             s.fresh.append(L.seq_mark(seq))
+        if op == "end" and not ending and r.status is Stage.ACCEPTED:
+            s.fresh = []                    # the last of this commit
+            ctx.enter(Phase.ENDING)
+
+    def take(self, s: SessionState, r: Request, value: dict) -> dict | None:
+        """What an admitted request asks (I1), kept in ``r``; or ``U``'s own answer to it."""
+        op = r.op
+        if len(s.effects) >= EFFECTS and op in (*STARTS, "message"):
+            return P.refused("unresolved_effects")      # none is ever forgotten: they are settled first
+        if op == "open" or op == "end" and r.by == s.principal:
+            return None
+        if op == "task" and (given := asked_of(value)) is not None:
+            r.text, r.input = given
+            return None
+        if op == "file" and (asked := file_request(value)) is not None:     # the principal's own (not delegable)
+            r.file = asked
+            return None
+        if op in RELAYED:
+            return self.take_relayed(s, r, value)
+        if op == "respond":
+            return self.take_response(s, r, value)
+        if op == "delegate" and r.by == s.principal and isinstance(value.get("to"), str):
+            return self.delegate(s, value)
+        return P.refused("bad_request")
 
     @staticmethod
-    def intake(s: Any, k: str, value: dict, u: str, entry: dict, retry: list) -> None:
-        """The entry of an admitted request (I1), by what it asks."""
-        op = value["op"]
-        prompt = next((p for p in s.prompts if prompt_id(p["iota"]) == value.get("prompt")), None)
-        conv = s.conversations.get(value.get("conversation")) if isinstance(value.get("conversation"), str) else None
-        if retry:  # a refused cleanup asked again: only the refused ones, never an uncertain one
-            for n in retry:
-                s.closers[n].update(st="held")
-            s.requests[k] = {**entry, "status": "accepted"}
-        elif op == "task" and isinstance(value.get("text"), str):
-            s.requests[k] = {**entry, "text": value["text"], "status": "accepted"}
-        elif op == "open":
-            s.requests[k] = {**entry, "status": "accepted"}
-        elif op in RELAYED and conv is None:
-            s.requests[k] = {**entry, **own(P.refused("unknown_conversation"))}
-        elif op == "stop" and conv["status"] != "open":
-            s.requests[k] = {**entry, **own(P.refused("already_stopped"))}
-        elif op in RELAYED and conv["status"] != "open":
-            s.requests[k] = {**entry, **own(P.refused("closed"))}
-        elif op == "message" and not isinstance(value.get("text"), str):
-            s.requests[k] = {**entry, **own(P.refused("bad_request"))}
-        elif op in RELAYED:
-            s.requests[k] = {**entry, "conversation": value["conversation"], "status": "accepted",
-                             **({"text": value["text"]} if op == "message" else {})}
-        elif op == "file" and file_request(value) is not None:  # the principal's own (not delegable)
-            s.requests[k] = {**entry, "file": file_request(value), "status": "accepted"}
-        elif op == "end" and u == s.principal:
-            s.ending = True
-            s.requests[k] = {**entry, "status": "accepted"}
-        elif op == "respond" and prompt is None:  # not in the record (e.g. dropped by a restore)
-            s.requests[k] = {**entry, **own(P.refused("unknown_prompt"))}
-        elif op == "respond" and u not in prompt["allowed"]:  # R7, U's own policy: not allowed to answer it
-            s.requests[k] = {**entry, **own(P.refused("not_authorized"))}
-        elif op == "respond" and not P.may_respond(prompt, u):
-            # R7, the question's own restriction: a response must pass both (the service checks it again)
-            s.requests[k] = {**entry, **own(P.refused("not_responder"))}
-        elif op == "respond":  # R2, R3: accepted, whatever became of the question; written on ι by
-            # ``dispatch_response`` if the question is pending, done only by the service's reply
-            s.requests[k] = {**entry, "prompt": value["prompt"], "answer": value.get("answer"), "status": "accepted"}
-        elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
-                and not authz.allow(u, "delegate-to:" + value["to"]):  # e.g. outside u's tenants
-            s.requests[k] = {**entry, **own(P.refused("denied"))}
-        elif op == "delegate" and u == s.principal and isinstance(value.get("to"), str) \
-                and isinstance(value.get("scope"), list) and value["scope"] \
-                and all(q in DELEGABLE for q in value["scope"]):
-            # I4: a delegation is added only by the admitted input whose decision it is; it
-            # authorizes from the next commit on (R8)
-            s.delegations.append([value["to"], sorted(set(value["scope"]))])
-            s.fresh.append(L.delegation_mark(len(s.delegations) - 1))
-            s.requests[k] = {**entry, **own(P.ok())}
-        else:
-            s.requests[k] = {**entry, **own(P.refused("bad_request"))}
+    def take_relayed(s: SessionState, r: Request, value: dict) -> dict | None:
+        conversation, effect = value.get("conversation"), None
+        if r.op == "resolve":
+            r.resolve = resolve_request(value)
+            if r.resolve is None:
+                return P.refused("bad_request")
+            effect = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
+            if not isinstance(conversation, str):       # named by its effect
+                conversation = effect.conversation if effect else None
+        c = s.conversations.get(conversation) if isinstance(conversation, str) else None
+        if effect is not None and effect.end is not None and (c is None or c.status != "open"):
+            return None                     # its Agent has ended: it is ours to decide
+        if c is None:
+            if effect is not None:
+                return P.refused("closed")
+            return P.refused("unknown_effect" if r.op == "resolve" else "unknown_conversation")
+        if c.status != "open":
+            return P.refused("already_stopped" if r.op == "stop" else "closed")
+        if r.op == "message":
+            if (given := asked_of(value)) is None:
+                return P.refused("bad_request")
+            r.text, r.input = given
+        r.conversation = conversation
+        return None
 
-    @transition(when=lambda g: bool(g.state.fresh))
-    def settle_intake(self, tx: Any) -> None:
-        """R0: what intake made in a commit is in the view of the next one."""
-        tx.state.fresh = []
+    @staticmethod
+    def take_response(s: SessionState, r: Request, value: dict) -> dict | None:
+        """R2, R3: accepted, whatever became of the question; written on ι (``respond``) if it is pending, done
+        only by the service's reply. A response must pass both restrictions: U's own policy, and the
+        question's (which the service checks again)."""
+        p = prompt_of(s, value.get("prompt"))
+        if p is None:                       # not in the record (e.g. dropped by a restore)
+            return P.refused("unknown_prompt")
+        if r.by not in p.allowed:
+            return P.refused("not_authorized")
+        if not P.may_respond({"responders": p.responders}, r.by):
+            return P.refused("not_responder")
+        r.prompt, r.answer = value["prompt"], value.get("answer")
+        return None
 
-    @transition(when=lambda g: any(ln["over"] for ln in g.state.lanes.values()))
-    def drop_lanes(self, tx: Any) -> None:
-        """R5: the lanes marked ``over`` in an earlier commit go."""
-        tx.state.lanes = {i: ln for i, ln in tx.state.lanes.items() if not ln["over"]}
+    @staticmethod
+    def delegate(s: SessionState, value: dict) -> dict:
+        """I4: a delegation is added only by the admitted input whose decision it is; it authorizes from the next
+        commit on (R8)."""
+        if not authz.allow(s.principal, "delegate-to:" + value["to"]):      # e.g. outside its tenants
+            return P.refused("denied")
+        scope = value.get("scope")
+        if not isinstance(scope, list) or not scope or not all(q in DELEGABLE for q in scope):
+            return P.refused("bad_request")
+        s.delegations.append(Delegation(value["to"], sorted(set(scope))))
+        s.fresh.append(L.delegation_mark(len(s.delegations) - 1))
+        return P.ok()
 
-    @transition(when=lambda g: any(L.finished(ln) and not ln["over"] for ln in g.state.lanes.values()))
-    def finish_lanes(self, tx: Any) -> None:
-        """R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the
-        recorded acknowledgement); it is marked here and dropped in a later commit."""
-        for ln in tx.state.lanes.values():
-            if L.finished(ln):
-                ln["over"] = True
+    @staticmethod
+    def say(r: Request, out: dict) -> None:
+        """``U``'s own answer to a request it dispatches to nobody: a refusal, or a decision that is its own. Marked
+        so, and kept apart from a task result, which only a reply to a dispatch gives (``ResultsGrounded``)."""
+        r.status, r.out, r.own = Stage.DONE, out, True
 
-    @handle(P.Prompt, when=lambda c, m: all(p["iota"] != P.ref(c.via) for p in c.state.prompts),
-            moves={"prompts": [(ABSENT, "pending")]})
-    def take_prompt(self, c: Any, m: P.Prompt) -> None:
-        """R7: two separate restrictions, both recorded now. ``allowed``: U's own policy, the
-        principal and the users holding a ``respond`` delegation in this commit's view (a later
-        delegation does not widen it). ``responders``: the asker's restriction, carried by the
-        prompt (None: none)."""
-        only = {f: us if P.is_users(us) else [] for f, us in (("responders", m.responders), ("observers", m.observers))}
-        c.state.prompts.append({"iota": P.ref(c.via), "question": m.question, "status": "pending",
-                                "allowed": allowed_responders(c.state), **only, "sent": None})
+    # ---- questions (interaction-lifecycle.md) -----------------------------------------------------------------------
 
-    @handle(P.Resolved, moves={"prompts": [("pending", "resolved")], "requests": [("dispatched", "done")]},
-            when=lambda c, m: told_on(c, m) is not None)
-    def take_resolved(self, c: Any, m: P.Resolved) -> None:
-        """R1, R3: the service's resolution, read on the ι it names: the prompt is resolved so, and
-        the dispatched response it replies to is done with it. No other response is."""
-        p = told_on(c, m)
-        if p["status"] == "pending":
-            settle(c.state, p, "resolved", answer=m.answer, by=m.by)
-        answered(c.state, m.request, p, P.ok({"answer": m.answer, "by": m.by}))
+    @handle(P.Prompt)
+    def on_prompt(self, ctx: HandlerContext[SessionState], m: P.Prompt) -> None:
+        """R7: two separate restrictions, both recorded now. ``allowed``: U's own policy, the principal and the
+        users holding a ``respond`` delegation in this commit's view (a later delegation does not widen it).
+        ``responders``: the asker's. It is taken when there is room for it, beyond what work may use (at the
+        session's end, beyond what questions may); until then it stays unread, and is shown later."""
+        s, lim = ctx.state, L.limits()
+        assert ctx.via is not None  # a message came through an end
+        if any(p.iota == ctx.via for p in s.prompts):
+            s.strays += 1
+            return
+        free = lim["bytes"] - lim["bytes_headroom"] // (2 if s.phase is Phase.OPEN else 4)
+        if bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.size(m.to_value()) + L.ENTRY > free:
+            return ctx.defer()
+        may = sorted({s.principal, *(d.to for d in L.viewed_delegations(s) if "respond" in d.scope)})
+        s.prompts.append(Prompt(ctx.via, m.question, m.kind, m.about, m.conversation, may,
+                                m.responders if P.is_users(m.responders) else [],
+                                m.observers if P.is_users(m.observers) else []))
 
-    @handle(P.NotAdmitted, moves={"requests": [("dispatched", "done")]}, when=lambda c, m: told_on(c, m) is not None)
-    def not_admitted(self, c: Any, m: P.NotAdmitted) -> None:
+    def named(self, ctx: HandlerContext[SessionState], m: Any) -> Prompt | None:
+        """The prompt whose ι the message names and came on; any other such message is refused."""
+        via = ctx.via
+        assert via is not None  # a message came through an end
+        p = next((p for p in ctx.state.prompts if p.iota == via), None) if P.names_channel(via, m) else None
+        ctx.state.strays += p is None
+        return p
+
+    @handle(P.Resolved)
+    def on_resolved(self, ctx: HandlerContext[SessionState], m: P.Resolved) -> None:
+        """R1, R3: the service's resolution: the prompt is resolved so, and the dispatched response it replies to is
+        done with it. No other response is."""
+        s, p = ctx.state, self.named(ctx, m)
+        if p is None:
+            return
+        if p.status == "pending":
+            p.answer, p.by = m.answer, m.by
+            self.settle_prompt(s, p, "resolved")
+            s.fresh += [L.seq_mark(r.seq) for r in s.requests.values() if r.op == "respond" and r.prompt == prompt_id(p.iota)]
+        self.responded(s, p, m.request, P.ok({"answer": m.answer, "by": m.by}))
+
+    @handle(P.NotAdmitted)
+    def on_not_admitted(self, ctx: HandlerContext[SessionState], m: P.NotAdmitted) -> None:
         """The service refused the dispatched response: that is its result, and the question, still
         pending, may be answered by another."""
-        p = told_on(c, m)
-        answered(c.state, m.request, p, P.refused(m.why))
-        if p["sent"] == m.request:
-            p["sent"] = None
+        p = self.named(ctx, m)
+        if p is not None:
+            self.responded(ctx.state, p, m.request, P.refused(m.why))
+            if p.sent == m.request:
+                p.sent = None
 
-    @handle(P.Resolved, when=lambda c, m: told_on(c, m) is None)
-    def stray_resolved(self, c: Any, m: P.Resolved) -> None:
-        """On no prompt's ι, or naming another than the one it came on: refused."""
-        c.state.strays += 1
-
-    @handle(P.NotAdmitted, when=lambda c, m: told_on(c, m) is None)
-    def stray_not_admitted(self, c: Any, m: P.NotAdmitted) -> None:
-        c.state.strays += 1
-
-    @handle(P.Respond, when=lambda c, m: any(p["iota"] == P.ref(c.via.dual) for p in c.state.prompts))
-    def own_response_back(self, c: Any, m: P.Respond) -> None:
-        """R4: U's own ``Respond``, unread when the service gave its end of ι back: read, and
-        nothing else (the service never read it, so it resolved nothing)."""
-
-    @handle(P.Reply, moves={"requests": [("deriving", "ready")]}, when=Caller.replies("derive"))
-    def derived(self, c: Any, m: P.Reply) -> None:
-        """A scoped end for the task's executor; one refused is left out."""
-        call = Caller.take(c, m)
-        r = c.state.requests[call["request"]]
-        end = P.ok_end(m.out)
-        r["ends"][call["derive"]] = end if P.outcome(m.out) == "ok" and c.owns(P.ep(end)) else None
-        if len(r["ends"]) == r["asked"]:
-            r["status"] = "ready"
-
-    @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("task"))
-    def task_done(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="done", out=m.out)
-
-    @transition(moves={"requests": [("accepted", "dispatched")]}, when=lambda g: dispatchable(g) is not None)
-    def dispatch_response(self, tx: Any) -> None:
-        """R2, R3: the one ``Respond`` of the prompt, carrying the response's answer and responder."""
-        key = dispatchable(tx)
-        r = tx.state.requests[key]
-        p = prompt_of(tx.state, r["prompt"])
-        p["sent"] = int(key)
-        r["status"] = "dispatched"
-        tx.send(P.ep(p["iota"]), P.Respond(iota=p["iota"]["chan"], request=int(key), answer=r["answer"],
-                                              principal=r["by"]))
-
-    @transition(moves={"prompts": [("pending", "withdrawn")]}, when=lambda g: withdrawable(g) is not None)
-    def withdraw_prompt(self, tx: Any) -> None:
-        """R4: the asker is gone (the service returned its end of ι, nothing unread on it): the
-        prompt is withdrawn. No response to it has a result; each observes the withdrawal."""
-        settle(tx.state, withdrawable(tx), "withdrawn")
-
-    @transition(moves={"prompts": [("resolved", ABSENT), ("withdrawn", ABSENT)]}, when=lambda g: droppable(g) is not None)
-    def drop_prompt(self, tx: Any) -> None:
-        """R5: the prompt goes, and ι with it: closed here, or U's end given back through ι so that
-        the service closes it."""
-        p = droppable(tx)
-        tx.state.prompts.remove(p)
-        e = P.ep(p["iota"])
-        if e.dual in tx.view.endpoints:
-            tx.close(e)
-        else:
-            tx.xfer(e, e)
-
-    @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")]},
-                when=lambda g: first(g, "accepted", "file") is not None)
-    def file(self, tx: Any) -> None:
-        """A file of the session's workspace scope: the call goes through the session's own scoped
-        end, so the Workspace answers within the principal's scope only."""
-        s = tx.state
-        key = first(tx, "accepted", "file")
-        r = s.requests[key]
-        name = file_store(s)
-        if name is None or not tx.owns(s.scoped[name]):
-            r.update(own(P.refused("no_files")))
-            return
-        r["status"] = "dispatched"
-        Caller.send(tx, s.scoped[name], r["file"], "file", request=key)  # kept: what was asked
-
-    @handle(P.Reply, moves={"requests": [("dispatched", "done")]}, when=Caller.replies("file"))
-    def file_answered(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="done", out=m.out)
-
-    @transition(moves={"requests": [("accepted", "deriving"), ("accepted", "ready")]},
-                when=lambda g: g.owns(g.state.r) and first(g, "accepted", *STARTS) is not None)
-    def derive(self, tx: Any) -> None:
-        """Asks each scoped service for a new end of the same scope for the task's executor (SEL11
-        W1: made by the service; the session keeps its own)."""
-        key = first(tx, "accepted", *STARTS)
-        r = tx.state.requests[key]
-        held = {n: e for n, e in tx.state.scoped.items() if tx.owns(e)}
-        r.update(status="ready" if not held else "deriving", ends={}, asked=len(held))
-        for name, e in held.items():
-            Caller.send(tx, e, {"op": "derive"}, "derive", request=key, derive=name)
-
-    @transition(moves={"requests": [("ready", "reading")]},
-                when=lambda g: settings_path(g.state.target) is not None
-                and first_where(g.state.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS
-                                and "settings" not in r) is not None)
-    def read_settings(self, tx: Any) -> None:
-        """The user's settings, read through the session's own workspace end (no file, or no
-        workspace: none)."""
-        s = tx.state
-        key = first_where(s.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS and "settings" not in r)
-        r, name = s.requests[key], file_store(s)
-        if name is None or not tx.owns(s.scoped[name]):
-            r["settings"] = {}
-            return
-        r["status"] = "reading"
-        Caller.send(tx, s.scoped[name], {"op": "read", "path": settings_path(s.target)}, "settings", request=key)
-
-    @handle(P.Reply, moves={"requests": [("reading", "ready")]}, when=Caller.replies("settings"))
-    def settings_read(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.requests[call["request"]].update(status="ready", settings=user_settings(c.state.target, m.out))
-
-    @transition(moves={"requests": [("ready", "dispatched"), ("ready", "done")], "conversations": [(ABSENT, "open")]},
-                when=lambda g: g.owns(g.state.r) and first_where(g.state.requests, lambda r: r["status"] == "ready"
-                     and r["op"] in STARTS and ("settings" in r or settings_path(g.state.target) is None)) is not None)
-    def dispatch_task(self, tx: Any) -> None:
-        key = first_where(tx.state.requests, lambda r: r["status"] == "ready" and r["op"] in STARTS
-                          and ("settings" in r or settings_path(tx.state.target) is None))
-        self.dispatch(tx, key, tx.state.requests[key])
-
-    def dispatch(self, tx: Any, key: str, r: dict) -> None:
-        """A new executor of the target type — its environment a new end to ``R``, its tools the
-        derived scoped ends — and the task, in one commit. Its conversation is named by the spawn
-        channel's name (request-identity.md §6 item 3), known before the spawn (K3.2): never
-        reused, restores included."""
-        target, given = tx.state.target["type"], {**self.agent_init(tx.state, "", r["op"]), **r.get("settings", {})}
-        tools = {n: P.ep(e) for n, e in (r.get("ends") or {}).items() if e is not None and tx.owns(P.ep(e))}
-        try:  # the target's own initialization contract decides; nothing is done if it refuses
-            packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE),
-                                              "tools": {n: PROBE for n in tools}})
-        except (InitError, packages.PackageError):
-            r.update(own(P.refused("bad_target")))  # the derived ends stay held, in r
-            return
-        r.pop("ends", None)
-        f = tx.dup(tx.state.r)
-        names: dict = {}
-
-        def params(ends: Any) -> dict:
-            names["conversation"] = conv = prompt_id(P.ref(ends.spawn.dual))
-            home = self.agent_init(tx.state, conv, r["op"]).get("home")
-            return {**given, **({"home": home} if home is not None else {}), "env": P.endpoint_env(P.ref(f)),
-                    "tools": {n: P.ref(e) for n, e in tools.items()}}
-
-        q_a = tx.spawn(target, params)
-        conv = names["conversation"]
-        tx.xfer(f, q_a)
-        for e in tools.values():
-            tx.xfer(e, q_a)
-        r.pop("asked", None)
-        tx.state.spawned.append(P.ref(q_a))
-        if r["op"] == "open":  # a conversation: open until closed; its messages are relayed
-            tx.state.conversations[conv] = {"status": "open", "end": P.ref(q_a)}
-            r.update(own(P.ok({"conversation": conv})), conversation=conv)
-            return
-        r.update(status="dispatched", conversation=conv)
-        Caller.send(tx, q_a, {"op": "task", "text": r["text"]}, "task", request=key)
+    @handle(P.Respond)
+    def on_respond(self, ctx: HandlerContext[SessionState], m: P.Respond) -> None:
+        """R4: U's own, unread when the service gave its end of ι back: it resolved nothing."""
+        assert ctx.via is not None  # a message came through an end
+        if all(p.iota != ctx.via.dual for p in ctx.state.prompts):
+            ctx.defer()
 
     @staticmethod
-    def agent_init(s: Any, conversation: str, op: str) -> dict:
-        """The target's initialization: the configured fields; for an Agent (a type taking
-        ``home``), its conversation's archive under the configured ``home`` (by session, then
-        conversation), the scoped services' descriptions, and ``once`` for a one-shot task."""
-        given = dict(s.target.get("init") or {})
-        if "home" in given:
-            given["home"] = f"{given['home'].rstrip('/')}/conversations/{s.session}/{conversation}"
-            given["descs"] = dict(s.descs)
-            given["once"] = op == "task"
-            given["stream"] = f"stream:{s.session}"  # entelia_std.stream: the session's, not a secret
-        return given
+    def responded(s: SessionState, p: Prompt, seq: Any, out: dict) -> None:
+        """``reply μ = (κ, r)``: the result of the dispatched response the message names."""
+        r = s.requests.get(str(seq))
+        if r is not None and r.op == "respond" and r.status is Stage.DISPATCHED and r.prompt == prompt_id(p.iota):
+            r.status, r.out = Stage.DONE, out
+            s.fresh.append(L.seq_mark(r.seq))
 
-    @transition(moves={"requests": [("accepted", "dispatched"), ("accepted", "done")],
-                       "conversations": [("open", "closing")]},
-                when=lambda g: first(g, "accepted", *RELAYED) is not None)
-    def relay(self, tx: Any) -> None:
-        """A message, stop or close to the conversation's Agent; answered with its answer."""
-        s = tx.state
-        key = first(tx, "accepted", *RELAYED)
-        r = s.requests[key]
-        conv = s.conversations[r["conversation"]]
-        end = P.ep(conv["end"])
-        if conv["status"] != "open" or not tx.owns(end):
-            r.update(own(P.refused("closed")))
-            return
-        if r["op"] == "close":
-            conv["status"] = "closing"
-        r["status"] = "dispatched"
-        Caller.send(tx, end, {"op": r["op"], **({"text": r["text"]} if r["op"] == "message" else {})}, "conv",
-                    request=key)
+    @staticmethod
+    def settle_prompt(s: SessionState, p: Prompt, status: str) -> None:
+        """R3, R4. No response gets anything from it: one without a result sees an ``observation``."""
+        s.settled += 1
+        p.status, p.settled = status, s.settled
 
-    @handle(P.Reply, moves={"requests": [("dispatched", "done")], "conversations": [("closing", "closed")]},
-            when=Caller.replies("conv"))
-    def conv_answered(self, c: Any, m: P.Reply) -> None:
-        s, call = c.state, Caller.take(c, m)
-        r = s.requests[call["request"]]
-        r.update(status="done", out=m.out)
-        if r["op"] == "close":
-            s.conversations[r["conversation"]]["status"] = "closed"
+    # ---- answers, by what was asked ------------------------------------------------------------------------------------
 
-    @transition(moves={"conversations": [("open", "closing")]},
-                when=lambda g: g.state.ending and any(v["status"] == "open" for v in g.state.conversations.values()))
-    def end_conversations(self, tx: Any) -> None:
-        """``end``: every open conversation closed (its Agent returns everything and ends)."""
-        s = tx.state
-        k = next(k for k, v in s.conversations.items() if v["status"] == "open")
-        s.conversations[k]["status"] = "closing"
-        end = P.ep(s.conversations[k]["end"])
-        if tx.owns(end):
-            Caller.send(tx, end, {"op": "close"}, "conv.end", conversation=k)
+    def answered(self, ctx: HandlerContext[SessionState], key: int, call: Pending, out: dict) -> None:
+        s, about = ctx.state, call.about
+        match call.purpose:
+            case For.DERIVE:                # one refused is left out
+                end = P.ep(P.ok_end(out)) if P.outcome(out) == "ok" else None
+                s.requests[about].ends[next(n for n, e in s.scoped.items() if e == call.to)] = end if ctx.owns(end) else None
+            case For.SETTINGS:
+                s.requests[about].settings = user_settings(s.target, out)
+            case For.TASK | For.CONVERSATION | For.FILE:
+                self.request_answered(ctx, s.requests[about], call, out)
+            case For.CLOSE:
+                s.conversations[about].status = "closed"
+                self.note_effects(ctx, about, call.to, out, bounds.answer())
+            case For.CLOSER:
+                c, said = s.closers[about], P.outcome(out)
+                c.st = {"ok": "settled", "uncertain": "uncertain"}.get(said, "refused")
+                c.out, c.retry = bounds.fit(out, 4 * bounds.SMALL, ran=True), said == "refused"
+            case For.CHECK:
+                self.checked(s, next(e for e in s.effects if e.call_id == about), out)
+            case For.RECORD:
+                self.recorded(s, next(e for e in s.effects if e.call_id == about), out)
+            case For.UNTOLD:
+                self.note_effects(ctx, about, call.to, out, bounds.answer())
 
-    @handle(P.Reply, moves={"conversations": [("closing", "closed")]}, when=Caller.replies("conv.end"))
-    def conv_ended(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        c.state.conversations[call["conversation"]]["status"] = "closed"
-
-    @transition(when=lambda g: first(g, "accepted", "end") is not None
-                and all(v["status"] == "closed" for v in g.state.conversations.values())
-                and not running(g.state)
-                and any(c["st"] == "held" for c in g.state.closers.values()))
-    def close_provisioned(self, tx: Any) -> None:
-        """At the session's end, once nothing of it runs: each provisioned service's configured end
-        call (a Sandbox's ``dispose``: its runtime and its started runs removed)."""
-        name = next(n for n, c in sorted(tx.state.closers.items()) if c["st"] == "held")
-        c = tx.state.closers[name]
-        if not tx.owns(P.ep(c["end"])):
-            c.update(st="refused", out=P.refused("not_held"), retry=False)
-            return
-        c["st"] = "sent"
-        Caller.send(tx, P.ep(c["end"]), dict(c["call"]), "session.close", closer=name)
-
-    @handle(P.Reply, when=Caller.replies("session.close"))
-    def provisioned_closed(self, c: Any, m: P.Reply) -> None:
-        call = Caller.take(c, m)
-        outcome = P.outcome(m.out)
-        c.state.closers[call["closer"]].update(st={"ok": "settled", "uncertain": "uncertain"}.get(outcome, "refused"),
-                                               out=m.out, retry=outcome == "refused")
-
-    @transition(moves={"requests": [("accepted", "done")]},
-                when=lambda g: first(g, "accepted", "end") is not None
-                and all(v["status"] == "closed" for v in g.state.conversations.values())
-                and not running(g.state)
-                and all(c["st"] in SETTLED for c in g.state.closers.values()))
-    def ended(self, tx: Any) -> None:
-        """The session is ended either way; its answer says whether every cleanup was observed
-        done. One refused or uncertain is ``cleanup_required``, with its answer: never ok alone."""
-        left = {n: c["out"] for n, c in sorted(tx.state.closers.items()) if c["st"] != "settled"}
-        tx.state.requests[first(tx, "accepted", "end")].update(
-            own(P.ok({"cleanup_required": left} if left else {})))
-
-    @transition(when=lambda g: any(reclaimable(g, e) for e in g.state.spawned))
-    def reclaim(self, tx: Any) -> None:
-        """An Agent that has ended returned its end of the spawn channel: the channel is closed."""
-        e = next(e for e in tx.state.spawned if reclaimable(tx, e))
-        tx.state.spawned.remove(e)
-        tx.close(P.ep(e))
-
-    # ---- the session's own ending (after ``end`` and every release; F.4, decided 2026-12-15) -----
-    # Once the session is over (``end`` answered, every request released by the client, no Agent
-    # left), U ends itself and what was made for the session, in an order where no two executors
-    # hand back the two ends of one channel at once:
-    # 1. U leaves R and stops it (its admin end); R gives every end back: each service closes its
-    #    table entry, U gets R's admin end back and closes that channel;
-    # 2. U stops the session's own executors (UI, subagent provider) through their spawn ends; each
-    #    gives every end back, the spawn end to U, which closes it;
-    # 3. U gives every remaining end back (scoped ends, closer ends): their services close them;
-    #    then a fresh activation terminates U. Its alias stays bound in the Engine (engine.md §13).
-
-    @transition(when=lambda g: session_over(g))
-    def retire(self, tx: Any) -> None:
-        s = tx.state
-        if s.r is not None and tx.owns(s.r):
-            if s.member == "sent":
-                tx.send(s.r, P.Leave())
-                s.member = "left"  # SEL5.4: the notice withdrawn; R removes it from M when it reads this
-            tx.send(s.r, P.Stop())
-            s.closing = "registry"
+    def request_answered(self, ctx: HandlerContext[SessionState], r: Request, call: Pending, out: dict) -> None:
+        s, room = ctx.state, L.reserved(r.op, True, action=(r.file or {}).get("op"))
+        if bounds.size(out) > room:         # above what was kept free for it: ``U`` says so itself
+            self.say(r, P.refused("result_too_large"))
         else:
-            s.closing = "children"
-            stop_children(tx)
+            r.status, r.out = Stage.DONE, out
+        s.fresh.append(L.seq_mark(r.seq))
+        if r.op == "close":
+            assert r.conversation is not None   # a close is taken only for an open conversation
+            s.conversations[r.conversation].status = "closed"
+        if r.op == "resolve" and (P.outcome(out) == "ok" or out == P.refused("already_resolved")):
+            assert r.resolve is not None        # a resolve is taken only with one
+            s.effects = [e for e in s.effects if e.call_id != r.resolve["call_id"]]
+        if call.purpose != For.FILE:
+            self.note_effects(ctx, r.conversation, call.to, out, room - bounds.size(r.out))
 
-    @transition(when=lambda g: g.state.closing is not None and returned_here(g) is not None)
-    def close_returned(self, tx: Any) -> None:
-        """A channel both of whose ends are U's, nothing unread: closed, and forgotten."""
-        e = returned_here(tx)
-        s, pair = tx.state, (e, e.dual)
-        if s.r in pair:
+    # ---- effects of unknown outcome (external-effects.md X4) -----------------------------------------------------------
+
+    @staticmethod
+    def note_effects(ctx: HandlerContext[SessionState], conversation: str | None, agent: Endpoint, out: dict, room: int) -> None:
+        """What an Agent's answer says of them: each effect; the channels to settle them, if it ends; and whether it has
+        more to say. Also when the answer itself was too large to keep. The list takes the ``room`` the answer left: a
+        request is left out where it has none, and an effect that still has none (a standard Agent leaves enough) is in
+        the answer and the ledger only."""
+        s, said = ctx.state, out.get("ok")
+        if not isinstance(said, dict):
+            return
+        listed, asked = {e.call_id: e for e in s.effects}, []
+        for u in said["uncertain"] if isinstance(said.get("uncertain"), list) else []:
+            if not isinstance(u, dict) or not isinstance(u.get("call_id"), str) or u["call_id"] in listed:
+                continue
+            e = Unresolved(u["call_id"], conversation, u.get("tool"), None)
+            if (n := bounds.size(e.to_value())) <= room:
+                room -= n
+                listed[e.call_id] = e
+                s.effects.append(e)
+                asked.append((e, u.get("req")))
+        for e, req in asked:                # each is named first; then what it asked, where there is room
+            if (n := bounds.size(req)) <= room:
+                e.req, room = req, room - n
+        for given in said["resolvers"] if isinstance(said.get("resolvers"), list) else []:
+            end, calls = (P.ep(given.get("ep")), given.get("calls")) if isinstance(given, dict) else (None, None)
+            if ctx.owns(end) and isinstance(calls, list):
+                for c in calls:
+                    if isinstance(c, str) and c in listed:
+                        listed[c].end = end
+        if said.get("more"):
+            s.untold.append(Untold(agent, conversation))
+
+    def checked(self, s: SessionState, e: Unresolved, out: dict) -> None:
+        """Whether it may be said. The commit that answers the user is the decision (C-c)."""
+        assert e.asked is not None          # set when the check was asked
+        r, e.asked = s.requests[e.asked], None
+        got = resolution.looked_up(out)
+        if got.get("allowed"):
+            assert r.resolve is not None    # the request is a resolve
+            e.decision = resolution.decide([e.call_id, s.session, r.seq], {**r.resolve, **self.who(s, r)}, got)
+            self.say(r, P.ok({"resolution": e.decision}))
+        else:
+            self.say(r, P.refused(got["why"]))
+            if got["why"] == "already_resolved":    # e.g. decided in a history a restore removed: that decision stands
+                s.effects.remove(e)
+        r.resolve = brief(r.resolve)
+        s.fresh.append(L.seq_mark(r.seq))
+
+    @staticmethod
+    def recorded(s: SessionState, e: Unresolved, out: dict) -> None:
+        if P.outcome(out) == "ok" or out == P.refused("already_resolved"):
+            s.effects.remove(e)
+        else:
+            log.warning("session %s: the resolution of %s was not recorded: %s", s.session, e.call_id, out)
+            e.unrecorded = str(out.get("refused", P.outcome(out)))
+
+    @staticmethod
+    def who(s: SessionState, r: Request) -> dict:
+        """Who decides, and under what: the principal, or a delegation."""
+        return {"by": r.by, "under": "principal" if r.by == s.principal else "delegation"}
+
+    # ---- what it does -------------------------------------------------------------------------------------------------
+
+    @state(Phase.OPEN)
+    def serve(self, ctx: TransitionContext[SessionState]) -> None:
+        s = ctx.state
+        s.fresh = []                        # no input of this commit is left
+        if bounds.size(s.to_value()) > bounds.payload() // 16:
+            ctx.commit()                    # what came has a commit of its own
+        if not s.joined and s.r is not None and ctx.owns(s.r):  # SEL5.4: the registry is its environment
+            ctx.send(s.r, P.Member())
+            s.joined = True
+        self.tend(ctx)
+        self.drop_lanes(ctx)
+        self.withdraw(ctx)
+        self.respond(ctx)
+        self.drop_prompts(ctx)
+        self.ask_files(ctx)
+        self.make_agents(ctx)
+        self.relay(ctx)
+        self.settle_effects(ctx)
+
+    @state(Phase.ENDING)
+    def end(self, ctx: TransitionContext[SessionState]) -> None:
+        s = ctx.state
+        self.serve(ctx)
+        for name, c in self.paced(ctx, [(n, c) for n, c in s.conversations.items() if c.status == "open"], lambda _: L.ENTRY):
+            c.status = "closing"            # its Agent returns everything and ends
+            self.call(ctx, c.end, {"op": "close"}, For.CLOSE, name)
+        asked = self.each(s, Stage.ACCEPTED, "end")
+        if asked and not self.running(s):
+            self.close_services(ctx)
+            if all(c.st in SETTLED for c in s.closers.values()):
+                # ended either way; one refused or uncertain is named with its answer: never ok alone
+                left = {n: c.out for n, c in sorted(s.closers.items()) if c.st != "settled"}
+                self.say(asked[0][1], P.ok({"cleanup_required": left} if left else {}))
+        if not s.requests and not s.spawned and not s.untold and self.quiet(ctx) and all(c.status == "closed" for c in s.conversations.values()):
+            if s.r is not None and ctx.owns(s.r):
+                ctx.send(s.r, P.Leave())
+                ctx.send(s.r, P.Stop())
+            ctx.enter(Phase.LEAVING)
+
+    @state(Phase.LEAVING)
+    def leave(self, ctx: TransitionContext[SessionState]) -> None:
+        self.tend(ctx)
+        if not ctx.owns(ctx.state.r):       # it has given every end back, this one too
+            for e in ctx.state.children.values():
+                if self.there(ctx, e):
+                    ctx.send(e, P.Stop())
+            ctx.enter(Phase.STOPPING)
+
+    @state(Phase.STOPPING)
+    def stop_own(self, ctx: TransitionContext[SessionState]) -> None:
+        self.tend(ctx)
+        if not ctx.state.children and self.quiet(ctx):
+            self.give_back(ctx)
+            ctx.enter(Phase.ENDED)
+
+    @state(Phase.ENDED)
+    def ended(self, ctx: TransitionContext[SessionState]) -> None:
+        if not ctx.view.endpoints:
+            ctx.terminate()
+
+    @staticmethod
+    def each(s: SessionState, stage: Stage, *ops: str) -> list[tuple[str, Request]]:
+        """The requests in ``stage``, in the order of their numbers (R1)."""
+        return sorted(((k, r) for k, r in s.requests.items() if r.status is stage and r.op in ops), key=lambda x: x[1].seq)
+
+    @staticmethod
+    def running(s: SessionState) -> bool:
+        """A request is still being carried out, or a conversation is open (a dispatched response to a withdrawn
+        question is not: nobody will reply to it)."""
+        return any(c.status != "closed" for c in s.conversations.values()) or any(
+            r.op != "end" and not settled_for_release(s, r) and (r.op != "respond" or r.status is Stage.DISPATCHED)
+            for r in s.requests.values())
+
+    def closed(self, s: SessionState, ends: set) -> None:
+        super().closed(s, ends)
+        s.spawned = [e for e in s.spawned if e not in ends]
+        s.untold = [u for u in s.untold if u.end not in ends]
+        s.effects = [e for e in s.effects if e.end not in ends]     # the Tool is done with its resolver: all are settled
+        s.children = {n: e for n, e in s.children.items() if e not in ends}
+        for c in s.conversations.values():
+            if c.end in ends:
+                c.status = "closed"
+        if s.r in ends:
             s.r = None
-        s.children = {n: c for n, c in s.children.items() if c not in pair}
-        tx.close(e)
 
-    @transition(when=lambda g: g.state.closing == "registry" and g.state.r is None)
-    def stop_own(self, tx: Any) -> None:
-        tx.state.closing = "children"
-        stop_children(tx)
+    @staticmethod
+    def drop_lanes(ctx: TransitionContext[SessionState]) -> None:
+        """R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the recorded
+        acknowledgement)."""
+        s = ctx.state
+        done = [n for n, ln in s.lanes.items() if L.finished(ln)]
+        for n in done:
+            s.lanes[n].over = True
+        if done:
+            ctx.commit()
+            s.lanes = {n: ln for n, ln in s.lanes.items() if n not in done}
 
-    @transition(when=lambda g: g.state.closing == "children" and not g.state.children
-                and returned_here(g) is None)
-    def give_back(self, tx: Any) -> None:
-        for e in list(tx.view.endpoints):
-            tx.xfer(e, e)
-        tx.state.closing = "ended"
+    # ---- questions ------------------------------------------------------------------------------------------------------
 
-    @transition(when=lambda g: g.state.closing == "ended" and not g.view.endpoints)
-    def end(self, tx: Any) -> None:
-        tx.terminate()
+    @staticmethod
+    def whole(ctx: TransitionContext[SessionState], iota: Endpoint) -> bool:
+        """ι's two ends are both here, with nothing unread on either (R4)."""
+        return ctx.owns(iota) and ctx.owns(iota.dual) and not ctx.view.unread(iota) and not ctx.view.unread(iota.dual)
 
+    def withdraw(self, ctx: TransitionContext[SessionState]) -> None:
+        """R4: the asker is gone (the service returned its end of ι). No response to the question has a result; each
+        observes the withdrawal."""
+        for p in ctx.state.prompts:
+            if p.status == "pending" and self.whole(ctx, p.iota):
+                self.settle_prompt(ctx.state, p, "withdrawn")
 
-def session_over(g: Any) -> bool:
-    """Ended and every request released: nothing of the session can be asked for again."""
-    s = g.state
-    return (s.closing is None and s.ending and not s.requests and not s.spawned and not s.calls
-            and not s.answers and all(v["status"] == "closed" for v in s.conversations.values()))
+    def respond(self, ctx: TransitionContext[SessionState]) -> None:
+        """R2, R3: for each pending prompt one ``Respond``, the first one's, with its responder; the next only if the
+        service refuses it."""
+        s = ctx.state
+        pending = {prompt_id(p.iota): p for p in s.prompts if p.status == "pending" and p.sent is None and ctx.owns(p.iota)}
+        first: dict[str, tuple[str, Request]] = {}
+        for k, r in self.each(s, Stage.ACCEPTED, "respond"):
+            if r.prompt in pending:
+                first.setdefault(r.prompt, (k, r))
+        for pid, (_, r) in first.items():
+            p = pending[pid]
+            p.sent, r.status = r.seq, Stage.DISPATCHED
+            ctx.send(p.iota, P.Respond(iota=P.ref(p.iota)["chan"], request=r.seq, answer=r.answer, principal=r.by))
+            ctx.commit()
 
+    def drop_prompts(self, ctx: TransitionContext[SessionState]) -> None:
+        """R5: a settled prompt no unreleased response names, outside the last ``settled_prompts``, goes, and ι with it:
+        closed here, or U's end given back through ι so that the service closes it. Those kept take no more than half the
+        bytes headroom holds, but always the last one is."""
+        s = ctx.state
+        def latest_first(p: Prompt) -> int:
+            assert p.settled is not None    # set together with its status (``respond``)
+            return -p.settled
+        settled = sorted((p for p in s.prompts if p.status != "pending"), key=latest_first)
+        left, kept = L.limits()["bytes_headroom"] // 2, 0
+        for p in settled[:settled_prompts()]:
+            left -= bounds.size(p.to_value())
+            if kept and left < 0:
+                break
+            kept += 1
+        names = {r.prompt for r in s.requests.values() if r.op == "respond"}
+        for p in [p for p in settled[kept:] if prompt_id(p.iota) not in names]:
+            if self.whole(ctx, p.iota):
+                ctx.close(p.iota)
+            elif ctx.owns(p.iota) and not ctx.owns(p.iota.dual):
+                ctx.transfer(p.iota, via=p.iota)
+            else:
+                continue                    # something is unread on it
+            s.prompts.remove(p)
+        ctx.commit()
 
-def stop_children(tx: Any) -> None:
-    for end in tx.state.children.values():
-        if tx.owns(end):
-            tx.send(end, P.Stop())
+    # ---- files ------------------------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def files(ctx: TransitionContext[SessionState]) -> Endpoint | None:
+        """The session's scoped end to a workspace (by its description's kind), if it is held."""
+        s = ctx.state
+        name = next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
+        return s.scoped[name] if name is not None and ctx.owns(s.scoped[name]) else None
 
-def returned_here(g: Any) -> Any:
-    """The ``+`` end of a channel both of whose ends are here, with nothing unread on either."""
-    ends = g.view.endpoints
-    return next((e for e in ends if e.sign == "+" and e.dual in ends and not len(ends[e]) and not len(ends[e.dual])),
-                None)
+    def ask_files(self, ctx: TransitionContext[SessionState]) -> None:
+        """A file of the session's workspace scope, through the session's own end: the Workspace answers within the
+        principal's scope only. A read waits while there is no room for its answer and another read is still to be
+        answered; with none, it is refused (R9)."""
+        s, end, lim = ctx.state, self.files(ctx), L.limits()
+        for k, r in self.each(s, Stage.ACCEPTED, "file"):
+            if end is None:
+                self.say(r, P.refused("no_files"))
+                continue
+            assert r.file is not None       # a file request is taken only with one
+            if r.file["op"] in L.READS and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.content() \
+                    > lim["bytes"] - lim["bytes_headroom"]:
+                if any(x.op == "file" and x.status is Stage.DISPATCHED and x.file is not None and x.file["op"] in L.READS for x in s.requests.values()):
+                    return
+                self.say(r, P.refused("quota"))
+                continue
+            r.status = Stage.DISPATCHED
+            self.call(ctx, end, {**r.file, "origin": s.session}, For.FILE, k)
+            r.file = brief(r.file)
+            ctx.commit()
+
+    # ---- Agents -------------------------------------------------------------------------------------------------------------
+
+    def make_agents(self, ctx: TransitionContext[SessionState]) -> None:
+        """For each request that makes one: what its Agent needs is asked for; when all has come, the Agent."""
+        s = ctx.state
+        if not ctx.owns(s.r):
+            return                          # its Agent would have no environment
+        for _, r in self.each(s, Stage.ACCEPTED, *STARTS):
+            r.status = Stage.MAKING
+        for k, r in self.each(s, Stage.MAKING, *STARTS):
+            asked = {(c.purpose, c.to) for c in s.calls.values() if c.about == k}
+            # a new end of the same scope, made by the service (SEL11 W1)
+            due: list[tuple[str, Endpoint, dict[str, Any]]] = [(For.DERIVE, e, {"op": "derive"}) for n, e in s.scoped.items() if n not in r.ends and ctx.owns(e)]
+            if (path := settings_path(s.target)) and r.settings is None and (files := self.files(ctx)):
+                due.append((For.SETTINGS, files, {"op": "read", "path": path, "length": 4 * SETTINGS_MAX}))
+            for purpose, to, req in self.paced(ctx, [d for d in due if d[:2] not in asked], lambda _: L.ENTRY):
+                self.call(ctx, to, req, purpose, k)
+            if not any(c.about == k and c.purpose in (For.DERIVE, For.SETTINGS) for c in s.calls.values()):
+                self.make_agent(ctx, k, r)
+                ctx.commit()
+
+    def make_agent(self, ctx: TransitionContext[SessionState], k: str, r: Request) -> None:
+        """One commit: the Agent, its environment a new end to ``R``, its tools the ends that came, and its task. The
+        conversation is named by the spawn channel's name (request-identity.md §6 item 3): never reused, restores
+        included."""
+        s = ctx.state
+        target, given = s.target["type"], {**agent_init(s, "", r.op), **(r.settings or {})}
+        tools = {n: e for n, e in r.ends.items() if e is not None and ctx.owns(e)}
+        r.ends = {}
+        try:                                # the target's own initialization contract decides; nothing is done if it refuses
+            packages.initial_payload(target, {**given, "env": P.endpoint_env(PROBE), "tools": dict.fromkeys(tools, PROBE)})
+        except (InitError, packages.PackageError):
+            for e in tools.values():
+                ctx.transfer(e, via=e)
+            return self.say(r, P.refused("bad_target"))
+        assert s.r is not None              # make_agents checked that it is owned
+        registry = ctx.duplicate(s.r)
+
+        def params(me: Endpoint) -> dict:
+            named = agent_init(s, prompt_id(me), r.op)
+            return {**given, **{f: named[f] for f in ("home", "stream") if f in session_fields(s.target)},
+                    "env": P.endpoint_env(P.ref(registry)), "tools": {n: P.ref(e) for n, e in tools.items()}}
+        agent = ctx.spawn(target, params)
+        for e in (registry, *tools.values()):
+            ctx.transfer(e, via=agent)
+        s.spawned.append(agent)
+        r.conversation = prompt_id(agent)
+        if r.op == "open":                  # until closed; its messages are relayed
+            s.conversations[r.conversation] = Conversation(agent)
+            return self.say(r, P.ok({"conversation": r.conversation}))
+        r.status = Stage.DISPATCHED
+        self.call(ctx, agent, {"op": "task", **said_of(r)}, For.TASK, k)
+        r.text, r.input = brief(r.text), digest_of(r.input)
+
+    def relay(self, ctx: TransitionContext[SessionState]) -> None:
+        """To the conversation's Agent; answered with its answer. A decision on an effect whose Agent has ended is ours."""
+        s = ctx.state
+        for k, r in self.each(s, Stage.ACCEPTED, *RELAYED):
+            c = s.conversations.get(r.conversation) if r.conversation is not None else None
+            if c is None and r.op == "resolve":
+                continue                    # ``settle_effects``
+            if c is None or c.status != "open" or not self.there(ctx, c.end):
+                self.say(r, P.refused("closed"))
+                continue
+            if r.op == "close":
+                c.status = "closing"
+            said: dict[str, Any] = {}
+            if r.op == "message":
+                said = said_of(r)
+            elif r.op == "resolve":
+                assert r.resolve is not None    # a resolve is taken only with one
+                said = {**r.resolve, **self.who(s, r)}
+            r.status = Stage.DISPATCHED
+            self.call(ctx, c.end, {"op": r.op, **said}, For.CONVERSATION, k)
+            r.text, r.input, r.resolve = brief(r.text), digest_of(r.input), brief(r.resolve)
+            ctx.commit()
+
+    def settle_effects(self, ctx: TransitionContext[SessionState]) -> None:
+        s = ctx.state
+        for k, r in self.each(s, Stage.ACCEPTED, "resolve"):
+            assert r.resolve is not None    # a resolve is taken only with one
+            e = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
+            if e is None or e.decision is not None:
+                self.say(r, P.refused("already_resolved"))
+            elif not ctx.owns(e.end):
+                self.say(r, P.refused("closed"))
+            elif e.asked is None:           # else it waits for the decision being made
+                e.asked = k
+                self.call(ctx, e.end, {"op": "check_effect", "call_id": e.call_id, "disposition": r.resolve["disposition"],
+                                       "evidence": r.resolve.get("evidence")}, For.CHECK, e.call_id)
+                ctx.commit()
+        telling = {c.about for c in s.calls.values() if c.purpose == For.RECORD}
+        for e in [e for e in s.effects if e.decision is not None and e.unrecorded is None and e.call_id not in telling and ctx.owns(e.end)]:
+            self.call(ctx, e.end, {"op": "record_resolution", "call_id": e.call_id, "resolution": e.decision}, For.RECORD, e.call_id)
+            ctx.commit()
+        while s.untold and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.answer() <= L.limits()["bytes"]:
+            u = s.untold.pop(0)             # it ends only when it has told everything
+            if self.there(ctx, u.end):
+                self.call(ctx, u.end, {"op": "unresolved"}, For.UNTOLD, u.conversation or "")
+            ctx.commit()
+
+    def close_services(self, ctx: TransitionContext[SessionState]) -> None:
+        """Each provisioned service's configured end call (a Sandbox's ``dispose``: its runtime and its runs removed)."""
+        for n, c in self.paced(ctx, [(n, c) for n, c in sorted(ctx.state.closers.items()) if c.st == "held"], lambda _: 4 * bounds.SMALL):
+            if ctx.owns(c.end):
+                c.st = "sent"
+                self.call(ctx, c.end, c.call, For.CLOSER, n)
+            else:
+                c.st, c.out, c.retry = "refused", P.refused("not_held"), False

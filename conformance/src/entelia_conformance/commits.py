@@ -66,20 +66,27 @@ class Commit:
         self.i, self.before, self.after, self.past = i, before, after, past
         self.actor: str = record["actor"]
         self.steps: list[dict] = record["steps"]
+        # the decoded state is recorded JSON; both None when the actor has no standard state, and
+        # the contracts read ``view`` after checking ``type``
+        self.type: str | None
+        self.view: Any
         self.type, self.view = before.states.get(self.actor, (None, None))
         final = after.states.get(self.actor)
         self.final = final[1] if final is not None else None
         self.ended = any(s["op"] == "term" for s in self.steps)
         self.reads: list[tuple[str, dict]] = []
-        self.writes: list[tuple[str, dict]] = []
-        self.dups: list[tuple[str, str]] = []  # (across, the actor's new end)
+        self.writes: list[tuple[str | None, dict]] = []
+        self.dups: list[tuple[str | None, str]] = []  # (across, the actor's new end)
         self.spawns: list[tuple[str, str]] = []  # (the actor's new end, the child)
-        self.transfers: list[tuple[str, str, str]] = []  # (end, over, to whom)
+        self.transfers: list[tuple[str | None, str | None, str]] = []  # (end, over, to whom)
         self.closes: set[str] = set()
         for s in self.steps:
             op = s["op"]
             if op == "read":  # the step names the end the message was written through
-                self.reads += [(dual(end(s["ep"])), m) for m in messages(s["value"])]
+                e = end(s["ep"])
+                for m in messages(s["value"]):
+                    assert e is not None  # ``dual`` fails on None: a read step names an end
+                    self.reads.append((dual(e), m))
             elif op == "write":
                 self.writes += [(end(s["ep"]), m) for m in messages(s["value"])]
             elif op == "dup":
@@ -103,13 +110,15 @@ class Commit:
         """``ClosedBy``: this commit or an earlier one of the actor's history closed it."""
         return chan(e) in self.closes or self.closed_before(e)
 
-    def call_read(self, e: str, k: Any, accept: Callable[[dict], bool] = lambda q: True) -> list[tuple[int, dict]]:
+    def call_read(self, e: str | None, k: Any, accept: Callable[[dict], bool] = lambda q: True) -> list[tuple[int, dict]]:
         """The reads of a ``call(k, q)`` through ``e`` in this commit or an earlier one."""
         return [(i, q) for i, q in self.past.calls[self.actor, e, k] if accept(q)]
 
     def owns(self, e: str | None, after: bool = True) -> bool:
+        if not e:
+            return False
         s = self.after if after else self.before
-        c = s.channels.get(chan(e)) if e else None
+        c = s.channels.get(chan(e))
         return c is not None and c[e[-1]]["owner"] == self.actor
 
 

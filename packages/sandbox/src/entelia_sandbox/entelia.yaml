@@ -7,6 +7,7 @@ programs:
   - type: std.sandbox
     entrypoint: "entelia_sandbox:Sandbox"
     init: init/std.sandbox.json
+    state: {version: 4, accepts: [4, 4]}
     description:
       kind: sandbox
       operations:

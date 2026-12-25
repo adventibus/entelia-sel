@@ -5,6 +5,9 @@ description = "What every standard Entelia executor shares above the SDK: the SE
 requires-python = ">=3.11"
 dependencies = ["entelia", "httpx>=0.27"]
 
+[project.scripts]
+entelia-effects = "entelia_std.effects_admin:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

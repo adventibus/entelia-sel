@@ -39,6 +39,10 @@ def version_2(tmp: Path, artifacts: Path, change) -> tuple[Path, dict]:
     manifest["metadata"]["version"] = "0.2.0"
     change(manifest)
     mf.write_text(yaml.safe_dump(manifest))
+    n = manifest["programs"][0]["state"]["version"]  # the states its code writes say the version it declares
+    code, init = project / "src" / "acme_pdf" / "__init__.py", project / "src" / "acme_pdf" / "init" / "acme.pdf.json"
+    code.write_text(code.read_text().replace("format: int = 2", f"format: int = {n}"))
+    init.write_text(init.read_text().replace('"format": 2', f'"format": {n}'))
     out = tmp / "artifacts-2"
     (out / "wheels").mkdir(parents=True)
     for w in (artifacts / "wheels").glob("entelia*.whl"):
@@ -90,9 +94,9 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     assert d.admin("x2", lookup, {"op": "uninstall", "package": "acme/pdf", "disabled": []}) == {"refused": "in_plan"}
     assert d.admin("a1", lookup, {"op": "allow", "package": "acme/pdf"}) == {"ok": {"allowed": "acme/pdf", "policy": 2}}
 
-    # compatible: a new operation, states of version 1 still read (accepts [1, 2])
+    # compatible: a new operation, states of version 2 still read (accepts [2, 3])
     def widen(m):
-        m["programs"][0]["state"] = {"version": 2, "accepts": [1, 2]}
+        m["programs"][0]["state"] = {"version": 3, "accepts": [2, 3]}
         m["programs"][0]["description"]["operations"]["pages"] = {
             "description": "The number of pages of a PDF document.",
             "input_schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "string"}}}}
@@ -100,7 +104,7 @@ def test_the_lock_admits_compatible_upgrades_only_and_workers_follow_it(deployme
     got = upgrade(d, "u2", manifest, out2)
     assert got == {"ok": {"upgraded": "acme/pdf", "version": "0.2.0"}}, got
     lock = d.export_lock()
-    assert lock["acme/pdf"]["version"] == "0.2.0" and lock["acme/pdf"]["types"] == {"acme.pdf": 2}
+    assert lock["acme/pdf"]["version"] == "0.2.0" and lock["acme/pdf"]["types"] == {"acme.pdf": 3}
     old = d.workers["acme-pdf-1"]
     until(lambda: old.poll() is not None, 30, "the 0.1.0 Worker leaves")  # its package left the lock
     assert old.returncode == 3
@@ -132,7 +136,7 @@ def test_withdraw_allow_and_uninstall_are_separate_decisions():
     upgrade keeps a withdrawal; allow undoes it. Nothing is ever deleted: the entry moves to
     ``uninstalled``."""
     from entelia_core.configurator import ConfiguratorState, lock_change
-    entry = {"name": "acme/pdf", "version": "0.1.0", "digest": "d", "types": {"acme.pdf": 1}, "ops": {}}
+    entry = {"name": "acme/pdf", "version": "0.1.0", "digest": "d", "types": {"acme.pdf": 2}, "ops": {}}
     s = ConfiguratorState(lock={"acme/pdf": entry}, plan=[])
     gone = {"op": "uninstall", "package": "acme/pdf", "disabled": ["pkg-acme-pdf-0.1.0-d-x"]}
     assert lock_change(s, gone) == {"refused": "not_withdrawn"}
@@ -200,34 +204,39 @@ def test_a_provider_refuses_a_withdrawn_type_from_its_committed_policy(tmp_path)
     """C3: a provider refuses a withdrawn type from its own committed state, whatever any file
     says (a Worker with no lock file, or a stale one, changes nothing). Only its administrative end
     changes the policy, one version at a time; a repeat is acknowledged unchanged."""
-    from types import SimpleNamespace
-
-    from entelia import Endpoint
-    from entelia_core.provider import ConfiguredProvider, ProviderState, policy_change
+    from entelia.testing.system import System
+    from entelia_core.provider import ConfiguredProvider, ProviderState
+    from entelia_core.registry import Registry
+    from entelia_std import protocol as P
     from entelia_std import runtime
-    admin = Endpoint(7, "+")
-    s = ProviderState(policies={"std.sandbox": {"init": {}, "overrides": {}}}, admin=admin)
-    c = SimpleNamespace(state=s)
-    req = {"op": "prov", "type": "std.sandbox", "def": {}}
+    s = System([ConfiguredProvider, Registry])
+    (a, admin), (b, service) = s.channel(), s.channel()
+    s.add("p", ConfiguredProvider, ProviderState(policies={"std.registry": {"init": {}, "overrides": {}}}, admin=admin), [admin, service])
+    u, keys = s.outside("u", [a, b]), iter(range(100))
+
+    def ask(end, op, **fields) -> dict:
+        u.send(end, P.Call(next(keys), {"op": op, **fields}))
+        s.run()
+        [m] = u.read(P.Reply)
+        return m.out
+
+    prov = lambda: P.outcome(out := ask(b, "prov", type="std.registry", **{"def": {}})) == "ok" or out["refused"]  # noqa: E731
     lock = tmp_path / "lock.json"  # a lock file saying the opposite: never read
-    lock.write_text(json.dumps({"entelia/sandbox": {"types": {"std.sandbox": 1}, "withdrawn": False}}))
+    lock.write_text(json.dumps({"entelia/core": {"types": {"std.registry": 1}, "withdrawn": False}}))
     saved = runtime.config()
     runtime.configure({**saved, "package_lock": str(lock)})
     try:
-        assert ConfiguredProvider.refusal(c, req) is None
-        w = {"op": "withdraw", "types": ["std.sandbox"], "version": 1}
-        assert policy_change(s, w, admin=False) == ({"refused": "not_admin"}, False)
-        assert s.withdrawn == [] and s.policy_version == 0
-        assert policy_change(s, {**w, "version": 2}, admin=True) == ({"refused": "version_gap"}, False)
-        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, True)
-        assert ConfiguredProvider.refusal(c, req) == "withdrawn"
-        assert policy_change(s, w, admin=True) == ({"ok": {"version": 1, "withdrawn": ["std.sandbox"]}}, False)
+        assert prov() is True
+        w = {"types": ["std.registry"], "version": 1}
+        assert ask(b, "withdraw", **w) == {"refused": "not_admin"} and s.state("p").policy_version == 0
+        assert ask(a, "withdraw", **{**w, "version": 2}) == {"refused": "version_gap"}
+        for _ in range(2):  # the second: a repeat, acknowledged as it stands
+            assert ask(a, "withdraw", **w) == {"ok": {"version": 1, "withdrawn": ["std.registry"]}}
+        assert prov() == "withdrawn"
         lock.unlink()  # no file at all: still refused
-        assert ConfiguredProvider.refusal(c, req) == "withdrawn"
-        a = {"op": "allow", "types": ["std.sandbox"], "version": 2}
-        assert policy_change(s, a, admin=True)[0] == {"ok": {"version": 2, "withdrawn": []}}
-        assert ConfiguredProvider.refusal(c, req) is None
-        assert policy_change(s, {"op": "policy"}, admin=True)[0] == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
-        assert s.policy_log == [[1, "withdraw", ["std.sandbox"]], [2, "allow", ["std.sandbox"]]]
+        assert prov() == "withdrawn"
+        assert ask(a, "allow", **{**w, "version": 2}) == {"ok": {"version": 2, "withdrawn": []}}
+        assert prov() is True and ask(a, "policy") == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
+        assert [(c.version, c.op) for c in s.state("p").changes] == [(1, "withdraw"), (2, "allow")]
     finally:
         runtime.configure(saved)

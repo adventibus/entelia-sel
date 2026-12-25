@@ -10,6 +10,8 @@ import json
 import time
 
 import pytest
+from deployment import until
+from fixtures.files import unversioned
 from fixtures.pdf import document
 
 ALICE, BOB = "tok-alice", "tok-bob"
@@ -28,8 +30,8 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
     assert "ok" in file(d, ALICE, sid, "w1", action="write", path="/users/alice/in/report.pdf", encoding="base64", data=pdf)
     assert "ok" in file(d, ALICE, sid, "w2", action="write", path="/users/alice/in/note.txt", text="hello")
     assert file(d, ALICE, sid, "l1", action="list", path="/users/alice/in") == {"ok": {"names": ["note.txt", "report.pdf"]}}
-    assert file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64") == {"ok": {"data": pdf}}
-    assert file(d, ALICE, sid, "r2", action="read", path="/users/alice/in/note.txt") == {"ok": {"text": "hello"}}
+    assert unversioned(file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64")) == {"ok": {"data": pdf}}
+    assert unversioned(file(d, ALICE, sid, "r2", action="read", path="/users/alice/in/note.txt")) == {"ok": {"text": "hello"}}
     assert (d.dir / "ws" / "users" / "alice" / "in" / "report.pdf").read_bytes() == document(["uploaded"])
     # outside the principal's scope: refused by the Workspace, nothing written
     assert file(d, ALICE, sid, "w3", action="write", path="/users/bob/x.txt", text="no") == {"refused": "out_of_scope: path must be absolute, within /users/alice"}
@@ -38,7 +40,7 @@ def test_a_user_keeps_files_in_their_own_scope_through_the_session(deployment):
     assert file(d, ALICE, sid, "s1", action="stat", path="/users/alice/in/note.txt") == {"refused": "not_found"}
     # malformed: refused at admission; a retry of a key answers the same
     assert file(d, ALICE, sid, "b1", action="chmod", path="/users/alice/in") == {"refused": "bad_request"}
-    assert file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64") == {"ok": {"data": pdf}}
+    assert unversioned(file(d, ALICE, sid, "r1", action="read", path="/users/alice/in/report.pdf", encoding="base64")) == {"ok": {"data": pdf}}
 
 
 def test_another_user_cannot_reach_a_sessions_files(deployment):
@@ -129,19 +131,19 @@ def test_streamed_output_reaches_the_principal_marked_not_committed(deployment):
     sid = d.session(ALICE)
     post = lambda key, **b: (d.post(ALICE, sid, key, {**b}),  # noqa: E731
                              d.done(ALICE, sid, key)["result"])[1]
-    d.open(ALICE, sid, "c1")
+    c1 = d.open(ALICE, sid, "c1")
     answer = post("m1", op="message", conversation="c1", text="hello")["ok"]["text"]
     r = httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream?from=0&wait=5", headers={"Authorization": f"Bearer {ALICE}"})
     assert r.status_code == 200 and r.headers["content-type"] == "text/event-stream"
     events = [json.loads(line[len("data: "):]) for line in r.text.splitlines() if line.startswith("data: ")]
-    assert events and all(e["committed"] is False for e in events)
+    assert events and all(e["committed"] is False and e["conversation"] == c1 for e in events)
     assert "".join(e.get("delta", "") for e in events) == answer and events[-1].get("end") is True
     assert httpx.get(f"{d.gateway_url}/v1/sessions/{sid}/stream", headers={"Authorization": "Bearer tok-bob"}).status_code == 404
     forged = httpx.post(f"{d.gateway_url}/v1/streams", headers={"Authorization": "Bearer " + "0" * 64},
                         json={"ref": f"stream:{sid}", "turn": 0, "n": 99, "delta": "forged"})
     assert forged.status_code == 401
     [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-    assert a["stream"] == f"stream:{sid}"
+    assert a["stream"] == f"stream:{sid}:{c1}"
 
 
 def test_administration_is_apart_from_the_user_api(deployment):
@@ -314,7 +316,8 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
                                  d.done(ALICE, s, key)["result"])[1]
     post = poster(sid)
     c1 = d.open(ALICE, sid, "c1")
-    assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] == ""
+    assert post("m1", op="message", conversation="c1", text="sh echo from-the-sandbox > kept.txt")["ok"]["text"] \
+        == "the model gave no answer"  # the script answers the command's output: none
     assert file(d, ALICE, sid, "w1", action="write", path="/users/alice/notes/kept.md", text="from the api")["ok"] is not None
     assert post("e1", op="end") == {"ok": {}}
     status, got = d.call("GET", f"/v1/sessions/{sid}", ALICE)
@@ -333,6 +336,33 @@ def test_a_sessions_files_and_history_outlive_it_and_a_new_session_reads_them(de
     d.open(ALICE, sid2, "c1")
     assert post2("m1", op="message", conversation="c1", text="sh cat kept.txt notes/kept.md")["ok"]["text"] == \
         "from-the-sandbox\nfrom the api"
+
+
+@pytest.mark.worker_config({"max_request_bytes": 2 << 20})
+def test_a_session_filled_at_once_refuses_visibly_goes_on_and_ends(deployment):
+    """R9 on the Engine itself: more files at once than one commit could carry. What has no room is
+    told, at the gateway or by its status; the rest is done; the session goes on, and ends. (With an
+    Engine limit of 2 MiB: every bound follows from it, and the history stays small.) No Worker ever made a commit the Engine refuses."""
+    d = deployment
+    sid = d.session(ALICE)
+    text = "x" * (96 << 10)
+    write = lambda key: d.post(ALICE, sid, key, {"op": "file", "action": "write", "path": f"/users/alice/{key}", "text": text})  # noqa: E731
+    over = lambda key: until(lambda: (r := d.request(ALICE, sid, key)).get("status") in ("done", "refused") and r, what=key)  # noqa: E731
+    told: dict = {}
+    for n in range(8):
+        status, body = write(f"w{n}")
+        assert (status, body) == (429, {"error": "quota"}) or status == 202, (status, body)
+        told[f"w{n}"] = "refused" if status == 429 else None
+    for key in [k for k, v in told.items() if v is None]:
+        r = over(key)
+        told[key] = r["status"]
+        assert r["status"] == "done" and "ok" in r["result"] or r.get("reason") == "quota", r
+    assert set(told.values()) == {"done", "refused"}, told
+    assert write("again")[0] == 202 and "ok" in d.done(ALICE, sid, "again")["result"]
+    assert d.release(ALICE, sid)[0] == 202
+    assert d.post(ALICE, sid, "e", {"op": "end"})[0] == 202
+    assert d.done(ALICE, sid, "e")["result"] == {"ok": {}}
+    assert not any("exceeds" in p.read_text(errors="replace") for p in d.dir.glob("*.log"))
 
 
 def test_a_user_finds_who_they_are_and_their_own_sessions(deployment):
@@ -355,3 +385,23 @@ def test_a_user_finds_who_they_are_and_their_own_sessions(deployment):
     while a1 in listed(ALICE) and time.monotonic() < deadline:
         time.sleep(0.5)
     assert listed(ALICE) == {a2: (True, False)}
+
+
+def test_the_session_adds_to_a_targets_initialization_only_what_its_definition_names():
+    """A target is given ``home``, ``descs``, ``once`` and ``stream`` only if its definition names them in
+    ``session_fields``: never because its ``init`` has a field called ``home``. A type of one's own with a ``home``
+    of its own gets it unchanged, and no user settings file is looked for under it."""
+    from entelia_session.state import SessionState
+    from entelia_session.user import agent_init, settings_path
+    own = {"type": "app.agent", "init": {"home": "/data/app", "root": "/r"}, "overrides": {"limits": {"type": "object"}}}
+    s = SessionState(session="s1", descs={"workspace": {"kind": "workspace"}}, target=own)
+    assert agent_init(s, "c1", "task") == {"home": "/data/app", "root": "/r"}
+    assert settings_path(own) is None
+    standard = {**own, "type": "std.agent", "session_fields": ["home", "descs", "once", "stream"]}
+    s.target = standard
+    assert agent_init(s, "c1", "task") == {"home": "/data/app/conversations/s1/c1", "root": "/r",
+                                           "descs": {"workspace": {"kind": "workspace"}}, "once": True,
+                                           "stream": "stream:s1:c1"}
+    assert settings_path(standard) == "/data/app/settings.json"
+    s.target = {"type": "app.agent", "init": {"root": "/r"}, "session_fields": ["descs", "home"]}
+    assert agent_init(s, "c1", "open") == {"root": "/r", "descs": {"workspace": {"kind": "workspace"}}}  # no home to put it under

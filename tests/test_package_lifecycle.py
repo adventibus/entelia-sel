@@ -84,7 +84,7 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
     assert "ok" in d.admin("prov-adm-2", ADMIN_END, prov)  # prov through the admin end as well
     assert "ok" in d.admin("prov-svc-2", "svc", prov)
     p = sandbox_provider(d)
-    assert p["made"] == made + 2 and p["policy_log"] == [[1, "withdraw", SANDBOX], [2, "allow", SANDBOX]]
+    assert p["made"] == made + 2 and [(c["version"], c["op"], c["types"]) for c in p["changes"]] == [(1, "withdraw", SANDBOX), (2, "allow", SANDBOX)]
 
 
 SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],
@@ -259,13 +259,26 @@ def recorded(d) -> list[tuple[float, str, dict, int, Any]]:
     return rows
 
 
+def gave_up(d, worker: str, credential: str) -> None:
+    """A Worker of a machine that does not follow the hand-offs, its credential disabled: refused by the Engine,
+    it gives up by itself (worker.md §4.4: status 75, for a supervisor to run a replacement under an enabled
+    credential), saying why."""
+    until(lambda: d.workers[worker].poll() is not None, what=f"{worker} gave up")
+    assert d.workers[worker].returncode == 75
+    log = (d.dir / f"worker-{credential}.log").read_text()
+    assert f"gives up: its credential is disabled: the Worker credential \"{credential}\" is disabled" in log
+
+
 def after_the_fence(d, old: str) -> tuple[list, list]:
-    """What the Engine answered Workers of the credential ``old`` once its disable was answered:
-    the requests it accepted, and the ones it refused."""
+    """What the Engine answered Workers of the credential ``old``: the requests it accepted once the
+    disable was answered, and the ones it refused because the credential is disabled. A refusal as
+    ``disabled`` can only follow the disable's commit, which may come before its answer is recorded;
+    a Worker refused so gives up (worker.md §4.4), so its refusals may all fall in that gap."""
     rows = recorded(d)
     [at] = [r[0] for r in rows if r[1] == f"/v1/admin/worker-credentials/{old}/disable" and r[3] == 200][:1]
-    mine = [r for r in rows if str(r[2].get("worker", "")).startswith(old) and r[0] > at]
-    return [r for r in mine if r[3] < 300], [r for r in mine if r[3] == 403]
+    mine = [r for r in rows if str(r[2].get("worker", "")).startswith(old)]
+    return ([r for r in mine if r[3] < 300 and r[0] > at],
+            [r for r in mine if r[3] == 403 and isinstance(r[4], dict) and r[4].get("reason") == "disabled"])
 
 
 def bump(d, tmp: Path, package: str) -> tuple[Path, dict, str]:
@@ -304,13 +317,13 @@ def store_with(tmp: Path, *wheels: Path) -> Path:
 
 
 def acme_v2(tmp: Path) -> tuple[Path, Path, dict, str]:
-    """acme-pdf 0.2.0, compatible (a new operation, version-1 states read): its artifacts, wheel,
+    """acme-pdf 0.2.0, compatible (a new operation, version-2 states read): its artifacts, wheel,
     manifest and digest."""
     from entelia_packages import wheel_manifest
     from test_package_lock import version_2
 
     def widen(m):
-        m["programs"][0]["state"] = {"version": 2, "accepts": [1, 2]}
+        m["programs"][0]["state"] = {"version": 3, "accepts": [2, 3]}
         m["programs"][0]["description"]["operations"]["pages"] = {
             "description": "The number of pages of a PDF document.",
             "input_schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "string"}}}}
@@ -594,7 +607,7 @@ def test_a_restore_across_a_finished_upgrade_killed_halfway_serves_the_restored_
     assert "@0.1.0@" in again and again != v1
     assert worker_call(d, v1_token, f"{v1}/old") == worker_call(d, v2_token, f"{v2}/old") == 403
     assert read_pdf(d, sid, "t3") == "docs__text: 1 pages: one page"
-    assert d.workers["old:acme"].poll() is None  # it runs still, and did nothing since
+    gave_up(d, "old:acme", v2)  # it did nothing since, and left by itself
     accepted, refused = after_the_fence(d, v2)
     assert not accepted and refused, accepted[:3]
     docs = {e for e, t_, _, _ in d.states() if t_ == "acme.pdf"}
@@ -628,7 +641,7 @@ def test_an_effect_cut_off_by_the_cut_over_is_uncertain_and_the_old_worker_commi
     ok = d.done(ALICE, sid, "t1")["result"]["ok"]
     assert [(u["tool"], u["req"]["op"]) for u in ok["uncertain"]] == [("sandbox", "run")], ok
     assert len(log.read_text().splitlines()) == 1  # started once, never again
-    assert d.workers["old:sandbox"].poll() is None
+    gave_up(d, "old:sandbox", old)
     accepted, refused = after_the_fence(d, old)
     assert not accepted and refused, accepted[:3]
 

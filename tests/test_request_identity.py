@@ -9,12 +9,15 @@ refusal a test expects comes from the rule under test, not from a missing scope.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
-from entelia_session.session import SessionState, UserSession
+from entelia_session.lanes import Lane
+from entelia_session.state import Delegation, Phase, Request, SessionState, Stage
+from entelia_session.user import UserSession
 from entelia_std import authz, runtime
 
-from test_contract_regressions import settle_user
+from translated import settle_user
 
 
 LANE, OTHER, CTRL = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "c" * 32
@@ -90,7 +93,8 @@ def by_seq(s: SessionState, seq: int) -> list[dict]:
 
 
 def lane_of(s: SessionState, lane: str = LANE) -> dict:
-    return s.lanes.get(lane) or {}
+    """The lane as it is committed; ``{}``: there is none."""
+    return s.lanes[lane].to_value() if lane in s.lanes else {}
 
 
 def lanes(s: SessionState) -> dict:
@@ -120,7 +124,7 @@ def test_one_seq_is_one_request_whatever_key_it_carries(worker):
 def test_one_seq_with_other_content_is_a_conflict_whatever_key_it_carries(worker):
     s, _ = settle_user(UserSession(), with_lanes(), [ask(3, "a", text="hi"), ask(3, "b", text="bye")])
     entries = by_seq(s, 3)
-    assert len(entries) == 1 and entries[0]["text"] == "hi" and s.conflicts
+    assert len(entries) == 1 and entries[0].text == "hi" and s.conflicts
 
 
 def test_a_hundred_clients_retrying_one_request_make_one_entry(worker):
@@ -186,14 +190,14 @@ def test_a_release_past_the_lane_or_over_an_unsettled_entry_changes_nothing(work
 def test_a_repeated_reserve_returns_the_same_lane_and_another_users_id_is_refused(worker):
     s = delegated(settle_user(UserSession(), session(), [reserve()])[0])
     s, _ = settle_user(UserSession(), s, [reserve(), reserve(who="bob", at=1024)])
-    assert lane_of(s).get("owner") == "alice" and lane_of(s).get("to", 0) - lane_of(s).get("from", 0) == 1024
+    assert lane_of(s).get("owner") == "alice" and lane_of(s).get("to", 0) - lane_of(s).get("start", 0) == 1024
     assert len(lanes(s)) == 1 and next_seq(s) == 1024
 
 
 def test_a_number_outside_the_requesters_lane_is_refused(worker):
     s, _ = settle_user(UserSession(), delegated(with_lanes()), [reserve(OTHER, who="bob", at=2048)])
     s, _ = settle_user(UserSession(), s, [ask(5000, "far"), ask(2048, "bobs", who="alice")])
-    assert by_seq(s, 5000) == [] and by_seq(s, 2048) == [] and lane_of(s, OTHER).get("from") == 2048
+    assert by_seq(s, 5000) == [] and by_seq(s, 2048) == [] and lane_of(s, OTHER).get("start") == 2048
 
 
 def test_a_stale_reserve_is_refused_and_a_delayed_one_after_its_lane_finished_makes_no_lane(worker):
@@ -201,7 +205,7 @@ def test_a_stale_reserve_is_refused_and_a_delayed_one_after_its_lane_finished_ma
     was granted is refused; a reserve of the first lane arriving after that lane was released to
     ``to`` and dropped creates nothing."""
     s, _ = settle_user(UserSession(), session(), [reserve(), reserve(OTHER)])  # OTHER at 0: stale
-    assert lane_of(s).get("from") == 0 and lane_of(s, OTHER) == {}
+    assert lane_of(s).get("start") == 0 and lane_of(s, OTHER) == {}
     s, _ = settle_user(UserSession(), s, [release(1024)])  # finished, then dropped by later commits
     s, _ = settle_user(UserSession(), s, [reserve()])  # delayed: at 0, but next_seq is 1024
     assert lane_of(s) == {} and s.requests == {}
@@ -213,12 +217,12 @@ def test_two_reserves_with_one_at_grant_one_lane_and_chained_ones_two(worker):
     s, _ = settle_user(UserSession(), session(), [reserve(), reserve(OTHER)])
     assert set(lanes(s)) == {LANE} and next_seq(s) == 1024
     s, _ = settle_user(UserSession(), session(), [reserve(), reserve(OTHER, at=1024)])
-    assert (lane_of(s, OTHER).get("from"), next_seq(s)) == (1024, 2048)
+    assert (lane_of(s, OTHER).get("start"), next_seq(s)) == (1024, 2048)
 
 
 def test_a_request_in_the_commit_that_grants_its_lane_is_refused(worker):
     s, _ = settle_user(UserSession(), session(), [reserve(), ask(0, "early")])
-    assert lane_of(s).get("from") == 0 and by_seq(s, 0) == []
+    assert lane_of(s).get("start") == 0 and by_seq(s, 0) == []
 
 
 def test_a_release_in_the_commit_of_the_request_it_covers_is_refused(worker):
@@ -267,7 +271,7 @@ def test_at_the_work_lane_limit_control_and_reclamation_still_go_through(worker)
     s, _ = settle_user(UserSession(), s, [reserve(LANE, at=next_seq(s)),
                                          reserve(CTRL, at=next_seq(s), kind="control")])
     assert lane_of(s) == {} and lane_of(s, CTRL).get("kind") == "control"
-    base = lane_of(s, CTRL)["from"]
+    base = lane_of(s, CTRL)["start"]
     s, _ = settle_user(UserSession(), s, [ask(base, "a", lane=CTRL, op="respond", prompt="p"),
                                          ask(base + 1, "s", lane=CTRL, op="stop", conversation="none"),
                                          lane_close(ids[1]), release(1024 * 2 + 10, lane=ids[2])])
@@ -284,7 +288,7 @@ def test_two_control_requests_for_one_target_are_two_requests(worker):
                                                     ask(1025, "s2", lane=CTRL, op="stop", conversation="c")])
     first, second = by_seq(s, 1024), by_seq(s, 1025)
     assert len(first) == 1 and len(second) == 1 and first[0] is not second[0]
-    assert first[0].get("key") == "s1" and second[0].get("key") == "s2"
+    assert first[0].key == "s1" and second[0].key == "s2"
 
 
 def test_bob_acts_in_alices_session_only_through_her_delegation(worker):
@@ -306,7 +310,7 @@ def test_control_counts_toward_the_session_limit_with_headroom_work_cannot_use(w
     s, _ = settle_user(UserSession(), s, [answer(1024 + n, f"a{n}", prompt=f"none{n}") for n in range(3)])
     assert [n for n in range(3) if by_seq(s, 1024 + n)] == [0, 1], "control stops at the limit"
     s, _ = settle_user(UserSession(), s, [ask(1027, "e", lane=CTRL, op="end")])
-    assert len(by_seq(s, 1027)) == 1 and s.ending, "end passes at the limit"
+    assert len(by_seq(s, 1027)) == 1 and s.phase is not Phase.OPEN, "end passes at the limit"
     s, _ = settle_user(UserSession(), s, [release(1026, lane=CTRL)])
     s, _ = settle_user(UserSession(), s, [answer(1028, "again", prompt="none3")])
     assert by_seq(s, 1024) == [] and len(by_seq(s, 1028)) == 1, "a release made room"
@@ -321,7 +325,7 @@ def test_after_end_a_control_lane_can_still_be_reserved_and_prompts_answered(wor
     s, _ = settle_user(UserSession(), s, [reserve(OTHER, at=next_seq(s), kind="control"),
                                          reserve("e" * 32, at=next_seq(s))])
     assert lane_of(s, OTHER).get("kind") == "control" and lane_of(s, "e" * 32) == {}
-    base = lane_of(s, OTHER)["from"]
+    base = lane_of(s, OTHER)["start"]
     s, _ = settle_user(UserSession(), s, [ask(base, "r", lane=OTHER, op="respond", prompt="p"),
                                          ask(0, "late", text="work")])
     assert len(by_seq(s, base)) == 1 and by_seq(s, 0) == []
@@ -338,11 +342,10 @@ def _gateway(submitted: list, lanes: dict | None = None, requests: dict | None =
     """A gateway whose policy admits alice for every operation used here, and nobody else: the 400 and
     409 answers below come from the rule under test, not from Allow."""
     from entelia_session import gateway as gw
-    scopes = {"alice": {f"session:{op}" for op in ["task", "reserve", "release", "lane_close", *[c.split(":")[1] for c in CONTROL]]}}
+    scopes = {"alice": {f"session:{op}" for op in ["task", "file", "reserve", "release", "lane_close", *[c.split(":")[1] for c in CONTROL]]}}
     g = object.__new__(gw.Gateway)
     g.cfg = cfg or {}
-    g.session_state = lambda sid, principal: ({"generation": 0}, {"principal": "alice", "requests": requests or {}, "conflicts": [],
-                                                                  "delegations": [], "lanes": lanes or {}, "next_seq": 1024})
+    g.session_state = lambda sid, principal: ({"generation": 0}, replace(session(), requests=requests or {}, lanes=lanes or {}, next_seq=1024))
     g.allowed = lambda principal, op: f"session:{op}" in scopes.get(principal, set())
     g.policy = type("Policy", (), {"allow": staticmethod(lambda p, a: a in scopes.get(p, set()))})()
     g.identity = type("Identity", (), {"mint": staticmethod(lambda p, a, **k: "assertion")})()
@@ -350,7 +353,11 @@ def _gateway(submitted: list, lanes: dict | None = None, requests: dict | None =
     return g
 
 
-ALICES = {LANE: {"owner": "alice", "kind": "work", "from": 0, "low": 4, "to": 1024, "open": True}}
+ALICES = {LANE: Lane("alice", "work", 0, 4, 1024)}
+
+
+def done(seq: int, lane: str = LANE, op: str = "task", **out) -> Request:
+    return Request(op, "alice", "", seq, lane, status=Stage.DONE, out=out)
 
 
 def test_the_gateway_refuses_an_unsequenced_request():
@@ -373,8 +380,8 @@ def test_the_gateway_answers_quota_at_the_work_limit_and_lets_control_and_the_fi
     """R9 answered early (``429 quota``, nothing submitted), from the committed state and the same
     ``session_limits`` the Workers read: work stops at the headroom, control uses it, the first
     ``end`` passes even at the session limit."""
-    full = {str(k): {"op": "task", "seq": k, "lane": LANE, "status": "done", "out": {"ok": {}}} for k in range(4, 10)}
-    lanes = {**ALICES, CTRL: {"owner": "alice", "kind": "control", "from": 1024, "low": 1024, "to": 2048, "open": True}}
+    full = {str(k): done(k, ok={}) for k in range(4, 10)}
+    lanes = {**ALICES, CTRL: Lane("alice", "control", 1024, 1024, 2048)}
     submitted: list = []
     g = _gateway(submitted, lanes, full, {"session_limits": {"entries": 8, "control_headroom": 2}})
     status, body = g.post_request("alice", "cccccccc", {"op": "task", "lane": LANE, "seq": 10, "generation": 0, "text": "hi"})
@@ -382,7 +389,7 @@ def test_the_gateway_answers_quota_at_the_work_limit_and_lets_control_and_the_fi
     status, _ = g.post_request("alice", "cccccccc", {"op": "stop", "lane": CTRL, "seq": 1024, "generation": 0,
                                                       "conversation": "c"})
     assert status == 202 and len(submitted) == 1  # 7 of 8: control may use the headroom
-    at_limit = {**full, **{str(k): {"op": "stop", "seq": k, "lane": CTRL, "status": "done", "out": {}} for k in (1024, 1025)}}
+    at_limit = {**full, **{str(k): done(k, CTRL, "stop") for k in (1024, 1025)}}
     g = _gateway(submitted, lanes, at_limit, {"session_limits": {"entries": 8, "control_headroom": 2}})
     status, _ = g.post_request("alice", "cccccccc", {"op": "stop", "lane": CTRL, "seq": 1026, "generation": 0, "conversation": "c"})
     assert status == 429 and len(submitted) == 1
@@ -390,10 +397,41 @@ def test_the_gateway_answers_quota_at_the_work_limit_and_lets_control_and_the_fi
     assert status == 202 and submitted[-1]["op"] == "end"  # the first end passes whatever the counts
 
 
+def test_the_gateway_answers_what_no_commit_could_hold_before_accepting_it():
+    """R9, from the committed state: a request too large ``413``, one outside the data model ``400``,
+    one with no room beside what the session holds ``429``; a retry of one recorded needs no room."""
+    from entelia_std import bounds
+    submitted: list = []
+    g = _gateway(submitted, ALICES)
+    ask = {"op": "file", "lane": LANE, "seq": 5, "generation": 0, "action": "write", "path": "/f"}
+    status, body = g.post_request("alice", "cccccccc", {**ask, "text": "x" * (bounds.content({}) + 1)})
+    assert (status, body) == (413, {"error": "too_large", "max_bytes": bounds.content({})}) and submitted == []
+    for value in (0.5, "\ud800"):
+        assert g.post_request("alice", "cccccccc", {**ask, "text": value})[0] == 400 and submitted == []
+    held = replace(session(), requests={"6": done(6, ok={"text": ""})}, lanes=ALICES, next_seq=1024)
+    fill = bounds.state({}) - bounds.state({}) // 8 - (100 << 10) - bounds.size(held.to_value())
+    held.requests["6"].out = {"ok": {"text": "x" * fill}}
+    g.session_state = lambda sid, principal: ({"generation": 0}, held)
+    assert g.post_request("alice", "cccccccc", {**ask, "text": "x" * (200 << 10)}) == (429, {"error": "quota"}) and submitted == []
+    assert g.post_request("alice", "cccccccc", {**ask, "text": "x" * (50 << 10)})[0] == 202
+    assert g.post_request("alice", "cccccccc", {**ask, "seq": 6, "text": "x" * (200 << 10)})[0] == 202
+    low = _gateway(submitted, ALICES, cfg={"max_request_bytes": 1 << 20})  # a deployment with a smaller Engine limit
+    assert low.post_request("alice", "cccccccc", {**ask, "text": "x" * (200 << 10)})[0] == 413
+
+
+def test_a_refusal_for_room_is_told_by_the_requests_status():
+    lanes = {LANE: replace(ALICES[LANE], full="5")}  # the bits of 0 and 2; 0 is released since
+    g = _gateway([], lanes)
+    told = lambda seq: {k: v for k, v in g.get_request("alice", "cccccccc", LANE, str(seq))[1].items() if k != "generation"}  # noqa: E731
+    assert told(0) == {"status": "retired"} and told(5) == {"status": "unknown"}
+    lanes[LANE].low = 0
+    assert told(2) == {"status": "refused", "reason": "quota"}
+
+
 def test_the_gateway_answers_a_delegate_without_the_scope_forbidden_before_any_lane():
     """R7: a delegate acts only in the scope alice named; the gateway answers 403 at once rather than
     leave the client waiting on a reserve ``U`` refuses by count alone."""
     from entelia_session import gateway as gw
-    x = {"principal": "alice", "delegations": [["bob", ["respond"]]]}
+    x = replace(session(), delegations=[Delegation("bob", ["respond"])])
     assert not gw.Gateway.acts(x, "bob", "reserve") and gw.Gateway.acts(x, "bob", "respond")
     assert gw.Gateway.acts(x, "alice", "reserve") and not gw.Gateway.acts(x, "carol", "respond")

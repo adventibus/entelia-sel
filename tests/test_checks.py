@@ -3,6 +3,8 @@ injected fault."""
 
 import copy
 
+import pytest
+from entelia.wire import Endpoint, Init
 from entelia_conformance import checks
 
 
@@ -142,17 +144,19 @@ def test_a_file_request_is_one_call_through_the_sessions_workspace():
     req = {"op": "read", "path": "/users/alice/a.txt"}
     acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "file", "file": req}
     ws, other = ref(5, "+"), ref(6, "+")
-    u0 = {**user({"0": acc}), "scoped": {"auth": other, "workspace": ws},
+    u0 = {**user({"0": acc}), "session": "a", "scoped": {"auth": other, "workspace": ws},
           "descs": {"workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}}}
     ALLOW["alice"].append("session:file")
     try:
         def check(call):
             disp = {**u0, "requests": {"0": {**acc, "status": "dispatched"}}, "calls": [call]}
             return checks.ingress([snap({"u": ("std.session", u0)}), snap({"u": ("std.session", disp)})], allow)
-        good = {"key": 0, "req": req, "via": ws, "request": 0}
+        sent = {**req, "origin": "a"}  # with the session the ledger is told (external-effects.md X3)
+        good = {"key": 0, "req": sent, "via": ws, "request": 0}
         assert check(good) == []
         assert any("accepted file request" in v for v in check({**good, "req": {**req, "path": "/users/bob/a.txt"}}))
         assert any("accepted file request" in v for v in check({**good, "via": other}))
+        assert any("accepted file request" in v for v in check({**good, "req": {**sent, "origin": "b"}}))
     finally:
         ALLOW["alice"].remove("session:file")
 
@@ -264,28 +268,23 @@ def test_dispatch_target_by_its_descriptor():
     assert any("not its own end" in v for v in checks._declared_init(snap({"a": ("std.agent", a)}, stolen), 1, "a", target))
 
 
-def typed(type_: str, **fields) -> checks.Snapshot:
-    """A snapshot holding one executor ``x`` of ``type_`` with the given state, as committed."""
-    from entelia import packages
-    prog = packages.program(type_)()
-    data = prog.typed_state(prog.State(**fields)).to_json()
-    raw = {"executors": {"x": {"data": data}}, "channels": {}}
-    return checks.Snapshot(raw)
-
-
 def test_declared_contracts():
-    """Contract-driven: a program's declared invariants and keyed edges, read from its code."""
-    via = ref(3, "-")
-    job = {"via": via, "key": 0, "req": {"op": "lookup", "name": "n"}}
-    given = typed("std.registry", work=[{**job, "status": "answered"}])
-    gone = typed("std.registry", work=[])
-    assert checks.declared_contracts([given, gone]) == []  # answered -> ABSENT: declared
-    back = typed("std.registry", work=[{**job, "status": "forwarded"}],
-                 calls=[{"via": ref(4, "+"), "key": 0, "req": {}, "purpose": "forward", "job": checks._k(job)}])
-    found = checks.declared_contracts([given, back])
-    assert any("'answered' -> 'forwarded', along no declared edges" in v for v in found), found
-    orphan = typed("std.registry", work=[{**job, "status": "forwarded"}])  # no outstanding forward
-    assert any("forwards_outstanding does not hold" in v for v in checks.declared_contracts([orphan]))
+    """Contract-driven: what each program itself says of its states (``check``), read from its code."""
+    from entelia import codec
+    from entelia_core.configurator import ConfiguratorState, Phase, Step
+    from entelia_std.keyed import Pending
+
+    def at(st: str, **fields) -> checks.Snapshot:
+        x = ConfiguratorState(phase=Phase.RUNNING, steps={"a": Step(st)}, **fields)
+        return checks.Snapshot({"executors": {"x": {"data": codec.typed("std.configurator", x.to_value()).to_json()}}, "channels": {}})
+    waiting, done = at("waiting"), at("done")
+    assert checks.declared_contracts([waiting, done]) == []
+    assert any("its check refuses" in v for v in checks.declared_contracts([done, waiting]))  # a step goes back
+    sent = at("sent", calls={0: Pending(Endpoint(Init(4), "+"), {"op": "list"}, "step", "a")})
+    assert checks.declared_contracts([waiting, sent, done]) == []
+    assert checks.declared_contracts([waiting, at("sent")]) != []  # sent, and no call outstanding
+    broken = checks.Snapshot({"executors": {"x": {"data": codec.typed("std.configurator", {"format": 4}).to_json()}}, "channels": {}})
+    assert any("does not decode" in v for v in checks.declared_contracts([broken]))
 
 
 def test_capability_flow():
@@ -335,10 +334,14 @@ def test_each_session_is_its_own_capability_flow_segment():
 
 
 def test_settings_reach_an_agent_only_as_the_target_allows_and_as_recorded():
-    target = {"type": "std.agent", "init": {"home": "/users/alice/.entelia"}, "overrides": {"limits": {"type": "object"}}}
+    target = {"type": "std.agent", "init": {"home": "/users/alice/.entelia"}, "overrides": {"limits": {"type": "object"}},
+              "session_fields": ["home", "descs", "once", "stream"]}
     agent = {"home": "/users/alice/.entelia/conversations/k", "limits": {"turn_tool_calls": 0}, "tools": {}}
     s = snap({"a": ("std.agent", agent)})
     assert checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 0}}) == []
+    # a conversation's own home is the session's to give only when the definition names it
+    unnamed = {k: v for k, v in target.items() if k != "session_fields"}
+    assert any("home" in v for v in checks._declared_init(s, 0, "a", unnamed, {"limits": {"turn_tool_calls": 0}}))
     assert any("setting 'limits'" in v for v in checks._declared_init(s, 0, "a", target, {"limits": {"turn_tool_calls": 5}}))
     assert any("setting 'home'" in v for v in checks._declared_init(s, 0, "a", target, {"home": "/users/alice/.entelia/conversations/k"}))
     assert any("initialization parameter 'limits'" in v or "setting" in v
@@ -387,3 +390,137 @@ def test_evidence_covers_only_the_sessions_whose_every_input_has_a_known_fate():
     assert taken.aliases == {"session.a", "session.b"}
     assert [x["op"] for x in taken(5)] == ["task", "reserve"]  # input-id order; the assertion dropped
     assert all("assertion" not in x for x in taken(5)) and taken(6) == []
+
+
+# ---- external effects (external-effects.md §4 "checker"): each mutation found, by its tag ------------------
+
+
+def effects_world() -> tuple[dict, list, dict]:
+    """A ledger dump, a history and the commits' outcomes that agree: one nonrepeatable call that
+    ended uncertain and was resolved by the principal, one done, one of an abandoned history."""
+    from entelia_conformance import effects as ledger_checks
+    end = ref(5, "+")
+
+    def row(key, argv, st, intents, **more):
+        req = {"op": "run", "argv": argv, "factor": {"$number": "0.50"}}
+        i = {"v": 1, "ns": "n", "tool": "t", "end": end, "key": key, "op": "run", "target": {"runtime": "r"}}
+        cid = ledger_checks.digest({**i, "req": req})
+        return {"call_id": cid, "identity": i, "req": {"digest": ledger_checks.digest(req)}, "class": "nonrepeatable",
+                "state": "finished", "intents": intents, "attempts": [{"at": 1}], "limits": {}, "resolution": None,
+                "provenance": None, **more}, {"via": end, "key": key, "req": req, "st": st, "call_id": cid}
+    unsure, e1 = row(1, ["rm"], "uncertain", [[7, 1]])
+    fine, e2 = row(2, ["ls"], "done", [[7, 2]])
+    gone, _ = row(3, ["cp"], "done", [[6, 1]], provenance={"intent": "rolled_back"})
+    unsure["resolution"] = {"resolution_id": "x", "call_id": unsure["call_id"], "disposition": "not_happened", "by": "alice",
+                            "basis": "process_gone"}
+    asked = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "resolve",
+             "resolve": {"call_id": unsure["call_id"], "disposition": "not_happened"}}
+    agent = {"resolutions": [{"call_id": unsure["call_id"], "st": "acked", "resolution": dict(unsure["resolution"])}]}
+    h = [snap({"t": ("std.sandbox", {"record": [e1, e2]}), "a": ("std.agent", agent), "u": ("std.session", user({"1024": asked}))})]
+    return {"rows": {r["call_id"]: r for r in (unsure, fine, gone)}, "pruned": False}, h, \
+        {(7, 1): "applied", (7, 2): "applied", (6, 1): "rolled_back"}
+
+
+def effects_found(dump, h, outcomes, executed=()) -> set[str]:
+    from entelia_conformance import effects as ledger_checks
+    may = lambda u, a: u == "alice" and a == "session:resolve" or allow(u, a)  # noqa: E731
+    return {v.split("]")[0][len("[effects/"):] for v in ledger_checks.ledger(
+        dump, h, may, executed, lambda x, n: outcomes.get((x, n), "not_applied"))}
+
+
+def test_the_effect_rules_hold_on_a_sound_ledger():
+    dump, h, outcomes = effects_world()
+    assert effects_found(dump, h, outcomes, list(dump["rows"])) == set()
+
+
+def test_the_ledgers_calls_are_compared_by_value():
+    """The checker's own reading of equal numbers: each is the call of ``0.50``, and no other is."""
+    for text, same in (("0.5", True), ("5e-1", True), ("500E-3", True), ("0.05e+1", True), ("0.51", False), ("-0.5", False), ("5", False)):
+        dump, h, outcomes = effects_world()
+        h[0].of("std.sandbox")["t"]["record"][1]["req"]["factor"] = {"$number": text}
+        assert effects_found(dump, h, outcomes) == (set() if same else {"unreserved"}), text
+    from entelia_conformance.effects import by_value
+    from entelia_std import decimals
+    for text in ("0", "-0", "0.0e7", "1.0", "10e-1", "-1.50e1", "18446744073709551615.0", "18446744073709551616", "-18446744073709551616.0",
+                 "1e20", "1e19", "2e19", "1e400", "-0.000120", "123456789012345678901234567890.5"):
+        assert by_value({"a": [{"$number": text}]}) == decimals.normal({"a": [{"$number": text}]}), text
+    assert by_value({"$$number": "0.50"}) == {"$$number": "0.50"}
+
+
+def effects_mutations() -> list:
+    def rows(d):
+        return list(d["rows"].values())
+
+    def no_reservation(d, h, o):
+        del d["rows"][rows(d)[1]["call_id"]]
+
+    def executed_unreserved(d, h, o):
+        return ["not-a-call"]
+
+    def reserved_never_attempted(d, h, o):
+        rows(d)[1]["attempts"] = []
+
+    def second_attempt(d, h, o):
+        rows(d)[1]["attempts"].append({"at": 2})
+
+    def second_execution(d, h, o):
+        return [rows(d)[1]["call_id"]] * 2
+
+    def late_resend(d, h, o):
+        rows(d)[1].update({"class": "deduplicated", "limits": {"dedup_ttl_ms": 5}, "attempts": [{"at": 1}, {"at": 9}]})
+
+    def not_the_agents(d, h, o):
+        rows(d)[0]["resolution"]["disposition"] = "happened"
+
+    def nobody_asked(d, h, o):
+        h[0].of("std.session")["u"]["requests"].clear()
+
+    def asked_by_a_stranger(d, h, o):
+        h[0].of("std.session")["u"]["requests"]["1024"]["by"] = "bob"
+
+    def decided_by_the_ledger(d, h, o):
+        h[0].of("std.agent")["a"]["resolutions"].clear()
+
+    def without_evidence(d, h, o):
+        for x in (rows(d)[0], h[0].of("std.agent")["a"]["resolutions"][0]):
+            x["resolution"]["basis"] = "client_timeout"
+
+    def abandoned_from_a_missing_record(d, h, o):  # released long ago, its intent in the history
+        rows(d)[1]["provenance"] = {"intent": "rolled_back"}
+        h[0].of("std.sandbox")["t"]["record"].pop()
+
+    def abandoned_beyond_retention(d, h, o):
+        o[6, 1] = "beyond_retention"
+
+    def another_request(d, h, o):
+        h[0].of("std.sandbox")["t"]["record"][1]["call_id"] = rows(d)[0]["call_id"]
+
+    def identified_by_how_it_is_written(d, h, o):  # 0.50 and 5e-1 would be two calls
+        from entelia_conformance.effects import as_written
+        r, e = rows(d)[1], h[0].of("std.sandbox")["t"]["record"][1]
+        del d["rows"][r["call_id"]]
+        e["call_id"] = r["call_id"] = as_written({**r["identity"], "req": e["req"]})
+        r["req"]["digest"] = as_written(e["req"])
+        d["rows"][r["call_id"]] = r
+    return [(f, tag) for tag, fs in {
+        "unreserved": (no_reservation, executed_unreserved, reserved_never_attempted),
+        "repeated": (second_attempt, second_execution, late_resend),
+        "unauthorized-resolution": (not_the_agents, nobody_asked, asked_by_a_stranger, decided_by_the_ledger, without_evidence),
+        "unfounded-abandoned": (abandoned_from_a_missing_record, abandoned_beyond_retention),
+        "identity": (another_request, identified_by_how_it_is_written)}.items() for f in fs]
+
+
+@pytest.mark.parametrize("mutate, tag", effects_mutations(), ids=lambda x: getattr(x, "__name__", x))
+def test_each_mutation_of_the_ledger_is_found_by_its_rule(mutate, tag):
+    dump, h, outcomes = effects_world()
+    executed = mutate(dump, h, outcomes) or ()
+    assert effects_found(dump, h, outcomes, executed) == {tag}
+
+
+def test_a_cut_answer_states_the_whole_output_and_only_a_long_one_may_be_cut():
+    from entelia_conformance.agent import output
+    long, short = "w" * checks.ANSWER, "w" * 100
+    cut = lambda t, n, **x: {"text": t[:n], "truncated": {"chars": len(t), "kept": n, **x}}  # noqa: E731
+    assert output(cut(long, 50), [long]) == long and output({"text": short}, [short]) == short
+    assert output(cut(short, 50), [short]) is None and output(cut(long, 50, kept=49), [long]) is None
+    assert output({**cut(long, 50), "text": "x" * 50}, [long]) is None

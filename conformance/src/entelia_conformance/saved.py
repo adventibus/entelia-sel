@@ -15,7 +15,7 @@ import json
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from .checks import Snapshot, key
 
@@ -70,7 +70,7 @@ def apply(state: dict, record: dict) -> None:
             raise ValueError(f"an unknown realized step {op!r}")
 
 
-class Replayed(Sequence):
+class Replayed(Sequence[Snapshot]):
     """The states after every prefix of ``records``, from ``M0``, computed going forward: a state
     shares with the one before it what its commit did not touch, so each commit decodes only the
     data it changed. The last few are kept; going further back starts again from ``M0``."""
@@ -88,7 +88,12 @@ class Replayed(Sequence):
     def __len__(self) -> int:
         return len(self._records) + 1
 
-    def __getitem__(self, i: Any) -> Snapshot:
+    @overload
+    def __getitem__(self, i: int) -> Snapshot: ...
+    @overload
+    def __getitem__(self, i: slice) -> list[Snapshot]: ...
+
+    def __getitem__(self, i: int | slice) -> Snapshot | list[Snapshot]:
         if isinstance(i, slice):
             return [self[k] for k in range(*i.indices(len(self)))]
         i = i + len(self) if i < 0 else i
@@ -108,7 +113,7 @@ class Replayed(Sequence):
         ex, ch = self._state["executors"], self._state["channels"]
         touched = {record["actor"], *(s["child"] for s in record["steps"] if s["op"] == "spawn")} & set(ex)
         one = Snapshot({"executors": {c: copy.deepcopy(ex[c]) for c in touched}, "channels": {}})
-        one.states = {c: one.states.get(c) or last.states.get(c) for c in ex if c in one.states or (c in last.states and c not in touched)}
+        one.states = {c: one.states.get(c) or last.states[c] for c in ex if c in one.states or (c in last.states and c not in touched)}
         one.data = {c: one.data[c] if c in touched else last.data[c] for c in ex}
         changed = {key(c) for c in (s.get("chan") or s.get("ep", {}).get("chan") for s in record["steps"]) if c}
         one.channels = {c: copy.deepcopy(v) if c in changed else last.channels[c] for c, v in ch.items()}

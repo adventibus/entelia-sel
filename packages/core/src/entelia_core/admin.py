@@ -1,118 +1,100 @@
-"""The administrator's User executor (Core C7, the operator's entry; docs/spec/programs.md §4).
+"""The administrator's User executor (Core C7, the operator's entry). It is exposed under the alias ``admin``;
+its inputs are the operator's, authenticated by the alias credential, outside the model.
 
-Exposed (alias ``admin``); its inputs are ``{"op": "call", "key", "to", "req", "give"?}``: a keyed
-call through the end named ``to`` (an end of its initial state, or one an earlier call's answer
-gave, named by that call's key); ``give`` names an end transferred with the call in the same commit
-(C3.3), whose reference the request carries as ``ep``. Answers are kept in its data under the
-caller's key, for the operator to observe (K4 egress). Authentication is the alias credential: the
-operator's, outside the model.
+- ``{"op": "call", "key", "to", "req", "give"?}``: a keyed call through the end named ``to``: one of its initial
+  state, or one an earlier answer gave, named by that call's key. ``give`` names an end handed over with the call
+  in the same commit (C3.3), whose reference the request carries as ``ep``.
+- ``{"op": "deliver", "key", "to", "registry"}``: an environment (C6.1 E3) for the child behind the handover end
+  ``to``: a new end across the registry end ``registry``, handed over with ``env(d)`` in one commit.
 
-``{"op": "deliver", "key", "to", "registry"}`` delivers an environment (C6.1 E3, inheritance) to the
-child behind the handover end ``to``: a new end across the registry end ``registry``, transferred
-over ``to`` with ``env(d)`` in one commit.
-
-**Construction** (construction-review.md R3): the operator's keyed operations, over
-``pending[key].status``: ``ABSENT → queued`` at intake (a key already pending or answered is
-not admitted again), ``queued → sent`` when the call is written, ``queued → ABSENT`` when it is
-answered at once (a delivery, or a refusal ``no_such_end``), ``sent → ABSENT`` when its reply
-comes. A key is never both pending and answered (``answered_once``). Calls to it are refused
-``unknown_op``; replies are read only as answers to its own calls.
-"""
-
+An answer is kept in ``results`` under the operator's key, for the operator to read (K4 egress), and every end
+it gives is kept in ``ends``. A key is used once: an input whose key waits or is answered changes nothing."""
 from __future__ import annotations
 
-from typing import Any
-
-from entelia import ABSENT, OWN, Endpoint, Idle, Keyed, handle, invariant, on_input, transition
+from entelia.raw import Endpoint
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, on_input, state
 from entelia_std import protocol as P
-from entelia_std.base import Standard, StdState, json_input
-from entelia_std.fragments import Caller, Invalid, Server
+from entelia_std.inputs import json_input
+from entelia_std.keyed import Service, ServiceState
 
 
-class AdminState(StdState):
-    ends: dict[str, Endpoint] = {}  # the ends it calls through, by name
-    pending: dict = {}  # key → {status, to, req, give} or {status, deliver, to, registry}
-    results: dict = {}  # key → out
+class Order(State):                         # an input taken, and not carried out yet
+    key: str
+    to: str | None
+    req: dict | None = None                 # a call; without one, a delivery
+    give: str | None = None
+    registry: str | None = None
 
 
-def answered_once(s: Any) -> bool:
-    """A key is never both pending and answered."""
-    return not set(s.pending) & set(s.results)
+class AdminState(ServiceState):
+    format: int = 3
+    ends: dict[str, Endpoint] = {}          # what it calls through, by name
+    orders: list[Order] = []
+    results: dict[str, dict] = {}
 
 
-def queued(g: Any, deliver: bool) -> str | None:
-    return next((k for k, c in g.state.pending.items() if c["status"] == "queued" and bool(c.get("deliver")) == deliver),
-                None)
-
-
-class AdminUser(Standard):
+class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
     type = "std.admin"
-    State = AdminState
-    idle = Idle.RELEASE  # exposed: never rests (K4)
-    uses_env = False
-    keyed = (Keyed("pending", status="status"),)
-    fragments = (Server(set()), OWN, Caller, Invalid)
-    INIT = ("ends",)  # the operator's operations and answers start empty
+    INIT = ("ends",)
+    HISTORY = ("links", "results")
 
-    @invariant(reads=("pending", "results"))
-    def keys_answered_once(self, s: AdminState) -> bool:
-        return answered_once(s)
+    def check(self, before, after):
+        """A key waits, is asked, or is answered: one of them."""
+        open_ = [o.key for o in after.orders] + [c.about for c in after.calls.values()]
+        return super().check(before, after) and len(set(open_)) == len(open_) and not set(open_) & set(after.results)
 
-    @on_input(bytes, when=lambda c, body: json_input(body) is not None, moves={"pending": [(ABSENT, "queued")]})
-    def take_input(self, c: Any, body: bytes) -> None:
-        value, s = json_input(body), c.state
-        key = value.get("key")
-        if not isinstance(key, str) or key in s.results or key in s.pending:
+    def needs(self, s):
+        return super().needs(s) | set(s.ends.values())
+
+    @on_input()
+    def on_order(self, ctx: HandlerContext[AdminState], body: bytes):
+        s, x = ctx.state, json_input(body)
+        if x is None:
             return
-        if value.get("op") == "deliver":
-            s.pending[key] = {"status": "queued", "deliver": True, "to": value.get("to"),
-                              "registry": value.get("registry")}
-        elif value.get("op") == "call" and isinstance(value.get("req"), dict) and isinstance(value["req"].get("op"), str):
-            s.pending[key] = {"status": "queued", "to": value.get("to"), "req": value["req"], "give": value.get("give")}
-
-    @transition(moves={"pending": [("queued", ABSENT)]}, when=lambda g: queued(g, True) is not None)
-    def deliver(self, tx: Any) -> None:
-        """A new end across the registry end, transferred over the handover end with ``env(d)``."""
-        s = tx.state
-        key = queued(tx, True)
-        c = s.pending.pop(key)
-        to, r = s.ends.get(c["to"]), s.ends.get(c["registry"])
-        if not tx.owns(to) or not tx.owns(r):
-            s.results[key] = P.refused("no_such_end")
+        key = x.get("key")
+        if not isinstance(key, str) or key in s.results or key in [o.key for o in s.orders] + [c.about for c in s.calls.values()]:
             return
-        d = tx.dup(r)
-        tx.xfer(d, to)
-        tx.send(to, P.Env(P.ref(d)))
-        s.results[key] = P.ok({"d": P.ref(d)})
+        name = lambda field: x[field] if isinstance(x.get(field), str) else None    # noqa: E731
+        req = x.get("req")
+        if x["op"] == "deliver":
+            s.orders.append(Order(key, name("to"), registry=name("registry")))
+        elif x["op"] == "call" and isinstance(req, dict) and isinstance(req.get("op"), str):
+            s.orders.append(Order(key, name("to"), req, x.get("give") and str(x["give"])))
 
-    @transition(moves={"pending": [("queued", "sent"), ("queued", ABSENT)]}, when=lambda g: queued(g, False) is not None)
-    def call(self, tx: Any) -> None:
-        s = tx.state
-        key = queued(tx, False)
-        c = s.pending[key]
-        to = s.ends.get(c["to"])
-        give = s.ends.get(c["give"]) if c["give"] else None
-        if not tx.owns(to) or (c["give"] and not tx.owns(give)):
-            del s.pending[key]
-            s.results[key] = P.refused("no_such_end")
-            return
-        c["status"] = "sent"
-        req = c["req"]
-        if give is not None:  # transferred with the call, named by the request (C3.3)
-            req = {**req, "ep": P.ref(give)}
-            del s.ends[c["give"]]
-            tx.xfer(give, to)
-        Caller.send(tx, to, req, "admin.call", request=key)
+    def answered(self, ctx: HandlerContext[AdminState], key, call, out):
+        s = ctx.state
+        s.results[call.about] = out
+        ok = out["ok"] if P.outcome(out) == "ok" and isinstance(out["ok"], dict) else {}
+        left = ok["left"] if isinstance(ok.get("left"), dict) else {}       # other ends given back with the answer
+        for name, r in [(call.about, ok.get("ep")), *((f"{call.about}:{n}", r) for n, r in left.items())]:
+            if (end := P.ep(r)) is not None and ctx.owns(end):
+                s.ends[name] = end
 
-    @handle(P.Reply, moves={"pending": [("sent", ABSENT)]}, when=Caller.replies("admin.call"))
-    def answered(self, c: Any, m: P.Reply) -> None:
-        key = Caller.take(c, m)["request"]
-        del c.state.pending[key]
-        c.state.results[key] = m.out
-        end = P.ep(P.ok_end(m.out))
-        if end is not None and c.owns(end):
-            c.state.ends[key] = end
-        left = m.out["ok"].get("left") if P.outcome(m.out) == "ok" and isinstance(m.out["ok"], dict) else None
-        for name, r in (left.items() if isinstance(left, dict) else []):  # other ends given back with it
-            if c.owns(P.ep(r)):
-                c.state.ends[f"{key}:{name}"] = P.ep(r)
+    @state
+    def serve(self, ctx: TransitionContext[AdminState]):
+        s = ctx.state
+        while s.orders:                     # one a commit
+            order = s.orders.pop(0)
+            self.carry_out(ctx, order)
+            ctx.commit()
+        self.tend(ctx)
+
+    def carry_out(self, ctx: TransitionContext[AdminState], order):
+        s = ctx.state
+        to, registry, gift = (s.ends.get(n) for n in (order.to, order.registry, order.give))
+        wanted = [to, *([registry] if order.req is None else []), *([gift] if order.give else [])]
+        if to is None or not all(ctx.owns(e) for e in wanted) or gift is not None and gift == to:
+            s.results[order.key] = P.refused("no_such_end")
+        elif order.req is None:
+            assert registry is not None     # in wanted, so owned
+            new = ctx.duplicate(registry)
+            ctx.transfer(new, via=to)
+            ctx.send(to, P.Env(P.ref(new)))
+            s.results[order.key] = P.ok({"d": P.ref(new)})
+        else:
+            req = order.req
+            if gift is not None:
+                req = {**req, "ep": P.ref(gift)}
+                del s.ends[order.give]
+                ctx.transfer(gift, via=to)
+            self.call(ctx, to, req, "order", order.key)

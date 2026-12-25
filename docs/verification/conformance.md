@@ -1,6 +1,6 @@
 # SEL conformance: every property and how it holds
 
-This document says, for every property of Formal's SEL (`entelia-formal` `v0.1.2`, `1912d7b`:
+This document says, for every property of Formal's SEL (`entelia-formal` `v0.1.2`, `b43a0f2`; the labels are those of `1912d7b`, mapped to its names in `reports/naming/labels.tsv`:
 `spec/sel.md` and `lean/Entelia/SEL/`) and every hypothesis its theorems rest on, how this
 implementation stands to it. Each is in exactly one class:
 
@@ -58,6 +58,7 @@ A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functio
 | SEL11 W1, SEL-6 | narrowing only | enforced | `workspace/W1` |
 | SEL11 W2 | a committed result only for an operation within the end's scope; a refusal tells nothing of what is outside | enforced | `workspace/W2`, `workspace/W2/told`; `confinement` (a session's scopes under its principal's prefix) |
 | SEL11 W3, SEL-8 | a credential of exactly the end's scope | enforced | `workspace/W3` |
+| programs.md §10.1 [I] | a file said to be written in parts had all of them, with the announced size and `sha256` | enforced | `workspace/parts/kept`, `workspace/parts/whole`; kills at every storage call: `test_file_parts.py` |
 | SEL-6, SEL-8 (actual effects) | operations and credentials within scope in the outside world | external hypothesis | $H_{\mathrm{scope}}$, $H_W$, $H_K$, $H_S$: backends |
 | SEL12 | the Sandbox is bound once, to an end it was given, with an identity of its own; a command runs only with the credential its attachment was answered, in a directory within it | enforced | `sandbox/bound`, `credential`, `attached` |
 | SEL12 (actual attachment) | the runtime honours the credential | external hypothesis | $H_K$, $H_S$; $H_{\mathrm{NR}}$ (§2) |
@@ -77,13 +78,14 @@ A name `a/b` is rule `b` of contract checker `a` (§1.0). The others are functio
 `checks.all_checks` runs `contracts.checked` on every deployment history: the retained states and the
 journal's realized steps, commit by commit (`commits.py`: the view, the final state, what was read,
 written, transferred, allocated and closed). Each module (`tools`, `callers`, `workspace`, `registry`,
-`auth`, `sandbox`, `agent`, `session`) states how it reads the implementation's data as Formal's
+`auth`, `sandbox`, `agent`, `session`, `bounds`, the size of a commit: programs.md §18, and `values`, how numbers are
+carried: §19) states how it reads the implementation's data as Formal's
 relation, and uses nothing else of the implementation.
 
 - **Each rule fails on what it forbids.** `tests/test_contract_mutations.py` takes a history that a real
   deployment committed (`tests/histories`), makes one forbidden change, asserts that the history
-  changed and that exactly the named rule reports it: 89 mutations, at least one for each of the
-  57 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
+  changed and that exactly the named rule reports it: 109 mutations, at least one for each of the
+  69 rules (a test asserts that none is missing). Where one fact is stated by two contracts, the
   case names both.
 - **Each rule meets its situation.** Every checker counts the situations its rules are about. Over one
   full suite (70 histories, 14,435 commits):
@@ -156,15 +158,23 @@ honouring the idempotency key.
 
 ## 2. H_NR: non-repeatable effects
 
+**Across a restore** (SEL-04, `programs.md` §5.1): every external invocation is reserved in a ledger
+that no restore takes back, under an identity fixed by the call. Checked after every end-to-end test
+by `entelia_conformance.effects`, on the ledger, the retained history, the services' logs and the Engine's commit
+outcomes: `unreserved`, `identity`, `repeated`, `unauthorized-resolution`, `unfounded-abandoned`, each with a
+mutation it detects (`test_checks.py`). The Agent's side is `agent/A1/resolution`: what it
+commits as decided is what a user's request said, and the Tool allowed it. Not checked: that a backend keeps the deadline or the
+deduplication time stated for it.
+
 User approval is authorization; it does not enforce H_NR. The Engine is not changed to simplify
 external effects. What holds, and under which conditions:
 
 | H_NR item | Class | How |
 |---|---|---|
-| 1. invoked only under the right that recorded the intent | enforced | `Tool.invoke_intent` compares the intent's `x` with the current right |
-| 2. at most once per introducing activation | enforced (on one Worker process) | `runtime.once` marks the start before the invocation |
+| 1. invoked only under the right that recorded the intent | enforced | `ToolService` invokes only after the commit that made the intent, in the same activation |
+| 2. at most once per introducing activation | enforced (on one Worker process) | the effect ledger takes one reservation per call, before the invocation |
 | 3. never once the activation has ended | trusted implementation assumption, under the operating conditions below | `runtime.activation_live` |
-| 4. an intent found under another right is `uncertain`, never invoked; a failed invocation is `uncertain` | enforced | `Tool.invoke_intent`; T3 keeps `uncertain` final |
+| 4. an intent found under another right is `uncertain`, never invoked; a failed invocation is `uncertain` | enforced | `ToolService.recover`; T3 keeps `uncertain` final |
 
 **Supported path.** A non-repeatable Tool runs on the SDK Worker (`entelia_std.runtime.serve`),
 which always acquires leased rights and renews them every third of the lease. An intent is
@@ -190,7 +200,7 @@ and lists them in its `synced` answer. The window left is the time between that 
 conditional writes (finding #1), not the command's run time.
 
 **A paused Worker (fault injection, finding #3).** A Worker can stop between its activation's
-check (`tool.py`, before `runtime.once`) and the command's start: paused by the operating system,
+check (`tool.py`, after the reservation) and the command's start: paused by the operating system,
 a debugger, or swapped out. The test pauses it with `SIGSTOP` there, lets three lease periods
 pass and starts a replacement, which answers the call `uncertain` (H_NR 4). It then resumes the
 paused Worker with `SIGCONT`. Without a further check, the resumed Worker started the command in

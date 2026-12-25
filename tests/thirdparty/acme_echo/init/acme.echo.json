@@ -2,7 +2,7 @@
  "params": {},
  "public": {},
  "state": {
-  "env": null
+  "format": 3
  },
  "type": "acme.echo"
 }

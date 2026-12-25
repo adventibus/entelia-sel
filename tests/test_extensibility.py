@@ -78,7 +78,8 @@ def test_a_pdf_whose_pages_do_not_load_is_refused_not_raised():
         "from fixtures.pdf import document\n"
         "from acme_pdf import Pdf\n"
         "raw = document(['one', 'two']).replace(b'/Kids [3 0 R', b'/Kids [9 0 R', 1)\n"
-        "job = {'req': {'op': 'text', 'data': base64.b64encode(raw).decode()}}\n"
+        "from types import SimpleNamespace\n"
+        "job = SimpleNamespace(req={'op': 'text', 'data': base64.b64encode(raw).decode()})\n"
         "print(Pdf().invoke(None, job))\n")
     py = os.path.join(env, "envs", "acme-pdf", "bin", "python")
     out = subprocess.run([py, "-c", code, os.path.dirname(__file__)], capture_output=True, text=True, timeout=60)

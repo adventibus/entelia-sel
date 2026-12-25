@@ -40,6 +40,7 @@ def run(command: list[str], timeout: float, on_timeout: Any = None, after: Any =
     (``on_timeout(process)`` then ends it, by default a kill). ``after(process)``, if given, runs
     once the command has ended (to end what it left behind). ``OSError`` if it cannot start."""
     p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen)
+    assert p.stdout is not None and p.stderr is not None  # both opened as pipes
     out, err = Tail(p.stdout), Tail(p.stderr)
     try:
         code: int | None = p.wait(timeout=timeout)

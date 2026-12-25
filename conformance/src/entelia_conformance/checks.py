@@ -21,15 +21,21 @@ replace the Engine oracle, which checks the history against the DEM.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import zlib
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Any, Callable
+from typing import Any, Callable, TypeGuard
 
+from entelia import codec
+from entelia.standard import StandardExecutor
 from entelia_std.protocol import state_of
 
+from .layout import shown
+
+CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")  # least to most demanding
 TOOLS = {"std.model", "std.workspace", "std.sandbox", "std.mcp", "std.auth", "std.ui"}
 NONREPEATABLE = {("std.sandbox", "run")}
 ORDER = {"accepted": 0, "deriving": 1, "ready": 2, "reading": 2, "dispatched": 3, "done": 4}  # reading: ready, its settings being read
@@ -42,7 +48,7 @@ class Snapshot:
         for cre, e in raw["executors"].items():
             s = state_of(e["data"])
             if s is not None:
-                self.states[cre] = s
+                self.states[cre] = (s[0], shown(*s))
         self.channels = raw["channels"]
 
     def of(self, t: str) -> dict[str, Any]:
@@ -133,13 +139,31 @@ def _below(e: dict, low: dict) -> bool:
     return isinstance(k, int) and not isinstance(k, bool) and k < low.get(json.dumps(e["via"], sort_keys=True), 0)
 
 
+def resolution(out: Any) -> str | None:
+    """The disposition by which an unknown effect was settled, if ``out`` is the answer that says so."""
+    said = (out.get("ok") or {}).get("resolved") if isinstance(out, dict) and isinstance(out.get("ok"), dict) else None
+    if said == "happened":
+        return said
+    refused = out.get("refused") if isinstance(out, dict) else None
+    return refused.removeprefix("resolved: ") if isinstance(refused, str) and refused.startswith("resolved: ") else None
+
+
+def resolved(e: dict, n: dict, now: list[dict]) -> bool:
+    """The entry ``e``, unknown, became ``n`` by a resolution answered in the same state ``now``: ``intent(q)``
+    became ``done(q, r)`` (T0)."""
+    said = resolution(n.get("out"))
+    return said is not None and n["st"] == "done" and {**n, "st": e["st"], "out": e["out"]} == e and any(
+        x["req"].get("op") == "record_resolution" and x["req"].get("call_id") == e.get("call_id") and "ok" in (x.get("out") or {})
+        and x["req"]["resolution"].get("disposition") == said for x in now)
+
+
 def tool_records(h: list[Snapshot]) -> list[str]:
     """SEL4 T0 on the states alone (``tools.ToolContract`` has T0–T3 with the journal): ``low`` per caller end never decreases and rises
     only by reading a ``release`` of exactly the new bound through that end; a ``done`` entry goes
     only below its end's ``low``, or with its closed channel (T0″), as ``low`` then does; an ``intent`` or ``uncertain`` entry never goes (T0: a release ends
     no responsibility for an unsettled invocation); no entry is created below ``low``; a ``done`` or
     ``uncertain`` entry never changes, nor any entry's request; a non-repeatable entry starts as an
-    intent. Each violation is tagged ``[tool/<rule>]``."""
+    intent. An unknown effect becomes ``done`` by its resolution alone. Each violation is tagged ``[tool/<rule>]``."""
     bad = []
 
     def fail(tag: str, text: str) -> None:
@@ -175,7 +199,9 @@ def tool_records(h: list[Snapshot]) -> list[str]:
             if any(v not in low and not closed(v) for v in low0):
                 fail("low-removed", f"J≤{i} {cre}: a low removed")
             if before and before[1].get("effect") != after.get("effect"):
-                fail("effect-changed", f"J≤{i} {cre}: its effect class changed")  # SEL4: one class, fixed
+                was, is_ = before[1].get("effect"), after.get("effect")
+                if not (t == "std.model" and was in CLASSES and is_ in CLASSES and CLASSES.index(is_) > CLASSES.index(was)):
+                    fail("effect-changed", f"J≤{i} {cre}: its effect class changed")  # SEL4: one class; a Model's only ever stricter
             for k, e in old.items():
                 n = now.get(k)
                 if n is None:
@@ -184,6 +210,10 @@ def tool_records(h: list[Snapshot]) -> list[str]:
                         fail("entry-removed", f"J≤{i} {cre}: entry {k} removed")
                     elif e["st"] != "done":
                         fail("unsettled-removed", f"J≤{i} {cre}: an {e['st']} entry {k} removed by a release or a close (T0)")
+                elif e["st"] == "uncertain" and n["st"] == "done":  # settled: by whoever may, or by the operator for a caller that is gone
+                    both = [h[i - 1].owner({**e["via"], "sign": sign}) for sign in "+-"]
+                    if not (resolved(e, n, after["record"]) or resolution(n["out"]) and both == [cre, cre]):
+                        fail("entry-changed", f"J≤{i} {cre}: the unknown effect {k} is done, with no resolution")
                 elif e["st"] in ("done", "uncertain") and n != e:
                     fail("entry-changed", f"J≤{i} {cre}: a {e['st']} entry {k} changed")
                 elif e["req"] != n["req"]:
@@ -191,14 +221,56 @@ def tool_records(h: list[Snapshot]) -> list[str]:
             for k, n in now.items():
                 if k not in old and _below(n, low):
                     fail("created-below", f"J≤{i} {cre}: entry {k} created below its end's low")
-                nr = (t, n["req"].get("op")) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
+                op = n["req"].get("op")
+                nr = (t, op) in NONREPEATABLE or after.get("effect") == "nonrepeatable"
                 if k not in old and nr and n["st"] != "intent":
                     fail("nonrepeatable-start", f"J≤{i} {cre}: non-repeatable {k} entered as {n['st']}, not as an intent")
     return bad
 
 
 LANE = 1024  # the numbers one granted lane holds (R2)
-CONTROL = {"respond", "stop", "close", "end"}  # control requests (R9); every other op is work
+CONTROL = {"respond", "stop", "close", "end", "resolve"}  # control requests (R9); every other op is work
+# R9's byte bounds, from the Engine's ``max_request_bytes`` (16 MiB): a commit carries its data in
+# base64, beside an envelope, and the state several times (request-identity.md R9).
+PAYLOAD = ((16 << 20) - (64 << 10)) * 3 // 4  # the bytes of data one commit can carry
+STATE, CONTENT, ANSWER = PAYLOAD * 9 // 40, PAYLOAD // 11, PAYLOAD // 108  # a state; a file's content; an Agent's answer
+SMALL, OPENING = 1 << 10, 8 << 10  # any other answer; a conversation being made
+RESULT, QUESTION, RESOLUTION = PAYLOAD // 48, PAYLOAD // 360, 16 << 10  # a service's answer; a question; a resolution
+
+
+def held_bytes(x: dict) -> int:
+    """The bytes ``U``'s state takes in a commit."""
+    return len(codec.encode({"type": "std.session", "state": x}))
+
+
+def room_of(r: dict) -> int:
+    """R9: what a request may still add to the state: the room reserved for its answer."""
+    op = r.get("op")
+    if r.get("status") == "done":
+        return 0
+    if op == "file" and r.get("status") == "dispatched" and r["file"]["op"] in ("read", "list"):
+        return CONTENT
+    if op == "respond":
+        return 2 * len(codec.encode(r.get("answer"))) + SMALL
+    rooms: dict[str | None, int] = {"task": OPENING + ANSWER, "message": ANSWER, "refresh": ANSWER, "open": OPENING,
+                                    "resolve": RESOLUTION + SMALL}
+    return rooms.get(op, SMALL)
+
+
+def reserved_bytes(x: dict) -> int:
+    return sum(room_of(r) for r in (x.get("requests") or {}).values())
+
+
+def brief(v: Any) -> Any:
+    """R9: what a dispatched request keeps of what it carried: a text of more than 256 characters by
+    its length and digest."""
+    if isinstance(v, dict):
+        return {k: brief(x) for k, x in v.items()}
+    if isinstance(v, str) and len(v) > 256:
+        return {"sha256": hashlib.sha256(v.encode()).hexdigest(), "chars": len(v)}
+    return v
+
+
 LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass small ones)
     "open_work_lanes": 16,       # open work lanes per owner
     "work_lanes": 64,            # work lanes per session, open or closed, not yet dropped
@@ -206,9 +278,9 @@ LIMITS = {  # R9's defaults (deployment settings ``session_limits``; tests pass 
     "closed_control_lanes": 4,   # closed control lanes per owner, not yet dropped
     "entries": 4096,             # entries per session, work and control
     "entries_headroom": 256,     # work stops this many entries below ``entries``
-    "bytes": 64 << 20,           # entry bytes per session (request and result), work and control
-    "bytes_headroom": 1 << 20,   # work stops this many bytes below ``bytes``
-    "body": 1 << 20,             # one request body (the gateway's limit): the most one intake adds
+    "bytes": STATE,              # the state's bytes, with the room reserved for answers
+    "bytes_headroom": STATE // 8,  # work stops this many bytes below ``bytes`` (a question, half of it)
+    "control": 64 << 10,         # the most one control request needs with its answer
 }
 
 
@@ -216,7 +288,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
             taken: Callable[[int], list[dict]] | None = None, limits: dict | None = None) -> list[str]:
     """SEL7.3 I0–I4 and ``ResultsGrounded`` on every User executor ``U``, on the state of
     request-identity.md revision 5 (``next_seq``, ``lanes``, ``requests`` keyed by the decimal
-    ``seq``, ``bytes``), by its §7. It imports nothing from the implementation: every expectation
+    ``seq``), by its §7. It imports nothing from the implementation: every expectation
     below is the spec's. Each violation is tagged ``[ingress/<rule>]``.
 
     **Two sources.** The committed states, and, with ``taken``, the input evidence: ``taken(i)`` is
@@ -257,7 +329,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
       are all work leaves at most ``entries − entries_headroom``; one with no new ``end`` at most
       ``entries``; the same for ``bytes`` when no result is new in the commit (results may exceed it:
       accepted requests keep their responsibilities); after an ``end`` entry was recorded, no new
-      work lane, work entry, ``stop`` or ``close``, and no second ``end`` under another ``seq``.
+      work lane, work entry, ``stop``, ``close`` or ``resolve``, and no second ``end`` under another ``seq``.
       Evidence, at each input's place: the entry counts per request (work below the headroom,
       control below the limit, ``end`` always); a release or ``lane_close`` admissible by R4/R10 is
       applied (no limit refuses it); a control request admissible by R3/R7/R9 is taken whenever the
@@ -284,8 +356,8 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
 
     **Boundary.** The assertion is never committed, by design: whether an input was genuinely
     authenticated is shown by the negative integration tests, not here. ``by`` in the evidence is
-    trusted as the deployment recorded it. The byte limits are checked on the state's own ``bytes``
-    account; how a body is measured is the implementation's. A request refused only for bytes,
+    trusted as the deployment recorded it. The byte limits are checked on the bytes of the state
+    itself, as it is committed, with the room R9 reserves. A request refused only for bytes,
     followed in the same commit by a release over its ``seq``, is reported (the stricter reading:
     the checker cannot tell that refusal from an admission it would have to refuse to release).
 
@@ -330,7 +402,7 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
     return bad
 
 
-def _lanes(x: dict) -> dict:
+def _lanes(x: dict) -> dict[str, Any]:
     return x.get("lanes") or {}
 
 
@@ -349,7 +421,7 @@ def _kind(op: Any) -> str:
     return "control" if op in CONTROL else "work"
 
 
-def _int(v: Any) -> bool:
+def _int(v: Any) -> TypeGuard[int]:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
@@ -363,7 +435,7 @@ def _retired(x: dict, seq: int) -> bool:
     return seq < x.get("next_seq", 0) and _holding(_lanes(x), seq) is None
 
 
-def _may(b: dict, allow: Callable[[str, str], bool], u: Any, scope: str) -> bool:
+def _may(b: dict, allow: Callable[[str, str], bool], u: Any, scope: str | None) -> bool:
     """``u`` may use ``scope`` in the session, by Allow and the earlier state's delegations (R7)."""
     return allow(u, f"session:{scope}") and (
         u == b["principal"] or any(d == u and scope in sc for d, sc in b.get("delegations", [])))
@@ -546,17 +618,19 @@ def _ingress_commit(s: Snapshot, i: int, cre: str, b: dict, a: dict, allow: Call
     if new_entries and not has_end and len(R1) > lim["entries"]:
         fail("reserve", f"requests taken past {lim['entries']} entries ({len(R1)})")
     fresh = any(r.get("out") is not None and (k not in R0 or R0[k].get("out") is None) for k, r in R1.items())
-    if "bytes" in a and new_entries and not fresh and not has_end:
-        if kinds == {"work"} and a["bytes"] > lim["bytes"] - lim["bytes_headroom"]:
-            fail("reserve", f"work taken past {lim['bytes'] - lim['bytes_headroom']} bytes ({a['bytes']})")
-        if a["bytes"] > lim["bytes"]:
-            fail("reserve", f"requests taken past {lim['bytes']} bytes ({a['bytes']})")
+    if new_entries and not fresh and not has_end:
+        size = held_bytes(a) + reserved_bytes(a)
+        work = lim["bytes"] - lim["bytes_headroom"] // 2  # a question read in the same commit may use the other half
+        if kinds == {"work"} and size > work:
+            fail("reserve", f"work taken past {work} bytes ({size})")
+        if size > lim["bytes"]:
+            fail("reserve", f"requests taken past {lim['bytes']} bytes ({size})")
     if ended:
         for n in new_lanes:
             if L1[n]["kind"] == "work":
                 fail("reserve", f"work lane {n} granted after end")
         for k in new_entries:
-            if _kind(R1[k].get("op")) == "work" or R1[k].get("op") in ("stop", "close"):
+            if _kind(R1[k].get("op")) == "work" or R1[k].get("op") in ("stop", "close", "resolve"):
                 fail("reserve", f"{R1[k].get('op')} {k} taken after end")
 
     if inputs is not None:
@@ -586,9 +660,9 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
     pending: dict[str, str] = {}   # seq → lane: requests taken (or to be taken) in this commit
     grounded: set[str] = set()     # new entries whose request input was admissible at its place
     count = len(R0)
-    body = 0                        # bodies taken so far in this commit (each at most ``lim["body"]``)
+    size = held_bytes(b) + reserved_bytes(b)  # with what the requests taken so far in this commit may need
 
-    def lanes_of(u: str) -> list[tuple[str, bool]]:
+    def lanes_of(u: str | None) -> list[tuple[str, bool]]:
         return [(l["kind"], open_[n]) for n, l in [*L0.items(), *granted.items()] if l["owner"] == u]
 
     for x in inputs:
@@ -628,7 +702,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
             if n not in L0 or not _on_lane(b, allow, u, L0[n], "release") or not _int(below) \
                     or not low[n] < below <= L0[n]["to"]:
                 continue
-            under = [k for k in R0 if k not in gone and _seq(k) is not None and low[n] <= _seq(k) < below]
+            under = [k for k in R0 if k not in gone and (at := _seq(k)) is not None and low[n] <= at < below]
             if any(R0[k].get("status") != "done" and not _question_settled(b, R0[k]) or _names(b.get("calls", []), k) for k in under) \
                     or any(m == n and low[n] <= int(q) < below for q, m in pending.items()):
                 continue  # not settled in the view, named by a call, or taken in this very commit
@@ -644,7 +718,7 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
         k = str(q)
         if (k in R0 and k not in gone) or k in pending:
             continue  # a retry or a conflict: nothing new
-        if ended and (_kind(op) == "work" or op in ("stop", "close") or op == "end"):
+        if ended and (_kind(op) == "work" or op in ("stop", "close", "resolve") or op == "end"):
             if k in R1 and k not in R0:
                 fail("reserve", f"{op} {k} taken after end")
             continue
@@ -655,13 +729,13 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
             if not room:
                 fail("reserve", f"{_kind(op)} request {k} taken at {count} entries, past its limit")
             grounded.add(k)
-        elif room and op in CONTROL and ("bytes" not in b or b["bytes"] + body + lim["body"] <= lim["bytes"]):
+        elif room and op in CONTROL and size + lim["control"] <= lim["bytes"]:
             fail("reserve", f"control request {op} {k} refused with room left")
         elif not room:
             continue  # refused at the limit: correct, and nothing pending
         pending[k] = n
         count += 1
-        body += lim["body"]
+        size += len(json.dumps(x)) + SMALL + (CONTENT if op == "file" else 2 * len(json.dumps(x)) + OPENING + ANSWER)
         if op == "end":
             ended = True
 
@@ -703,11 +777,17 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
     if r["op"] == "file":  # the User API's files: one call, exactly the admitted one, through the
         # session's own scoped Workspace end (so the Workspace's scope bounds it)
         ends = [e for n, e in sorted(x["scoped"].items()) if (x["descs"].get(n) or {}).get("kind") == "workspace"]
-        if len(calls) != 1 or calls[0]["req"] != r.get("file") or calls[0]["via"] not in ends[:1]:
+        sent = {**(r.get("file") or {}), "origin": x["session"]}  # said to the ledger (external-effects.md X3)
+        if len(calls) != 1 or brief(calls[0]["req"]) != sent or calls[0]["via"] not in ends[:1]:
             return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted file request to the session's workspace"]
         return []
     wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
-    if len(calls) != 1 or calls[0]["req"] != wanted:
+    if r["op"] == "resolve":  # external-effects.md X4: who decides, as the assertion said, and under what
+        given = r.get("resolve") or {}
+        if not set(given) <= {"call_id", "disposition", "evidence", "note"}:
+            return [f"J≤{i} {cre}: resolve {k} carries more than its request"]
+        wanted = {**wanted, **given, "by": brief(r["by"]), "under": "principal" if r["by"] == x["principal"] else "delegation"}
+    if len(calls) != 1 or brief(calls[0]["req"]) != wanted:
         return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
     if r["op"] != "task":  # a relayed request: to its own conversation's Agent
         conv = x.get("conversations", {}).get(r.get("conversation"))
@@ -721,13 +801,15 @@ def _agent(s: Snapshot, i: int, cre: str, x: dict, k: str, via: dict) -> list[st
     """The executor at the other end of ``via`` is of the target type, in this session's registry,
     with the declared initialization."""
     agent = s.peer(via)
-    env = s.states.get(agent, ("", {}))[1].get("env") if agent in s.states else None
     reg = s.peer(x["r"]) if x["r"] else None
-    if s.states.get(agent, ("",))[0] != x["target"]["type"] or not isinstance(env, dict) \
+    if agent not in s.states:  # no executor of a standard state there: no target
+        return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
+    env = s.states[agent][1].get("env")
+    if s.states[agent][0] != x["target"]["type"] or not isinstance(env, dict) \
             or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
         return [f"J≤{i} {cre}: dispatch of {k} not to a {x['target']['type']} of this session's registry"]
-    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}"):
-        return [f"J≤{i} {cre}: dispatch of {k} with another session's stream reference"]
+    if s.states[agent][1].get("stream") not in (None, "", f"stream:{x.get('session')}:{(_chan(via) or '').replace(':', '.')}"):
+        return [f"J≤{i} {cre}: dispatch of {k} with another conversation's stream reference"]
     return _declared_init(s, i, agent, x["target"], (x["requests"].get(k) or {}).get("settings") or {})
 
 
@@ -752,7 +834,7 @@ def _declared_init(s: Snapshot, i: int, agent: str, target: dict, settings: dict
     for n, v in (target.get("init") or {}).items():
         if n in settings:
             continue
-        if n == "home" and isinstance(v, str) and isinstance(x.get(n), str) \
+        if n == "home" and "home" in (target.get("session_fields") or []) and isinstance(v, str) and isinstance(x.get(n), str) \
                 and x[n].startswith(v.rstrip("/") + "/conversations/"):
             continue  # the session gives each conversation its own directory under the target's home
         if n in params and x.get(n) != v:
@@ -780,8 +862,8 @@ def session_members(s: Snapshot, u: str) -> set[str]:
     members.add(r)
     kinds = service_kinds(s)
     for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
-        if kinds.get(name, {}).get("kind") in ("session", "provisioned") and s.peer(end) is not None:
-            members.add(s.peer(end))
+        if kinds.get(name, {}).get("kind") in ("session", "provisioned") and (p := s.peer(end)) is not None:
+            members.add(p)
     for a, (_, y) in s.states.items():
         env = y.get("env") if isinstance(y, dict) else None
         d = env.get("endpoint") if isinstance(env, dict) else None
@@ -845,7 +927,7 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
                     bad.append(f"J≤{i} {r}: entry {name!r} not owned by the registry")
                 elif v["kind"] == "shared" and holder != s.peer(sp["grants"][v["grant"]]):
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the granted service")
-                elif v["kind"] == "session" and s.states.get(holder, ("",))[0] != v["type"]:
+                elif v["kind"] == "session" and (s.states[holder][0] if holder in s.states else "") != v["type"]:
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a {v['type']}")
                 elif v["kind"] == "provisioned" and not _joined(s, holder, s.peer(sp["grants"][v["grant"]])):
                     # provenance: the provider the grant leads to made it (it keeps the spawn end)
@@ -853,7 +935,7 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             for name, cl in (x.get("closers") or {}).items():  # U's own end for a configured end call
                 v = want.get(name)
                 if v is None or v["kind"] != "provisioned" or cl["call"] != v.get("end") \
-                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or s.peer(cl["end"]) != s.peer(table.get(name)))):
+                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or name not in table or s.peer(cl["end"]) != s.peer(table[name]))):
                     bad.append(f"J≤{i} {u}: closer {name!r} is not its own end to the provisioned service with its configured call")
             if {n for n, v in want.items() if v.get("end") is not None} != set(x.get("closers") or {}):
                 bad.append(f"J≤{i} {u}: closers are not exactly the provisioned services with an end call")
@@ -888,7 +970,9 @@ def registered_members(h: list[Snapshot]) -> list[str]:
     for i, s in enumerate(h):
         for u, x in s.of("std.session").items():
             d = (x.get("env") or {}).get("endpoint")
-            r = s.peer(d) if d else None
+            if not d:
+                continue
+            r = s.peer(d)
             if r not in s.states or x.get("member") != "sent" or _unread(s, d):
                 continue
             dual = {"chan": d["chan"], "sign": "-" if d["sign"] == "+" else "+"}
@@ -919,12 +1003,14 @@ def confinement(h: list[Snapshot]) -> list[str]:
                 bad.append(f"J≤{i} channel {name} joins sessions of {a} and {b}")
         for _, x in s.of("std.workspace").items():
             for ref, prefix, _ in x["scopes"]:
-                p = member.get(s.peer(ref))
+                o = s.peer(ref)
+                p = member.get(o) if o is not None else None
                 if p is not None and not (prefix == f"/users/{p}" or prefix.startswith(f"/users/{p}/")):
                     bad.append(f"J≤{i} scope {prefix} reachable from {p}'s session")
         for _, x in s.of("std.auth").items():
             for ref, principal, *_ in x["bound"]:  # [end, principal(, resources)]
-                p = member.get(s.peer(ref))
+                o = s.peer(ref)
+                p = member.get(o) if o is not None else None
                 if p is not None and p != principal:
                     bad.append(f"J≤{i} an Auth end bound to {principal} held in {p}'s session")
     return bad
@@ -983,71 +1069,44 @@ def _program(type_: str) -> Any:
     if type_ not in _programs:
         from entelia import packages
         try:
-            _programs[type_] = packages.program(type_)()
+            found = packages.program(type_)()
+            _programs[type_] = found if isinstance(found, StandardExecutor) else None
         except Exception:  # noqa: BLE001
             _programs[type_] = None
     return _programs[type_]
 
 
-def declared_contracts(h: list[Snapshot]) -> list[str]:
-    """Contract-driven: each program's own declarations, read from its code, on every committed
-    state — every declared invariant holds, and every keyed entry's status changes only along a
-    path of edges the program's rules declare (a commit may apply several rules). Nothing here is
-    specific to a program: a third-party package is checked by what it declares."""
-    from entelia.program import NOT_DECODED
-    from entelia.rules import ABSENT
+def _typed(prog: Any, data: list) -> Any:
     from entelia.wire import Payload
-    bad, typed = [], {}
+    found = codec.decode_typed(Payload.from_json(data))
+    return prog.State.from_value(found[1]) if found else None
+
+
+def _checked(prog: Any, before: Any, after: Any) -> list[str]:
+    """A ``StandardExecutor`` declares its contract as ``check(before, after)``. It is asked here about whole
+    commits, so a commit of several steps may pass through states it would not name."""
+    if not isinstance(after, prog.State):
+        return [f"committed data its program {prog.type} does not decode"]
+    return [] if before is None or prog.check(before, after) else [f"{prog.type}: its check refuses this change"]
+
+
+def declared_contracts(h: list[Snapshot]) -> list[str]:
+    """Each program's own contract, ``check(before, after)``, on every change of a committed state. Nothing
+    here is specific to a program: a third-party package is checked by what it declares."""
+    bad: list[str] = []
+    typed: dict[str, tuple[str, Any]] = {}
     for i, s in enumerate(h):
         now = {}
         for cre, (t, _) in s.states.items():
             prog = _program(t)
-            if prog is None or not hasattr(prog, "_invariants"):
+            if prog is None:
                 continue
-            raw = json.dumps(s.data[cre], sort_keys=True)
-            old = typed.get(cre)
-            x = old[2] if old and old[1] == raw else prog.state_of(Payload.from_json(s.data[cre]))
-            now[cre] = (t, raw, x)
-            if old and old[1] == raw:
-                continue
-            if x is NOT_DECODED:
-                bad.append(f"J≤{i} {cre}: committed data its program {t} does not decode")
-                continue
-            for name in prog._invariants:
-                try:
-                    holds = prog.invariant_holds(name, x)
-                except Exception as e:  # noqa: BLE001 — a committed state the invariant cannot read
-                    holds, name = False, f"{name} ({type(e).__name__}: {e})"
-                if not holds:
-                    bad.append(f"J≤{i} {cre}: invariant {t}.{name} does not hold")
-            if old is None or old[0] != t:
-                continue
-            for k in prog.keyed:
-                before, after = k.statuses(old[2]), k.statuses(x)
-                edges = {(a, b) for r in prog._rules for a, b in r.edges(k.field)}
-                for key_ in set(before) | set(after):
-                    a, b = before.get(key_, ABSENT), after.get(key_, ABSENT)
-                    if a != b and not _reachable(edges, a, b, ABSENT):
-                        bad.append(f"J≤{i} {cre}: {t}.{k.field}[{key_!r}] {a!r} -> {b!r}, along no declared edges")
+            raw, old = json.dumps(s.data[cre], sort_keys=True), typed.get(cre)
+            now[cre] = old if old and old[0] == raw else (raw, _typed(prog, s.data[cre]))
+            if now[cre] is not old:
+                bad += [f"J≤{i} {cre}: {why}" for why in _checked(prog, old and old[1], now[cre][1])]
         typed = now
     return bad
-
-
-def _reachable(edges: set, a: Any, b: Any, absent: Any) -> bool:
-    """A path of declared edges from ``a`` to ``b`` that passes through ``absent`` only at its ends:
-    an entry removed and added again under the same key in one commit is not one entry's move
-    (keys are never reused)."""
-    seen, todo = {a}, [a]
-    while todo:
-        c = todo.pop()
-        for x, y in edges:
-            if x == c and y not in seen:
-                if y == b:
-                    return True
-                if y != absent:
-                    seen.add(y)
-                    todo.append(y)
-    return False
 
 
 def journal(get: Callable[[int, int], dict], length: int) -> Sequence[dict]:
@@ -1129,7 +1188,17 @@ def session_flows(h: list[Snapshot], records: list[dict]) -> list[str]:
     return [f"session {u} of {us[u]}: {b}" for u in sorted(us) for b in found[u]]
 
 
-def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Callable[[int], list[dict]]:
+class Evidence:
+    """The inputs each commit took (``taken(i)``), and the ``U`` whose every input's fate is known (``aliases``)."""
+
+    def __init__(self, by_record: dict[int, list[tuple[Any, dict]]], aliases: set) -> None:
+        self.by_record, self.aliases = by_record, aliases
+
+    def __call__(self, i: int) -> list[dict]:
+        return [x for _, x in sorted(self.by_record.get(i, []), key=lambda t: t[0])]
+
+
+def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Evidence:
     """The input evidence ``ingress`` takes (request-identity.md §7), from what a test deployment
     recorded for each input it submitted: ``{alias, id, by, body}``, the body without its
     assertion, ``by`` the principal its token was minted for, ``id`` the Engine's input id.
@@ -1154,10 +1223,7 @@ def evidence(submitted: Sequence[dict], status: Callable[[dict], dict]) -> Calla
             body = {k: v for k, v in item["body"].items() if k != "assertion"}
             by_record.setdefault(st["record"], []).append((item["id"], {**body, "by": item["by"], "alias": item["alias"]}))
 
-    def taken(i: int) -> list[dict]:
-        return [x for _, x in sorted(by_record.get(i, []), key=lambda t: t[0])]
-    taken.aliases = known - unknown  # the U whose every input's fate is known: only these are checked with it
-    return taken
+    return Evidence(by_record, known - unknown)  # only the U whose every input's fate is known are checked with it
 
 
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: list[dict] | None = None,
@@ -1198,15 +1264,20 @@ SETTLED_PROMPTS = 64
 OWN_ANSWERS = {  # what U may answer to a request it dispatched to nobody, by operation (user-api.md)
     "respond": {"unknown_prompt", "not_authorized", "not_responder"},
     "delegate": {"denied", "bad_request"},
-    "task": {"bad_target", "bad_request"},
-    "open": {"bad_target"},
-    "message": {"unknown_conversation", "closed", "bad_request"},
+    "task": {"bad_target", "bad_request", "unresolved_effects"},
+    "open": {"bad_target", "unresolved_effects"},
+    "message": {"unknown_conversation", "closed", "bad_request", "unresolved_effects"},
     "stop": {"unknown_conversation", "already_stopped", "closed"},
     "close": {"unknown_conversation", "closed"},
     "refresh": {"unknown_conversation", "closed"},
-    "file": {"no_files", "bad_request"},
+    "file": {"no_files", "bad_request", "quota"},
+    "resolve": {"unknown_effect", "closed", "bad_request"},
     "end": {"bad_request"},
 }
+
+
+ANY_OWN = {"too_large", "bad_request"}  # R9: refused before anything of it was kept
+LATE_OWN = {"result_too_large"}  # R9: what a dispatch answered, above the room reserved for it
 
 
 def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
@@ -1215,13 +1286,22 @@ def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
     if not isinstance(out, dict) or len(out) != 1:
         return False
     if "refused" in out:  # any other operation: ``bad_request`` only
-        return out["refused"] in OWN_ANSWERS.get(op, {"bad_request"})
+        return out["refused"] in OWN_ANSWERS.get(op, set()) | ANY_OWN
     ok = out.get("ok")
     if op == "delegate":
         return ok == {}
     if op == "open":
         return isinstance(ok, dict) and set(ok) == {"conversation"} and ok["conversation"] in conversations
+    if op == "resolve":                     # of an effect whose Agent has ended: the decision is U's
+        return isinstance(ok, dict) and set(ok) == {"resolution"}
     return op == "end" and isinstance(ok, dict) and set(ok) <= {"cleanup_required"}
+
+
+def _what(m: Any) -> tuple:
+    """What a question is: its kind, that kind's fields, and the conversation it is asked in (of a
+    ``Prompt`` or of ``U``'s record of it)."""
+    get = m.get if isinstance(m, dict) else lambda f, d=None: getattr(m, f, d)
+    return get("kind", "question"), get("about"), get("conversation")
 
 
 def _chan(x: Any) -> str | None:
@@ -1309,7 +1389,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
 
     for i in range(1, min(len(h), len(records) + 1)):
         a, b, rec = h[i - 1], h[i], records[i - 1]
-        actor, steps = rec.get("actor"), rec.get("steps") or []
+        actor, steps = rec["actor"], rec.get("steps") or []  # every record names its actor (as ``Commit`` reads it)
         reads, writes = _moved(rec, "read"), _moved(rec, "write")
 
         def state(s: Snapshot, cre: str, type_: str) -> dict | None:
@@ -1329,15 +1409,16 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                 if any(q == m.request for _, q in told):
                     fail("service", i, actor, f"a second Resolved for request {m.request} written on ι {ck}")
                 told.append((i, m.request))
-                got = resolved_by_service.get(ck)
+                known = resolved_by_service.get(ck)
                 # the resolving commit may be this one: the final state is looked at below
                 if not any(_chan(e.get("iota")) == ck and e.get("st") == "done"
                            and e.get("out") == P.ok({"answer": m.answer, "by": m.by}) for y in ui for e in y["record"]):
                     fail("announced", i, actor, f"Resolved on ι {ck}, recorded neither in the view nor at the end")
-                if got is not None and (got[1], got[2]) != (m.answer, m.by):
+                if known is not None and (known[1], known[2]) != (m.answer, m.by):
                     fail("service", i, actor, f"Resolved on ι {ck} is not the service's committed resolution")
             if isinstance(m, P.Prompt) and ui and not any(
                     _chan(e.get("iota")) == ck and e["req"].get("question") == m.question
+                    and (e["req"].get("kind", "question"), e["req"].get("about"), e["req"].get("conversation")) == _what(m)
                     and all(_users(e["req"].get(f)) == _users(getattr(m, f)) for f in ("responders", "observers"))
                     for y in ui for e in y["record"]):
                 fail("announced", i, actor, f"the prompt told on ι {ck} is not the recorded question")
@@ -1365,7 +1446,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                         fail("responder", i, cre, f"prompt {k}: allowed {p.get('allowed')} is not the view's principal and respond delegates {view_allowed}")
                     # the question and its restrictions: exactly what the prompt read on ι carried
                     carried = [m for ck, m in reads if ck == k and isinstance(m, P.Prompt)] if actor == cre else []
-                    if not any(m.question == p.get("question") for m in carried):
+                    if not any((m.question, _what(m)) == (p.get("question"), _what(p)) for m in carried):
                         fail("mirror", i, cre, f"prompt {k} recorded without reading that question on ι")
                     for f in ("responders", "observers"):
                         if carried and _users(p.get(f)) != _users(getattr(carried[0], f)):
@@ -1373,7 +1454,7 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     continue
                 if any(p.get(f) != q.get(f) for f in ("allowed", "responders", "observers")):
                     fail("responder", i, cre, f"prompt {k}: who may answer or observe it changed")
-                if p.get("question") != q.get("question"):
+                if (p.get("question"), _what(p)) != (q.get("question"), _what(q)):
                     fail("mirror", i, cre, f"prompt {k}: its question changed")
                 if q["status"] == "resolved" and (p["status"] != "resolved" or (p.get("answer"), p.get("by")) != (q.get("answer"), q.get("by"))):
                     fail("mirror", i, cre, f"prompt {k}: a resolution changed ({q['status']} → {p['status']})")
@@ -1406,14 +1487,16 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                 t = settled_at.get((cre, k))
                 if t is not None:
                     later = sum(1 for (c2, k2), t2 in settled_at.items() if c2 == cre and k2 != k and t2 >= t)
-                    if later < settled_prompts:
+                    # R9: fewer are kept when they take more than half the headroom, but always the last
+                    kept = sum(len(codec.encode(p)) for k2, p in {**P0, **P1}.items() if settled_at.get((cre, k2), -1) >= t)
+                    if later < settled_prompts and not (later and kept > STATE // 16):
                         fail("reclaim", i, cre, f"prompt {k} dropped among the last {settled_prompts} settled")
             for rk, r in R1.items():
                 r0 = R0.get(rk)
                 was, now = (r0 or {}).get("status"), r.get("status")
                 responding = r.get("op") == "respond"
                 pk = _chan_of_prompt(r.get("prompt")) if responding else None
-                p = P1.get(pk)
+                p = P1.get(pk) if pk is not None else None
                 if p is not None and r.get("by") not in (p.get("allowed") or []):
                     fail("responder", i, cre, f"response {rk} by {r.get('by')}, not allowed by U's policy for prompt {r['prompt']}")
                 if p is not None and not _may_respond(p, r.get("by")):
@@ -1425,6 +1508,13 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     fail("result", i, cre, f"request {rk} has the answer {r.get('out')} while {now}")
                 if now == "done" and was != "done":
                     if r.get("own"):
+                        late = isinstance(r.get("out"), dict) and r["out"].get("refused") in LATE_OWN
+                        if late:
+                            most = room_of({**r, "status": "dispatched"})
+                            if not any((ck, m.key) == sent_as.get((cre, rk)) and len(codec.encode(m.out)) > most
+                                       for ck, m in reads if isinstance(m, P.Reply)):
+                                fail("result", i, cre, f"request {rk}: no answer above {most} bytes was read")
+                            continue
                         if was == "dispatched" or (cre, rk) in sent_as:
                             fail("result", i, cre, f"request {rk} was dispatched, and answered by U itself")
                         if not _own_answer(r.get("op"), r.get("out"), x1.get("conversations") or {}):
@@ -1446,10 +1536,10 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
 
                 if now == "dispatched" and was != "dispatched":
                     if responding:
-                        mine = [m for ck, m in writes if ck == pk and isinstance(m, P.Respond)]
-                        if actor != cre or len(mine) != 1 or (str(mine[0].request), mine[0].answer, mine[0].principal) != (rk, r.get("answer"), r.get("by")):
+                        ours = [m for ck, m in writes if ck == pk and isinstance(m, P.Respond)]
+                        if actor != cre or len(ours) != 1 or (str(ours[0].request), ours[0].answer, ours[0].principal) != (rk, r.get("answer"), r.get("by")):
                             fail("respond", i, cre, f"response {rk} dispatched without its one Respond on ι")
-                        if P0.get(pk, {}).get("status", "pending") != "pending":
+                        if pk is not None and P0.get(pk, {}).get("status", "pending") != "pending":
                             fail("respond", i, cre, f"response {rk} written for prompt {r['prompt']}, {P0[pk]['status']} in the view")
                     else:
                         for c in x1.get("calls", []):

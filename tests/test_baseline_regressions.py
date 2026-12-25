@@ -15,10 +15,12 @@ import json
 
 import pytest
 from entelia_conformance import checks
-from entelia_session.session import SessionState, UserSession
+from entelia_session.state import SessionState
+from entelia_session.user import UserSession
 from entelia_std import authz, runtime
 
-from test_contract_regressions import _snap, settle_user
+from test_contract_regressions import _snap
+from translated import settle_user
 
 
 
@@ -105,8 +107,7 @@ def test_a_retired_request_is_never_admitted_again(worker):
 def _gateway(submitted: list, watermark: int = 0):
     from entelia_session import gateway as gw
     g = object.__new__(gw.Gateway)
-    g.session_state = lambda sid, principal: ({"generation": 0}, {"principal": "alice", "watermark": watermark,
-                                                                  "requests": {}, "conflicts": [], "delegations": []})
+    g.session_state = lambda sid, principal: ({"generation": 0}, SessionState(principal="alice"))
     g.allowed = lambda principal, op: True
     g.policy = type("Policy", (), {"allow": staticmethod(lambda p, a: True)})()
     g.identity = type("Identity", (), {"mint": staticmethod(lambda p, a, **k: "assertion")})()

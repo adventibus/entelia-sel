@@ -7,7 +7,7 @@ each naming the request it is for. ``offered`` is ``offers``, ``consented`` is `
 ``MigAllow(Λ, q)`` is ``q ∈ mig``. A member is recorded as a registry's when the other end of its channel
 belongs to a registry.
 
-Rules, by contract: ``admin`` (SEL5.2); ``resolve``, ``forward``, ``forward-record``,
+Rules, by contract: ``admin``, ``obligation`` (SEL5.2); ``resolve``, ``forward``, ``forward-record``,
 ``forward-key`` (SEL5.3); ``member``, ``members`` (SEL5.4, SEL5.2); ``offer``, ``consent``, ``detach``,
 ``moved`` (SEL5.5); ``notice`` (SEL5.4, the member's side, on every executor); ``list`` (SEL8 D1);
 ``chain`` (SEL-11: a resolve's forwards end: each budget is one less than the one it is for)."""
@@ -20,11 +20,11 @@ from typing import Any
 from .commits import Commit, Contract, dual, end, ok, outcome
 
 
-def table(x: dict) -> dict[str, str]:
+def table(x: dict) -> dict[str, str | None]:
     return {n: end(e) for n, e, *_ in x.get("D") or []}
 
 
-def ends(xs: Any) -> set[str]:
+def ends(xs: Any) -> set[str | None]:
     return {end(e) for e in xs or []}
 
 
@@ -77,7 +77,10 @@ class RegistryContract(Contract):
         self.forward(c)
         self.migration(c)
         if c.final is not None:
+            if c.final.get("unserved"):     # SEL5.2, SEL5.3: what a read gives is served in its commit
+                self.fail("in-commit", c, f"read, and not acted on in that commit: {c.final['unserved']}")
             self.admin(c)
+            self.obligation(c)
             self.members(c)
 
     def seen(self, c: Commit, what: str, e: str | None, m: str | None, of: str | None) -> bool:
@@ -86,12 +89,39 @@ class RegistryContract(Contract):
     # ---- SEL5.2 -----------------------------------------------------------------------------------
 
     def admin(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         a0 = ends(c.view.get("admins"))
         for e in ends(c.final.get("admins")) - a0:
             self.met["admin end added"] += 1
             if not any(f == e and r in a0 and any(p == r and m["p"] == "call" and m["req"].get("op") == "grantAdmin"
                                                   for p, m in c.reads) for r, f in c.dups):
                 self.fail("admin", c, f"admin end {e} not from a grantAdmin read in this commit through an admin end")
+
+    def obligation(self, c: Commit) -> None:
+        """The effect obligation for the table and the administrators: a change is the effect of a request accepted in
+        this commit (answered ok through an administrator's end, where it was read in this commit or an earlier one), or
+        maintenance: the end is not owned any more."""
+        assert c.final is not None  # ``step`` calls it only with a final state
+        a0, a1 = ends(c.view.get("admins")), ends(c.final.get("admins"))
+        asked = [m["req"] for e, m in c.writes if m["p"] == "reply" and outcome(m["out"]) == "ok" and e in a0 | a1
+                 and c.call_read(e, m["key"], lambda q: q == m["req"])]
+        made = {e for e, _ in c.spawns}
+        owned = {e for e in {*a0, *table(c.view).values()} if c.owns(e)}
+        d0, d1 = table(c.view), table(c.final)
+        for n in {*d0, *d1}:
+            if d0.get(n) == d1.get(n):
+                continue
+            self.met["table changed"] += 1
+            if n in d1 and not any(q.get("name") == n and (q["op"] == "register" and end(q.get("ep")) == d1[n]
+                                                           or q["op"] == "create" and d1[n] in made) for q in asked):
+                self.fail("obligation", c, f"{n!r} leads to {d1[n]} with no register or create of it accepted in this commit")
+            elif n not in d1 and d0[n] in owned and not any(
+                    q["op"] == "unregister" and q.get("name") == n or q["op"] == "create" and n in (q.get("move") or []) for q in asked):
+                self.fail("obligation", c, f"{n!r} removed with no unregister accepted in this commit, and its end still owned")
+        for e in a0 - a1:
+            self.met["admin end removed"] += 1
+            if e in owned:
+                self.fail("obligation", c, f"the administrator's end {e} removed, and still owned")
 
     # ---- SEL5.3 resolution, SEL5.2 members, SEL8 listing: what is answered --------------------------
 
@@ -132,7 +162,7 @@ class RegistryContract(Contract):
                     self.fail("members", c, f"members answered through {e}, not an admin end of the view")
                 listed = [end(x) for x in ok(out)["members"]]
                 if set(listed) != ends(c.view.get("members")):
-                    self.fail("members", c, f"members answered {sorted(listed)}, the view has {sorted(ends(c.view.get('members')))}")
+                    self.fail("members", c, f"members answered {sorted(listed, key=str)}, the view has {sorted(ends(c.view.get('members')), key=str)}")
 
     def listing(self, c: Commit, q: dict, r: dict) -> None:
         """D1: sound and complete for the table and the descriptions at the end of the commit."""
@@ -210,6 +240,7 @@ class RegistryContract(Contract):
     # ---- SEL5.4 -----------------------------------------------------------------------------------
 
     def members(self, c: Commit) -> None:
+        assert c.final is not None  # ``step`` calls it only with a final state
         m0, m1 = ends(c.view.get("members")), ends(c.final.get("members"))
         consents = by_id(c.view.get("consents"))
         for e in m1 - m0:
@@ -237,6 +268,7 @@ class RegistryContract(Contract):
             e, u = end(m["ep"]), mu(m)
             if m["p"] == "offer":
                 self.met["offer"] += 1
+                assert e is not None  # an offer names its end; indexing would fail on None
                 far = c.before.channels.get(e[:-1], {}).get(dual(e)[-1], {}).get("owner")
                 why = ("not a migration end" if q not in mig else "not a member end" if e not in m0
                        else "a registry's end" if c.before.states.get(far, ("",))[0] == "std.registry"
@@ -264,9 +296,9 @@ class RegistryContract(Contract):
             if e not in m0:
                 continue
             self.met["member end transferred"] += 1
-            u = next((u for u, v in offered.items() if v == (e, q)), None)
-            if u is None or not self.seen(c, "consent", q, u, e) \
-                    or not any(p == q and m["p"] == "moved" and mu(m) == u and end(m["ep"]) == e for p, m in c.writes):
+            who = next((u for u, v in offered.items() if v == (e, q)), None)
+            if who is None or not self.seen(c, "consent", q, who, e) \
+                    or not any(p == q and m["p"] == "moved" and mu(m) == who and end(m["ep"]) == e for p, m in c.writes):
                 self.fail("detach", c, f"the member end {e} transferred over {q} with no offer, consent and moved of one migration")
             if x1 is None:
                 continue

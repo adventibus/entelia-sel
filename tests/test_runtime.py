@@ -1,18 +1,8 @@
-"""The standard runtime's own state (runtime.py): the per-right invocation cache lives only while
-the right's activation runs, and configuration is per Worker."""
+"""The standard runtime's own state (runtime.py): configuration is per Worker, and so is its health report."""
+
+import json
 
 from entelia_std import runtime
-
-
-def test_once_per_right_and_forgotten_at_the_end():
-    calls = []
-    assert runtime.once(7, ["c", 1], lambda: calls.append(1) or "first") == "first"
-    assert runtime.once(7, ["c", 1], lambda: calls.append(2) or "second") == "first"  # same right
-    assert runtime.once(8, ["c", 1], lambda: "other right") == "other right"
-    runtime._forget(7)  # what on_activation_end does for its right
-    assert (7, '["c", 1]') not in runtime._invoked and (8, '["c", 1]') in runtime._invoked
-    runtime._forget(8)
-    assert calls == [1]
 
 
 def test_configuration_is_per_worker():
@@ -27,3 +17,13 @@ def test_configuration_is_per_worker():
         assert b.cfg["policy"] == "b" and runtime.config()["policy"] == "default"
     finally:
         runtime.configure({})
+
+
+def test_a_workers_health_report_is_also_a_file_and_its_name_may_have_a_slash(tmp_path):
+    w = runtime.StdWorker("http://127.0.0.1:9", [], {"health_dir": str(tmp_path / "health")}, token="t", worker_id="tools-v2/1")
+    w.report("effects", {"why": "fenced"})
+    w.report("package_lock", None)
+    said = lambda: json.loads((tmp_path / "health" / "tools-v2_1.json").read_text())  # noqa: E731
+    assert said() == {"worker": "tools-v2/1", "ok": False, "effects": {"why": "fenced"}, "package_lock": None}
+    w.report("effects", None)
+    assert said()["ok"] is True

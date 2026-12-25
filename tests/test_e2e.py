@@ -62,6 +62,7 @@ def test_session_task_with_every_service(deployment):
     # the Agent's question reaches Alice through her User executor's committed data
     prompts = until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
     assert prompts[0]["question"].startswith("Summarize /users/alice/notes/plan.md")
+    assert prompts[0]["kind"] == "question" and prompts[0]["conversation"] == d.request(ALICE, sid, "t1")["conversation"]
     assert not str(prompts[0]["prompt"]).isdigit()  # its channel's name, not a position
     status, _ = answer(d, ALICE, sid, "r1", "yes")
     assert status == 202
@@ -196,7 +197,7 @@ def test_delegation(deployment):
     direct(d, "bob", sid, placed(d, BOB, sid, "b4", {"op": "task", "text": "hi"}))
     until(lambda: user_state(d, sid)["refused"] == 2, what="Bob's task and delegation refused")
     assert not {"b3", "b4"} & {e.get("key") for e in user_state(d, sid)["requests"].values()}
-    assert user_state(d, sid)["delegations"] == [["bob", ["reserve", "respond"]]]
+    assert user_state(d, sid)["delegations"] == [{"to": "bob", "scope": ["reserve", "respond"]}]
     assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404
 
 
@@ -303,7 +304,7 @@ def test_each_session_has_its_own_sandbox(deployment):
     d.prompted(ALICE, s1)
     sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
     assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
-    runs = [[e for e in x["record"] if e["req"]["op"] == "run"] for x in sandboxes.values()]
+    runs = [[e for e in x["record"] if e["job"]["req"]["op"] == "run"] for x in sandboxes.values()]
     ran = [r for r in runs if r]
     assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"].split()[0] == "3", runs
     assert s2  # the other session's Sandbox ran nothing
@@ -340,7 +341,7 @@ def test_create_session_needs_an_assertion_for_that_session(deployment):
 
 
 def test_principals_are_one_path_segment():
-    from entelia_session.session import PRINCIPAL
+    from entelia_session.provider import PRINCIPAL
     assert all(PRINCIPAL.match(p) for p in ("alice", "a.b", "alice@example.com", "x-1"))
     assert not any(PRINCIPAL.match(p) for p in ("..", ".", "", "alice/x", "a b", "x" * 129))
 
@@ -406,6 +407,7 @@ def test_an_mcp_server_behind_oauth_is_authorized_by_the_user_and_no_secret_is_c
     assert status == 202
     ask = _prompt(d, sid, "Authorize access to mcp")
     url = re.search(r"open (\S+) and answer", ask["question"]).group(1)
+    assert (ask["kind"], ask["service"], ask["url"]) == ("authorize", "mcp", url), ask
     r = httpx.get(url, follow_redirects=True, timeout=10)  # the user's browser: consent, then the callback
     assert r.status_code == 200 and "authorized" in r.text, r.text
     assert d.respond(ALICE, sid, ask['prompt'], "a1", "done")[0] == 202
@@ -499,6 +501,8 @@ def test_a_sandbox_run_waits_for_the_users_approval_through_the_gateway(deployme
     d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
     ask = _prompt(d, sid, "Allow sandbox__run")
     assert '"argv": ["wc", "-l", "plan.md"]' in ask["question"], ask
+    assert (ask["kind"], ask["tool"], ask["input"]["argv"]) == ("approve", "sandbox__run", ["wc", "-l", "plan.md"]), ask
+    assert ask["conversation"] == d.request(ALICE, sid, "t1")["conversation"]
     assert not (d.dir / "sandbox.log").exists()  # nothing ran before the answer
     assert d.respond(ALICE, sid, ask['prompt'], "a1", said)[0] == 202
     summarize = _prompt(d, sid, "Summarize")

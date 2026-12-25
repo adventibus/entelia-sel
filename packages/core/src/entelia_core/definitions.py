@@ -144,7 +144,7 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None) -> list[dict
     services = d.get("services") or {}
     if not isinstance(services, dict) or not services:
         raise DefinitionError("no services")
-    plan, done = [], set()
+    plan, done = [], set[str]()
     pending = list(services)
     while pending:  # services in the order their grants need, the written order otherwise
         name = next((n for n in pending if _grants(services[n].get("init") or {}) <= done), None)

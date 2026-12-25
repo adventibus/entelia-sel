@@ -57,6 +57,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import zipfile
+
+import yaml
+from entelia.artifacts import ArtifactError
+
 from .engine import ToolError
 from .supervisor import Config, Supervisor, wheel_manifest
 
@@ -138,6 +143,7 @@ def main(argv: list[str] | None = None) -> None:
             subprocess.run(args.on_handoff, shell=True, check=True,
                            env={**os.environ, "ENTELIA_HANDOFF": str(Path(cfg.home) / "handoff" / f"{h['package'].replace('/', '.')}.json")})
     sup = Supervisor(cfg, on_handoff=handed, log=lambda m: print(m, file=sys.stderr))
+    out: dict | list[dict]  # what the command answers, printed as JSON
     try:
         if args.cmd == "status":
             out = sup.status()
@@ -168,7 +174,7 @@ def main(argv: list[str] | None = None) -> None:
             out = sup.restore_reconcile(args.prefix, args.expected_generation, args.lock)
         else:
             out = sup.recover(args.lock)
-    except ToolError as e:
+    except (ToolError, ArtifactError, zipfile.BadZipFile, yaml.YAMLError) as e:    # a wheel that is not what it says, or no wheel
         print(json.dumps({"refused": str(e)}))
         sys.exit(1)
     print(json.dumps(out, indent=1, default=str))

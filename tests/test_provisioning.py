@@ -21,11 +21,8 @@ from entelia_core.provider import ConfiguredProvider
 from entelia_core.registry import Registry
 from entelia_model import Model
 from entelia_std.protocol import state_of
-
-
-def data(program, **params):
-    b = program.initial_state(program.initial(**params))[1]
-    return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
+from fixtures.files import unversioned
+from inprocess import data
 
 
 def m0():
@@ -34,17 +31,17 @@ def m0():
     #           5 root–R2 (entry "r2", a migration end on both sides), 6 u–R2 (admin)
     ex = [
         (AdminUser(), {"ends": {"root": init_ref(1, "+"), "provider": init_ref(3, "+"), "r2": init_ref(6, "+")}}),
-        (Registry(), {"admins": [init_ref(1, "-")], "D": [["model", init_ref(2, "+"), "dup"], ["r2", init_ref(5, "+"), "dup"]],
-                      "desc": {"model": {"kind": "model", "text": "echo"}}, "mig": [init_ref(5, "+")]}),
+        (Registry(), {"admins": [init_ref(1, "-")], "table": {
+            "model": {"end": init_ref(2, "+"), "desc": {"kind": "model", "text": "echo"}}, "r2": {"end": init_ref(5, "+"), "desc": None}}, "migration": [init_ref(5, "+")]}),
         (Model(), {"model": "echo"}),
         (ConfiguredProvider(), {"grants": {"model": init_ref(4, "+")}, "policies": {
             "std.agent": {"init": {}, "overrides": {}},
             # InitLinked for a Workspace: its root scope on the handover end; only the mode is the caller's
-            "std.workspace": {"init": {"resource": "files", "scopes": [[{"$ref": "handover"}, "/a", "r"]]},
+            "std.workspace": {"init": {"resource": "files", "scopes": [{"end": {"$ref": "handover"}, "prefix": "/a", "mode": "r"}]},
                               "overrides": {}},
             "std.model": {"init": {"model": "summarize"},
                           "overrides": {"model": {"type": "string", "enum": ["summarize", "echo"]}}}}}),
-        (Registry(), {"admins": [init_ref(6, "-")], "mig": [init_ref(5, "-")]}),
+        (Registry(), {"admins": [init_ref(6, "-")], "migration": [init_ref(5, "-")]}),
     ]
     owners = {1: (0, 1), 2: (1, 2), 3: (0, 3), 4: (3, 2), 5: (1, 4), 6: (0, 4)}
     return {"executors": [{"id": k, "data": data(p, **kw)} for k, (p, kw) in enumerate(ex)],
@@ -54,12 +51,12 @@ def m0():
 
 
 @pytest.fixture
-def system(start_server, tmp_path):
+def system(start_server, tmp_path, effect_ledger):
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     cfg = tmp_path / "worker.json"
     (tmp_path / "ws").mkdir(exist_ok=True)
     (tmp_path / "ws" / ".entelia-resource").write_text('{"resource": "files"}')  # its identity, as deployed
-    cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}}))
+    cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}, **effect_ledger}))
     workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
                                  str(server.dir / "worker.token"), str(cfg), f"w{i}"],
                                 env=os.environ,
@@ -154,6 +151,6 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     call("w2", "w1", {"op": "read", "path": "/a/f.txt"})
     call("w3", "w1", {"op": "read", "path": "/b"})
     call("w4", "w1", {"op": "write", "path": "/a/g", "text": "x"})
-    assert result("w2") == {"ok": {"text": "content"}}
+    assert unversioned(result("w2")) == {"ok": {"text": "content"}}
     assert result("w3")["refused"].startswith("out_of_scope")
     assert result("w4") == {"refused": "read_only"}

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from entelia.errors import Transient
 from entelia_model import targets
 from entelia_model.chat_completions import ChatCompletions
 from fixtures import fake_inference
@@ -236,6 +237,20 @@ def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refus
         J.loads(got["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
 
 
+def test_a_stream_cut_off_before_its_end_is_no_answer():
+    said = 'data: {"choices": [{"delta": {"content": "half an ans"}}]}'
+    with pytest.raises(Transient):
+        ChatCompletions._assembled([said], lambda _: None)
+    assert ChatCompletions._assembled([said, "data: [DONE]"], lambda _: None)["choices"][0]["message"]["content"] == "half an ans"
+
+
+def test_the_claude_client_sends_a_request_once():
+    """What is sent again is the Tool's decision, recorded in its ledger: an effect of a nonrepeatable service is not repeated."""
+    from entelia_model.claude import ClaudeBackend
+    pytest.importorskip("anthropic")
+    assert ClaudeBackend({}, {"secret": "x"}).client().max_retries == 0
+
+
 def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_else():
     """A replayed request on the reference deployment: gpt-oss (several providers) closes an
     object once too often (``{"data": "…"}}``) and leaks a format token into a name
@@ -251,7 +266,7 @@ def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_el
 
 def test_a_backends_transport_failures_are_transient_and_other_error_statuses_are_answered():
     """Directive finding #6 for the Model's drivers: a service that cannot be reached, does not
-    answer in time, or answers a transient status (429, 5xx) raises ``runtime.Transient`` (tried
+    answer in time, or answers a transient status (429, 5xx) raises ``Transient`` (tried
     again after a backoff, never answered for it); another error status raises ``BackendError``
     (answered ``backend_error``). The Claude SDK's own exception types are told apart the same way
     (before, they counted as defects: three tries, then ``program_error``)."""
@@ -260,13 +275,12 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     from entelia_model.claude import ClaudeBackend
-    from entelia_std import runtime
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     closed = s.getsockname()[1]
     s.close()
     req = {"system": "", "messages": [{"role": "user", "text": "hi"}], "tools": []}
-    with pytest.raises(runtime.Transient):
+    with pytest.raises(Transient):
         ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{closed}/v1"}).infer("m", req)
 
     def status(code):
@@ -286,8 +300,8 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
 
         def log_message(self, *a):
             pass
-    for handler, raised in ((status(503), runtime.Transient), (status(429), runtime.Transient),
-                            (status(400), targets.BackendError), (Silent, runtime.Transient)):
+    for handler, raised in ((status(503), Transient), (status(429), Transient),
+                            (status(400), targets.BackendError), (Silent, Transient)):
         srv = HTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
@@ -302,13 +316,13 @@ def test_a_backends_transport_failures_are_transient_and_other_error_statuses_ar
 
     class Client:
         def __init__(self, exc):
-            def create(**kw):
+            def post(*a, **kw):
                 raise exc
-            self.beta = type("B", (), {"messages": type("M", (), {"create": staticmethod(create)})()})()
+            self.post = post
     request = httpx.Request("POST", "https://api.example/v1/messages")
-    for exc, raised in ((anthropic.APIConnectionError(request=request), runtime.Transient),
+    for exc, raised in ((anthropic.APIConnectionError(request=request), Transient),
                         (anthropic.InternalServerError("x", response=httpx.Response(529, request=request), body=None),
-                         runtime.Transient),
+                         Transient),
                         (anthropic.BadRequestError("x", response=httpx.Response(400, request=request), body=None),
                          targets.BackendError)):
         with pytest.raises(raised):

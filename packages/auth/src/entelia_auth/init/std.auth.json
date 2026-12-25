@@ -8,7 +8,34 @@
   },
   "bound": {
    "items": {
-    "type": "array"
+    "additionalProperties": false,
+    "properties": {
+     "end": {
+      "type": "endpoint"
+     },
+     "principal": {
+      "type": "string"
+     },
+     "resources": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "end",
+     "principal",
+     "resources"
+    ],
+    "type": "object"
    },
    "type": "array"
   },
@@ -21,7 +48,7 @@
   "admins": [],
   "bound": [],
   "domain": "",
-  "env": null
+  "format": 4
  },
  "type": "std.auth"
 }

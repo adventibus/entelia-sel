@@ -32,10 +32,9 @@ def test_a_third_party_tool_is_discovered_and_used(deployment):
     status, body = d.post(ALICE, sid, "t1", {"text": "hello acme"})
     assert status == 202, body
     assert d.done(ALICE, sid, "t1")["result"]["ok"]["text"] == "acme said HELLO ACME"
-    [r] = [x for _, t, x, _ in d.states() if t == "std.registry" and any(e[0] == "acme" for e in x["D"])
-           and "ui" in [e[0] for e in x["D"]]]  # the session's registry
+    [r] = [x for _, t, x, _ in d.states() if t == "std.registry" and {"acme", "ui"} <= set(x["table"])]  # the session's registry
     # the definition's description, over the type's own (its package's operations): the Agent's catalog
-    assert r["desc"]["acme"]["text"] == "echoes text in capitals" and "echo" in r["desc"]["acme"]["operations"]
+    assert r["table"]["acme"]["desc"]["text"] == "echoes text in capitals" and "echo" in r["table"]["acme"]["desc"]["operations"]
 
 
 def acme_executors(d) -> dict:
@@ -80,5 +79,5 @@ def test_a_worker_package_is_composed_into_a_non_root_registry_by_ordinary_execu
     assert d.admin("echo:2", "acme", {"op": "echo", "text": "two"}) == {"ok": {"echo": "TWO"}}
     [(again, after)] = acme_executors(d).items()
     assert again == executor  # the same logical executor, its record continued
-    assert [r["req"]["text"] for r in after["record"]] == ["one", "two"]
+    assert [r["job"]["req"]["text"] for r in after["record"]] == ["one", "two"]
     assert before["record"] == after["record"][:1]

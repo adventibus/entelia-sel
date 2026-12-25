@@ -12,7 +12,11 @@ import json
 import re
 from typing import Any
 
+from entelia_std import bounds, decimals
 from entelia_std import protocol as P
+from entelia_std import stream
+
+from .state import AgentState, Unknown
 
 LIMITS = {
     "turn_tool_calls": 32,  # tool calls in one turn
@@ -39,8 +43,10 @@ SYSTEM = ("You carry out the user's requests with the tools you are given. Each 
           "happened: do not assume either, and do not repeat it). When the request is done, or cannot "
           "be done, answer in plain text without calling a tool.")
 
-SUMMARIZE = ("Summarize the conversation below for your own later use: what the user asked, what was "
-             "done, the results that matter, and what is still open. Keep names, paths and numbers "
+SUMMARIZE = ("Summarize the conversation below for your own later use; only the summary is kept. Begin with "
+             "what the user said to remember and what they told of themselves and their wishes, also from an "
+             "earlier summary: carry it over unchanged. Then what the user asked, what was done, the results "
+             "that matter, and what is still open; shorten what is finished. Keep names, paths and numbers "
              "exactly. Answer with the summary only.")
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -54,32 +60,97 @@ def named(patterns: Any, tool: str) -> bool:
         isinstance(p, str) and (p == tool or (p.endswith("__*") and tool.startswith(p[:-1]))) for p in patterns)
 
 
-def needs_approval(s: Any, tool: str, turn: int) -> bool:
-    """A call of ``tool`` waits for the user's yes: the operator's ``approve`` names it, and
-    neither the plan the user approved in this turn nor (a subagent's) ``preapproved`` does."""
-    plan_tools = s.plan_ok["tools"] if isinstance(s.plan_ok, dict) and s.plan_ok.get("turn") == turn else []
-    return named(s.approve, tool) and not named(plan_tools, tool) and not named(s.preapproved, tool)
+def needs_approval(s: AgentState, tool: str) -> bool:
+    """A call of ``tool`` waits for the user's yes: the operator's ``approve`` names it, and neither the plan
+    the user approved in this turn nor (a subagent's) ``preapproved`` does."""
+    planned = s.plan.tools if s.plan is not None and s.plan.turn == s.running.seq else []
+    return named(s.approve, tool) and not named(planned, tool) and not named(s.preapproved, tool)
+
+
+ASKED = 10 << 10  # bytes of a question's field: the question says it again, and both fit in ``bounds.prompt``
+
+
+def shorter(v: Any, n: int) -> Any:
+    """``v`` with each text of more than ``n`` characters cut, saying how many are left out."""
+    if decimals.is_number(v):
+        return v
+    if isinstance(v, dict):
+        return {k: shorter(x, n) for k, x in v.items()}
+    if isinstance(v, list):
+        return [shorter(x, n) for x in v]
+    return f"{v[:n]}… ({len(v) - n} more characters)" if isinstance(v, str) and len(v) > n else v
+
+
+def readable(v: Any) -> Any:
+    """``v`` as a user can read it within ``ASKED``: whole, or with its long texts cut, or (too many
+    parts) the beginning of its JSON text."""
+    for n in (1 << 20, 4000, 1000, 250, 100):
+        out = shorter(v, n)
+        if bounds.size(out) <= ASKED:
+            return out
+    text = decimals.dumps(v, sort_keys=True, ensure_ascii=False)
+    return f"{bounds.cut(text, ASKED // 2)}… ({len(text)} characters in all)"
+
+
+def steps_of(steps: list[dict]) -> list[dict]:
+    """A proposed plan as it is asked and recorded: each step's tool and reason, in words."""
+    whys = readable([str(x.get("why", "")) for x in steps])  # at most PLAN_STEPS texts: always a list
+    return [{"tool": x["tool"][:128], "reason": w} for x, w in zip(steps, whys, strict=True)]
+
+
+def conversation_of(s: AgentState) -> str | None:
+    """The conversation this Agent works for, as its stream reference names it (entelia_std.stream)."""
+    return stream.conversation_of(s.stream)
+
+
+def asking(s: AgentState, question: Any, kind: str, about: dict | None = None) -> dict:
+    """The call that asks the user. ``kind`` and ``about`` are the Agent's own words: a question of the
+    Model's (``own_question``) never carries them."""
+    conv = conversation_of(s)
+    return {"op": "ask", "question": question, "kind": kind, **({"about": about} if about is not None else {}),
+            **({"conversation": conv} if conv is not None else {})}
+
+
+def own_question(s: AgentState, inp: dict) -> dict:
+    """The Model's question (``ui__ask``): its text only, and always of kind ``question``, whatever
+    else the Model put in the call."""
+    return asking(s, inp.get("question"), "question")
 
 
 def plan_question(steps: list[dict]) -> str:
-    lines = [f"{i}. {st['tool']}: {clip(st.get('why', ''), 300)}" for i, st in enumerate(steps, 1)]
+    lines = [f"{i}. {st['tool']}: {st['reason']}" for i, st in enumerate(steps, 1)]
     return "The agent proposes this plan:\n" + "\n".join(lines) + "\nApprove it? Answer yes or no (with what to change)."
 
 
 def call_question(tool: str, inp: Any) -> str:
-    return f"Allow {tool} with {json.dumps(clip(inp, 600), sort_keys=True)}? Answer yes or no."
+    text = decimals.dumps(inp, sort_keys=True, ensure_ascii=False)
+    return f"Allow {tool} with {text if len(text) <= 600 else shorter(text, 600)}? Answer yes or no."
 
 
 APPROVED = ("yes", "y", "ok", "approve", "approved", "allow")
 
 
-def limits(s: Any) -> dict:
-    """The Agent's limits: the defaults, with its own (an initialization parameter) over them."""
-    own = s.limits if isinstance(s.limits, dict) else {}
-    return {k: own[k] if isinstance(own.get(k), int) and own[k] >= 0 else v for k, v in LIMITS.items()}
+REFERENCE = 256  # bytes that name an uncertain effect in an answer: its tool, its ``call_id`` and how it is settled
 
 
-def budget(s: Any) -> tuple[int, int]:
+def ceilings() -> dict:
+    """The most a limit can be set to: beyond it the Agent's state, or the answers it waits for at
+    once, could outgrow a commit (``entelia_std.bounds``)."""
+    return {"parallel_calls": 5, "context_chars": 2 * bounds.result(), "request_chars": 2 * bounds.result(),
+            "output_chars": bounds.result(), "result_chars": bounds.answer(), "summary_chars": bounds.answer(), "skills_chars": bounds.answer(),
+            "skills_indexed": 256, "message_chars": bounds.result() // 4, "uncertain": bounds.answer() // 4 // REFERENCE, "subagents": 5,
+            "turn_tool_calls": 256}
+
+
+def limits(s: AgentState) -> dict:
+    """The Agent's limits: the defaults, with its own (an initialization parameter, which a user's
+    settings may overlay) over them, each up to its ceiling."""
+    own, most = s.limits if isinstance(s.limits, dict) else {}, ceilings()
+    return {k: min(own[k] if isinstance(own.get(k), int) and own[k] >= 0 else v, most.get(k, 1000000))
+            for k, v in LIMITS.items()}
+
+
+def budget(s: AgentState) -> tuple[int, int]:
     """``(request, output)`` characters: the limits, lowered by the Model's own declared
     ``context_tokens`` and ``output_tokens`` (its description) when it has them."""
     lim = limits(s)
@@ -93,11 +164,11 @@ def budget(s: Any) -> tuple[int, int]:
     return req, out
 
 
-def request_size(s: Any) -> int:
+def request_size(s: AgentState) -> int:
     return len(json.dumps(request(s), sort_keys=True))
 
 
-def fits(s: Any) -> bool:
+def fits(s: AgentState) -> bool:
     """The complete request, with the output reserved, within the Model's budget."""
     req, out = budget(s)
     return request_size(s) <= req - out
@@ -105,12 +176,18 @@ def fits(s: Any) -> bool:
 
 # ---- Discovery: the catalog ------------------------------------------------------------------------
 
-def mcp_services(s: Any) -> list[str]:
+def mcp_services(s: AgentState) -> list[str]:
     """The registry's services that serve MCP tools (their description's ``interface``)."""
     return sorted(n for n, d in s.services.items() if isinstance(d, dict) and d.get("interface") == "mcp")
 
 
-def child_model(s: Any) -> tuple[str, str]:
+def kind_of(s: AgentState, service: str) -> str | None:
+    """A service's kind, from its description."""
+    d = s.services.get(service) or s.descs.get(service)
+    return d.get("kind") if isinstance(d, dict) else None
+
+
+def child_model(s: AgentState) -> tuple[str, str]:
     """``(name in the child's registry, the parent's tool key)`` of the end the child gets its
     model through: the Model service, or the provider it provisions one from."""
     src = s.model_source
@@ -119,22 +196,36 @@ def child_model(s: Any) -> tuple[str, str]:
     return src.get("name", "model"), "model"
 
 
-def child_services(s: Any, allow: list | None) -> list[str]:
-    """The services a subagent's own registry lists (agent.md §5.7): those of the tools ``allow``
-    names (every listed one without it), never the Workspace and Auth (the child gets narrowed and
-    derived ends of its own) nor the subagents' provider."""
+def child_services(s: AgentState, allow: list | None) -> list[str]:
+    """The services a subagent's own registry lists beside the model (agent.md §5.7): the MCP services of the tools
+    ``allow`` names, every one without it. No other: a new end carries all its service may do, and only the
+    Workspace and Auth make narrower ones. A Sandbox, under any name, works on its own Workspace scope, not on the
+    subagent's."""
     allowed = None if allow is None else {n.split("__")[0] for n in allow}
-    return sorted(n for n, d in s.services.items()
-                  if n not in ("workspace", "auth") and not (isinstance(d, dict) and d.get("kind") == "agents")
-                  and n != child_model(s)[0] and (allowed is None or n in allowed))
+    return [n for n in mcp_services(s) if n not in ("workspace", "auth", child_model(s)[0]) and (allowed is None or n in allowed)]
 
 
-def agents_provider(s: Any) -> str | None:
+def not_for_subagents(s: AgentState, allow: list) -> list[str]:
+    """The tools named for a subagent that are the Agent's and that no subagent is given."""
+    ours, passed = catalog(s), {"workspace", *child_services(s, None)}
+    return sorted({n for n in allow if isinstance(n, str) and "service" in ours.get(n, {}) and ours[n]["service"] not in passed})
+
+
+def agents_provider(s: AgentState) -> str | None:
     """The registry's provider of subagents (its description's ``kind``), if any."""
     return next((n for n, d in sorted(s.services.items()) if isinstance(d, dict) and d.get("kind") == "agents"), None)
 
 
-def catalog(s: Any) -> dict[str, dict]:
+def subagent_type(s: AgentState) -> str:
+    """The type of the subagents asked of the registry's ``agents`` provider: its description's ``type``, which the
+    operator writes (``agents: {kind: agents, type: app.agent}``), ``std.agent`` by default. The provider's policy
+    still decides whether it makes one; the type takes the child protocol of agent.md §5.7."""
+    name = agents_provider(s)
+    t = s.services[name].get("type") if name is not None else None
+    return t if isinstance(t, str) and t else "std.agent"
+
+
+def catalog(s: AgentState) -> dict[str, dict]:
     """The Model's tools, by name: one per operation a description declares (``<service>__<op>``),
     one per MCP tool the server listed (``<service>__<tool>``), and the Agent's own ``skill__load``
     and ``agent__delegate``. Built from descriptions and listings only: no tool name is in the
@@ -150,7 +241,7 @@ def catalog(s: Any) -> dict[str, dict]:
                              "input_schema": schema(spec.get("input_schema")),
                              **({"group": group} if isinstance(group, str) and NAME.match(group) else {}),
                              **({"on_stop": {"op": stop["op"], "field": stop["field"]}}
-                                if isinstance(stop, dict) and stop.get("op") in ops and isinstance(stop.get("field"), str)
+                                if isinstance(ops, dict) and isinstance(stop, dict) and stop.get("op") in ops and isinstance(stop.get("field"), str)
                                 else {})}
     for svc, tools in sorted(s.mcp.items()):
         for t in tools if isinstance(tools, list) else []:
@@ -171,7 +262,8 @@ def catalog(s: Any) -> dict[str, dict]:
         out[DELEGATE] = {"own": "delegate", "description": (
             "Give a self-contained task to a subagent. It works only inside `prefix` of your workspace "
             "(read-only unless `write`), with the tools named in `tools`, and answers with its result. "
-            "Omit `tools` to give it all of yours but this one; an empty list gives it no tool at all, "
+            "It can have your workspace and MCP tools, no others (it runs no commands and asks the user nothing). "
+            "Omit `tools` to give it all of those; an empty list gives it no tool at all, "
             "so it cannot read or run anything."),
             "input_schema": {"type": "object", "required": ["task", "prefix"], "properties": {
                 "task": {"type": "string"}, "prefix": {"type": "string"}, "write": {"type": "boolean"},
@@ -188,6 +280,15 @@ def catalog(s: Any) -> dict[str, dict]:
     if s.allow is not None:
         out = {n: t for n, t in out.items() if n in s.allow}
     return out
+
+
+def unlisted(s: AgentState) -> list[str]:
+    """The MCP services whose tools, or some of them, could not be listed, with why."""
+    return [f"- {k.removeprefix('mcp:')}: {step.why}" for k, step in sorted(s.found.items()) if k.startswith("mcp:") and step.why]
+
+
+def skill_path(s: AgentState, name: str) -> str:
+    return f"{s.skills.rstrip('/')}/{name}/SKILL.md"
 
 
 def schema(v: Any) -> dict:
@@ -213,7 +314,7 @@ def front_matter(text: str) -> dict | None:
 
 def clip(content: Any, n: int) -> Any:
     """A result as the window holds it: at most ``n`` characters of its JSON text."""
-    text = json.dumps(content, sort_keys=True)
+    text = decimals.dumps(content, sort_keys=True)
     return content if len(text) <= n else {"truncated": text[:n], "chars": len(text)}
 
 
@@ -221,12 +322,12 @@ def size(e: dict) -> int:
     return len(json.dumps({k: v for k, v in e.items() if k != "arch"}, sort_keys=True))
 
 
-def window(s: Any) -> int:
+def window(s: AgentState) -> int:
     """The context window's size: the summary and the recent events, in characters."""
     return len(s.summary) + sum(size(e) for e in s.events)
 
 
-def cut(s: Any) -> int:
+def cut(s: AgentState) -> int:
     """How many of the oldest events compaction removes: whole rounds only (a call with all its
     results), every one archived and acknowledged, enough to bring the window to ``keep_chars`` or
     as many as can go. 0 when none can."""
@@ -254,21 +355,29 @@ def transcript_text(summary: str, events: list[dict]) -> str:
         if e["kind"] in ("user", "answer"):
             parts.append(f"{'User' if e['kind'] == 'user' else 'Assistant'}: {e['text']}")
         elif e["kind"] == "assistant":
-            calls = "; ".join(f"{c['name']}({json.dumps(c['input'], sort_keys=True)})" for c in e.get("calls", []))
+            calls = "; ".join(f"{c['name']}({decimals.dumps(c['input'], sort_keys=True)})" for c in e.get("calls", []))
             parts.append(f"Assistant: {e.get('text', '')} [calls: {calls}]")
         else:
-            parts.append(f"Result {e['cid']}: {json.dumps(e['content'], sort_keys=True)}")
+            parts.append(f"Result {e['cid']}: {decimals.dumps(e['content'], sort_keys=True)}")
     return "\n\n".join(parts)
 
 
-def summarize_request(summary: str, events: list[dict]) -> dict:
-    return {"op": "infer", "system": SUMMARIZE, "tools": [],
+def summarize_request(summary: str, events: list[dict], chars: int) -> dict:
+    return {"op": "infer", "system": f"{SUMMARIZE} Use at most {chars} characters.", "tools": [],
             "messages": [{"role": "user", "text": transcript_text(summary, events)}]}
+
+
+def summary_of(out: Any) -> str | None:
+    """The summary a Model's answer gives. ``None``: it gives none, or not all of it (refused, cut off, calls)."""
+    r = out.get("ok") if isinstance(out, dict) else None
+    if not (isinstance(r, dict) and r.get("stop") == "end" and not r.get("calls") and isinstance(r.get("text"), str)):
+        return None
+    return r["text"] or None
 
 
 # ---- Reasoning ----------------------------------------------------------------------------------------
 
-def request(s: Any) -> dict:
+def request(s: AgentState) -> dict:
     """The inference request: the summary, then the window's events, each call followed by its
     result (a call whose result has not come, e.g. after a Stop, shows ``not_run``)."""
     n = limits(s)["result_chars"]
@@ -299,6 +408,8 @@ def request(s: Any) -> dict:
         if more:
             lines.append(f"- … and {more} more: find them with {SKILL_SEARCH}")
         system += "\n\nSkills (load one with skill__load before following it):\n" + "\n".join(lines)
+    if lines := unlisted(s):
+        system += "\n\nTools that could not be had (say so if the task needs one):\n" + "\n".join(lines)
     return {"op": "infer", "system": system, "messages": messages,
             "tools": [{"name": k, "description": t["description"], "input_schema": t["input_schema"]}
                       for k, t in sorted(tools.items())]}
@@ -317,32 +428,62 @@ def answer(out: Any) -> dict:
     calls = r.get("calls") or []
     if calls:
         if not all(isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str)
-                   and isinstance(c.get("input"), dict) for c in calls):
+                   and decimals.is_object(c.get("input")) for c in calls):
             return {"end": "the model gave an invalid call"}
         return {"calls": calls, "text": r.get("text", "") if isinstance(r.get("text"), str) else ""}
     if r.get("stop") == "max_tokens":
         return {"end": "the model ran out of output"}
-    return {"end": r.get("text", "") if isinstance(r.get("text"), str) else ""}
+    text = r.get("text") if isinstance(r.get("text"), str) else ""
+    return {"end": text if text.strip() else "the model gave no answer"}
 
 
 UNCERTAIN_NOTE = ("it may have run, or not, and its effects are unknown; it is not repeated automatically. "
                   "Ask the user before doing it again in any form.")
 
 
+def resolution_note(effect: Unknown, resolution: dict, result: Any) -> str:
+    """What the transcript says of a resolution: a statement by a person, never the tool's answer."""
+    what = decimals.dumps({"tool": effect.service, "request": effect.req}, sort_keys=True)
+    said = {"happened": "it happened", "not_happened": "it did not happen, and can no longer happen"}[resolution["disposition"]]
+    lines = [f"[Statement by {resolution['by']} about the uncertain call {what}: {said}.]"]
+    for k in ("evidence", "note"):
+        if resolution.get(k):
+            lines.append(f"{k.capitalize()}: {resolution[k]}")
+    if result is not None:
+        lines.append(f"The operator's record of what that call returned, not its answer: {decimals.dumps(clip(result, 2000), sort_keys=True)}")
+    lines.append("It is not repeated automatically. A new call is yours to decide.")
+    return "\n".join(lines)
+
+
 def canonical(inp: Any, input_schema: Any) -> Any:
-    """The input as one effect: a property given its schema's declared ``default`` is the same
-    call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``)."""
-    props = input_schema.get("properties") if isinstance(input_schema, dict) else None
-    if not isinstance(inp, dict) or not isinstance(props, dict):
-        return inp
-    return {k: v for k, v in inp.items()
-            if not (isinstance(props.get(k), dict) and "default" in props[k] and props[k]["default"] == v)}
+    """The input as one effect, at any depth: a property given its schema's declared ``default`` is
+    the same call as the property left out (the Sandbox's ``dir: ""`` is no ``dir``), and equal
+    numbers are the same (``0.5``, ``5e-1``)."""
+    return _without_defaults(decimals.normal(inp), decimals.normal(input_schema))
+
+
+def _without_defaults(v: Any, sch: Any) -> Any:
+    if not isinstance(sch, dict):
+        return v
+    if isinstance(v, list):
+        return [_without_defaults(x, sch.get("items")) for x in v]
+    props = sch.get("properties")
+    if not decimals.is_object(v) or not isinstance(props, dict):
+        return v
+    out = {}
+    for k, x in v.items():
+        own: dict = props[k] if isinstance(props.get(k), dict) else {}
+        x = _without_defaults(x, own)
+        if "default" not in own or _without_defaults(own["default"], own) != x:
+            out[k] = x
+    return out
 
 
 def effect_digest(service: str, req: dict, group: str | None = None) -> str:
     """What makes two calls one effect (decision 1): the service and the request, or, for
     operations whose description declares one ``effect_group``, the service, the group and the
     input whichever of them is called (the Sandbox's ``run`` and ``start``: one command)."""
+    req = decimals.normal(req)
     key = {"effect_group": group, **{k: v for k, v in req.items() if k != "op"}} if group else req
     return digest(json.dumps([service, key], sort_keys=True))
 
@@ -356,7 +497,7 @@ def archived(home: str, event: dict, prev: str) -> tuple[str, str, str]:
     ``<home>/transcript/<seq:08d>-<digest>.json``. The digest names the content and, through
     ``prev``, everything archived before it in this execution (a hash chain)."""
     body = {k: v for k, v in event.items() if k != "arch"}
-    text = json.dumps({**body, "prev": prev}, sort_keys=True)
+    text = decimals.dumps({**body, "prev": prev}, sort_keys=True)
     d = digest(text)
     return f"{home.rstrip('/')}/transcript/{event['seq']:08d}-{d}.json", text, d
 
@@ -370,7 +511,7 @@ def transcript(files: dict[str, str], head: str | None = None) -> list[dict]:
     for name, text in files.items():
         m = re.fullmatch(r"(\d{8})-([0-9a-f]{16})\.json", name.rsplit("/", 1)[-1])
         if m and digest(text) == m.group(2):
-            by[m.group(2)] = json.loads(text)
+            by[m.group(2)] = decimals.loads(text)
     if head is None:
         tips = [d for d in by if not any(e["prev"] == d for e in by.values())]
         top = max((by[d]["seq"] for d in tips), default=None)

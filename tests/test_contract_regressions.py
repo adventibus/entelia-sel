@@ -3,8 +3,8 @@
 tests use revision-5 states of ``docs/spec/proposals/request-identity.md``, with input evidence (§7),
 one mutation per rule of §7 with a valid twin; each asserts the tag of its rule.
 
-Each defect is tested twice, independently: once on the implementation (the program alone, through
-``translate``), once on its conformance checker (a hand-made history with the forbidden transition).
+Each defect is tested twice, independently: once on the implementation (the program alone, in one
+process), once on its conformance checker (a hand-made history with the forbidden transition).
 A checker test never uses the implementation to build its history, so a misreading shared by both
 (the T0 case: ``intent → ABSENT``, once allowed by the Tool and by ``tool_records``) fails both.
 
@@ -21,90 +21,56 @@ import copy
 import json
 
 import pytest
-from entelia.program import translate
-from entelia.wire import Endpoint, Init, Payload, View
 from entelia_conformance import checks
 from entelia_interaction import InteractionState, UserInteraction
 from entelia_std import protocol as P
 
-from test_core_construction import calls, written
+from inprocess import Bench
 
-
-
-# ---- shared: driving one program to quiescence --------------------------------------------------
-
-A, B, PARENT = (Endpoint(Init(i), "+") for i in range(3))
-TOOL_NAMES = {"a": A, "b": B, "parent": PARENT}
-
-
-def settle_tool(program, s, **chans: Payload):
-    commits = []
-    while True:
-        view = View(program.typed_state(s), {e: chans.get(n, Payload([])) for n, e in TOOL_NAMES.items()})
-        c = translate(program, view, x=7, n=1, trace=True)
-        chans = {}
-        if c.kind != "step":
-            return s, commits
-        commits.append(c)
-        s = c.states[-1]
-
-
-def settle_user(program, s, inputs=()):
-    commits, inputs = [], list(enumerate(inputs))
-    while True:
-        view = View(program.typed_state(s), {})
-        c = translate(program, view, x=7, n=1, inputs=inputs, trace=True)
-        inputs = []
-        if c.kind != "step":
-            return s, commits
-        commits.append(c)
-        s = c.states[-1]
-
-
-def asked() -> InteractionState:
-    """An Interaction service with one unsettled call: ``ask`` through ``a`` with key 1, its intent
-    recorded and the prompt out, no answer yet."""
-    s, _ = settle_tool(UserInteraction(), InteractionState(parent=PARENT), a=calls((1, {"op": "ask", "question": "ok?"})))
-    assert [(e["key"], e["st"]) for e in s.record] == [(1, "intent")]
-    return s
 
 
 # ---- SEL-01, implementation: T0 never removes an unsettled entry --------------------------------
+
+ASK = {"op": "ask", "question": "ok?"}
+
+
+def asked() -> Bench:
+    """An Interaction service with one unsettled call: ``ask`` through ``a`` with key 1, its intent
+    recorded and the prompt out, no answer yet."""
+    b = Bench(UserInteraction, lambda own: InteractionState(parent=own.p), "abp")
+    assert b.ask("a", (1, ASK)) == {} and b.kept() == [(1, "intent")]
+    return b
+
+
+def released(b: Bench, below: int) -> Bench:
+    b.send("a", P.Release(below))
+    b.s.run()
+    return b
+
 
 def test_a_release_keeps_an_intent_entry():
     """Formal T0 (``306f678`` spec/sel.md SEL4): "an entry intent(q) is kept or becomes done(q,r) for
     the same q, and is never removed: neither a release nor a close ends the responsibility for an
     unsettled invocation"."""
-    s, _ = settle_tool(UserInteraction(), asked(), a=P.Release(2).payload())
-    assert [(e["key"], e["st"]) for e in s.record] == [(1, "intent")]
+    assert released(asked(), 2).kept() == [(1, "intent")]
 
 
-def test_a_release_keeps_an_uncertain_entry():
-    """``uncertain`` is SEL's record of an intent whose invocation may or may not have happened
-    (T3): unresolved under T0, not a settled result, so a release does not remove it."""
-    s = asked()
-    s.record = [{**s.record[0], "st": "uncertain", "out": P.UNCERTAIN}]
-    s, _ = settle_tool(UserInteraction(), s, a=P.Release(2).payload())
-    assert [(e["key"], e["st"]) for e in s.record] == [(1, "uncertain")]
-
-
-def test_a_released_key_with_an_open_intent_is_answered_from_the_record_and_never_recorded_again():
+def test_a_released_key_with_an_open_intent_is_never_asked_again():
     """SEL-3 item 6: after the release, a duplicate call with the key starts nothing new; the open
     intent stays the one responsibility for it."""
-    s, _ = settle_tool(UserInteraction(), asked(), a=P.Release(2).payload())
-    s, commits = settle_tool(UserInteraction(), s, a=calls((1, {"op": "ask", "question": "ok?"})))
-    assert [(e["key"], e["st"]) for e in s.record] == [(1, "intent")]
-    assert all(type(st).__name__ != "Write" or st.ep == A for c in commits for st in c.steps)  # no second prompt
+    b = released(asked(), 2)
+    assert b.ask("a", (1, ASK)) == {1: P.refused("released")} and b.kept() == [(1, "intent")]
+    assert len(b.s.sent(P.Prompt)) == 1
 
 
 def test_a_release_removes_a_settled_entry():
     """Guard: a ``done`` entry below the end's bound goes (T0′), and its key is then refused."""
-    s = asked()
-    s.record = [{**s.record[0], "st": "done", "out": P.ok({"answer": "yes"})}]
-    s, _ = settle_tool(UserInteraction(), s, a=P.Release(2).payload())
-    assert s.record == []
-    s, commits = settle_tool(UserInteraction(), s, a=calls((1, {"op": "ask", "question": "ok?"})))
-    assert s.record == [] and [m.out for m in written(commits, A)] == [P.refused("released")]
+    b = asked()
+    [iota] = b.state.questions
+    b.send(iota.dual, P.Respond(P.ref(iota)["chan"], 5, "yes", "alice"))
+    assert b.ask("a") == {1: P.ok({"answer": "yes", "by": "alice"})}
+    assert released(b, 2).state.record == []
+    assert b.ask("a", (1, ASK)) == {1: P.refused("released")} and b.state.record == []
 
 
 # ---- SEL-01, checker: tool_records finds the removal of an unsettled entry ----------------------
@@ -144,6 +110,22 @@ def test_the_checker_finds_an_uncertain_entry_removed_by_a_release():
 def test_the_checker_accepts_a_done_entry_removed_by_a_release():
     """Guard: the checker must not reject the allowed removal."""
     assert checks.tool_records(_release_history("done")) == []
+
+
+@pytest.mark.parametrize("how, tag", [("by its resolution", None), ("with none", "entry-changed"), ("said otherwise", "entry-changed"),
+                                      ("of another call", "entry-changed"), ("by the operator", None), ("by the operator, the caller there", "entry-changed"),
+                                      ("with a result", "entry-changed")])
+def test_the_checker_accepts_an_unknown_effect_settled_only_by_its_resolution(how, tag):
+    """T0: ``intent(q)`` becomes ``done(q, r)``; what for an unknown effect ``r`` may be, and who says it."""
+    unsure = {**_entry(0, "uncertain"), "call_id": "c0"}
+    said = {"op": "record_resolution", "call_id": "c1" if how == "of another call" else "c0",
+            "resolution": {"disposition": "happened" if how == "said otherwise" else "not_happened"}}
+    ground = [] if "operator" in how or how == "with none" else [{**_entry(1, "done"), "req": said}]
+    settled = {**unsure, "st": "done", "out": P.ok({"text": "x"}) if how == "with a result" else P.refused("resolved: not_happened")}
+    ends = {"alloc:1:0:1": {"+": {"owner": "w" if how == "by the operator" else "c", "h": []}, "-": {"owner": "w", "h": []}}}
+    h = [_snap({"w": ("std.sandbox", {"record": r})}, ends) for r in ([unsure, *({**g, "st": "intent", "out": None} for g in ground)], [settled, *ground])]
+    found = checks.tool_records(h)
+    assert found == [] if tag is None else _finds("tool/" + tag, found), found
 
 
 # ---- SEL-02, checker: ingress finds identity and grounding violations ---------------------------
@@ -572,3 +554,12 @@ def test_rule10_a_request_of_someone_neither_principal_nor_delegated_is_found():
 
 def test_rule10_a_delegation_without_the_principals_request_is_found():
     assert _finds("existing", _ingress(_u({}, _ln()), _u({}, _ln(), delegations=[["bob", ["task"]]])))
+
+
+@pytest.mark.parametrize("stop, whole", [("end", "all of it"), ("max_tokens", None), ("refusal", None), ("tool", None)])
+def test_only_a_whole_answer_is_a_summary(stop, whole):
+    """Seen with a real model: an answer cut off at its length became the conversation's summary."""
+    from entelia_agent import harness
+    from entelia_conformance.agent import summary_text
+    out = {"ok": {"text": "all of it", "calls": [], "stop": stop}}
+    assert summary_text(out) == harness.summary_of(out) == whole

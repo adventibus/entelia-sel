@@ -5,15 +5,19 @@ any order, a refused call failing the session, late replies settled, and the ing
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
-from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
-from entelia_session.session import SessionProvider, SessionsState, SessionState, UserSession
-from entelia_std import authz, runtime
+from entelia_session import provider as sessions
+from entelia_session.provider import SessionProvider, SessionsState
+from entelia_session.state import Closer, SessionState, Stage, Unresolved
+from entelia_session import user
+from entelia_session.user import UserSession
+from entelia_std import authz, bounds, runtime
 from entelia_std import protocol as P
 
-from test_core_construction import written
+from translated import translate, typed, written
 from test_request_identity import CTRL, ask, reserve
 
 G1, G2, E1, E2 = (Endpoint(Init(i), "+") for i in range(4))
@@ -40,8 +44,8 @@ def create(sid: str, sub: str = "alice") -> bytes:
 def settle(program, s, inputs=(), **chans: Payload):
     commits, inputs = [], list(enumerate(inputs))
     while True:
-        view = View(program.typed_state(s), {e: chans.get(n, Payload([])) for n, e in NAMES.items()})
-        c = translate(program, view, x=7, n=1, inputs=inputs, trace=True)
+        view = View(typed(program, s), {e: chans.get(n, Payload([])) for n, e in NAMES.items()})
+        c = translate(program, view, x=7, n=1, inputs=inputs)
         chans, inputs = {}, []
         if c.kind != "step":
             return s, commits
@@ -57,26 +61,26 @@ def test_intake_authenticates_and_records_the_decision(worker):
     sp = SessionProvider()
     forged = json.dumps({"op": "createSession", "session": "abcdefgh", "assertion": "x.y"}).encode()
     s, _ = settle(sp, provider(), [forged, create("bbbbbbbb", "mallory"), create("cccccccc")])
-    assert s.refused == 1 and s.sessions["bbbbbbbb"]["status"] == "denied"
-    assert s.sessions["cccccccc"]["status"] == "asking" and s.pending["cccccccc"]["allowed"] == ["files", "auth"]
+    assert s.refused == 1 and s.sessions["bbbbbbbb"].status.value == "denied"
+    assert s.sessions["cccccccc"].status.value == "asking" and s.sessions["cccccccc"].allowed == ["files", "auth"]
     runtime.configure({**runtime.config(), "policy": {"allow": {}}})  # a policy change after intake
-    assert s.pending["cccccccc"]["allowed"] == ["files", "auth"]  # the recorded decision is read, never the policy
+    assert s.sessions["cccccccc"].allowed == ["files", "auth"]  # the recorded decision is read, never the policy
 
 
 def test_replies_in_any_order_then_a_refusal_fails_only_its_session(worker):
     sp = SessionProvider()
     s, commits = settle(sp, provider(), [create("cccccccc"), create("dddddddd")])
     to1, to2 = written(commits, G1, P.Call), written(commits, G2, P.Call)
-    assert len(to1) == len(to2) == 2 and {v["status"] for v in s.sessions.values()} == {"asking"}
+    assert len(to1) == len(to2) == 2 and {v.status.value for v in s.sessions.values()} == {"asking"}
     by = lambda calls, sid: next(m for m in calls if any(  # noqa: E731
-        k["key"] == m.key and k["session"] == sid for k in s.calls))
+        int(k) == m.key and c.about.startswith(sid) for k, c in s.calls.items()))
     # d's auth end refused first; c's files end comes; then d's files reply arrives late
     s, _ = settle(sp, s, g2=P.Reply(by(to2, "dddddddd").key, by(to2, "dddddddd").req, P.refused("no")).payload())
-    assert s.sessions["dddddddd"]["status"] == "failed" and "dddddddd" not in s.pending
+    assert s.sessions["dddddddd"].status.value == "failed" and "dddddddd" not in s.making
     late = by(to1, "dddddddd")
     s, _ = settle(sp, s, g1=P.Reply(late.key, late.req, P.ok({"ep": P.ref(E2)})).payload())
-    assert s.strays == 0 and all(k["session"] != "dddddddd" for k in s.calls)  # settled, not stray
-    assert s.sessions["cccccccc"]["status"] == "asking"
+    assert s.strays == 0 and not any(c.about.startswith("dddddddd") for c in s.calls.values())  # settled, not stray
+    assert s.sessions["cccccccc"].status.value == "asking"
 
 
 def lanes_granted(us, s0):
@@ -90,9 +94,26 @@ def test_ingress_record_conflict_and_bad_requests(worker):
     s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
     s, _ = settle(us, s, [ask(0, "k1", text="hello"), ask(0, "k1", text="hello"), ask(0, "k1", text="other"),
                           ask(1024, "k2", lane=CTRL, op="respond", prompt="nope")])
-    assert s.requests["0"]["status"] == "accepted"  # waits for R: nothing else does
+    assert s.requests["0"].status is Stage.ACCEPTED  # waits for R: nothing else does
     assert s.conflicts == ["0"]
-    assert s.requests["1024"] == {**s.requests["1024"], "status": "done", "out": P.refused("unknown_prompt")}
+    assert s.requests["1024"] == replace(s.requests["1024"], status=Stage.DONE, out=P.refused("unknown_prompt"))
+
+
+def test_a_task_may_carry_a_structured_input_for_its_target(worker):
+    """A ``task`` gives its target a text, a structured input (a JSON object), or both, unchanged; U reads neither.
+    Once dispatched only their digests are kept (``brief``, ``digest_of``)."""
+    us = UserSession()
+    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
+    given = {"graph": "g1", "nodes": [{"id": "a"}, {"id": "b"}], "depth": 2}
+    s, _ = settle(us, s, [ask(0, "k1", text=None, input=given), ask(1, "k2", input=given), ask(2, "k3", text=None, input=[1]),
+                          ask(3, "k4", text=None), ask(4, "k5", text=7)])
+    assert (s.requests["0"].text, s.requests["0"].input, s.requests["0"].status) == (None, given, Stage.ACCEPTED)
+    assert (s.requests["1"].text, s.requests["1"].input) == ("hi", given)
+    for k in ("2", "3", "4"):                       # an input not an object, neither given, a text not a text
+        assert s.requests[k].out == P.refused("bad_request"), k
+    assert user.said_of(s.requests["0"]) == {"input": given} and user.said_of(s.requests["1"]) == {"text": "hi", "input": given}
+    d = user.digest_of(given)
+    assert set(d) == {"sha256", "bytes"} and d == user.digest_of(json.loads(json.dumps(given)))
 
 
 def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker):
@@ -102,8 +123,7 @@ def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker
     ask again is refused and recorded nowhere (R9: once per session)."""
     runtime.configure({**runtime.config(), "policy": {"allow": {"alice": ["session:end", "session:reserve"]}}})
     us = UserSession()
-    closers = {"sandbox": {"end": P.ref(E1), "call": {"op": "dispose"}, "st": "held"},
-               "vm": {"end": P.ref(E2), "call": {"op": "dispose"}, "st": "held"}}
+    closers = {"sandbox": Closer(E1, {"op": "dispose"}), "vm": Closer(E2, {"op": "dispose"})}
     s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc", closers=closers)
     s, _ = settle(us, s0, [reserve(CTRL, kind="control")], e1=Payload([]), e2=Payload([]))
     end = lambda seq: ask(seq, f"e{seq}", lane=CTRL, op="end")  # noqa: E731
@@ -111,16 +131,16 @@ def test_session_end_reports_each_cleanup_and_asks_again_only_the_refused(worker
     [d1], [d2] = written(commits, E1, P.Call), written(commits, E2, P.Call)
     assert d1.req == d2.req == {"op": "dispose"}
     s, _ = settle(us, s, e1=P.Reply(d1.key, d1.req, P.refused("store_unavailable")).payload(), e2=Payload([]))
-    assert s.requests["0"]["status"] == "accepted"  # not answered while a cleanup is outstanding
+    assert s.requests["0"].status is Stage.ACCEPTED  # not answered while a cleanup is outstanding
     s, _ = settle(us, s, e2=P.Reply(d2.key, d2.req, P.UNCERTAIN).payload(), e1=Payload([]))
-    assert s.requests["0"]["out"] == P.ok({"cleanup_required": {"sandbox": P.refused("store_unavailable"),
+    assert s.requests["0"].out == P.ok({"cleanup_required": {"sandbox": P.refused("store_unavailable"),
                                                                 "vm": P.UNCERTAIN}})
-    assert {n: c["st"] for n, c in s.closers.items()} == {"sandbox": "refused", "vm": "uncertain"}
+    assert {n: c.st for n, c in s.closers.items()} == {"sandbox": "refused", "vm": "uncertain"}
     s, commits = settle(us, s, [end(1)], e1=Payload([]), e2=Payload([]))  # asked again: the refused one only
     assert len(written(commits, E1, P.Call)) == 1 and written(commits, E2, P.Call) == []
     [again] = written(commits, E1, P.Call)
     s, _ = settle(us, s, e1=P.Reply(again.key, again.req, P.ok({"disposed": True})).payload(), e2=Payload([]))
-    assert s.requests["1"]["out"] == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
+    assert s.requests["1"].out == P.ok({"cleanup_required": {"vm": P.UNCERTAIN}})
     refused = s.refused
     s, _ = settle(us, s, [end(2)], e1=Payload([]), e2=Payload([]))
     assert "2" not in s.requests and s.refused == refused + 1  # nothing refused is left to ask again
@@ -136,3 +156,19 @@ def test_u_reads_a_callers_release_on_an_end_it_serves(worker):
     s0 = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc")
     s, commits = settle(us, s0, e1=P.Release(15).payload())
     assert commits, "the release was not read"
+
+
+@pytest.mark.parametrize("out, kept", [(P.ok({"recorded": "r"}), None), (P.refused("already_resolved"), None), (P.refused("not_permitted"), "not_permitted")])
+def test_a_decision_the_ledger_did_not_take_stays_with_its_reason(out, kept):
+    e = Unresolved("c1", "m", "sandbox", {}, decision={"resolution_id": "r"})
+    s = SessionState(effects=[e])
+    UserSession.recorded(s, e, out)
+    assert [x.unrecorded for x in s.effects] == ([] if kept is None else [kept])
+
+
+def test_a_provider_still_takes_a_session_after_thirty_thousand(worker):
+    s = provider()
+    s.sessions = {f"s{n:015d}": sessions.Session(sessions.Stage.CREATED, "alice", ["files", "auth"]) for n in range(30_000)}
+    assert bounds.size(s.to_value()) > bounds.service()
+    s, _ = settle(SessionProvider(), s, [create("newsession")])
+    assert s.refused == 0 and s.sessions["newsession"].status is sessions.Stage.ASKING
