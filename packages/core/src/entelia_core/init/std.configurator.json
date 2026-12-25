@@ -1,13 +1,25 @@
 {
- "params": {},
+ "params": {
+  "manage": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  }
+ },
  "public": {},
  "state": {
   "changes": [],
   "ends": {},
   "failed": null,
-  "format": 4,
+  "format": 5,
   "generation": 0,
   "lock": {},
+  "manage": null,
   "phase": "idle",
   "plan": [],
   "policy": {

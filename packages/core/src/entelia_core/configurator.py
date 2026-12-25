@@ -74,7 +74,25 @@ artifacts a restore to that point needs), refusals included.
   to ``uninstalled`` (the ``unhostable`` report and a later install read it). Nothing is deleted
   and no executor is ended.
 
-**Control.** ``idle → running → done``, or ``running → failing → failed``. A step goes ``waiting → sent → done |
+**Authority** (admin.md §2.2, §3.2). Changes of the lock and the policy only through the run end (the end ``run``
+came through; through any other, ``not_permitted``; before ``run``, ``not_configured``). They and the ``run`` are
+recorded by ``(end, key)`` until released (at most 32: a further change waits unread until one is released): the
+same key and request gets the recorded answer, another request ``conflict``. Reads through any end, paged
+(``status`` by plan order, or one ``step`` whole; ``lock`` walking the lock, the uninstalled entries, the withdrawn
+types and the log, its cursor stale once ``generation`` rises).
+
+**Unknown steps.** A step answered ``uncertain`` is ``uncertain``, never ``failed``: the run fails, and before it is
+answered the Configurator asks the step's Tool for a ``resolver`` of its ``call_id``, handed back with the run's answer
+(``unknown``, ``resolvers``, ``more?``), as is every resolver a composite step's ``ok`` carried.
+
+**Ending** (A5, A6). The ``Stop`` notice through the run end or the management end ``manage`` (named by the creator,
+or none), or ``manage``'s other end given back, stops it: a run sends no further step (its first waiting step fails
+``refused(ending)``) and is answered; every new change is refused ``ending`` except ``advance`` of a switch past
+``prepared`` to its next phase and ``acknowledged``; a switch still ``prepared`` is abandoned. Once no step is sent and
+no switch is between ``fencing`` and ``active``, every end goes back and it terminates. From any other end ``Stop`` is
+read and means nothing.
+
+**Control.** ``idle → running → done``, or ``running → failing → failed``; any of them ``→ ended``. A step goes ``waiting → sent → done |
 failed``, ``waiting → done`` (a delivery) or ``waiting → failed`` (blocked), never back; it is ``sent`` exactly
 while its call is outstanding (``check``). ``run`` enters ``running`` in the commit that reads it, so a second
 one finds it taken.
@@ -83,13 +101,20 @@ one finds it taken.
 from __future__ import annotations
 
 import enum
-import json
 from typing import Any
 
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, state
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
+from entelia_std import bounds
 from entelia_std import protocol as P
-from entelia_std.keyed import Job, Service, ServiceState
+from entelia_std.keyed import Answer, Job, Service, ServiceState
+
+from entelia_core import definitions
+from entelia_core import requests as Q
+
+
+ENTRY_MOST, ACKED_MOST, SUMMARY_MOST = 64 << 10, 16 << 10, 512     # C2: an Entry, ``acked``'s providers, a step summary
+RECORD, CHANGES_KEPT, LOG_KEPT = 32, 256, 256                       # policy defaults (README §8a; admin.md §9)
 
 
 class Phase(enum.Enum):
@@ -98,21 +123,48 @@ class Phase(enum.Enum):
     FAILING = "failing"                     # a step failed: no other is sent, and the sent ones are awaited
     DONE = "done"
     FAILED = "failed"
+    ENDED = "ended"                         # stopped: every end given back
 
 
 class Step(State):
-    st: str = "waiting"                     # then sent, then done or failed; a step may be done or failed unsent
+    st: str = "waiting"                     # then sent, then done, failed or uncertain; a step may be done or failed unsent
     out: dict | None = None
+    call_id: str | None = None              # of an uncertain step's answer, while a resolver may be had for it
+    resolver: str = "unasked"               # then asked, got or none: only forward
+
+
+class Returning(State):                     # an end received with a refused ``run``: back with the refusal
+    job: Job
+    ep: Endpoint
+    why: str
+
+
+class Unknown(State):                       # an unknown effect of the run (README §5)
+    step: str
+    call_id: str | None
+    what: dict
+
+
+class Resolver(State):                      # a resolver end to hand back with the run's answer
+    ep: Endpoint
+    calls: list[str]
 
 
 class ConfiguratorState(ServiceState):
-    omit_defaults = (*ServiceState.omit_defaults, "namespace")
-    format: int = 4
+    omit_defaults = (*ServiceState.omit_defaults, "namespace", "run_end", "stopping", "record", "returning", "unknown", "resolvers")
+    format: int = 5
     phase: Phase = Phase.IDLE
     plan: list = []
     steps: dict[str, Step] = {}
     ends: dict[str, Endpoint] = {}          # by name: "root", and the ends answers gave, by step id
     run: Job | None = None                  # until it is answered
+    run_end: Endpoint | None = None         # the end ``run`` came through: changes and ``Stop`` are accepted through it
+    manage: Endpoint | None = None          # the management end, named by the creator: ``Stop`` only (A6)
+    stopping: bool = False
+    record: list[Answer] = []               # the run end's changes and the run, answered, until released (at most RECORD)
+    returning: list[Returning] = []
+    unknown: list[Unknown] = []
+    resolvers: list[Resolver] = []
     failed: str | None = None               # the id of the step that failed the run
     lock: dict = {}                         # package -> its lock entry (entelia_std.lock), with ``switch`` while one is in progress
     changes: list = []                      # {op, package, out, entry?}: every change of the lock asked, in order
@@ -120,6 +172,19 @@ class ConfiguratorState(ServiceState):
     policy: dict = {"version": 0, "withdrawn": [], "log": [], "complete": 0, "acked": []}
     uninstalled: dict = {}                  # package -> its last entry
     namespace: str = ""                     # the system's, made at its bootstrap, fixed (external-effects.md X1)
+
+
+def summary(step: Step) -> dict:
+    """A step in ``status``: its status, the outcome of its answer and the answer's size (at most SUMMARY_MOST)."""
+    out = step.out
+    if out is None or not P.is_answer(out):
+        outcome = None
+    elif P.outcome(out) == "refused":
+        why = out["refused"]
+        outcome = "refused: " + (why if isinstance(why, str) else str(why.get("why")) if isinstance(why, dict) else "?")[:SUMMARY_MOST // 2]
+    else:
+        outcome = P.outcome(out)
+    return {"st": step.st, "outcome": outcome, "bytes": 0 if out is None else bounds.size(out)}
 
 
 def plan_error(plan: Any) -> bool:
@@ -165,6 +230,8 @@ def _compatible(s: ConfiguratorState, locked: dict | None, req: dict) -> tuple[d
         new = L.entry(manifest, digest)
     except (KeyError, TypeError, AttributeError):
         return P.refused("bad_manifest"), None
+    if bounds.size(new) > ENTRY_MOST:   # C2: the head and one entry always fit one answer
+        return P.refused("bad_manifest"), None
     if new["name"] != req.get("package"):
         return P.refused("incompatible: another package"), None
     if clash := sorted(set(new["types"]) & _others_types(s, new["name"])):
@@ -183,6 +250,13 @@ def _policy(s: ConfiguratorState, op: str, types: list[str]) -> int:
     pol["log"] = [*pol["log"], [pol["version"], op, sorted(types)]]
     s.policy = pol
     return pol["version"]
+
+
+def _trim_log(s: ConfiguratorState) -> None:
+    """The log's entries at or below ``complete`` go once LOG_KEPT newer ones exist; none above it ever goes."""
+    log = s.policy["log"]
+    if len(log) > LOG_KEPT:
+        s.policy = {**s.policy, "log": [e for i, e in enumerate(log) if e[0] > s.policy["complete"] or i >= len(log) - LOG_KEPT]}
 
 
 def _keep_withdrawn(s: ConfiguratorState, locked: dict, new: dict) -> dict:
@@ -210,7 +284,8 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
     locked = s.lock.get(name) if isinstance(name, str) else None
     if op == "acknowledged":
         v, providers = req.get("version"), req.get("providers")
-        if not isinstance(v, int) or isinstance(v, bool) or not isinstance(providers, list) or not 0 <= v <= s.policy["version"]:
+        if not isinstance(v, int) or isinstance(v, bool) or not isinstance(providers, list) or not 0 <= v <= s.policy["version"] \
+                or bounds.size(sorted(map(str, providers))) > ACKED_MOST:
             return P.refused("bad_request")
         s.policy = {**s.policy, "complete": max(s.policy["complete"], v), "acked": [v, sorted(map(str, providers))]}
         return P.ok({"complete": s.policy["complete"]})
@@ -234,8 +309,8 @@ def lock_change(s: ConfiguratorState, req: dict) -> dict:
         if sw is not None:
             return P.refused("switch_in_progress")
         types = set(locked["types"])
-        if any(t in json.dumps(st.get("req", {})) for st in s.plan for t in types):
-            return P.refused("in_plan")  # the system's own configuration needs it
+        if types & set(definitions.types(s.plan)):
+            return P.refused("in_plan")  # the system's own configuration needs it (exact type names, C5)
         if not isinstance(req.get("disabled"), list):  # last: every other premise holds
             return P.refused("not_disabled")  # the supervisor disables its credentials, then asks again
         s.lock = {k: v for k, v in s.lock.items() if k != name}
@@ -306,53 +381,154 @@ def _advance(s: ConfiguratorState, req: dict, name: str, locked: dict) -> dict:
     return P.ok({"switch": entry.get("switch") or {**sw, "phase": "active"}})
 
 
-MOVES = {"waiting": {"sent", "done", "failed"}, "sent": {"done", "failed"}}
+MOVES = {"waiting": {"sent", "done", "failed"}, "sent": {"done", "failed", "uncertain"}}
+READS = {"status", "lock", "namespace"}
+SCHEMAS: dict[str, tuple[dict, dict]] = {
+    "status": ({}, {**Q.PAGE, "step": Q.text}),
+    "lock": ({}, {"limit": Q.integer(1, 64), "cursor": Q.text}),
+    "namespace": ({}, {}),
+}
+
+
+def finishing(s: ConfiguratorState, req: dict) -> bool:
+    """A change that finishes one already in progress, taken while stopping (A5): ``acknowledged``, or ``advance`` of a
+    switch past ``prepared`` to its next phase."""
+    if req["op"] == "acknowledged":
+        return True
+    sw = (s.lock.get(req.get("package")) or {}).get("switch") if isinstance(req.get("package"), str) else None
+    return req["op"] == "advance" and isinstance(sw, dict) and sw.get("phase") in ("fencing", "activating") \
+        and req.get("id") == sw.get("id") and req.get("phase") == PHASES[PHASES.index(sw["phase"]) + 1]
 
 
 class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorState]):
     type = "std.configurator"
     control_field = "phase"
     OPS = frozenset(OPS)
+    INIT = ("manage",)
+    PARAM_SCHEMAS = {"manage": {"anyOf": [{"type": "endpoint"}, {"type": "null"}]}}
+    HISTORY = ("links", "record", "run_end", "manage", "steps", "plan")
 
     def check(self, before, after):
         """A step is ``sent`` exactly while its call is outstanding, and only moves forward."""
-        return super().check(before, after) and {c.about for c in after.calls.values()} == {i for i, v in after.steps.items() if v.st == "sent"} \
+        steps = {c.about for c in after.calls.values() if c.purpose == "step"}
+        return super().check(before, after) and steps == {i for i, v in after.steps.items() if v.st == "sent"} \
+            and len(after.record) <= RECORD + 1 \
             and (before is None or not before.steps or before.steps.keys() == after.steps.keys() and all(
                 v.st == before.steps[i].st or v.st in MOVES.get(before.steps[i].st, ()) for i, v in after.steps.items()))
 
+    def waiting(self, s):
+        return [*s.answers, *([s.run] if s.run else [])]
+
     def needs(self, s):
-        return super().needs(s) | set(s.ends.values()) | ({s.run.via} if s.run else set())
+        return super().needs(s) | set(s.ends.values()) | ({s.run.via} if s.run else set()) \
+            | {e for r in s.returning for e in (r.job.via, r.ep)} | {r.ep for r in s.resolvers}
 
     # ---- what arrives -------------------------------------------------------------------------
     def asked(self, ctx: HandlerContext[ConfiguratorState], job):
         s, op = ctx.state, job.req["op"]
         if op == "run":
             return self.start(ctx, job)
-        if op == "lock":
-            out = P.ok({"lock": s.lock, "generation": s.generation, "policy": s.policy, "uninstalled": s.uninstalled})
-        elif op == "namespace":
-            out = P.ok({"namespace": s.namespace})
-        elif op == "status":
-            out = P.ok({"phase": s.phase.value, "steps": {i: v.to_value() for i, v in s.steps.items()}, "failed": s.failed})
-        else:
-            out = self.change_lock(s, job.req)
-        self.answer_later(ctx, job, out)
+        if op in READS:
+            return self.answer_later(ctx, job, self.bounded(self.read(s, job.req), ran=False))
+        self.change(ctx, job)
+
+    def recorded(self, s, job) -> dict | None:
+        before = next((a for a in s.record if (a.job.via, a.job.key) == (job.via, job.key)), None)
+        return None if before is None else before.out if before.job == job else P.refused("conflict")
+
+    def stopping_now(self, ctx: HandlerContext[ConfiguratorState]) -> bool:
+        """Stopping, or asked to in this activation: a ``Stop`` unread on ``manage``, or ``manage``'s other end back."""
+        s = ctx.state
+        return s.stopping or s.manage is not None and (ctx.owns(s.manage.dual) or bool(ctx.view.messages(s.manage, P.Stop)))
 
     def start(self, ctx: HandlerContext[ConfiguratorState], job):
         s, req = ctx.state, job.req
+        if (out := self.recorded(s, job)) is not None:
+            return self.answer_later(ctx, job, out)
         root = P.ep(req.get("ep"))
-        why = "already_run" if s.phase != Phase.IDLE else "bad_plan" if plan_error(req.get("plan")) \
+        lock = req.get("lock")
+        why = "ending" if self.stopping_now(ctx) else "already_run" if s.phase is not Phase.IDLE \
+            else "bad_plan" if plan_error(req.get("plan")) or lock is not None and (not isinstance(lock, dict) or any(
+                bounds.size(e) > ENTRY_MOST for e in lock.values())) \
             else None if ctx.owns(root) else "no_admin_end"
         if why is not None:
+            if root is not None and ctx.owns(root) and root not in s.ends.values() and root not in self.needs(s):
+                s.returning.append(Returning(job, root, why))   # C-G8: back with its refusal
+                return
             return self.answer_later(ctx, job, P.refused(why))
         assert root is not None  # owned, or why is set
-        s.run, s.plan, s.ends = job, req["plan"], {"root": root}
+        s.run, s.run_end, s.plan, s.ends = job, job.via, req["plan"], {"root": root}
         s.steps = {st["id"]: Step() for st in s.plan}
-        s.lock = req["lock"] if isinstance(req.get("lock"), dict) else {}
+        s.lock = lock if isinstance(lock, dict) else {}
         s.namespace = s.namespace or (req["namespace"] if isinstance(req.get("namespace"), str) else "")
         s.changes = [{"op": "run", "package": n, "out": P.ok(), "entry": [{"version": e.get("version"), "digest": e.get("digest")}]}
                      for n, e in sorted(s.lock.items()) if isinstance(e, dict)]     # the run's lock, for retention (C4)
         ctx.enter(Phase.RUNNING)
+
+    def change(self, ctx: HandlerContext[ConfiguratorState], job):
+        s = ctx.state
+        if s.phase is Phase.IDLE:
+            return self.answer_later(ctx, job, P.refused("not_configured"))
+        if job.via != s.run_end:
+            return self.answer_later(ctx, job, P.refused("not_permitted"))
+        if (out := self.recorded(s, job)) is not None:
+            return self.answer_later(ctx, job, out)
+        if len(s.record) >= RECORD:
+            return ctx.defer()              # until the run end releases a key, or that end comes back
+        if s.stopping and not finishing(s, job.req):
+            out = P.refused("ending")
+        else:
+            out = self.change_lock(s, job.req)
+        s.record.append(Answer(job, out))
+        self.answer_later(ctx, job, out)
+
+    def read(self, s, req) -> dict:
+        """One page of a read (C2), or ``namespace``."""
+        if not Q.well_formed(req, *SCHEMAS[req["op"]]):
+            return P.refused("bad_request")
+        if req["op"] == "namespace":
+            return P.ok({"namespace": s.namespace})
+        if req["op"] == "status":
+            return self.status(s, req)
+        return self.lock_page(s, req)
+
+    def status(self, s, req) -> dict:
+        ids = [st["id"] for st in s.plan]
+        if "step" in req:
+            if req["step"] not in s.steps:
+                return P.refused("no_such_step")
+            step = s.steps[req["step"]]
+            out = step.out if step.out is None or bounds.size(step.out) <= bounds.result() - 4 * bounds.SMALL \
+                else {"cut": True, "bytes": bounds.size(step.out)}
+            return P.ok({"id": req["step"], "st": step.st, "out": out})
+        start = req.get("cursor", "0")
+        if not start.isdigit() or int(start) > len(ids):
+            return P.refused("bad_request")
+        rest = [(i, summary(s.steps[i])) for i in ids[int(start):]]
+        n = Q.page(rest, req.get("limit", 256), bounds.result() - 4 * bounds.SMALL) if rest else 0
+        cut = n < len(rest)
+        return P.ok({"phase": s.phase.value, "failed": s.failed, "steps": dict(rest[:n]),
+                     **({"next": str(int(start) + n)} if cut else {})})
+
+    def lock_page(self, s, req) -> dict:
+        at = 0
+        if "cursor" in req:
+            generation, _, pos = req["cursor"].partition(":")
+            if not generation.isdigit() or not pos.isdigit():
+                return P.refused("bad_request")
+            if int(generation) != s.generation:
+                return P.refused("cursor_stale")
+            at = int(pos)
+        items = [*(("lock", n, e) for n, e in sorted(s.lock.items())), *(("uninstalled", n, e) for n, e in sorted(s.uninstalled.items())),
+                 *(("withdrawn", t, None) for t in s.policy["withdrawn"]), *(("log", None, e) for e in s.policy["log"])]
+        rest = items[at:]
+        head = {"generation": s.generation, "policy": {k: s.policy[k] for k in ("version", "complete", "acked")}}
+        n = Q.page(rest, req.get("limit", 64), bounds.result() - bounds.size(head) - 4 * bounds.SMALL) if rest else 0
+        shown = rest[:n]
+        return P.ok({**head, "lock": {k: e for c, k, e in shown if c == "lock"},
+                     "uninstalled": {k: e for c, k, e in shown if c == "uninstalled"},
+                     "withdrawn": [k for c, k, _ in shown if c == "withdrawn"], "log": [e for c, _, e in shown if c == "log"],
+                     **({"next": f"{s.generation}:{at + n}"} if n < len(rest) else {})})
 
     def change_lock(self, s, req) -> dict:
         """A change of the lock, the policy or a switch, decided and made where it is read; every one asked is recorded."""
@@ -366,30 +542,102 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
             if entry is not None:           # what a restore to this point hosts or switches to (retention, C4)
                 hosted = [entry, *([entry["switch"]["to"]] if entry.get("switch") else [])]
                 change["entry"] = [{k: e[k] for k in ("version", "digest")} for e in hosted]
-        s.changes = [*s.changes, change]
+        s.changes = [*s.changes, change][-CHANGES_KEPT:]
+        _trim_log(s)
         return out
 
     def answered(self, ctx: HandlerContext[ConfiguratorState], key, call, out):
         s, id_ = ctx.state, call.about
-        ok = P.outcome(out) == "ok"
-        s.steps[id_] = Step("done" if ok else "failed", out)
+        if call.purpose == "resolver":
+            return self.got_resolver(ctx, id_, out)
+        outcome = P.outcome(out)
+        step = next(st for st in s.plan if st["id"] == id_)
+        if outcome == "uncertain":
+            call_id = P.uncertain_call(out)
+            s.steps[id_] = Step("uncertain", out, call_id, "unasked" if call_id else "none")
+            s.unknown.append(Unknown(id_, call_id, {"tool": step["to"], "op": call.req["op"]}))
+        else:
+            s.steps[id_] = Step("done" if outcome == "ok" else "failed", out)
         end = P.ep(P.ok_end(out))
-        if ok and end is not None and ctx.owns(end):
+        if outcome == "ok" and end is not None and ctx.owns(end):
             s.ends[id_] = end
-            if next(st for st in s.plan if st["id"] == id_).get("pair") and ctx.owns(end.dual):
+            if step.get("pair") and ctx.owns(end.dual):
                 s.ends[f"{id_}:peer"] = end.dual    # a channel to itself: both ends kept (C3)
-        if not ok and s.failed is None:
+        if outcome == "ok" and isinstance(out["ok"], dict):     # a composite's own unknown effects, handed on as they came
+            for u in out["ok"].get("unknown") or []:
+                if isinstance(u, dict):
+                    s.unknown.append(Unknown(id_, u.get("call_id") if isinstance(u.get("call_id"), str) else None,
+                                             u.get("what") if isinstance(u.get("what"), dict) else {}))
+            for r in out["ok"].get("resolvers") or []:
+                e = P.ep(r.get("ep")) if isinstance(r, dict) else None
+                if e is not None and ctx.owns(e):
+                    s.resolvers.append(Resolver(e, [c for c in r.get("calls") or [] if isinstance(c, str)]))
+        if outcome != "ok" and s.failed is None:
             s.failed = id_
             ctx.enter(Phase.FAILING)
 
+    def got_resolver(self, ctx: HandlerContext[ConfiguratorState], id_, out):
+        s, step = ctx.state, ctx.state.steps[id_]
+        end = P.ep(P.ok_end(out))
+        if P.outcome(out) == "ok" and end is not None and ctx.owns(end) and step.call_id is not None:
+            s.resolvers.append(Resolver(end, [step.call_id]))
+            step.resolver = "got"
+        else:
+            for u in s.unknown:
+                if u.step == id_ and u.call_id == step.call_id:
+                    u.call_id = None        # the operator settles it through the step's end, returned in ``left``
+            step.call_id, step.resolver = None, "none"
+
+    @handle(P.Release)
+    def on_release(self, ctx: HandlerContext[ConfiguratorState], m):
+        via = ctx.via
+        ctx.state.record = [a for a in ctx.state.record if not (a.job.via == via and P.is_release(m)
+                                                                and type(a.job.key) is int and a.job.key < m.below)]
+
+    @handle(P.Stop)
+    def on_stop(self, ctx: HandlerContext[ConfiguratorState], m):
+        s = ctx.state
+        if ctx.via is None or ctx.via not in (s.run_end, s.manage):
+            s.strays += 1                   # from any other end it means nothing
+            return
+        s.stopping = True
+
     # ---- what it does -------------------------------------------------------------------------
+    def tend_all(self, ctx: TransitionContext[ConfiguratorState]):
+        """``manage``'s other end back is a request to end (its channel then closes); each end received with a refused
+        ``run`` goes back with the refusal; then the keyed bookkeeping."""
+        s = ctx.state
+        if s.manage is not None and ctx.owns(s.manage.dual):
+            s.stopping = True
+        for r in s.returning:
+            if self.there(ctx, r.job.via):
+                ctx.transfer(r.ep, via=r.job.via)
+                self.reply(ctx, r.job, P.refused(r.why))
+            else:
+                ctx.transfer(r.ep, via=r.ep)
+        s.returning = []
+        self.tend(ctx)
+
+    def end_if_done(self, ctx: TransitionContext[ConfiguratorState]):
+        s = ctx.state
+        if s.stopping and not s.calls and not s.answers and not s.returning and self.quiet(ctx):
+            s.ends = {}
+            self.give_back(ctx)
+            ctx.enter(Phase.ENDED)
+
     @state(Phase.IDLE)
     def idle(self, ctx: TransitionContext[ConfiguratorState]):
-        self.tend(ctx)
+        self.tend_all(ctx)
+        self.end_if_done(ctx)
 
     @state(Phase.RUNNING)
     def running(self, ctx: TransitionContext[ConfiguratorState]):
         s = ctx.state
+        self.tend_all(ctx)
+        left = [i for i, v in s.steps.items() if v.st == "waiting"]
+        if s.stopping and left:             # A5: no further step; the sent ones are awaited
+            s.failed, s.steps[left[0]] = left[0], Step("failed", P.refused("ending"))
+            return ctx.enter(Phase.FAILING)
         while (step := self.ready(ctx)) is not None:    # one a commit
             self.take(ctx, step)
             ctx.commit()
@@ -404,17 +652,51 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
 
     @state(Phase.FAILING)
     def failing(self, ctx: TransitionContext[ConfiguratorState]):
-        self.tend(ctx)
-        if all(v.st != "sent" for v in ctx.state.steps.values()):
+        s = ctx.state
+        self.tend_all(ctx)
+        for st in s.plan:                   # a resolver for each uncertain step that named its call
+            step = s.steps[st["id"]]
+            if step.st != "uncertain" or step.resolver != "unasked":
+                continue
+            to = s.ends.get(st["to"])
+            if to is not None and self.there(ctx, to):
+                self.call(ctx, to, {"op": "resolver", "calls": [step.call_id], "rights": ["check", "settle"]}, "resolver", st["id"])
+                step.resolver = "asked"
+                ctx.commit()
+            else:
+                for u in s.unknown:
+                    if u.step == st["id"]:
+                        u.call_id = None
+                step.call_id, step.resolver = None, "none"
+        if not s.calls:                     # every sent step answered, every resolver asked answered
             self.answer_run(ctx, Phase.FAILED)
 
     @state(Phase.DONE)
     def done(self, ctx: TransitionContext[ConfiguratorState]):
-        self.tend(ctx)
+        self.after_run(ctx)
 
     @state(Phase.FAILED)
     def failed(self, ctx: TransitionContext[ConfiguratorState]):
-        self.tend(ctx)
+        self.after_run(ctx)
+
+    def after_run(self, ctx: TransitionContext[ConfiguratorState]):
+        """Reads and changes are decided in handlers; stopping, a switch still ``prepared`` is abandoned, and once none
+        is between ``fencing`` and ``active`` every end goes back (A5)."""
+        s = ctx.state
+        self.tend_all(ctx)
+        if not s.stopping:
+            return
+        for name, entry in sorted(s.lock.items()):
+            sw = entry.get("switch") if isinstance(entry, dict) else None
+            if isinstance(sw, dict) and sw.get("phase") == "prepared":
+                self.change_lock(s, {"op": "abandon", "package": name, "id": sw["id"]})
+        if not any(isinstance(e, dict) and isinstance(e.get("switch"), dict) for e in s.lock.values()):
+            self.end_if_done(ctx)
+
+    @state(Phase.ENDED)
+    def ended(self, ctx: TransitionContext[ConfiguratorState]):
+        if not ctx.view.endpoints:
+            ctx.terminate()
 
     def ready(self, ctx: TransitionContext[ConfiguratorState]) -> dict | None:
         """The first waiting step whose predecessors are done and whose ends are owned."""
@@ -443,17 +725,32 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         self.call(ctx, to, req, "step", step["id"])
 
     def answer_run(self, ctx: TransitionContext[ConfiguratorState], phase):
-        """The run has ended: its answer, and every end held goes back with it (§8.2 (6))."""
+        """The run has ended: its answer, and every end held goes back with it (§8.2 (6)), resolvers included; with its
+        caller gone, each goes back to its own service (C-G9)."""
         s = ctx.state
         assert s.run is not None  # set by start, before RUNNING
         held = {n: e for n, e in s.ends.items() if ctx.owns(e)}
         root = held.pop("root", None)
+        resolvers = [r for r in s.resolvers if ctx.owns(r.ep)]
+        unknown = [{"call_id": u.call_id, "what": {"step": u.step, **u.what}} for u in s.unknown]
+        n = Q.page(unknown, len(unknown), bounds.result() // 4) if unknown else 0
         result = {"phase": phase.value, "failed": s.failed, "steps": {i: v.st for i, v in s.steps.items()},
-                  "left": {n: P.ref(e) for n, e in held.items()}, **({"ep": P.ref(root)} if root else {})}
-        if self.there(ctx, s.run.via):
-            for e in [*([root] if root else []), *held.values()]:
-                ctx.transfer(e, via=s.run.via)
-            s.ends = {}
-        self.reply(ctx, s.run, P.ok(result))
+                  "left": {k: P.ref(e) for k, e in held.items()}, **({"ep": P.ref(root)} if root else {}),
+                  **({"unknown": unknown[:n]} if unknown else {}),
+                  **({"resolvers": [{"ep": P.ref(r.ep), "calls": r.calls} for r in resolvers]} if resolvers else {}),
+                  **({"more": True} if n < len(unknown) else {})}
+        there = self.there(ctx, s.run.via)
+        for e in [*([root] if root else []), *held.values(), *(r.ep for r in resolvers)]:
+            ctx.transfer(e, via=s.run.via if there else e)
+        s.ends, s.resolvers, s.unknown = {}, [], []
+        out = P.ok(result)
+        self.reply(ctx, s.run, out)
+        s.record.append(Answer(s.run, out))
         s.run = None
         ctx.enter(phase)
+
+    def closed(self, s, ends):
+        super().closed(s, ends)
+        s.record = [a for a in s.record if a.job.via not in ends]
+        if s.manage in ends:
+            s.manage = None
