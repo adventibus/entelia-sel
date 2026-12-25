@@ -148,7 +148,7 @@ def test_an_mcp_tools_large_result_is_cut_and_one_outside_the_data_model_told(mo
             return [{"result": {"content": [{"type": "text", "text": "t" * size if size else "\ud800"}]}}]
     monkeypatch.setattr("entelia_mcp.connect", lambda *a, **k: (Client(), None))
     monkeypatch.setattr("entelia_mcp.credentials.resolve", lambda *a, **k: "secret")
-    b = measured_bench(Mcp, lambda own: McpState(server="s", effect="idempotent"), 1)
+    b = measured_bench(Mcp, lambda own: McpState(server="s", effect="idempotent", ends="open"), 1)
     got = b.ask("0", *((k, {"op": "invoke", "operation": "t", "input": args, "cred": "c"}) for k, args in ((1, {"size": 3 << 20}), (2, {}))))
     assert all(P.outcome(o) == "ok" for o in got.values()), {k: str(o)[:200] for k, o in got.items()}
     cut, odd = got[1]["ok"], got[2]["ok"]  # it ran: never told as a refusal

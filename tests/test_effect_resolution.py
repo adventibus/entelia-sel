@@ -184,7 +184,7 @@ def test_only_the_end_that_made_a_call_checks_or_resolves_it(effect_ledger, monk
     runtime.configure({**effect_ledger, "mcp_servers": {"tools": {"command": ["true"]}}})
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: P.UNCERTAIN)
     monkeypatch.setattr(Mcp, "gone", lambda self, s, row: True)
-    b = Bench(Mcp, lambda own: McpState(server="tools"))
+    b = Bench(Mcp, lambda own: McpState(server="tools", ends="open"))   # every end may call: ``b`` has no call of its own
     [told] = b.ask("a", (1, {"op": "invoke", "operation": "t", "input": {}, "cred": "c"})).values()
     call_id = P.uncertain_call(told)
     check = {"op": "check_effect", "call_id": call_id, "disposition": "not_happened", "evidence": "looked"}

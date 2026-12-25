@@ -7,7 +7,7 @@ import json
 
 import pytest
 from entelia_auth import Auth, AuthState, Bound
-from entelia_mcp import Mcp, McpState
+from entelia_mcp import Bound as McpBound, Limits, Mcp, McpState
 from entelia_sandbox import Runtime, Sandbox, SandboxState
 from entelia_std import effects, effects_admin, runtime
 from entelia_std import protocol as P
@@ -36,17 +36,19 @@ def server(monkeypatch, effect_ledger):
             p = msgs[0]["params"]
             key = p.get("_meta", {}).get("idempotencyKey")
             sent.append(key)
-            said = {"result": {"content": [{"text": json.dumps(p["arguments"])}]}}
+            said = {"result": {"content": [{"type": "text", "text": json.dumps(p["arguments"])}]}}
             return [said if key is None else answers.setdefault(key, said)]
     monkeypatch.setattr(entelia_mcp.client, "StdioClient", lambda cfg: Client())
     monkeypatch.setattr(credentials, "resolve", lambda ref, resource, cfg=None: "s" if ref else None)
-    server = {"command": ["true"], "dedup_ttl_ms": 60_000}
+    server = {"command": ["true"]}
     runtime.configure({**effect_ledger, "mcp_servers": {"tools": server}})
     return server, sent
 
 
 def mcp(effect: str = "nonrepeatable", **state) -> Bench:
-    return Bench(Mcp, lambda own: McpState(server="tools", effect=effect, **{k: v(own) for k, v in state.items()}))
+    """End ``a`` is the one its creator named; the server's key memory is stated at creation (mcp.md §9)."""
+    return Bench(Mcp, lambda own: McpState(server="tools", effect=effect, narrowed=[McpBound(own.a)], limits=Limits(dedup_ttl_ms=60_000),
+                                           **{k: v(own) for k, v in state.items()}))
 
 
 def mcp_call(**inp) -> dict:
@@ -62,7 +64,7 @@ def test_d1_another_request_under_the_same_end_and_key_gets_its_own_answer(serve
     """D1: after a restore the key counter is back, and κ comes again with another request. The
     service honours idempotency keys; with ``call_id`` as the key it answers the new request."""
     outs = [one(mcp("deduplicated"), 1, req) for req in (mcp_call(n=1), {**mcp_call(n=1), "cred": "cred-renewed"}, mcp_call(n=2))]
-    assert [json.loads(o["ok"]["content"][0]) for o in outs] == [{"n": 1}, {"n": 1}, {"n": 2}]
+    assert [json.loads(o["ok"]["content"][0]["text"]) for o in outs] == [{"n": 1}, {"n": 1}, {"n": 2}]
     keys = server[1]
     assert keys[0] == keys[1] != keys[2] and [r["call_id"] for r in ledger.rows()] == [keys[0], keys[2]]
 
@@ -136,18 +138,15 @@ def test_what_each_tool_declares():
             assert (v(s) if callable(v) else v) is None, (tool, name)
         assert tool.reconcile is None
     assert Sandbox().client_wait_ms(SandboxState()) == 30_000
-    runtime.configure({"mcp_servers": {"x": {"dedup_ttl_ms": 5, "effect_deadline_ms": 7}}})
-    try:
-        assert (Mcp().dedup_ttl_ms(McpState(server="x")), Mcp().effect_deadline_ms(McpState(server="x"))) == (5, 7)
-    finally:
-        runtime.configure({})
+    stated = McpState(server="x", limits=Limits(dedup_ttl_ms=5, effect_deadline_ms=7))   # in its state, never a Worker's
+    assert (Mcp().dedup_ttl_ms(stated), Mcp().effect_deadline_ms(stated)) == (5, 7)
 
 
 WITHOUT = {
     Workspace: (lambda own: WorkspaceState(resource="r", scopes=[Scope(own.a, "/u", "rw")]), {"op": "write", "path": "/u/a", "text": "x"}),
     Auth: (lambda own: AuthState(admins=[own.b], bound=[Bound(own.a, "alice")]), {"op": "acquireCredential", "resource": "r"}),
     Sandbox: (lambda own: SandboxState(ws=own.b, runtime=Runtime("sbx-1")), {"op": "run", "argv": ["true"]}),
-    Mcp: (lambda own: McpState(server="x"), mcp_call(n=1))}
+    Mcp: (lambda own: McpState(server="x", narrowed=[McpBound(own.a)]), mcp_call(n=1))}
 
 
 @pytest.mark.parametrize("cls", list(WITHOUT))

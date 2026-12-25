@@ -17,7 +17,7 @@ import httpx
 import pytest
 from entelia.wire import Endpoint, Init
 from entelia_mcp import Mcp, McpState, connect
-from entelia_mcp.backend import Uncertain, Unresolvable
+from entelia_mcp.backend import NotSent, Uncertain, Unresolvable
 from entelia_mcp.http import HttpClient
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
@@ -100,7 +100,7 @@ def test_the_program_answers_over_http(server, monkeypatch):
         job = lambda req: Job(Endpoint(Init(0), "+"), 1, req)  # noqa: E731
         assert [t["name"] for t in mcp.invoke(s, job({"op": "list"}))["ok"]["tools"]] == ["word_stats"]
         ok = mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {"text": "x y"}, "cred": "cred-ok"}))
-        assert ok == P.ok({"content": ["words: 2"]})
+        assert ok == P.ok({"content": [{"type": "text", "text": "words: 2"}], "structured": {"result": "words: 2"}, "error": False})
         assert mcp.invoke(s, job({"op": "invoke", "operation": "word_stats", "input": {}, "cred": "cred-x"})) \
             == P.refused("unauthorized")
         with pytest.raises(Unresolvable):
@@ -171,10 +171,21 @@ def test_a_credential_that_cannot_be_had_is_refused_before_anything_is_sent(monk
         runtime.configure({})
 
 
-def test_an_unreachable_server_is_an_error_answer_nothing_sent(tmp_path):
-    client, _ = connect("tools", {"mcp_servers": {"tools": {"transport": "http", "url": f"http://127.0.0.1:{free_port()}/mcp"}}})
-    [r] = client.session("tools", [{"method": "tools/list", "params": {}}], None)
-    assert "cannot connect" in r["error"]["message"]
+def test_an_unreachable_server_is_not_sent_and_refused_unavailable(tmp_path, monkeypatch):
+    """mcp.md §5: nothing reached the server, so ``refused(unavailable)``; never the name of a tool's own failure."""
+    from entelia_std import credentials
+    conf = {"mcp_servers": {"tools": {"transport": "http", "url": f"http://127.0.0.1:{free_port()}/mcp"}}}
+    client, _ = connect("tools", conf)
+    with pytest.raises(NotSent, match="cannot connect"):
+        client.session("tools", [{"method": "tools/list", "params": {}}], None)
+    monkeypatch.setattr(credentials, "resolve", lambda *a, **k: "s")
+    runtime.configure(conf)
+    try:
+        job = lambda req: Job(Endpoint(Init(0), "+"), 1, req)  # noqa: E731
+        for req in ({"op": "list"}, {"op": "invoke", "operation": "x", "input": {}, "cred": "c"}):
+            assert Mcp().invoke(McpState(server="tools"), job(req)) == P.refused("unavailable")
+    finally:
+        runtime.configure({})
 
 
 def test_unknown_servers_and_transports_are_unresolvable(tmp_path):

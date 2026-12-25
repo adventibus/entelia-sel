@@ -44,7 +44,7 @@ def tool(effect_ledger, monkeypatch, worker):  # noqa: F811
     monkeypatch.setattr("entelia_mcp.credentials.resolve", lambda *a, **k: "s")
 
     def bench(effect: str, callers: int = 1, record=lambda own: []) -> Bench:
-        return measured_bench(Mcp, lambda own: McpState(server="s", effect=effect, record=record(own)), callers)
+        return measured_bench(Mcp, lambda own: McpState(server="s", effect=effect, ends="open", record=record(own)), callers)
     return bench, says, ran, Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
 
 
@@ -98,7 +98,7 @@ def test_a_result_above_its_bound_is_recorded_whole_by_digest_and_told_cut(tool,
     assert P.outcome(out) == "ok" and out["ok"]["bytes"] > 2 << 20 and b.kept() == [(1, "done")]
     [row] = ledger.rows()
     assert row["state"] == "finished" and [r[0] for r in row["results"]] == ["done"] and row["body"] is None
-    assert row["result"] == {k: effects.bounded(P.ok({"content": ["t" * (2 << 20)]}))[k] for k in ("digest", "size")} and row["result"]["size"] > 2 << 20
+    assert row["result"] == {k: effects.bounded(P.ok({"content": [{"type": "text", "text": "t" * (2 << 20)}], "error": False}))[k] for k in ("digest", "size")} and row["result"]["size"] > 2 << 20
     assert not effects.repeatable(row, effects.now_ms()) or effect == "idempotent"
     if effect == "nonrepeatable":  # restored to before the call: it may have taken effect, so it is never run again
         assert P.outcome(bench(effect).ask("0", (1, invoke(1)))[1]) == "uncertain" and ran == {1: 1}

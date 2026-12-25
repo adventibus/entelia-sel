@@ -11,7 +11,7 @@ from entelia.testing.system import Crash, System
 from entelia_auth import Auth, AuthState, Bound
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
-from entelia_mcp import Mcp, McpState
+from entelia_mcp import Bound as McpBound, Mcp, McpState
 from entelia_model import Model, ModelState
 from entelia_sandbox import Runtime, Sandbox, SandboxState
 from entelia_std import bounds, effects, effects_admin, protocol as P, runtime
@@ -81,7 +81,7 @@ def word_count(principal="alice"):
     b = Build(WordCount, Auth, Mcp)
     (c, cw), (m, mw), (u, a) = (b.s.channel() for _ in range(3))
     b.put("auth", Auth, AuthState(bound=[Bound(cw, principal, ["mcp"])]), [cw])
-    b.put("mcp", Mcp, McpState(server="tools"), [mw])
+    b.put("mcp", Mcp, McpState(server="tools", narrowed=[McpBound(mw)]), [mw])    # the end it is made with carries its tools
     b.put("it", WordCount, WordCountState(auth=c, mcp=m), [c, m, a])
     return b.s, b.s.outside("user", [u]), u
 
@@ -133,7 +133,7 @@ def test_an_outside_tool_is_called_with_a_reference_and_never_twice(world):
     asks = [{"op": "count", "text": "one two three"}, {"op": "count", "text": "four"}]
     world()
     s, out = play(word_count, *asks)
-    assert out == {1: P.ok({"content": ["words: 3"]}), 2: P.ok({"content": ["words: 1"]})}
+    assert out == {k: P.ok({"content": [{"type": "text", "text": f"words: {n}"}], "error": False}) for k, n in ((1, 3), (2, 1))}
     assert not any("s3cret" in repr(x) for x in s.history)
     unknown = 0
     for c in range(1, len(s.journal) + 1):
