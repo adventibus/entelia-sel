@@ -62,6 +62,11 @@ class Recorded(Service[R], Generic[R]):
         return super().needs(s) | {j.via for j in s.work} | mentioned([j.req for j in s.work]) \
             | {k.job.via for k in s.record if k.st is St.INTENT or self.untold(s, k)}
 
+    def undecided(self, s, job) -> bool:
+        """Its intent is recorded and its answer not yet (tool.md H5): a copy waits until it is ``DONE`` or ``UNCERTAIN``,
+        then gets the one answer recorded. ``serve`` settles such an intent before anything in ``work``."""
+        return any(k.st is St.INTENT and (k.job.via, k.job.key) == (job.via, job.key) for k in s.record)
+
     def asked(self, ctx: HandlerContext[R], job):
         if type(job.key) is int and job.key < ctx.state.low.get(job.via, 0):
             return self.answer_later(ctx, job, P.refused("released"))
@@ -104,7 +109,8 @@ class Recorded(Service[R], Generic[R]):
         written otherwise is another request here: a caller sends what it recorded (programs.md §5.1)."""
         k = self.entry(ctx.state, job)
         if k is not None:
-            self.reply(ctx, job, P.refused("conflict") if k.job != job else k.out or P.UNCERTAIN)
+            assert k.st is not St.INTENT, "a copy of a call whose answer is not decided waits (undecided)"
+            self.reply(ctx, job, P.refused("conflict") if k.job != job else k.out)
         return k is not None
 
     def settle(self, ctx: TransitionContext[R], k: Kept, out: dict):

@@ -163,7 +163,7 @@ def fit(out: dict, limit: int, ran: bool) -> dict:
         text = as_text(out)
         return P.ok({"truncated": text[:limit // 2], "bytes": len(text)})
     if ran and P.outcome(out) == "uncertain":
-        return P.UNCERTAIN
+        return P.uncertain(P.uncertain_call(out))   # its call's name is small, and is kept (tool.md II.9 #10)
     if ran and P.outcome(out) == "refused":
         return P.refused(as_text(out)[:SMALL // 2])
     if deep:

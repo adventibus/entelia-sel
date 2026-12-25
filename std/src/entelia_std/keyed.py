@@ -57,7 +57,7 @@ class ServiceState(State):
     calls: dict[int, Pending] = {}
     links: dict[Endpoint, Link] = {}
     answers: list[Answer] = []
-    strays: int = 0                         # invalid messages, and answers to nothing we asked
+    strays: int = 0                         # messages read and dropped: invalid ones, answers to nothing we asked, notices not accepted
 
 
 def mentioned(value) -> set:
@@ -72,15 +72,6 @@ def mentioned(value) -> set:
     if isinstance(value, (list, tuple, set)):
         return set().union(*map(mentioned, value))
     return set()
-
-
-def well_formed(b: bytes) -> bool:
-    """``b`` is a message of the standard protocol, and a call or reply has its shape."""
-    for cls in P.StdMessage.__subclasses__():
-        m = cls.from_bytes(b)
-        if isinstance(m, cls):
-            return P.is_call(m) if isinstance(m, P.Call) else P.is_reply(m) if isinstance(m, P.Reply) else True
-    return False
 
 
 S = TypeVar("S", bound=ServiceState)
@@ -134,6 +125,11 @@ class Service(Generic[S]):
         """What the state comes to with ``req`` and every answer it owes then."""
         return bounds.size(s.to_value()) + bounds.size(req) + self.owed(s, req)
 
+    def undecided(self, s: S, job: Job) -> bool:
+        """The same call was begun and its answer is not decided yet: the copy waits for it (a program that keeps a
+        record says when)."""
+        return False
+
     def out_of_turn(self, ctx: HandlerContext[S], job: Job) -> bool:
         """An earlier call of the same caller is unread, and there may be room for one of them only. The earlier
         goes first: a caller releases no key while one below it is open, so with the later one kept, nothing
@@ -159,7 +155,7 @@ class Service(Generic[S]):
         elif m.req["op"] not in self.OPS:
             self.answer_later(ctx, job, P.refused("unknown_op"))
         elif self.full(ctx.state, m.req) or any((j.via, j.key) == (job.via, job.key) for j in self.waiting(ctx.state)
-                                                if isinstance(j, Job)) or self.out_of_turn(ctx, job):
+                                                if isinstance(j, Job)) or self.undecided(ctx.state, job) or self.out_of_turn(ctx, job):
             ctx.defer()                     # no room; or the same call again, while the first is served
         else:
             self.asked(ctx, job)
@@ -186,8 +182,10 @@ class Service(Generic[S]):
 
     @handle()
     def on_other(self, ctx: HandlerContext[S], m):
-        if well_formed(m.payload):
-            return ctx.defer()              # known, but not for this program: kept
+        """A message no handler of this program takes: a notice it does not accept (``withdraw``, ``Stop``, ``env``…),
+        or bytes of no message at all. Read, counted, and without effect or answer (tool.md H14, H15): never left
+        unread, for an unread message keeps its channel from being given back and closed. A program that accepts a
+        notice has a handler of its own for it, with the condition under which it is taken."""
         ctx.state.strays += 1
 
     # ---- calls --------------------------------------------------------------------------------

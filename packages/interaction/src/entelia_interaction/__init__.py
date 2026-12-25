@@ -68,6 +68,16 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
     def untold(self, s: InteractionState, k: Kept) -> bool:
         return super().untold(s, k) or any((q := s.questions[n.iota]).via == k.job.via and q.key == k.job.key for n in s.notices)
 
+    def undecided(self, s: InteractionState, job: Job) -> bool:
+        return False                        # a question waits for a person: a copy meanwhile is told ``uncertain`` (``repeated``)
+
+    def repeated(self, ctx: TransitionContext[InteractionState], job: Job) -> bool:
+        k = self.entry(ctx.state, job)
+        if k is not None and k.st is St.INTENT:
+            self.reply(ctx, job, P.refused("conflict") if k.job != job else P.UNCERTAIN)
+            return True
+        return super().repeated(ctx, job)
+
     # ---- what arrives -----------------------------------------------------------------------------------
 
     @handle(P.Respond)
