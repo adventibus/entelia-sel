@@ -303,8 +303,7 @@ def test_control_counts_toward_the_session_limit_with_headroom_work_cannot_use(w
     """R9 with ``entries = 8``: work stops at 6, control requests (here to prompts that do not exist)
     count and stop at 8, ``end`` passes at the limit, and a release frees room for control again.
     Nothing accepted is removed by a refusal."""
-    runtime.configure({**runtime.config(), "session_limits": {"entries": 8, "control_headroom": 2}})
-    s = with_lanes()
+    s = replace(with_lanes(), limits={"entries": 8, "control_headroom": 2})    # committed at its creation (session.md §9)
     s, _ = settle_user(UserSession(), s, [ask(n, f"t{n}", text="work") for n in range(7)])
     assert [n for n in range(7) if by_seq(s, n)] == list(range(6)), "work stops 2 below the limit"
     s, _ = settle_user(UserSession(), s, [answer(1024 + n, f"a{n}", prompt=f"none{n}") for n in range(3)])
@@ -345,7 +344,11 @@ def _gateway(submitted: list, lanes: dict | None = None, requests: dict | None =
     scopes = {"alice": {f"session:{op}" for op in ["task", "file", "reserve", "release", "lane_close", *[c.split(":")[1] for c in CONTROL]]}}
     g = object.__new__(gw.Gateway)
     g.cfg = cfg or {}
-    g.session_state = lambda sid, principal: ({"generation": 0}, replace(session(), requests=requests or {}, lanes=lanes or {}, next_seq=1024))
+    limits = (cfg or {}).get("session_limits", {})  # the session's committed limits (session.md §9)
+    g.session_state = lambda sid, principal: ({"generation": 0}, replace(session(), requests=requests or {}, lanes=lanes or {}, next_seq=1024,
+                                                                        limits=limits))
+    g.alias_of = lambda sid: f"session.{sid}-0"
+    g.admit, g.submitted = (lambda principal, alias: True), (lambda principal, alias: None)
     g.allowed = lambda principal, op: f"session:{op}" in scopes.get(principal, set())
     g.policy = type("Policy", (), {"allow": staticmethod(lambda p, a: a in scopes.get(p, set()))})()
     g.identity = type("Identity", (), {"mint": staticmethod(lambda p, a, **k: "assertion")})()
@@ -377,8 +380,8 @@ def test_the_gateway_refuses_a_released_seq_and_a_stale_generation():
 
 
 def test_the_gateway_answers_quota_at_the_work_limit_and_lets_control_and_the_first_end_through():
-    """R9 answered early (``429 quota``, nothing submitted), from the committed state and the same
-    ``session_limits`` the Workers read: work stops at the headroom, control uses it, the first
+    """R9 answered early (``429 quota``, nothing submitted), from the committed state and the
+    session's committed ``limits``, as its User Session reads them: work stops at the headroom, control uses it, the first
     ``end`` passes even at the session limit."""
     full = {str(k): done(k, ok={}) for k in range(4, 10)}
     lanes = {**ALICES, CTRL: Lane("alice", "control", 1024, 1024, 2048)}

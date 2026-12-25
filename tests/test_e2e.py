@@ -28,7 +28,7 @@ def direct(d, principal, sid, body):
     """An input with a valid assertion for ``principal``, submitted to the User executor directly
     (past the gateway's own checks): only the executor's BoundAuthorized stands in the way."""
     from entelia_std import authz
-    alias = f"session.{sid}"
+    [alias] = [f.name for f in (d.server.dir / "aliases").glob(f"session.{sid}-*")]  # session.<id>-<n> (session.md E3)
     issuer = authz.LocalIdentity({"assertion_key_file": str(d.dir / "assertion.key")})
     raw = json.dumps({**body, "assertion": issuer.mint(principal, alias)}).encode()
     tok = (d.server.dir / "aliases" / alias).read_text()
@@ -474,7 +474,7 @@ def test_a_delegation_never_crosses_a_tenant(deployment):
     assert d.post(ALICE, sid, "g1",
                   {"op": "delegate", "to": "erin", "scope": ["respond"]})[0] == 403
     direct(d, "alice", sid, placed(d, ALICE, sid, "g2", {"op": "delegate", "to": "erin", "scope": ["respond"]}))
-    assert d.done(ALICE, sid, "g2")["result"] == {"refused": "denied"}  # U's own Allow
+    assert d.done(ALICE, sid, "g2")["result"] == {"refused": "not_permitted"}  # U's own Allow (session.md §3)
     assert user_state(d, sid)["delegations"] == []
     assert d.call("GET", f"/v1/sessions/{sid}", ERIN)[0] == 404
     assert d.post(ERIN, theirs, "e1",

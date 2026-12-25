@@ -32,7 +32,7 @@ class Stage(enum.Enum):                     # of a request; only forward
 
 class Request(State):
     """An entry of the ingress record (I0–I4), under the decimal form of its number."""
-    omit_defaults = ("key", "own", "text", "input", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings")
+    omit_defaults = ("key", "own", "text", "input", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings", "names")
     op: str
     by: str
     digest: str                             # of what was asked (R3)
@@ -50,12 +50,13 @@ class Request(State):
     answer: Any = None
     conversation: str | None = None
     ends: dict[str, Endpoint | None] = {}   # for its Agent, by service (None: the service refused)
-    settings: dict | None = None
+    settings: dict | None = None            # the user's settings file's fields, or ``configure``'s checked fields
+    names: list[str] = []                   # an ``end``'s: the conversations its answer named ``stopping`` (A8)
 
 
 class Prompt(State):
     """A question on its channel ι (SEL10 mirror; interaction-lifecycle.md R1–R7)."""
-    omit_defaults = ("answer", "by", "settled")
+    omit_defaults = ("answer", "by", "settled", "choices")
     iota: Endpoint
     question: str
     kind: str
@@ -69,11 +70,29 @@ class Prompt(State):
     answer: Any = None                      # as the service resolved it
     by: str | None = None
     settled: int | None = None              # its place among the settled ones (R5)
+    choices: list | None = None             # the answers the asker accepts: a response is ``{choice, note?}``
 
 
 class Conversation(State):
-    end: Endpoint                           # U's end of the channel to its Agent
+    """session.md B.3: from the spawn of its target (and its Interaction) until both are gone and nothing names it.
+    ``stopping ⇒ status = closed ∧ end ≠ None``; ``left ⇒ stopping``."""
+    omit_defaults = ("once", "stopping", "left", "close_out", "ui", "ui_stopped", "admin_asked")
+    end: Endpoint | None                    # U's end of the spawn channel; None once the target's end came back or was left
     status: str = "open"                    # then closing, closed
+    once: bool = False                      # made for a ``task``
+    stopping: bool = False                  # ``Stop`` sent during ``end``
+    left: bool = False                      # a later ``end`` decided to leave the target: our spawn end goes back
+    close_out: dict | None = None           # the target's ``close`` answer, for ``cleanup_required``
+    ui: Endpoint | None = None              # the parent end of the conversation's own Interaction
+    ui_stopped: bool = False                # ``Stop`` sent on ``ui``
+    admin_asked: bool = False               # the target was asked for a separate ``admin`` end
+
+
+class Handover(State):
+    """A received ``admin`` end: passed on to the managing party (``managed``) or given back (``stray``)."""
+    end: Endpoint
+    conversation: str
+    to: str
 
 
 class Closer(State):
@@ -95,10 +114,10 @@ class Delegation(State):
 
 
 class Unresolved(State):
-    """An effect of unknown outcome that an Agent reported (external-effects.md X4). It stays until somebody
-    says what happened and the ledger of its Tool has it."""
+    """An effect of unknown outcome that a target handed over (README §5). It stays until somebody says what
+    happened and the ledger of its Tool has it. One with no ``call_id`` cannot be settled: the operator's."""
     omit_defaults = ("end", "asked", "decision", "unrecorded")
-    call_id: str
+    call_id: str | None
     conversation: str | None
     tool: Any
     req: Any
@@ -115,8 +134,8 @@ class Untold(State):
 
 
 class SessionState(ServiceState):
-    omit_defaults = (*ServiceState.omit_defaults, "effects", "untold", "fresh")
-    format: int = 6
+    omit_defaults = (*ServiceState.omit_defaults, "effects", "untold", "fresh", "handovers", "leftovers")
+    format: int = 7
     phase: Phase = Phase.OPEN
     principal: str = ""
     session: str = ""
@@ -128,6 +147,11 @@ class SessionState(ServiceState):
     children: dict[str, Endpoint] = {}      # the executors made for the session (their parent is U)
     closers: dict[str, Closer] = {}
     target: dict = {"type": "std.agent"}    # what tasks go to: a type taking ``env`` and ``tools``, with ``init``
+    lend: dict[str, dict] = {}              # a scoped end's call for each target's own end, where it is not ``derive``
+    limits: dict = {}                       # ``session_limits``, fixed at creation (defaults: ``lanes.DEFAULTS``)
+    admin_to: Endpoint | None = None        # the managing party's end: each target's separate ``admin`` end goes there
+    handovers: list[Handover] = []
+    leftovers: dict[str, Any] = {}          # what a stopped target reported not cleaned up, by conversation (A8)
     delegations: list[Delegation] = []
     lanes: dict[str, L.Lane] = {}
     next_seq: int = 0                       # the first number never handed out (R2)
@@ -167,11 +191,14 @@ def observation(s: SessionState, r: Request) -> dict | None:
 
 
 def settled_for_release(s: SessionState, r: Request) -> bool:
-    """Nothing more will happen to the request: done, or a response to a settled question."""
+    """Nothing more will happen to the request: done, or a response to a settled question. An ``end`` that named
+    conversations ``stopping`` is settled once each has ended or been left (A8)."""
+    if any((c := s.conversations.get(n)) is not None and c.stopping for n in r.names):
+        return False
     return r.status is Stage.DONE or observation(s, r) is not None
 
 
 def most(op: Any, cfg: dict | None = None) -> int:
     """R9: the bytes one request may carry (``cfg``: the gateway's configuration)."""
     texts = bounds.result(cfg)
-    return {"file": bounds.content(cfg), "task": texts, "message": texts}.get(op, bounds.prompt(cfg) // 2)
+    return {"file": bounds.content(cfg), "task": texts, "message": texts, "steer": texts}.get(op, bounds.prompt(cfg) // 2)

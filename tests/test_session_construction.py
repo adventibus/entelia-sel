@@ -21,6 +21,7 @@ from translated import translate, typed, written
 from test_request_identity import CTRL, ask, reserve
 
 G1, G2, E1, E2 = (Endpoint(Init(i), "+") for i in range(4))
+AWAY = Endpoint(Init(9), "+")  # a registry end not in the view: a target waits for it
 NAMES = {"g1": G1, "g2": G2, "e1": E1, "e2": E2}
 SERVICES = [{"name": "files", "kind": "scoped", "grant": "g1", "call": {"op": "derive", "scope": "/users/{principal}"}},
             {"name": "auth", "kind": "scoped", "grant": "g2", "call": {"op": "session", "principal": "{principal}"}}]
@@ -76,10 +77,14 @@ def test_replies_in_any_order_then_a_refusal_fails_only_its_session(worker):
         int(k) == m.key and c.about.startswith(sid) for k, c in s.calls.items()))
     # d's auth end refused first; c's files end comes; then d's files reply arrives late
     s, _ = settle(sp, s, g2=P.Reply(by(to2, "dddddddd").key, by(to2, "dddddddd").req, P.refused("no")).payload())
-    assert s.sessions["dddddddd"].status.value == "failed" and "dddddddd" not in s.making
+    d = s.sessions["dddddddd"]
+    assert (d.status.value, d.why, d.left, d.held) == ("failed", "auth: no", [], False)
+    assert "dddddddd" in s.making and s.open_count == 2     # its files call is still out: it stays until answered
     late = by(to1, "dddddddd")
-    s, _ = settle(sp, s, g1=P.Reply(late.key, late.req, P.ok({"ep": P.ref(E2)})).payload())
+    s, commits = settle(sp, s, g1=P.Reply(late.key, late.req, P.ok({"ep": P.ref(E2)})).payload())
     assert s.strays == 0 and not any(c.about.startswith("dddddddd") for c in s.calls.values())  # settled, not stray
+    assert "dddddddd" not in s.making and s.open_count == 1   # the late end went back (A2), and nothing is left
+    assert any(type(st).__name__ == "Xfer" and st.ep == E2 and st.via == E2 for c in commits for st in c.steps)
     assert s.sessions["cccccccc"].status.value == "asking"
 
 
@@ -91,7 +96,7 @@ def lanes_granted(us, s0):
 
 def test_ingress_record_conflict_and_bad_requests(worker):
     us = UserSession()
-    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
+    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc", r=AWAY))
     s, _ = settle(us, s, [ask(0, "k1", text="hello"), ask(0, "k1", text="hello"), ask(0, "k1", text="other"),
                           ask(1024, "k2", lane=CTRL, op="respond", prompt="nope")])
     assert s.requests["0"].status is Stage.ACCEPTED  # waits for R: nothing else does
@@ -103,7 +108,7 @@ def test_a_task_may_carry_a_structured_input_for_its_target(worker):
     """A ``task`` gives its target a text, a structured input (a JSON object), or both, unchanged; U reads neither.
     Once dispatched only their digests are kept (``brief``, ``digest_of``)."""
     us = UserSession()
-    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"))
+    s = lanes_granted(us, SessionState(principal="alice", session="cccccccc", alias="session.cccccccc", r=AWAY))
     given = {"graph": "g1", "nodes": [{"id": "a"}, {"id": "b"}], "depth": 2}
     s, _ = settle(us, s, [ask(0, "k1", text=None, input=given), ask(1, "k2", input=given), ask(2, "k3", text=None, input=[1]),
                           ask(3, "k4", text=None), ask(4, "k5", text=7)])
@@ -166,9 +171,14 @@ def test_a_decision_the_ledger_did_not_take_stays_with_its_reason(out, kept):
     assert [x.unrecorded for x in s.effects] == ([] if kept is None else [kept])
 
 
-def test_a_provider_still_takes_a_session_after_thirty_thousand(worker):
+def test_a_provider_at_its_total_of_created_records_still_takes_a_session(worker):
+    """§9 lifetime policy: at ``keep_created_total`` created records (of many principals), a new session is still
+    taken; the oldest created record leaves with it and ``retired_exp`` covers it."""
     s = provider()
-    s.sessions = {f"s{n:015d}": sessions.Session(sessions.Stage.CREATED, "alice", ["files", "auth"]) for n in range(30_000)}
-    assert bounds.size(s.to_value()) > bounds.service()
+    s.sessions = {f"s{n:015d}": sessions.Session(sessions.Stage.CREATED, f"user{n}", ["files", "auth"], n=n, exp=1 + n)
+                  for n in range(sessions.LIMITS["keep_created_total"])}
+    s.next_n = len(s.sessions)
     s, _ = settle(SessionProvider(), s, [create("newsession")])
     assert s.refused == 0 and s.sessions["newsession"].status is sessions.Stage.ASKING
+    assert len(s.sessions) == sessions.LIMITS["keep_created_total"] + 1      # created records only are capped
+    assert s.sessions["newsession"].alias == f"session.newsession-{sessions.base36(1024)}"

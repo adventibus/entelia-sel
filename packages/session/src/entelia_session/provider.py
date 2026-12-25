@@ -22,12 +22,22 @@ Each service of the configuration (``services``; nothing about any service is wr
 A session goes ``asking → created``, or ``failed`` when a service refuses. When every end has come, one commit
 makes ``R``, with exactly the allowed names, their descriptions and its first admin end, its own spawn end
 (TableGranted, AdminInitial), and ``U``, given ``R``'s other end, the scoped ends and the ``target`` of tasks. The
-Provider keeps none of the session's ends. Those a failed session had obtained stay with the Provider, unused, and
-are named in its record (``left``). The assertion is verified, never committed."""
+Provider keeps none of the session's ends. A failed creation gives back every end it obtained (``returning``), a
+provisioned executor first sent its configured ``end`` call; a record whose end call is out, or was answered other
+than ``ok``, is ``held`` until the call is answered ``ok`` or the operator sends ``acknowledge`` (session.md §8, A7).
+Room for that clean-up is reserved at admission (``held_reserved``), so ``held`` records never exceed ``keep_held``.
+Records leave by the lifetime policy (§9): an alias comes from a counter (``session.<id>-<n>``), and a retired id is
+refused by the latest expiry of the assertions that have left (``retired_exp``). The assertion is verified, never
+committed.
+
+"""
 
 from __future__ import annotations
 
+import base64
 import enum
+import json
+import math
 import re
 from typing import Any
 
@@ -44,7 +54,13 @@ from .user import UserSession
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
 KINDS = ("shared", "scoped", "provisioned", "session")
-END, BIND_END, BIND = "session.end", "session.bind_end", "session.bind"      # what a call of ours is for
+# what a call of ours is for: a service's end, the end to bind, the bind itself, a failed session's end call
+END, BIND_END, BIND, RETURN = "session.end", "session.bind_end", "session.bind", "session.return"
+CLEANUP = 4 * bounds.SMALL                  # bytes kept of one end call's answer
+WHY = 256                                   # characters of a failure's reason
+# session.md §9: the reference policy, committed in each Session Provider's ``limits`` (README §8a)
+LIMITS = {"session_limits": {}, "keep_finished": 256, "keep_created": 64, "keep_created_total": 1024, "keep_held": 16,
+          "max_open": 64}
 
 
 class Stage(enum.Enum):
@@ -55,30 +71,60 @@ class Stage(enum.Enum):
 
 
 class Session(State):
-    omit_defaults = ("left",)
+    omit_defaults = ("left", "why", "cleanup", "held", "acknowledged_by", "alias")
     status: Stage
     principal: str
     allowed: list[str] = []                 # the decision
+    n: int = 0                              # its place in creation order
+    exp: int = 0                            # its assertion's expiry (seconds, rounded up)
+    alias: str | None = None                # ``session.<id>-<n>``, once admitted
     left: list[str] | None = None           # failed: the services whose ends had come
+    why: str | None = None                  # failed: the failing service and its refusal
+    cleanup: dict[str, dict] = {}           # failed: each end call's answer, by service
+    held: bool = False                      # failed, and its clean-up is not confirmed (A7)
+    acknowledged_by: str | None = None      # the operator who took the clean-up over
+
+
+class Return(State):
+    """An end a failed session obtained: its end call first (a provisioned handover end), then given back."""
+    omit_defaults = ("call", "sent", "answered")
+    name: str
+    end: Endpoint
+    call: dict | None = None
+    sent: bool = False
+    answered: bool = False
 
 
 class Making(State):
-    """What a session in ``asking`` has so far, by service."""
+    """What a session in ``asking`` has so far, by service; or what a failed one still gives back."""
+    omit_defaults = ("returning", "reserved")
     ends: dict[str, Endpoint] = {}
     to_bind: dict[str, Endpoint] = {}       # what is to be bound to the new executor
     bound: list[str] = []
+    returning: list[Return] = []
+    reserved: bool = False                  # holds one place of ``keep_held`` for its failure's clean-up
 
 
 class SessionsState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "making")
-    format: int = 4
+    format: int = 5
     grants: dict[str, Endpoint] = {}        # the ends the definition gives it, by name
-    services: list[dict] = []               # [{name, kind, grant?, call?, bind?, end?, type?, init?}]
+    services: list[dict] = []               # [{name, kind, grant?, call?, bind?, end?, lend?, type?, init?}]
     descriptions: dict = {}                 # Δ_SP: a description per service name
     target: dict = {"type": "std.agent"}    # what a session's tasks go to
+    limits: dict = LIMITS                   # fixed at creation: each ``U``'s and its own (§9)
     sessions: dict[str, Session] = {}
     making: dict[str, Making] = {}
     refused: int = 0
+    held_count: int = 0                     # records ``held``
+    open_count: int = 0                     # sessions asking or returning (``making``)
+    held_reserved: int = 0                  # places of ``keep_held`` reserved by creations not ``held``
+    next_n: int = 0                         # the next session's number
+    retired_exp: int = 0                    # the latest assertion expiry among records that left
+
+
+def limit(s: SessionsState, name: str) -> Any:
+    return s.limits.get(name, LIMITS[name])
 
 
 def fill(v: Any, principal: str) -> Any:
@@ -90,6 +136,32 @@ def fill(v: Any, principal: str) -> Any:
     if isinstance(v, dict):
         return {k: fill(x, principal) for k, x in v.items()}
     return v
+
+
+def base36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while True:
+        n, d = divmod(n, 36)
+        out = digits[d] + out
+        if not n:
+            return out
+
+
+def owes_end(services: list[dict]) -> bool:
+    """A failed creation may owe an end call: some provisioned service has one (§9)."""
+    return any(svc["kind"] == "provisioned" and svc.get("end") is not None for svc in services)
+
+
+def assertion_exp(assertion: Any) -> int | None:
+    """The expiry of a verified assertion (§7). ``authz.verify_assertion`` drops it, so it is read here from the
+    assertion's signed body (the shared identity's form, ``<base64 json>.<signature>``)."""
+    try:
+        body = json.loads(base64.urlsafe_b64decode(assertion.split(".")[0].encode()))
+    except (ValueError, AttributeError, IndexError):
+        return None
+    exp = body.get("exp") if isinstance(body, dict) else None
+    return math.ceil(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
 
 
 def services_error(services: Any, grants: dict) -> str | None:
@@ -117,12 +189,32 @@ def services_error(services: Any, grants: dict) -> str | None:
             return f"service {svc['name']!r}: bind is {{grant, call, field, op?}} on a provisioned service"
         if svc.get("end") is not None and (svc["kind"] != "provisioned" or not isinstance(svc["end"], dict)):
             return f"service {svc['name']!r}: end is a call to a provisioned service at the session's end"
+        if svc.get("lend") is not None and (svc["kind"] != "provisioned" or not isinstance(svc["lend"], dict)):
+            return f"service {svc['name']!r}: lend is the call through a provisioned service's handover end for a target's end"
+    return None
+
+
+def target_error(target: Any, grants: dict) -> str | None:
+    if not isinstance(target, dict) or not isinstance(target.get("type"), str):
+        return "target: a type"
+    if target.get("admin") is not None and target["admin"] not in grants:
+        return f"target: admin {target['admin']!r} is not one of the Provider's grants"
+    if target.get("interaction") is not None and not isinstance(target["interaction"], str):
+        return "target: interaction is a type"
+    return None
+
+
+def limits_error(limits: Any) -> str | None:
+    if not isinstance(limits, dict) or not set(limits) <= set(LIMITS) or not isinstance(limits.get("session_limits", {}), dict):
+        return f"limits: an object of {sorted(LIMITS)}"
+    if any(not isinstance(v, int) or isinstance(v, bool) or v < 1 for k, v in limits.items() if k != "session_limits"):
+        return "limits: each a positive integer"
     return None
 
 
 class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
     type = "std.sessions"
-    INIT = ("grants", "services", "descriptions", "target")
+    INIT = ("grants", "services", "descriptions", "target", "limits")
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
@@ -133,75 +225,213 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
         """None: whether its configuration is one is more than a schema can say, so it is created where its code is."""
 
     def check(self, before: SessionsState | None, after: SessionsState) -> bool:
+        """A.3's invariants: the counts are those of the records; a record's principal and decision never change, its
+        status only from ``asking``; a record leaves only when nothing of it is in flight, owed or held."""
+        counted = after.held_count == sum(x.held for x in after.sessions.values()) and after.open_count == len(after.making) \
+            and after.held_reserved == sum(m.reserved for m in after.making.values()) \
+            and after.held_count + after.held_reserved <= limit(after, "keep_held") \
+            and all(sid in after.sessions for sid in after.making) \
+            and all(not x.held or x.status is Stage.FAILED for x in after.sessions.values())
         if before is None:
-            return super().check(None, after) and services_error(after.services, after.grants) is None
-        return all(sid in after.sessions and (x.principal, x.allowed) == ((y := after.sessions[sid]).principal, y.allowed)
-                   and (x.status is y.status or x.status is Stage.ASKING) for sid, x in before.sessions.items())
+            return super().check(None, after) and counted and services_error(after.services, after.grants) is None \
+                and target_error(after.target, after.grants) is None and limits_error(after.limits) is None
+        return counted and before.next_n <= after.next_n and before.retired_exp <= after.retired_exp and all(
+            (x.principal, x.allowed, x.n) == ((y := after.sessions[sid]).principal, y.allowed, y.n)
+            and (x.status is y.status or x.status is Stage.ASKING) if sid in after.sessions
+            else sid not in before.making and not x.held and x.status is not Stage.ASKING and x.exp <= after.retired_exp
+            for sid, x in before.sessions.items())
 
     def needs(self, s: SessionsState) -> set:
-        return super().needs(s) | {*s.grants.values()} | {e for m in s.making.values() for e in (*m.ends.values(), *m.to_bind.values())}
+        return super().needs(s) | {*s.grants.values()} | {e for m in s.making.values()
+                                                          for e in (*m.ends.values(), *m.to_bind.values(), *(r.end for r in m.returning))}
+
+    # ---- inputs ------------------------------------------------------------------------------------------------
 
     @on_input()
     def take_input(self, ctx: HandlerContext[SessionsState], body: bytes) -> None:
         value, s = json_input(body) or {}, ctx.state
+        if value.get("op") == "acknowledge":
+            s.refused += not self.acknowledge(s, value)
+            return
         sid = value.get("session")
         claims = authz.verify_assertion(value.get("assertion"), "sessions") if value.get("op") == "createSession" else None
-        if claims is None or not isinstance(sid, str) or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid \
-                or bounds.size(s.to_value()) > bounds.payload() // 2:   # the record of every session stays
-            s.refused += 1
+        exp = assertion_exp(value.get("assertion")) if claims is not None else None
+        owes = owes_end(s.services)
+        if claims is None or exp is None or not isinstance(sid, str) or not SESSION_ID.match(sid) or sid in s.sessions \
+                or claims.get("session") != sid or exp <= s.retired_exp \
+                or s.open_count >= limit(s, "max_open") or owes and s.held_count + s.held_reserved >= limit(s, "keep_held"):
+            s.refused += 1                  # nothing is asked of any service; the gateway reads why from the counts
             return
-        sub = claims["sub"]
+        sub, n = claims["sub"], s.next_n
+        s.next_n += 1
         # a principal fills call templates (a Workspace scope /users/{principal}): one path segment
         if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not authz.allow(sub, "createSession"):
-            s.sessions[sid] = Session(Stage.DENIED, str(sub))
+            s.sessions[sid] = Session(Stage.DENIED, str(sub)[:128], n=n, exp=exp)
             return
-        s.sessions[sid] = Session(Stage.ASKING, sub, [svc["name"] for svc in s.services if authz.allow(sub, "use:" + svc["name"])])
-        s.making[sid] = Making()
+        allowed = [svc["name"] for svc in s.services if authz.allow(sub, "use:" + svc["name"])]
+        s.sessions[sid] = Session(Stage.ASKING, sub, allowed, n=n, exp=exp, alias=f"session.{sid}-{base36(n)}")
+        s.making[sid] = Making(reserved=owes)
+        s.open_count += 1
+        s.held_reserved += owes
+
+    @staticmethod
+    def acknowledge(s: SessionsState, value: dict) -> bool:
+        """A7: the operator takes over what a failed creation left unconfirmed, once no end call is out."""
+        claims = authz.verify_assertion(value.get("assertion"), "sessions")
+        sid = value.get("session")
+        x = s.sessions.get(sid) if isinstance(sid, str) else None
+        if claims is None or x is None or not x.held or sid in s.making or not isinstance(claims.get("sub"), str) \
+                or not authz.allow(claims["sub"], "sessions:acknowledge"):
+            return False
+        x.held, x.acknowledged_by = False, claims["sub"][:128]
+        s.held_count -= 1
+        return True
+
+    # ---- answers -----------------------------------------------------------------------------------------------
 
     def answered(self, ctx: HandlerContext[SessionsState], key: int, call: Pending, out: dict) -> None:
         s = ctx.state
         sid, name = call.about.split(" ", 1)
-        m = s.making.get(sid)
-        if m is None:
-            return                          # it has failed already: its call is settled, and nothing else changes
+        m, x = s.making.get(sid), s.sessions.get(sid)
+        if m is None or x is None:
+            return                          # nothing of it is left to change (no call of a session outlives its Making)
         end = P.ep(P.ok_end(out)) if P.outcome(out) == "ok" else None
+        if call.purpose == RETURN:
+            x.cleanup[name] = bounds.fit(out, CLEANUP, ran=True)
+            for r in m.returning:
+                if r.name == name and r.call is not None and r.sent:
+                    r.answered = True       # not ``ok``: the record stays ``held`` (no silence or time clears it)
+            return
+        if x.status is Stage.FAILED:        # a late answer: what it brings goes back too
+            if call.purpose != BIND and ctx.owns(end):
+                assert end is not None
+                self.to_return(s, sid, m, name, end, call.purpose == END)
+            elif call.purpose == BIND and P.outcome(out) != "ok":
+                self.bind_end_back(ctx, s, sid, m, name, call)
+            return
         if P.outcome(out) != "ok" or call.purpose != BIND and not ctx.owns(end):
-            x = s.sessions[sid]
-            x.status, x.left = Stage.FAILED, sorted(m.ends)
-            del s.making[sid]
+            said = out.get("refused") if P.outcome(out) == "refused" else P.outcome(out) if P.outcome(out) != "ok" else "no end"
+            self.fail(s, sid, m, f"{name}: {said}"[:WHY])
+            if call.purpose == BIND:
+                self.bind_end_back(ctx, s, sid, m, name, call)
         elif call.purpose == BIND:
             m.bound.append(name)
         else:
             assert end is not None  # owned: checked above
             (m.ends if call.purpose == END else m.to_bind)[name] = end
 
+    def bind_end_back(self, ctx: HandlerContext[SessionsState], s: SessionsState, sid: str, m: Making, name: str, call: Pending) -> None:
+        """A refused ``bind`` gives the end it carried back to its sender (sandbox.md B6): it goes back to its own service."""
+        svc = next(v for v in s.services if v["name"] == name)
+        given = P.ep(call.req.get(svc["bind"]["field"]))
+        if given is not None and ctx.owns(given) and all(r.end != given for r in m.returning):
+            self.to_return(s, sid, m, name, given, False)
+
+    def fail(self, s: SessionsState, sid: str, m: Making, why: str) -> None:
+        """§5 ``failed``: nothing is made; every end obtained goes back, a provisioned handover end after its end call."""
+        x = s.sessions[sid]
+        x.status, x.left, x.why = Stage.FAILED, sorted(m.ends), why
+        for name, e in sorted(m.ends.items()):
+            self.to_return(s, sid, m, name, e, True)
+        for name, e in sorted(m.to_bind.items()):
+            self.to_return(s, sid, m, name, e, False)
+        m.ends, m.to_bind = {}, {}
+
+    @staticmethod
+    def to_return(s: SessionsState, sid: str, m: Making, name: str, e: Endpoint, handover: bool) -> None:
+        svc = next(v for v in s.services if v["name"] == name)
+        call = svc.get("end") if handover and svc["kind"] == "provisioned" else None
+        m.returning.append(Return(name, e, call))
+        x = s.sessions[sid]
+        if call is not None and not x.held:     # an end call is owed: the reserved place becomes the held one
+            x.held = True
+            s.held_count += 1
+            if m.reserved:
+                m.reserved = False
+                s.held_reserved -= 1
+
+    # ---- the state function ----------------------------------------------------------------------------------
+
     @state()
     def serve(self, ctx: TransitionContext[SessionsState]) -> None:
         s = ctx.state
         self.tend(ctx)
         for sid, m in list(s.making.items()):
-            asked = {(c.purpose, c.about) for c in s.calls.values()}
-            waits = False
-            for svc in self.allowed(s, sid):
-                name, bind, principal = svc["name"], svc.get("bind"), s.sessions[sid].principal
-                if svc["kind"] in ("scoped", "provisioned") and name not in m.ends:
-                    waits = True
-                    if (END, f"{sid} {name}") not in asked:
-                        self.call(ctx, s.grants[svc["grant"]], fill(svc["call"], principal), END, f"{sid} {name}")
-                if not bind or name in m.bound:
-                    continue
-                waits = True
-                if name in m.ends and name in m.to_bind:
-                    # through the handover end, which only this executor holds: the new one is bound to that end alone
-                    given = m.to_bind.pop(name)
-                    self.call(ctx, m.ends[name], {"op": bind.get("op", "bind"), bind["field"]: P.ref(given)}, BIND, f"{sid} {name}")
-                    ctx.transfer(given, via=m.ends[name])
-                elif name not in m.to_bind and not asked & {(BIND_END, f"{sid} {name}"), (BIND, f"{sid} {name}")}:
-                    self.call(ctx, s.grants[bind["grant"]], fill(bind["call"], principal), BIND_END, f"{sid} {name}")
-            ctx.commit()
-            if not waits:
-                self.create(ctx, sid, m)
+            if s.sessions[sid].status is Stage.FAILED:
+                self.give_back(ctx, sid, m)
                 ctx.commit()
+                continue
+            if self.ask(ctx, sid, m):
+                ctx.commit()
+                continue
+            ctx.commit()
+            self.create(ctx, sid, m)
+            ctx.commit()
+        self.retire(s)
+
+    def ask(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> bool:
+        """Each end not here and not asked for is asked for; a bind sent when both its ends are here. Whether it waits."""
+        s = ctx.state
+        asked = {(c.purpose, c.about) for c in s.calls.values()}
+        waits = False
+        for svc in self.allowed(s, sid):
+            name, bind, principal = svc["name"], svc.get("bind"), s.sessions[sid].principal
+            if svc["kind"] in ("scoped", "provisioned") and name not in m.ends:
+                waits = True
+                if (END, f"{sid} {name}") not in asked:
+                    self.call(ctx, s.grants[svc["grant"]], fill(svc["call"], principal), END, f"{sid} {name}")
+            if not bind or name in m.bound:
+                continue
+            waits = True
+            if name in m.ends and name in m.to_bind:
+                # through the handover end, which only this executor holds: the new one is bound to that end alone
+                given = m.to_bind.pop(name)
+                self.call(ctx, m.ends[name], {"op": bind.get("op", "bind"), bind["field"]: P.ref(given)}, BIND, f"{sid} {name}")
+                ctx.transfer(given, via=m.ends[name])
+            elif name not in m.to_bind and not asked & {(BIND_END, f"{sid} {name}"), (BIND, f"{sid} {name}")}:
+                self.call(ctx, s.grants[bind["grant"]], fill(bind["call"], principal), BIND_END, f"{sid} {name}")
+        return waits
+
+    def give_back(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> None:
+        """A.5 step 4: each end call sent once; each end given back once no call uses it; the record leaves ``making``
+        when nothing is left, and ``held`` when every end call was answered ``ok``."""
+        s, x = ctx.state, ctx.state.sessions[sid]
+        for r in list(m.returning):
+            if r.call is not None and not r.sent:
+                if ctx.owns(r.end) and not ctx.owns(r.end.dual):
+                    r.sent = True
+                    self.call(ctx, r.end, r.call, RETURN, f"{sid} {r.name}")
+                    continue
+                x.cleanup[r.name] = P.refused("returned")   # its executor gave its end back first: nobody to ask
+                r.call = None
+            if r.call is None or r.answered:
+                if ctx.owns(r.end):
+                    ctx.transfer(r.end, via=r.end)
+                m.returning.remove(r)
+        if m.returning or any(c.about.startswith(sid + " ") for c in s.calls.values()):
+            return
+        del s.making[sid]
+        s.open_count -= 1
+        if m.reserved:
+            s.held_reserved -= 1
+        if x.held and x.cleanup and all(P.outcome(o) == "ok" for o in x.cleanup.values()):
+            x.held = False
+            s.held_count -= 1
+
+    @staticmethod
+    def retire(s: SessionsState) -> None:
+        """A.5 step 5: the oldest finished record beyond ``keep_finished``, a principal's oldest ``created`` beyond
+        ``keep_created``, all principals' oldest ``created`` beyond ``keep_created_total`` leave; nothing in flight, owed
+        or held does. ``retired_exp`` keeps what refuses a repeat of any of them."""
+        def gone(sids: list[str], keep: int) -> None:
+            for sid in sorted(sids, key=lambda k: s.sessions[k].n)[:max(len(sids) - keep, 0)]:
+                s.retired_exp = max(s.retired_exp, s.sessions.pop(sid).exp)
+        free = [k for k, x in s.sessions.items() if k not in s.making and not x.held]
+        gone([k for k in free if s.sessions[k].status in (Stage.DENIED, Stage.FAILED)], limit(s, "keep_finished"))
+        created = [k for k in free if s.sessions[k].status is Stage.CREATED]
+        for principal in sorted({s.sessions[k].principal for k in created}):
+            gone([k for k in created if s.sessions[k].principal == principal], limit(s, "keep_created"))
+        gone([k for k in created if k in s.sessions], limit(s, "keep_created_total"))
 
     @staticmethod
     def allowed(s: SessionsState, sid: str) -> list[dict]:
@@ -210,9 +440,11 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
     def create(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> None:
         """One commit: the session's own executors, then ``R`` with exactly the allowed names, then ``U``; this
         executor keeps none of the session's ends."""
-        s, principal = ctx.state, ctx.state.sessions[sid].principal
+        s, x = ctx.state, ctx.state.sessions[sid]
+        principal = x.principal
         table: dict[str, Endpoint] = {}
         scoped: dict[str, Endpoint] = {}
+        lend: dict[str, dict] = {}
         children: dict[str, Endpoint] = {}
         closers: dict[str, Closer] = {}
         for svc in self.allowed(s, sid):
@@ -220,6 +452,12 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
             match svc["kind"]:
                 case "scoped":
                     scoped[name] = m.ends[name]
+                case "provisioned" if svc.get("lend") is not None:
+                    # its handover end is the management end: ``U`` keeps it, for the end call and for each target's
+                    # own end (``lend``, e.g. a Sandbox's ``narrow``); no plain duplicate of it goes anywhere
+                    scoped[name], lend[name] = m.ends[name], fill(svc["lend"], principal)
+                    if svc.get("end") is not None:
+                        closers[name] = Closer(m.ends[name], svc["end"])
                 case "provisioned":
                     table[name] = m.ends[name]
                     if svc.get("end") is not None:      # ``U`` keeps an end of its own, for the end call
@@ -233,11 +471,23 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
         r = ctx.spawn("std.registry", lambda me: {"table": entries, "admins": [P.ref(me)]})
         for e in table.values():
             ctx.transfer(e, via=r)
+        admin = s.target.get("admin")
+        admin_to = ctx.duplicate(s.grants[admin]) if admin is not None else None
+        target = fill({k: v for k, v in s.target.items() if k != "admin"}, principal)
+        assert x.alias is not None          # set at admission
         u = ctx.spawn(UserSession, SessionState(
-            principal=principal, session=sid, alias=f"session.{sid}", r=r, scoped=scoped, children=children, closers=closers,
-            descs={n: s.descriptions[n] for n in scoped if n in s.descriptions}, target=fill(s.target, principal)))
-        for e in (r, *scoped.values(), *children.values(), *(c.end for c in closers.values())):
+            principal=principal, session=sid, alias=x.alias, r=r, scoped=scoped, lend=lend, children=children, closers=closers,
+            descs={n: s.descriptions[n] for n in scoped if n in s.descriptions}, target=target,
+            limits=dict(limit(s, "session_limits")), admin_to=admin_to,
+            # a lent end has carried this executor's calls (a Sandbox's ``bind``) and maybe a release: U's keys on it
+            # start above every key this executor ever used (SEL4: a key is never used again on a channel)
+            next_key=s.next_key))
+        for e in (r, *scoped.values(), *children.values(), *(c.end for c in closers.values() if c.end not in scoped.values()),
+                  *([admin_to] if admin_to is not None else [])):
             ctx.transfer(e, via=u)
         ctx.transfer(u, via=u)
-        s.sessions[sid].status = Stage.CREATED
+        x.status = Stage.CREATED
         del s.making[sid]
+        s.open_count -= 1
+        if m.reserved:
+            s.held_reserved -= 1

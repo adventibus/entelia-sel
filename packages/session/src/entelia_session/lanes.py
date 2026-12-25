@@ -20,13 +20,14 @@ import re
 from typing import Any, Callable
 
 from entelia.standard import State
-from entelia_std import bounds, runtime
+from entelia_std import bounds
 
 LANE_SIZE = 1024
 LANE_ID = re.compile(r"[0-9a-f]{32}")
 KINDS = ("work", "control")
 READS = ("read", "list")                    # the file actions whose answer can be large
-CONTROL = ("respond", "stop", "close", "end", "resolve")  # numbered requests that go through a control lane (R9)
+# numbered requests that go through a control lane (R9), so that none waits for room among work (client.CONTROL too)
+CONTROL = ("respond", "stop", "close", "end", "resolve", "steer", "inspect")
 
 class Lane(State):
     """``[start, to)``, granted to ``owner``; below ``low`` everything is released (R2, R4, R5, R10)."""
@@ -49,17 +50,17 @@ DEFAULTS = {
     "closed_control_lanes": 4,  # per owner, not yet dropped
     "entries": 4096,  # per session, work and control
     "control_headroom": 256,  # entries below ``entries`` that work may not use
+    "settled_prompts": 64,  # settled prompts kept for the prompt list (R5), at least 1
+    "delegations": 32,  # delegations a session holds
 }
 
 
-def limits(cfg: dict | None = None) -> dict[str, int]:
-    """R9's limits: the deployment's ``session_limits`` (``cfg``: the gateway's configuration; by
-    default the Worker's), each defaulting to the provisional value. ``bytes``, what ``U``'s state may
-    hold with the room reserved for answers, follows from the Engine's commit limit
-    (``entelia_std.bounds``): a deployment can lower it, never raise it. Work stops
-    ``bytes_headroom`` below it."""
-    cfg = runtime.config() if cfg is None else cfg
-    given, most = cfg.get("session_limits") or {}, bounds.state(cfg)
+def limits(given: dict | None, cfg: dict | None = None) -> dict[str, int]:
+    """R9's limits: ``given``, the session's committed ``limits`` (session.md §9: fixed at its creation, never the
+    Worker's configuration), each defaulting to the reference value. ``bytes``, what ``U``'s state may hold with the
+    room reserved for answers, follows from the Engine's commit limit (``entelia_std.bounds``; ``cfg``: the gateway's
+    configuration): a session's limits can lower it, never raise it. Work stops ``bytes_headroom`` below it."""
+    given, most = given or {}, bounds.state(cfg)
     size = min(int(given.get("bytes", most)), most)
     return {**{k: int(given.get(k, v)) for k, v in DEFAULTS.items()},
             "bytes": size, "bytes_headroom": int(given.get("bytes_headroom", size // 8))}
@@ -81,7 +82,7 @@ def reserved(op: Any, sent: bool = False, answer: Any = None, action: Any = None
     if op == "respond":                     # kept with the response, its result and the question
         return 2 * bounds.size(answer) + bounds.SMALL
     return {"task": OPENING + bounds.answer(cfg), "message": bounds.answer(cfg), "refresh": bounds.answer(cfg),
-            "open": OPENING, "resolve": bounds.RESOLUTION + bounds.SMALL}.get(op, bounds.SMALL)
+            "steer": bounds.answer(cfg), "configure": bounds.answer(cfg), "inspect": bounds.answer(cfg), "open": OPENING, "resolve": bounds.RESOLUTION + bounds.SMALL}.get(op, bounds.SMALL)
 
 
 def outstanding(requests: dict, cfg: dict | None = None) -> int:
@@ -153,7 +154,7 @@ def reserve(s: Any, u: str, lane: Any, at: Any, kind: Any, ending: bool) -> bool
         return False  # stale or delayed: next_seq has moved past it
     if ending and kind == "work":
         return False
-    lim = limits()
+    lim = limits(s.limits)
     if kind == "work":
         mine = lanes_of(s, u, "work")
         work = [ln for ln in s.lanes.values() if ln.kind == "work"]
@@ -214,11 +215,11 @@ def placed(s: Any, u: str, lane_id: Any, seq: Any, op: Any) -> bool:
         and isinstance(seq, int) and not isinstance(seq, bool) and lane.low <= seq < lane.to
 
 
-def room(requests: dict, held: int, value: dict, cfg: dict | None = None) -> bool:
+def room(requests: dict, held: int, value: dict, given: dict | None, cfg: dict | None = None) -> bool:
     """R9: whether the request fits beside what the session holds (``held`` bytes of state) and waits
-    for. Work stops ``control_headroom`` entries and ``bytes_headroom`` bytes below the session's
-    limits; control requests may use the rest. (The session's first ``end`` is never asked.)"""
-    lim = limits(cfg)
+    for, under its committed limits (``given``). Work stops ``control_headroom`` entries and ``bytes_headroom``
+    bytes below the session's limits; control requests may use the rest. (The session's first ``end`` is never asked.)"""
+    lim = limits(given, cfg)
     entries, size = len(requests) + 1, held + outstanding(requests, cfg) + needed(value, cfg)
     if kind_of(value.get("op")) == "work":
         return entries <= lim["entries"] - lim["control_headroom"] and size <= lim["bytes"] - lim["bytes_headroom"]

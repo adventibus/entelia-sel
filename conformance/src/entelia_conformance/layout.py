@@ -92,13 +92,20 @@ def interaction(x: dict) -> dict:
             "closing": None if x["phase"] == "open" else x["phase"]}
 
 
+# What a ``keyed.Service`` leaves out when it is at its default (``omit_defaults``). The state of the format a type's code
+# writes is read complete (``state_of``); one of an earlier format, in a retained history, is read as it was written.
+KEYED = {"next_key": 0, "calls": {}, "links": {}, "answers": [], "strays": 0}
+
+
 def sessions(x: dict) -> dict:
+    x = {**KEYED, "making": {}, **x}
     return {**service(x), "sessions": {k: {f: v for f, v in s.items() if v is not None} for k, s in x["sessions"].items()}}
 
 
 def user(x: dict) -> dict:
     """A request being made is ``deriving``; what the call for an end is for is the service it goes to. The session's registry is its
     environment; the end of its resolver goes with an effect, and the decisions of ``U`` are shown as an Agent's are."""
+    x = {**KEYED, "effects": [], "untold": [], "fresh": [], "handovers": [], "leftovers": {}, **x}
     asked = {json.dumps(e, sort_keys=True): n for n, e in x["scoped"].items()}
     calls = [{"via": c["to"], "key": int(k), "req": c["req"], "purpose": c["purpose"],
               **({"request": c["about"]} if c["purpose"] in ("derive", "settings", "task", "conv", "file") else {}),
@@ -134,7 +141,7 @@ def agent(x: dict) -> dict:
 FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {("std.registry", 3): registry, ("std.registry", 4): registry, ("std.provider", 3): service, ("std.provider", 4): service,
          ("std.admin", 3): service, ("std.admin", 4): service, ("std.configurator", 4): service, ("std.configurator", 5): service,
          ("std.model", 3): tool, ("std.model", 4): tool, ("std.mcp", 4): tool, ("std.mcp", 5): tool, ("std.auth", 4): auth, ("std.auth", 5): auth_grants, ("std.workspace", 4): workspace, ("std.workspace", 5): workspace5,
-         ("std.sandbox", 4): sandbox, ("std.sandbox", 5): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
+         ("std.sandbox", 4): sandbox, ("std.sandbox", 5): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 
 def shown(type_: str, state: Any) -> Any:
