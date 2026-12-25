@@ -8,7 +8,7 @@ import pytest
 from entelia import codec
 from entelia.budget import Budget
 from entelia.testing.system import Crash, System
-from entelia_auth import Auth, AuthState, Bound
+from entelia_auth import Auth, AuthState, Bound, Grant
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
 from entelia_mcp import Mcp, McpState
@@ -80,7 +80,7 @@ def analyst():
 def word_count(principal="alice"):
     b = Build(WordCount, Auth, Mcp)
     (c, cw), (m, mw), (u, a) = (b.s.channel() for _ in range(3))
-    b.put("auth", Auth, AuthState(bound=[Bound(cw, principal, ["mcp"])]), [cw])
+    b.put("auth", Auth, AuthState(bound=[Bound(cw, principal, [Grant("mcp")])]), [cw])
     b.put("mcp", Mcp, McpState(server="tools"), [mw])
     b.put("it", WordCount, WordCountState(auth=c, mcp=m), [c, m, a])
     return b.s, b.s.outside("user", [u]), u
@@ -148,7 +148,7 @@ def test_an_outside_tool_is_called_with_a_reference_and_never_twice(world):
 def test_a_principal_without_the_right_is_refused_before_anything_is_sent(world):
     d = world()
     _, out = play(lambda: word_count("bob"), {"op": "count", "text": "x"})
-    assert out == {1: P.refused("credential: denied")} and not (d / "mcp.log").exists()
+    assert out == {1: P.refused("credential: not_allowed")} and not (d / "mcp.log").exists()
 
 
 def test_a_script_runs_over_the_workspaces_files_and_never_twice(world):

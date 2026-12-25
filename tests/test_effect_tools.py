@@ -134,7 +134,8 @@ def test_what_each_tool_declares():
         for name in ("effect_deadline_ms", "dedup_ttl_ms"):
             v = getattr(tool, name)
             assert (v(s) if callable(v) else v) is None, (tool, name)
-        assert tool.reconcile is None
+        assert tool.reconcile is None or isinstance(tool, Auth)
+    assert callable(Auth().reconcile)       # its store keeps every call under its call_id (auth.md §II.6)
     assert Sandbox().client_wait_ms(SandboxState()) == 30_000
     runtime.configure({"mcp_servers": {"x": {"dedup_ttl_ms": 5, "effect_deadline_ms": 7}}})
     try:

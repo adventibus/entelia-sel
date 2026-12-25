@@ -10,7 +10,7 @@ import pytest
 from entelia import initialization
 from entelia.initialization import InitError
 from entelia.testing.system import Crash
-from entelia_auth import Auth, AuthState, Bound
+from entelia_auth import Auth, AuthState
 from entelia_mcp import Mcp, McpState
 from entelia_mcp.backend import Unresolvable
 from entelia_model import Model, ModelState, targets
@@ -229,13 +229,6 @@ def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypat
 # ---- Auth -------------------------------------------------------------------------------------------------
 
 
-@pytest.fixture
-def issued(monkeypatch, effect_ledger):
-    from entelia_auth import authz
-    monkeypatch.setattr(authz, "allow", lambda p, a, cfg=None: p == "alice")
-    monkeypatch.setattr(credentials, "issue", lambda resource, principal, cfg=None: f"cred-{principal}-{resource}")
-
-
 def auth(**kw) -> Bench:
     return Bench(Auth, lambda own: AuthState(admins=[own.a], **kw))
 
@@ -249,33 +242,7 @@ def acquire(resource: str) -> dict:
     return {"op": "acquireCredential", "resource": resource}
 
 
-def test_auth_binds_ends_only_through_admins_and_bound_ends(issued):
-    b = auth()
-    assert b.ask("b", (1, {"op": "session", "principal": "mallory"}), (2, {"op": "derive"}), (3, acquire("mcp"))) == \
-        {1: P.refused("not_allowed"), 2: P.refused("not_allowed"), 3: P.refused("unbound")}
-    mine = session(b)
-    assert b.state.bound == [Bound(mine.dual, "alice")]  # the caller has the other end
-    assert b.ask(mine, (1, acquire("mcp"))) == {1: P.ok({"cred": "cred-alice-mcp"})}
-    assert b.ask("a", (2, acquire("mcp"))) == {2: P.refused("unbound")}  # the admin end is not bound
-    bobs = session(b, "bob", 3)
-    assert b.ask(bobs, (1, acquire("mcp"))) == {1: P.refused("denied")}
-    b.give_back(mine)
-    assert b.state.bound == [Bound(bobs.dual, "bob")]  # a binding goes with its channel
-
-
-def test_a_derived_end_is_restricted_to_at_most_its_parents_resources(issued):
-    """B5 (agent.md §5.7): an end of the same principal, for those resources only."""
-    b = auth()
-    top = session(b)
-
-    def derive(end, key, resources):
-        return b.ask(end, (key, {"op": "derive", "resources": resources}))[key]
-    child = P.ep(P.ok_end(derive(top, 2, ["mcp", "web"])))
-    assert b.ask(child, (1, acquire("mcp")), (2, acquire("mail"))) == {1: P.ok({"cred": "cred-alice-mcp"}), 2: P.refused("denied")}
-    less = P.ep(P.ok_end(derive(child, 3, ["web", "mail"])))  # never widened
-    assert next(k for k in b.state.bound if k.end == less.dual).resources == ["web"]
-    assert derive(child, 4, "mcp") == P.refused("bad_request")
-    assert b.ask(top, (3, acquire("mail"))) == {3: P.ok({"cred": "cred-alice-mail"})}  # the parent's own is unchanged
+# Ends bound by the service, grants, consent, refresh, revoke and the end check: test_auth.py.
 
 
 def test_two_auth_executors_of_different_trust_domains_never_share_a_credential(tmp_path, effect_ledger):
@@ -297,7 +264,7 @@ def test_two_auth_executors_of_different_trust_domains_never_share_a_credential(
             b = auth(domain=name)
             return b.ask(session(b, principal), (1, acquire("mcp")))[1]
         assert get("lab", "bob")["ok"]["cred"].startswith("cred-")
-        assert get("corp", "bob") == P.refused("denied")  # corp's policy, not lab's
+        assert get("corp", "bob") == P.refused("not_allowed")  # corp's policy, not lab's
         corp, lab, shared = (get(d, "alice")["ok"]["cred"] for d in ("corp", "lab", "lab-shared"))
         assert credentials.resolve(corp, "mcp", at["corp"]) == "corp-secret"
         assert credentials.resolve(lab, "mcp", at["lab"]) == "lab-secret"
