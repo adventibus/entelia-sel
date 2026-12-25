@@ -70,7 +70,7 @@ class ScriptRunner(Service[RunnerState], StandardExecutor[RunnerState]):
                 case "save":
                     self.call(ctx, s.files, {"op": "write", "path": script, "text": t.job.req["script"]}, "save", name)
                 case "execute":
-                    self.call(ctx, s.sandbox, {"op": "run", "argv": ["sh", posixpath.basename(script)], "dir": s.folder}, "execute", name)
+                    self.call(ctx, s.sandbox, {"op": "run", "argv": ["sh", posixpath.basename(script)], "cwd": s.folder}, "execute", name)
                 case "collect":
                     self.call(ctx, s.files, {"op": "read", "path": posixpath.join(s.folder, t.job.req["output"])}, "collect", name)
             t.next = ""

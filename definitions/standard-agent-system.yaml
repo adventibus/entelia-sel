@@ -30,8 +30,9 @@ services:
     type: std.provider
     init:
       policies:
-        # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then)
-        std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}}, overrides: {}}
+        # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then);
+        # handover: its management end (sandbox.md §2), which the Session Provider binds it through
+        std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}, overrides: {}}
   mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session and the Agent pass it derived ends (scoped)
     type: std.mcp
     init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open}

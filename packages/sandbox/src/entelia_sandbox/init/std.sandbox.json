@@ -1,7 +1,167 @@
 {
  "params": {
+  "connection": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "driver": {
    "type": "string"
+  },
+  "handover": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "mode": {
+   "type": "string"
+  },
+  "policy": {
+   "additionalProperties": false,
+   "properties": {
+    "background_s": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "command_s": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "copy_bytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "cpu": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "disk_mb": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "idle_s": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "isolation": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "lifetime_s": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "memory_mb": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "network": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "output_bytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "parallel": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "processes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [],
+   "type": "object"
   },
   "spawn": {
    "anyOf": [
@@ -26,8 +186,22 @@
  },
  "public": {},
  "state": {
+  "abilities": {},
+  "connection": "copy",
   "driver": "bwrap",
-  "format": 4,
+  "effective": {},
+  "format": 5,
+  "handover": null,
+  "mode": "rw",
+  "runtime": {
+   "backend_id": null,
+   "generation": 0,
+   "id": null,
+   "last_lost": null,
+   "lost": 0,
+   "status": "unallocated"
+  },
+  "setup": "unchecked",
   "spawn": null,
   "ws": null
  },

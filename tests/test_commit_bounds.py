@@ -157,11 +157,12 @@ def test_an_mcp_tools_large_result_is_cut_and_one_outside_the_data_model_told(mo
     assert "ud800" in odd["truncated"]
 
 
-def test_a_sandboxs_file_lists_are_bounded_and_say_how_many_more():
+def test_a_sandboxs_file_lists_are_bounded_and_say_whether_they_are_whole():
     names = [f"d/{i}" for i in range(5000)]
-    assert listed(names) == [*names[:LISTED], f"({5000 - LISTED} more)"] and listed(names[:3]) == names[:3]
-    assert len("".join(listed(["n" * 4000] * 100))) < LISTED_BYTES + 100
-    assert bounds.representable(listed(["bad\udcff"]))
+    assert listed(names) == (names[:LISTED], False) and listed(names[:3]) == (names[:3], True)
+    cut, whole = listed(["n" * 4000] * 100)
+    assert len("".join(cut)) < LISTED_BYTES + 100 and not whole
+    assert bounds.representable(listed(["bad\udcff"])[0])
 
 
 def test_a_question_above_its_bound_is_refused_and_many_notices_fit():

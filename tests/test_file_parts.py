@@ -237,9 +237,9 @@ def test_what_is_staged_is_no_users_and_no_sandboxs(tmp_path, monkeypatch):
         for path in (parts.STAGE, staged, f"{parts.STAGE}/new"):
             for op in ("list", "stat", "read", "write", "delete", "write_part"):
                 assert ask({"op": op, "path": path, "text": "x"})["refused"].startswith("out_of_scope"), (op, path)
-        names = attachment.DirScope(d, root=True).files() if hasattr(attachment, "DirScope") else None
-        assert names is None or not any(".entelia" in n for n in names)
-        assert attachment.private(staged.lstrip("/"))
+        root = {"scope": {"prefix": "/", "mode": "rw"}, "excluded": []}   # whatever the issuer excludes
+        assert not any(".entelia" in n for n in attachment.local_files(d, attachment.Excluded(root)))
+        assert attachment.Excluded(root)(staged.lstrip("/"))
     finally:
         runtime.configure({})
 

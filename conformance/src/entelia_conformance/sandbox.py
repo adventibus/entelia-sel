@@ -6,8 +6,9 @@ T0–T3 are ``tools``'s), on every ``std.sandbox`` executor.
 - ``credential`` (H_K's committed side): what an invocation is attached with is the ok-answer to an
   ``attach`` the Sandbox asked for that very call through its Workspace end, and read there, in
   that commit or an earlier one of its own history;
-- ``attached``: a command's result only for a call whose intent has such a credential, and, when it
-  names a directory, within the credential's prefix."""
+- ``attached``: in an attached Sandbox (mode ``r`` or ``rw``), a command's result (``run``, ``start``, and a
+  ``poll`` that writes back) only for a call whose intent has such a credential, and, when it names a
+  working directory (``cwd``), within the attachment's prefix. A standalone Sandbox never attaches."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from .commits import Commit, Contract, end, ok, outcome
 from .tools import introduced
 from .workspace import inside
 
-COMMANDS = ("run", "start", "poll", "cancel")
+COMMANDS = ("run", "start")
 
 
 class SandboxContract(Contract):
@@ -56,15 +57,18 @@ class SandboxContract(Contract):
                 self.fail("credential", c, f"{e['req']['op']}({e['key']}) attached with {e['attached']}, "
                                            "not an attach answer read for it through the Workspace end")
         entries = {(end(e["via"]), e["key"]): e for e in c.final.get("record") or []}
+        mode = c.final.get("mode", "rw")
+        writes_back = mode == "rw" and c.final.get("connection", "copy") == "copy"
         for via, k, q, out in introduced(c):
-            if q["op"] not in COMMANDS or outcome(out) != "ok":
+            if mode == "standalone" or outcome(out) != "ok" or not (q["op"] in COMMANDS or q["op"] == "poll" and writes_back):
                 continue
             self.met["command result"] += 1
             got = entries[via, k].get("attached")
+            prefix = ((got or {}).get("attachment") or {}).get("scope", {}).get("prefix")
             if got is None:
                 self.fail("attached", c, f"{q['op']}({k}) done with no credential")
-            elif q.get("dir") and not inside(q["dir"], got.get("prefix")):
-                self.fail("attached", c, f"{q['op']}({k}) in {q['dir']!r}, outside {got.get('prefix')!r}")
+            elif q.get("cwd") and not inside(q["cwd"], prefix):
+                self.fail("attached", c, f"{q['op']}({k}) in {q['cwd']!r}, outside {prefix!r}")
 
     def binding(self, c: Commit, ws: str | None) -> None:
         assert c.final is not None  # ``step`` calls it only with a final state

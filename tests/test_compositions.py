@@ -90,7 +90,7 @@ def runner():
     b = Build(ScriptRunner, Workspace, Sandbox)
     (f, fw), (w, ww), (x, xw), (u, a) = (b.s.channel() for _ in range(4))
     b.put("files", Workspace, WorkspaceState(resource="r", scopes=[Scope(fw, "/users/a", "rw"), Scope(ww, "/users/a", "rw")]), [fw, ww])
-    b.put("box", Sandbox, SandboxState(driver="process", ws=w, runtime=Runtime("sbx-" + "a" * 20)), [w, xw])
+    b.put("box", Sandbox, SandboxState(driver="process", handover=xw, ws=w, runtime=Runtime("sbx-" + "a" * 20)), [w, xw])
     b.put("it", ScriptRunner, RunnerState(files=f, sandbox=x, folder="/users/a"), [f, x, a])
     return b.s, b.s.outside("user", [u]), u
 
