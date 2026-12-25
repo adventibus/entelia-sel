@@ -94,8 +94,8 @@ read and means nothing.
 
 **Control.** ``idle → running → done``, or ``running → failing → failed``; any of them ``→ ended``. A step goes ``waiting → sent → done |
 failed``, ``waiting → done`` (a delivery) or ``waiting → failed`` (blocked), never back; it is ``sent`` exactly
-while its call is outstanding (``check``). ``run`` enters ``running`` in the commit that reads it, so a second
-one finds it taken.
+while its call is outstanding (``check``). ``run`` is recorded (``run``) by the handler that reads it, so a second
+one finds it taken; the IDLE state function then enters ``running``, or refuses it ``ending`` if a ``Stop`` was read.
 """
 
 from __future__ import annotations
@@ -436,18 +436,15 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         before = next((a for a in s.record if (a.job.via, a.job.key) == (job.via, job.key)), None)
         return None if before is None else before.out if before.job == job else P.refused("conflict")
 
-    def stopping_now(self, ctx: HandlerContext[ConfiguratorState]) -> bool:
-        """Stopping, or asked to in this activation: a ``Stop`` unread on ``manage``, or ``manage``'s other end back."""
-        s = ctx.state
-        return s.stopping or s.manage is not None and (ctx.owns(s.manage.dual) or bool(ctx.view.messages(s.manage, P.Stop)))
-
     def start(self, ctx: HandlerContext[ConfiguratorState], job):
+        """Validates ``run`` and records it with its admin end; whether a ``Stop`` came in the same turn is known only
+        once every message is read, so the IDLE state function accepts it or refuses it ``ending``."""
         s, req = ctx.state, job.req
         if (out := self.recorded(s, job)) is not None:
             return self.answer_later(ctx, job, out)
         root = P.ep(req.get("ep"))
         lock = req.get("lock")
-        why = "ending" if self.stopping_now(ctx) else "already_run" if s.phase is not Phase.IDLE \
+        why = "ending" if s.stopping else "already_run" if s.phase is not Phase.IDLE or s.run is not None \
             else "bad_plan" if plan_error(req.get("plan")) or lock is not None and (not isinstance(lock, dict) or any(
                 bounds.size(e) > ENTRY_MOST for e in lock.values())) \
             else None if ctx.owns(root) else "no_admin_end"
@@ -457,7 +454,15 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
                 return
             return self.answer_later(ctx, job, P.refused(why))
         assert root is not None  # owned, or why is set
-        s.run, s.run_end, s.plan, s.ends = job, job.via, req["plan"], {"root": root}
+        s.run, s.run_end, s.ends = job, job.via, {"root": root}
+
+    def accept(self, ctx: TransitionContext[ConfiguratorState]):
+        """The recorded ``run`` taken: its plan, lock and namespace committed, and RUNNING entered."""
+        s = ctx.state
+        assert s.run is not None  # recorded by start
+        req = s.run.req
+        lock = req.get("lock")
+        s.plan = req["plan"]
         s.steps = {st["id"]: Step() for st in s.plan}
         s.lock = lock if isinstance(lock, dict) else {}
         s.namespace = s.namespace or (req["namespace"] if isinstance(req.get("namespace"), str) else "")
@@ -627,6 +632,16 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
 
     @state(Phase.IDLE)
     def idle(self, ctx: TransitionContext[ConfiguratorState]):
+        """A recorded ``run`` is accepted, unless the Configurator is stopping (A6: a ``Stop`` read in the same turn, or
+        ``manage``'s other end back): then it is refused ``ending`` with its admin end given back."""
+        s = ctx.state
+        if s.manage is not None and ctx.owns(s.manage.dual):
+            s.stopping = True
+        if s.run is not None and not s.stopping:
+            return self.accept(ctx)
+        if s.run is not None:
+            s.returning.append(Returning(s.run, s.ends["root"], "ending"))
+            s.run, s.run_end, s.ends = None, None, {}
         self.tend_all(ctx)
         self.end_if_done(ctx)
 
@@ -728,7 +743,7 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         """The run has ended: its answer, and every end held goes back with it (§8.2 (6)), resolvers included; with its
         caller gone, each goes back to its own service (C-G9)."""
         s = ctx.state
-        assert s.run is not None  # set by start, before RUNNING
+        assert s.run is not None  # recorded by start, before RUNNING
         held = {n: e for n, e in s.ends.items() if ctx.owns(e)}
         root = held.pop("root", None)
         resolvers = [r for r in s.resolvers if ctx.owns(r.ep)]
