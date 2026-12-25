@@ -107,6 +107,13 @@ class Gateway:
         # finding #10: bounded requests (body size, how many at once)
         self.max_body = int(cfg.get("max_body_bytes", 1 << 20))
         self.slots = threading.BoundedSemaphore(int(cfg.get("max_concurrent_requests", 64)))
+        # session.md §9 (C1): the bound on inputs reaching the Session Provider and each User Session is this
+        # gateway's. Per client, at most ``max_pending_inputs`` inputs not yet seen taken (no commit of their
+        # executor since they were submitted); the rest are refused here (429), never stored by an executor.
+        self.max_pending = int(cfg.get("max_pending_inputs", 16))
+        self.pending: dict[str, list[tuple[str, int]]] = {}    # principal → [(alias, its journal length then)]
+        self.journal: dict[str, int] = {}                       # alias → the journal length last read
+        self.aliases: dict[str, str] = {}                       # session → its alias, from the Provider's record
 
     # ---- identity ------------------------------------------------------------------------------
 
@@ -157,15 +164,50 @@ class Gateway:
         # every request was released): the token is not kept
         if r.status_code in (404, 410) and alias != "sessions":
             self.forget_alias(alias)
+            with self.lock:                 # its inputs were taken or never will be: none waits any more (C1)
+                for principal, mine in list(self.pending.items()):
+                    self.pending[principal] = [(a, n) for a, n in mine if a != alias]
         if r.status_code != 200:
             return None
         body = r.json()
+        with self.lock:
+            self.journal[alias] = max(self.journal.get(alias, 0), body["journal_length"])
         decoded = codec.decode_typed(Payload.from_json(body["data"]))
         why = lock.unreadable(*decoded) if decoded else None
         if why:
             raise OtherFormat(why)
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
                 decoded if decoded else None)
+
+    def admit(self, principal: str, alias: str) -> bool:
+        """C1: whether ``principal`` may submit another input now: fewer than ``max_pending_inputs`` of its inputs
+        are not yet seen taken (their executor has not committed since)."""
+        with self.lock:
+            mine = [(a, n) for a, n in self.pending.get(principal, []) if self.journal.get(a, 0) <= n]
+            self.pending[principal] = mine
+            return len(mine) < self.max_pending
+
+    def submitted(self, principal: str, alias: str) -> None:
+        with self.lock:
+            self.pending.setdefault(principal, []).append((alias, self.journal.get(alias, 0)))
+
+    def alias_of(self, sid: str) -> str | None:
+        """The session's alias (``session.<id>-<n>``, session.md §7), read from the Session Provider's record before
+        the session is used; once known it never changes. A record that has left the Provider's list is found by the
+        token file this gateway wrote for its alias."""
+        if not re.fullmatch(r"[a-z0-9]{8,32}", sid):
+            return None
+        if sid in self.aliases:
+            return self.aliases[sid]
+        got = self.data("sessions")
+        record = (got[1][1].get("sessions") or {}).get(sid) if got and got[1] and got[1][0] == "std.sessions" else None
+        alias = record.get("alias") if isinstance(record, dict) else None
+        if not isinstance(alias, str):
+            found = sorted(f.name for f in self.alias_dir.glob(f"session.{sid}-*") if re.fullmatch(rf"session\.{sid}-[0-9a-z]+", f.name))
+            alias = found[0] if len(found) == 1 else None
+        if alias is not None:
+            self.aliases[sid] = alias
+        return alias
 
     def allowed(self, principal: str, op: str) -> bool:
         """``Allow(principal, session:<op>)`` from the gateway's policy: the same backend and the same
@@ -183,8 +225,8 @@ class Gateway:
 
     def session_state(self, sid: str, principal: str) -> tuple[dict, SessionState] | None:
         """``U``'s state if the session is visible to the principal, else ``None``."""
-        alias = f"session.{sid}"
-        if not re.fullmatch(r"[a-z0-9]{8,32}", sid):
+        alias = self.alias_of(sid)
+        if alias is None:
             return None
         got = self.data(alias)  # an unbound alias answers 404: nothing
         if got is None or got[1] is None:
@@ -205,11 +247,47 @@ class Gateway:
     def create_session(self, principal: str) -> tuple[int, dict]:
         if not self.policy.allow(principal, "createSession"):  # the Provider refuses it regardless
             return 403, {"error": "forbidden"}
-        self.data("sessions")  # of a format this code reads, or nothing is submitted
+        got = self.data("sessions")  # of a format this code reads, or nothing is submitted
+        x = got[1][1] if got and got[1] and got[1][0] == "std.sessions" and isinstance(got[1][1], dict) else {}
+        if self.full(x):
+            return 429, {"error": "no_room", "held": x.get("held_count", 0), "open": x.get("open_count", 0)}
+        if not self.admit(principal, "sessions"):
+            return 429, {"error": "too_many_inputs"}
         sid = secrets.token_hex(8)
         assertion = self.identity.mint(principal, "sessions", session=sid)
         status = self.submit("sessions", {"op": "createSession", "session": sid, "assertion": assertion})
-        return (202, {"session": sid}) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+        if status in (200, 201, 202):
+            self.submitted(principal, "sessions")
+            return 202, {"session": sid}
+        return 502, {"error": "submit_failed"}
+
+    @staticmethod
+    def full(x: dict) -> bool:
+        """The Provider would refuse a new session now (§5, A7, C1): ``max_open`` sessions are being made or are
+        returning what they obtained, or held records and the places reserved for clean-up fill ``keep_held``."""
+        lim = {"max_open": 64, "keep_held": 16, **(x.get("limits") or {})}
+        owes = any(v.get("kind") == "provisioned" and v.get("end") is not None for v in x.get("services") or [] if isinstance(v, dict))
+        return x.get("open_count", 0) >= lim["max_open"] or owes and x.get("held_count", 0) + x.get("held_reserved", 0) >= lim["keep_held"]
+
+    def acknowledge(self, principal: str, sid: str) -> tuple[int, dict]:
+        """A7 (session.md §4.1): the operator takes over what a failed creation left unconfirmed (``held``). The
+        Provider checks the operator's right again, and takes it only for a ``held`` record with no end call out."""
+        if not self.policy.allow(principal, "sessions:acknowledge"):
+            return 403, {"error": "forbidden"}
+        got = self.data("sessions")
+        x = got[1][1] if got and got[1] and got[1][0] == "std.sessions" and isinstance(got[1][1], dict) else {}
+        record = (x.get("sessions") or {}).get(sid)
+        if not isinstance(record, dict) or not record.get("held"):
+            return 409, {"error": "not_held"}
+        if sid in (x.get("making") or {}):
+            return 409, {"error": "end_call_out"}
+        if not self.admit(principal, "sessions"):
+            return 429, {"error": "too_many_inputs"}
+        status = self.submit("sessions", {"op": "acknowledge", "session": sid, "assertion": self.identity.mint(principal, "sessions")})
+        if status in (200, 201, 202):
+            self.submitted(principal, "sessions")
+            return 202, {"session": sid}
+        return 502, {"error": "submit_failed"}
 
     def get_me(self, principal: str) -> tuple[int, dict]:
         """Who the credential names, and their folder in the Workspace (the standard definition's
@@ -232,6 +310,8 @@ class Gateway:
         for sid, v in sorted(x.get("sessions", {}).items()):
             if v.get("principal") != principal or v.get("status") in ("denied", "failed") or sid in gone:
                 continue
+            if isinstance(v.get("alias"), str):
+                self.aliases.setdefault(sid, v["alias"])
             if v["status"] != "created":  # still being made
                 out.append({"session": sid, "ready": False, "ended": False})
                 continue
@@ -243,11 +323,13 @@ class Gateway:
                 gone.add(sid)
             else:  # made, and not exposed yet
                 out.append({"session": sid, "ready": False, "ended": False})
-        return 200, {"sessions": out, **meta}
+        return 200, {"sessions": out, "held": x.get("held_count", 0), "open": x.get("open_count", 0), **meta}
 
     def ended(self, sid: str) -> bool:
         """The session's User executor existed and has ended (410); not "not exposed yet" (404)."""
-        alias = f"session.{sid}"
+        alias = self.alias_of(sid)
+        if alias is None:
+            return False
         r = self.http.get(f"/v1/external/{alias}/data", headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
         if r.status_code in (404, 410):
             self.forget_alias(alias)
@@ -257,13 +339,19 @@ class Gateway:
         got = self.session_state(sid, principal)
         if got is None:
             return 404, {"error": "unknown_session"}
-        ended = got[1].phase is not Phase.OPEN  # its end admitted: it takes no new work (kept to answer it)
-        return 200, {"ready": not ended, "ended": ended, **got[0]}
+        x = got[1]
+        ended = x.phase is not Phase.OPEN  # its end admitted: it takes no new work (kept to answer it)
+        # each conversation's record (A8: a stopped target's ending result is looked up here), to its principal
+        conversations = {n: {"status": c.status, **({"once": True} if c.once else {}), **({"stopping": True} if c.stopping else {}),
+                             **({"ended": x.leftovers[n]} if n in x.leftovers else {})}
+                         for n, c in sorted(x.conversations.items())} if principal == x.principal else {}
+        return 200, {"ready": not ended, "ended": ended, "alias": x.alias, "conversations": conversations, **got[0]}
 
     # ---- lanes and numbered requests (request-identity.md §4) -------------------------------------
 
-    def limits(self) -> dict[str, int]:
-        return L.limits(self.cfg)
+    def limits(self, x: SessionState) -> dict[str, int]:
+        """The session's committed limits (session.md §9), as its User Session reads them."""
+        return L.limits(x.limits, self.cfg)
 
     @staticmethod
     def lane_view(lane_id: str, ln: L.Lane, requests: dict) -> dict:
@@ -315,7 +403,7 @@ class Gateway:
             return 200, {**self.lane_view(lane_id, ln, x.requests), **meta}
         if at != x.next_seq:
             return 409, {"error": "stale", "next_seq": x.next_seq}
-        lim, mine = self.limits(), [ln for ln in x.lanes.values() if ln.owner == principal]
+        lim, mine = self.limits(x), [ln for ln in x.lanes.values() if ln.owner == principal]
         if kind == "work" and (sum(ln.open and ln.kind == "work" for ln in mine) >= lim["open_work_lanes"]
                                or sum(ln.kind == "work" for ln in x.lanes.values()) >= lim["work_lanes"]):
             return 429, {"error": "lanes"}
@@ -339,11 +427,18 @@ class Gateway:
         return self.send(principal, sid, {"op": "lane_close", "lane": lane_id}, meta, {"lane": lane_id})
 
     def send(self, principal: str, sid: str, value: dict, meta: dict, answer: dict) -> tuple[int, dict]:
-        alias = f"session.{sid}"
+        alias = self.alias_of(sid)
+        if alias is None:
+            return 404, {"error": "unknown_session"}
+        if not self.admit(principal, alias):
+            return 429, {"error": "too_many_inputs"}  # C1: refused here, never stored by U
         status = self.submit(alias, {**value, "assertion": self.identity.mint(principal, alias)}, meta["generation"])
         if status == 409:
             return 409, {"error": "generation_changed"}
-        return (202, answer) if status in (200, 201, 202) else (502, {"error": "submit_failed"})
+        if status in (200, 201, 202):
+            self.submitted(principal, alias)
+            return 202, answer
+        return 502, {"error": "submit_failed"}
 
     def release_lane(self, principal: str, meta: dict, x: SessionState, sid: str, body: dict) -> tuple[int, dict]:
         """R4: the lane's owner or the principal; settled entries under ``below`` only."""
@@ -412,7 +507,7 @@ class Gateway:
         read."""
         if value["op"] == "end" and x.phase is Phase.OPEN:
             return True
-        return L.room(x.requests, bounds.size(x.to_value()), value, self.cfg)
+        return L.room(x.requests, bounds.size(x.to_value()), value, x.limits, self.cfg)
 
     def get_request(self, principal: str, sid: str, lane_id: str, seq_text: str) -> tuple[int, dict]:
         """A request's status, named by its lane (a restore can hand the same numbers to another
@@ -452,7 +547,8 @@ class Gateway:
         # may observe it: allowed by U's policy when U took it, and by the question. ``pending`` is "not resolved as of U's last read";
         # ``resolved`` is always the service's committed resolution; ``withdrawn``: its asker is gone
         prompts = [{"prompt": prompt_id(p.iota), "kind": p.kind, "conversation": p.conversation,
-                    "question": p.question, **(p.about or {}), "status": p.status,
+                    "question": p.question, **(p.about or {}), **({"choices": p.choices} if p.choices is not None else {}),
+                    "status": p.status,
                     **({"answer": p.answer, "by": p.by} if p.status == "resolved" else {})}
                    for p in x.prompts if visible_prompt(p, principal)]
         return 200, {"prompts": prompts, **meta}
@@ -470,7 +566,8 @@ class Gateway:
             return 403, {"error": "forbidden"}
         open_ = {c for c, v in x.conversations.items() if v.status == "open"}
         unresolved = [{"call_id": e.call_id, "conversation": e.conversation, "tool": e.tool, "req": e.req,
-                       "resolvable": e.decision is None and (e.conversation in open_ or e.end is not None)} for e in x.effects]
+                       "resolvable": e.call_id is not None and e.decision is None and (e.conversation in open_ or e.end is not None)}
+                      for e in x.effects]
         return 200, {"unresolved": unresolved, "effects_abandoned": self.abandoned(sid), **meta}
 
     def abandoned(self, sid: str) -> list[dict] | None:
@@ -505,7 +602,8 @@ class Gateway:
     STREAM_SWEEP_S = 60.0  # how often idle sessions are looked for
 
     def session_exists(self, sid: str) -> bool:
-        got = self.data(f"session.{sid}") if re.fullmatch(r"[a-z0-9]{8,32}", sid) else None
+        alias = self.alias_of(sid)
+        got = self.data(alias) if alias is not None else None
         return got is not None and got[1] is not None and got[1][0] == "std.session" and got[1][1].get("session") == sid
 
     def stream_sweep(self) -> None:
@@ -611,6 +709,8 @@ class Gateway:
             return self.list_sessions(principal)
         if method == "GET" and len(rest) == 1:
             return self.get_session(principal, rest[0])
+        if method == "POST" and len(rest) == 2 and rest[1] == "acknowledge":
+            return self.acknowledge(principal, rest[0])
         if method == "POST" and len(rest) == 2 and rest[1] == "requests":
             return self.post_request(principal, rest[0], {**body, "op": body.get("op", "task")})
         if method == "GET" and len(rest) == 2 and rest[1] == "lanes":
