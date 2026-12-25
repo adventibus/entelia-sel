@@ -51,8 +51,7 @@ changes Formal or the Engine.
 
 ## 3. Operations
 
-Every request is `call {key, req}` with `req.op` as below; every answer is `reply {key, req, out}`. A Registry **never
-answers `uncertain`**: it makes no outside call, and every change takes effect in the commit that answers it. So
+Requests and answers are as README §1, with `req.op` as below. A Registry **never answers `uncertain`**: it makes no outside call, and every change takes effect in the commit that answers it. So
 `refused` always means that nothing changed. Requests that every service refuses: `unknown_op`, `too_large`
 [now, `keyed.py:158`, `keyed.py:160`].
 
@@ -63,9 +62,8 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
   answering commit [now, `registry.py:258-267`].
 - **Refusals:** `not_found` (no such name, or `name` not text); `unavailable` (the service has given its end back, or
   the caller's own end is gone).
-- **Repeat:** not recorded. `lookup` only lends a fresh end, so it serves a repeat again instead of returning the
-  recorded answer, as README §1 allows: a second `lookup` under the same key makes a second new end [now]. It changes no
-  table, so it is harmless apart from the extra end, which the caller should give back.
+- **Repeat:** not recorded (the lending exception of README §1): a second `lookup` under the same key makes a second
+  new end [now]. It changes no table, so it is harmless apart from the extra end, which the caller should give back.
 - **Effect class:** a read of the table; it lends a new end.
 
 ### 3.2 `resolve` (any end)
@@ -86,15 +84,14 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
   `cursor?: text` (README §7).
 - **Result [now]:** `ok {entries: [[name, desc | null], ...]}`, sorted by name: every entry whose description has every
   key of `filter` with an equal value [now, `registry.py:292-297`]. It shows the table as the answering commit leaves it.
-  **[new]:** `ok {entries, next?: text}`; `next` is present if and only if the list was cut, and is passed back as
-  `cursor`. The next page starts after the last name shown. **A cursor is valid until the table changes:** it carries
+  **[new]:** `ok {entries, next?: text}`, paged as README §7. The next page starts after the last name shown. **A cursor is valid until the table changes:** it carries
   the table's version, and a cursor from an older version is `refused(cursor_stale)`; the caller lists again from the
   start. So the pages of one listing are one committed table.
 - **Refusals:** `bad_request` (`filter` not a map; **[new]** a bad `limit` or `cursor`); **[new]** `cursor_stale`.
 - **Repeat:** harmless. Grants nothing: no endpoint is in a listing.
 - **Cut lists [now]:** a listing larger than a result is cut by the shared size rule into
-  `ok {truncated: text, bytes: int}` (`keyed.py:242`, `bounds.fit`), which a caller cannot continue. **[new]:** paging
-  replaces it (README §7).
+  `ok {truncated: text, bytes: int}` (`keyed.py:242`, `bounds.fit`), which a caller cannot continue. **[new]:** the
+  paging above replaces it.
 
 ### 3.4 `register` (admin end)
 
@@ -110,8 +107,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 
 - **Request:** `{op: "unregister", name: text}`. **Result:** `ok {}`. **Refusals:** `not_permitted`, `not_found`, `conflict`.
 - [now] the end stays with the Registry (`retired`) for its whole life (`registry.py:309-316`).
-- **[new] The end is given back** to the service (transferred over itself, so the service holds both ends and closes
-  the channel) once **nothing depends on it:** no other name holds that end, it is not an admin, migration or
+- **[new] The end is given back** to the service (README §6) once **nothing depends on it:** no other name holds that end, it is not an admin, migration or
   environment end, and no request in progress uses it (a `create` grant or a forward). Until then it waits in `retired`,
   and it goes at the first commit where those hold. Formal allows it: contract R lets a registry return any endpoint
   that is not designated by an entry (`spec/core.md`, "Retention, derived"). Unregistering is neither `Stop` nor
@@ -172,7 +168,7 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
   Registry's life]; recorded answers until released or until the caller's end closes [now, `registry.py:371-374`];
   a member until it leaves or its end is gone; offers and consents until the move ends. Nothing in progress is dropped.
   A Registry may live as long as the system; its normal ending is `Stop` through an admin end.
-- **Cut lists:** [now] cut without a way on (§3.3); [new] paged, `cursor_stale` once the table changed.
+- **Cut lists:** §3.3.
 
 ## 6. Failure and recovery as the caller sees it
 
@@ -192,13 +188,12 @@ answers `uncertain`**: it makes no outside call, and every change takes effect i
 
 ## 7. Endpoint rules
 
-- **Lending:** `lookup`, `resolve` and `grantAdmin` duplicate a channel and transfer the new end in the answering commit
-  [now]. A refused request transfers nothing.
+- **Lending** (README §6): by `lookup`, `resolve` and `grantAdmin` [now]. A refused request transfers nothing.
 - **What the Registry never does** (R-2): give back, close or transfer an end that is registered under a name.
 - **Giving back an unregistered end [new]:** as §3.5, only when nothing depends on it.
 - **Taking:** `register` takes the end transferred with the call; `create` takes the child's end.
 - **Giving back:** a caller gives a looked-up end back to the service, not to the Registry: it is a channel to the
-  service. A caller gives its own end to the Registry back by `transfer(e, e)` when done; the Registry then closes that
+  service. A caller gives its own end to the Registry back (README §6) when done; the Registry then closes that
   channel and forgets everything recorded for it [now, `keyed.py:268-285`].
 - **Ending words** (README §6): a Registry accepts only the `Stop` notice, from an admin end; it ends the executor. It
   takes no `stop` request, `close` or `dispose`; `unregister` removes a name and ends nothing.

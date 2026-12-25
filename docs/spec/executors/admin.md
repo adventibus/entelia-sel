@@ -133,8 +133,8 @@ outstanding or answered changes nothing [now, `admin.py:55-56`].
   answer waits until every sent step is answered [now, `configurator.py:381-383`, `configurator.py:405-409`]. A plan whose
   waiting steps can no longer start fails its first waiting step as `refused(blocked)` [now, `configurator.py:400-402`].
   **[new]** a step answered `uncertain` has the status `uncertain`, not `failed`, so the answer never turns an unknown
-  effect into a failure (README §2, rule 2). The run's answer then names each such step in README §5's one shape,
-  `unknown: [{call_id: str | null, what: {tool?, op?, request?}}]`, `resolvers: [{ep, calls}]`, `more?`, and
+  effect into a failure (README §2, rule 2). The run's answer then names each such step in README §5's one shape
+  (`unknown`, `resolvers`, `more?`), and
   **hands the resolvers back** in the same commit as `ep` and `left`: for a step whose answer gave a `call_id`, the
   Configurator asks that Tool for a `resolver` through the step's end before answering; a resolver a composite
   step's `ok {unknown, resolvers}` carried is passed on as it is. Having handed them back, it keeps no duty for them
@@ -225,7 +225,7 @@ Compile rules [now, `definitions.py:125-188`]:
 - **The lock is committed state.** A restore brings back the lock, the policy and any unfinished switch of its generation
   (`package-switch.md` C5).
 - **One switch per package at a time**, only at the `generation` the supervisor read [now, `configurator.py:261-264`].
-- **Admin keys are used once** [now, `admin.py:55`]. One order per commit [now, `admin.py:76-79`].
+- **Admin keys are used once** (§3.1) [now, `admin.py:55`]. One order per commit [now, `admin.py:76-79`].
 - **Lifetime and clean-up.** [now] neither executor bounds what it keeps: the Admin User's `results` and `ends` grow
   with every input (every supervisor command adds results under a fresh key,
   `tools/packages/src/entelia_packages/engine.py:145-160`); the Configurator's `changes` grows with every lifecycle
@@ -244,7 +244,7 @@ Compile rules [now, `definitions.py:125-188`]:
 | `refused(stale_generation)` | read `lock`, decide again with the new generation |
 | `refused(not_disabled)`, `not_acknowledged`, `no_evidence` | do the supervisor's step first (disable credentials, sync the Providers, read the Engine's list), then ask again |
 | `refused(in_plan)` | the system's own plan needs the package: withdraw or upgrade it, do not uninstall |
-| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key, unless the operation is `repeat_safe` and the call fenced (`tool.md` §6). A repeat's `ok` does not settle the first call: it closes as `superseded {by}` only when the repeat went through the same end, to the same resource and scope, its result shows the effect achieved, and that service's specification says superseding is safe for the operation (README §5); otherwise the first entry stays until decided from evidence |
+| a result recorded as `uncertain` at the Admin User | the service did not say what happened; settle it with that service (README §5) before repeating under a new key, unless the operation is `repeat_safe` and the call fenced (`tool.md` §6). A repeat's `ok` does not settle the first call: it closes as `superseded {by}` only under all the conditions of README §5; otherwise the first entry stays until decided from evidence |
 | no result yet | the call is outstanding; wait. A lost Worker never loses a result: the reply stays in the channel |
 
 ## 7. Endpoint rules

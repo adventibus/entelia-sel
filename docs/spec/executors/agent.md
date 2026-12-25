@@ -91,9 +91,8 @@ A binding is an end the Agent holds for one role. Only the Model is required.
 
 ## I.3 Operations
 
-Every request is `call {key, req}` and is answered once with `ok`, `refused` or `uncertain` (README §1, §2). The Agent
-itself never answers `uncertain` [new]: where an outside effect is unknown, it answers `ok` and names it (README §2 rule
-5, §5). A repeat of the same key and request gets the recorded answer.
+Requests, answers and repeats follow README §1 and §2. The Agent itself never answers `uncertain` [new]: where an
+outside effect is unknown, it answers `ok` and names it (README §2 rule 5, §5).
 
 Shared types:
 
@@ -106,7 +105,7 @@ TurnResult  = {text: str,
                reason?: str,                              # why, when status is not completed
                truncated?: {chars: int, kept: int},
                unknown?: [Unknown], resolvers?: [Resolver],
-               more?: bool}                               # present and true when the list was cut; the rest via `unresolved`
+               more?: bool}                               # the rest via `unresolved`
 ```
 
 `unknown`, `resolvers` and `more` are exactly README §5's shape. [now] the field is named `uncertain` and `more` is a
@@ -146,8 +145,8 @@ count (`effects.py:133-137`).
 
 ### `stop {}` (right `converse`)
 
-- **Meaning:** end the current turn. Nothing new starts. Calls already sent are waited for; commands they started are
-  cancelled through their own contract; unknown effects are reported.
+- **Meaning:** end the current turn; the Agent stays. Nothing new starts. Calls already sent are waited for;
+  commands they started are cancelled through their own contract; unknown effects are reported.
 - **Result:** `ok {stopped: bool}` at once; the stopped turn's own request is answered with `status: "stopped"`.
 - **Refused:** `not_permitted` only.
 
@@ -191,7 +190,7 @@ configure {
   "closing", summary: str (at most 2,048 characters, the last committed turn event), through: int (the transcript
   `next_seq`)}`. It is answered from committed state, never queued behind a turn. `sources` lists stale offers
   (I.5) with `status: "stale"`.
-- Lists are cut in README §7's one form: `next` is present if and only if something was cut; pass it as `cursor`.
+- Lists are cut and paged as README §7 says (`limit`, `cursor`, `next`).
 - **Refused:** `bad_request` (bad cursor), `not_permitted`. Effect class `read`.
 
 ### `offer_tool {offer}` (right `offer`) [new]
@@ -357,18 +356,16 @@ or `narrow {tools}` (a User Session through `tools.<name>`, `session.md` §3.4).
 
 ### Ending words (README §6)
 
-The Agent accepts `stop` (ends the current turn, keeps the Agent) and `close` (ends the Agent and hands over its duties:
-open calls are waited for, resolvers go with the last answer, every end goes back). It has no `dispose`: it owns no
-resource for a caller.
+The Agent accepts `stop` and `close` (both above) and the `Stop` notice. It has no `dispose`: it owns no resource for
+a caller.
 
-**The `Stop` notice [new; now no handler in `agent.py`].** From an end with `manage`, `Stop` asks the Agent to end
-(Formal: a request, never a forced kill). It is taken as a `close` with no requester: the turn stops, queued work is
-refused `closed`, calls already sent are still waited for, every end goes back. That `Stop` was read and that the
-Agent ended are two facts: it ends only when nothing it sent is open. What `close` would have answered goes in a
-`ended {unknown?, resolvers?, more?, leftovers}` notice to the end `Stop` came on, transferring the resolvers (the
-rest by `unresolved` on that end). `leftovers: [{what, out}]` names what was not cleaned up: an owned Sandbox whose
-`dispose` was not `ok`, a started command whose cancel was not `ok`, a helper that did not end. A `Stop` from an end
-without `manage` is a stray (counted); during `CLOSING` it changes nothing.
+**The `Stop` notice [new; now no handler in `agent.py`].** From an end with `manage`, `Stop` is taken as a `close`
+with no requester: the turn stops, queued work is refused `closed`, calls already sent are still waited for, every
+end goes back. It ends only when nothing it sent is open (README §6: read and ended are two facts). What `close`
+would have answered goes in an `ended {unknown?, resolvers?, more?, leftovers}` notice to the end `Stop` came on,
+transferring the resolvers (the rest by `unresolved` on that end). `leftovers: [{what, out}]` names what was not
+cleaned up: an owned Sandbox whose `dispose` was not `ok`, a started command whose cancel was not `ok`, a helper that
+did not end. A `Stop` from an end without `manage` is a stray (counted); during `CLOSING` it changes nothing.
 
 ### As a session target (`session-target/v1`) [new]
 
@@ -449,15 +446,15 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
   turn 32, inferences per turn 40, calls in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1;
   [new] offers 16, tools 128, sources 64. At a limit, the new request is refused; nothing held is forgotten.
 - **State is bounded** (`bounds.state`). The transcript leaves state when archived and summarized.
-- **Approvals bind to what they approve** [new], with Interaction's fields (`interaction.md` §3.5, README §6):
+- **Approvals bind to what they approve** [new]: README §6's rule, with Interaction's fields (`interaction.md` §3.5).
+  What the Agent puts in them:
   - `binding` (`"<role>#<binding rev>"`), `operation`, `revision` (the tool revision string of I.3, so a changed offer
-    or a changed Tool both ask again), `scope` (the authority of the binding's end, including its principal, as its
-    service states it, or `null`; for an entry with `credential`, also the credential's `{principal, resource,
-    scope}`, so a reference for another principal or scope is not covered);
-  - `input_digest`: `sha256:` + hex of the JCS form of the **whole request actually sent**, exactly as README §6
-    says: every field (`op`, the `fixed` fields, the input, the `expect_field`) after `paths` are mapped. The only
-    field left out is the credential reference, which is obtained after the approval and may be renewed; its
-    principal, resource and scope are bound through `scope`;
+    or a changed Tool both ask again), `scope` (the binding's end's authority as README §6 defines it, as its service states it, or `null`; for
+    an entry with `credential`, also the credential's `{principal, resource, scope}`, so a reference for another
+    principal or scope is not covered);
+  - `input_digest` (README §6) covers every field of the request (`op`, the `fixed` fields, the input, the
+    `expect_field`) after `paths` are mapped; the credential reference, obtained after the approval, is the one field
+    left out;
   - `expires {uses, until?}`: a number of calls (default 1) and, optionally, `"turn:<seq>"`. There is no expiry by time
     until a committed time input exists.
 
@@ -465,10 +462,9 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
   choice, `refused` and `uncertain` are no. Before a call is sent, the Agent re-checks every bound field against the
   request it is about to send; any difference means asking again.
 - **A cut input is never approved** [decision B2 of 27 December]. The Agent always sends Interaction the whole
-  request (`input`, never `cut`), and Interaction admits `approve` only from a person shown all of it
-  (`interaction.md` §3.5). A request too large for one question (`too_long`) cannot be approved by digest: it is
-  covered only by a plan step whose `range` contains it, or the call is `refused(not_approved: too_long)` as its
-  result.
+  request (`input`, never `cut`; `interaction.md` §3.5). A request too large for one question (`too_long`) cannot be
+  approved by digest: it is covered only by a plan step whose `range` contains it, or the call is
+  `refused(not_approved: too_long)` as its result.
 - **Plan approvals carry an explicit input range** [new]. A plan step (`kind: plan`) names `binding`, `operation`,
   `revision`, `scope` and `range` instead of `input_digest`. `range` names **every** field of the request to be sent
   (except `op`, the credential reference and the `expect_field`, which `revision` fixes) with one of `{is: value}`,
@@ -494,9 +490,8 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
     both hold: the Tool's `describe.effects.repeat_safe` names the operation, and the Tool's `check_effect` has
     reported the first call **fenced** (`fenced` not `null`, `tool.md` §3.2). Then it is sent under a new key; the
     first entry stays.
-  - An entry is closed only by evidence about that call (the Tool's `reconcile` or `check_effect`, or a person's
-    `resolve`), or by `superseded` under all of README §5's conditions. A passed deadline, a gone process or a later
-    success alone closes nothing.
+  - An entry is closed only as README §5 allows: by evidence about that call (the Tool's `reconcile` or
+    `check_effect`, or a person's `resolve`), or by `superseded` (below).
   - **`inspected`, as the Agent uses it** [decision A1 of 27 December]: the Agent never claims an inspection of its
     own. What the Model saw (a file that looks unchanged, a listing) is not evidence that decides a call's effect. A
     person's `resolve {disposition: not_happened, evidence}` is passed to the Tool's `check_effect`, which allows it
@@ -509,8 +504,7 @@ The Agent meets `session.md` §3.4 with no adapter. What a User Session sends ma
     `input_digest`); (3) the operation is in the Tool's `describe.effects.supersedable`; (4) the later call's result
     is `ok` and not a reported failure (`error: true`, a non-zero exit, a partial result). The Tool judges (4) by the
     operation's rule and may still answer `not_superseding`; then the entry stays. On `allowed`, the Agent records
-    it with `record_resolution` (`tool.md` §3.2). `superseded` says the effect is covered, not that the first call
-    did not happen.
+    it with `record_resolution` (`tool.md` §3.2).
   - At the bound (64 unsettled), new calls that may have an effect are refused `unresolved_effects`; nothing is
     forgotten.
 - **Lifetime and clean-up** [new]. What leaves state, and when; nothing in flight, pending or owed leaves:
@@ -661,7 +655,7 @@ Turn      = {job: Job, seq: int, calls: int, inferences: int, stopped: bool, end
 Work      = {cid: str, turn: int, tool: str, role: Role, binding_rev: int, tool_rev: int, req: dict,
              digest: str, input_digest: str, status: WorkStatus, approval: Approval | None, consents: int}
              # digest: the repeat guard of (role, operation, fixed, input) [now harness.py:482];
-             # input_digest: "sha256:" + hex of JCS(the whole request sent, without only the credential reference), bound by approvals
+             # input_digest: as in I.5 (README §6), bound by approvals
 WorkStatus = CHECKED | ASKING | APPROVED | CREDENTIAL | CONSENT | SENT
 Approval  = {binding: str, operation: str, revision: str, input_digest: str | None, range: Range | None,
              scope: object | str | null, expires: {uses: int, until?: str}, used: int}
@@ -864,9 +858,8 @@ parallel up to `parallel_calls`.
 4. `paths` fields resolved against `working_dir`; the Workspace still checks scope;
 5. `digest` of `(role, operation, fixed, canonical input)`, or of the `effect_group` [now `harness.py:482`]; a digest
    of an unsettled entry → `refused(uncertain_not_repeated)` [now `tools.py:105`], unless the operation is in the
-   Tool's `describe.effects.repeat_safe` and the entry is `fenced` [new] (I.5); `input_digest` of the whole request
-   to be sent (after `paths` are mapped, with the `expect_field` if the call needs approval), without only the
-   credential reference, for approvals;
+   Tool's `describe.effects.repeat_safe` and the entry is `fenced` [new] (I.5); for approvals, `input_digest` (I.5)
+   of the request to be sent, with the `expect_field` if the call needs approval;
 6. approval needed (the owner's `approval` names it) and no `Approval` matching `binding`, `operation`, `revision`,
    `scope`, and `input_digest` (or the request within `range`), with a use left and `until` current → `ASKING`.
 
@@ -976,8 +969,8 @@ holds is decided per binding by its `delegation`, not by a list in the Agent's c
 
 [now] every MCP service is passed as a plain duplicate (`harness.py:199`). `2534320` closed only the Sandbox route; an
 MCP server that itself offers file access or execution still reaches beyond the helper's `prefix`. Under this design an
-MCP binding is passed only through `narrow {tools}` (or `same` under I.7's conditions). A narrowed end limits which
-tools the helper may call, not what they reach; the Agent claims no more. Each route gets its own test (II.9).
+MCP binding is passed only through `narrow {tools}` (or `same` under I.7's conditions), with the limit I.7 states.
+Each route gets its own test (II.9).
 
 ## II.4 Ends held, lent and given back
 
@@ -1052,6 +1045,9 @@ unknown: [{call_id: c9, what: {tool: …}}]}`. The same digest is refused later;
 tools hidden and due, o3 stale with a `stale` notice queued, the approval removed, `files_read` emptied. The `read`
 answers: shown `late`. PREPARE reads E2's `describe.offer`. `tend`: E1 given back.
 
+**T9, feature off.** `configure {features: {listings: false}}`: commit hides those tools; an open `invoke` finishes and is
+recorded; the next request has no such tools.
+
 **T10, `Stop` with an open call.** `Stop` on the owner end during ACT, one `SENT` call. Commit: `closer = stop`, turn
 stopped. The call answers `uncertain {call_id: c4}`; the owned Sandbox's `dispose` answers `refused`. Commit: `ended
 {unknown: [c4], resolvers: [...], leftovers: [{what: "sandbox", out: {refused: …}}]}` to the owner end; ends given back;
@@ -1060,9 +1056,6 @@ stopped. The call answers `uncertain {call_id: c4}`; the owned Sandbox's `dispos
 **T11, steer racing the final answer.** `steer {text}` is accepted while an inference that did not show it is out.
 The inference answers with final text: not final (`steer_shown < 1`); PREPARE sends one more inference with the
 guidance; its final text answers the turn.
-
-**T9, feature off.** `configure {features: {listings: false}}`: commit hides those tools; an open `invoke` finishes and is
-recorded; the next request has no such tools.
 
 ## II.8 [now] versus [new]
 

@@ -52,7 +52,7 @@ states the executors' contract under it and refers there for status codes.
   {C}` (ends the conversation; the target hands over its duties and ends) and `end` (ends the session). It sends `close`
   to targets, the configured end call (for example `dispose`) to provisioned services, and the `Stop` notice to `R` and
   to its own children. **[new]** A target that answered `close` but has not given its ends back is sent `Stop` (§3.4,
-  "Ending").
+  "`Stop`").
 - Does not: interpret task text or `input`, choose models or tools, run anything outside, decide approvals (the
   Interaction service and the asker do), or keep a history (the target archives one; `U`'s records go on release).
 
@@ -302,19 +302,13 @@ each once, with the standard `reply`.
 
   Streamed text (the gateway's `stream`) is only a hint: it is never committed, may miss or repeat a delta, and is
   never a result (`user-api.md` §3 "Streamed output"). The committed answer and `progress` are what count.
-- **Unknown effects [new]** (README §5, option (a)): any `ok` answer may carry README §5's one shape:
-
-  ```
-  unknown:   [{call_id: str | null, what: {tool?: str, op?: str, request?: object}}]
-  resolvers: [{ep: <end>, calls: [call_id]}]      # the ends transferred in the commit of that answer
-  more:      bool                                 # present and true when the list was cut
-  ```
-
-  `U` lists each effect, keeps the resolvers, and asks `unresolved` until `more` is gone. An entry with `call_id:
-  null` cannot be settled and is listed as the operator's (`resolvable: false`). A target that ends with unsettled
-  effects must hand them over this way, or they become the operator's. **[now]** (format 6) `U` reads the older form
-  `uncertain: [{call_id, tool?, req?}]`, `resolvers: [{ep, calls}]` and a truthy `more` (`user.py:528-557`;
-  `agent.py`'s `more` is a count), and skips entries with no string `call_id` (`user.py:539`).
+- **Unknown effects [new]** (README §5, option (a)): any `ok` answer may carry README §5's `unknown`, `resolvers`
+  (their ends transferred in the commit of that answer) and `more`. `U` lists each effect, keeps the resolvers, and
+  asks `unresolved` until `more` is gone. An entry with `call_id: null` cannot be settled and is listed as the
+  operator's (`resolvable: false`). A target that ends with unsettled effects must hand them over this way, or they
+  become the operator's. **[now]** (format 6) `U` reads the older form `uncertain: [{call_id, tool?, req?}]`,
+  `resolvers: [{ep, calls}]` and a truthy `more` (`user.py:528-557`; `agent.py`'s `more` is a count), and skips
+  entries with no string `call_id` (`user.py:539`).
 - **Ending [now]:** after answering `task` (one-shot) or `close`, the target gives every end back (`transfer(e, e)`)
   and terminates. `stop` ends only the current turn. `U` closes the spawn channel when the target's end comes back
   (`user.py:663-671`).
@@ -374,10 +368,9 @@ each once, with the standard `reply`.
   - `SP`: an `asking` record stays until it is decided. A `denied` or `failed` record (with nothing left to give back)
     stays among the newest `keep_finished` (default 256). A `created` record stays among its principal's newest
     `keep_created` (default 64); an older one leaves `SP`'s list, and the session itself is unaffected (still at its
-    alias). A retired id never makes a second session: aliases come from the counter `n` and repeats are refused by
-    `retired_exp` (§3.1); `SP`'s state keeps two numbers for every record that has left, not the ids. [now] `SP`
-    keeps every record forever, up to half a commit's payload (`provider.py:149-152`; about 55,000 sessions), then
-    refuses every new session.
+    alias). A retired id never makes a second session (§3.1); of the records that have left, `SP`'s state keeps
+    only two numbers, `next_n` and `retired_exp`, not their ids. [now] `SP` keeps every record forever, up to half a
+    commit's payload (`provider.py:149-152`; about 55,000 sessions), then refuses every new session.
   - `U`: an entry until released [now]; a settled prompt while a response names it and among the last 64 [now]; an
     unsettled effect until settled [now]; [new] a `closed` conversation once no entry or effect names it; a `conflicts`
     mark with its entry; a revoked delegation at once; at most 32 delegations. `U` ends with the session.
@@ -412,8 +405,7 @@ each once, with the standard `reply`.
 - **Answers carry no ends to clients:** `U`'s results go to committed data only. Resolver ends from a target stay
   with `U` and are hidden from the client view.
 - **Closing [now]:** at the end `U` stops `R` (`Leave`, `Stop`), then its children (`Stop`), gives every end back and
-  terminates (`user.py:609-648`). Its alias stays bound in the Engine; no later session gets it, because `SP` never
-  makes the same alias twice (§3.1), not because the Engine would refuse it.
+  terminates (`user.py:609-648`). Its alias stays bound in the Engine; no later session gets it (§3.1).
 
 ## 8. Use with no Agent
 

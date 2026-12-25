@@ -74,8 +74,7 @@ does not allow the operation) [new]; `unresolved_effects` (64 unsettled effects 
 
 **Effect class: `nonrepeatable`, one class for the executor** [now, `sb/__init__.py:106`]. Every operation runs at
 most once. If the Sandbox's Worker is lost while one may have run, the answer is `uncertain`; nothing is run again by
-itself. Per-operation `repeat_safe` (§3.3, `describe.effects`) says only whether the caller may send again under a
-new key; it never settles the first call (§6).
+itself. Per-operation `repeat_safe` (§3.3, `describe.effects`) is as README §5.
 
 ### 3.2 Operations, one by one
 
@@ -192,15 +191,14 @@ effects, ops, offer}`
 
 **`check_effect`, `record_resolution`, `resolver`** [now, `std/tool.py`]: settling an `uncertain` command (README §5).
 `reconcile` and `unsettled` [new, [`tool.md`](tool.md)]: `check_effect` reports a fence (`fenced`) for a `cancel` of
-a run the backend proves ended, a `dispose` of a `DISPOSED` runtime and a `poll` whose write-back a later poll
-finished (only on a storage whose versions never recur); nothing is `happened` or `not_happened` from a later call's
-success. `describe`, `status`, `bind` and `narrow` are `effect_free` (closed with `no_effect`). A command's own
-outcome is never reconciled by the Sandbox.
+a run the backend proves ended, a `dispose` of a `DISPOSED` runtime, a `suspend` past a declared `effect_deadline_ms` (`deadline`) and a `poll` whose write-back a later poll
+finished (only where versions never recur, §3.3); nothing is `happened` or `not_happened` from a later call's success. `describe`,
+`status`, `bind` and `narrow` are `effect_free` (closed with `no_effect`). A command's own outcome is never reconciled
+by the Sandbox.
 
-**Superseding (README §5, decided 27 December).** A lost call closes as `superseded {by}` only when all hold: it is
-fenced; the later call came through the **same end** and names the same run (for `poll`, `cancel`) or the same
-runtime (`suspend`, `dispose`); the later answer shows the requested effect achieved; and this specification says
-superseding is safe for the operation. It says so only for: `poll`, when the later poll answers the run ended with its
+**Superseding (decided 27 December).** A lost call closes as `superseded {by}` only under all the conditions of
+README §5, where "the same resource" means the same run (for `poll`, `cancel`) or the same runtime (`suspend`,
+`dispose`). This specification states superseding safe only for: `poll`, when the later poll answers the run ended with its
 write-back finished (`changes.complete` true, or every file written or a recorded conflict); `cancel`, when the later
 answer is `ok` (`cancelled` true or false: either way the run no longer runs); `suspend`, when the later answer is
 `dormant`; `dispose`, when the later answer is `disposed: true`. **Never** for `run` or `start`: a later command is
@@ -375,8 +373,8 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 - **What the Sandbox's own Worker code keeps (trusted-Worker limits, not isolation):** in `copy`, the Worker reaches
   the storage with its own configuration ([`attachment.md`](attachment.md) §5), so the scope, the excluded paths and
   the conditional write-back are kept by trusted Sandbox Workers, not by the storage; the output cap; and on
-  `process`, the command time. These limits are allowed (decided 27 December, C4) and are always named as trusted-
-  Worker limits (`describe`: the attachment's `enforced: holder`), never reported in `isolation`. Runtime isolation
+  `process`, the command time. These limits are allowed (decided 27 December, C4) and named apart as README §7 asks
+  (`describe`: the attachment's `enforced: holder`), never reported in `isolation`. Runtime isolation
   limits what a **command** reaches; it does not limit what the Sandbox's Worker itself reaches.
 
 ### 5.8 Other guarantees and bounds
@@ -404,7 +402,7 @@ configuration in its initial data"). Fields, each `null` for "the backend's defa
 | `refused(unsupported_policy {name})` | the committed driver can never enforce that limit | the creator makes a Sandbox with another driver or policy |
 | `refused(runtime_unknown)` | the runtime's state cannot be told now | try later; the owner may `dispose` |
 | `uncertain {call_id}` after `run`/`start` | the command may have run, and may have changed files | do not run it again blindly: read the files it would change, or poll; then settle the `call_id` (README §5) |
-| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again through the same end under a new key. The later `ok` does not settle the first call: it closes as `superseded {by}` only under all the conditions of §3.2 (*Superseding*); otherwise it stays, listed by `unsettled`, until decided from evidence (README §5) |
+| `uncertain` after `poll`, `cancel`, `suspend`, `dispose` | not known whether it took effect | send it again through the same end under a new key. The later `ok` does not settle the first call (README §5): it closes as `superseded {by}` only as §3.2 *Superseding* says; otherwise it stays, listed by `unsettled`, until decided from evidence |
 | `poll → lost` | the background run's host restarted; effects unknown | inspect the files; start again if wanted |
 
 **Files after any `rw` command:** the caller marks files it read before as stale, unless `changes.complete` lists
@@ -413,8 +411,7 @@ every change; a background command keeps them stale until it has ended ([`attach
 ## 7. Endpoint rules
 
 - **Lending:** a management end makes execution ends by `narrow`; each is a new channel [new].
-- **Giving back:** a holder gives an end back by transferring it over itself; the Sandbox closes the channel. Started
-  runs of that end are cancelled when its last open call is answered [new]; their record stays until settled.
+- **Giving back** (README §6): the Sandbox closes the channel. Started runs of that end are cancelled when its last open call is answered [new]; their record stays until settled.
 - **The Workspace end** is held by the Sandbox alone; it is never passed on or shown [now].
 - **Ending:** the Sandbox ends by itself once no end is left but its spawn end and its Workspace end, the runtime is
   disposed or was never made, nothing is in flight and no effect is unsettled; it gives both ends back and terminates
@@ -530,7 +527,7 @@ LOST | UNCERTAIN | DISPOSING | DISPOSED`, `generation: int`, `backend_id: str | 
 | `DISPOSING` | `dispose` confirmed | `DISPOSED` |
 | `DISPOSING` | Worker lost | stays; `dispose` again under a new key |
 
-**Intents** (moved from Part I §3.1): each operation commits its intent with a ledger reservation, runs once, then
+**Intents** (README §4): each operation commits its intent with a ledger reservation, runs once, then
 commits its result [now, `std/tool.py:199-216`]. Local operations (`describe`, `status`, `bind`, `narrow`) also
 commit an intent first and are simply completed by a later activation [now, `std/tool.py:363-364`].
 

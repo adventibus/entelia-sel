@@ -52,9 +52,8 @@ It has two counterparts, each with its own contract:
 - **How an asker gets an end:** from its environment Registry (`ui`, description `kind: interaction`), or passed by
   a holder. A session's Interaction is made by the Session Provider with `parent = U` [now:
   `packages/session/src/entelia_session/provider.py:18,228`, one for the whole session]. [new] **By default an
-  Interaction serves one conversation** (decision E2 of 27 December): the presenter's side makes one per
-  conversation and stops it when the conversation has ended, so the questions withdrawn in that conversation end
-  with it (§5, "Lifetime"). A session's `U` does this (`session.md` §3.4, "Interaction per conversation").
+  Interaction serves one conversation** (decision E2 of 27 December; §5, "Lifetime"); a session's `U` makes one per
+  conversation (`session.md` §3.4, "Interaction per conversation").
 
 ## 3. Operations
 
@@ -157,8 +156,8 @@ An approval is the person's decision **bound to exactly what it approves**, neve
 | `operation` | `str` | the operation that will be called |
 | `revision` | `str` | the tool's revision when asked (README §6; `agent.md` `offer_tool`) |
 | `input` | any | the **whole** request that will be sent, without only its credential reference; never cut (decision B2 of 27 December). [now] `cut: true` marked an input cut for showing; [new] an approval with `cut` is `bad_request`. A request larger than one question (`too_long`) cannot be approved by digest; the asker covers it by a plan step or does not send it |
-| `input_digest` | `"sha256:" + 64 hex` | of the canonical JSON (JCS, `entelia_std.jcs`) of the **whole request actually sent**: after path mapping and fixed fields, not a model's raw input. The only field left out is a credential reference, whose principal, resource and scope are in `scope` (README §6) |
-| `scope` | `str \| object \| null` | the authority of the end the call goes through, **including its principal**, as its service states it (for example a Workspace `{prefix, mode}`, an MCP end's credential principal), or `null` if it states none (README §6). Never a lifetime |
+| `input_digest` | `"sha256:" + 64 hex` | README §6's digest of the **whole request actually sent** (JCS by `entelia_std.jcs`), the credential reference left out |
+| `scope` | `str \| object \| null` | README §6's `scope` (the end's authority, including its principal), as its service states it (for example a Workspace `{prefix, mode}`, an MCP end's credential principal), or `null` if it states none. Never a lifetime |
 | `expires` | `{uses: int ≥ 1, until?: str}` | how long the approval lasts, a separate field: how many calls it allows (default 1), and the asker's turn it lasts until (decision B2). No time expiry: transitions read no clock; it comes later with a committed time input |
 
 **What Interaction checks:** the shapes above; that `cut` is absent; and that `input_digest` is the digest of
@@ -215,8 +214,6 @@ The asker checks steps 0, 1, 3 and 4 above, and instead of step 2 that the reque
 - **No Worker is held while waiting.**
 - **Bounds:** a question and its fields ≤ `prompt()` bytes; at most 32 calls waiting; state within
   `bounds.state()`. [new] An answer larger than `prompt()` bytes is not admitted (`too_long`).
-- **What is kept:** a resolved call until its asker releases the key and its notices are written; ι until the
-  presenter drops the settled prompt.
 - **No lists,** so nothing is cut.
 - **No order between questions.** Answers come in any order, matched by end and key.
 - **Lifetime and clean-up:**
@@ -226,10 +223,10 @@ The asker checks steps 0, 1, 3 and 4 above, and instead of step 2 that the reque
   - a question **withdrawn after it was shown** stays recorded for the service's life: Formal's record retention never
     removes a pending intent, and nothing outside needs settling (SEL10, "A question nobody answers"). [new] **It
     therefore lives per conversation** (decision E2 of 27 December): by default an Interaction serves one
-    conversation and is stopped when that conversation has ended (§2), so its withdrawn questions end with it. An
-    Interaction shared by several conversations or kept for a long life is a deliberate choice of whoever makes it;
-    it then grows with withdrawn questions, bounded only by `bounds.state()`, past which new questions are not
-    taken;
+    conversation; the presenter's side makes one per conversation and stops it when that conversation has ended, so
+    its withdrawn questions end with it. An Interaction shared by several conversations or kept for a long life is a
+    deliberate choice of whoever makes it; it then grows with withdrawn questions, bounded only by `bounds.state()`,
+    past which new questions are not taken;
   - nothing pending or owed leaves by clean-up.
 - **Trust boundary:** who a responder is, who may see a question, and whether a person was shown an approval's whole
   input before approving, are the presenter's authentication, policy and display; Interaction checks only that the
@@ -268,7 +265,7 @@ A presenter is any executor that holds the parent end. It must:
 - [new] for `kind: approve`, show the person the whole `input` (folded for display if long, but all of it reachable)
   and write `approve` for that person only after it was shown whole; for `kind: plan`, show every step's `range`,
   each `{any: reason}` with its reason (§3.5);
-- [new] make one Interaction per conversation by default and stop it once the conversation has ended (§2, §5);
+- [new] make one Interaction per conversation by default and stop it once the conversation has ended (§5);
 - write **one `respond {iota, request, answer, principal}` at a time per prompt**, naming ι and a `request` of its
   own; write the next only after a `not_admitted` for the previous one;
 - treat `resolved` as the only resolution; never resolve a prompt itself;

@@ -42,10 +42,9 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
   works the same as one with many.
 - **The trust boundary.** An attachment **without** a scoped credential is a promise kept by the holder's own Worker
   code: that Worker's storage configuration reaches the whole resource, and only its code keeps to the scope, the mode
-  and the excluded paths (`H_K`). That is a **trusted-Worker limit**, **not** isolation enforced by the storage or by
-  any physical boundary, and it is always named so (`enforced: holder`). It is allowed, on a filesystem in production
-  too (decided 27 December, C4), as long as it is never presented as isolation. Two other limits are kept apart from
-  it:
+  and the excluded paths (`H_K`). That is a **trusted-Worker limit** (README §7), named `enforced: holder`, never
+  isolation. It is allowed, on a filesystem in production too (decided 27 December, C4). Two other limits are kept
+  apart from it:
   - a runtime the holder's backend isolates (`H_S`) limits what the holder's **commands** reach (with `direct`, the
     mount; read-only for `r`); it does not limit the holder's Worker, which in `copy` still reaches the whole
     resource;
@@ -98,7 +97,7 @@ Paths in references: `ws/` is `packages/workspace/src/entelia_workspace/`, `sb/`
 **The credential reference [new] (decided 27 December, C5).** The holder's Worker redeems `credential.ref` out of
 band, with its own Worker identity from its configuration, at the credential service the deployment names
 (Part II §5), and receives the real short-lived credential there. That credential lives only in the redeeming
-Worker's memory: never in a commit, the journal, a message, a request or the runtime's `env` by request. The
+Worker's memory (§1): also never in a request or the runtime's `env` by request. The
 reference names its resource, scope, mode and expiry, which are also in this answer; it is redeemable only by a
 Worker that hosts the holder, and only for that scope. A reference may be renewed by asking `attach` again; a
 reference for another principal or scope is another attachment.
@@ -216,8 +215,8 @@ paths, never remove these.
 
 **Lifetime and clean-up.** The issuer keeps nothing per attachment: the answer goes when its key is released. A
 holder's copy and manifest live with its runtime and go when the runtime is disposed. A credential and its reference
-end at `expires`; the holder asks again before each command, so none outlives the holder's use. Formal: an attachment
-already used is not withdrawn by a restore.
+end at `expires`; the holder asks again before each command, so none outlives the holder's use. An attachment
+already used is not withdrawn by a restore (§1).
 
 ## 6. Failure and recovery, as each side sees it
 

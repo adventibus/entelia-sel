@@ -48,11 +48,10 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 - **Trust boundary:** the tool list of an end is kept by this executor's own Worker code; the server sees only the
   credential and enforces only what that credential allows.
 - **How one is obtained:** from a Provider or the executor's creator, passed explicitly; an `open` one also from a
-  Registry `lookup`. The
-  tool list needs no Registry: `list` on the end is enough. **A `bound` one is never usable through a Registry**: a
-  `lookup` gives a plain duplicate, which carries nothing. Its holder passes ends it made by `derive` or `narrow`; in
-  a session it is a `scoped` service, and each target gets a `derive`d end ([`session.md`](session.md) §3.4). A
-  Registry entry may still carry its description.
+  Registry `lookup`. **A `bound` one is never usable through a Registry** (a `lookup` gives a plain duplicate, above):
+  its holder passes ends it made by `derive` or `narrow`; in a session it is a `scoped` service, and each target gets
+  a `derive`d end ([`session.md`](session.md) §3.4). A Registry entry may still carry its description. The tool list
+  needs no Registry: `list` on the end is enough.
 
 ## 3. Operations
 
@@ -98,7 +97,7 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
   - `cred` and the call's identity: a renewed reference for the **same principal, resource and scope** leaves the same
     call [now, `__init__.py:118-119`, where any `cred` does]. [new] The identity includes the principal and scope the
     reference stands for (read from the store before the intent, never the secret): the same key with a reference of
-    another principal or scope is `refused(conflict)`, and an approval given for one principal never covers another.
+    another principal or scope is `refused(conflict)`. For approvals, see §4.
 - **Result:** `ok {content: [Part], structured?: any, error: bool, omitted?: [{index: int, type: str, bytes?: int}]}`.
   - `Part` [new] is one of `{type: "text", text: str}`, `{type: "resource_link", uri: str, name?: str, mime_type?: str}`,
     `{type: "resource", uri: str, mime_type?: str, text: str}`.
@@ -176,9 +175,10 @@ reference; **[new]** is proposed. Formal and the Engine are not changed. Paths b
 Where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, `unsettled`, exactly as
 [`tool.md`](tool.md) §3.2. For `list`: `no_effect`. For `invoke`: `never_started`; `inspected` only while fenced, with
 evidence from the server's side that decides what the tool did (the executor cannot judge it; the caller's evidence is
-recorded); or `superseded {by}` only while fenced, where the definition states superseding is safe for this server,
-`by` went through the same end with the same `operation`, `input`, principal and scope, and `by`'s result is
-`ok {error: false}` with no `rpc_error`. Otherwise `may_still_complete`, and the caller may still close it `happened`.
+recorded); or `superseded {by}` under the conditions of [`tool.md`](tool.md) §3.2 (fenced, `by` through the same end),
+where the definition states superseding is safe for this server, `by` has the same `operation`, `input`, principal
+and scope, and `by`'s result is `ok {error: false}` with no `rpc_error`. Otherwise `may_still_complete`, and the caller
+may still close it `happened`.
 
 ## 4. Capabilities
 
@@ -187,7 +187,7 @@ recorded); or `superseded {by}` only while fenced, where the definition states s
   (`{operation, input}` after fixed fields, without `cred`), and `scope`: the principal and scope of `cred` and, for a
   narrowed end, its tool list. A renewed reference of the same principal and scope keeps the approval; another
   principal or scope does not. `expires` is the asker's. To have the executor check the digest at the call, send it as
-  `expect` (§3.2), with the limits stated there; an approved dynamic call carries it by default.
+  `expect` (§3.2: sent by default on an approved call, and not atomic).
 - **What differs by server:** its tools and their schemas, per principal; the class; `dedup_ttl_ms` and
   `effect_deadline_ms` if the operator states them [now, `__init__.py:104-108`]; the transport (stdio or HTTP), which
   callers never see.
@@ -225,7 +225,7 @@ recorded); or `superseded {by}` only while fenced, where the definition states s
 | `refused(bad_credential)` | ask Auth for a new reference, then send under a new key: nothing was sent |
 | `refused(unauthorized)` | the principal lacks access at the server; Auth may need the user's consent (`authorize {url}`) |
 | `refused(unavailable / store_unavailable)` | try later under a new key |
-| `uncertain {call_id}` of `list` | list again under a new key; close the first call `not_happened`, basis `no_effect` |
+| `uncertain {call_id}` of `list` | list again under a new key; close the first as §3.1 says (`no_effect`) |
 | `refused(invalid_params / unsupported / bad_request / tool_changed)` | fix the call; list again if the tool may have changed |
 | `uncertain {call_id}` of `invoke` | the tool may have run. Settle it ([`tool.md`](tool.md) §6) before sending it again |
 
@@ -357,15 +357,15 @@ another error code), or `Unknown` (sent, no usable answer). Any exception from t
 | 5 | `structured` only when no part has text (`__init__.py:154-155`) | always when present |
 | 6 | `list` takes no `cred`; uses the connection's secret (`__init__.py:131`) | `cred` |
 | 7 | `list` reads only the first page of `tools/list` (`__init__.py:131`, `params: {}`) | follows `nextCursor`; `{limit?, cursor?}`, cut with `next` |
-| 13 | an `uncertain` `list` can only be settled `happened` by statement | `list` `effect_free`: closed with basis `no_effect` |
 | 8 | no revision of a tool or a list | `digest` per tool, `fingerprint` per answer |
 | 9 | no `describe` | `describe` |
 | 10 | every end may call every tool | `ends: bound` by default, with `narrow`/`derive`, plain duplicates unbound; `ends: open` keeps today's behaviour when chosen explicitly |
+| 11 | `invoke` input not checked: a non-object `input` goes to the server | `refused(bad_request)` |
+| 12 | `backend.py:10-12` says the connection's secret is used when a call carries no credential; the code refuses `invoke` without one (`__init__.py:144-145`) | the code's behaviour, and the comment corrected |
+| 13 | an `uncertain` `list` can only be settled `happened` by statement | `list` `effect_free`: closed with basis `no_effect` |
 | 14 | `cred` is left out of the identity, whatever principal it stands for (`__init__.py:118-119`) | principal and scope in the identity |
 | 15 | no check of a tool's digest at the call | `expect` → `tool_changed`, sent by default on approved calls; no re-list with `tools_fixed` |
 | 16 | `effect_deadline_ms`, `dedup_ttl_ms` from the Worker's configuration (`__init__.py:104-108`) | in state at creation |
-| 11 | `invoke` input not checked: a non-object `input` goes to the server | `refused(bad_request)` |
-| 12 | `backend.py:10-12` says the connection's secret is used when a call carries no credential; the code refuses `invoke` without one (`__init__.py:144-145`) | the code's behaviour, and the comment corrected |
 
 ## 9. Tests that prove it
 

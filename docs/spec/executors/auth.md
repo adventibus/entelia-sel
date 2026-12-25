@@ -10,8 +10,6 @@ is proposed. Formal: `spec/sel.md` "Auth Service and credential mediation" (`b43
 
 # Part I: public contract
 
-Part I is all a caller needs. Nothing in Part II is needed to use Auth.
-
 ## 1. Purpose and boundary
 
 Auth is a **resource-authority executor.** It gives a caller a **credential reference** for one outside resource and
@@ -42,7 +40,7 @@ domain. It is a bearer name: whoever holds it can have the using service use the
 
 ## 2. Ends and authority
 
-Authority comes from the end a request arrives through, never from the request.
+Authority comes from the end (README §1):
 
 | End | What it carries | How it is obtained | A duplicate made by its holder carries |
 |---|---|---|---|
@@ -59,9 +57,9 @@ Authority comes from the end a request arrives through, never from the request.
 
 ## 3. Operations
 
-The request is `call {key, req}` with `req.op`. Answers are `ok`, `refused` or `uncertain` (README §2). Refusals any
-operation can get: `unknown_op`, `too_large`, `conflict`, `released`, `bad_request` [new, as a rule]. Through an end
-that lacks the operation: `not_permitted` (an end of the wrong kind) or `unbound` (a plain duplicate).
+Request and answers as README §1–2. Refusals any operation can get: `unknown_op`, `too_large`, `conflict`,
+`released`, `bad_request` [new, as a rule]. Through an end that lacks the operation: `not_permitted` (an end of the
+wrong kind) or `unbound` (a plain duplicate), as README §6 names them.
 
 The result of every operation that hands out a reference is
 `Credential = {cred: "cred-<24 hex>", resource: str, scope: str, expires_at: int}` [new: today `{cred}` only].
@@ -167,8 +165,7 @@ or by `Stop`.
 
 **What revocation means.** After `ok`, the reference resolves to nothing in every using service's Worker, so each new
 call with it is refused before sending (MCP `bad_credential`). It does **not** recall a call that resolved the secret
-before, and it does not revoke the outside grant (an OAuth token at the authorization server) unless the request
-says `outside: true` (above).
+before; the outside grant goes only with `outside: true` (above).
 
 ### 3.5a `grantAdmin` [new] (admin end, decision E1 of 27 December)
 
@@ -229,7 +226,7 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
 - **No secret leaves the store** except into the using service's Worker, at the call.
 - **One principal's reference never yields another principal's token; a reference never yields more than its scope.**
 - **An end's grants only shrink,** and only Auth makes ends; a refresh never widens.
-- **Answers in any order**, matched by end, key and request.
+- **Answers in any order** (README §1).
 - **Bounds:** state within `bounds.state()`; at most 32 calls wait; [new] at most 64 bound ends made through one end
   (`too_many_ends`), at most 8 admin ends, and one pending authorization per end, resource and scope.
 - **No lists,** so nothing is cut.
@@ -242,7 +239,7 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
   - a grant in the store leaves at expiry, removed by the store's sweep, and at once when revoked [new; today never
     removed, see "Gaps"]; the record that lets `reconcile` answer for a `call_id` stays until its ledger row is
     pruned ([`tool.md`](tool.md) §5);
-  - nothing in flight, pending or unsettled leaves by clean-up.
+  - nothing in flight, pending or unsettled leaves by clean-up (README §7).
 - **Lifetime of Auth itself** (decision E3): it may live for the system's lifetime. Its normal ending [new]: the
   `Stop` notice through an admin end. Auth then reads no new call, answers those already read, gives every end back
   and ends. References it issued stay valid until they expire; a creator that wants them gone revokes by principal
@@ -263,9 +260,9 @@ Because Auth's class is not `read`, it answers `check_effect`, `record_resolutio
 | `ok {authorize, pending}` | show `url` to the principal (Interaction `ask` of kind `authorize`), then `resolveAuthorization {pending}` under a new key; on `authorization_pending` ask again later. Give up after a bound of your own (the Agent: 2 rounds) |
 | `refused(not_allowed \| unknown_resource \| scope_unsupported \| scope_mismatch \| unbound \| not_permitted \| bad_request)` | final for this end and request |
 | `refused(store_unavailable \| authorization_unavailable)` | nothing was handed out. Retry later under a new key |
-| `uncertain {call_id}` | ask `reconcile {call_id}`: the store keeps every outside operation under the `call_id` that made it [new], so it answers `happened` (for an `acquireCredential` or `refreshCredential`: a grant exists; Auth revokes it, since nobody holds it; for a `revoke`: done, up to its recorded generation or token ids) or `not_happened` (nothing, and the store now refuses that `call_id`, so nothing can appear later); for a refresh whose outside step started and whose result was not written, `unknown`. A definite answer is recorded by Auth. Meanwhile the caller may ask again under a new key only for a `repeat_safe` operation (§3.6): `acquireCredential` and `resolveAuthorization` (a late first grant is harmless), a bound end's `revoke`; never a whole-principal revoke, nor a refresh where reuse is not tolerated |
+| `uncertain {call_id}` | ask `reconcile {call_id}`: the store keeps every outside operation under the `call_id` that made it [new], so it answers `happened` (for an `acquireCredential` or `refreshCredential`: a grant exists; Auth revokes it, since nobody holds it; for a `revoke`: done, up to its recorded generation or token ids) or `not_happened` (nothing, and the store now refuses that `call_id`, so nothing can appear later); for a refresh whose outside step started and whose result was not written, `unknown`. A definite answer is recorded by Auth. Meanwhile the caller may ask again under a new key only for an operation in `describe.effects.repeat_safe` (§3.6); never a whole-principal revoke, nor a refresh where reuse is not tolerated |
 
-The caller never closes an Auth call by "I asked again and got one": that says nothing about the first (README §5).
+A later success never closes an earlier Auth call (README §5).
 
 ### 6.1 When a reference has expired or been revoked
 
@@ -288,10 +285,9 @@ not done; the caller drops the reference but does not retry this call [now: `too
 
 ## 7. Endpoint rules
 
-- **Lending:** `session` and `derive` duplicate the caller's channel; the caller receives the new end in the commit of
-  the `ok`, named under `ep`.
-- **Giving back:** the holder transfers the end over itself; Auth closes the channel, and the binding and the end's
-  pending authorizations go with it. Give an end back only when no call through it is open.
+- **Lending** (README §6): `session` and `derive` lend the new end under `ep`, in the commit of the `ok`.
+- **Giving back** (README §6): when Auth closes the channel, the binding and the end's pending authorizations go with
+  it.
 - **Passing on:** a bound end carries the same principal and grants to whoever receives it. To give less, `derive`
   first and pass the narrower end.
 - **No end in any other answer,** except resolver ends ([`tool.md`](tool.md) §7).
@@ -319,8 +315,6 @@ No Registry, Provider or Agent is involved: an end and Auth's contract are enoug
 ---
 
 # Part II: internal design
-
-For whoever builds or replaces Auth. A caller never needs it.
 
 ## 1. State
 

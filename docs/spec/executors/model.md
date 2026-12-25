@@ -105,8 +105,8 @@ Plus the envelope refusals of [`tool.md`](tool.md) §3.1 (`unknown_op`, `too_lar
 may have acted (charged, or done what a non-pure backend does). Settled as [`tool.md`](tool.md) §3.2 says. A `read`
 Model never answers `uncertain`.
 
-**Repeat.** The same key and request: the recorded answer, nothing sent. A new key: a new inference, paid again, and
-the answer may differ.
+**Repeat.** The same key and request: the recorded answer, nothing sent (README §1). A new key: a new inference, paid
+again, and the answer may differ.
 
 **Effect class.** The executor's own, in its state: `read` unless its creator asked for a stricter one, and never
 weaker than its backend's driver promises; it only ever gets stricter [now, `__init__.py:54`, `__init__.py:78-89`].
@@ -144,9 +144,9 @@ request (a stored response, an assistant thread, an upload) is not `read`, and i
 
 Only where the class is not `read`: `check_effect`, `record_resolution`, `resolver`, and [new] `unsettled`, exactly as
 [`tool.md`](tool.md) §3.2. A `read` Model refuses them `unknown_call` [now, `std/src/entelia_std/tool.py:225-226`].
-`infer` is not `supersedable` unless the driver or operator states that superseding is safe for the backend; then `by`
-must be a call of the same end with the same request, answered `ok`. `inspected` needs a fence and evidence from the
-backend that decides what the request did.
+`infer` is not `supersedable` unless the driver or operator states that superseding is safe for the backend; then,
+besides the conditions of [`tool.md`](tool.md) §3.2 (fenced, `by` of the same end), `by` must have the same request
+and be answered `ok`. `inspected` needs a fence and evidence from the backend that decides what the request did.
 
 ## 4. Capabilities
 
@@ -168,7 +168,7 @@ class. The request and result forms are the same for every backend [now, `protoc
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger one is
   `refused(result_too_large: …)` for `read` and cut to `ok {truncated, bytes}` for other classes [now,
   `std/src/entelia_std/bounds.py:151-173`, `std/src/entelia_std/tool.py:222`].
-- **Order:** answers come in any order; several requests are served one after another by one executor.
+- **Order:** answers come in any order (README §1); several requests are served one after another by one executor.
 - **Streaming is a hint.** Text shown while it is generated is not committed and may differ from the answer; only the
   answer counts [now, `__init__.py:34-46`].
 - **Kept:** each answer until its key is released. What a request says is not kept in the effect ledger, only its
@@ -337,10 +337,10 @@ Only those of `ToolService`: calling ends and resolver ends. The Model calls no 
 | 7 | user content is `text` only; a part of another type is `bad_message` | `parts`, unsupported types refused by name |
 | 8 | a tool result has no error flag | `error?: bool` |
 | 9 | the anthropic driver asks the provider for a fallback model and does not say which model answered (`claude.py:96-97`) | fallback only with `fallback: true`; `model` in the result always |
-| 12 | limits and the retry wait would come from the Worker's configuration | `limits`, `retry_s` in state at creation (F1) |
-| 13 | no way to wait less than the retry bound for one request | optional `wait_s` ≤ `retry_s`, in the call's identity (F4) |
 | 10 | a `temperature` option on an anthropic target fails every call with `backend_error` (`claude.py:70-71`) | `unsupported: temperature`, and `describe.options` so a Provider policy can refuse it at creation |
 | 11 | `docs/spec/programs.md` §11 calls the Model "a read-only Tool" | a Tool of the executor's own class, `read` by default |
+| 12 | limits and the retry wait would come from the Worker's configuration | `limits`, `retry_s` in state at creation (F1) |
+| 13 | no way to wait less than the retry bound for one request | optional `wait_s` ≤ `retry_s`, in the call's identity (F4) |
 
 ## 9. Tests that prove it
 

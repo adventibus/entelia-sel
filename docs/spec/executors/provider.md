@@ -74,8 +74,7 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 
   **[new]:** `not_allowed` keeps its meaning for the type; a `def` problem becomes `bad_def: <field>` naming the field,
   so a caller knows what to change. Both mean nothing was made.
-- **Repeat:** the recorded answer, no second child and no second transfer [now, `provider.py:134-137`]; recorded by
-  `(end, key)` until released.
+- **Repeat** (README §1): the recorded answer, no second child and no second transfer [now, `provider.py:134-137`].
 - **Effect class:** logical, atomic. "There is no state where the child exists and the answer is lost."
 
 ### 3.2 `describe` (any end) [new]
@@ -83,8 +82,8 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
 - **Request:** `{op: "describe", limit?: int, cursor?: text}` (README §7).
 - **Result:** `ok {types: {type: {overrides: {field: schema}}}, withdrawn: [type], version: int, ops: {op: {revision:
   str}}, next?: text}`: what this Provider can make now and what a caller may set, in type order; `ops` gives each
-  operation's revision (README §6). `next` is present if and only if `types` was cut; pass it as `cursor` for the
-  next page, which starts after the last type shown. A cursor carries `version`; after a policy change it is
+  operation's revision (README §6). `types` is paged as README §7; the next page starts after the last type shown.
+  A cursor carries `version`; after a policy change it is
   `refused(cursor_stale)` and the caller starts again. A read; it grants nothing.
 - **Why:** a caller that holds only the Provider's end, with no Registry description, can learn what to ask. Model has
   `describe` for the same reason (master plan C.4.6).
@@ -169,8 +168,8 @@ commit. So `refused` always means that nothing was made and nothing changed. Req
   grants its template names [now, `provider.py:239-249`]. A refused `prov` transfers nothing.
 - **Template tokens** (never the caller's): `{"$ref": "self"}` the child's end toward this Provider,
   `{"$ref": "grant:<name>"}` a new end to a grant, `{"$ref": "handover"}` the dual of `g` [now, `provider.py:3-11`].
-- **Giving back:** the caller gives `g` back to the child (it is the child's channel) when done. A caller gives its own
-  end to the Provider back by `transfer(e, e)`; the Provider then closes that channel and forgets its records.
+- **Giving back** (README §6): the caller gives `g` back to the child (it is the child's channel) when done. A caller
+  that gives its own end to the Provider back has that channel closed and its records forgotten.
 - **Ending words** (README §6): a Provider accepts only the `Stop` notice, from its `parent` or [new] `admin` end;
   it ends the executor once nothing is passing, never what it made. It takes no `stop` request, `close` or `dispose`.
 - **On `Stop`:** every end goes back to the owner of its other end [now, `keyed.py:296-299`].
