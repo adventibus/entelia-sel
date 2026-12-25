@@ -2,7 +2,9 @@
 
 It keeps the Engine's set of enabled Worker credentials equal to what the Configurator's committed
 lock hosts (C1), drives version switches through their committed phases (C2), propagates the
-withdrawal policy to every managed provider (C3), uninstalls, reports unhostable executors and
+withdrawal policy to every managed provider (C3: a provider counts as acknowledged only when it answers
+``complete: true``, provider.md D3), relays every lock change of the types to Root's ``approve`` (registry.md
+§4.6a, D2), uninstalls, reports unhostable executors and
 purges artifacts only inside a verified quiesced boundary (C4), and reconciles after a restore or a
 disaster recovery with new credentials only (C5). It holds no state of its own that matters: every
 decision is read back from the Configurator and the Engine, so a crashed run is simply run again.
@@ -247,6 +249,7 @@ class Supervisor:
                     str(manifest["metadata"]["version"]), digest):
                 raise ToolError(f"{package}: switch {sw['id']} to {sw['to']['version']} is in progress")
             out = self.drive(package, sw["id"])
+            out["approved"] = self.approve()
             st = self.configurator()
             assert st is not None  # found above; a Configurator is never removed
             pol = st["policy"]
@@ -328,16 +331,21 @@ class Supervisor:
 
     def sync_policy(self) -> dict:
         """Every managed provider brought to the Configurator's policy, in version order, then its
-        acknowledgements committed: the withdrawal is complete only once all acknowledged."""
+        acknowledgements committed: the withdrawal is complete only once all acknowledged. A provider is
+        acknowledged only when it answers ``complete: true`` for the policy's version (provider.md §4.3, D3):
+        its whole tree applied it. One that answers ``complete: false`` is reported in ``incomplete`` with
+        what it did not apply; the operator ``retry``s or ``detach``es there, and syncs again."""
         st = self.configurator()
         assert st is not None  # its callers run on a system with its Configurator
         pol = st["policy"]
-        acked = []
+        acked, incomplete = [], {}
         for name, end in sorted(self.managed_providers().items()):
             out = self.call({"op": "policy"}, to=end)
             if "ok" not in out:
                 raise ToolError(f"provider {name}: policy: {out}")
             have = out["ok"]["version"]
+            # already there: complete when its whole tree has applied the version wholly (``policy``'s ``complete``)
+            done: dict = {"complete": out["ok"].get("complete", 0) >= pol["version"]} if have >= pol["version"] else {}
             for version, op, types in pol["log"]:
                 if version <= have:
                     continue
@@ -345,11 +353,32 @@ class Supervisor:
                 if "ok" not in got:
                     raise ToolError(f"provider {name}: {op} version {version}: {got}")
                 self.point(f"relayed:{name}:{version}")
-            acked.append(name)
+                done = got["ok"]
+            if done.get("complete") is True:
+                acked.append(name)
+            else:
+                incomplete[name] = done.get("not_applied", [])
+                self.log(f"provider {name}: version {pol['version']} not applied by all below: {incomplete[name]}")
         out = self.call({"op": "acknowledged", "version": pol["version"], "providers": acked})
         if "ok" not in out:
             raise ToolError(f"acknowledged: {out}")
-        return {"policy": pol["version"], "acknowledged": acked}
+        return {"policy": pol["version"], "acknowledged": acked, **({"incomplete": incomplete} if incomplete else {})}
+
+    # ---- Root's approved types (registry.md §4.6a, D2) ------------------------------------------
+
+    def approve(self) -> dict | None:
+        """Root's approved list brought to the lock: every type the lock hosts, as version ``generation``, through
+        Root's admin end (the run's ``ep``, ``run_key`` in the Admin User; admin.md §1.2). A repeat or a later relay
+        of an earlier generation changes nothing. ``None`` at generation 0: Root was created with the lock's."""
+        st = self.configurator()
+        assert st is not None  # its callers run on a system with its Configurator
+        if st["generation"] < 1:
+            return None
+        types = sorted({t for e in st["lock"].values() if isinstance(e, dict) for t in e.get("types") or ()})
+        out = self.call({"op": "approve", "types": types, "at": st["generation"]}, to=self.cfg.run_key)
+        if "ok" not in out:
+            raise ToolError(f"approve: {out}")
+        return {"types": types, "at": out["ok"]["at"]}
 
     # ---- uninstall and unhostable (C4) ---------------------------------------------------------
 
@@ -366,7 +395,7 @@ class Supervisor:
                 disabled = self.fence(package)
                 self.withdraw_handoff(package)
                 return {"uninstalled": package, "types": sorted(st["uninstalled"][package]["types"]),
-                        "disabled": disabled, "unhostable": self.unhostable()}
+                        "disabled": disabled, "approved": self.approve(), "unhostable": self.unhostable()}
             if entry is None:
                 raise ToolError(f"{package} is not in the system's lock")
             if not entry.get("withdrawn"):
@@ -390,7 +419,7 @@ class Supervisor:
                 raise ToolError(f"uninstall {package}: {out}")
             self.point("uninstall:committed")
             self.withdraw_handoff(package)
-            return {**out["ok"], "disabled": disabled, "unhostable": self.unhostable()}
+            return {**out["ok"], "disabled": disabled, "approved": self.approve(), "unhostable": self.unhostable()}
 
     def unhostable(self, without: str | None = None) -> list[dict]:
         """Executors of types no locked package hosts (uninstalled, or never installed here), with
@@ -499,6 +528,7 @@ class Supervisor:
             out["switches"] = [self.drive(n, e["switch"]["id"]) for n, e in sorted(lock.items()) if e.get("switch")]
             if self.admin is not None:
                 out["policy"] = self.sync_policy()
+                out["approved"] = self.approve()
         return out
 
     def restore_check(self, lock: dict) -> list[str]:
