@@ -193,6 +193,7 @@
   "format": 5,
   "handover": null,
   "mode": "rw",
+  "policy": {},
   "runtime": {
    "backend_id": null,
    "generation": 0,

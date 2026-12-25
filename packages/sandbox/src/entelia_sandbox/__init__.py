@@ -118,7 +118,7 @@ class Return(State):
 
 
 class SandboxState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "attaching", "ended", "ends", "returns", "commands", "binding", "policy")
+    omit_defaults = (*ToolState.omit_defaults, "attaching", "ended", "ends", "returns", "commands", "binding")
     format: int = 5
     mode: str = "rw"                # standalone | r | rw, fixed at creation
     connection: str | None = "copy"  # copy | direct; null iff standalone
