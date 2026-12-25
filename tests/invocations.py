@@ -14,9 +14,14 @@ from collections import Counter
 from pathlib import Path
 
 
-def call(run: dict) -> str:
-    """The logical call of a run: the end it came through and its key."""
-    end, key = run["tag"]
+def call(run: dict, by_id: dict | None = None) -> str:
+    """The logical call of a run: the end it came through and its key; from the ledger's row of its ``call_id`` when
+    the Sandbox logs no ``tag`` (the ledger names one logical call per ``call_id``)."""
+    if "tag" in run:
+        end, key = run["tag"]
+    else:
+        row = (by_id or {}).get(run["call_id"]) or {"identity": {"end": None, "key": run["call_id"]}}
+        end, key = row["identity"]["end"], row["identity"]["key"]
     return json.dumps([end, key], sort_keys=True)
 
 
@@ -25,7 +30,7 @@ def once(runs: list[dict], rows: list[dict]) -> list[str]:
     when nothing does."""
     wrong: list[str] = []
     by_id = {r["call_id"]: r for r in rows}
-    for what, n in Counter(call(r) for r in runs).items():
+    for what, n in Counter(call(r, by_id) for r in runs).items():
         if n > 1:
             wrong.append(f"the call {what} was invoked {n} times")
     for what, n in Counter(r["call_id"] for r in runs).items():
@@ -41,7 +46,7 @@ def once(runs: list[dict], rows: list[dict]) -> list[str]:
         if len(row["attempts"]) != 1:  # a row alone is no reservation: ``unsettled`` makes one for a call never started
             wrong.append(f"call_id {r['call_id']} was invoked with {len(row['attempts'])} attempts reserved")
         mine = json.dumps([row["identity"]["end"], row["identity"]["key"]], sort_keys=True)
-        if mine != call(r):
+        if "tag" in r and mine != call(r):
             wrong.append(f"call_id {r['call_id']} is the ledger's call {mine}, invoked as {call(r)}")
     for row in rows:  # not invoked: none, or one attempt whose outcome may be unknown
         if row["class"] == "nonrepeatable" and len(row["attempts"]) > 1:

@@ -48,16 +48,16 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
                 if c["+"]["owner"] == c["-"]["owner"]}
     before = kept()  # e.g. U's own spawn channel, given to it whole by the Session Provider
     c1 = opened(d, sid, "c1")
-    assert post(d, sid, "m1", op="message", conversation="c1", text="hello") == {"ok": {"text": "echo: hello (turn 1)"}}
+    assert post(d, sid, "m1", op="message", conversation="c1", text="hello") == {"ok": {"text": "echo: hello (turn 1)", "status": "completed"}}
     out = post(d, sid, "m2", op="message", conversation="c1", text=f"read {PLAN}")["ok"]["text"]
     assert out == (d.dir / "ws" / PLAN.lstrip("/")).read_text().splitlines()[0], out
-    assert post(d, sid, "m3", op="message", conversation="c1", text="again") == {"ok": {"text": "echo: again (turn 3)"}}
+    assert post(d, sid, "m3", op="message", conversation="c1", text="again") == {"ok": {"text": "echo: again (turn 3)", "status": "completed"}}
     assert agents(d) == 1  # one Agent, kept between turns
 
     # Refresh between turns (agent.md §5.3), relayed by U: rediscovery answers what it found
     out = post(d, sid, "r1", op="refresh", conversation="c1")
     assert set(out["ok"]) == {"services", "tools", "skills"} and "workspace__read" in out["ok"]["tools"], out
-    assert post(d, sid, "m3b", op="message", conversation="c1", text="still") == {"ok": {"text": "echo: still (turn 4)"}}
+    assert post(d, sid, "m3b", op="message", conversation="c1", text="still") == {"ok": {"text": "echo: still (turn 4)", "status": "completed"}}
 
     # Stop during a held inference: the turn ends at once; the late answer is dropped
     hold = d.dir / "model-hold"
@@ -67,7 +67,7 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     d.post(ALICE, sid, "m4", {"op": "message", "conversation": "c1", "text": "slow"})
     until(lambda: log.exists() and len(log.read_text().splitlines()) > seen, what="the inference held")
     assert post(d, sid, "s1", op="stop", conversation="c1") == {"ok": {"stopped": True}}
-    assert d.done(ALICE, sid, "m4")["result"] == {"ok": {"text": "stopped"}}
+    assert d.done(ALICE, sid, "m4")["result"]["ok"]["status"] == "stopped"
     hold.unlink()
     assert post(d, sid, "m5", op="message", conversation="c1", text="after")["ok"]["text"].startswith("echo: after")
 
@@ -117,10 +117,11 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     # the services of its allowed tools
     bound = [b for snap in d.history() for x in snap.of("std.auth").values() for b in x["bound"]]
     assert {b[1] for b in bound} == {"alice"}, bound
-    assert {json.dumps(b[2]) for b in bound if len(b) > 2} == {json.dumps(["mcp", "workspace"])}, bound
+    # the derived end: the resources of the allowed tools' credentials (agent.md II.5.12)
+    assert {json.dumps(sorted(b[2])) for b in bound if len(b) > 2 and b[2]} == {json.dumps(["mcp"])}, bound
     until(lambda: agents(d) == 0, 60, "both Agents ended")
-    # the child's own registry (agent.md §5.7) is gone too, and every channel it held closed
-    until(lambda: registries() == before, 60, "the child's registry ended")
+    # no registry is made for the child (agent.md II.5.12: its bindings come with its task), and every channel it held closed
+    until(lambda: registries() == before, 60, "no registry left")
     final = d.history()[-1]
     kept = [k for k, c in final.channels.items() if c["+"]["owner"] == c["-"]["owner"]
             and final.states.get(c["+"]["owner"], ("?",))[0] == "std.agent"]
@@ -139,9 +140,9 @@ def test_a_subagent_cannot_reach_past_its_workspace_through_the_sessions_sandbox
     assert not any(n.startswith(("sandbox__", "ui__")) for n in tools), tools
     assert ran == {"refused": "unknown_tool"}, ran
     until(lambda: agents(d) == 0, 60, "both Agents ended")
-    # over the whole history: every registry but the root's and the session's was made for the subagent
+    # over the whole history: no registry was made for the subagent (agent.md II.5.12: its bindings come with its task)
     tables = {frozenset(name for name, *_ in x["D"]) for snap in d.history() for x in snap.of("std.registry").values()}
-    assert {t for t in tables if t and not t & {"configurator", "agents"}} == {frozenset({"model", "mcp"})}
+    assert {t for t in tables if t and not t & {"configurator", "agents"}} == set(), tables
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
@@ -279,8 +280,12 @@ def test_a_persistent_container_runtime_over_s3(deployment):
 
 
 
-@pytest.mark.worker_config({"credential_ttl_s": 1})
-@pytest.mark.definition(lambda doc: None, {"model": "chat"})
+def short_credentials(doc: dict) -> None:
+    """Auth's references last 1 s (its ``credential_ttl_s``, fixed at creation: auth.md)."""
+    doc["services"]["auth"]["init"]["credential_ttl_s"] = 1
+
+
+@pytest.mark.definition(short_credentials, {"model": "chat"})
 def test_an_expired_credential_reference_is_replaced_and_the_call_sent_again(deployment):
     """C5 scoped credentials: a reference expires (here after 1 s). The conversation's Agent keeps
     its reference across turns; the expired one is refused bad_credential before anything runs, and
@@ -340,7 +345,7 @@ def test_a_runtime_lost_with_its_worker_is_recreated_and_recorded(deployment):
     say = lambda key, text: post(d, sid, key, op="message", conversation="c1", text=text)["ok"]["text"]  # noqa: E731
     assert say("m1", "sh echo kept > kept.txt; echo done") == "done"
     sandbox = lambda: next(x for _, t, x, *_ in d.states() if t == "std.sandbox" and x.get("runtime"))  # noqa: E731
-    until(lambda: sandbox()["runtime"].get("provisioned"), 30, "the runtime provisioned")
+    until(lambda: sandbox()["runtime"].get("backend_id"), 30, "the runtime provisioned")  # a runtime confirmed (sandbox.md §5.2)
     rid = sandbox()["runtime"]["id"]
     assert not sandbox()["runtime"].get("lost")
     d.kill_worker("tools-1")
@@ -390,10 +395,10 @@ def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deploym
     opened(d, sid, "c1")
     started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
     run = json.loads(started["ok"]["text"])["ok"]["run"]
-    pids = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
+    pids = list((d.dir / "sandboxes").rglob(f"runs/{run}/identity"))  # the run's process identity
     assert len(pids) == 1, pids
-    pid = int(pids[0].read_text())
-    runtime = pids[0].parents[2]  # <root>/<runtime id>/runs/<run>/pid
+    pid = json.loads(pids[0].read_text())["pid"]
+    runtime = pids[0].parents[2]  # <root>/<runtime id>/runs/<run>/identity
     until(lambda: _gone(pid) is False, what="the run is running")
     assert post(d, sid, "e1", op="end") == {"ok": {}}
     assert _gone(pid) and not runtime.exists()
@@ -411,8 +416,8 @@ def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     opened(d, sid, "c1")
     started = post(d, sid, "m1", op="message", conversation="c1", text="bg echo begun > begun.txt; sleep 60")
     run = json.loads(started["ok"]["text"])["ok"]["run"]
-    [pid_file] = list((d.dir / "sandboxes").rglob(f"runs/{run}/pid"))
-    pid, runtime = int(pid_file.read_text()), pid_file.parents[2]
+    [pid_file] = list((d.dir / "sandboxes").rglob(f"runs/{run}/identity"))
+    pid, runtime = json.loads(pid_file.read_text())["pid"], pid_file.parents[2]
     until(lambda: _gone(pid) is False, what="the run is running")
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
     until(lambda: _gone(pid), 30, "the run cancelled")
@@ -455,7 +460,7 @@ def test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothi
         time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
         d.start_worker(f"{pool}-2", pool)
         out = d.done(ALICE, sid, "m1")["result"]["ok"]
-        assert [u["tool"] for u in out.get("uncertain", [])] == ["sandbox"], out
+        assert [u["what"]["tool"] for u in out.get("unknown", [])] == ["sandbox__run"], out
     finally:
         hold.unlink()
         paused.send_signal(signal.SIGCONT)
@@ -540,7 +545,7 @@ def test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_n
         time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
         d.start_worker(f"{pool}-2", pool)
         out = d.done(ALICE, sid, "m1")["result"]["ok"]
-        assert [u["tool"] for u in out.get("uncertain", [])] == ["sandbox"], out
+        assert [u["what"]["tool"] for u in out.get("unknown", [])] == ["sandbox__run"], out
         hold.unlink()  # the partitioned Worker goes on: its lease is over
         time.sleep(3.0)
         net.heal()

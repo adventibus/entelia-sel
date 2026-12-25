@@ -30,7 +30,7 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
 
     def waiting(what: str) -> bool:
         """The Agent has a call outstanding for ``what`` (an inference, a tool call)."""
-        purpose = {"infer": "reasoning.infer", "tool": "tool.invoke"}[what]
+        purpose = {"infer": "infer", "tool": "invoke"}[what]  # the Agent's purposes (agent.md II.3)
         return any(c["purpose"] == purpose for _, t, x, _ in d.states() if t == "std.agent" for c in x.get("calls", {}).values())
 
     def sandbox_done() -> set[str]:
@@ -90,6 +90,6 @@ def test_agent_worker_recovers_at_each_harness_boundary(deployment):
     d.start_worker("agent-4", "agent")
     assert "lines: 3" in finished("t3")
     assert lines(sandbox_log) == runs + 1
-    assert all(json.loads(r)["tag"] for r in sandbox_log.read_text().splitlines())
+    assert all(json.loads(r)["call_id"] for r in sandbox_log.read_text().splitlines())
     made = invoked_once(d)  # no call of the three invoked twice
     assert len(made) == 3 and same_command(made) == 2  # one command, asked for by three calls: each ran
