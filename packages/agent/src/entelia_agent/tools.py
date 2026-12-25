@@ -133,6 +133,8 @@ class Tools(Service[AgentState]):
         if not isinstance(given.get("task"), str) or not isinstance(given.get("prefix"), str):
             return "bad_request"
         allow = given.get("tools")
+        if isinstance(allow, list) and (no := harness.not_for_subagents(s, allow)):
+            return f"not_for_subagents: {', '.join(no)}"[:bounds.SMALL // 4]
         s.children[name] = Child(given["task"], given["prefix"], given.get("write") is True,
                                  [n for n in allow if isinstance(n, str) and n != harness.DELEGATE] if isinstance(allow, list) else None)
         w.service, w.req, w.status = harness.DELEGATE, given, Status.DELEGATED

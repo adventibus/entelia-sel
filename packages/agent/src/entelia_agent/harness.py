@@ -197,13 +197,18 @@ def child_model(s: AgentState) -> tuple[str, str]:
 
 
 def child_services(s: AgentState, allow: list | None) -> list[str]:
-    """The services a subagent's own registry lists (agent.md §5.7): those of the tools ``allow``
-    names (every listed one without it), never the Workspace and Auth (the child gets narrowed and
-    derived ends of its own) nor the subagents' provider."""
+    """The services a subagent's own registry lists beside the model (agent.md §5.7): the MCP services of the tools
+    ``allow`` names, every one without it. No other: a new end carries all its service may do, and only the
+    Workspace and Auth make narrower ones. A Sandbox, under any name, works on its own Workspace scope, not on the
+    subagent's."""
     allowed = None if allow is None else {n.split("__")[0] for n in allow}
-    return sorted(n for n, d in s.services.items()
-                  if n not in ("workspace", "auth") and not (isinstance(d, dict) and d.get("kind") == "agents")
-                  and n != child_model(s)[0] and (allowed is None or n in allowed))
+    return [n for n in mcp_services(s) if n not in ("workspace", "auth", child_model(s)[0]) and (allowed is None or n in allowed)]
+
+
+def not_for_subagents(s: AgentState, allow: list) -> list[str]:
+    """The tools named for a subagent that are the Agent's and that no subagent is given."""
+    ours, passed = catalog(s), {"workspace", *child_services(s, None)}
+    return sorted({n for n in allow if isinstance(n, str) and "service" in ours.get(n, {}) and ours[n]["service"] not in passed})
 
 
 def agents_provider(s: AgentState) -> str | None:
@@ -257,7 +262,8 @@ def catalog(s: AgentState) -> dict[str, dict]:
         out[DELEGATE] = {"own": "delegate", "description": (
             "Give a self-contained task to a subagent. It works only inside `prefix` of your workspace "
             "(read-only unless `write`), with the tools named in `tools`, and answers with its result. "
-            "Omit `tools` to give it all of yours but this one; an empty list gives it no tool at all, "
+            "It can have your workspace and MCP tools, no others (it runs no commands and asks the user nothing). "
+            "Omit `tools` to give it all of those; an empty list gives it no tool at all, "
             "so it cannot read or run anything."),
             "input_schema": {"type": "object", "required": ["task", "prefix"], "properties": {
                 "task": {"type": "string"}, "prefix": {"type": "string"}, "write": {"type": "boolean"},

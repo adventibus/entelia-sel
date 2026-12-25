@@ -1215,6 +1215,44 @@ def test_at_the_limit_the_model_makes_room_by_cancelling_its_own_runs():
     assert sorted(cancels(sim)) == sorted(["run-1", "run-2"] + [f"run-{k}" for k in range(3, STARTED_LIMIT + 2)])
 
 
+SERVICES = {"model": {"kind": "model"}, "workspace": {"kind": "workspace"}, "auth": {"kind": "auth"}, "ui": {"kind": "interaction"},
+            "agents": {"kind": "agents"}, "mcp": {"kind": "mcp", "interface": "mcp"}, "sandbox": {"kind": "sandbox"},
+            "shell": {"kind": "sandbox"}, "build": {"kind": "acme-build"}, "files2": {"kind": "workspace"}, "plain": None}
+
+
+@pytest.mark.parametrize("allow", [None, sorted(f"{n}__run" for n in SERVICES)])
+def test_a_subagent_is_given_only_services_that_cannot_reach_past_its_workspace(allow):
+    """agent.md §5.7: the model and MCP services, whatever the parent's Model names. A Sandbox reaches its own
+    Workspace scope, wider than the subagent's, under any name; a service that says nothing of itself may too."""
+    assert harness.child_services(AgentState(services=SERVICES), allow) == ["mcp"]
+
+
+def test_no_new_end_to_the_sandbox_is_made_for_a_subagent():
+    """The end is not made at all, so neither its registry nor anything it is sent can lead to one."""
+    narrowed, derived = fresh(), fresh()
+    sim, _ = delegating(lambda r: P.ok({"ep": P.ref(narrowed)}), lambda r: P.ok({"ep": P.ref(derived)}))
+    for e, name in ((narrowed, "narrowed"), (derived, "derived")):
+        sim.names[e], sim.incoming[e] = name, Counter()
+    sim.user(1, {"op": "message", "text": "delegate"})
+    sim.settle()
+    tables = [codec.decode_typed(st.init)[1]["table"] for c in sim.commits for st in c.steps if type(st).__name__ == "Spawn"]
+    assert [sorted(t) for t in tables] == [["mcp", "model"]]
+    assert not any(n == "registry" and r.get("name") == "sandbox" for n, r in sim.sent)     # nor asked for
+    assert "sandbox" not in sim.names.values()
+
+
+def test_a_tool_a_subagent_cannot_have_is_refused_before_one_is_made():
+    """The parent's Model is told, instead of a subagent that starts without the tool it was meant to use."""
+    sim = make(calling(("agent__delegate", {"task": "t", "prefix": "/u/sub", "tools": ["mcp__word_stats", "sandbox__run"]})))
+    sim.s.services = {**sim.s.services, "agents": {"kind": "agents"}}
+    sim.settle()
+    sim.s.services = {**sim.s.services, "agents": {"kind": "agents"}}
+    sim.user(1, {"op": "message", "text": "go"})
+    sim.settle()
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.refused("not_for_subagents: sandbox__run")]
+    assert sim.s.children == {}
+
+
 def test_a_subagent_is_of_the_type_the_agents_description_names():
     """The operator names the subagents' type in the ``agents`` description; ``std.agent`` without one. The provider's
     policy still decides whether it makes one."""

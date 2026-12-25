@@ -127,6 +127,23 @@ def test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end(deploym
     assert kept == [], kept
 
 
+@pytest.mark.definition(lambda doc: None, {"model": "delegating_widely"})
+def test_a_subagent_cannot_reach_past_its_workspace_through_the_sessions_sandbox(deployment):
+    """agent.md §5.7: the session's Sandbox works on the principal's whole scope, read and write. A subagent given a
+    read-only folder and no list of tools has no Sandbox: not among its tools, and in no registry made for it."""
+    d = deployment
+    sid = d.session(ALICE)
+    out = post(d, sid, "t1", text=f"delegate {PLAN}")["ok"]["text"]
+    assert pathlib.Path(d.storage["storage"]["users"], PLAN[1:]).read_text().startswith("Plan: ship"), f"changed by the subagent: {out}"
+    tools, ran = json.loads(out)
+    assert not any(n.startswith(("sandbox__", "ui__")) for n in tools), tools
+    assert ran == {"refused": "unknown_tool"}, ran
+    until(lambda: agents(d) == 0, 60, "both Agents ended")
+    # over the whole history: every registry but the root's and the session's was made for the subagent
+    tables = {frozenset(name for name, *_ in x["D"]) for snap in d.history() for x in snap.of("std.registry").values()}
+    assert {t for t in tables if t and not t & {"configurator", "agents"}} == {frozenset({"model", "mcp"})}
+
+
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_a_client_releases_what_it_has_read_and_a_restore_across_the_release_stays_consistent(deployment):
     """I0′ through the User API (proposals/ingress-record-release.md §4): requests carry ``seq``;

@@ -327,8 +327,9 @@ its effects are unknown. It may not end with one untold, and whoever is told mus
 
 ### 5.7 Delegation (B5)
 
-- **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's tool names,
-  `prefix` inside the parent's workspace scope).
+- **Tool `agent__delegate {task, tools, prefix}`** (`tools` a subset of the parent's workspace and
+  MCP tools, `prefix` inside the parent's workspace scope). Naming any other tool of the parent's is
+  refused `not_for_subagents: <names>`, before a child is made.
 - **Steps** (purposes `dlg.*`): provision the subagent type (the `agents` description's `type`, which the
   operator writes, `std.agent` by default; the provider's policy still decides) from the provider whose description is
   `kind: agents` with `{model_source, limits: {…, depth: depth − 1}, once: true}`; `narrow` the
@@ -360,10 +361,25 @@ its effects are unknown. It may not end with one untold, and whoever is told mus
   | Agent program (trusted) | it invokes only catalog tools | yes, as the program is trusted |
   | Capability: Workspace | the narrowed end; the Workspace refuses outside `prefix` (SEL11) | **yes, enforced by the service** |
   | Capability: Auth | a derived end bound to the same principal, with `resources` = the services of the tools `allow` names (2026-12-14); Auth refuses `denied` outside them, and a derivation never widens its deriving end's resources | **yes, enforced by the service** (when `allow` is given) |
-  | Capability: Registry | the child's own registry `R_c` (2026-12-14; before: an end to the session's `R`) | **yes**: its table is only the model and the services `allow` names |
+  | Capability: Registry | the child's own registry `R_c` (2026-12-14; before: an end to the session's `R`) | **yes**: its table is only the model and the MCP services `allow` names |
+  | Capability: every other service (Sandbox, Interaction, an operator's own) | no end to it is made for the child (2026-12-25) | **yes**: there is no end to use |
+
+  **Why no other service (2026-12-25).** A new end to a service carries all that service may do. The
+  session's Sandbox is bound to the principal's whole scope, `rw`, so a child with an end to it could
+  read and change files outside its `prefix` and mode by running a command. The rule names what may
+  pass, not what may not: a Sandbox registered under another name, or a service that holds one
+  itself, is not passed either. What an MCP server can reach is the operator's grant and the
+  credential's, for the child as for the parent; the child's `prefix` does not limit it.
+
+  **Every way an end could reach a child:** the hand-over (`env`: `R_c` only); the task (`tools`: the
+  narrowed Workspace end and the derived Auth end only); `lookup` in `R_c` (its table); `resolve`
+  (`R_c` has no registry above it: `not_found`); an answer of a service it holds (none of the model,
+  MCP, Workspace and Auth answers gives an end to another service; where the model is provisioned, its
+  provider makes only what the operator's policies on that provider allow); a child of its own (made from
+  `R_c`'s services by this same rule).
 
   The registry level is narrowed by the child's own registry (below): it lists and resolves only
-  the model and the allowed services. SEL8 D1 rules out a partial view of `R`, so the narrowing
+  the model and the allowed MCP services. SEL8 D1 rules out a partial view of `R`, so the narrowing
   is a separate registry, not a filter on `R`.
 - **The child's own registry (approved 2026-12-14; built and verified, program and deployment).**
   - **Made by the parent.** The parent spawns `R_c`, a `std.registry`, in the start commit, the

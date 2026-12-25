@@ -53,6 +53,8 @@ providers and the sessions.
   Tool's state, which all callers share.
 - **Subagents** are of the type the `agents` description names (`std.agent` by default); the type must take the
   child protocol ([`spec/agent.md`](spec/agent.md) §5.7).
+  A subagent is given the model, a narrowed Workspace, a derived Auth end and MCP services. It is given no Sandbox and
+  no service of your own: an end to one may reach further than the subagent's Workspace.
 
 ## A session target of your own
 
