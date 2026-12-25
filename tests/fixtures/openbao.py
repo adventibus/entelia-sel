@@ -1,6 +1,7 @@
 """A real OpenBao server as the credential store (production.md C5). Set ``ENTELIA_BAO_BIN`` to
 its binary (``go build -o bao .`` in an OpenBao checkout). A dev server (in memory, KV v2 at
-``secret``) with an AppRole whose policy covers only ``secret/*/entelia/...``; its tokens live
+``secret``) with an AppRole whose policy covers only ``secret/*/entelia/...`` (secrets, grants, and the kept
+entries of the OAuth flows, ``oauth-*``, and of Auth, ``auth-*``); its tokens live
 ``token_ttl`` seconds, so a Worker logs in again during a test."""
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ path "secret/data/entelia/grants/*"      { capabilities = ["create", "read"] }
 path "secret/metadata/entelia/grants/*"  { capabilities = ["delete"] }
 path "secret/data/entelia/oauth-*"         { capabilities = ["create", "update", "read"] }
 path "secret/metadata/entelia/oauth-*"     { capabilities = ["delete"] }
+path "secret/data/entelia/auth-*"          { capabilities = ["create", "update", "read"] }
 """
 
 
