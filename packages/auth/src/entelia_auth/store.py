@@ -123,15 +123,16 @@ class AuthStore:
         self._put(META, "generation", {"last": gen})
         return gen
 
-    def _grant(self, iota: str) -> dict | None:
+    def _grant(self, iota: str, resource: str) -> dict | None:
+        """The grant ``iota`` stands for at ``resource`` in this issuer (``credentials.Vault.grant``), or ``None``."""
         try:
-            return self.vault._read(iota)
+            return self.vault.grant(iota, resource)
         except OSError as e:
             raise credentials.StoreUnavailable(f"grant: {type(e).__name__}") from None
 
     def _delete_grant(self, iota: str) -> None:
         try:
-            self.vault._delete(iota)
+            self.vault.revoke(iota)
         except OSError as e:
             raise credentials.StoreUnavailable(f"grant: {type(e).__name__}") from None
 
@@ -154,7 +155,7 @@ class AuthStore:
         entry = next((g for g in self._index(principal) if g["cred"] == iota), None)
         if entry is None:
             return None
-        revoked = entry.get("revoked", False) or self._grant(iota) is None
+        revoked = entry.get("revoked", False) or self._grant(iota, entry["resource"]) is None
         return {"resource": entry["resource"], "scope": entry["scope"], "revoked": revoked}
 
     def issue(self, call_id: str, resource: str, principal: str, scope: str, ttl_s: int, consent: bool = True) -> dict:
@@ -201,7 +202,7 @@ class AuthStore:
             raise Unknown("an outside refresh began and its result was not written")
         if rec["state"] == "issuing":
             try:
-                if self._grant(rec["cred"]) is None:
+                if self._grant(rec["cred"], rec["resource"]) is None:
                     self.vault._create(rec["cred"], {"issuer": self.issuer, "resource": rec["resource"], "principal": rec["principal"],
                                                      "scope": rec["scope"], "issued_at": time.time(), "expires_at": rec["expires_at"] / 1000,
                                                      "call_id": call_id, "generation": rec["gen"]})
@@ -302,7 +303,7 @@ class AuthStore:
             return "unknown"
         if st == "ended":
             return rec["found"]
-        found = "done" if st == "done" or self._grant(rec["cred"]) is not None else "none"
+        found = "done" if st == "done" or self._grant(rec["cred"], rec["resource"]) is not None else "none"
         self._end_grant(rec["principal"], rec["cred"])
         self._keep_call(call_id, {**rec, "state": "ended", "found": found})
         return found
