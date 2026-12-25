@@ -229,7 +229,7 @@ def tool_records(h: list[Snapshot]) -> list[str]:
 
 
 LANE = 1024  # the numbers one granted lane holds (R2)
-CONTROL = {"respond", "stop", "close", "end", "resolve"}  # control requests (R9); every other op is work
+CONTROL = {"respond", "stop", "close", "end", "resolve", "steer", "inspect"}  # control requests (R9); every other op is work
 # R9's byte bounds, from the Engine's ``max_request_bytes`` (16 MiB): a commit carries its data in
 # base64, beside an envelope, and the state several times (request-identity.md R9).
 PAYLOAD = ((16 << 20) - (64 << 10)) * 3 // 4  # the bytes of data one commit can carry
@@ -253,7 +253,7 @@ def room_of(r: dict) -> int:
     if op == "respond":
         return 2 * len(codec.encode(r.get("answer"))) + SMALL
     rooms: dict[str | None, int] = {"task": OPENING + ANSWER, "message": ANSWER, "refresh": ANSWER, "open": OPENING,
-                                    "resolve": RESOLUTION + SMALL}
+                                    "steer": ANSWER, "configure": ANSWER, "inspect": ANSWER, "resolve": RESOLUTION + SMALL}
     return rooms.get(op, SMALL)
 
 
@@ -394,12 +394,18 @@ def ingress(h: Sequence[Snapshot], allow: Callable[[str, str], bool],
                 covered = getattr(taken, "aliases", None)  # evidence complete for these U only (``evidence``)
                 inputs = None if ev is None or (covered is not None and after.get("alias") not in covered) \
                     else [x for x in ev if x.get("alias", after.get("alias")) == after.get("alias")]
-                bad += _ingress_commit(s, i, cre, before[1], after, allow, lim, bool(seen), inputs)
+                bad += _ingress_commit(s, i, cre, before[1], after, allow, {**lim, **_committed(after)}, bool(seen), inputs)
             now = _ends(after)
             ends[cre] = seen | now
-            if len(ends[cre]) > 1 and not (now <= seen):
-                bad.append(f"[ingress/reserve] J≤{i} {cre}: a second end under another seq ({sorted(ends[cre], key=int)})")
+            if any((after.get("requests") or {})[k].get("by") != after.get("principal") for k in now - seen if seen):
+                bad.append(f"[ingress/reserve] J≤{i} {cre}: a later end not of the principal ({sorted(ends[cre], key=int)})")
     return bad
+
+
+def _committed(x: dict) -> dict:
+    """The limits a ``U`` of format 7 committed at its creation (session.md §9), under this checker's names."""
+    given = x.get("limits") if isinstance(x.get("limits"), dict) else {}
+    return {{"control_headroom": "entries_headroom"}.get(k, k): v for k, v in given.items() if k in (*LIMITS, "control_headroom")}
 
 
 def _lanes(x: dict) -> dict[str, Any]:
@@ -493,13 +499,15 @@ def _ingress_commit(s: Snapshot, i: int, cre: str, b: dict, a: dict, allow: Call
             fail("existing", f"request {k} of {u} recorded without Allow")
         if u != b["principal"] and not any(d == u and op in sc for d, sc in d0):
             fail("existing", f"request {k} of {u}, neither the principal nor delegated for {op}")
-    for c, conv in (a.get("conversations") or {}).items():  # opened only by its admitted ``open``
+    for c, conv in (a.get("conversations") or {}).items():  # opened only by its admitted ``open``, or its ``task``
         if c in (b.get("conversations") or {}):
             continue
         opener = [k for k in new_entries if R1[k].get("op") == "open" and R1[k].get("status") == "done"
                   and R1[k].get("out") == {"ok": {"conversation": c}}] \
             + [k for k in R0 if k in R1 and R1[k].get("op") == "open" and R0[k].get("status") != "done"
-               and R1[k].get("status") == "done" and R1[k].get("out") == {"ok": {"conversation": c}}]
+               and R1[k].get("status") == "done" and R1[k].get("out") == {"ok": {"conversation": c}}] \
+            + [k for k in R1 if R1[k].get("op") == "task" and conv.get("once") and R1[k].get("conversation") == c
+               and R1[k].get("status") == "dispatched" and (R0.get(k) or {}).get("status") != "dispatched"]
         if len(opener) != 1:
             fail("existing", f"conversation {c} opened without its open request")
         else:
@@ -718,7 +726,9 @@ def _evidence(i: int, cre: str, b: dict, a: dict, allow: Callable[[str, str], bo
         k = str(q)
         if (k in R0 and k not in gone) or k in pending:
             continue  # a retry or a conflict: nothing new
-        if ended and (_kind(op) == "work" or op in ("stop", "close", "resolve") or op == "end"):
+        # a later ``end`` of the principal is taken after the first (session.md §8: closers asked again, a stopping
+        # target left, an outcome reported); nothing else but control
+        if ended and (_kind(op) == "work" or op in ("stop", "close", "resolve") or op == "end" and u != b["principal"]):
             if k in R1 and k not in R0:
                 fail("reserve", f"{op} {k} taken after end")
             continue
@@ -781,7 +791,8 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
         if len(calls) != 1 or brief(calls[0]["req"]) != sent or calls[0]["via"] not in ends[:1]:
             return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted file request to the session's workspace"]
         return []
-    wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {})}
+    wanted = {"op": r["op"], **({"text": r["text"]} if "text" in r else {}),
+              **({"settings": r["settings"]} if r["op"] == "configure" and "settings" in r else {})}
     if r["op"] == "resolve":  # external-effects.md X4: who decides, as the assertion said, and under what
         given = r.get("resolve") or {}
         if not set(given) <= {"call_id", "disposition", "evidence", "note"}:
@@ -915,7 +926,9 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
             if d is None or s.owner(d) != u or s.peer(d) != r:
                 bad.append(f"J≤{i} {u}: not a member of its registry {r} (environment {env})")
             table = {name: end for name, end, _ in rx["D"]}
-            want = {v["name"]: v for v in svcs if v["kind"] != "scoped"}
+            # a provisioned service with ``lend`` (session.md 26 December: a Sandbox) stays with U, as a scoped end
+            lent = {v["name"]: v for v in svcs if v["kind"] == "provisioned" and v.get("lend") is not None}
+            want = {v["name"]: v for v in svcs if v["kind"] != "scoped" and v["name"] not in lent}
             if set(table) != set(want):
                 bad.append(f"J≤{i} {r}: names {sorted(table)} are not the allowed {sorted(want)}")
             for name, v in want.items():
@@ -933,23 +946,27 @@ def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[
                     # provenance: the provider the grant leads to made it (it keeps the spawn end)
                     bad.append(f"J≤{i} {r}: entry {name!r} does not lead to a child of the granted provider")
             for name, cl in (x.get("closers") or {}).items():  # U's own end for a configured end call
-                v = want.get(name)
+                v = want.get(name) or lent.get(name)
+                to = x["scoped"].get(name) if name in lent else table.get(name)
                 if v is None or v["kind"] != "provisioned" or cl["call"] != v.get("end") \
-                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or name not in table or s.peer(cl["end"]) != s.peer(table[name]))):
+                        or (cl["st"] == "held" and (s.owner(cl["end"]) != u or to is None or s.peer(cl["end"]) != s.peer(to))):
                     bad.append(f"J≤{i} {u}: closer {name!r} is not its own end to the provisioned service with its configured call")
-            if {n for n, v in want.items() if v.get("end") is not None} != set(x.get("closers") or {}):
+            if {n for n, v in {**want, **lent}.items() if v.get("end") is not None} != set(x.get("closers") or {}):
                 bad.append(f"J≤{i} {u}: closers are not exactly the provisioned services with an end call")
             if rx.get("desc", {}) != {n: sp["descriptions"][n] for n in table if n in sp["descriptions"]}:
                 bad.append(f"J≤{i} {r}: descriptions are not the Provider's for its names")
             if len(rx["admins"]) != 1 or s.owner(rx["admins"][0]) != r or s.peer(rx["admins"][0]) != u:
                 bad.append(f"J≤{i} {r}: admin ends are not exactly its end toward U (AdminInitial)")
-            if set(x["scoped"]) != {v["name"] for v in svcs if v["kind"] == "scoped"} \
-                    or any(s.owner(e) != u for e in x["scoped"].values()):
+            if set(x["scoped"]) != {v["name"] for v in svcs if v["kind"] == "scoped"} | set(lent) \
+                    or any(s.owner(e) != u for e in x["scoped"].values()) or set(x.get("lend") or {}) != set(lent):
                 bad.append(f"J≤{i} {u}: scoped ends are not the allowed scoped services'")
             for v in svcs:  # provenance: a scoped end leads to the service its grant names
                 e = x["scoped"].get(v["name"]) if v["kind"] == "scoped" else None
                 if e is not None and s.peer(e) != s.peer(sp["grants"][v["grant"]]):
                     bad.append(f"J≤{i} {u}: scoped end {v['name']!r} does not lead to the granted service")
+                e = x["scoped"].get(v["name"]) if v["name"] in lent else None
+                if e is not None and not _joined(s, s.peer(e), s.peer(sp["grants"][v["grant"]])):
+                    bad.append(f"J≤{i} {u}: lent end {v['name']!r} does not lead to a child of the granted provider")
             spc = next(c for c, p in s.of("std.sessions").items() if p is sp)
             members = session_members(s, u)
             if any({c["+"]["owner"], c["-"]["owner"]} & {spc} and {c["+"]["owner"], c["-"]["owner"]} & members
@@ -1262,21 +1279,25 @@ def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool], records: li
 
 SETTLED_PROMPTS = 64
 OWN_ANSWERS = {  # what U may answer to a request it dispatched to nobody, by operation (user-api.md)
-    "respond": {"unknown_prompt", "not_authorized", "not_responder"},
-    "delegate": {"denied", "bad_request"},
-    "task": {"bad_target", "bad_request", "unresolved_effects"},
+    "respond": {"unknown_prompt", "not_authorized", "not_permitted", "not_responder"},
+    "delegate": {"denied", "not_permitted", "bad_request", "quota"},
+    "revoke": {"not_permitted", "bad_request"},
+    "task": {"bad_target", "bad_request", "unresolved_effects", "closed"},
     "open": {"bad_target", "unresolved_effects"},
     "message": {"unknown_conversation", "closed", "bad_request", "unresolved_effects"},
+    "steer": {"unknown_conversation", "closed", "bad_request"},
+    "configure": {"unknown_conversation", "closed", "bad_request"},     # and ``not_settable: <field>``
+    "inspect": {"unknown_conversation", "closed"},
     "stop": {"unknown_conversation", "already_stopped", "closed"},
     "close": {"unknown_conversation", "closed"},
     "refresh": {"unknown_conversation", "closed"},
-    "file": {"no_files", "bad_request", "quota"},
+    "file": {"no_files", "bad_request", "quota", "not_permitted"},
     "resolve": {"unknown_effect", "closed", "bad_request"},
-    "end": {"bad_request"},
+    "end": {"bad_request", "not_permitted"},
 }
 
 
-ANY_OWN = {"too_large", "bad_request"}  # R9: refused before anything of it was kept
+ANY_OWN = {"too_large", "bad_request", "unknown_op"}  # R9: refused before anything of it was kept; an op U does not know
 LATE_OWN = {"result_too_large"}  # R9: what a dispatch answered, above the room reserved for it
 
 
@@ -1286,10 +1307,13 @@ def _own_answer(op: Any, out: Any, conversations: dict) -> bool:
     if not isinstance(out, dict) or len(out) != 1:
         return False
     if "refused" in out:  # any other operation: ``bad_request`` only
-        return out["refused"] in OWN_ANSWERS.get(op, set()) | ANY_OWN
+        return out["refused"] in OWN_ANSWERS.get(op, set()) | ANY_OWN \
+            or op == "configure" and isinstance(out["refused"], str) and out["refused"].startswith("not_settable: ")
     ok = out.get("ok")
     if op == "delegate":
         return ok == {}
+    if op == "revoke":
+        return isinstance(ok, dict) and set(ok) == {"revoked"}
     if op == "open":
         return isinstance(ok, dict) and set(ok) == {"conversation"} and ok["conversation"] in conversations
     if op == "resolve":                     # of an effect whose Agent has ended: the decision is U's
@@ -1316,7 +1340,7 @@ def _messages(value: Any) -> list:
     from entelia_std import protocol as P
     out = []
     for m, n in Payload.from_json(value).items():
-        for cls in (P.Respond, P.Resolved, P.NotAdmitted, P.Prompt, P.Withdraw, P.Release, P.Reply):
+        for cls in (P.Respond, P.Resolved, P.NotAdmitted, P.Prompt, P.Withdraw, P.Release, P.Reply, P.Call):
             v = cls.from_bytes(m)
             if type(v) is cls:
                 out += [v] * n
@@ -1508,14 +1532,16 @@ def interaction(h: Sequence[Snapshot], records: Sequence[dict], settled_prompts:
                     fail("result", i, cre, f"request {rk} has the answer {r.get('out')} while {now}")
                 if now == "done" and was != "done":
                     if r.get("own"):
-                        late = isinstance(r.get("out"), dict) and r["out"].get("refused") in LATE_OWN
+                        out = r.get("out") if isinstance(r.get("out"), dict) else {}
+                        late = out.get("refused") in LATE_OWN or isinstance(out.get("ok"), dict) and "result_too_large" in out["ok"]
                         if late:
                             most = room_of({**r, "status": "dispatched"})
                             if not any((ck, m.key) == sent_as.get((cre, rk)) and len(codec.encode(m.out)) > most
                                        for ck, m in reads if isinstance(m, P.Reply)):
                                 fail("result", i, cre, f"request {rk}: no answer above {most} bytes was read")
                             continue
-                        if was == "dispatched" or (cre, rk) in sent_as:
+                        returned = any((ck, m.key) == sent_as.get((cre, rk)) for ck, m in reads if isinstance(m, P.Call))
+                        if (was == "dispatched" or (cre, rk) in sent_as) and not (returned and P.outcome(out) == "refused"):
                             fail("result", i, cre, f"request {rk} was dispatched, and answered by U itself")
                         if not _own_answer(r.get("op"), r.get("out"), x1.get("conversations") or {}):
                             fail("result", i, cre, f"{r.get('op')} {rk}: {r.get('out')} is no answer of U's own")
