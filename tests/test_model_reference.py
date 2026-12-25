@@ -91,8 +91,9 @@ def rows(fakes) -> list:
 def test_m1_an_inference_is_answered_with_usage_model_and_parts():
     b = bench()
     out = one(b, "a", 1, infer())
+    # one text part: ``parts`` would say nothing ``text`` does not, so it is not written (model.md §4.1)
     assert out == P.ok({"text": "m: hi", "calls": [], "stop": "end", "usage": {"input_tokens": 3, "output_tokens": 2},
-                        "model": "m-served", "parts": [{"type": "text", "text": "m: hi"}]})
+                        "model": "m-served"})
     assert b.kept() == [(1, "done")] and len(b.commits) == 1
     judged(b.s)
 

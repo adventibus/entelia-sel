@@ -10,10 +10,11 @@ Request ``infer``: ``system`` (text), ``messages``, ``tools``, ``stream`` (a hin
   (``unsupported: image``) where the executor's ``limits.input_parts`` does not list them, never dropped;
 - a call is ``{"id", "name", "input"}``; a tool is ``{"name", "description"?, "input_schema"?}``.
 
-Result: ``{"text", "calls", "stop", "usage", "model", "parts"}``: ``stop`` one of ``end`` (an answer), ``tool``
+Result: ``{"text", "calls", "stop", "usage", "model", "parts"?}``: ``stop`` one of ``end`` (an answer), ``tool``
 (calls to make), ``refusal``, ``max_tokens``; ``usage`` what the backend counted, or ``None``; ``model`` the model
 that answered as the backend names it, or ``None``; ``parts`` text and calls in the order the model gave them, from
-which ``text`` and ``calls`` are made. The Model knows nothing of who asks or what the tools do.
+which ``text`` and ``calls`` are made, written only when that order says more than ``text`` followed by ``calls``
+(model.md §4.1): an answer never carries its text twice for nothing, which would halve the largest one that fits. The Model knows nothing of who asks or what the tools do.
 
 Numbers are carried as ``entelia_std.decimals`` says, in the request and in the result: a backend
 writes the one with ``dumps`` and reads the other with ``loads``."""
@@ -105,13 +106,18 @@ def is_call(c: Any) -> bool:
 def result(text: str = "", calls: list[dict] | None = None, stop: str | None = None, usage: dict | None = None,
            model: str | None = None, parts: list[dict] | None = None) -> dict:
     """A result of the contract. Given ``parts``, ``text`` and ``calls`` are made from them; else the parts are the text
-    followed by the calls."""
+    followed by the calls. ``parts`` is written only when it is not that plain order (model.md §4.1)."""
     if parts is None:
-        parts = ([{"type": "text", "text": text}] if text else []) + [{"type": "call", **c} for c in calls or []]
+        parts = plain(text, calls or [])
     text = "".join(p["text"] for p in parts if p["type"] == "text")
     calls = [{k: p[k] for k in ("id", "name", "input")} for p in parts if p["type"] == "call"]
     return {"text": text, "calls": calls, "stop": stop or ("tool" if calls else "end"), "usage": usage, "model": model,
-            "parts": parts}
+            **({} if parts == plain(text, calls) else {"parts": parts})}
+
+
+def plain(text: str, calls: list[dict]) -> list[dict]:
+    """The parts of an answer that is its text, then its calls: what an absent ``parts`` means."""
+    return ([{"type": "text", "text": text}] if text else []) + [{"type": "call", **c} for c in calls]
 
 
 def readable(out: Any) -> dict:

@@ -134,8 +134,7 @@ def test_a_models_answer_above_the_bound_is_refused_and_every_caller_is_served()
     runtime.configure({**runtime.config(), "model_drivers": {"echo": f"{__name__}:Echo"}})
     b = measured_bench(Model, lambda own: ModelState(model="m", target={"driver": "echo"}), 10)
     for i in b.out:
-        # an answer carries its text twice (``text``, and ``parts`` in the model's order: model.md §4.1): 100 KiB fit, 400 do not
-        b.send(i, *((k, {"op": "infer", "messages": [{"role": "user", "text": "q" * (n << 10)}]}) for k, n in ((1, 100), (2, 400))))
+        b.send(i, *((k, {"op": "infer", "messages": [{"role": "user", "text": "q" * (n << 10)}]}) for k, n in ((1, 200), (2, 400))))
     for _ in range(40):
         for i, got in collect(b).items():
             b.send(i, P.Release(min(k for k in (1, 2, 3) if k not in got)))

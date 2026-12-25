@@ -103,8 +103,7 @@ def test_the_chat_completions_adapter_speaks_the_inference_contract():
                    "options": {"maxTokens": 10}})
     finally:
         server.shutdown()
-    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end", "usage": None, "model": None,
-                   "parts": [{"type": "text", "text": "x/m1: hi"}]}
+    assert out == {"text": "x/m1: hi", "calls": [], "stop": "end", "usage": None, "model": None}
     [r] = seen
     assert r["path"] == "/v1/chat/completions" and r["auth"] == "Bearer t"
     assert r["body"]["max_tokens"] == 10 and r["body"]["messages"][0] == {"role": "system", "content": "be brief"}

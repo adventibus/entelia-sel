@@ -62,8 +62,7 @@ def system(start_server, tmp_path):
 
 def echoed(text: str) -> dict:
     """The scripted ``echo`` model's answer (model.md §4.1): it names its script as the model, and counts nothing."""
-    return {"ok": {"text": text, "calls": [], "stop": "end", "usage": None, "model": "echo",
-                   "parts": [{"type": "text", "text": text}]}}
+    return {"ok": {"text": text, "calls": [], "stop": "end", "usage": None, "model": "echo"}}
 
 
 def test_resolve_forwarding_and_admin_ends(system):

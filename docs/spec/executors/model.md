@@ -82,7 +82,7 @@ lists it in `describe.input_parts`. (Image input waits, by decision of 25 Decemb
 | `stop` | `"end" \| "tool" \| "refusal" \| "max_tokens"` | why it stopped [now] |
 | `usage` | `{input_tokens: int, output_tokens: int, cache_read_tokens?: int, cache_write_tokens?: int} \| null` | [new] what the backend counted; `null` if it said nothing |
 | `model` | `str \| null` | [new] the model that answered, as the backend names it; it may differ from the executor's when the backend served a fallback |
-| `parts` | `[{type: "text", text} \| {type: "call", id, name, input}]` | [new] text and calls in the order the model gave them; `text` and `calls` stay, made from it |
+| `parts` | `[{type: "text", text} \| {type: "call", id, name, input}]`, optional | [new] text and calls in the order the model gave them; `text` and `calls` stay, made from it. Written only when that order says more than `text` followed by `calls` (absent: one text part, if any, then the calls), so that an answer does not carry its text twice for nothing (stage 2 integration, 26 December: the duplicate halved the largest answer that fits the result bound) |
 
 ### 4.2 `describe` [new]
 
