@@ -1,249 +1,397 @@
-"""What the Agent commits (SEL13; docs/spec/agent.md): the conversation, and the work it has others do.
+"""What the General Agent commits (docs/spec/executors/agent.md Part II §3): the conversation, the ends it holds for
+each role, what each call it sent is for, and the duties it carries.
 
-``phase`` is the conversation's. Work, subagents and effects of unknown outcome are in tables of their own, because
-they outlast it: a turn may end (Stop, Close) while a Tool still runs or a subagent is being made."""
+Every record here is plain data. Handlers digest messages into it; state functions act on it (``agent.py``). The
+statuses are short strings, named as in the specification (``WANTED``, ``CHECKED``, …)."""
 
 from __future__ import annotations
 
 import enum
-from typing import Any
+from typing import Any, ClassVar
 
 from entelia.raw import Endpoint
 from entelia.standard import State
-from entelia_std import protocol as P
 from entelia_std.keyed import Job, ServiceState
 
 
 class Phase(enum.Enum):
-    STARTING = "starting"                   # the environment, the Model and the tools are being found, or found again
-    IDLE = "idle"
-    WORKING = "working"                     # a turn
-    CLOSING = "closing"                     # nothing new begins; what was begun is waited for
-    ENDED = "ended"                         # every end given back
+    IDLE = "idle"                           # no turn
+    PREPARE = "prepare"                     # make the sources current; build and send the input
+    INFER = "infer"                         # one inference in flight
+    ACT = "act"                             # the Model's calls of this round
+    COMPACT = "compact"                     # a summary being made
+    CLOSING = "closing"                     # nothing new; answer last, hand over, give back
+    ENDED = "ended"                         # everything handed over: end once no peer holds an end
 
 
-class For:
-    """What a call of ours is for, and what its ``about`` names."""
-    LOOKUP = "lookup"                       # the name in ``tools`` (or ``missing``)
-    MODEL = "env.model"
-    LIST = "disc.list"
-    TOOLS = "disc.mcp"                      # an MCP service
-    SKILLS = "disc.skills"
-    SKILL = "disc.skill"                    # a skill
-    ARCHIVE = "ctx.archive"                 # an event's ``seq``
-    SUMMARY = "ctx.summarize"               # the ``seq`` of the last event it stands for
-    INFER = "reasoning.infer"               # the turn
-    APPROVE = "tool.approve"                # a piece of work, as the next three
-    AUTHORIZE = "tool.authorize"
-    INVOKE = "tool.invoke"
-    CREDENTIAL = "tool.credential"          # an MCP service
-    STOP_STARTED = "tool.stop"              # the service
-    PROVISION = "dlg.prov"                  # a subagent, as all that follow
-    NARROW = "dlg.narrow"
-    DERIVE = "dlg.derive"
-    TASK = "dlg.task"
-    REST = "dlg.rest"
-    TELL = "dlg.ack"
-    RESOLVER = "effect.resolver"            # a service
-    CHECK = "effect.check"                  # a ``call_id``
-    RECORD = "effect.record"                # a ``call_id``
+USE = ("converse", "configure", "observe", "offer", "settle", "manage")     # the creation end's rights (I.3.1)
+RIGHTS = (*USE, "admin", "relay", "handover")
 
 
-ASKS = (For.APPROVE, For.AUTHORIZE)         # what is asked of the user
+class P_:                                   # what a call the Agent sent is for (``PendingCall.purpose``)
+    DESCRIBE, LOOKUP, PROV, LIST, REG_LIST, PROJECT = "describe", "lookup", "prov", "list", "reg_list", "project"
+    SKILL_LOCATE, SKILL_INDEX, SKILL_BODY = "skill_locate", "skill_index", "skill_body"
+    INFER, SUMMARY, ARCHIVE, APPROVE, PLAN, AUTHORIZE, CREDENTIAL = "infer", "summary", "archive", "approve", "plan", "authorize", "credential"
+    INVOKE, STOP_STARTED, WS_NARROW, BIND, DISPOSE, HELPER, RELAY = "invoke", "stop_started", "ws_narrow", "bind", "dispose", "helper", "relay"
+    RESOLVER, CHECK, RECORD, RECONCILE = "resolver", "check", "record", "reconcile"
 
 
-class Found(enum.Enum):
-    DUE = "due"
-    ASKED = "asked"
-    DONE = "done"
-    FAILED = "failed"
+EFFECT_STEPS = (P_.RESOLVER, P_.CHECK, P_.RECORD, P_.RECONCILE)
+QUESTIONS = (P_.APPROVE, P_.PLAN, P_.AUTHORIZE, P_.RELAY)
 
 
-class Step(State):
-    """A step of discovery: ``list``, ``mcp:<service>``, ``skills``, ``skill:<name>``."""
-    omit_defaults = ("why",)
-    st: Found
-    why: str = ""                           # it, or a part of it, could not be had
+class Binding(State):
+    """An end held for one role (II.3.3). ``status``: WANTED ASKED ACTIVE RELEASING DISPOSE_DUE DISPOSING FAILED."""
+    omit_defaults = ("end", "owned", "delegation", "rule", "offer", "name", "sandbox", "why")
+    role: str
+    status: str
+    end: Endpoint | None = None
+    owned: bool = False                     # the Agent made the resource (a Sandbox): disposed of before giving back
+    delegation: Any = "none"                # "none" | "same" | {narrow: {op, fields}}
+    rule: dict | None = None                # a listing binding's rule (the binder's, or the source's published one)
+    offer: str | None = None
+    name: str | None = None                 # looked up by this name, or made by ``prov`` of this type
+    sandbox: SandboxUse | None = None
+    why: str | None = None
+
+
+class SandboxUse(State):
+    """The logical Sandbox's attachment (II.5.11). ``attach``: NONE NARROWING NARROWED BINDING BOUND FAILED."""
+    ws: int | None = None                   # the Workspace binding it is attached to; None: standalone
+    attach: str = "NONE"
+    ws_end: Endpoint | None = None          # the narrowed Workspace end, until the ``bind`` that transfers it
+
+
+class Source(State):
+    """A context source (II.3.4): stale while ``held != gen``; due while stale and ``asked != gen``."""
+    omit_defaults = ("supplier", "asked", "held", "version", "failed", "required", "cursor")
+    gen: int = 0
+    supplier: int | None = None
+    asked: int | None = None
+    held: int | None = None
+    version: str | None = None
+    failed: str | None = None
+    required: bool = False
+    cursor: str | None = None
+
+
+class Offer(State):
+    via: Endpoint
+    source: str
+    revision: int
+    binding: int
+    tools: list[str]
+    follows: str | None = None
+    stale: int | None = None
+
+
+class ToolRec(State):
+    """A tool by its Model-visible name. ``binding`` None: the Agent's own tool. ``rev`` +1 on every change."""
+    omit_defaults = ("hidden",)
+    entry: dict
+    binding: int | None
+    source: str
+    rev: int = 1
+    hidden: str | None = None
+
+
+class Skill(State):
+    """``state``: LISTED LOADING LOADED STALE."""
+    omit_defaults = ("version", "body", "body_version")
+    location: str
+    description: str
+    binding: int
+    gen: int
+    state: str = "LISTED"
+    version: str | None = None
+    body: str | None = None
+    body_version: str | None = None
 
 
 class Turn(State):
-    job: Job                                # the message it answers
-    seq: int                                # of its first event: the turn's name
+    omit_defaults = ("calls", "inferences", "stopped", "end", "reason", "steer", "compact_failed")
+    job: Job
+    seq: int
     calls: int = 0
     inferences: int = 0
     stopped: bool = False
-    end: str | None = None                  # its answer
+    end: str | None = None                  # its answer's text, once decided
+    status: str = "completed"
+    reason: str | None = None
+    steer: list[str] = []
+    compact_failed: bool = False
 
 
-class Plan(State):
-    """The plan the user approved, for the rest of its turn."""
+class Inference(State):
+    id: int
     turn: int
-    tools: list[str]
+    shown: dict[str, list]                  # tool -> [binding, ToolRec.rev]
+    instr: list[int]                        # [system rev, user rev]
+    steer_shown: int
+    obsolete: bool = False
+    answer: dict | None = None
 
 
-class Status(enum.Enum):
-    UNAPPROVED = "unapproved"               # the user is asked first
-    READY = "ready"
-    UNAUTHORIZED = "unauthorized"           # a credential is asked for, and perhaps the user's consent
-    SENT = "sent"
-    DELEGATED = "delegated"                 # to the subagent of the same name
+class Compaction(State):
+    id: int
+    through: int
+    asked: bool = False
+    answer: dict | None = None
+
+
+class Approval(State):
+    binding: str
+    operation: str
+    revision: str
+    scope: Any
+    expires: dict
+    input_digest: str | None = None
+    range: dict | None = None
+    used: int = 0
 
 
 class Work(State):
-    """A call of the Model's, until its result is in the transcript."""
-    omit_defaults = ("mcp", "digest", "asked", "shown", "steps", "only", "on_stop", "authorize", "consents", "renewed")
-    cid: str                                # the transcript's name for it
+    """A call of the Model's until its result is an event. ``status``: CHECKED ASKING APPROVED CREDENTIAL CONSENT
+    CONSENTING AUTHORIZED SENT OWN."""
+    omit_defaults = ("binding", "tool_rev", "req", "digest", "input_digest", "scope", "approval", "consents", "auth_pending",
+                     "helper", "cred", "renewed", "own")
+    cid: str
     turn: int
     tool: str
-    service: str
-    req: dict
-    status: Status
-    mcp: bool = False
-    digest: str = ""                        # what makes another call the same effect
-    asked: bool = False                     # the user, for what ``status`` waits for
-    shown: dict | None = None               # the call as the user reads it
-    steps: list[dict] | None = None         # a proposed plan: there is nothing to send
-    only: str | None = None                 # of the names in the answer, those that contain this
-    on_stop: dict | None = None             # how what it starts is stopped: ``{op, field}``
-    authorize: str | None = None            # where the user consents
+    status: str
+    binding: int | None = None
+    tool_rev: int = 0
+    req: dict = {}                          # the request to send, without its credential reference
+    digest: str = ""                        # the effect: what makes another call the same one (I.6.3)
+    input_digest: str = ""                  # of the request to be sent (README §6)
+    scope: Any = None
+    approval: Approval | None = None
     consents: int = 0
+    auth_pending: Any = None
+    helper: str | None = None
+    cred: list | None = None                # [resource, scope] when the entry takes a credential
     renewed: bool = False                   # its credential was refused once, and asked for again
+    own: dict | None = None                 # an Agent's own tool: its input, and the step it is at
 
 
-class Started(State):
-    """What a call started: it is stopped with its turn."""
-    turn: int
-    service: str
-    req: dict
-    due: bool = False
+class PendingCall(State):
+    omit_defaults = ("binding", "gen", "work", "helper", "effect", "source", "started")
+    purpose: str
+    binding: int | None = None
+    gen: int = 0
+    work: str | None = None
+    helper: str | None = None
+    effect: str | None = None               # the unsettled entry's call_id (or its event seq for an archive write)
+    source: str | None = None
+    started: int | None = None
 
 
-class Stage(enum.Enum):                     # of a subagent; only forward
-    PROVISION = "provision"
-    NARROW = "narrow"
-    DERIVE = "derive"
-    START = "start"
-    RUN = "run"
-    REST = "rest"                           # it answered, and has more unknown effects to name
-    RETURN = "return"                       # it answered, or was told to close: its end comes back
+class Unsettled(State):
+    omit_defaults = ("call_id", "scope", "end", "asked_end", "told", "given", "fenced", "resolving", "decision", "reconciled",
+                     "next", "candidate", "end_due", "end_refused", "end_wait", "end_next")
+    binding: int
+    what: dict                              # {tool, op, request (cut)}
+    digest: str
+    input_digest: str
+    call_id: str | None = None
+    scope: Any = None
+    end: Endpoint | None = None             # a resolver end
+    asked_end: bool = False
+    told: bool = False
+    given: bool = False
+    fenced: bool = False
+    resolving: Job | None = None
+    decision: dict | None = None
+    reconciled: bool = False
+    next: str | None = None                 # RECONCILE | CHECK | RECORD
+    candidate: str | None = None
+    end_due: bool = False
+    end_refused: bool = False
+    end_wait: int = 0
+    end_next: int | None = None
 
 
 class Child(State):
-    omit_defaults = ("waiting", "stop", "told", "end", "files", "auth", "registry")
-    task: str
-    prefix: str
-    write: bool
-    allow: list[str] | None
-    stage: Stage = Stage.PROVISION
-    waiting: bool = False                   # for the answer that moves ``stage`` on
-    stop: bool = False
-    told: bool = False
+    """A helper Agent. ``status``: MAKING READY WORKING CLOSING ENDED GIVEN_UP."""
+    omit_defaults = ("end", "task", "progress", "result", "close_due", "stop_due", "unresolved_due", "close",
+                     "release_due", "spec", "wants", "ends", "ws", "once")
+    status: str
     end: Endpoint | None = None
-    files: Endpoint | None = None           # the narrowed workspace, until it is given
-    auth: Endpoint | None = None            # the derived Auth end, until it is given
-    registry: Endpoint | None = None
+    once: bool = False
+    task: str | None = None                 # the work cid waiting on it
+    progress: dict | None = None
+    result: dict | None = None
+    close_due: bool = False
+    stop_due: bool = False
+    unresolved_due: bool = False
+    close: dict | None = None               # {call, sent, next}
+    release_due: bool = False
+    spec: dict | None = None                # what the Model asked: {text, input, allow, prefix, write}
+    wants: list[str] = []                   # setup steps still to answer (roles whose narrowed or derived end is asked)
+    ends: dict[str, Endpoint] = {}          # II.3.3 ``give_back``: role -> the end made for it, not yet passed or returned
+    ws: int | None = None                   # the Workspace binding its narrowed end came from
 
 
-class Unknown(State):
-    """An effect whose outcome nobody told us (external-effects.md X4). It stays, and the same call is not made
-    again, until somebody says what happened, the Tool finds that this can be said, and the Tool's ledger has it."""
-    omit_defaults = ("call_id", "reported", "end", "asked_end", "given", "asked", "decision", "unrecorded")
-    service: str
-    req: Any                                # as it is told, cut
-    digest: str
-    call_id: str | None = None              # without one it can only be told
-    reported: bool = False
-    end: Endpoint | None = None             # a channel that can only settle it; without one, the Tool's own
-    asked_end: bool = False
-    given: bool = False                     # ``end``, with our last answer: it is not ours to settle any more
-    asked: Job | None = None                # the ``resolve`` being looked at
-    decision: dict | None = None            # ours, once committed; then the ledger is told
-    unrecorded: str | None = None           # the ledger did not take it, and why: the call stays blocked
+class Started(State):
+    id: int
+    binding: int
+    req: dict
+    turn: int
+    due: bool = False
+    sent: bool = False
+
+
+class Relay(State):
+    helper: str
+    job: Job
+    call: int | None = None
+
+
+class Closer(State):
+    omit_defaults = ("job", "task", "result", "seq", "text", "stop")
+    job: Job | None = None                  # the ``close``
+    task: Job | None = None                 # the ``task`` whose turn ended, answered last with ``result``
+    result: dict | None = None
+    seq: int | None = None                  # that turn's sequence, and its whole text: its answer event comes with
+    text: str | None = None                 # the last answer (B3)
+    stop: Endpoint | None = None            # a ``Stop``'s end
+
+
+class Narrow(State):
+    job: Job
+    rights: list[str]
+
+
+class Refresh(State):
+    job: Job
+    stopped: bool = False
+
+
+class Return(State):
+    end: Endpoint
+    via: Endpoint                           # given back over this channel (``end`` itself: to its service)
+
+
+class Notice(State):
+    to: Endpoint
+    msg: dict
+    end: Endpoint | None = None             # transferred with it
+
+
+class Plan(State):
+    work: str
+    turn: int
+    steps: list[dict]
+    uses: int = 1
+    status: str = "CANDIDATE"
+    call: int | None = None
 
 
 class AgentState(ServiceState):
-    format: int = 4
-    phase: Phase = Phase.STARTING
+    format: int = 5
+    phase: Phase = Phase.IDLE
 
-    # ---- given by the creator
-    model_source: dict = {"mode": "service", "name": "model"}
-    tools: dict[str, Endpoint] = {}         # by service name; those not given are looked up, or provisioned
-    descs: dict = {}                        # descriptions of the given tools (the session's scoped services)
-    home: str = ""                          # the conversation's Workspace directory (its archive); "" for none
-    skills: str = ""                        # the principal's skills directory (<skill>/SKILL.md); "" for none
-    limits: dict = {}                       # over ``harness.LIMITS``
-    once: bool = False                      # a one-shot task: the Agent ends after its answer
-    stream: str = ""                        # the conversation's stream reference, sent with each inference
-    approve: list = []                      # tools (``<service>__<op>``, ``<service>__*``) whose calls wait for the user's yes
-    preapproved: list = []                  # a subagent's: the tools of its parent's approved plan (it cannot ask)
-    env: dict | None = None                 # the registry's end, or the channel it will come on (C6.0)
+    # ---- creation parameters (I.8.1; settings, II.3.3): committed, never read from a Worker's configuration
+    bindings: dict[str, Endpoint] = {}                  # at creation: role -> end (the records are ``held``)
+    tools: dict[str, Endpoint] = {}                     # session target: ``tools.<name>`` -> end
+    descs: dict = {}                                    # session target: the services' descriptions
+    env: dict | None = None                             # session target: the Registry's end, or the channel it comes on
+    owner: Endpoint | None = None                       # the creation end, when the creator names it (a Provider's handover)
+    lookups: dict[str, str] = {}                        # role -> name to look up through ``registry``
+    system: str = ""
+    user_instructions: str = ""
+    features: dict = {}
+    limits: dict = {}
+    approval: list = []
+    allow: list | None = None
+    once: bool = False
+    admin: Any = False                                  # false | true | "separate"
+    handover: str = "none"                              # "none" | "creator" | "separate"
+    timing: dict = {}
+    stream: str = ""
+    home: str = ""
+    skills: list = []
+    working_dir: str = ""
+    disabled_skills: list = []
 
-    # ---- the environment and what was found in it
-    joined: bool = False                    # the member notice is written (SEL5.4)
-    found: dict[str, Step] = {}
-    services: dict = {}                     # the registry's names and descriptions
-    mcp: dict = {}                          # MCP service → its listed tools
-    skill_index: list = []                  # [{name, description, path}]
-    skills_more: int = 0                    # installed beyond the index (named in the prompt, found by ``skill__search``)
-    missing: dict[str, str] = {}            # name → why its end could not be had
-    failed: str | None = None               # no turn can be served, and why
-    refresh: Job | None = None              # asked for what is being found again
+    # ---- who may ask what (I.3)
+    started_up: bool = False
+    rights: dict[Endpoint, list[str]] = {}
+    admin_due: bool = False
+    handover_due: bool = False
+    handover_ep: Endpoint | None = None
+    records: dict[Endpoint, dict[str, dict]] = {}       # key (JSON) -> {req, out}
+    revision: int = 0
+    instr_rev: list[int] = [0, 0]                       # [system, user]
+
+    # ---- bindings, sources, tools
+    held: dict[int, Binding] = {}                     # II.3.2 ``bindings``: every end held for a role, by BindingId
+    active_bindings: dict[str, int] = {}
+    next_binding: int = 0
+    sources: dict[str, Source] = {}
+    describes: dict[int, dict] = {}                     # binding -> what its describe said (kept parts)
+    services: dict[str, dict] = {}                      # the Registry's names and descriptions
+    project: list = []                                  # [{path, text, version}]
+    offers: dict[str, Offer] = {}
+    next_offer: int = 0
+    tool_table: dict[str, ToolRec] = {}
+    excluded: dict[str, str] = {}                       # listed or offered names not registered, and why
+    skill_index: dict[str, Skill] = {}
+    skill_notes: list[str] = []
+    approvals: list[Approval] = []
+    plan: Plan | None = None
+    credentials: dict[str, dict] = {}                   # "<resource> <scope>" -> {ref, principal, binding}
 
     # ---- the conversation
-    inbox: list[Job] = []                   # served in the order they were accepted
+    inbox: list[Job] = []
+    refresh: Refresh | None = None
     turn: Turn | None = None
-    answered: bool = False                  # ``once``: it has had its answer
-    allow: list | None = None               # the only tools, by name (a parent's choice)
-    closer: Job | None = None               # answered last
-    askers: list[Job] = []                  # ``unresolved``, not answered yet
-    heir: Endpoint | None = None            # who got the last answer
-
-    # ---- the transcript
-    events: list = []                       # [{seq, kind: user|assistant|result|answer, …, arch: new|sent|acked|failed|none}]
-    next_seq: int = 0
-    summary: str = ""                       # stands for every event up to ``summary_through``
-    summary_through: int = -1
-    archived_through: int = -1
-    archive_head: str = ""                  # the digest of the latest archived event: this execution's chain
-    compact_failed: int = -2                # the turn (-1: between turns) in which a summary failed; tried again in the next, or at the next message
-
-    # ---- what others do for it
+    inference: Inference | None = None
+    next_inference: int = 0
+    compaction: Compaction | None = None
     work: dict[str, Work] = {}
     next_work: int = 0
-    plan: Plan | None = None
+    pending: dict[int, PendingCall] = {}
     started: list[Started] = []
-    creds: dict = {}                        # service → credential reference (never a secret)
-    withdrawn: list[int] = []               # questions to the user nobody waits for any more: the service was told
-    children: dict[str, Child] = {}
-    uncertain: list[Unknown] = []
-    settled: list[str] = []                 # the last settled effects, to say ``already_resolved``
+    next_started: int = 0
+    helpers: dict[str, Child] = {}
+    next_helper: int = 0
+    relayed: dict[str, Relay] = {}
+    withdrawals: list[int] = []                         # question calls to withdraw (U4)
+    sent_withdrawals: list[int] = []                    # of those, the ones whose ``withdraw`` is out
+    notices: list[Notice] = []
+    returns: list[Return] = []
+    narrows: list[Narrow] = []
+    relay_ends: dict[Endpoint, str] = {}                # a relay end the Agent made -> its helper
+    files_read: dict[str, dict] = {}
+    located: dict[str, str] = {}                        # Skill names found by the locate step -> their location
+    events: list = []
+    next_seq: int = 0
+    summary: str = ""
+    summary_through: int = -1
+    archived_through: int = -1
+    archive_head: str = ""
+    last_input: dict | None = None
+    unsettled: list[Unsettled] = []
+    settled: list[str] = []
+    heir: Endpoint | None = None
+    askers: list[Job] = []
+    last_sent: bool = False
+    closer: Closer | None = None
+    leftovers: list[dict] = []
+    joined: bool = False
+    init_failed: str | None = None
+    turns: int = 0                                      # turns served (the refused one-shot ``task`` rule, H6)
 
-    # all that no creator sets: in no initial state, and in no descriptor
-    omit_defaults = (*ServiceState.omit_defaults,
-                     "joined", "found", "services", "mcp", "skill_index", "skills_more", "missing", "failed", "refresh", "inbox", "turn",
-                     "answered", "allow", "closer", "askers", "heir", "events", "next_seq", "summary", "summary_through",
-                     "archived_through", "archive_head", "compact_failed", "work", "next_work", "plan", "started", "creds", "withdrawn",
-                     "children", "uncertain", "settled")
-
-    @property
-    def running(self) -> Turn:
-        assert self.turn is not None, "only while a turn runs"
-        return self.turn
-
-
-def environment(s: AgentState) -> Endpoint | None:
-    """The end to the registry, once it was given."""
-    return P.ep(P.env_ref(s.env)) if P.env_kind(s.env) == "endpoint" else None
-
-
-def outstanding(s: AgentState, purpose: str, about: str | None = None) -> bool:
-    return any(c.purpose == purpose and about in (None, c.about) for c in s.calls.values())
-
-
-def turn_seq(s: AgentState) -> int:
-    return s.turn.seq if s.turn is not None else -1
-
-
-def number(name: str) -> int:
-    """The order of ``work``: its names are ``i<n>``."""
-    return int(name[1:])
+    INITS: ClassVar[tuple[str, ...]] = (
+        "bindings", "tools", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
+        "approval", "allow", "once", "admin", "handover", "timing", "stream", "home", "skills", "working_dir",
+        "disabled_skills")
+    omit_defaults = (*ServiceState.omit_defaults, "started_up", "rights", "admin_due", "handover_due", "handover_ep", "records",
+                     "revision", "instr_rev", "held", "active_bindings", "next_binding", "sources", "describes", "services",
+                     "project", "offers", "next_offer", "tool_table", "excluded", "skill_index", "skill_notes", "approvals", "plan",
+                     "credentials", "inbox", "refresh", "turn", "inference", "next_inference", "compaction", "work", "next_work",
+                     "pending", "started", "next_started", "helpers", "next_helper", "relayed", "withdrawals", "sent_withdrawals", "notices", "returns",
+                     "narrows", "relay_ends", "files_read", "located", "events", "next_seq", "summary", "summary_through", "archived_through",
+                     "archive_head", "last_input", "unsettled", "settled", "heir", "askers", "last_sent", "closer", "leftovers",
+                     "joined", "init_failed", "turns")

@@ -64,16 +64,17 @@ def summarize(request: dict) -> dict:
     if "sandbox__run" in tools and (run is None or "uncertain" in run):
         return use("sandbox__run", {"argv": ["wc", "-l", posixpath.basename(path)],
                                     "cwd": posixpath.dirname(path)}, request)
-    lines = (run or {}).get("ok", {}).get("stdout", "").split()[:1]
+    out = (run or {}).get("ok", {}).get("stdout", "")
+    lines = (out.get("text", "") if isinstance(out, dict) else out).split()[:1]  # the Sandbox's {text, cut, bytes}
     words = ["?"]
     if "mcp__word_stats" in tools:
         stats = last(request, "mcp__word_stats")
         if stats is None:
             return use("mcp__word_stats", {"text": text}, request)
         words = texts(stats.get("ok", {}).get("content", [{"type": "text", "text": "?"}]))
-    ask = last(request, "ui__ask")
+    ask = last(request, "interaction__ask")
     if ask is None:
-        return use("ui__ask", {"question": f"Summarize {path} as bullets?"}, request)
+        return use("interaction__ask", {"question": f"Summarize {path} as bullets?"}, request)
     style = ask.get("ok", {}).get("answer")
     first = text.splitlines()[0] if text else ""
     return result(f"{first} | lines: {lines[0] if lines else '?'} | {words[0]} | style: {style}")
@@ -136,7 +137,8 @@ def chat(request: dict) -> dict:
         ran = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if ran is None:
             return use("sandbox__run", {"argv": ["sh", "-c", text[len("sh "):]]}, request)
-        return result(ran["ok"]["stdout"].strip() if "ok" in ran else f"not run: {ran}")
+        out = ran["ok"]["stdout"] if "ok" in ran else None
+        return result((out["text"] if isinstance(out, dict) else out).strip() if "ok" in ran else f"not run: {ran}")
     if text.startswith("read "):
         read = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if read is None:
@@ -151,19 +153,19 @@ SCRIPTS["chat"] = chat
 
 def delegating(request: dict) -> dict:
     """A parent that delegates and a child that works: ``delegate <path>`` makes the parent call
-    ``agent__delegate`` over the file's directory with two tools; the child (no delegate tool) reads
+    ``agent__task`` over the file's directory with two tools allowed; the child (no delegate tool) reads
     the file and asks the MCP tool for word statistics (a credential through its own Auth end), and
     answers; the parent answers with the child's result."""
     if (s := summary(request)) is not None:
         return s
     tools = {t["name"] for t in request.get("tools", [])}
     text = task_of(request)
-    if "agent__delegate" in tools:
-        done = last(request, "agent__delegate")
+    if "agent__task" in tools:
+        done = last(request, "agent__task")
         if done is None:
             path = text.split()[-1]
-            return use("agent__delegate", {"task": f"count words of {path}", "prefix": posixpath.dirname(path),
-                                           "tools": ["workspace__read", "mcp__word_stats"]}, request)
+            return use("agent__task", {"text": f"count words of {path}", "prefix": posixpath.dirname(path),
+                                       "allow": ["workspace__read", "mcp__word_stats"]}, request)
         return result(f"subagent: {done['ok']['text'] if 'ok' in done else done}")
     path = text.split()[-1]
     read = last(request, "workspace__read")
@@ -182,15 +184,15 @@ SCRIPTS["delegating"] = delegating
 
 def delegating_widely(request: dict) -> dict:
     """``delegate <path>``: the parent gives a subagent a read-only folder that does not hold the file, and leaves
-    ``tools`` out. The subagent asks for a command that changes the file, and answers with its tools and what it got."""
+    ``allow`` out. The subagent asks for a command that changes the file, and answers with its tools and what it got."""
     if (s := summary(request)) is not None:
         return s
     tools = {t["name"] for t in request.get("tools", [])}
     path = task_of(request).split()[-1]
-    if "agent__delegate" in tools:
-        done = last(request, "agent__delegate")
+    if "agent__task" in tools:
+        done = last(request, "agent__task")
         if done is None:
-            return use("agent__delegate", {"task": f"change {path}", "prefix": posixpath.dirname(path) + "/inner"}, request)
+            return use("agent__task", {"text": f"change {path}", "prefix": posixpath.dirname(path) + "/inner"}, request)
         return result(done["ok"]["text"] if "ok" in done else json.dumps(done))
     ran = last(request, "sandbox__run")
     if ran is None:
