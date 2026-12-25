@@ -128,12 +128,16 @@ input whose key is waiting, outstanding or answered changes nothing [now].
 
 **Admission [new, decision C1 of 28 December].** An order the Admin User takes has room for its result reserved
 before it is taken; one it cannot take is answered `refused(no_room)` under its key, explicitly. Rejections are not
-stored without bound: only the newest 64 short results are kept (§5.1). The bound on how many inputs reach the Admin
-User is **assumed of the input API in front of the alias `admin`** (the Engine's external-input admission, used only by
-the operator's tool, outside the model): it admits at most 64 inputs from the operator that the tool has not yet read
-the result of, each at most one message (`bounds.message`). With that limit kept, no rejection leaves before the tool
-can read it; if the deployment does not keep it, the oldest short results leave first and are counted (`refused`).
-There is no queue in the SDK or the Admin User.
+stored without bound: at most 64 short results are kept (§5.1, the **notes ring**). The bound on how many inputs reach
+the Admin User is **assumed of the input API in front of the alias `admin`** (the Engine's external-input admission,
+outside the model): it admits at most 64 inputs whose results have not been read (forgotten), **counted over all
+inputs to that Admin User from all clients together**, never per client [owner decision of 26 December], each at most
+one message (`bounds.message`). **An unread refusal result is never overwritten:** while the notes ring holds 64
+unread notes (published in the Admin User's state, `notes`), the input API refuses every new input to `admin` at
+admission (HTTP 429, nothing reaches the Admin User), except a `forget` naming at least one held note's key, which
+frees a place before its own answer takes one. Should an input arrive anyway with the ring full (the deployment did
+not keep the limit), the Admin User stores nothing over the old notes: the input is consumed unrecorded and counted
+(`refused`). There is no queue in the SDK or the Admin User.
 
 | Input | Meaning | Recorded result under `key` |
 |---|---|---|
@@ -270,8 +274,8 @@ Compile rules [now]:
   a new key.
 - **[new]** `refused(ending)`: an order sent after `end`; nothing was done.
 - **Short results [new]:** `no_room`, `bad_order`, `ending`, and the answers of `forget` and `end` hold no key among the 256; they
-  are kept among the newest 64 short results, and the oldest beyond leaves (counted in `refused`). The tool reads
-  each before it submits 64 more inputs (§4.1, the input API's limit).
+  are kept in the notes ring of at most 64, each until the operator `forget`s it. None is ever pushed out by a newer
+  one: with 64 unread notes, new inputs are refused at admission (§4.1), not stored over old ones.
 - **[new]** a service's answer larger than the room reserved for it (`bounds.result`, for example a file's content) is
   recorded as `{too_large: {bytes, outcome}}`, with every end it named kept; the operator reads such content another way.
 - Every other result is the service's answer, unchanged.
@@ -391,8 +395,9 @@ Reads [new]: `bad_request` (a bad `limit`, `cursor` or `step`), `cursor_stale` (
 - **Admission [new, C1].** The Admin User takes an order only when fewer than 256 keys are held (orders taken, calls
   outstanding, results) and its state, with `bounds.result` reserved for every call outstanding, every `call` order
   taken but not yet sent, and the new one, stays within `bounds.state`; otherwise `refused(no_room)` (a short result). An accepted call's answer always has
-  its room. The input API's limit (§4.1) is what bounds the inputs reaching it; the Admin User stores no more than 64
-  short results.
+  its room. The input API's limit (§4.1, over all clients together) is what bounds the inputs reaching it; the Admin
+  User stores no more than 64 short results and never overwrites an unread one. The numbers 256 and 64 are
+  reference-implementation defaults (README §8a), committed in its state (`limits`).
 - **Lifetime and clean-up.** [now] neither executor bounds what it keeps: the Admin User's results and ends grow with
   every input (every supervisor command adds results under a fresh key); the Configurator's record of lifecycle requests grows with
   every one. **[new]** the Admin User drops results by `forget` and ends by `give_back` (the supervisor forgets each
@@ -486,8 +491,9 @@ arrive is bounded by the input API (Part I §4.1), outside the model.
 | `ends` | map[text, Endpoint] | `{root}` | ends held, by name | `answered` handler (adds); `serve` (removes a `give` end, a given-back end) | an answer's `ep`/`left`/[new] `resolvers`; removed when given | every value owned | within `bounds.service`; [now] unchecked |
 | `orders` | list[Order] | `[]` | inputs taken, not yet carried out | input handler (adds); `serve`/`ending` (removes) | input; carried out | key unique across `orders`, `calls`, `results` | inputs of one activation |
 | `results` | map[text, Out] | `{}` | the answer of each finished order | `answered`, `serve` | answer or own refusal (`no_such_end`); [new] removed by `forget` | key in exactly one of `orders`, `calls`, `results`, `notes` (`admin.py:41-44`) | [new] 256 keys in `orders`, `calls` and `results` together, and bytes: state + `bounds.result` × (outstanding calls + `call` orders in `orders`) ≤ `bounds.state` (C1); [now] unbounded (gap A-G1) |
-| `notes` [new] | list[{key, out}] | `[]` | short results: `no_room`, `bad_order`, `ending`, and the answers of `forget` and `end` | input handlers; `forget` | appended by a handler; the oldest removed when a 65th is appended; removed by `forget` | keys unique | 64 entries × (128-char key + small `out`) |
-| `refused` [new] | int | 0 | short results that left `notes` unread (the input API's limit was not kept) | input handlers | — | only grows | — |
+| `notes` [new] | list[{key, out}] | `[]` | the notes ring: short results `no_room`, `bad_order`, `ending`, and the answers of `forget` and `end`; published, so the input API can refuse at admission while it is full | input handlers; `forget` | appended by a handler only while fewer than `limits.notes` are held; removed only by `forget` (never pushed out unread) | keys unique; `len(notes) ≤ limits.notes` | `limits.notes` (default 64) entries × (128-char key + small `out`) |
+| `limits` [new, 26 December] | `{keys: int, notes: int}` | creator; defaults `{keys: 256, notes: 64}` | the reference-implementation defaults (README §8a) for held keys and the notes ring | never | creation | — | small |
+| `refused` [new] | int | 0 | inputs consumed unrecorded because the notes ring was full (the input API's limit was not kept); no note is ever dropped for them | input handlers | — | only grows | — |
 | `next_key`, `calls`, `links`, `answers`, `strays` | keyed bookkeeping (`keyed.py:53-60`) | defaults | own outstanding calls (`about` = operator key), what each callee may forget, owed answers, invalid messages | `call` (serve), `on_reply`, `on_call`, `tend` | per call / link | `calls` keys unique | `answers` ≤ 32 waiting (`keyed.py:127`) |
 
 `Order` [now, `admin.py:21-26`]: `key: text`, `to: text | None`, `req: map | None` (a call), `give: text | None`,
@@ -517,7 +523,9 @@ and `too_large` only.
 | README §1 | `release`, and every other well-formed standard message (`Stop`, `env`, `member`, prompts, …) | any | — | any | — | [now] `release` read and ignored; the others **deferred with no condition** (`keyed.py:187-191`, gap A-G3); [new] `strays += 1` | [new] consume | none |
 | — | uninterpretable bytes | any | — | any | — | `strays += 1` | consume | none |
 
-`note(key, out)` appends `{key, out}` to `notes`; when that makes 65, the oldest leaves and `refused += 1`. No handler
+`note(key, out)` appends `{key, out}` to `notes` when fewer than `limits.notes` (64) are held; with the ring full it
+stores nothing and `refused += 1` (no unread note is overwritten; the input API keeps such inputs out, §4.1). A
+`forget` drops the notes it names before its own answer is noted. No handler
 sends, transfers or closes; every effect of a message is an `Order`, a result or a note, carried out by a state
 function. The reply handler (`reply` row) records a service's `out` larger than `bounds.result` as
 `{too_large: {bytes, outcome}}`, keeping the ends it names.
@@ -570,12 +578,13 @@ meaning, a widening of an end's authority, or when the Admin User commits.
 
 ## A.7 Lifetime, clean-up and trust boundaries
 
-- `results`: [new] until `forget`; `notes` [new]: until `forget`, or the 65th newer note; `ends`: until given (`give`,
+- `results`: [new] until `forget`; `notes` [new]: until `forget` only (never pushed out unread); `ends`: until given (`give`,
   delivery's end is the service's) or [new] `give_back`; `orders`: until carried out; keyed `links` until the channel
   closes. Never dropped: an outstanding call or order, or the room reserved for its result.
 - **Trust boundary of admission [new, C1]:** the limit on inputs reaching the Admin User is kept by the input API in
-  front of the alias `admin` (Part I §4.1), outside the model; the Admin User's own bound is 256 keys, the reserved
-  result room and 64 notes, enforced in its handlers.
+  front of the alias `admin` (Part I §4.1), outside the model, over all clients together; it reads the published
+  `notes` and refuses new inputs while the ring is full. The Admin User's own bound is 256 keys, the reserved result
+  room and 64 notes, enforced in its handlers, which never overwrite an unread note.
 - **Trust:** the operator (alias credential) is trusted; the Admin User adds no check of its own on what services
   allow.
 
@@ -638,7 +647,7 @@ end [new]
 | A3 | no control field; never ends (`admin.py:73`) | `phase: OPEN \| ENDING \| ENDED`; `end` input |
 | A4 | resolver ends in an answer are not kept | kept as `<key>:resolver:<i>` |
 | A5 | `on_other` defers every well-formed message without a handler (`keyed.py:187-191`) | counted in `strays` and consumed |
-| A6 | every input taken with no room check (`admin.py:49-62`) | taken only with its result's room reserved; otherwise `refused(no_room)` as a short result in `notes` (64 newest); the input API bounds what arrives (decision C1, 28 December) |
+| A6 | every input taken with no room check (`admin.py:49-62`) | taken only with its result's room reserved; otherwise `refused(no_room)` as a short result in the notes ring (at most 64, never overwritten unread); the input API bounds what arrives over all clients and refuses at admission while the ring is full (decision C1, 28 December) |
 
 **Gaps:**
 - A-G1 `results` and `ends` unbounded; every supervisor command adds results under a fresh key
@@ -657,8 +666,9 @@ end [new]
   commit (existing: `tests/test_core_construction.py`, the operator calls, gives and delivers with a crash after every
   commit; a key is used once); `forget` and `give_back` shrink the state; `give_back` waits for an outstanding call;
   `end` terminates holding nothing; [new] with 256 keys held, or with no room to reserve a result, an order gets
-  `refused(no_room)` in `notes` and nothing is sent, while `forget` and `end` are taken; a 65th note pushes out the
-  oldest and counts it in `refused`; an order after `end` gets `refused(ending)`; a reply larger than `bounds.result`
+  `refused(no_room)` in `notes` and nothing is sent, while `forget` and `end` are taken; with 64 unread notes a further
+  input is not stored (counted in `refused`) and every earlier note is still there to read, and an input-API test
+  refuses inputs from two clients together once 64 are unread, while a `forget` of a held note is admitted; an order after `end` gets `refused(ending)`; a reply larger than `bounds.result`
   is recorded as `too_large` with its ends kept; with eight calls outstanding each reserving `bounds.result`, every
   reply is recorded (no commit refused for size); many `call` inputs taken in one activation, before any is sent, each
   reserve `bounds.result`, so the first that would not fit gets `no_room` and every sent call's reply still fits.

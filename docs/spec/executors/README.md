@@ -339,6 +339,15 @@ executors and has Part I only, plus what each side must hold.
 - **Helpers are allowed** for pure lookups and computation. Sending, passing ends and execution decisions stay visible
   in the state function. No dispatcher, scheduler, workflow engine, state-machine DSL, Agent runtime, static Agent YAML,
   implicit multi-executor client, multi-activation abstraction, hidden commit or hidden retry.
+- **Policy numbers are defaults, not protocol constants** [owner decision of 26 December]. Every number a
+  specification in this folder gives for a wait, a retry, a count of attempts or a bound (a helper's `close` waits,
+  a `resolver` retry, Auth's end-check lookups, Session's `keep_held` and `keep_created_total`, Admin's notes ring,
+  limits and ceilings) is a **reference-implementation policy default**. Another implementation may choose other
+  values; no caller may rely on one as part of the protocol. A value that affects execution (what is sent, when, or
+  what an answer says) is part of the executor's **committed state**, set at creation (`settings`, `limits` or a
+  named constant field) and, where the specification allows, changed only by a committed operation; it is never read
+  from the Worker's configuration. A Worker's own resource rule that changes no outcome (how long it keeps a process
+  or connection open) may stay in the Worker's configuration.
 - **Shared code** (typed messages and results, keyed request bookkeeping, pure endpoint checks, invariant checks,
   effect-recovery helpers, test and trace tools) is factored out only after it actually repeats, and never makes a
   public contract into a class to inherit. Reusing shared code does not excuse a specification from stating its own

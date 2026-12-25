@@ -272,7 +272,8 @@ the executor accepted `Stop` (§8): it takes no new call, nothing was sent.
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger `invoke` answer is
   cut to `ok {truncated, bytes}` (classes other than `read`) [now]. [new] A
   larger `list` is cut at a tool boundary, with `next`.
-- **Wait:** `mcp_timeout_s` (default 30 s) per request; past it, `uncertain`.
+- **Wait:** `timeout_s` (default 30 s, committed at creation; [now] the Worker's `mcp_timeout_s`) per request; past it,
+  `uncertain`. `mcp_session_idle_s` (300 s) is the Worker's own resource rule and changes no outcome (README §8a).
 - **What differs by server:** its tools and their schemas, per principal; the class; `dedup_ttl_ms` and
   `effect_deadline_ms` if the operator states them [now]; the transport (stdio or HTTP), which
   callers never see.
@@ -338,6 +339,7 @@ in `stopping`, every end given back over itself.
 | `resource` | `str`, `"mcp"` | what a `cred` must be issued for | creator only | creation | constant |
 | `effect` | `str`, `"nonrepeatable"` | the class | creator only | creation | never changes (`__init__.py:89-90`) |
 | `ends` | `"open" \| "bound"`, `"bound"` | [new] whether ends are bound | creator only | creation | constant |
+| `timeout_s` | `int`, 30 | [new, 26 December] the wait per request past which a call is `uncertain`: a reference-implementation default (README §8a), committed here; [now] the Worker's `mcp_timeout_s` | creator only | creation | constant |
 | `narrowed` | `dict[Endpoint, list[str] \| None]`; initial: with `ends: bound`, each end the creator named → `None`; with `ends: open`, `{}` | [new] (`bound` only) by the executor's own end: its tools; `None` is every tool | creator; `serve` adds in the commit of a `narrow`/`derive` `ok`; `closed` removes | creation or `ok` / channel closed | each key a live end of this executor; a made end's list ⊆ its maker's; empty with `ends: open`, always; ≤ state bound |
 | `limits` | `{effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke: bool, supersedable_invoke: bool}` | [new] the server's stated guarantees (F1); [now] read from the Worker's configuration (`__init__.py:104-108`) | creator only | creation | constant |
 | `manage` | `Endpoint \| null`, `null` | [new] the management end (A1 of 28 December) | creator only; cleared when its channel closes | creation | never a key of `narrowed`; ≤ 1 |
