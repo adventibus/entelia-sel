@@ -1,8 +1,30 @@
 # The shared contract of the standard executors
 
 **Status: proposal, for approval before any service changes.** Every executor specification in this folder builds on
-it. **[now]** is how the code behaves at the commit this branch starts from; **[new]** is proposed. Formal and the
-Engine are not changed by anything here.
+it. **[now]** is how the code behaves at the commit this branch starts from (`entelia-sel` `2534320`); **[new]** is
+proposed. Formal and the Engine are not changed by anything here. Revised 25 December after the owner's reviews of the
+master plan (`tmp/notes/master-plan.md`, Part 0 and C.4.1).
+
+## 0. Principles
+
+> **Every executor is an independently specified, isolated, and replaceable unit of execution. Composition depends
+> solely on explicit public contracts, never on another executor's implementation details.**
+
+**Simple contracts. Rich composition. Explicit execution.**
+
+- **What is standardised is the meaning of an interaction, not how an executor is built.** The answers, the authority
+  rules, the endpoint rules and the recovery promises below are the standard. No executor is required to use a shared
+  Tool class, a shared state layout or any `entelia_std` helper; those are conveniences.
+- **A normal call is a request and an answer.** The extra contracts (settling an unknown effect, resolvers, delegation,
+  discovery) are used only where they are needed, and never shown to a caller that does not need them.
+- **An executor's own recovery steps are never exposed to its callers.** A caller sees only the published answers.
+- **A caller knows only the other executor's public contract:** which requests exist, which answers can come, which
+  authority is needed, and which execution and recovery guarantees are given. Never its private state, backend,
+  transitions or number of commits.
+- **Each standard executor is useful alone:** a valid endpoint is enough to use it. Registry, Provider and Auth are
+  there when a caller needs discovery, creation or credentials, not on every path.
+- **The owner of a capability carries its complexity,** as explicit state and transitions of its own, never as logic
+  hidden in the SDK.
 
 ## 1. Request and answer
 
@@ -11,8 +33,19 @@ Engine are not changed by anything here.
   one of `ok`, `refused`, `uncertain`.
 - **Repeat [now]:** the same key and request gets the recorded answer. The same key with another request is
   `refused(conflict)`. `release {below}` says which keys the caller will not use again.
+- **Other surfaces, same promises [now]:**
+  - *Ingress executors* (Session Provider, User Session, Admin User) take authenticated outside inputs, each named by its own
+    key (`session`, `(lane, seq)`, `key`), and record exactly one of the three answers below in committed data, with the same
+    repeat rule.
+  - *Notices* (`withdraw`, `env`, `Stop`, `member`, prompts) have no answer; their effect shows in later answers.
+  - An operation that only lends a fresh end may serve a repeat again instead of returning the recorded answer, if its
+    specification says so (Registry `lookup` [now]); every other operation records its answer.
 - **Authority [now]:** it comes from the end a request arrived through, never from what the request says. An ID, a path or a
   name grants nothing.
+- **Holding an end and having authority are different things.** An end lets its holder ask; what it may do through that end
+  is decided by the service's own contract and state. A new or duplicated end of a Workspace has no scope until the
+  scope's holder `narrow`s or `derive`s it [now]; Auth binds a principal to an end in its state [now]. Every resource
+  executor (Device, Sandbox, Model, Auth) states what its ends carry.
 
 ## 2. What the three answers promise
 
@@ -30,6 +63,12 @@ Engine are not changed by anything here.
    or `ok` with the unknown effect named in it.
 3. **`refused` after something was sent needs proof** that nothing happened: the other system said so.
 4. **An operation that only reads may answer `refused(unavailable)`** whenever it cannot read, because rule 3 is met without proof.
+5. **A composite answers for all of its steps [new].** An executor whose request is served by several calls of its own may
+   answer `refused` only if none of those calls changed anything outside. Once one did, it answers `ok` with its own
+   result schema saying what was done, for example
+   `{"ok": {"status": "partial", "steps": [{"operation": "save", "status": "completed"}, {"operation": "execute", "status": "refused"}]}}`,
+   and an unknown step is named in it as in section 5. Each executor says this in its own schema and state; there is no
+   workflow runtime.
 
 ### Where the code breaks these rules today
 
@@ -44,6 +83,10 @@ Engine are not changed by anything here.
 **Checked and already right:** an MCP server that did its work and died before answering is `uncertain`.
 
 **To check with the Sandbox specification:** a container command whose runtime stops answering is reported `ok` with exit -1.
+
+**A composite that breaks rule 5:** `examples/compositions/script_runner.py` answers `refused` when `Sandbox.run` is refused,
+though its own `Workspace.write` already saved the script. It is fixed to rule 5, with a test that loses the Worker between
+the two steps.
 
 ## 3. What a backend must tell its service [new]
 
@@ -85,18 +128,46 @@ loses the call's name. Nobody can settle it, and after 64 such calls the executo
 reproduced with `examples/compositions/word_count.py`: calls 65 to 70 were all refused
 (`tests/test_compositions.py`).
 
-**Proposed: whoever answers `uncertain` keeps the duty until someone takes it over.** One small part in `entelia_std`, used
-by the Agent and by everyone else, with no change to the SDK:
+**Proposed: whoever answers `uncertain` keeps the duty until someone takes it over.** One small optional part in
+`entelia_std` is available to the Agent and to everyone else (no executor must use it), with no change to the SDK:
 
 - the caller's state keeps each unsettled call: whose it is, its `call_id` and its request's name;
 - where the Tool can find out by itself (`reconcile`), the caller asks it to;
 - otherwise the caller hands a `resolver` to the one it answers.
+- **a caller that retries a repeat-safe operation still closes the old entry:** after the retry's answer it records
+  `not_happened` or `happened` for the first call (basis `repeatable`, where the operation's specification marks it
+  repeat-safe), so unsettled entries never pile up to the bound by retries.
 
-**Open question for approval: how a resolver travels.** Refusals and `uncertain` carry no endpoint [now, `programs.md` §2.1]. So either:
+**How a resolver travels: (a), decided 25 December.** Refusals and `uncertain` carry no endpoint [now, `programs.md` §2.1],
+and that stays. A Tool's own call still answers plain `uncertain`. A composite whose answer depends on an unknown effect it can
+hand over answers `ok {…, unknown, resolvers, more?}`, transferring the resolver ends in that commit, as the Agent does today
+(under the name `uncertain` [now]). The one shape every specification uses:
 
-- **(a) recommended:** the answer is `ok {unknown: [{call_id, what}], resolvers: [...]}`, which is what the Agent does today; plain
-  `uncertain` stays for a Tool's own calls; or
-- **(b)** `uncertain` may carry one endpoint. That changes a protocol rule, and Formal would have to be checked first.
+```
+unknown:   [{call_id: str | null, what: {tool?: str, op?: str, request?: object}}]
+resolvers: [{ep: <end>, calls: [call_id]}]
+more:      bool            # present and true when the list was cut; the rest stays with the answerer
+``` Option (b), an endpoint on `uncertain`, would change a protocol rule and is not taken.
+
+**The five questions, answered:**
+
+1. **Which outside call a resolver stands for:** exactly the `call_id`s the Tool named when it made it; it can do nothing
+   else, and it names no other call [now].
+2. **Who observes and who decides:** the holder of a resolver may `check_effect` (observe) and `record_resolution`
+   (decide: `happened` or `not_happened`; whether a retry is safe follows from them [now]). The first decision recorded is
+   final; a later different one is `refused(already_resolved)` [now], kept apart from a key's `conflict`.
+3. **When the caller does not take it:** the composite keeps the duty. It keeps each unsettled entry in its own state, asks
+   the Tool to `reconcile` where the Tool can find out alone, and lists the entry in its own answers (`unknown`) and in any
+   `inspect` it offers. Its entries count against its stated bound; at the bound it refuses new effectful requests with
+   `unresolved_effects` rather than forget one.
+4. **Delegation through several executors:** a resolver is an ordinary end. Transferring it moves the right; duplicating it
+   shares the right, and the first decision still wins. A composite that passes a resolver up keeps no duty for it.
+5. **After `release` and after the end:** releasing a call's key never drops its unsettled entry; the Tool keeps it until it
+   is decided [now]. An executor with unsettled entries it still owns may end only after transferring their resolvers to the
+   one it answers or to its own creator; otherwise it does not terminate. The Tool's own record survives either way.
+
+All of this lives in each executor's state and in one optional helper in `entelia_std`; none of it is an SDK concept, and a
+request with no unknown effect carries nothing extra.
 
 **One sentence of `programs.md` §2.2 needs a warning:** "a caller that still wants the effect retries under a new key". That can do the
 effect twice, so it may be done only after the first call is settled, or by someone who accepts that.
@@ -106,26 +177,69 @@ effect twice, so it may be done only after the first call is settled, or by some
 - **Lending [now]:** a service that gives access duplicates its own channel and transfers the new end in the commit of its `ok`.
 - **Giving back [now]:** the holder transfers the end over itself; the service then holds both ends and closes the channel. An end is
   given back only when no open call uses it.
-- **Narrower access is made only by the service itself** (`narrow`, `derive`) [now]. A duplicate carries everything the original
-  could do, so an executor never passes a duplicate to someone who should have less.
+- **Narrower access is made only by the service itself** (`narrow`, `derive`) [now]. What a duplicate of an end can do is the
+  service's to say: some services bind authority to the end in their state (Workspace scopes, Auth principals), so a plain
+  duplicate gets nothing; others give every end the same rights. Each specification states which. An executor never passes
+  an end to someone who should have less unless the service's contract says that end carries less.
+- **Approvals bind to what they approve [new]:** the end (binding), the operation, the tool's revision, `input_digest`
+  (`sha256:` + hex of the JCS form of the whole input) and the `scope`, never a tool name alone. **`scope` means the
+  authority of the end the call goes through, including its principal**; how long an approval lasts is `expires {uses,
+  until?}`, a separate field. The approval's answer is `{choice, note?}`; the asker checks `choice == "approve"` and
+  re-checks every bound field before sending.
 - **Using and managing are different ends [new]:** operations that end or suspend something for everybody need a management end.
+- **Refusal names shared by all [new]:** `not_permitted` when the end lacks the right for the operation; `no_scope` /
+  `unbound` when the end carries no authority at all (a plain duplicate); `not_allowed` only for a policy that refuses what
+  the end may otherwise ask (Provider); `conflict` only for a key reused with another request; `version_conflict
+  {version}` when an `expected_version` does not hold; `unknown_op`, `bad_request`, `unavailable` as their names say.
+- **Ending words [new]:** `stop` ends the current work and keeps the executor; the `Stop` notice ends the executor;
+  `close` ends it and hands over its duties (open calls, unknown effects, lent ends); `dispose` removes a resource the
+  caller owns. Each specification says which it accepts.
+- **Revisions [new]:** where a `describe` exists, each operation (or, for MCP, each tool) has a `revision`
+  (`describe.ops[op].revision`, a string); every Tool's `describe` also has `effects` (its class and which operations are
+  repeat-safe).
 - **An answer about something another caller started needs that caller's end [new]:** otherwise it is `unknown`, as for one that
   never existed.
 
 ## 7. Limits
 
 - **Every executor states its largest state [now, `bounds`],** and leaves a request unread while its answer has no room.
-- **Every list says when it was cut [new]** and how to go on.
+- **Every list says when it was cut [new], in one form:** request `{limit?: int, cursor?: str}`; answer has `next: str`
+  if and only if it was cut, to pass as `cursor`. A cursor is stable only as the specification states.
 - **An idle executor holds no Worker [now]** and names every outside resource it still keeps [new].
 
 ## 8. What every specification in this folder contains
 
-1. **Public contract:** operations, request, result, refusals, authority, and what `uncertain` means for each.
-2. **Program design:** the state's fields and invariants; each handler's accept, refuse and defer; each transition's guard, sends,
-   commit and postcondition; ends held, lent and given back; rest and termination.
-3. **Backend contract:** what a backend guarantees, by section 3's kinds, and its limits.
-4. **Worker realization:** the outside call against the commits, with the Worker lost at each point.
-5. **Composition:** one use with no Agent.
+Every file `<executor>.md` has two parts, kept apart. **Part I must be enough to use the executor; nobody needs Part II to
+call it.** Part II is written in full for whoever builds or replaces the executor.
+
+**Part I: public contract**
+1. Purpose and boundary: what it does, and what it explicitly does not.
+2. Ends and authority: which ends exist (use, manage, admin), what each carries, how one is obtained, what a duplicate
+   carries, how narrower ends are made.
+3. Operations: for each, the typed request, the result, every refusal reason, what `uncertain` means for it, whether a
+   repeat is harmless, and its effect class.
+4. Capabilities: what `describe` (where offered) reports, and what may differ by backend.
+5. Guarantees and limits: ordering, bounds, cut lists, what is kept and for how long.
+6. Failure and recovery as the caller sees it: what to do on each answer.
+7. Endpoint rules: lending, giving back, closing, what is passed in answers.
+8. Use with no Agent: a short example.
+
+**Part II: internal design**
+1. State: every field, its type, invariants, initial states, rest and termination.
+2. Handlers: accept, refuse and defer, per message.
+3. Transitions and control states: guard, sends, commit boundary, postcondition; which runs when several could.
+4. Ends held, lent and given back, by field.
+5. Backend contract: what a backend must guarantee (`NotSent`, `Rejected`, `Unknown`), optional abilities, stated limits.
+6. Worker realization: the outside call against the commits, with the Worker lost at each point.
+7. Traces: normal, refused, partly failed, stopped, recovered.
+8. [now] versus [new]: every difference from the code, with file references.
+9. Tests that prove it, including isolation: used from Part I alone, internals changed with no caller change, the backend
+   swapped, used without Registry, Provider or Agent, failures handled by the published answers only.
+
+**The files:** `workspace.md`, `sandbox.md`, `attachment.md` (how a Sandbox uses a Workspace without either depending on
+the other's internals), `model.md`, `tool.md` (the shared effect contract), `mcp.md`, `auth.md`, `interaction.md`,
+`registry.md`, `provider.md`, `session.md` (Session Provider and User Session), `admin.md` (Admin and Configurator),
+`agent.md` (the general Agent, including `offer_tool`). The questions left for the owner are merged in `open-questions.md`.
 
 ## 9. What the first three examples showed
 
