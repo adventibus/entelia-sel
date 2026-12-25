@@ -845,10 +845,15 @@ def credential(c: Commit) -> Any:
 
 
 def rebound(e: str, principal: str, resources: list | None = None) -> Callable[[dict], None]:
+    """The end's binding to ``principal`` and ``resources``: ``grants`` (each resource, any scope) in Auth's format 5, its
+    ``resources`` in an earlier one."""
     def change(x: dict) -> None:
         for b in x["bound"]:
             if end(b["end"]) == e:
-                b.update(principal=principal, resources=resources)
+                if x["format"] >= 5:
+                    b.update(principal=principal, grants=None if resources is None else [{"resource": r, "scopes": None} for r in resources])
+                else:
+                    b.update(principal=principal, resources=resources)
     return change
 
 

@@ -84,10 +84,16 @@ class AuthContract(Contract):
             scope = r.get("scope") if isinstance(r, dict) else None
             if not self.allow(who[0], f"credential:{resource}") and not (scope and self.allow(who[0], f"credential:{resource}:{scope}")):
                 self.fail("credential", c, f"{where}: not allowed to {who[0]}")
-            # a reference for the resource asked (auth.md §4: ``{cred, resource, scope, expires_at}``), or a pending flow
-            reference = set(r) == {"cred", "resource", "scope", "expires_at"} and isinstance(r["cred"], str) \
-                and REFERENCE.fullmatch(r["cred"]) and r["resource"] == resource and isinstance(r["scope"], str)
-            if not reference and not (set(r) == {"authorize", "pending"} and isinstance(r["authorize"], str)):
+            # a reference for the resource asked (auth.md §4: ``{cred, resource, scope, expires_at}``), or a pending flow;
+            # a state of format 4, in a retained history, answered by its contract then: ``{cred}`` or ``{authorize}``
+            if c.view.get("format") == 4:
+                reference = set(r) == {"cred"} and isinstance(r["cred"], str) and REFERENCE.fullmatch(r["cred"])
+                pending = set(r) == {"authorize"}
+            else:
+                reference = set(r) == {"cred", "resource", "scope", "expires_at"} and isinstance(r["cred"], str) \
+                    and REFERENCE.fullmatch(r["cred"]) and r["resource"] == resource and isinstance(r["scope"], str)
+                pending = set(r) == {"authorize", "pending"}
+            if not reference and not (pending and isinstance(r["authorize"], str)):
                 self.fail("credential", c, f"{where}: the answer is neither a reference nor a pending flow")
 
     @staticmethod
@@ -96,7 +102,8 @@ class AuthContract(Contract):
             return admin and b == (q.get("principal"), None)
         if q["op"] != "derive" or parent is None or b[0] != parent[0]:
             return False
-        asked = q.get("resources")
+        grants = q.get("grants")            # format 5: ``[{resource, scopes?}]``; format 4: ``resources``
+        asked = [g.get("resource") for g in grants if isinstance(g, dict)] if isinstance(grants, list) else q.get("resources")
         for limit in (parent[1], asked):
             if limit is not None and (b[1] is None or not set(b[1]) <= set(limit)):
                 return False

@@ -137,11 +137,32 @@ def agent(x: dict) -> dict:
                             for u in x.get("uncertain", []) if u.get("asked") or u.get("decision")]}
 
 
-# By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
-FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {("std.registry", 3): registry, ("std.registry", 4): registry, ("std.provider", 3): service, ("std.provider", 4): service,
-         ("std.admin", 3): service, ("std.admin", 4): service, ("std.configurator", 4): service, ("std.configurator", 5): service,
-         ("std.model", 3): tool, ("std.model", 4): tool, ("std.mcp", 4): tool, ("std.mcp", 5): tool, ("std.auth", 4): auth, ("std.auth", 5): auth_grants, ("std.workspace", 4): workspace, ("std.workspace", 5): workspace5,
-         ("std.sandbox", 4): sandbox, ("std.sandbox", 5): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
+# What a ``Tool`` (``record.RecordState``, ``tool.ToolState``) leaves out when it is at its default.
+TOOL = {**KEYED, "work": [], "record": [], "low": {}, "resolvers": {}, "ledger_id": "", "ledger_seq": 0}
+
+
+def older(form: Callable[[dict], dict], left_out: dict) -> Callable[[dict], dict]:
+    """The form of a superseded format, in a retained history: the fields that format's code left out at their defaults
+    (its ``omit_defaults``) read as those defaults, then shown as the current form shows them. Only reading: nothing
+    converts a state for a package."""
+    return lambda x: form({**left_out, **x})
+
+
+# By type and state format: a retained history may hold states of an earlier one. ``state_of`` completes only the format a
+# type's code writes now; an earlier one is completed here with what its code left out.
+FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
+    ("std.registry", 3): older(registry, KEYED), ("std.registry", 4): registry,
+    ("std.provider", 3): older(service, {**KEYED, "provs": [], "passing": [], "record": [], "changes": [], "below": {}}),
+    ("std.provider", 4): service,
+    ("std.admin", 3): older(service, KEYED), ("std.admin", 4): service,
+    ("std.configurator", 4): older(service, {**KEYED, "namespace": ""}), ("std.configurator", 5): service,
+    ("std.model", 3): older(tool, TOOL), ("std.model", 4): tool, ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): tool,
+    ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): auth_grants,
+    ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): workspace5,
+    ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}), ("std.sandbox", 5): sandbox,
+    ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions,
+    ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user,
+    ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

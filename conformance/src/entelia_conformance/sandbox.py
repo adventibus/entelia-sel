@@ -19,6 +19,7 @@ from .tools import introduced
 from .workspace import inside
 
 COMMANDS = ("run", "start")
+COMMANDS_4 = ("run", "start", "poll", "cancel")    # format 4's commands
 
 
 class SandboxContract(Contract):
@@ -59,16 +60,19 @@ class SandboxContract(Contract):
         entries = {(end(e["via"]), e["key"]): e for e in c.final.get("record") or []}
         mode = c.final.get("mode", "rw")
         writes_back = mode == "rw" and c.final.get("connection", "copy") == "copy"
+        old_format = c.final.get("format") == 4     # in a retained history: every command attached, its ``dir`` in ``prefix``
         for via, k, q, out in introduced(c):
-            if mode == "standalone" or outcome(out) != "ok" or not (q["op"] in COMMANDS or q["op"] == "poll" and writes_back):
+            command = q["op"] in COMMANDS_4 if old_format else q["op"] in COMMANDS or q["op"] == "poll" and writes_back
+            if mode == "standalone" or outcome(out) != "ok" or not command:
                 continue
             self.met["command result"] += 1
             got = entries[via, k].get("attached")
-            prefix = ((got or {}).get("attachment") or {}).get("scope", {}).get("prefix")
+            prefix = (got or {}).get("prefix") if old_format else ((got or {}).get("attachment") or {}).get("scope", {}).get("prefix")
+            cwd = q.get("dir" if old_format else "cwd")
             if got is None:
                 self.fail("attached", c, f"{q['op']}({k}) done with no credential")
-            elif q.get("cwd") and not inside(q["cwd"], prefix):
-                self.fail("attached", c, f"{q['op']}({k}) in {q['cwd']!r}, outside {prefix!r}")
+            elif cwd and not inside(cwd, prefix):
+                self.fail("attached", c, f"{q['op']}({k}) in {cwd!r}, outside {prefix!r}")
 
     def binding(self, c: Commit, ws: str | None) -> None:
         assert c.final is not None  # ``step`` calls it only with a final state
