@@ -31,10 +31,14 @@ from typing import Any
 from .commits import Commit, Contract, dual, end, ok, outcome
 from .tools import introduced, record
 
-CHANGES = ("write", "delete", "write_part", "write_end", "write_cancel")
+CHANGES = ("write", "delete", "mkdir", "move", "edit", "write_part", "write_end", "write_cancel")
+LOCAL = ("narrow", "derive", "attach", "describe", "holders", "close", "check_effect", "record_resolution", "resolver",
+         "reconcile", "unsettled")     # no file operation: W2 asks nothing of them
+MANAGEMENT = ("uploads", "cancel_upload")   # through the management end: staged parts only, no caller's path
 UPLOAD = ("write_part", "write_end", "write_status", "write_cancel")
 NEXT = re.compile(r"(?:wrong_order|missing_part): the next part starts at (\d+)")
-SCOPE_REFUSALS = ("no_scope", "out_of_scope", "beyond_scope", "bad_request", "program_error")  # tell nothing of the storage
+SCOPE_REFUSALS = ("no_scope", "out_of_scope", "beyond_scope", "bad_request", "program_error", "not_permitted", "ending",
+                  "unsupported")  # tell nothing of the storage
 
 
 def segments(path: Any) -> list[str] | None:
@@ -148,29 +152,36 @@ class WorkspaceContract(Contract):
                 if outcome(out) != "ok":
                     continue
                 self.met["W3 attachment"] += 1
-                cred = ok(out)
-                given = (cred.get("prefix"), cred.get("mode"))
+                got = ok(out) or {}
+                att = got.get("attachment") or {"scope": got, "resource": got.get("resource")}  # format 4's flat credential
+                given = ((att.get("scope") or {}).get("prefix"), (att.get("scope") or {}).get("mode"))
                 asked = (q.get("prefix", given[0]), q.get("mode", given[1]))
                 if scope is None or not below(given, scope) or not below(given, asked):
-                    self.fail("W3", c, f"{where}: a credential for {given}, the end's scope {scope}")
-                if (cred.get("driver"), cred.get("resource")) != (c.view.get("driver"), c.view.get("resource")):
-                    self.fail("W3", c, f"{where}: a credential for another resource")
+                    self.fail("W3", c, f"{where}: an attachment for {given}, the end's scope {scope}")
+                if att.get("resource") != c.view.get("resource"):
+                    self.fail("W3", c, f"{where}: an attachment for another resource")
+            elif op in LOCAL or op in MANAGEMENT:
+                continue
             else:
                 if op in UPLOAD and q.keys() >= {"path", "upload", "size", "sha256"}:
                     self.parts(c, where, scope, q, out)
-                allowed = scope is not None and inside(q.get("path"), scope[0]) and (op not in CHANGES or scope[1] == "rw")
+                paths = [q.get(f) for f in (("from", "to") if op == "move" else ("path",))]
+                if op in ("glob", "search") and "path" not in q and scope is not None:
+                    paths = [scope[0]]
+                allowed = scope is not None and all(inside(p, scope[0]) for p in paths) and (op not in CHANGES or scope[1] == "rw")
                 if outcome(out) == "ok":
                     self.met["W2 operation"] += 1
                     if not allowed:
                         self.fail("W2", c, f"{where} on {q.get('path')!r} done, the end's scope {scope}")
                 elif not allowed:
                     self.met["W2 operation refused by scope"] += 1
-                    why = str(out.get("refused", "")).split(":")[0] if isinstance(out, dict) else ""
+                    r = out.get("refused", "") if isinstance(out, dict) else ""
+                    why = r.get("why", "") if isinstance(r, dict) else str(r).split(":")[0]
                     if why not in SCOPE_REFUSALS and not (why == "read_only" and inside(q.get("path"), (scope or ("",))[0])):
                         self.fail("W2/told", c, f"{where} on {q.get('path')!r}, outside the scope {scope}, refused {why!r}")
         for (via, k), v in record(c.final).items():  # an invocation started but unsettled: scoped too
-            if v[0] == "intent" and (via, k) not in record(c.view) and v[1]["op"] not in ("narrow", "derive", "attach") \
-                    and (via not in s0 or not inside(v[1].get("path"), s0[via][0])):
+            if v[0] == "intent" and (via, k) not in record(c.view) and v[1]["op"] not in (*LOCAL, *MANAGEMENT) \
+                    and (via not in s0 or not inside(v[1].get("from" if v[1]["op"] == "move" else "path", s0[via][0]), s0[via][0])):
                 self.fail("W2", c, f"{v[1]['op']}({k}) through {via} begun outside the scope {s0.get(via)}")
 
     def parts(self, c: Commit, where: str, scope: tuple | None, q: dict, out: Any) -> None:

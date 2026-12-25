@@ -42,7 +42,8 @@ from .checks import resolution
 # the operations that invoke something outside, by Tool type, with the request fields that are not
 # part of the call's identity (a credential reference may be renewed between two deliveries)
 EXTERNAL = {
-    "std.workspace": ({"attach", "write", "delete", "write_part", "write_end", "write_cancel"}, ()),  # reads change nothing
+    "std.workspace": ({"write", "delete", "mkdir", "move", "edit", "write_part", "write_end", "write_cancel", "cancel_upload"},
+                      ()),  # reads change nothing; ``attach`` and the other local operations call no backend
     "std.sandbox": ({"run", "start", "poll", "cancel", "dispose"}, ()),
     "std.mcp": ({"list", "invoke"}, ("cred",)),
     "std.auth": ({"acquireCredential", "resolveAuthorization", "refreshCredential", "revoke"}, ()),

@@ -142,8 +142,9 @@ def test_a_workspace_keeps_any_bytes_and_answers_them_as_base64(backend, tmp_pat
     op = lambda req: Workspace.operate(store, "users", "/users/alice", "rw", req["path"], req)  # noqa: E731
     assert "ok" in op({"op": "write", "path": "/users/alice/x.bin", "encoding": "base64", "data": b64})
     assert unversioned(op({"op": "read", "path": "/users/alice/x.bin", "encoding": "base64"})) == {"ok": {"data": b64}}
-    assert op({"op": "read", "path": "/users/alice/x.bin"}) == {"refused": "not_found"}
-    assert op({"op": "write", "path": "/users/alice/y.bin", "encoding": "base64", "data": "%%%"}) == {"refused": "bad_request"}
+    assert op({"op": "read", "path": "/users/alice/x.bin"}) == {"refused": "not_text"}
+    assert op({"op": "write", "path": "/users/alice/y.bin", "encoding": "base64", "data": "%%%"}) == \
+        {"refused": {"why": "bad_request", "field": "data"}}
     created = {"op": "write", "path": "/users/alice/z.bin", "encoding": "base64", "data": b64, "exclusive": True}
     assert "ok" in op(created) and "ok" in op(created)  # a retry of the same bytes
     assert op({**created, "data": base64.b64encode(b"other").decode()}) == {"refused": "exists"}

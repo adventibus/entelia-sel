@@ -16,7 +16,7 @@ from entelia.raw import Endpoint, Init
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
-from entelia_workspace import Scope, Workspace, WorkspaceState, parts, targets
+from entelia_workspace import EffectClass, Limits, Scope, Workspace, WorkspaceState, parts, targets
 from entelia_workspace.backend import OutOfScope
 from entelia_workspace.storage import LocalStorage
 
@@ -27,19 +27,17 @@ from inprocess import Bench
 A, B = "/u/alice", "/u/bob"
 END = Endpoint(Init(0), "+")
 PATH = "/u/alice/docs/report.pdf"
-SMALL = {"max_file_bytes": 1 << 20}
+SMALL = Limits(max_file_bytes=1 << 20)
 
 
 @pytest.fixture(params=["local", "s3"])
 def store(request, tmp_path):
-    runtime.configure(dict(SMALL))
     if request.param == "local":
         (tmp_path / "users").mkdir()
         yield LocalStorage({"storage": {"users": str(tmp_path / "users")}})
     else:
         m = request.getfixturevalue("minio")
         yield s3_storage(m["url"], root="p-" + hashlib.sha256(request.node.name.encode()).hexdigest()[:12])
-    runtime.configure({})
 
 
 def content(n: int, seed: int = 1) -> bytes:
@@ -49,12 +47,13 @@ def content(n: int, seed: int = 1) -> bytes:
 class Client:
     """An upload as the app makes it."""
 
-    def __init__(self, store: Any, data: bytes, upload: str = "up-1", path: str = PATH, scope: str = A, mode: str = "rw", **said: Any) -> None:
-        self.store, self.data, self.scope, self.path, self.mode = store, data, scope, path, mode
+    def __init__(self, store: Any, data: bytes, upload: str = "up-1", path: str = PATH, scope: str = A, mode: str = "rw",
+                 limits: Limits = SMALL, **said: Any) -> None:
+        self.store, self.data, self.scope, self.path, self.mode, self.limits = store, data, scope, path, mode, limits
         self.said = {"path": path, "upload": upload, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), **said}
 
     def call(self, op: str, **more: Any) -> dict:
-        return Workspace.operate(self.store, "users", self.scope, self.mode, self.path, {"op": op, **self.said, **more})
+        return Workspace.operate(self.store, "users", self.scope, self.mode, self.path, {"op": op, **self.said, **more}, self.limits)
 
     def part(self, at: int, n: int, data: bytes | None = None) -> dict:
         data = self.data[at:at + n] if data is None else data
@@ -94,7 +93,7 @@ def test_every_part_may_be_sent_again(store):
     assert c.part(0, 1000) == c.part(0, 1000) == P.ok({"next": 1000, "size": 2500})
     c.part(1000, 1000)
     assert c.part(0, 1000) == P.ok({"next": 2000, "size": 2500})  # an earlier one, late
-    assert c.part(0, 1000, b"x" * 1000)["refused"].startswith("conflict")
+    assert c.part(0, 1000, b"x" * 1000)["refused"].startswith("part_conflict")
     c.part(2000, 500)
     assert "ok" in c.call("write_end") and c.now() == c.data
 
@@ -155,9 +154,10 @@ def test_uploads_to_one_path_do_not_mix(store):
 
 
 def test_bounds_of_files_parts_and_what_is_staged(store):
-    runtime.configure({"max_file_bytes": 3000, "upload_bytes": 2000})
-    assert Client(store, content(3001)).part(0, 10) == P.refused("too_large: 3001 bytes, at most 3000 in one file")
-    one, two, bob = Client(store, content(3000)), Client(store, content(1500), upload="b"), Client(store, content(1500), path="/u/bob/x", scope=B)
+    tight = Limits(max_file_bytes=3000, upload_bytes=2000)     # the executor's committed limits
+    assert Client(store, content(3001), limits=tight).part(0, 10) == P.refused("too_large: 3001 bytes, at most 3000 in one file")
+    one, two = Client(store, content(3000), limits=tight), Client(store, content(1500), upload="b", limits=tight)
+    bob = Client(store, content(1500), path="/u/bob/x", scope=B, limits=tight)
     one.part(0, 1000)
     two.part(0, 900)
     assert two.part(900, 600) == P.refused("quota: 1900 bytes are staged, at most 2000")
@@ -165,7 +165,6 @@ def test_bounds_of_files_parts_and_what_is_staged(store):
     assert one.call("write_cancel") == one.call("write_cancel") == P.ok()
     two.part(900, 600)
     assert "ok" in two.call("write_end") and one.call("write_status")["ok"]["next"] == 0
-    runtime.configure(dict(SMALL))
     for i in range(parts.OPEN):
         assert "ok" in Client(store, content(20, i), upload=f"many-{i}").part(0, 10)
     assert Client(store, content(20, 99), upload="one-more").part(0, 10)["refused"].startswith("too_many_uploads")
@@ -222,7 +221,7 @@ def test_what_is_staged_is_no_users_and_no_sandboxs(tmp_path, monkeypatch):
     from entelia_sandbox import attachment
     d = tmp_path / "w"
     d.mkdir()
-    runtime.configure({**SMALL, "storage": {"users": str(d)}})
+    runtime.configure({"storage": {"users": str(d)}})
     store = LocalStorage({"storage": {"users": str(d)}})
     targets.stamp(store, "users")
     c = Client(store, b"abcdef", scope="/", path="/a.txt")
@@ -236,7 +235,7 @@ def test_what_is_staged_is_no_users_and_no_sandboxs(tmp_path, monkeypatch):
         assert ask({"op": "list", "path": "/.entelia"}) == P.ok({"names": ["mine"]})
         for path in (parts.STAGE, staged, f"{parts.STAGE}/new"):
             for op in ("list", "stat", "read", "write", "delete", "write_part"):
-                assert ask({"op": op, "path": path, "text": "x"})["refused"].startswith("out_of_scope"), (op, path)
+                assert ask({"op": op, "path": path, "text": "x"})["refused"]["why"] == "out_of_scope", (op, path)
         root = {"scope": {"prefix": "/", "mode": "rw"}, "excluded": []}   # whatever the issuer excludes
         assert not any(".entelia" in n for n in attachment.local_files(d, attachment.Excluded(root)))
         assert attachment.Excluded(root)(staged.lstrip("/"))
@@ -339,24 +338,22 @@ def test_two_workers_end_one_upload_at_once(store):
 # ---- abandoned --------------------------------------------------------------------------------------------
 
 
-def test_uploads_nobody_continues_are_removed_by_the_worker(store):
-    """By its thread, with no call needed; one that gets parts stays."""
-    cfg = {**SMALL, "upload_ttl_s": 2.0}
+def test_uploads_nobody_continues_are_removed_by_the_sweep(store):
+    """By the Workspace's guarded step (``parts.sweep``, workspace.md §5.1 (f)), never by a thread of the Worker; one
+    that got a part within ``upload_ttl_s`` stays."""
     gone, kept = Client(store, content(900), upload="gone"), Client(store, content(9000), upload="kept")
     gone.part(0, 400)
-    parts.keep_swept(("test", id(store)), store, "users", cfg)
-    try:
-        deadline = time.monotonic() + 15
-        at = 0
-        while gone.call("write_status")["ok"]["next"]:
-            assert time.monotonic() < deadline
-            at = kept.part(at, 100)["ok"]["next"] if at < 9000 else at
-            time.sleep(0.2)
-        assert kept.call("write_status")["ok"]["next"] == at > 0
-        assert all(s.split("/")[1] == kept_name(kept) for s in kept.staged())
-        assert gone.call("write_end")["refused"].startswith("missing_part") and gone.now() is None
-    finally:
-        parts._swept.pop(("test", id(store)))
+    deadline, at, removed = time.monotonic() + 15, 0, 0
+    while not removed:                  # the storage's clock says the age (S3: whole seconds)
+        assert time.monotonic() < deadline
+        at = kept.part(at, 100)["ok"]["next"]
+        removed = parts.sweep(store, "users", 2.0)
+        time.sleep(0.2)
+    assert removed == 1
+    assert kept.call("write_status")["ok"]["next"] == at > 0
+    assert all(s.split("/")[1] == kept_name(kept) for s in kept.staged())
+    assert gone.call("write_end")["refused"].startswith("missing_part") and gone.now() is None
+    assert parts.sweep(store, "users", 2.0) == 0
 
 
 def kept_name(c: Client) -> str:
@@ -382,7 +379,8 @@ def test_a_reader_of_ranges_can_tell_that_the_file_changed(store):
 
 
 def workspace() -> Bench:
-    return Bench(Workspace, lambda own: WorkspaceState(resource="users", scopes=[Scope(own.a, A, "rw")]))
+    """Configured ``idempotent``: under ``nonrepeatable`` a read takes the ledger as every call does."""
+    return Bench(Workspace, lambda own: WorkspaceState(resource="users", effect_class=EffectClass.IDEMPOTENT, scopes=[Scope(own.a, A, "rw")]))
 
 
 @pytest.fixture
@@ -397,7 +395,7 @@ def users(tmp_path):
 
 
 def test_reads_are_served_without_a_ledger_and_writes_are_not(users):
-    """The class of the Tool stays one, ``idempotent``; only what changes something is reserved."""
+    """Under the class ``idempotent``, only what changes something is reserved."""
     local, cfg = users
     local.write("users", A, PATH, "hi")
     runtime.configure(cfg)  # no ``effect_ledger``
@@ -408,7 +406,7 @@ def test_reads_are_served_without_a_ledger_and_writes_are_not(users):
     assert len(outs) == 4 and all("ok" in out for out in outs.values()), outs
     assert all((k.st.value, k.call_id) == ("done", None) for k in b.state.record) and not b.state.ledger_id
     for req in ({"op": "write", "text": "x"}, {"op": "delete"}, {"op": "write_part", **up, "offset": 0, "data": "eA=="},
-                {"op": "write_end", **up}, {"op": "write_cancel", **up}, {"op": "attach"}):
+                {"op": "write_end", **up}, {"op": "write_cancel", **up}):  # ``attach`` is local: no storage call
         b = workspace()
         b.send("a", (9, {"path": PATH, **req}))
         with pytest.raises(effects.Unusable):

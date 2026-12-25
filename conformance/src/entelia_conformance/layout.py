@@ -74,6 +74,11 @@ def workspace(x: dict) -> dict:
     return {**tool(x), "scopes": [[s["end"], s["prefix"], s["mode"]] for s in x["scopes"]]}
 
 
+def workspace5(x: dict) -> dict:
+    """Format 5: the executor's class is committed (``effect_class``), and it has an ending."""
+    return {**workspace(x), "effect": x["effect_class"], "closing": None if x["phase"] == "serving" else x["phase"]}
+
+
 def sandbox(x: dict) -> dict:
     """Formats 4 and 5: the calls waiting for an attachment, and whether it has ended."""
     asked = {a["asked"]: _id(a["job"]) for a in x.get("attaching", [])}
@@ -127,7 +132,7 @@ def agent(x: dict) -> dict:
 
 # By type and state format: a retained history may hold states of an earlier one, which the checkers read as they are.
 FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {("std.registry", 3): registry, ("std.provider", 3): service, ("std.admin", 3): service, ("std.configurator", 4): service,
-         ("std.model", 4): tool, ("std.mcp", 4): tool, ("std.mcp", 5): tool, ("std.auth", 4): auth, ("std.auth", 5): auth_grants, ("std.workspace", 4): workspace,
+         ("std.model", 4): tool, ("std.mcp", 4): tool, ("std.mcp", 5): tool, ("std.auth", 4): auth, ("std.auth", 5): auth_grants, ("std.workspace", 4): workspace, ("std.workspace", 5): workspace5,
          ("std.sandbox", 4): sandbox, ("std.sandbox", 5): sandbox, ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.agent", 4): agent, ("acme.echo", 3): tool}
 
 

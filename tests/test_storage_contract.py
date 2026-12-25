@@ -1,14 +1,14 @@
 """The Workspace storage contract (production.md C2), one suite run on every backend: the local
 filesystem and S3-compatible storage (a real MinIO server; set ``ENTELIA_MINIO_BIN`` to its
-binary). Scope is enforced by the backend too, after normalization; an outage is
-``Unavailable``, answered ``refused(unavailable)``, never a fallback."""
+binary). Scope is enforced by the backend too, after normalization; a service that cannot be reached
+is ``NotSent`` (nothing was sent: answered ``refused(unavailable)``), never a fallback."""
 
 from __future__ import annotations
 
 import pytest
 from entelia_std import protocol as P
 from entelia_workspace import Workspace
-from entelia_workspace.backend import OutOfScope, Unavailable
+from entelia_workspace.backend import NotSent, OutOfScope
 from entelia_workspace.storage import LocalStorage
 
 from fixtures.files import unversioned
@@ -88,7 +88,7 @@ def test_an_unknown_resource_is_refused(store):
 def test_the_program_answers_through_the_backend(store):
     """The Workspace's operations over this backend, read-only scopes included."""
     op = lambda mode, req: Workspace.operate(store, "users", A, mode, req["path"], req)  # noqa: E731
-    assert op("rw", {"op": "write", "path": "/u/alice/t.txt", "text": "hi"}) == P.ok()
+    assert unversioned(op("rw", {"op": "write", "path": "/u/alice/t.txt", "text": "hi"})) == P.ok()
     assert unversioned(op("r", {"op": "read", "path": "/u/alice/t.txt"})) == P.ok({"text": "hi"})
     assert op("r", {"op": "write", "path": "/u/alice/t.txt", "text": "no"}) == P.refused("read_only")
     assert op("r", {"op": "list", "path": "/u/alice"}) == P.ok({"names": ["t.txt"]})
@@ -96,9 +96,9 @@ def test_the_program_answers_through_the_backend(store):
 
 def test_an_unreachable_s3_service_is_unavailable_never_a_fallback(minio):
     store = s3_storage(f"http://127.0.0.1:{free_port()}")  # nothing listens there
-    with pytest.raises(Unavailable):
+    with pytest.raises(NotSent):
         store.read("users", A, "/u/alice/x")
-    with pytest.raises(Unavailable):
+    with pytest.raises(NotSent):
         store.write("users", A, "/u/alice/x", "t")
 
 
@@ -159,8 +159,8 @@ def test_one_worker_serves_executors_of_different_backends(minio, tmp_path):
             return Workspace.operate(store, state.resource, A, "rw", req["path"], req)
         fs = WorkspaceState(resource="local-users", driver="filesystem")
         ob = WorkspaceState(resource="users", driver="s3")
-        assert run(fs, {"op": "write", "path": "/u/alice/x", "text": "on disk"}) == P.ok()
-        assert run(ob, {"op": "write", "path": "/u/alice/x", "text": "in the bucket"}) == P.ok()
+        assert unversioned(run(fs, {"op": "write", "path": "/u/alice/x", "text": "on disk"})) == P.ok()
+        assert unversioned(run(ob, {"op": "write", "path": "/u/alice/x", "text": "in the bucket"})) == P.ok()
         assert (tmp_path / "local" / "u" / "alice" / "x").read_text() == "on disk"
         assert s3.read("users", A, "/u/alice/x") == "in the bucket"
         for driver, resource in (("s3", "local-users"), ("filesystem", "users"), ("nfs", "users")):
@@ -222,7 +222,7 @@ def test_the_identity_entry_is_never_a_users_file(monkeypatch, tmp_path):
         assert call({"op": "list", "path": "/"}) == P.ok({"names": ["a.txt"]})
         for req in ({"op": "read", "path": "/.entelia-resource"}, {"op": "write", "path": "/.entelia-resource", "text": "x"},
                     {"op": "delete", "path": "/.entelia-resource"}, {"op": "stat", "path": "/.entelia-resource/x"}):
-            assert call(req)["refused"].startswith("out_of_scope"), req
+            assert call(req)["refused"]["why"] == "out_of_scope", req
         assert (tmp_path / "w" / ".entelia-resource").read_text() == '{"resource": "users"}'
     finally:
         runtime.configure({})

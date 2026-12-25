@@ -15,11 +15,20 @@ are on stable storage (``fsync`` of the file and its directory), on a filesystem
 by ``rename`` (``write``: the whole file replaced) or ``link`` (``create``: never replaces,
 backend.py).
 
-**Writers' lock.** Every writer of a resource (this storage, a Sandbox's write-back) changes a
-file only while it holds an exclusive ``flock`` on the file's directory, so that a writer that
-compares a file before replacing it (the Sandbox's conditional write-back) does so atomically
-against every other writer. The lock is advisory: anything else that writes into the resource's
-directory is outside this contract."""
+**Writers' lock** (the ``filesystem/v1`` kind, attachment.md §4.3). Every writer of a resource (Workspace Workers,
+attachment holders following the kind) changes a file only while it holds an exclusive ``flock`` on the file's
+directory, so that a writer that compares a file before replacing it does so atomically against every other such
+writer. The lock is advisory: an outside program that writes into the resource's directory, or a command of a
+``direct`` attachment, is not covered.
+
+**Declared facts** (workspace.md Part II §6): versions are made of the inode, times and size, each of which can recur
+(``versions_return``), so no version is a permanent fence; no deadline; no deduplication by ``call_id``. A
+conditional change carries its request's ``call_id`` in the extended attribute ``user.entelia.call`` (``proof``);
+on a filesystem without extended attributes no tag is kept, and ``tag_of`` finds none (a call is then never shown to
+have happened by its tag).
+
+**Failures:** a resource directory that cannot be opened is ``NotSent`` (nothing reached the storage); a missing file
+for a ``move`` is ``Rejected("not_found")``; any other ``OSError`` is left as it is, and counts as ``Unknown``."""
 
 from __future__ import annotations
 
@@ -32,7 +41,9 @@ import stat as st
 import time
 from typing import Any, Iterator
 
-from .backend import OutOfScope, Unavailable
+from .backend import Conflict, Done, Exists, NotSent, OutOfScope, Rejected
+
+TAG = "user.entelia.call"
 
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -95,7 +106,27 @@ def _version(found: os.stat_result) -> str:
     return f"{found.st_ino:x}-{found.st_mtime_ns:x}-{found.st_ctime_ns:x}-{found.st_size:x}"
 
 
+def _tag(fd: int, tag: str) -> None:
+    """The request's proof on an open file, where the filesystem keeps extended attributes; else nothing."""
+    try:
+        os.setxattr(fd, TAG, tag.encode())
+    except OSError as e:
+        if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM):
+            raise
+
+
 class LocalStorage:
+    versions_return = True          # inode, times and size can all recur
+    proof = True                    # where the filesystem has extended attributes
+    covers = "workspace_and_attachments"
+    effect_deadline_ms = None
+    deduplicates = False
+    conditional_delete = True
+    move = "atomic"
+    kind = "filesystem/v1"
+    connections = ("copy", "direct")
+    search = True
+
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.dirs = dict(cfg.get("storage") or {})
 
@@ -108,7 +139,7 @@ class LocalStorage:
         try:
             fd = os.open(self.dirs[resource], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)  # the operator's
         except OSError as e:
-            raise Unavailable(f"storage {resource!r}: {e.strerror}") from None
+            raise NotSent(f"storage {resource!r}: {e.strerror}") from None
         w.fds.append(fd)
         return fd
 
@@ -171,7 +202,7 @@ class LocalStorage:
                 data = f.read(length)
                 return data, found.st_size, _version(found)
 
-    def _put(self, resource: str, prefix: str, path: str, data: str | bytes, exclusive: bool) -> bool:
+    def _put(self, resource: str, prefix: str, path: str, data: str | bytes, exclusive: bool) -> tuple[bool, str | None]:
         data = data.encode() if isinstance(data, str) else data
         comps, name = self._split(prefix, path)
         if name is None:
@@ -201,21 +232,23 @@ class LocalStorage:
                     os.replace(tmp, name, src_dir_fd=d, dst_dir_fd=d)
                     created = True
                 os.fsync(d)
+                version = _version(os.stat(name, dir_fd=d, follow_symlinks=False)) if created else None
             finally:
                 try:
                     os.unlink(tmp, dir_fd=d)
                 except FileNotFoundError:
                     pass
         if exclusive and not created:
-            return self.read_bytes(resource, prefix, path) == data
-        return created
+            return self.read_bytes(resource, prefix, path) == data, None
+        return created, version
 
-    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> None:
-        self._put(resource, prefix, path, data, exclusive=False)
+    def write(self, resource: str, prefix: str, path: str, data: str | bytes) -> str | None:
+        """The whole file replaced; the version it has then, read under the writers' lock."""
+        return self._put(resource, prefix, path, data, exclusive=False)[1]
 
     def create(self, resource: str, prefix: str, path: str, data: str | bytes) -> bool:
         """Atomic create-if-absent (backend.py): True if created, or if it already holds ``data``."""
-        return self._put(resource, prefix, path, data, exclusive=True)
+        return self._put(resource, prefix, path, data, exclusive=True)[0]
 
     def list(self, resource: str, prefix: str, path: str) -> list[str]:
         pre, rest = _parts(prefix, path)
@@ -263,11 +296,163 @@ class LocalStorage:
             os.fsync(d)
             return True
 
+    # ---- conditional changes (workspace.md §6.3; the filesystem/v1 method) -------------------------------
+
+    def _current(self, d: int, name: str, path: str) -> str | None:
+        """The version of the regular file ``name`` in ``d`` (None: absent); a link or another kind is out of scope."""
+        mode = self._kind(d, name)
+        if mode is None:
+            return None
+        if not st.S_ISREG(mode):
+            raise OutOfScope(f"a link, or no file: {path!r}")
+        return _version(os.stat(name, dir_fd=d, follow_symlinks=False))
+
+    def replace_if(self, resource: str, prefix: str, path: str, expected: str | None, data: bytes, tag: str) -> Done | Conflict:
+        """Under the writers' lock: compare, write to a temporary name carrying the tag, ``fsync``, ``rename``, ``fsync``
+        the directory."""
+        comps, name = self._split(prefix, path)
+        if name is None:
+            raise OutOfScope(path)
+        with _Walk() as w:
+            d = self._dir(w, resource, comps, create=expected is None)
+            if d is None:                   # the directory is not there: neither is the file expected
+                return Conflict(None)
+            fcntl.flock(d, fcntl.LOCK_EX)
+            now = self._current(d, name, path)
+            if now != expected:
+                return Conflict(now)
+            tmp = f".{name}.{os.getpid()}.{os.urandom(4).hex()}.part"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    _tag(f.fileno(), tag)
+                    os.fsync(f.fileno())
+                if expected is None:
+                    os.link(tmp, name, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)
+                else:
+                    os.replace(tmp, name, src_dir_fd=d, dst_dir_fd=d)
+                os.fsync(d)
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=d)
+                except FileNotFoundError:
+                    pass
+            return Done(_version(os.stat(name, dir_fd=d, follow_symlinks=False)))
+
+    def delete_if(self, resource: str, prefix: str, path: str, expected: str, tag: str) -> Done | Conflict:
+        comps, name = self._split(prefix, path)
+        if name is None:
+            raise OutOfScope(path)
+        with _Walk() as w:
+            d = self._dir(w, resource, comps)
+            if d is None:
+                return Conflict(None)
+            fcntl.flock(d, fcntl.LOCK_EX)
+            now = self._current(d, name, path)
+            if now != expected:
+                return Conflict(now)
+            os.unlink(name, dir_fd=d)
+            os.fsync(d)
+            return Done(None)
+
+    def move_if(self, resource: str, prefix: str, src: str, dst: str, expected: str | None, replace: bool,
+                tag: str) -> Done | Conflict | Exists:
+        """One ``rename`` under the writers' lock of both directories (taken in path order, so that two moves never
+        wait for each other). ``expected``: the version ``src`` must have (None: any)."""
+        (sc, sn), (dc, dn) = self._split(prefix, src), self._split(prefix, dst)
+        if sn is None or dn is None:
+            raise OutOfScope(src if sn is None else dst)
+        with _Walk() as w:
+            sd = self._dir(w, resource, sc)
+            if sd is None:
+                raise Rejected("not_found")
+            dd = sd if dc == sc else self._dir(w, resource, dc, create=True)
+            if dd is None:
+                raise OutOfScope(f"the scope changed under {dst!r}")
+            for fd in [sd] if dd == sd else [fd for _, fd in sorted([(sc, sd), (dc, dd)])]:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            now = self._current(sd, sn, src)
+            if now is None:
+                raise Rejected("not_found")
+            if expected is not None and now != expected:
+                return Conflict(now)
+            there = self._kind(dd, dn)
+            if there is not None and (not replace or not st.S_ISREG(there)):
+                if not st.S_ISREG(there):
+                    raise OutOfScope(f"a link, or no file: {dst!r}")
+                return Exists()
+            fd = os.open(sn, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=sd)
+            try:
+                _tag(fd, tag)
+            finally:
+                os.close(fd)
+            try:
+                os.rename(sn, dn, src_dir_fd=sd, dst_dir_fd=dd)
+            except OSError as e:
+                if e.errno == errno.EXDEV:
+                    raise Rejected("unsupported") from None   # two filesystems: nothing was moved
+                raise
+            os.fsync(dd)
+            if dd != sd:
+                os.fsync(sd)
+            return Done(_version(os.stat(dn, dir_fd=dd, follow_symlinks=False)))
+
+    def tag_of(self, resource: str, prefix: str, path: str) -> str | None:
+        """The ``call_id`` of the conditional change that made the file as it is now; None if none says so."""
+        comps, name = self._split(prefix, path)
+        if name is None:
+            return None
+        with _Walk() as w:
+            d = self._dir(w, resource, comps)
+            if d is None:
+                return None
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=d)
+            except OSError:
+                return None
+            try:
+                return os.getxattr(fd, TAG).decode()
+            except OSError:
+                return None
+            finally:
+                os.close(fd)
+
+    def mkdir(self, resource: str, prefix: str, path: str) -> bool:
+        """The directory and those above it; True if the last was made now. A file in the way is
+        ``Rejected("not_a_directory")``."""
+        comps, name = self._split(prefix, path)
+        if name is None:
+            return False
+        with _Walk() as w:
+            try:
+                d = self._dir(w, resource, comps, create=True)
+            except OutOfScope as e:
+                if "not a directory" in str(e):
+                    raise Rejected("not_a_directory") from None
+                raise
+            if d is None:
+                raise OutOfScope(f"the scope changed under {path!r}")
+            mode = self._kind(d, name)
+            if mode is not None:
+                if st.S_ISDIR(mode):
+                    return False
+                if st.S_ISLNK(mode):
+                    raise OutOfScope(f"a link: {path!r}")
+                raise Rejected("not_a_directory")
+            try:
+                os.mkdir(name, 0o755, dir_fd=d)
+            except FileExistsError:
+                return False
+            os.fsync(d)
+            return True
+
     # ---- files in parts (parts.py) ---------------------------------------------------------------------
 
     def place(self, resource: str, prefix: str, path: str, chunks: Iterator[bytes], exclusive: bool, stage: str) -> bool:
         """Written beside the parts, then moved to its path by one rename (or link). The resource is one
-        filesystem: where a part of it is another one, this is refused ``Unavailable``."""
+        filesystem: where a part of it is another one, this is ``Rejected("unavailable")``."""
         comps, name = self._split(prefix, path)
         if name is None:
             raise OutOfScope(path)
@@ -298,7 +483,7 @@ class LocalStorage:
                 return False
             except OSError as e:
                 if e.errno in (errno.EXDEV, errno.ENOSPC, errno.EDQUOT):
-                    raise Unavailable(f"storage {resource!r}: {e.strerror}") from None
+                    raise Rejected("unavailable") from None   # refused by the filesystem before anything was placed
                 raise
             finally:
                 try:

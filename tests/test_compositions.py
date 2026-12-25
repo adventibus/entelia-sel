@@ -15,7 +15,7 @@ from entelia_mcp import Bound as McpBound, Mcp, McpState
 from entelia_model import Model, ModelState
 from entelia_sandbox import Runtime, Sandbox, SandboxState
 from entelia_std import bounds, effects, effects_admin, protocol as P, runtime
-from entelia_workspace import Scope, Workspace, WorkspaceState, targets
+from entelia_workspace import EffectClass, Scope, Workspace, WorkspaceState, targets
 from entelia_workspace.storage import LocalStorage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "compositions"))
@@ -71,7 +71,9 @@ class Build:
 def analyst():
     b = Build(Analyst, Workspace, Model)
     (f, fw), (m, mw), (u, a) = (b.s.channel() for _ in range(3))
-    b.put("files", Workspace, WorkspaceState(resource="r", scopes=[Scope(fw, "/users/a", "r")]), [fw])
+    # read only, nobody else writes there: the creator's one-writer statement holds, so its reads are repeated after a
+    # lost Worker (``idempotent``) rather than said ``uncertain`` (the default ``nonrepeatable``, workspace.md §6.1)
+    b.put("files", Workspace, WorkspaceState(resource="r", effect_class=EffectClass.IDEMPOTENT, scopes=[Scope(fw, "/users/a", "r")]), [fw])
     b.put("model", Model, ModelState(), [mw])
     b.put("it", Analyst, AnalystState(files=f, model=m), [f, m, a])
     return b.s, b.s.outside("user", [u]), u
@@ -123,7 +125,7 @@ def test_documents_are_analysed_in_parallel_within_the_scope(world):
     world()
     s, out = play(analyst, *asks)
     assert "text x" in out[1]["ok"]["summary"] and "text y" in out[2]["ok"]["summary"]
-    assert out[3]["refused"].startswith("read: out_of_scope") and out[4] == P.refused("bad_request")
+    assert out[3]["refused"].startswith("read: ") and "out_of_scope" in out[3]["refused"] and out[4] == P.refused("bad_request")
     for c in range(1, len(s.journal) + 1):
         world()
         assert play(analyst, *asks, crash=c)[1] == out

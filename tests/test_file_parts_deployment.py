@@ -99,7 +99,7 @@ def test_a_vanished_clients_upload_is_continued_by_another_session_and_wrong_one
     assert second.file("stat", PATH) == {"refused": "not_found"}
     assert second.upload(PATH, data, upload="up")["ok"]["size"] == len(data) and second.download(PATH) == data
     bob = d.client(BOB, d.session(BOB))
-    assert bob.file("write_part", PATH, **said, offset=0, data=part)["refused"].startswith("out_of_scope")
+    assert bob.file("write_part", PATH, **said, offset=0, data=part)["refused"]["why"] == "out_of_scope"
     assert bob.file("write_part", "/users/bob/x", upload="u", size=1 << 40, sha256="0" * 64, offset=0, data="eA==")["refused"].startswith("too_large")
 
 

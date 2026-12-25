@@ -131,12 +131,13 @@ def test_nothing_secret_reaches_the_ledger(server, ledger):
 
 def test_what_each_tool_declares():
     """No guarantee that a backend does not give: no existing Tool has a deadline, a deduplication
-    window or an authoritative check by itself; the MCP server's are the operator's to state."""
+    window; only the Workspace has an authoritative check (``reconcile``, workspace.md §6.4); the MCP server's are the
+    operator's to state."""
     for tool, s in ((Workspace(), WorkspaceState()), (Auth(), AuthState()), (Sandbox(), SandboxState()), (Mcp(), McpState(server="x"))):
         for name in ("effect_deadline_ms", "dedup_ttl_ms"):
             v = getattr(tool, name)
             assert (v(s) if callable(v) else v) is None, (tool, name)
-        assert tool.reconcile is None or isinstance(tool, Auth)
+        assert tool.reconcile is None or isinstance(tool, (Auth, Workspace))   # Workspace: by the tag a conditional change leaves
     assert callable(Auth().reconcile)       # its store keeps every call under its call_id (auth.md §II.6)
     assert Sandbox().client_wait_ms(SandboxState()) == 30_000
     stated = McpState(server="x", limits=Limits(dedup_ttl_ms=5, effect_deadline_ms=7))   # in its state, never a Worker's
