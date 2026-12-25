@@ -216,10 +216,12 @@ def test_stdio_mcp_sends_and_reads_numbers_as_text(tmp_path, credential):
     assert '"minimum": 0.10, "maximum": 2.5, "default": 0.5' in decimals.dumps(tool) and "[0.25, 1.0, 1e-3]" in decimals.dumps(tool)
     call = {"op": "invoke", "operation": "scale", "cred": "c"}
     out = mcp.invoke(s, job({**call, "input": decimals.loads(ARGS)}))
-    assert decimals.dumps(out) == '{"ok": {"content": [], "structured": {"scaled": 0.30, "large": 1e400, "$number": "7"}}}'
+    assert decimals.dumps(out) == '{"ok": {"content": [], "structured": {"scaled": 0.30, "large": 1e400, "$number": "7"}, "error": false}}'
     assert f'"arguments": {ARGS}' in (tmp_path / "numbers.log").read_text()
-    # a NaN beside a text that says the same: the text is the answer, at once
-    assert mcp.invoke(s, job({**call, "input": {"say": "text"}})) == P.ok({"content": ["scaled by 0.30"]})
+    # a NaN beside a text that says the same: both are kept (mcp.md §4.2), so the answer is told as its text, at once
+    out = mcp.invoke(s, job({**call, "input": {"say": "text"}}))
+    assert out["ok"]["content"] == [{"type": "text", "text": "scaled by 0.30"}] and out["ok"]["error"] is False
+    assert "scaled by 0.30" in bounds.fit(out, 5000, ran=True)["ok"]["truncated"]
 
 
 @pytest.mark.parametrize("kind", ["application/json", "text/event-stream"])
@@ -593,7 +595,7 @@ def test_values_nested_too_deep_through_a_deployment(deployment):
 
     for n in (bounds.DEPTH - 1, *DEEP):  # the answer has two
         assert "truncated" in json.loads(say(sid, f'scale {{"nested": {n}}}'))[0]["ok"]
-    assert json.loads(say(sid, f'scale {{"nested": {bounds.DEPTH - 2}}}')) == [P.ok({"content": [], "structured": json.loads(lists(bounds.DEPTH - 2))})]
+    assert json.loads(say(sid, f'scale {{"nested": {bounds.DEPTH - 2}}}')) == [P.ok({"content": [], "structured": json.loads(lists(bounds.DEPTH - 2)), "error": False})]
     assert "uncertain" in say(sid, f'scale {{"nested": {FAR}}}')  # it ran, and what it said cannot be read
     assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')
 

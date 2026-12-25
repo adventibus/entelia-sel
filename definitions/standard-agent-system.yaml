@@ -32,9 +32,9 @@ services:
       policies:
         # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then)
         std.sandbox: {init: {driver: "${sandbox_driver}", spawn: {$ref: self}}, overrides: {}}
-  mcp:
+  mcp:  # ends: open, chosen explicitly (mcp.md §3) until the session and the Agent pass it derived ends (scoped)
     type: std.mcp
-    init: {server: "${mcp_server}", effect: "${mcp_effect}"}
+    init: {server: "${mcp_server}", effect: "${mcp_effect}", ends: open}
     description: {kind: mcp}
   auth:  # its admin end moves to the Session Provider
     type: std.auth

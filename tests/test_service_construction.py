@@ -11,7 +11,7 @@ from entelia import initialization
 from entelia.initialization import InitError
 from entelia.testing.system import Crash
 from entelia_auth import Auth, AuthState
-from entelia_mcp import Mcp, McpState
+from entelia_mcp import Bound as McpBound, Limits, Mcp, McpState
 from entelia_mcp.backend import Unresolvable
 from entelia_model import Model, ModelState, targets
 from entelia_model.protocol import result
@@ -167,12 +167,14 @@ CALL = {"op": "invoke", "operation": "word_stats", "input": {"text": "a b"}, "cr
 
 
 def mcp(effect: str | None = None) -> Bench:
-    return Bench(Mcp, lambda own: McpState(server="tools", **({"effect": effect} if effect else {})))
+    """Its creator named end ``a`` (mcp.md §3: ends are bound by default)."""
+    return Bench(Mcp, lambda own: McpState(server="tools", narrowed=[McpBound(own.a)], limits=Limits(dedup_ttl_ms=60_000),
+                                           **({"effect": effect} if effect else {})))
 
 
 def test_mcp_is_nonrepeatable_unless_configured(monkeypatch, effect_ledger):
-    runtime.configure({**effect_ledger, "mcp_servers": {"tools": {"command": ["true"], "dedup_ttl_ms": 60_000}}})
-    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: P.ok({"content": ["2"]}))
+    runtime.configure({**effect_ledger, "mcp_servers": {"tools": {"command": ["true"]}}})
+    monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: P.ok({"content": [{"type": "text", "text": "2"}], "error": False}))
     for effect, commits in ((None, 2), ("deduplicated", 1), ("read", 1)):
         b = mcp(effect)
         assert "ok" in b.ask("a", (commits, {**CALL, "input": {"e": effect}}))[commits] and len(b.commits) == commits
@@ -211,14 +213,14 @@ def test_an_mcp_server_takes_references_of_its_named_trust_domain_only(monkeypat
     class Client:
         def session(self, server, msgs, secret):
             sent.append(secret)
-            return [{"result": {"content": [{"text": "done"}]}}]
+            return [{"result": {"content": [{"type": "text", "text": "done"}]}}]
     monkeypatch.setattr(entelia_mcp.client, "StdioClient", lambda cfg: Client())
     cfg = {**effect_ledger, "trust_domains": {"corp": corp, "lab": lab}, "mcp_servers": {"tools": {"trust_domain": "corp"}}}
     runtime.configure(cfg)
     good, other = credentials.issue("mcp", "alice", corp), credentials.issue("mcp", "alice", lab)
     b = mcp()
     assert b.ask("a", (1, {**CALL, "cred": good}), (2, {**CALL, "cred": other})) == \
-        {1: P.ok({"content": ["done"]}), 2: P.refused("bad_credential")}
+        {1: P.ok({"content": [{"type": "text", "text": "done"}], "error": False}), 2: P.refused("bad_credential")}
     assert sent == ["the-secret"]
     cfg["mcp_servers"]["tools"]["trust_domain"] = "elsewhere"
     b.send("a", (3, {**CALL, "cred": good}))

@@ -21,6 +21,11 @@ def last(request: dict, tool: str) -> object | None:
     return next((out for t, _, out in reversed(steps(request)) if t == tool), None)
 
 
+def texts(content: list) -> list[str]:
+    """The text parts of an MCP tool's answer (mcp.md §4.2)."""
+    return [p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"] or ["?"]
+
+
 def use(tool: str, inp: dict, request: dict) -> dict:
     return result(calls=[{"id": f"c{len(steps(request))}", "name": tool, "input": inp}])
 
@@ -65,7 +70,7 @@ def summarize(request: dict) -> dict:
         stats = last(request, "mcp__word_stats")
         if stats is None:
             return use("mcp__word_stats", {"text": text}, request)
-        words = stats.get("ok", {}).get("content", ["?"])
+        words = texts(stats.get("ok", {}).get("content", [{"type": "text", "text": "?"}]))
     ask = last(request, "ui__ask")
     if ask is None:
         return use("ui__ask", {"question": f"Summarize {path} as bullets?"}, request)
@@ -118,7 +123,7 @@ def chat(request: dict) -> dict:
         got = request["messages"][-1]["content"] if request["messages"][-1]["role"] == "tool" else None
         if got is None:
             return use("mcp__word_stats", {"text": text[len("mcp "):]}, request)
-        return result(" ".join(got["ok"]["content"]) if "ok" in got else f"refused: {got}")
+        return result(" ".join(texts(got["ok"]["content"])) if "ok" in got else f"refused: {got}")
     for word, op, field in (("bg ", "sandbox__start", "argv"), ("poll ", "sandbox__poll", "run"),
                             ("cancel ", "sandbox__cancel", "run")):  # asynchronous runs: the answer as JSON
         if text.startswith(word):
