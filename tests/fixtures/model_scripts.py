@@ -63,7 +63,7 @@ def summarize(request: dict) -> dict:
     run = last(request, "sandbox__run")
     if "sandbox__run" in tools and (run is None or "uncertain" in run):
         return use("sandbox__run", {"argv": ["wc", "-l", posixpath.basename(path)],
-                                    "dir": posixpath.dirname(path)}, request)
+                                    "cwd": posixpath.dirname(path)}, request)
     lines = (run or {}).get("ok", {}).get("stdout", "").split()[:1]
     words = ["?"]
     if "mcp__word_stats" in tools:
