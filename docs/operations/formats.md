@@ -11,10 +11,11 @@ writes and which ones it reads, `state: {version, accepts}`. The first supported
 | Version | Types |
 |---|---|
 | 6 | `std.session` (2026-12-23: a target names what the session adds to it, `session_fields`) |
-| 4 | `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.sandbox`, `std.workspace`; `std.sessions` (2026-12-23: the target it gives its sessions names `session_fields`) |
+| 5 | `std.sandbox` (2026-12-26: management and execution ends, `binding`, the runtime's generation and backend ID, committed policy) |
+| 4 | `std.agent`, `std.auth`, `std.configurator`, `std.mcp`, `std.workspace`; `std.sessions` (2026-12-23: the target it gives its sessions names `session_fields`) |
 | 3 | `std.registry`, `std.provider`, `std.admin`, `std.ui`, `std.model` |
 
-Each reads that version only. A `std.session` state of format 4 or 5 (before 2026-12-23), or a `std.sessions` state of format 3, is refused like any other: a target written before `session_fields` would otherwise lose the fields the session used to add on its own (`once`, `descs`, `home`).
+Each reads that version only. A `std.sandbox` state of format 4 (before 2026-12-26) is refused: it names no management end and keeps its runtime without generation or backend ID, so no command could be told apart from one of a lost runtime. A `std.session` state of format 4 or 5 (before 2026-12-23), or a `std.sessions` state of format 3, is refused like any other: a target written before `session_fields` would otherwise lose the fields the session used to add on its own (`once`, `descs`, `home`).
 it is of a development build, and no code converts it. The effect ledger says its format in its own record; the first is 1. States and ledgers made
 before say no format, or a lower one. They are of development builds, and no later code reads them.
 
