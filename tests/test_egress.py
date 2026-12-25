@@ -51,7 +51,7 @@ STATE = SessionState(
 def gateway(cls: type = Gateway) -> Gateway:
     """A gateway that has nothing to answer from but ``U``'s committed state."""
     g = object.__new__(cls)
-    g.cfg = {}
+    g.cfg, g.aliases = {}, {SID: f"session.{SID}"}  # the session's alias, as the Provider's record named it
     g.data = lambda alias: ({"generation": 0, "journal_length": 9}, ("std.session", STATE.to_value()))
     g.allowed = lambda principal, op: True  # what Allow would refuse is refused here by Visible alone
     return g

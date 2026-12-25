@@ -190,6 +190,7 @@ def test_stream_ids_are_a_sequence_and_a_reader_behind_the_buffer_is_told_the_ga
     g.STREAM_KEEP = 5
     reads = []
     sid = "abcdef12"
+    g.aliases = {sid: f"session.{sid}-0"}  # known from the Provider's record
     monkeypatch.setattr(gw.Gateway, "data", lambda self, alias: reads.append(alias) or ("x", ("std.session", {"session": sid})))
     monkeypatch.setattr(gw.Gateway, "session_state", lambda self, s, p: {} if p == "alice" else None)
     monkeypatch.setattr(credentials, "secret", lambda name, cfg=None: "k" * 32)
@@ -256,7 +257,7 @@ def test_asking_about_made_up_sessions_leaves_no_alias_token_behind(tmp_path):
 
     from entelia_session import gateway as gw
     g = object.__new__(gw.Gateway)
-    g.lock, g.tokens, g.alias_dir = threading.Lock(), {}, tmp_path
+    g.lock, g.tokens, g.alias_dir, g.journal, g.pending = threading.Lock(), {}, tmp_path, {}, {}
     known = "session.aaaaaaaa"
     g.http = SimpleNamespace(get=lambda url, headers: SimpleNamespace(
         status_code=200 if f"/{known}/" in url else 404,

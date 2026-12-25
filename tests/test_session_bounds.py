@@ -147,7 +147,8 @@ def answers_beyond_their_room(w: Full) -> None:
         w.send("message", conversation="c1", text="hi")
         w.send("file", action="write", path=f"/f{n}", text="a")
     w.finish(files=P.ok({"text": "y" * (200 << 10)}), said=P.ok({"text": "z" * (200 << 10)}))
-    assert {str(r.out) for r in w.u.requests.values()} == {str(P.refused("result_too_large"))}
+    # carried out, and too large to keep: U says so itself, as ``ok`` (session.md §5)
+    assert all(r.own and set(r.out["ok"]) == {"result_too_large"} for r in w.u.requests.values()), [r.out for r in w.u.requests.values()]
 
 
 def many_small(w: Full) -> None:
@@ -159,7 +160,7 @@ def many_small(w: Full) -> None:
 def questions(w: Full) -> None:
     """In a session of less than half the default room, so that the session is full of them before the
     service is, which keeps room for an answer to each it has asked."""
-    runtime.configure({**runtime.config(), "session_limits": {"bytes": 1_200_000}})
+    w.u.limits = {"bytes": 1_200_000}      # as if it had been made so (session.md §9: committed at creation)
     for _ in range(120):
         w.ask("q" * (30 << 10))
     w.settle(limit=1000)

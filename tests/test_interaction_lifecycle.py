@@ -81,7 +81,9 @@ class World:
         self.asker = Endpoint(Init(2), "-")  # the asker's end; UI holds the dual
         for e, o in ((parent, "UI"), (parent.dual, "U"), (self.asker, "asker"), (self.asker.dual, "UI")):
             self.own[e], self.inc[e] = o, Payload()
-        self.state = {"U": SessionState(principal="alice", session="cccccccc", alias="session.cccccccc"),
+        # the session's limits are committed at its creation (session.md §9): those a Session Provider configured so would give it
+        self.state = {"U": SessionState(principal="alice", session="cccccccc", alias="session.cccccccc",
+                                        limits=dict(runtime.config().get("session_limits") or {})),
                       "UI": InteractionState(parent=parent)}
         self.inputs: list[bytes] = []
         self.next_key = 1
@@ -390,7 +392,7 @@ def test_i04_a_delegate_added_after_the_prompt_is_not_its_responder():
     w.submit(req("respond", who="bob", lane=BOBS, seq=w.u.next_seq - 1024, key="b", prompt=pid_of(w), answer="no"))
     w.settle()
     [r] = [r for r in w.u.requests.values() if r.op == "respond"]
-    assert r.out == P.refused("not_authorized") and w.written(P.Respond) == []
+    assert r.out == P.refused("not_permitted") and w.written(P.Respond) == []
     assert w.prompt().status == "pending" and w.prompt().allowed == ["alice"]
     assert w.violations() == []
 
@@ -998,7 +1000,7 @@ def _edit_all(recs, op: str, cls, fn) -> None:
 
 
 def _with(m, **x):
-    return type(m)(**{**{f: getattr(m, f) for f in type(m).__annotations__}, **x})
+    return type(m)(**{**{f: getattr(m, f) for f in type(m).__annotations__ if f != "omit_defaults"}, **x})
 
 
 def _tags(problems: list[str]) -> set[str]:

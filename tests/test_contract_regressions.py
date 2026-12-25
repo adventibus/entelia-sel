@@ -461,12 +461,14 @@ def test_rule5_work_after_end_is_found_and_respond_after_end_passes():
                     taken={1: [_in("respond", lane=CTRL, seq=1025)]}, allow=allow) == []
 
 
-def test_rule5_a_second_end_under_another_seq_is_found():
+def test_rule5_a_later_end_of_the_principal_under_another_seq_is_taken():
+    """session.md §4.4 (26 December): a later ``end`` of the principal is taken: it asks refused closers again and
+    leaves a target that stays (it was refused as a second ``end`` before)."""
     allow = _scopes(alice=ALICE)
     lanes = (_ln(), _ln(CTRL, 1024, kind="control"))
     ended = {"1024": _r(1024, "accepted", op="end")}
-    assert _finds("reserve", _ingress(_u(ended, *lanes), _u({**ended, "1025": _r(1025, "accepted", op="end")}, *lanes),
-                                      taken={1: [_in("end", lane=CTRL, seq=1025)]}, allow=allow))
+    assert _ingress(_u(ended, *lanes), _u({**ended, "1025": _r(1025, "accepted", op="end")}, *lanes),
+                    taken={1: [_in("end", lane=CTRL, seq=1025)]}, allow=allow) == []
 
 
 def test_rule5_a_second_open_control_lane_is_found():
