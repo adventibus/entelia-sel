@@ -45,7 +45,7 @@ EXTERNAL = {
     "std.workspace": ({"attach", "write", "delete", "write_part", "write_end", "write_cancel"}, ()),  # reads change nothing
     "std.sandbox": ({"run", "start", "poll", "cancel", "dispose"}, ()),
     "std.mcp": ({"list", "invoke"}, ("cred",)),
-    "std.auth": ({"acquireCredential"}, ()),
+    "std.auth": ({"acquireCredential", "resolveAuthorization", "refreshCredential", "revoke"}, ()),
 }
 # what may ground each disposition (tool.md §5): a passed deadline or a gone process is a fence, never a basis
 BASES = {"not_happened": {"reconciled", "never_started", "no_effect", "inspected"}, "happened": {"reconciled", "statement"},

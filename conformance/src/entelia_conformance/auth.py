@@ -7,8 +7,9 @@ service binds each end to a principal and, for a derived one, to the resources i
 with ``delegates(ctx, u, access(r))`` when ``r`` is within the end's resources. So:
 
 - ``credential``: a credential, or the pending flow that asks the user for one, only through an end
-  bound in the view, for a resource within its resources, with ``Allow(u, credential:r)``; the
-  answer names a reference and nothing else (H_cred's committed side);
+  bound in the view, for a resource within its resources, with ``Allow(u, credential:r)`` (or
+  ``credential:r:σ`` for its scope σ); the answer names a reference, its resource, scope and expiry,
+  and nothing else (H_cred's committed side);
 - ``binding``: a binding is kept unchanged, or goes once its channel is closed; a new one is for the
   service's end of a dup made in that commit across the end a ``session`` (through an admin end, for
   the principal it names) or a ``derive`` (through a bound end: the same principal, no more
@@ -80,10 +81,13 @@ class AuthContract(Contract):
                 continue
             if who[1] is not None and resource not in who[1]:
                 self.fail("credential", c, f"{where}: the end is bound to {list(who[1])} only")
-            if not self.allow(who[0], f"credential:{resource}"):
+            scope = r.get("scope") if isinstance(r, dict) else None
+            if not self.allow(who[0], f"credential:{resource}") and not (scope and self.allow(who[0], f"credential:{resource}:{scope}")):
                 self.fail("credential", c, f"{where}: not allowed to {who[0]}")
-            reference = set(r) == {"cred"} and isinstance(r["cred"], str) and REFERENCE.fullmatch(r["cred"])
-            if not reference and not (set(r) == {"authorize"} and isinstance(r["authorize"], str)):
+            # a reference for the resource asked (auth.md §4: ``{cred, resource, scope, expires_at}``), or a pending flow
+            reference = set(r) == {"cred", "resource", "scope", "expires_at"} and isinstance(r["cred"], str) \
+                and REFERENCE.fullmatch(r["cred"]) and r["resource"] == resource and isinstance(r["scope"], str)
+            if not reference and not (set(r) == {"authorize", "pending"} and isinstance(r["authorize"], str)):
                 self.fail("credential", c, f"{where}: the answer is neither a reference nor a pending flow")
 
     @staticmethod
