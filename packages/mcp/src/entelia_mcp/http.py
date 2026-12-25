@@ -21,10 +21,11 @@ keyed by its digest.
 
 **Failures:**
 
-- the connection fails before a request is sent: an error answer (nothing ran);
+- the connection fails before a request is sent, or the session cannot be opened (``initialize``
+  fails): ``NotSent`` (nothing ran);
 - it fails after sending (dropped, timed out, a malformed or missing response): ``Uncertain``;
-- 401 or 403: an ``unauthorized`` error, with the server's ``WWW-Authenticate`` kept for OAuth
-  discovery.
+- 401 or 403, at ``initialize`` or at a request: an ``unauthorized`` error, with the server's
+  ``WWW-Authenticate`` kept for OAuth discovery.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import httpx
 
 from entelia_std import decimals
 
-from .backend import Uncertain
+from .backend import NotSent, Uncertain, next_request
 from .client import PROTOCOL, answers
 
 
@@ -66,6 +67,14 @@ def _answer(r: httpx.Response, id_: int) -> dict | None:
     return next((m for m in messages if answers(m, id_)), None)
 
 
+def refused_at_opening(failed: dict) -> dict:
+    """An ``initialize`` that failed: the server's refusal of the credential is its answer; anything else means that
+    nothing of the request was sent (``NotSent``)."""
+    if (failed.get("error") or {}).get("message") == "unauthorized":
+        return failed
+    raise NotSent(f"initialize: {str((failed.get('error') or {}).get('message'))[:200]}")
+
+
 class _Session:
     """One open MCP session: its HTTP connection, headers and next request id."""
 
@@ -83,10 +92,10 @@ class _Session:
         try:
             r = self.http.post(self.url, content=decimals.dumps(message).encode(), headers=self.headers)
         except httpx.ConnectError as e:  # nothing reached the server
-            return None, {"error": {"message": f"cannot connect: {type(e).__name__}"}}
+            raise NotSent(f"cannot connect: {type(e).__name__}") from None
         except httpx.HTTPError as e:
             if sent_matters:
-                raise Uncertain(f"{message.get('method')}: {type(e).__name__}") from None
+                raise Uncertain(f"{message.get('method')}: {type(e).__name__}", message.get("method")) from None
             return None, {"error": {"message": type(e).__name__}}
         if r.status_code in (401, 403):
             return r, {"error": {"message": "unauthorized", "status": r.status_code,
@@ -127,11 +136,11 @@ class _Session:
                 # the server ended the session; it did not process the request: open it again
                 self.open = False
                 if (failed := self.initialize()) is not None:
-                    return failed
+                    return refused_at_opening(failed)
                 continue
             m = _answer(r, id_) if r.status_code < 500 else None
             if m is None:  # sent, and no response we can read: it may have run
-                raise Uncertain(f"{req['method']}: HTTP {r.status_code}, no response")
+                raise Uncertain(f"{req['method']}: HTTP {r.status_code}, no response", req["method"])
             return m
         raise AssertionError("unreachable")
 
@@ -194,9 +203,15 @@ class HttpClient:
                 return None
             s.used = time.monotonic()
             if not s.open and (failed := s.initialize()) is not None:
-                return [failed for _ in requests]
+                return [refused_at_opening(failed) for _ in requests[:1]]
             try:
-                return [s.request(req) for req in requests]
+                out: list[dict] = []
+                for each in requests:
+                    req = next_request(each, out)
+                    if req is None:
+                        break
+                    out.append(s.request(req))
+                return out
             except Uncertain:  # the session's state is unknown too: never reused
                 with _POOL_LOCK:
                     if _POOL.get(key) is s:

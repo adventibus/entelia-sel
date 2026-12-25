@@ -7,7 +7,10 @@ the ``initialize`` answer is read before anything else is sent.
 credential is in its environment, so a process never serves another principal's call) and reuses
 it across calls; it is ended after ``mcp_session_idle_s`` unused (default 300), when it closes or
 fails, after a request whose response never came (``Uncertain``, backend.py: never reused), and
-when the Worker exits."""
+when the Worker exits.
+
+**Nothing sent.** A server whose command cannot be started, or whose ``initialize`` fails, has been
+sent nothing of a call: ``NotSent`` (backend.py), never ``Uncertain``."""
 
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from typing import Any
 
 from entelia_std import decimals
 
-from .backend import Uncertain
+from .backend import NotSent, Uncertain, next_request
 
 PROTOCOL = "2025-06-18"
 BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
@@ -86,16 +89,20 @@ class StdioClient:
         self.timeout_s = float(cfg.get("mcp_timeout_s", 30))
         self.idle_s = float(cfg.get("mcp_session_idle_s", 300))
 
-    def _open(self, conf: dict, secret: str | None, deadline: float) -> _Process | dict:
+    def _open(self, conf: dict, secret: str | None, deadline: float) -> _Process:
+        """A started and initialized server; ``NotSent`` if it could not be: nothing of a call reached it."""
         env = {**BASE_ENV, **(conf.get("env") or {}), **({"MCP_TOKEN": secret} if secret else {})}
-        proc = subprocess.Popen(conf["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, env=env)
+        try:
+            proc = subprocess.Popen(conf["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, env=env)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            raise NotSent(f"the server could not be started: {type(e).__name__}") from None
         init = self._call(proc, 0, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                                                   "clientInfo": {"name": "entelia-mcp", "version": "0"}}, deadline)
         if "result" not in init:
             proc.kill()
             proc.wait()
-            return init
+            raise NotSent(f"initialize: {str((init.get('error') or {}).get('message'))[:200]}")
         self._send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         return _Process(proc)
 
@@ -124,10 +131,7 @@ class StdioClient:
             else:
                 pooled = True
         if p is None:
-            opened = self._open(conf, secret, deadline)
-            if isinstance(opened, dict):
-                return [opened for _ in requests]
-            p = opened
+            p = self._open(conf, secret, deadline)
             p.lock.acquire()
             if pooled:
                 with _POOL_LOCK:
@@ -135,22 +139,25 @@ class StdioClient:
                     pooled = _POOL[key] is p
         try:
             out: list[dict] = []
-            for r in requests:
+            for each in requests:
+                r = next_request(each, out)
+                if r is None:
+                    break
                 m = self._call(p.proc, p.next_id, r["method"], r.get("params", {}), deadline)
                 p.next_id += 1
                 if m.get("error", {}).get("message") == "the server closed" and not m["error"].get("lost") \
                         and not out:  # it ended between calls, before this was sent: open it again
                     opened = self._open(conf, secret, deadline)
-                    if isinstance(opened, dict):
-                        return [opened for _ in requests]
                     p.proc, p.next_id = opened.proc, 1
                     m = self._call(p.proc, p.next_id, r["method"], r.get("params", {}), deadline)
                     p.next_id += 1
+                elif m.get("error", {}).get("message") == "the server closed" and not m["error"].get("lost"):
+                    raise NotSent(f"{r['method']}: the server closed before it was sent")
                 if m.get("error", {}).get("lost"):  # sent, never answered: it may have run
-                    raise Uncertain(f"{r['method']}: {m['error']['message']}")
+                    raise Uncertain(f"{r['method']}: {m['error']['message']}", r["method"])
                 out.append(m)
             return out
-        except Uncertain:
+        except (Uncertain, NotSent):  # its state is unknown, or it is gone: never reused
             pooled = False
             with _POOL_LOCK:
                 if _POOL.get(key) is p:
