@@ -249,9 +249,14 @@ then every outside call is sent at most once, and an unknown one is settled by `
   `reconcile` does (§5; for an `issue` or `refresh` found `done`, the grant written under it is ended, nobody holding
   it; one found `none` is fenced so it can never land). The store's answer is recorded as the call's resolution
   (`happened` or `not_happened`, basis `reconciled`). A call the store answers `unknown` (an OAuth refresh whose
-  outside step started with no written result), or that the store cannot be asked about within a bounded number of
-  attempts, is handed to the operator: it stays unsettled in the effect ledger, where the operator settles it
-  (`tool.md` §3); nothing closes it by guess. Then Auth gives every end back and ends. A call that reaches an end
+  outside step started with no written result), or that the store cannot be asked about within `end_lookups`
+  attempts (default 5, with 4 waits between them, §II.5 `stopping`), is handed to the operator; nothing closes it by
+  guess. **Such a call is never left only in a Worker log** [owner decision of 26 December]: it stays unsettled in
+  Auth's committed state (`ending_check.operator`) and in the effect ledger, and Auth does not end while one is left.
+  It keeps its admin ends (the management end) and, holding no Worker, serves through them `unsettled`, which lists
+  these calls, and `record_resolution`, which settles any of them with the authority of that end; callers' and
+  resolvers' settlement calls stay served, and a decision the operator writes in the ledger (`tool.md` §3) is adopted
+  at the next activation. Once none is left, Auth gives every end back and ends. A call that reaches an end
   after Auth gave it back comes back to its sender unread (`returned`). Accepting `Stop`, ending, and the outside
   clean-up are three facts: references it issued stay valid until they expire; a creator that wants them gone revokes
   by principal first. `Stop` revokes nothing at the authorization server. `Stop` through any other end has no effect.
@@ -342,7 +347,8 @@ ends; `close` of given-back channels; in `stopping`, every end given back over i
 | `bound` | `list[Bound]` | `Bound {end, principal, grants: [Grant] \| None, made: int}` [new: `grants` for `resources`; `made`, ends derived through it] | `serve` adds in the commit of a `session`/`derive` `ok`; `closed` removes | `ok` / channel closed (`__init__.py:78-80`) | one per `end`, each Auth's own and open; a derived entry's grants ⊆ its parent's; `made ≤ 64` |
 | `pending` | `list[PendingAuth]` | [new] `PendingAuth {id, end, principal, resource, scope}`: a consent asked and not resolved | `serve` adds with an `ok {authorize, pending}`; removes on `resolveAuthorization` `ok`, `authorization_denied`, `authorization_expired`; `closed` removes | as said | `end` in `bound`; one per `(end, resource, scope)` |
 | `phase` | `OPEN \| STOPPING`, `OPEN` | [new] the control field | handler A10 only | — | only advances |
-| `ending_check` | `EndCheck \| null`, `null` | [new] (B1 of 28 December) `EndCheck {todo: [call_id], tries: int, operator: [call_id]}`: the unsettled calls `stopping` still has to look up in the store, how many rounds found the store unavailable, and those handed to the operator | `stopping` (set at 7.3, shrunk at 7.4; it leaves with the state at termination) | first activation of 7.3 / termination | `todo`, `operator` ⊆ the `call_id`s of `UNCERTAIN` entries of `record` at 7.3; `tries ≤ 5`; ≤ 64 per end, so within the state bound |
+| `end_lookups`, `end_wait_s` | `int`, 5; `int`, 30 | [new, 26 December] the end-check policy: at most `end_lookups` lookup rounds that find the store unavailable, with `end_lookups − 1` waits between them of `end_wait_s · 2^(k−1)` after round `k` (defaults: 5 rounds, waits 30, 60, 120, 240 s); a reference-implementation default (README §8a), committed here | creator only | creation | constant; `end_lookups ≥ 1` |
+| `ending_check` | `EndCheck \| null`, `null` | [new] (B1 of 28 December) `EndCheck {todo: [call_id], tries: int, operator: [call_id]}`: the unsettled calls `stopping` still has to look up in the store, how many rounds found the store unavailable, and those handed to the operator | `stopping` (set at 7.3, shrunk at 7.4; it leaves with the state at termination) | first activation of 7.3 / termination | `todo`, `operator` ⊆ the `call_id`s of `UNCERTAIN` entries of `record` at 7.3; `tries ≤ end_lookups`; ≤ 64 per end, so within the state bound; `operator` leaves only entry by entry, as each is settled (a caller, a resolver, the admin's `record_resolution`, or the ledger's operator decision), never with the state while one is left |
 
 - **No secret in any field.** `record` keeps `Credential` answers until released: references, which H_cred allows. The
   ledger keeps only digests of results (`retain_results = False`, `__init__.py:46`).
@@ -364,7 +370,7 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
 | A6 | §4 | `call describe` [new] | any | any | `OPEN` | — | `work += Job` | consume | `serve`, local |
 | A7 | §4 | `call` settlement | bound, admin, resolver | H6 for resolvers | `OPEN` | — | `work += Job` | consume | `serve` |
 | A8 | §5 | `call` of an operation the end does not carry, or malformed fields | any | fails | `OPEN` | end kind; fields | answer later `refused(not_permitted \| unbound \| bad_request)` [new: today decided in `local`/`invoke`, after the call was read into `work`] | consume | the state function sends |
-| A9 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or a settlement call (`check_effect`, `record_resolution`, `reconcile`, `unsettled`) (A2 of 28 December) | calling or resolver (H6 for resolvers) | as in `OPEN` | `STOPPING` | as A7 | `work += Job` (a repeat is answered from `record` by `repeated`) | consume (or defer by H5, taken when `stopping` has served `work`) | `stopping` step 7.5 |
+| A9 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or a settlement call (`check_effect`, `record_resolution`, `reconcile`, `unsettled`) (A2 of 28 December); [new, 26 December] through an admin end, `unsettled` lists the calls in `ending_check.operator` (paged, README §7) and `record_resolution` may name any of them | calling, resolver (H6 for resolvers) or admin | as in `OPEN` | `STOPPING` | as A7 | `work += Job` (a repeat is answered from `record` by `repeated`) | consume (or defer by H5, taken when `stopping` has served `work`) | `stopping` step 7.5 |
 | A9b | §8 | any other `call` (a new operation, `resolver` included) | any | — | `STOPPING` | well-formed (else H1–H4) | answer later `refused(ending)` [new] | consume: never left unread, since an unread call would block giving its end back (README §8a) | `stopping` sends |
 | A10 | §8 | `Stop` [new] | admin | admin | `OPEN` | well-formed | `ctx.enter(STOPPING)` | consume | `stopping` (next activation) |
 | A11 | §8 | `Stop` | admin in `STOPPING`, or any other end | — | any | well-formed | `strays += 1` | consume, no effect | — |
@@ -423,13 +429,14 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
 ### `stopping` (control state `STOPPING`) [new]
 
 1. **Meaning.** Finish what was read before `Stop` (A2 of 28 December); settle by the store's evidence what it can
-   settle, hand the rest to the operator (B1 of 28 December); then give every end back and end.
+   settle, hand the rest to the operator (B1 of 28 December) while keeping them in committed state and serving their
+   settlement through an admin end (26 December); then, with none left, give every end back and end.
 2. **Precondition.** `phase = STOPPING`, entered by A10 in an earlier activation.
 3. **Guards in priority order.** No end left: terminate → owed answers, `INTENT` entries or calls in `work`: serve
    them → `ending_check` not yet made: make it → `ending_check.todo` not empty: look up → nothing owed at activation
    start (`answers`, `work` and `INTENT` entries all empty before this function runs, so the handlers of this
    activation read nothing that needs an answer, and none deferred a message: H5 and H10 defer only while something
-   waits): give every end back.
+   waits) and `operator` empty: give every end back → `operator` not empty: adopt ledger decisions and rest (7.6).
 4. **State read and changed.** As `serve`, plus `ending_check`; `work` grows only by A9 (repeats and settlement
    calls); every other call is answered `refused(ending)` by A9b.
 5. **Channel operations.** `reply`; `close` of given-back channels; `transfer(e, via=e)` of every end it holds
@@ -450,16 +457,22 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
       `StoreUnavailable` → keep in `todo`. **Commit** the changed entries and `ending_check`. Then: if every lookup
       of this round found the store unavailable, `tries += 1` in that commit; at `tries = 5` every `call_id` left in
       `todo` moves to `operator` in the same commit; else, with a lookup still due, the activation ends with
-      `RetryLater(min(30 s · 2^tries, 300 s))` (policy: five rounds at 30, 60, 120, 240, 300 s, about 12.5 minutes;
-      an unavailable store is never read as `none`). Ends.
+      `RetryLater(end_wait_s · 2^(tries−1))` after a round that found the store unavailable (`tries` ≥ 1, so with the
+      defaults exactly 5 attempts and 4 waits of 30, 60, 120 and 240 s, 7.5 minutes in all), or at once after a round
+      that reached it. An unavailable store is never read as `none`. Ends.
    5. If `answers`, `work` and `INTENT` entries were empty when this function began and `todo` is empty: give every
-      end back (admin, bound, plain, resolver ends); **commit**. Ends. The `call_id`s in `operator` stay `UNCERTAIN`
-      in the ledger, where the operator settles them (`tool.md` §3); they are written to the Worker's log with the
-      give-back commit, with no secret.
+      end back (admin, bound, plain, resolver ends) only if `operator` is empty as well; **commit**. Ends.
+   6. [new, 26 December] Otherwise (`operator` not empty, nothing else owed): drop from `operator` each `call_id` the
+      ledger shows resolved (by a caller, a resolver, the admin's `record_resolution` or the operator), settling its
+      `record` entry; **commit** if anything changed. The rest stay `UNCERTAIN` in `record`, in `ending_check` and in
+      the ledger, listed by `unsettled` through an admin end; Auth keeps every end and rests. A Worker log line may
+      name them too, but never in place of the committed list.
 8. **Next control state.** `STOPPING`, until it terminates.
-9. **Rest or release.** Never at rest while it holds an end: after 7.2–7.4 another activation follows (after a
+9. **Rest or release.** Not at rest while a step of 7.2–7.4 is due: another activation follows (after a
    `RetryLater` at the stated time, or sooner when a message arrives), which gives back unless new calls arrived
-   meanwhile; after the give-back commit the next activation terminates. Callers that keep sending settlement calls
+   meanwhile or `operator` is not empty; after the give-back commit the next activation terminates. With `operator`
+   not empty (7.6), Auth rests in `STOPPING` holding its ends and no Worker, until a settlement call, an admin's
+   `unsettled` or `record_resolution`, or another message arrives. Callers that keep sending settlement calls
    keep Auth in `STOPPING` as long as they send; each is answered.
 10. **Recovery.**
 
@@ -469,7 +482,8 @@ function. Authority checks read `admins`, `bound` and `resolvers`.
 | before the 7.3 commit | 7.3 again: the same `todo` from the same committed `record` |
 | in 7.4, after a `lookup`, before the ledger write | `lookup` again answers the same (`none` stays fenced, `done` stays `done`, the grant already ended) |
 | in 7.4, after the ledger write, before the commit | the ledger already resolved: the entry is settled from it, `lookup` not called |
-| before the give-back commit | the messages are read again; 7.2, 7.4 or 7.5 runs again |
+| before the give-back commit | the messages are read again; 7.2, 7.4, 7.5 or 7.6 runs again |
+| resting at 7.6 | nothing is lost: `operator` is committed; the next activation reads the ledger again |
 | after the give-back commit | no end: terminates |
 
 ## II.6 Backend interface
@@ -550,13 +564,17 @@ Alice's bound end is unaffected.
 **Stopped.** The creator sends `Stop` through its admin end: A10 enters `STOPPING`. `stopping` answers the calls already
 read, answers a new `acquireCredential` `refused(ending)` (A9b) and a `reconcile` normally (A9). Two calls are still
 `UNCERTAIN`: an `issue` `c1` and an OAuth `refresh` `c2`. 7.3 commits `todo = [c1, c2]`. 7.4: `lookup(c1)` is `done`
-(the grant under `c1` ended), resolved `happened`; `lookup(c2)` is `unknown`, moved to `operator`; commit. In an
-activation that starts with nothing owed, every end is given back; `c2` stays `UNCERTAIN` in the ledger for the
-operator. A call sent after that comes back to its sender unread (`returned`). The next activation terminates.
+(the grant under `c1` ended), resolved `happened`; `lookup(c2)` is `unknown`, moved to `operator`; commit. Auth rests
+in `STOPPING` with its ends: the admin's `unsettled` through its admin end lists `c2`; the operator checks the
+authorization server and sends `record_resolution {call_id: c2, resolution: happened}` through that end; `c2` leaves
+`operator`. In an activation that starts with nothing owed, every end is given back. A call sent after that comes back
+to its sender unread (`returned`). The next activation terminates.
 References issued stay valid until they expire.
 
-**Stopped, store down.** As above, but every `lookup` raises `StoreUnavailable`: five rounds by `RetryLater` (30 s to
-300 s), then `c1` and `c2` go to `operator`; Auth gives its ends back and ends. Neither call is closed.
+**Stopped, store down.** As above, but every `lookup` raises `StoreUnavailable`: 5 rounds with 4 `RetryLater` waits
+(30, 60, 120, 240 s), then `c1` and `c2` go to `operator` in the fifth round's commit; Auth keeps its ends and rests,
+listing both by `unsettled` through its admin end, and ends only once both are settled. Neither call is closed by
+guess.
 
 ## II.9 [now] versus [new], and gaps
 
@@ -626,9 +644,11 @@ References issued stay valid until they expire.
   `too_many_ends`; the Worker lost at each point of item 10;
 - `stopping`: answers what was read, gives every end back, terminates in a later activation's first commit; with
   unsettled calls: `todo` committed before any lookup; `done` and `none` resolved with basis `reconciled` (the grant
-  ended, the `call_id` fenced); `unknown` handed to the operator and still `UNCERTAIN` after the end; a caller's
-  `record_resolution` during 7.4 wins and the lookup is skipped; an unavailable store retried five rounds by
-  `RetryLater`, never read as `none`; the Worker lost at each row of item 10;
+  ended, the `call_id` fenced); `unknown` handed to the operator: Auth does not end, lists it by `unsettled` through an
+  admin end, ends once the admin's `record_resolution` (or the ledger's operator decision) settles it, and never
+  gives back its ends with an `operator` entry left; a caller's `record_resolution` during 7.4 wins and the lookup is
+  skipped; an unavailable store tried exactly 5 rounds with 4 `RetryLater` waits (30, 60, 120, 240 s on a fake
+  clock), never read as `none`; the Worker lost at each row of item 10;
 - a store without `dedup_all` cannot make an `idempotent` Auth; `reconcile` after `lookup` fences a `call_id`, and a late
   `issue` with it fails; the sweep removes expired and revoked grants, never a live one;
 - the secret scan of states, payloads, ledger and logs finds no secret (`tests/test_oauth.py`, `tests/test_e2e.py`).

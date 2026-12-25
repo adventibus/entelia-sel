@@ -105,7 +105,10 @@ missing, ill-typed or unknown field is `refused(bad_request)`.
   [{path: [int], version: int, reason: text}], more?: bool}`, sent once this Provider has applied the change and
   **every Provider below** that is still held has answered for this version (or is being detached): one answer
   covers the whole tree.
-  - `complete: true`: every Provider below applied it, wholly (each of their answers was itself `complete`).
+  - `complete: true`: every Provider below that is still held applied it, wholly (each of their answers was itself
+    `complete`). It counts only Providers that applied it and those lawfully cut off (detached, and the detach
+    finished: the Provider ended and its end came back, §4.3b), which are no longer below. A Provider below that
+    refused, is silent or is still detaching keeps it `false` [owner decision of 26 December].
   - `complete: false`: applied here, and by every Provider below not named; `not_applied` names each Provider in the
     tree that did not apply it, with the version it has applied and why: its refusal, `"detaching"`, or a deeper
     Provider's reason passed up with its path prefixed. Cut at 64 entries (`more: true`); `policy` along the path shows
@@ -136,8 +139,10 @@ missing, ill-typed or unknown field is `refused(bad_request)`.
   back (it has ended), it is **cut off**: it is forgotten here and no longer holds a withdrawal back. A detached
   Provider ends only by its own contract (once its own changes are answered, §8); executors it made keep running, and
   the ends it was given (its grants) and those it passed on keep working until their holders give them back:
-  detachment does not claim to take authority away at once.
-- **Answer:** `ok {detached: id}` once `Stop` is sent.
+  detachment does not claim to take authority away at once. **Accepting `detach` or sending `Stop` is not
+  revocation** [owner decision of 26 December]: until the detach has finished, the Provider is `detaching` and every
+  answer covering it says `complete: false`.
+- **Answer:** `ok {detached: id}` once `Stop` is sent (the detach is accepted, not finished).
 
 ### 4.4 `policy` (admin end)
 
@@ -145,7 +150,7 @@ missing, ill-typed or unknown field is `refused(bad_request)`.
 - **Answer:** [now] `ok {version, withdrawn, subs: [int]}`: the version, the withdrawn types, and the versions the
   Providers below have acknowledged. **[new]** `ok {version, withdrawn, complete: int, subs:
   [{id, version, refused?: {version, reason}, partial?: {version, not_applied, more?}, detaching?: true}], next?}`:
-  `complete` is the highest version every Provider below has applied wholly, as they last answered (a Provider below
+  `complete` is the highest version every Provider below (a detaching one included, at the version it has) has applied wholly, as they last answered (a Provider below
   that completes later is seen after a `retry`); `subs` paged by `id`.
 
 ### 4.5 Messages that are not calls
@@ -418,8 +423,9 @@ Policy changes are decided in the handler [now, `provider.py:158-169`]: a change
          `Passing`'s), `retry_due = false`; else behind (`version < policy_version`) and `refused = None` → send the next
          change it lacks [now: also when it refused];
       4. answer each `Passing` (version `v`) once every `b` is **settled**: detaching, or with no call out and nothing
-         due (caught up, refused, or partial with no retry due). `complete` = every `b` not detaching has `version ≥ v`
-         and `partial = None`; `not_applied` = each detaching `b` (`"detaching"`), each refused `b` (its reason), and
+         due (caught up, refused, or partial with no retry due). `complete` = no `b` is detaching or refused, and
+         every `b` has `version ≥ v` and `partial = None` (only a `b` already forgotten in step 1, cut off, no longer
+         counts; a detaching `b` keeps it `false` until its end has come back); `not_applied` = each detaching `b` (`"detaching"`), each refused `b` (its reason), and
          each entry of each `partial` with `b.id` prefixed to its path, cut at 64 (`more`). [now] a `Passing` is
          answered only when every Provider below has its version;
       5. remove from `changes` every version ≤ the lowest `version` among the Providers in `below` not detaching (all
@@ -591,8 +597,9 @@ restore brings the policy back; sub-providers inherit. New:
 - P9, P12: a Provider below that refuses is not asked again until `retry` or the next change, and the admin is answered
   `ok {complete: false}` naming it by path (also two levels down), never `refused`; a change 33 versions ahead of it is
   `lagging_below` with nothing applied; `retry` resends in order and a `complete: true` answer follows; P13: `detach`
-  of a silent Provider below answers the waiting `Passing` (`detaching`), sends `Stop` once (also with the Worker
-  lost before and after that commit), and once its end comes back `policy.complete` reaches the version; a `Stop` to
+  of a silent Provider below answers the waiting `Passing` (`detaching`, `complete: false`), sends `Stop` once (also
+  with the Worker lost before and after that commit), and once its end comes back `policy.complete` reaches the
+  version; `complete` is never `true` while a Provider below is refused, silent or detaching (all others applied); a `Stop` to
   a Provider whose Provider below refuses ends it; while 32 `Passing`s wait on a silent Provider, a 33rd `withdraw`
   waits unread but `prov`, `describe` and `policy` from any end are answered; P4: the parent end given back ends the
   Provider; the admin end given back ends a sub-Provider; `Stop` through `admin` ends a root Provider; through a use

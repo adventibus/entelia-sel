@@ -191,6 +191,36 @@ Priorities: (1) outside effects and recovery; (2) core executors' public contrac
 resource isolation; (4) the Agent's dynamic tools and context; (5) short, clear SDK examples for outside developers.
 Internal design precise; outside interfaces small. Document length is not the standard.
 
+## Owner decisions of 26 December (final)
+
+**The executor contracts in this folder are final for implementation.** The owner approved the names introduced to
+carry out the 28 December decisions: `handover`, `agent__plan`, `skill__load`, `reserved_name`, `disabled_skills`,
+the `manage` end, `ending_check`, `acknowledge`, `approve` / `not_approved`, the notes ring, and `complete`,
+`not_applied`, `lagging_below`, `retry`, `detach`. Approved numbers: resolver retry 60 s doubling to at most 1 h;
+Auth 5 store lookups; Session `keep_held` 16 and `keep_created_total` 1,024; Admin notes 64; helper `close` waits
+10 s, 30 s, 60 s. Applied as follows:
+
+0. **Policy numbers are defaults** (README §8a): every such number is a reference-implementation policy default, not
+   a protocol constant; values that affect execution are committed state (agent.md `settings.timing`, auth.md
+   `end_lookups` / `end_wait_s`, session.md and admin.md `limits`, mcp.md `timeout_s`). `agent__plan` and
+   `skill__load` are tools the official General Agent offers its Model, not SEL protocol (agent.md I.1.4).
+1. **provider.md `complete`** counts only Providers below that applied the change or were lawfully detached (cut off,
+   the detach finished); a refused, silent or detaching one keeps it `false`. Accepting `detach` or sending `Stop` is
+   not revocation (§4.3, §4.3b, `pass_on`).
+2. **session.md `keep_held`:** the failure clean-up room is reserved when a creation is accepted
+   (`held_count + held_reserved ≤ keep_held`), so held records never exceed 16 even if every creation in progress
+   fails. `keep_created_total` (1,024) caps `created` records only, not all session records (§9).
+3. **agent.md hand-over:** the duty goes only to a party designated at creation (the creation parameter `handover`:
+   `"creator"`, or `"separate"` with a dedicated handover end), never automatically to the holder of the `admin` end.
+   With none designated, the entries stay and the Agent does not end (I.3.1, I.8.2, C13).
+4. **auth.md `ending_check`:** unsettled calls are never left only in a Worker log; they stay in committed state
+   (`ending_check.operator`), Auth does not end while one is left, and its admin end lists them by `unsettled` and
+   settles them by `record_resolution`. The lookup policy is exact: 5 attempts, 4 waits (30, 60, 120, 240 s).
+5. **admin.md notes ring:** the 64 bound holds over all inputs to that Admin User from all clients; an unread note is
+   never overwritten: with 64 unread notes, the input API refuses new inputs at admission (§4.1).
+
+The "owner to confirm" list under the 28 December decisions above is settled by this section.
+
 ---
 
 # Open questions still open
