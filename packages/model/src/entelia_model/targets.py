@@ -27,17 +27,22 @@ it may have had the effect, and what asking again returns); one of them missing 
 ``effects.current_call_id()``. ``nonrepeatable``: anything else. A driver that says nothing is not loaded.
 
 An adapter is ``Class(cfg, connection)`` with ``connection = {"endpoint", "secret", "ambient"}``
-and ``infer(model, request) -> result``; a response it cannot map to the contract, or an error
-status that will not pass (400, 401, 404, …), raises ``BackendError`` (answered ``backend_error``,
-never repaired). A failure expected to pass (no connection, a timeout, a status in
-``runtime.TRANSIENT_STATUS``: 408, 425, 429, 5xx) raises ``Transient``: the call is tried
-again after a backoff and never answered for it (directive finding #6), so a turn waits for an
-inference process that is restarting or overloaded; the user can stop it. A credential is used only as the
+and ``infer(model, request) -> result``. **How it failed** it says by one of three (README §3; model.md §II.6), and
+the Model maps them, never guessing: ``NotSent`` (nothing reached the service: a refused connection, a name that
+does not resolve), ``Rejected(kind)`` (the service answered that it did nothing: ``too_long``, ``rate_limited``,
+``unauthorized``, ``unknown_model``, ``unsupported: <what>``, ``rejected: <status>``), or ``Unknown`` with its
+reason: ``Lost`` (sent, then a timeout, a lost connection, 408 or 5xx) or ``Unreadable`` (status 200 with an answer
+that cannot be read). Any other exception after sending counts as ``Unreadable``. Which of these are retried, and
+for how long, is the executor's (its committed ``retry_s``), never the adapter's. A credential is used only as the
 connection names it: an endpoint target has none. **No fallback:** a target this Worker cannot resolve — an
 unknown driver, an unknown service, an endpoint outside its allowed prefixes — raises
 ``Unresolvable``. The call is then neither answered nor recorded: the activation fails and is
 released with a growing retry hint, the reason in the Worker's log, and another Worker (or this one,
-reconfigured) serves it. Another backend is never used in its place.
+reconfigured) serves it. Another backend is never used in its place. A provider's own fallback is asked for
+only where the executor's creator allowed it (``fallback``, in the request as the adapter gets it).
+
+An adapter may say ``limits(model) -> {context_tokens, output_tokens, input_parts, tools, streaming}``: what a
+creator copies into the executor's ``limits`` when it makes one (never read by the executor itself).
 """
 
 from __future__ import annotations
@@ -51,7 +56,7 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from entelia_std import credentials
-from entelia_std.tool import CLASSES, stricter
+from entelia_std.tool import CLASSES, NotSent, Rejected, Unknown, stricter
 
 if TYPE_CHECKING:
     from . import ModelBackend
@@ -86,9 +91,31 @@ class Unresolvable(NotHere):
     """This Worker cannot reach the target the executor selected."""
 
 
-class BackendError(RuntimeError):
-    """The backend answered something the inference contract cannot represent, or an error status
-    that will not pass."""
+class Lost(Unknown):
+    """Sent, then a timeout, a lost connection, 408 or 5xx: the service may have acted, and the failure may pass."""
+
+
+class Unreadable(Unknown):
+    """Status 200 with an answer that cannot be read as a result: the service may have acted; asking again would
+    not make it readable."""
+
+
+__all__ = ["NotSent", "Rejected", "Unknown", "Lost", "Unreadable", "Unresolvable", "Promise"]
+
+
+def rejected(status: int, said: str = "") -> Rejected:
+    """The kind of an error status the service answered without acting (model.md §II.6)."""
+    told = said.lower()
+    if status == 429:
+        return Rejected("rate_limited")
+    if status in (401, 403):
+        return Rejected("unauthorized")
+    if status == 413 or status == 400 and any(w in told for w in ("too long", "context length", "context_length",
+                                                                   "maximum context", "too many tokens")):
+        return Rejected("too_long")
+    if status == 404:
+        return Rejected("unknown_model")
+    return Rejected(f"rejected: {status}")
 
 
 def allowed(url: str, prefixes: list[str]) -> bool:

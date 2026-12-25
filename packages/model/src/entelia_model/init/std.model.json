@@ -1,5 +1,16 @@
 {
  "params": {
+  "dedup_ttl_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "effect": {
    "enum": [
     "read",
@@ -9,17 +20,137 @@
    ],
    "type": "string"
   },
+  "effect_deadline_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "fallback": {
+   "type": "boolean"
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "context_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "input_parts": {
+     "items": {
+      "enum": [
+       "text",
+       "image",
+       "document"
+      ]
+     },
+     "type": "array"
+    },
+    "output_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "streaming": {
+     "type": "boolean"
+    },
+    "tools": {
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "manage": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "model": {
    "type": "string"
   },
   "options": {
    "type": "object"
   },
+  "retry_s": {
+   "maximum": 86400,
+   "minimum": 1,
+   "type": "integer"
+  },
   "target": {
    "type": "object"
   }
  },
  "public": {
+  "fallback": {
+   "type": "boolean"
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "context_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "input_parts": {
+     "items": {
+      "enum": [
+       "text",
+       "image",
+       "document"
+      ]
+     },
+     "type": "array"
+    },
+    "output_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "streaming": {
+     "type": "boolean"
+    },
+    "tools": {
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
   "model": {
    "maxLength": 64,
    "type": "string"
@@ -54,6 +185,11 @@
     }
    },
    "type": "object"
+  },
+  "retry_s": {
+   "maximum": 86400,
+   "minimum": 1,
+   "type": "integer"
   },
   "target": {
    "oneOf": [
@@ -111,10 +247,16 @@
   }
  },
  "state": {
+  "dedup_ttl_ms": null,
   "effect": "read",
-  "format": 3,
+  "effect_deadline_ms": null,
+  "fallback": false,
+  "format": 4,
+  "limits": {},
+  "manage": null,
   "model": "echo",
   "options": {},
+  "retry_s": 600,
   "target": {
    "driver": "scripted"
   }

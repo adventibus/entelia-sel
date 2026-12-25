@@ -4,22 +4,27 @@ caller's. The credential is the connection's secret, or the SDK's own (``ANTHROP
 ``ant auth login`` profile in the Worker's environment) only when the service is configured
 ``ambient: true``; with neither, the target is unresolvable. Never in a state, a message or the
 journal (security.md §2). Configuration: ``claude_effort``
-(default ``medium``)."""
+(default ``medium``). The provider's server-side fallback is asked for only when the executor's creator allowed it
+(``fallback`` in the request); the answer names the model that answered (``model``)."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia.errors import Transient
 from entelia_std import decimals
 
-from .protocol import result
+from .protocol import other_part, result, user_texts
+from .targets import Lost, NotSent, Rejected, Unreadable, rejected
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class ClaudeBackend:
     effect = "read"  # the Messages API, with no tools but the caller's own: a request only answers; it is charged each time
+
+    @staticmethod
+    def limits(model: str) -> dict:
+        return {"context_tokens": None, "output_tokens": None, "input_parts": ["text"], "tools": True, "streaming": False}
 
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any] | None = None, client: Any = None) -> None:
         self.effort = cfg.get("claude_effort", "medium")
@@ -42,7 +47,8 @@ class ClaudeBackend:
         out: list[dict] = []
         for m in request["messages"]:
             if m["role"] == "user":
-                out.append({"role": "user", "content": m["text"]})
+                out.append({"role": "user", "content": m["text"]} if "parts" not in m
+                           else {"role": "user", "content": [{"type": "text", "text": t} for t in user_texts(m)]})
             elif m["role"] == "assistant":
                 blocks = [{"type": "text", "text": m["text"]}] if m.get("text") else []
                 blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
@@ -51,50 +57,68 @@ class ClaudeBackend:
             else:
                 block = {"type": "tool_result", "tool_use_id": m["id"],
                          "content": m["content"] if isinstance(m["content"], str)
-                         else decimals.dumps(m["content"], sort_keys=True)}
-                if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                         else decimals.dumps(m["content"], sort_keys=True), **({"is_error": True} if m.get("error") else {})}
+                if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list) \
+                        and all(b["type"] == "tool_result" for b in out[-1]["content"]):
                     out[-1]["content"].append(block)
                 else:
                     out.append({"role": "user", "content": [block]})
         return out
 
     def infer(self, model: str, request: dict) -> dict:
+        if "temperature" in (request.get("options") or {}):
+            raise Rejected("unsupported: temperature")  # adaptive thinking takes none: nothing sent
+        if (kind := other_part(request)) is not None:
+            raise Rejected(f"unsupported: {kind}")
         tools = [{"name": t["name"], "description": t.get("description", ""),
                   "input_schema": t.get("input_schema", {"type": "object"})} for t in request.get("tools", [])]
         client = self.client()
         import anthropic
-
-        from entelia_std import runtime
-
-        from .targets import BackendError
-        if "temperature" in (request.get("options") or {}):
-            raise BackendError("a temperature with adaptive thinking: the API takes none")
+        import httpx
         try:
             response = self._create(client, model, request, tools)
-        except anthropic.APIConnectionError as e:  # timeouts included: tried again (finding #6)
-            raise Transient(type(e).__name__) from None
+        except anthropic.APITimeoutError as e:
+            raise Lost(type(e).__name__) from None
+        except anthropic.APIConnectionError as e:  # sent, unless the connection was never made
+            raise (NotSent if isinstance(e.__cause__, httpx.ConnectError) else Lost)(type(e).__name__) from None
         except anthropic.APIStatusError as e:
-            if e.status_code in runtime.TRANSIENT_STATUS:
-                raise Transient(f"HTTP {e.status_code}") from None
-            raise BackendError(f"HTTP {e.status_code}") from None
+            if e.status_code in (408, 529) or e.status_code >= 500:
+                raise Lost(f"HTTP {e.status_code}") from None
+            raise rejected(e.status_code, str(e.message)[:4096]) from None
         try:
             answer = decimals.loads(response)
-            blocks = answer["content"]
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            calls = [{"id": b["id"], "name": b["name"], "input": b["input"] if decimals.is_object(b.get("input")) else {}}
-                     for b in blocks if b["type"] == "tool_use"]
-        except (KeyError, TypeError, ValueError) as e:
-            raise BackendError(f"the response is not an inference result: {e}") from None
-        stop = {"refusal": "refusal", "max_tokens": "max_tokens"}.get(answer.get("stop_reason"))
-        return result(text, calls, stop)
+            parts = []
+            for b in answer["content"]:
+                if b["type"] == "text":
+                    parts.append({"type": "text", "text": b["text"]})
+                elif b["type"] == "tool_use":
+                    parts.append({"type": "call", "id": b["id"], "name": b["name"],
+                                  "input": b["input"] if decimals.is_object(b.get("input")) else {}})
+            out = result(stop={"refusal": "refusal", "max_tokens": "max_tokens"}.get(answer.get("stop_reason")),
+                         usage=self._usage(answer.get("usage")), parts=parts,
+                         model=answer.get("model") if isinstance(answer.get("model"), str) else None)
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise Unreadable(f"the response is not an inference result: {e}") from None
+        return out
+
+    @staticmethod
+    def _usage(u: Any) -> dict | None:
+        if not isinstance(u, dict) or type(u.get("input_tokens")) is not int or type(u.get("output_tokens")) is not int:
+            return None
+        out = {"input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"]}
+        for theirs, ours in (("cache_read_input_tokens", "cache_read_tokens"), ("cache_creation_input_tokens", "cache_write_tokens")):
+            if type(u.get(theirs)) is int:
+                out[ours] = u[theirs]
+        return out
 
     def _create(self, client: Any, model: str, request: dict, tools: list) -> Any:
         """The response's text. The body goes as our own JSON text, and the answer is read from its text:
         the SDK's Python floats would round a number."""
         options = request.get("options") or {}
+        fallback = request.get("fallback") is True
         body = {"model": model, "max_tokens": options.get("maxTokens", 16000), "thinking": {"type": "adaptive"},
-                "output_config": {"effort": self.effort}, "fallbacks": "default",
+                "output_config": {"effort": self.effort}, **({"fallbacks": "default"} if fallback else {}),
                 **({"system": request["system"]} if request.get("system") else {}),
                 **({"tools": tools} if tools else {}), "messages": self.messages(request)}
-        return client.post("/v1/messages", content=decimals.dumps(body).encode(), cast_to=str, options={
-            "headers": {"Content-Type": "application/json", "anthropic-beta": FALLBACK_BETA}})
+        headers = {"Content-Type": "application/json", **({"anthropic-beta": FALLBACK_BETA} if fallback else {})}
+        return client.post("/v1/messages", content=decimals.dumps(body).encode(), cast_to=str, options={"headers": headers})

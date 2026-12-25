@@ -5,15 +5,15 @@ Worker's (``targets.connection``); the model and options are the executor's."""
 from __future__ import annotations
 
 import http.client
+import socket
 import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from entelia.errors import Transient
-from entelia_std import decimals, runtime
+from entelia_std import decimals
 
-from .protocol import result
-from .targets import BackendError
+from .protocol import other_part, result, user_texts
+from .targets import Lost, NotSent, Rejected, Unreadable, rejected
 
 # what reading an answer of another shape raises, or one that is no JSON or nested without end
 UNREADABLE = (KeyError, IndexError, TypeError, AttributeError, ValueError)
@@ -56,8 +56,27 @@ def _once(arguments: str) -> str:
     return decimals.dumps(objs[0]) if len(objs) > 1 and all(o == objs[0] for o in objs) else arguments
 
 
+def _usage(u: Any) -> dict | None:
+    """What the service counted, in the contract's names; None if it said nothing usable."""
+    if not isinstance(u, dict) or type(u.get("prompt_tokens")) is not int or type(u.get("completion_tokens")) is not int:
+        return None
+    out = {"input_tokens": u["prompt_tokens"], "output_tokens": u["completion_tokens"]}
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") if isinstance(u.get("prompt_tokens_details"), dict) else None
+    return {**out, "cache_read_tokens": cached} if type(cached) is int else out
+
+
+def _connected(e: BaseException) -> bool:
+    """Whether the request may have reached the service: not for a refused connection or a name that does not resolve."""
+    reason = getattr(e, "reason", e)
+    return not isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
 class ChatCompletions:
     effect = "read"  # the protocol's completions only answer; a service that acts by itself is declared by its operator (``model_services.<name>.effect``)
+
+    @staticmethod
+    def limits(model: str) -> dict:
+        return {"context_tokens": None, "output_tokens": None, "input_parts": ["text"], "tools": True, "streaming": True}
 
     def __init__(self, cfg: dict[str, Any], conn: dict[str, Any]) -> None:
         if not conn.get("endpoint"):
@@ -71,7 +90,7 @@ class ChatCompletions:
         out = [{"role": "system", "content": request["system"]}] if request.get("system") else []
         for m in request["messages"]:
             if m["role"] == "user":
-                out.append({"role": "user", "content": m["text"]})
+                out.append({"role": "user", "content": "".join(user_texts(m))})
             elif m["role"] == "assistant":
                 calls = [{"id": c["id"], "type": "function",
                           "function": {"name": c["name"], "arguments": decimals.dumps(c["input"], sort_keys=True)}}
@@ -93,7 +112,7 @@ class ChatCompletions:
     @staticmethod
     def _assembled(lines: Any, on_delta: Callable[[str], None]) -> dict:
         calls: dict[int, list[dict[str, Any]]] = {}  # tool call fragments by their index in the stream
-        text, finish, done = [], None, False
+        text, finish, done, usage, model = [], None, False, None, None
         for raw in lines:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
             done = done or line == "data: [DONE]"
@@ -101,7 +120,9 @@ class ChatCompletions:
                 continue
             chunk = decimals.loads(line[5:], constants=True)
             if isinstance(chunk.get("error"), dict):  # an error sent in the stream (after a 200)
-                raise BackendError(f"the backend failed in the stream: {str(chunk['error'].get('message'))[:300]}")
+                raise Unreadable(f"the backend failed in the stream: {str(chunk['error'].get('message'))[:300]}")
+            usage = chunk.get("usage") or usage
+            model = chunk.get("model") or model
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
             if isinstance(delta.get("content"), str) and delta["content"]:
@@ -118,15 +139,17 @@ class ChatCompletions:
                 acc["function"]["arguments"] += f.get("arguments") or ""
             finish = choice.get("finish_reason") or finish
         if finish is None and not done:
-            raise Transient("the stream ended before the answer did")
+            raise Lost("the stream ended before the answer did")
         for at in calls.values():
             for acc in at:
                 acc["function"]["arguments"] = _once(acc["function"]["arguments"])
         message = {"content": "".join(text),
                    **({"tool_calls": [c for k in sorted(calls) for c in calls[k]]} if calls else {})}
-        return {"choices": [{"message": message, "finish_reason": finish}]}
+        return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage, "model": model}
 
     def _infer(self, model: str, request: dict, on_delta: Callable[[str], None] | None) -> dict:
+        if (kind := other_part(request)) is not None:
+            raise Rejected(f"unsupported: {kind}")  # nothing sent
         body: dict[str, Any] = {"model": model, "messages": self.messages(request)}
         tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                                                    "parameters": t.get("input_schema", {"type": "object"})}}
@@ -140,32 +163,43 @@ class ChatCompletions:
         headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.secret}"} if self.secret else {})}
         if on_delta is not None:
             body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
         req = urllib.request.Request(self.url, data=decimals.dumps(body).encode(), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 — the Worker's own endpoint
                 try:
                     answer = decimals.loads(r.read(), constants=True) if on_delta is None else self._assembled(r, on_delta)
                 except UNREADABLE as e:
-                    raise BackendError(f"the response is not an inference result: {e}") from None
-        except urllib.error.HTTPError as e:  # an answer, with an error status (its body is not kept)
-            if e.code in runtime.TRANSIENT_STATUS:
-                raise Transient(f"HTTP {e.code}") from None
-            raise BackendError(f"HTTP {e.code}") from None
+                    raise Unreadable(f"the response is not an inference result: {e}") from None
+        except urllib.error.HTTPError as e:  # an answer, with an error status (at most 4 KiB of its body is read)
+            if e.code in (408, 500, 502, 503, 504, 529) or e.code >= 500:
+                raise Lost(f"HTTP {e.code}") from None
+            if e.code == 425:
+                raise NotSent("HTTP 425: not processed") from None
+            try:
+                said = e.read(4096).decode(errors="replace")
+            except Exception:  # noqa: BLE001 — the body only refines the kind
+                said = ""
+            raise rejected(e.code, said) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:  # timeouts included
-            raise Transient(f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]) from None
+            what = f"{type(e).__name__}: {getattr(e, 'reason', '')}"[:200]
+            raise (Lost(what) if _connected(e) else NotSent(what)) from None
         try:
             choice = answer["choices"][0]
             msg = choice.get("message") or {}
-            calls = []
+            parts: list[dict] = []
+            text = msg.get("content") or ""
+            if not isinstance(text, str):
+                raise ValueError("not a text")
+            if text:
+                parts.append({"type": "text", "text": text})
             for c in msg.get("tool_calls") or []:
                 args = _arguments(c["function"].get("arguments") or "{}")
                 name = _name(c["function"].get("name"))
                 if not decimals.is_object(args) or not isinstance(c.get("id"), str) or not isinstance(name, str):
                     raise ValueError("not a call")
-                calls.append({"id": c["id"], "name": name, "input": args})
-            text = msg.get("content") or ""
-            if not isinstance(text, str):
-                raise ValueError("not a text")
+                parts.append({"type": "call", "id": c["id"], "name": name, "input": args})
+            said = answer.get("model")
         except UNREADABLE as e:
-            raise BackendError(f"the response is not an inference result: {e}") from None
-        return result(text, calls, STOPS.get(choice.get("finish_reason")))
+            raise Unreadable(f"the response is not an inference result: {e}") from None
+        return result(stop=STOPS.get(choice.get("finish_reason")), usage=_usage(answer.get("usage")), model=said if isinstance(said, str) else None, parts=parts)
