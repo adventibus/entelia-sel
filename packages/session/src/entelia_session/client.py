@@ -19,7 +19,7 @@ import secrets
 import time
 from typing import Any, Callable
 
-CONTROL = ("respond", "stop", "close", "end", "resolve")  # the requests a control lane takes (R9)
+CONTROL = ("respond", "stop", "close", "end", "resolve", "steer", "inspect")  # the requests a control lane takes (R9; lanes.CONTROL)
 
 Call = Callable[[str, str, "dict | None"], "tuple[int, dict]"]
 
@@ -72,6 +72,8 @@ class SessionClient:
                 return self.lanes[name]
             if status == 409:
                 asked = {}
+            elif (status, out) == (429, {"error": "too_many_inputs"}):
+                pass                        # its earlier reserves are not taken yet (session.md C1): asked again later
             elif status != 202:
                 raise Refused(status, out)
             if time.monotonic() > deadline:

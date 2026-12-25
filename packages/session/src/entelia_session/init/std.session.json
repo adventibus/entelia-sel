@@ -1,5 +1,15 @@
 {
  "params": {
+  "admin_to": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "alias": {
    "type": "string"
   },
@@ -48,6 +58,18 @@
   "descs": {
    "type": "object"
   },
+  "lend": {
+   "additionalProperties": {
+    "type": "object"
+   },
+   "type": "object"
+  },
+  "limits": {
+   "type": "object"
+  },
+  "next_key": {
+   "type": "integer"
+  },
   "principal": {
    "type": "string"
   },
@@ -76,6 +98,7 @@
  },
  "public": {},
  "state": {
+  "admin_to": null,
   "alias": "",
   "children": {},
   "closers": {},
@@ -83,9 +106,11 @@
   "conversations": {},
   "delegations": [],
   "descs": {},
-  "format": 6,
+  "format": 7,
   "joined": false,
   "lanes": {},
+  "lend": {},
+  "limits": {},
   "next_seq": 0,
   "phase": "open",
   "principal": "",
