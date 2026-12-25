@@ -146,7 +146,8 @@ def test_what_each_tool_declares():
 WITHOUT = {
     Workspace: (lambda own: WorkspaceState(resource="r", scopes=[Scope(own.a, "/u", "rw")]), {"op": "write", "path": "/u/a", "text": "x"}),
     Auth: (lambda own: AuthState(admins=[own.b], bound=[Bound(own.a, "alice")]), {"op": "acquireCredential", "resource": "r"}),
-    Sandbox: (lambda own: SandboxState(ws=own.b, runtime=Runtime("sbx-1")), {"op": "run", "argv": ["true"]}),
+    Sandbox: (lambda own: SandboxState(mode="standalone", connection=None, handover=own.a, runtime=Runtime("sbx-1")),
+              {"op": "run", "argv": ["true"]}),
     Mcp: (lambda own: McpState(server="x"), mcp_call(n=1))}
 
 

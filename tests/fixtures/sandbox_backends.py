@@ -13,13 +13,9 @@ from .backends import started
 class Held:
     """Logs and holds every start of a command, before the runtime's own (placed first)."""
 
-    def run(self, argv: list[str], attached: dict | None, tag: Any = None) -> dict:
-        started(self.cfg, "sandbox", {"argv": argv, "tag": tag, "call_id": effects.current_call_id()})
-        return super().run(argv, attached, tag)
-
-    def run_in(self, rid: str, argv: list[str], rel: str, tag: Any = None) -> dict:
-        started(self.cfg, "sandbox", {"argv": argv, "tag": tag, "runtime": rid, "call_id": effects.current_call_id()})
-        return super().run_in(rid, argv, rel, tag)
+    def run_in(self, bid: str, argv: list[str], rel: str, env: dict, timeout_s: float, policy: dict) -> dict:
+        started(self.cfg, "sandbox", {"argv": argv, "runtime": bid, "call_id": effects.current_call_id()})
+        return super().run_in(bid, argv, rel, env, timeout_s, policy)
 
 
 class HeldLocal(Held, LocalRuntime):
