@@ -117,7 +117,8 @@ def test_an_upgrade_to_code_that_cannot_read_the_states_changes_nothing(op):
     for p in newer["programs"]:
         n = lock.state_version(p)[0] + 1
         p["state"] = {"version": n, "accepts": [n, n]}
-    s.executors["conf"].data = codec.typed("std.configurator", ConfiguratorState(phase=Phase.DONE, lock=locked).to_value())
+    # a run done through ``b``: changes come through the run end (C1)
+    s.executors["conf"].data = codec.typed("std.configurator", ConfiguratorState(phase=Phase.DONE, lock=locked, run_end=b).to_value())
     u.send(a, P.Call(1, {"op": op, "package": pkg.name, "manifest": newer, "digest": "d2", "generation": 0}))
     s.run()
     [out] = [m.out for m in u.read(P.Reply)]
@@ -371,7 +372,7 @@ def _conf(lock_: dict, uninstalled: dict | None = None):
     s.add("conf", Configurator, ConfiguratorState(), [b])
     u = s.outside("u", [a])
     s.executors["conf"].data = codec.typed("std.configurator", ConfiguratorState(
-        phase=Phase.DONE, lock=lock_, uninstalled=uninstalled or {}).to_value())
+        phase=Phase.DONE, lock=lock_, uninstalled=uninstalled or {}, run_end=b).to_value())   # b: the run end (C1)
     calls = iter(range(1, 100))
 
     def ask(req: dict) -> dict:

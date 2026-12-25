@@ -241,7 +241,7 @@ def repeated(start_server, tmp_path):
     ex = [{"id": 0, "data": codec.typed(Repeater.type, RepeaterState(
                 provider=init_ref(1, "+"), registry=init_ref(2, "+")).to_value()).to_json()},
           {"id": 1, "data": data(ConfiguredProvider(), policies=pol)},
-          {"id": 2, "data": data(Registry(), admins=[init_ref(2, "-")])}]
+          {"id": 2, "data": data(Registry(), admins=[init_ref(2, "-")], approved=["std.model"])}]
     m = {"executors": ex, "exposure": {},
          "channels": [{"id": k, "plus": {"owner": 0, "payload": []}, "minus": {"owner": k, "payload": []}}
                       for k in (1, 2)]}

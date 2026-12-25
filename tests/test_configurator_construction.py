@@ -29,7 +29,7 @@ def system(plan=PLAN, root: type | None = None) -> System:
     if root is None:
         s.root = s.outside("root", [r[1]])
     else:
-        s.add("root", root, RegistryState(admins={r[1]}), [r[1]])
+        s.add("root", root, RegistryState(admins={r[1]}, approved=["std.registry"]), [r[1]])
     s.run_ = {"op": "run", "plan": plan, "ep": P.ref(s.ep), "namespace": "ns"}
     return s
 
@@ -118,7 +118,7 @@ def test_what_it_refuses():
         s.u.send(s.a, P.Call(k, req))
     s.u.send(s.a, b"\x00junk")
     s.run()
-    assert [v["refused"] for _, v in sorted(replies(s.u).items())] == ["unknown_op", "bad_plan", "no_admin_end", "not_locked"]
+    assert [v["refused"] for _, v in sorted(replies(s.u).items())] == ["unknown_op", "bad_plan", "no_admin_end", "not_configured"]
     assert s.state("conf").strays == 1 and s.state("conf").phase is Phase.IDLE
 
 

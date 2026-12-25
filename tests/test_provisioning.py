@@ -141,7 +141,7 @@ def test_provision_deliver_member_migrate_and_list(system, tmp_path):
     call("w5", "provider", {"op": "prov", "type": "std.model", "def": {"model": {"$ref": "grant:model"}}})
     call("w6", "provider", {"op": "prov", "type": "std.model", "def": {"model": "$grant:model"}})
     call("w7", "provider", {"op": "prov", "type": "std.model", "def": {"model": "other"}})
-    assert [result(k) for k in ("w0", "w5", "w6", "w7")] == [{"refused": "not_allowed"}] * 4
+    assert [result(k) for k in ("w0", "w5", "w6", "w7")] == [{"refused": "bad_def: resource"}, *[{"refused": "bad_def: model"}] * 3]
     call("w8", "provider", {"op": "prov", "type": "std.model", "def": {"model": "echo"}})  # a valid override
     assert "ok" in result("w8")
     call("w9", "w8", {"op": "infer", "messages": [{"role": "user", "text": "hi"}]})

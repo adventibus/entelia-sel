@@ -100,13 +100,13 @@ def test_resolve_forwarding_and_admin_ends(system):
 
     # Mgmt: grantAdmin and register through admin ends only
     call("g1", "child-user", {"op": "grantAdmin"})
-    assert result("g1") == {"refused": "not_admin"}
+    assert result("g1") == {"refused": "not_permitted"}
     call("g2", "child", {"op": "grantAdmin"})
     assert "ok" in result("g2")
     call("reg", "g2", {"op": "register", "name": "model2"}, give="r2")
     assert result("reg") == {"ok": {}}
     call("reg2", "child-user", {"op": "register", "name": "model3"}, give="r1")
-    assert result("reg2") == {"refused": "not_admin"}
+    assert result("reg2") == {"refused": "not_permitted"}
     call("l1", "child-user", {"op": "list"})
     assert result("l1") == {"ok": {"entries": [["model2", None]]}}
     call("r7", "child-user", {"op": "resolve", "name": "model2", "budget": 0})

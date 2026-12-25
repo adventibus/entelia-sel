@@ -228,15 +228,15 @@ def test_a_provider_refuses_a_withdrawn_type_from_its_committed_policy(tmp_path)
     try:
         assert prov() is True
         w = {"types": ["std.registry"], "version": 1}
-        assert ask(b, "withdraw", **w) == {"refused": "not_admin"} and s.state("p").policy_version == 0
+        assert ask(b, "withdraw", **w) == {"refused": "not_permitted"} and s.state("p").policy_version == 0
         assert ask(a, "withdraw", **{**w, "version": 2}) == {"refused": "version_gap"}
         for _ in range(2):  # the second: a repeat, acknowledged as it stands
-            assert ask(a, "withdraw", **w) == {"ok": {"version": 1, "withdrawn": ["std.registry"]}}
+            assert ask(a, "withdraw", **w) == {"ok": {"version": 1, "withdrawn": ["std.registry"], "complete": True}}
         assert prov() == "withdrawn"
         lock.unlink()  # no file at all: still refused
         assert prov() == "withdrawn"
-        assert ask(a, "allow", **{**w, "version": 2}) == {"ok": {"version": 2, "withdrawn": []}}
-        assert prov() is True and ask(a, "policy") == {"ok": {"version": 2, "withdrawn": [], "subs": []}}
-        assert [(c.version, c.op) for c in s.state("p").changes] == [(1, "withdraw"), (2, "allow")]
+        assert ask(a, "allow", **{**w, "version": 2}) == {"ok": {"version": 2, "withdrawn": [], "complete": True}}
+        assert prov() is True and ask(a, "policy") == {"ok": {"version": 2, "withdrawn": [], "complete": 2, "subs": []}}
+        assert s.state("p").changes == []       # no provider below lacks one (P8)
     finally:
         runtime.configure(saved)

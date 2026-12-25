@@ -51,7 +51,8 @@ def two_levels() -> System:
     (``s.a``) and a user of ``child`` (``s.b``)."""
     s = system()
     a, b, up, e = (s.channel() for _ in range(4))
-    s.add("root", Registry, RegistryState(table={"echo": Entry(e[0], {"kind": "echo"})}, admins={a[1]}), [a[1], up[1], e[0]])
+    s.add("root", Registry, RegistryState(table={"echo": Entry(e[0], {"kind": "echo"})}, admins={a[1]}, approved=["std.registry"]),
+          [a[1], up[1], e[0]])
     s.add("child", Registry, RegistryState(environment=up[0]), [b[1], up[0]])
     s.add("echo", Echo, ServiceState(), [e[1]])
     s.u, s.a, s.b, s.out = s.outside("u", [a[0], b[0]]), a[0], b[0], {}
@@ -85,7 +86,7 @@ def test_what_a_registry_answers_with_a_crash_after_every_commit():
     def holds(s):
         o = s.out
         assert all("ok" in o[k] for k in (0, 1, 5, 6, 7)) and o[100] == P.ok({"said": "hello"})
-        assert o[2] == o[3] == o[9] == P.refused("not_found") and o[4] == P.refused("not_admin")
+        assert o[2] == o[3] == o[9] == P.refused("not_found") and o[4] == P.refused("not_permitted")
         assert o[8] == P.refused("unknown_op") and o[10] == P.refused("bad_request")
         assert o[11] == P.ok({"entries": [["echo", {"kind": "echo"}]]})
         assert s.state("child").strays == 1 and s.state("child").record == []
@@ -164,7 +165,8 @@ def registry(requests, order, start):
     SDK offers the calls), ``start`` rotates where it begins: together, every order."""
     s = system()
     a, m, w = s.channel(), s.channel(), s.channel()
-    s.add("reg", _Any, RegistryState(table={"echo": Entry(m[0])}, admins={a[1]}, members={w[1]}), [a[1], m[0], w[1]])
+    s.add("reg", _Any, RegistryState(table={"echo": Entry(m[0])}, admins={a[1]}, members={w[1]}, approved=["std.registry"]),
+          [a[1], m[0], w[1]])
     s.add("echo", Echo, ServiceState(), [m[1]])
     s.u, s.a, s.w, s.out = s.outside("u", [a[0], w[0]]), a[0], w[0], {}
     s._right = start
@@ -229,7 +231,7 @@ def test_a_member_moves_between_registries():
     def build():
         s = system()
         a, w = s.channel(), s.channel()
-        s.add("reg", _Any, RegistryState(admins={a[1]}, members={w[1]}), [a[1], w[1]])
+        s.add("reg", _Any, RegistryState(admins={a[1]}, members={w[1]}, approved=["std.registry"]), [a[1], w[1]])
         s.u, s.a, s.w, s.out, s.step = s.outside("u", [a[0], w[0]]), a[0], w[0], {}, 0
         return s
 
@@ -256,13 +258,13 @@ def test_create_moves_no_member_and_only_an_admin_stops_a_registry():
     """SEL5.5: only a migration transfers a member's end."""
     s = system()
     a, w = s.channel(), s.channel()
-    s.add("reg", _Any, RegistryState(table={"m": Entry(w[1])}, admins={a[1]}, members={w[1]}), [a[1], w[1]])
+    s.add("reg", _Any, RegistryState(table={"m": Entry(w[1])}, admins={a[1]}, members={w[1]}, approved=["std.registry"]), [a[1], w[1]])
     s.u = s.outside("u", [a[0], w[0]])
     s.u.send(a[0], P.Call(1, {"op": "create", "name": "n", "type": "std.registry", "init": {"environment": "$grant:m"}, "move": ["m"]}))
     s.u.send(w[0], P.Stop())
     s.run()
     assert replies(s.u) == {1: P.refused("bad_grant")}
-    assert not s.state("reg").stopping and s.incoming[w[1]], "kept unread"
+    assert not s.state("reg").stopping and s.state("reg").strays == 1 and not s.incoming[w[1]], "read, and it means nothing (R4)"
     judged(s, MEMBER)
 
 
@@ -403,7 +405,7 @@ def test_a_child_is_made_with_the_ends_its_template_names_once_with_a_crash_afte
         read(s)
 
     def holds(s):
-        assert [s.out[k] for k in (1, 2, 3, 4)] == [P.refused(w) for w in ("not_allowed", "not_allowed", "not_granted", "bad_init")]
+        assert [s.out[k] for k in (1, 2, 3, 4)] == [P.refused(w) for w in ("not_allowed", "bad_def: table", "not_granted", "bad_init")]
         assert s.repeated == {0: s.out[0], 3: P.refused("conflict")}
         (child,) = s.named("std.registry")
         x, g = s.state(child), P.ep(P.ok_end(s.out[0]))
@@ -417,17 +419,18 @@ def test_a_child_is_made_with_the_ends_its_template_names_once_with_a_crash_afte
 def test_the_withdrawal_policy_moves_one_version_at_a_time():
     s = provider()
     w = {"op": "withdraw", "types": ["std.registry"], "version": 1}
-    script = [(s.p, w, P.refused("not_admin")), (s.a, {**w, "version": 2}, P.refused("version_gap")), (s.a, {**w, "version": 0}, P.refused("bad_request")),
-              (s.a, w, P.ok({"version": 1, "withdrawn": ["std.registry"]})), (s.a, w, P.ok({"version": 1, "withdrawn": ["std.registry"]})),
+    script = [(s.p, w, P.refused("not_permitted")), (s.a, {**w, "version": 2}, P.refused("version_gap")), (s.a, {**w, "version": 0}, P.refused("bad_request")),
+              (s.a, w, P.ok({"version": 1, "withdrawn": ["std.registry"], "complete": True})),
+              (s.a, w, P.ok({"version": 1, "withdrawn": ["std.registry"], "complete": True})),
               (s.p, prov("std.registry"), P.refused("withdrawn")),
-              (s.a, {**w, "op": "allow", "version": 2}, P.ok({"version": 2, "withdrawn": []})),
-              (s.a, w, P.ok({"version": 2, "withdrawn": []})),  # an older version: acknowledged as it stands
-              (s.a, {"op": "policy"}, P.ok({"version": 2, "withdrawn": [], "subs": []}))]
+              (s.a, {**w, "op": "allow", "version": 2}, P.ok({"version": 2, "withdrawn": [], "complete": True})),
+              (s.a, w, P.ok({"version": 2, "withdrawn": [], "complete": True})),  # an older version: acknowledged as it stands
+              (s.a, {"op": "policy"}, P.ok({"version": 2, "withdrawn": [], "complete": 2, "subs": []}))]
     for k, (end, req, want) in enumerate(script):
         s.u.send(end, P.Call(k, req))
         s.run()
         assert replies(s.u) == {k: want}
-    assert [(c.version, c.op, c.types) for c in s.state("prov").changes] == [(1, "withdraw", ["std.registry"]), (2, "allow", ["std.registry"])]
+    assert s.state("prov").changes == []    # no provider below lacks one (P8)
     judged(s)
 
 
@@ -450,9 +453,9 @@ def test_a_change_is_acknowledged_once_every_provider_below_has_it_with_a_crash_
     def holds(s):
         (below,) = [n for n in s.named("std.provider") if n != "prov"]
         x = s.state(below)
-        assert x.policy_version == 5 and x.withdrawn == ["std.sandbox"] and [c.version for c in x.changes] == [4, 5]
-        assert s.out[1] == P.ok({"version": 4, "withdrawn": ["std.registry", "std.sandbox"]})
-        assert s.out[3] == P.ok({"version": 5, "withdrawn": ["std.sandbox"], "subs": [5]})
+        assert x.policy_version == 5 and x.withdrawn == ["std.sandbox"] and x.changes == [] and s.state("prov").changes == []
+        assert s.out[1] == P.ok({"version": 4, "withdrawn": ["std.registry", "std.sandbox"], "complete": True})
+        assert s.out[3] == P.ok({"version": 5, "withdrawn": ["std.sandbox"], "complete": 5, "subs": [{"id": 0, "version": 5}]})
         judged(s)
     crash_everywhere(build, drive, holds)
 
@@ -468,7 +471,7 @@ def test_a_change_waits_for_a_provider_below_that_has_not_answered():
     assert 1 not in replies(s.u) and s.state("prov").passing
     s.activate(below)
     s.run()
-    assert replies(s.u) == {1: P.ok({"version": 1, "withdrawn": ["x"]})}
+    assert replies(s.u) == {1: P.ok({"version": 1, "withdrawn": ["x"], "complete": True})}
     judged(s)
 
 
@@ -480,7 +483,7 @@ def test_a_sessions_own_provider_ends_when_its_session_says_so():
         s.add("echo", Echo, ServiceState(), [e[1]])
         s.u, s.a, s.p, s.out = s.outside("u", [a[0], u[0]]), a[0], u[0], {}
         s.u.send(s.p, P.Call(0, prov("std.registry")))
-        s.u.send(s.p, P.Stop())  # not its parent: kept unread
+        s.u.send(s.p, P.Stop())  # not its parent: read, and means nothing
         s.run()
         assert not s.state("prov").stopping
         s.u.send(s.a, P.Stop())

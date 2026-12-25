@@ -66,25 +66,25 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
 
     assert "ok" in d.admin("svc", "root", {"op": "lookup", "name": "sandbox"})  # a service channel
     w1 = {"op": "withdraw", "types": SANDBOX, "version": 1}
-    assert d.admin("svc-w", "svc", w1) == {"refused": "not_admin"}
-    assert d.admin("svc-p", "svc", {"op": "policy"}) == {"refused": "not_admin"}
-    assert d.admin("svc-a", "svc", {"op": "allow", "types": SANDBOX, "version": 1}) == {"refused": "not_admin"}
+    assert d.admin("svc-w", "svc", w1) == {"refused": "not_permitted"}
+    assert d.admin("svc-p", "svc", {"op": "policy"}) == {"refused": "not_permitted"}
+    assert d.admin("svc-a", "svc", {"op": "allow", "types": SANDBOX, "version": 1}) == {"refused": "not_permitted"}
     assert sandbox_provider(d)["policy_version"] == 0
 
-    assert d.admin("p0", ADMIN_END, {"op": "policy"}) == {"ok": {"version": 0, "withdrawn": [], "subs": []}}
+    assert d.admin("p0", ADMIN_END, {"op": "policy"}) == {"ok": {"version": 0, "withdrawn": [], "complete": 0, "subs": []}}
     assert d.admin("gap", ADMIN_END, {**w1, "version": 2}) == {"refused": "version_gap"}
-    assert d.admin("w1", ADMIN_END, w1) == {"ok": {"version": 1, "withdrawn": SANDBOX}}
-    assert d.admin("w1-again", ADMIN_END, w1) == {"ok": {"version": 1, "withdrawn": SANDBOX}}  # acknowledged as it stands
+    assert d.admin("w1", ADMIN_END, w1) == {"ok": {"version": 1, "withdrawn": SANDBOX, "complete": True}}
+    assert d.admin("w1-again", ADMIN_END, w1) == {"ok": {"version": 1, "withdrawn": SANDBOX, "complete": True}}  # as it stands
     prov = {"op": "prov", "type": "std.sandbox", "def": {}}
     assert d.admin("prov-svc", "svc", prov) == {"refused": "withdrawn"}
     assert d.admin("prov-adm", ADMIN_END, prov) == {"refused": "withdrawn"}
     made = sandbox_provider(d)["made"]
 
-    assert d.admin("a2", ADMIN_END, {"op": "allow", "types": SANDBOX, "version": 2}) == {"ok": {"version": 2, "withdrawn": []}}
+    assert d.admin("a2", ADMIN_END, {"op": "allow", "types": SANDBOX, "version": 2}) == {"ok": {"version": 2, "withdrawn": [], "complete": True}}
     assert "ok" in d.admin("prov-adm-2", ADMIN_END, prov)  # prov through the admin end as well
     assert "ok" in d.admin("prov-svc-2", "svc", prov)
     p = sandbox_provider(d)
-    assert p["made"] == made + 2 and [(c["version"], c["op"], c["types"]) for c in p["changes"]] == [(1, "withdraw", SANDBOX), (2, "allow", SANDBOX)]
+    assert p["made"] == made + 2 and p["changes"] == []     # no provider below lacks a change (P8)
 
 
 SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],
@@ -148,16 +148,17 @@ def test_sub_providers_inherit_the_policy_and_acknowledge_each_change(deployment
     assert "ok" in d.admin("sub1", "nest", {"op": "prov", "type": "std.provider", "def": {}})
     prov = {"op": "prov", "type": "std.sandbox", "def": {}}
     assert "ok" in d.admin("s1", "sub1", prov)
-    assert d.admin("w1", end, {"op": "withdraw", "types": SANDBOX, "version": 1}) == {"ok": {"version": 1, "withdrawn": SANDBOX}}
+    assert d.admin("w1", end, {"op": "withdraw", "types": SANDBOX, "version": 1}) == {"ok": {"version": 1, "withdrawn": SANDBOX, "complete": True}}
     subs = [x for x in providers(d).values() if x.get("policy_version") == 1 and "std.provider" not in x["policies"]
             and x.get("admin") is not None and "std.sandbox" in x["policies"] and not x.get("parent")]
     assert any(x["withdrawn"] == SANDBOX for x in subs), subs
     assert d.admin("s2", "sub1", prov) == {"refused": "withdrawn"}  # relayed before the parent acknowledged
-    assert d.admin("pol", end, {"op": "policy"})["ok"] == {"version": 1, "withdrawn": SANDBOX, "subs": [1]}
+    assert d.admin("pol", end, {"op": "policy"})["ok"] == {"version": 1, "withdrawn": SANDBOX, "complete": 1,
+                                                           "subs": [{"id": 0, "version": 1}]}
     assert "ok" in d.admin("sub2", "nest", {"op": "prov", "type": "std.provider", "def": {}})  # made after: inherits
     assert d.admin("s3", "sub2", prov) == {"refused": "withdrawn"}
-    assert d.admin("a2", end, {"op": "allow", "types": SANDBOX, "version": 2}) == {"ok": {"version": 2, "withdrawn": []}}
-    assert d.admin("pol2", end, {"op": "policy"})["ok"]["subs"] == [2, 2]
+    assert d.admin("a2", end, {"op": "allow", "types": SANDBOX, "version": 2}) == {"ok": {"version": 2, "withdrawn": [], "complete": True}}
+    assert d.admin("pol2", end, {"op": "policy"})["ok"]["subs"] == [{"id": 0, "version": 2}, {"id": 1, "version": 2}]
     assert "ok" in d.admin("s4", "sub2", prov) and "ok" in d.admin("s5", "sub1", prov)
 
 

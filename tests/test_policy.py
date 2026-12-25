@@ -13,7 +13,8 @@ POLICY = {"init": {"model": {"$ref": "grant:model"}},
 
 
 def refused(d: dict) -> bool:
-    return policy.refusal(d, POLICY, PARAMS) == "not_allowed"
+    """Refused, naming the field (P2): ``bad_def: <field>``."""
+    return policy.refusal(d, POLICY, PARAMS) == f"bad_def: {sorted(d)[0]}"
 
 
 def test_only_public_overridable_fields_with_valid_values():
@@ -38,6 +39,7 @@ def test_no_end_in_any_form_at_any_depth():
     assert refused({"options": {"x": "$self"}})
     assert refused({"options": {"deep": [{"chan": {"init": 1}, "sign": "+"}]}})
     assert policy.refusal({"options": {"chan": "a name, not an end"}}, POLICY, PARAMS) is None
+    assert policy.refusal({"budget": 5, "script": "other"}, POLICY, PARAMS) == "bad_def: script"   # the field refused
 
 
 def test_one_checker_fail_closed_with_rules_across_fields():
@@ -60,7 +62,8 @@ def test_one_checker_fail_closed_with_rules_across_fields():
 
 
 def refused_by(pol: dict, d: dict) -> bool:
-    return policy.refusal(d, pol, PARAMS) == "not_allowed"
+    """Refused by the policy's rule across fields."""
+    return policy.refusal(d, pol, PARAMS) == "bad_def: all"
 
 
 def test_the_rule_across_fields_sees_the_template_too():

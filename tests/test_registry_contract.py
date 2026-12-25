@@ -116,8 +116,9 @@ def test_requests_read_together_are_served_by_their_contracts(system):
     asked |= {"b0": ("user", {"op": "resolve", "name": "model", "budget": 1}),  # ends at middle
               "b1": ("user", {"op": "resolve", "name": "nothing", "budget": 5}),
               "g0": ("leaf", {"op": "grantAdmin"}), "g1": ("leaf", {"op": "grantAdmin"}),
-              "x0": ("user", {"op": "frobnicate"}), "l0": ("user", {"op": "list"}),
-              "m0": ("leaf", {"op": "members"})}
+              "x0": ("user", {"op": "frobnicate"}), "l0": ("user", {"op": "list"})}
+    # ten together: the Admin User reserves a result's room for each call outstanding (admin.md C1), and its state has
+    # room for ten; ``members`` is asked after them
     for k, (to, req) in asked.items():
         system.call(k, to, req)
     system.sent(*asked)
@@ -126,7 +127,8 @@ def test_requests_read_together_are_served_by_their_contracts(system):
     assert all("ok" in out[k] for k in ("a0", "a1", "a2", "a3", "g0", "g1"))
     assert out["b0"] == out["b1"] == {"refused": "not_found"}
     assert out["x0"] == {"refused": "unknown_op"} and out["l0"] == {"ok": {"entries": [["r2", None]]}}
-    assert out["m0"] == {"ok": {"members": []}}
+    system.call("m0", "leaf", {"op": "members"})
+    assert system.result("m0") == {"ok": {"members": []}}
     system.call("i0", "a3", {"op": "infer", "messages": [{"role": "user", "text": "hello"}]})
     assert "ok" in system.result("i0")
     system.call("l1", "root", {"op": "list", "filter": {"kind": "model", "tier": "small"}})
