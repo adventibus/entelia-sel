@@ -5,13 +5,36 @@
     "type": "endpoint"
    },
    "type": "object"
+  },
+  "limits": {
+   "additionalProperties": false,
+   "properties": {
+    "keys": {
+     "type": "integer"
+    },
+    "notes": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "keys",
+    "notes"
+   ],
+   "type": "object"
   }
  },
  "public": {},
  "state": {
   "ends": {},
-  "format": 3,
+  "format": 4,
+  "limits": {
+   "keys": 256,
+   "notes": 64
+  },
+  "notes": [],
   "orders": [],
+  "phase": "open",
+  "refused": 0,
   "results": {}
  },
  "type": "std.admin"

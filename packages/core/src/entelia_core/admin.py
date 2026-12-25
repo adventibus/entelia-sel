@@ -1,91 +1,216 @@
-"""The administrator's User executor (Core C7, the operator's entry). It is exposed under the alias ``admin``;
-its inputs are the operator's, authenticated by the alias credential, outside the model.
+"""The administrator's User executor (Core C7, the operator's entry; admin.md Part II-A). It is exposed under the alias
+``admin``; its inputs are the operator's, authenticated by the alias credential, outside the model.
 
 - ``{"op": "call", "key", "to", "req", "give"?}``: a keyed call through the end named ``to``: one of its initial
   state, or one an earlier answer gave, named by that call's key. ``give`` names an end handed over with the call
   in the same commit (C3.3), whose reference the request carries as ``ep``.
 - ``{"op": "deliver", "key", "to", "registry"}``: an environment (C6.1 E3) for the child behind the handover end
   ``to``: a new end across the registry end ``registry``, handed over with ``env(d)`` in one commit.
+- ``{"op": "give_back", "key", "name"}``: the held end ``name`` back to its service, once no call of its own is
+  open through it.
+- ``{"op": "forget", "key", "keys"}``: those results and notes dropped.
+- ``{"op": "end", "key"}``: no new order is taken; once no call is outstanding every end goes back and it ends.
 
 An answer is kept in ``results`` under the operator's key, for the operator to read (K4 egress), and every end
-it gives is kept in ``ends``. A key is used once: an input whose key waits or is answered changes nothing."""
+it names (``ep``, ``left``, ``resolvers``) is kept in ``ends``. A key is used once: an input whose key is waiting,
+outstanding, answered or noted changes nothing.
+
+**Admission** (C1). An order is taken only with fewer than ``limits.keys`` keys held and with room reserved for
+its result (``bounds.result`` for every call outstanding, every ``call`` order not yet sent, and this one); otherwise
+it is answered ``refused(no_room)``. Short results (``no_room``, ``bad_order``, ``ending``, and the answers of
+``forget`` and ``end``) are kept in the notes ring of at most ``limits.notes``, until forgotten; an unread note is
+never overwritten: with the ring full an input is consumed unrecorded and counted (``refused``). The input API in
+front of the alias keeps inputs out while the ring is full (it reads ``notes``): a trust boundary outside the
+model."""
 from __future__ import annotations
+
+import enum
 
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, on_input, state
+from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.inputs import json_input
 from entelia_std.keyed import Service, ServiceState
 
+KEY_LONGEST, FORGET_MOST = 128, 256
+
+
+class Phase(enum.Enum):
+    OPEN = "open"
+    ENDING = "ending"                       # ``end`` taken: what was taken is finished, then every end goes back
+    ENDED = "ended"
+
 
 class Order(State):                         # an input taken, and not carried out yet
     key: str
-    to: str | None
-    req: dict | None = None                 # a call; without one, a delivery
+    kind: str                               # call, deliver or give_back
+    to: str | None = None                   # the end called or delivered through, or given back
+    req: dict | None = None                 # a call's request
     give: str | None = None
     registry: str | None = None
 
 
+class Note(State):                          # a short result, in the notes ring
+    key: str
+    out: dict
+
+
+class Limits(State):                        # reference-implementation defaults (README §8a), committed at creation
+    keys: int = 256                         # orders, calls and results held together
+    notes: int = 64                         # the notes ring
+
+
 class AdminState(ServiceState):
-    format: int = 3
+    format: int = 4
+    phase: Phase = Phase.OPEN
     ends: dict[str, Endpoint] = {}          # what it calls through, by name
     orders: list[Order] = []
     results: dict[str, dict] = {}
+    notes: list[Note] = []
+    limits: Limits = Limits()
+    refused: int = 0                        # inputs consumed unrecorded: the ring was full (the input API's limit not kept)
 
 
 class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
     type = "std.admin"
-    INIT = ("ends",)
+    control_field = "phase"
+    INIT = ("ends", "limits")
     HISTORY = ("links", "results")
 
     def check(self, before, after):
-        """A key waits, is asked, or is answered: one of them."""
+        """A key waits, is asked, is answered or is noted: one of them; the ring never exceeds its bound."""
         open_ = [o.key for o in after.orders] + [c.about for c in after.calls.values()]
-        return super().check(before, after) and len(set(open_)) == len(open_) and not set(open_) & set(after.results)
+        noted = [n.key for n in after.notes]
+        return super().check(before, after) and len(set(open_)) == len(open_) and len(set(noted)) == len(noted) \
+            and not set(open_) & set(after.results) and not (set(open_) | set(after.results)) & set(noted) \
+            and len(after.notes) <= after.limits.notes
 
     def needs(self, s):
         return super().needs(s) | set(s.ends.values())
+
+    def accepts_input(self, s) -> bool:
+        return s.phase is not Phase.ENDED
+
+    # ---- what arrives -------------------------------------------------------------------------
+    def used(self, s, key) -> bool:
+        return key in s.results or any(o.key == key for o in s.orders) or any(c.about == key for c in s.calls.values()) \
+            or any(n.key == key for n in s.notes)
+
+    def note(self, s, key, out) -> None:
+        """A short result, if the ring has room; never over an unread one."""
+        if len(s.notes) < s.limits.notes:
+            s.notes.append(Note(key, out))
+        else:
+            s.refused += 1
+
+    def held(self, s) -> int:
+        return len(s.orders) + sum(c.purpose == "order" for c in s.calls.values()) + len(s.results)
+
+    def fits(self, s, order: Order) -> bool:
+        """Room for this order's result, beside that of every call outstanding and every call order not yet sent (C1)."""
+        reserved = len(s.calls) + sum(o.kind == "call" for o in s.orders) + 1
+        return self.held(s) < s.limits.keys \
+            and bounds.size(s.to_value()) + bounds.size(order.to_value()) + bounds.result() * reserved <= bounds.state()
 
     @on_input()
     def on_order(self, ctx: HandlerContext[AdminState], body: bytes):
         s, x = ctx.state, json_input(body)
         if x is None:
-            return
+            return                          # not an order at all: nothing to record it under
         key = x.get("key")
-        if not isinstance(key, str) or key in s.results or key in [o.key for o in s.orders] + [c.about for c in s.calls.values()]:
+        if not isinstance(key, str) or len(key) > KEY_LONGEST or self.used(s, key):
             return
+        op = x["op"]
+        if op == "forget":                  # always taken: it is how room is made
+            keys = x.get("keys")
+            if not isinstance(keys, list) or len(keys) > FORGET_MOST or not all(isinstance(k, str) for k in keys):
+                return self.note(s, key, P.refused("bad_order"))
+            s.results = {k: v for k, v in s.results.items() if k not in keys}
+            s.notes = [n for n in s.notes if n.key not in keys]
+            return self.note(s, key, P.ok())
+        if s.phase is not Phase.OPEN:
+            return self.note(s, key, P.refused("ending"))
+        if op == "end":
+            self.note(s, key, P.ok())
+            return ctx.enter(Phase.ENDING)
+        order = self.order(key, x)
+        if order is None:
+            return self.note(s, key, P.refused("bad_order"))
+        if not self.fits(s, order):
+            return self.note(s, key, P.refused("no_room"))
+        s.orders.append(order)
+
+    @staticmethod
+    def order(key: str, x: dict) -> Order | None:
         name = lambda field: x[field] if isinstance(x.get(field), str) else None    # noqa: E731
         req = x.get("req")
-        if x["op"] == "deliver":
-            s.orders.append(Order(key, name("to"), registry=name("registry")))
-        elif x["op"] == "call" and isinstance(req, dict) and isinstance(req.get("op"), str):
-            s.orders.append(Order(key, name("to"), req, x.get("give") and str(x["give"])))
+        if x["op"] == "call" and name("to") and isinstance(req, dict) and isinstance(req.get("op"), str) \
+                and (x.get("give") is None or name("give")):
+            return Order(key, "call", name("to"), req, name("give"))
+        if x["op"] == "deliver" and name("to") and name("registry"):
+            return Order(key, "deliver", name("to"), registry=name("registry"))
+        if x["op"] == "give_back" and name("name"):
+            return Order(key, "give_back", name("name"))
+        return None
 
     def answered(self, ctx: HandlerContext[AdminState], key, call, out):
         s = ctx.state
-        s.results[call.about] = out
         ok = out["ok"] if P.outcome(out) == "ok" and isinstance(out["ok"], dict) else {}
         left = ok["left"] if isinstance(ok.get("left"), dict) else {}       # other ends given back with the answer
-        for name, r in [(call.about, ok.get("ep")), *((f"{call.about}:{n}", r) for n, r in left.items())]:
+        resolvers = ok["resolvers"] if isinstance(ok.get("resolvers"), list) else []
+        named = [(call.about, ok.get("ep")), *((f"{call.about}:{n}", r) for n, r in left.items()),
+                 *((f"{call.about}:resolver:{i}", r.get("ep")) for i, r in enumerate(resolvers) if isinstance(r, dict))]
+        for name, r in named:
             if (end := P.ep(r)) is not None and ctx.owns(end):
                 s.ends[name] = end
+        n = bounds.size(out)
+        s.results[call.about] = out if n <= bounds.result() else {"too_large": {"bytes": n, "outcome": P.outcome(out)}}
 
-    @state
+    # ---- what it does -------------------------------------------------------------------------
+    @state(Phase.OPEN)
     def serve(self, ctx: TransitionContext[AdminState]):
+        self.carry_out_all(ctx)
+        self.tend(ctx)
+
+    @state(Phase.ENDING)
+    def ending(self, ctx: TransitionContext[AdminState]):
         s = ctx.state
-        while s.orders:                     # one a commit
-            order = s.orders.pop(0)
+        self.carry_out_all(ctx)
+        self.tend(ctx)
+        if not s.orders and not s.calls and not s.answers:
+            s.ends = {}
+            self.give_back(ctx)
+            ctx.enter(Phase.ENDED)
+
+    @state(Phase.ENDED)
+    def ended(self, ctx: TransitionContext[AdminState]):
+        if not ctx.view.endpoints:
+            ctx.terminate()
+
+    def carry_out_all(self, ctx: TransitionContext[AdminState]):
+        """Each order that can be carried out, in input order, one a commit. A ``give_back`` whose end has a call of
+        its own outstanding stays, until that call is answered."""
+        s = ctx.state
+        for order in list(s.orders):
+            end = s.ends.get(order.to or "")
+            if order.kind == "give_back" and end is not None and any(c.to == end for c in s.calls.values()):
+                continue
+            s.orders.remove(order)
             self.carry_out(ctx, order)
             ctx.commit()
-        self.tend(ctx)
 
     def carry_out(self, ctx: TransitionContext[AdminState], order):
         s = ctx.state
-        to, registry, gift = (s.ends.get(n) for n in (order.to, order.registry, order.give))
-        wanted = [to, *([registry] if order.req is None else []), *([gift] if order.give else [])]
+        to, registry, gift = (s.ends.get(n) for n in (order.to or "", order.registry or "", order.give or ""))
+        wanted = [to, *([registry] if order.kind == "deliver" else []), *([gift] if order.give else [])]
         if to is None or not all(ctx.owns(e) for e in wanted) or gift is not None and gift == to:
             s.results[order.key] = P.refused("no_such_end")
-        elif order.req is None:
+        elif order.kind == "give_back":
+            del s.ends[order.to]
+            ctx.transfer(to, via=to)
+            s.results[order.key] = P.ok()
+        elif order.kind == "deliver":
             assert registry is not None     # in wanted, so owned
             new = ctx.duplicate(registry)
             ctx.transfer(new, via=to)
@@ -93,6 +218,7 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
             s.results[order.key] = P.ok({"d": P.ref(new)})
         else:
             req = order.req
+            assert req is not None          # a call order has one
             if gift is not None:
                 req = {**req, "ep": P.ref(gift)}
                 del s.ends[order.give]
