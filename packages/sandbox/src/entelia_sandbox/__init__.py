@@ -158,6 +158,15 @@ def run_id(job: Job) -> str:
     return "run-" + hashlib.sha256(json.dumps([P.ref(job.via), job.key], sort_keys=True).encode()).hexdigest()[:16]
 
 
+def refusal_name(out: dict) -> str:
+    """The reason's name of an issuer's ``refused`` answer, in either wire form (a text ``name: detail``, or a typed
+    ``{why, …}`` as attachment.md §5 gives ``no_common_kind {offered}``); ``uncertain`` for an ``uncertain``."""
+    r = out.get("refused")
+    if isinstance(r, dict):
+        return str(r.get("why") or "refused")
+    return r.split(":")[0] if isinstance(r, str) and r else "uncertain"
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -381,7 +390,7 @@ class Sandbox(ToolService[SandboxState]):
             s.attaching.remove(a)
             return
         got = out["ok"] if P.outcome(out) == "ok" else None
-        why = self.unusable(s, got) if got is not None else (out.get("refused") or "uncertain").split(":")[0]
+        why = self.unusable(s, got) if got is not None else refusal_name(out)
         if got is not None and why is None:
             a.answer = got                          # H10: the checked attachment; ``ws`` is not touched here
             s.work.append(a.job)
