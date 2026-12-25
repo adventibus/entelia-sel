@@ -24,7 +24,7 @@ from . import runtime
 
 class IdentityBackend(Protocol):
     def verify(self, assertion: Any, audience: str) -> dict | None:
-        """The verified claims (``sub`` is the principal), or ``None``."""
+        """The verified claims (``sub`` is the principal; ``exp`` its expiry, seconds since the epoch), or ``None``."""
         ...
 
 
@@ -61,7 +61,7 @@ class LocalIdentity:
             return None
         if body.get("aud") != audience or not isinstance(body.get("exp"), (int, float)) or body["exp"] < time.time():
             return None
-        return {k: v for k, v in body.items() if k not in ("aud", "exp")}
+        return {k: v for k, v in body.items() if k != "aud"}
 
 
 class LocalPolicy:
@@ -100,6 +100,8 @@ def policy(cfg: dict | None = None) -> PolicyBackend:
 
 
 def verify_assertion(assertion: Any, audience: str) -> dict | None:
+    """The claims of an assertion to ``audience`` the Worker's identity backend verifies: ``sub`` (the principal),
+    ``exp`` (its expiry, seconds since the epoch) and the others it carries; or ``None``."""
     return identity().verify(assertion, audience)
 
 

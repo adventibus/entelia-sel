@@ -34,9 +34,7 @@ committed.
 
 from __future__ import annotations
 
-import base64
 import enum
-import json
 import math
 import re
 from typing import Any
@@ -153,14 +151,9 @@ def owes_end(services: list[dict]) -> bool:
     return any(svc["kind"] == "provisioned" and svc.get("end") is not None for svc in services)
 
 
-def assertion_exp(assertion: Any) -> int | None:
-    """The expiry of a verified assertion (§7). ``authz.verify_assertion`` drops it, so it is read here from the
-    assertion's signed body (the shared identity's form, ``<base64 json>.<signature>``)."""
-    try:
-        body = json.loads(base64.urlsafe_b64decode(assertion.split(".")[0].encode()))
-    except (ValueError, AttributeError, IndexError):
-        return None
-    exp = body.get("exp") if isinstance(body, dict) else None
+def assertion_exp(claims: dict) -> int | None:
+    """The expiry of a verified assertion (§7), from its claims (``authz.verify_assertion``), in seconds rounded up."""
+    exp = claims.get("exp")
     return math.ceil(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
 
 
@@ -255,7 +248,7 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
             return
         sid = value.get("session")
         claims = authz.verify_assertion(value.get("assertion"), "sessions") if value.get("op") == "createSession" else None
-        exp = assertion_exp(value.get("assertion")) if claims is not None else None
+        exp = assertion_exp(claims) if claims is not None else None
         owes = owes_end(s.services)
         if claims is None or exp is None or not isinstance(sid, str) or not SESSION_ID.match(sid) or sid in s.sessions \
                 or claims.get("session") != sid or exp <= s.retired_exp \
