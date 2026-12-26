@@ -1005,7 +1005,8 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 ### II.3.3 Records
 
 ```
-Rec        = {req: dict, out: dict}
+Rec        = {req: str, out: dict}          # req: the request's digest (README §6 form), never the request: a
+                                             # request may be up to a message's bound, 32 per end [found in implementation]
 Settings   = {features: dict[str, bool], limits: dict[str, int], approval: [str], allow: [str] | None,
               once: bool, admin: "none" | "owner" | "separate",
               handover: "none" | "creator" | "separate",          # who takes the duty when the heir is gone (I.8.2)
@@ -1679,8 +1680,11 @@ whole, last first, each named; the conversation over budget is `COMPACT`'s.
 
 1. Meaning: replace the oldest whole rounds by a summary, archived first when `archive` is on. Finished rounds
 of the current turn may be summarized too [owner decision, 26 December]: `cut(s)` never takes the turn's request
-event, which stays as it is, nor the turn's latest round (its assistant event and the results after it), so a long
-turn of many tool rounds can go on instead of ending `context_full`. 2. Precondition:
+event, which stays as it is, and keeps the turn's latest round (its assistant event and the results after it) when
+cutting the rounds before it is enough to go on; when nothing else can go, the latest round goes too once it is
+finished (every call answered) [found in implementation: a single round of large results otherwise ends the turn
+`context_full` however small the rest is]. A round still open is never cut. So a long turn of many tool rounds can go
+on instead of ending `context_full`. 2. Precondition:
 `has_compact`: `compaction` set and (a) not `asked` and every event up to `through` `ACKED` (or `archive` off); (b) an
 event up to `through` `FAILED`; (c) `answer` set; (d) the `SUMMARY` call past due. Events still `NEW`/`SENT` are
 `ARCHIVE`'s; `PREPARE` rests meanwhile. 3. Guards: (a) summary `infer` with `PendingCall {SUMMARY, gen:

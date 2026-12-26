@@ -628,13 +628,21 @@ def cut(s: AgentState) -> int:
     """How many of the oldest events compaction summarizes: whole rounds only, each archived first (with the archive
     on), enough to bring the window to ``keep_chars`` or as many as can go. 0 when none can. Finished rounds of the
     current turn may go too (owner decision of 26 December): its request is kept (COMPACT keeps that event, whatever it
-    summarizes around it), and so is its latest round."""
+    summarizes around it), and so is its latest round while the rounds before it can go; when none can, the latest
+    round goes too once finished (II.5.14). A round still open never goes."""
+    request = s.turn.seq if s.turn is not None else None
+    rounds = [e["seq"] for e in s.events if e["kind"] == "assistant" and request is not None and e["seq"] > request]
+    if not rounds:
+        return cut_before(s, request + 1 if request is not None else None)
+    return cut_before(s, rounds[-1]) or cut_before(s, None)
+
+
+def cut_before(s: AgentState, limit: int | None) -> int:
+    """``cut``'s count with the events from ``limit`` on kept (``None``: none kept but the turn's request)."""
     keep, kept = limits(s)["keep_chars"], archiving(s)
     open_calls: set[str] = set()
     best, rest = 0, window(s) - len(s.summary)
     request = s.turn.seq if s.turn is not None else None
-    rounds = [e["seq"] for e in s.events if e["kind"] == "assistant" and request is not None and e["seq"] > request]
-    limit = rounds[-1] if rounds else (request + 1 if request is not None else None)
     for i, e in enumerate(s.events):
         if kept and e.get("arch") != "acked" or limit is not None and e["seq"] >= limit:
             break

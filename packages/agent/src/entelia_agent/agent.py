@@ -249,7 +249,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @staticmethod
     def record(s: AgentState, job: Job, out: dict) -> None:
-        s.records.setdefault(job.via, {})[keyof(job.key)] = {"req": job.req, "out": out}
+        # the request's digest, not the request: a record must not hold a message of up to ``bounds.message()``
+        s.records.setdefault(job.via, {})[keyof(job.key)] = {"req": H.input_digest(job.req), "out": out}
 
     def answer(self, ctx: TransitionContext[AgentState], job: Job, out: dict) -> None:
         """A reply sent now, with its ``records`` entry in the same commit."""
@@ -538,7 +539,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if s.turn is None or self.outcome(s):
             return False
         if i is None:
-            return s.compaction is None and self.gather(ctx, now) is None and not self.missing(s) and not self.archive_first(s)
+            return s.compaction is None and not self.open_work(s) and self.gather(ctx, now) is None \
+                and not self.missing(s) and not self.archive_first(s)
         return i.obsolete or i.answer is not None or any(self.past(p, now) for p in s.pending.values()
                                                          if p.purpose == P_.INFER and p.gen == i.id)
 
@@ -774,8 +776,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     def prepare_row(self, ctx: TransitionContext[AgentState], now: int) -> Phase | None:
         s = ctx.state
-        if s.turn is None and s.refresh is None:
-            return self.home(s)
+        if s.turn is None and s.refresh is None or self.open_work(s):
+            return self.home(s)                 # an answer digested meanwhile (H37) made work: ACT's, not PREPARE's
         if self.outcome(s):                                                         # row 1
             return Phase.ANSWER
         d = self.duty(ctx, now)                                                     # row 2

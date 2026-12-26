@@ -376,7 +376,7 @@ class AgentState(ServiceState):
     admin_due: bool = False
     handover_due: bool = False
     handover_ep: Endpoint | None = None
-    records: dict[Endpoint, dict[str, dict]] = {}       # key (JSON) -> {req, out}
+    records: dict[Endpoint, dict[str, dict]] = {}       # key (JSON) -> {req: its digest, out}
     revision: int = 0
     instr_rev: list[int] = [0, 0]                       # [system, user]
 

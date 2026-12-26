@@ -140,7 +140,7 @@ class Handlers(Service[AgentState]):
         job, op = Job(via, m.key, m.req), m.req["op"]
         rec = s.records.get(via, {}).get(keyof(m.key))
         if rec is not None:                                             # H3, conflict
-            return self.queue(s, job, rec["out"] if rec["req"] == m.req else P.refused("conflict"))
+            return self.queue(s, job, rec["out"] if rec["req"] == H.input_digest(m.req) else P.refused("conflict"))
         if any(j.via == via and j.key == m.key for j in jobs(s)) or any(a.job.via == via and a.job.key == m.key for a in s.answers):
             return ctx.defer()                                          # H4: being served
         # what will be recorded for this end: its records, the answers queued and the requests being served
