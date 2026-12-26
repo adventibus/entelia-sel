@@ -190,7 +190,7 @@ def test_a_request_beside_stop_is_served_in_its_commit_in_every_order(order, sta
         grant, create, members = (s.out[k] for k in order)
         assert "ok" in grant and create == P.ok() and members == P.ok({"members": [P.ref(s.w.dual)]})
         x = s.state("reg")
-        assert x.stopping and x.phase is Phase.OPEN and x.members == {s.w.dual}, "it ends only once its member has left"
+        assert x.stopping and x.phase is Phase.SERVE and x.members == {s.w.dual}, "it ends only once its member has left"
         assert P.ep(P.ok_end(grant)).dual in x.admins and "r2" in x.table
         judged(s, MEMBER)
     crash_everywhere(lambda: registry(REQUESTS, order, start), drive, holds)
