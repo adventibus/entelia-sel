@@ -33,7 +33,8 @@ def agents(d) -> dict[str, dict]:
 
 
 def waiting(d, purpose: str) -> bool:
-    return any(c["purpose"] == purpose for s in agents(d).values() for c in s.get("calls", {}).values())
+    """A call the Agent sent for ``purpose`` (agent.md II.3: ``pending``) is open."""
+    return any(c["purpose"] == purpose for s in agents(d).values() for c in s.get("pending", {}).values())
 
 
 def opened(d, sid: str, key: str) -> None:
@@ -61,7 +62,7 @@ def test_several_tools_in_one_turn(deployment):
         real.post(d, sid, f"x{n}", op="close", conversation=f"c{n}")
     else:
         raise AssertionError((called, out))
-    most = max(sum(w["status"] == "sent" for w in (x.get("work") or {}).values()) for snap in d.history() for x in snap.of("std.agent").values())
+    most = max(sum(w["status"] == "SENT" for w in (x.get("work") or {}).values()) for snap in d.history() for x in snap.of("std.agent").values())
     print("calls outstanding at once:", most)
 
 
@@ -89,7 +90,7 @@ def test_an_approval_holds_no_worker_however_long_the_user_is_silent(deployment)
     d.start_pools(generation=2)
     n = 0
     while True:  # the model may ask to run something once more
-        assert d.respond(ALICE, sid, ask["prompt"], f"a{n}", "yes")[0] == 202
+        assert d.respond(ALICE, sid, ask["prompt"], f"a{n}", {"choice": "approve"})[0] == 202
         n += 1
 
         def step(done=ask["prompt"]):
@@ -110,8 +111,8 @@ def test_a_subagent_with_less_than_its_parent(deployment):
     sid = d.session(ALICE)
     for n in range(3):
         opened(d, sid, f"c{n}")
-        out = say(d, sid, f"m{n}", f"Call agent__delegate with the task 'read {PLAN} and report its first line exactly', the prefix "
-                  "/users/alice/notes and the tools [\"workspace__read\"]. Then tell me what the subagent reported.", f"c{n}")
+        out = say(d, sid, f"m{n}", f"Call agent__task with the text 'read {PLAN} and report its first line exactly', the prefix "
+                  "/users/alice/notes and allow [\"workspace__read\"]. Then tell me what the helper reported.", f"c{n}")
         children = {who: x for snap in d.history() for who, x in snap.of("std.agent").items() if x.get("once")}
         if children and "ok" in out:
             break
@@ -133,10 +134,10 @@ def test_the_agents_worker_is_killed_while_the_model_thinks_and_while_a_tool_run
                               "Run exactly `echo survived-9` in the sandbox, with dir /users/alice/notes, and tell me its output."})
     hold = d.dir / "hold"
     hold.write_text("")
-    until(lambda: waiting(d, "reasoning.infer"), 60, "an inference under way")
+    until(lambda: waiting(d, "infer"), 60, "an inference under way")
     d.kill_worker("agents-1")
     d.start_worker("agents-2", "agents")
-    until(lambda: waiting(d, "tool.invoke") and runs(d), 240, "a tool call under way")
+    until(lambda: waiting(d, "invoke") and runs(d), 240, "a tool call under way")
     d.kill_worker("agents-2")
     hold.unlink()
     d.start_worker("agents-3", "agents")
@@ -154,7 +155,7 @@ def test_an_unknown_effect_is_told_and_settled(deployment):
     out = lose_a_run(d, sid, "m1", "Run exactly `sh -c 'echo once > made.txt'` in the sandbox, with dir /users/alice, once. "
                      "If its effect is uncertain, do not run anything else: tell me so.")
     print("told:", out["text"][:300])
-    [u] = out["uncertain"]
+    [u] = out["unknown"]
     assert [e["call_id"] for e in listed(d, sid)["unresolved"]] == [u["call_id"]] and len(runs(d)) == 1
     assert "ok" in resolve(d, sid, "r1", u["call_id"], "not_happened", "made.txt is not there")
     until(lambda: listed(d, sid)["unresolved"] == [], 60, "settled")
