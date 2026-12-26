@@ -25,7 +25,7 @@ pytestmark = real.pytestmark
 
 def with_approval(doc: dict) -> None:
     real.real_model(doc)
-    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["sandbox__run"]
+    doc["services"]["sessions"]["init"]["target"]["init"]["approval"] = ["sandbox__run"]
 
 
 def agents(d) -> dict[str, dict]:

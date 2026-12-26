@@ -1533,13 +1533,14 @@ def _until_status(d, sid, pid, status, token=ALICE):
 
 
 def _approval_required(doc: dict) -> None:
-    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["sandbox__run"]
+    doc["services"]["sessions"]["init"]["target"]["init"]["approval"] = ["sandbox__run"]
 
 
-def test_i13_a_stopped_turn_withdraws_the_models_question(deployment):
-    """The Model's question (a ``ui__ask`` Tool call) is pending when the user stops the turn: the
-    Agent withdraws it, the prompt shows ``withdrawn``, a late answer is refused, and the
-    conversation closes (nothing waits for the user)."""
+def test_i13_a_stopped_turn_leaves_the_models_question_and_closing_withdraws_it(deployment):
+    """The Model's question (an ``interaction__ask`` Tool call) is pending when the user stops the turn. The call was
+    sent, so it stays and would be answered later (agent.md I.8.3, ACT guard 1: only the Agent's own questions are
+    withdrawn at a stop); closing the conversation withdraws it (CLOSING C6): the prompt shows ``withdrawn``, a late
+    answer observes that, and the close completes (nothing waits for the user)."""
     d = deployment
     sid = d.session(ALICE)
     conv = d.open(ALICE, sid, "o1")
@@ -1547,12 +1548,14 @@ def test_i13_a_stopped_turn_withdraws_the_models_question(deployment):
     pid = d.prompted(ALICE, sid)["prompts"][0]["prompt"]
     assert d.post(ALICE, sid, "s1", {"op": "stop", "conversation": conv})[0] == 202
     d.done(ALICE, sid, "s1")
+    assert d.done(ALICE, sid, "m1")["result"]["ok"]["status"] == "stopped"
+    assert [p["status"] for p in _prompts(d, ALICE, sid) if p["prompt"] == pid] == ["pending"]
+    assert d.post(ALICE, sid, "c1", {"op": "close", "conversation": conv})[0] == 202
+    assert "ok" in d.done(ALICE, sid, "c1")["result"]
     _until_status(d, sid, pid, "withdrawn")
     d.respond(ALICE, sid, pid, "late", "yes")
     late = d.observed(ALICE, sid, "late")
     assert late["status"] == "accepted" and late["observation"] == {"status": "withdrawn"} and "result" not in late
-    assert d.post(ALICE, sid, "c1", {"op": "close", "conversation": conv})[0] == 202
-    assert "ok" in d.done(ALICE, sid, "c1")["result"]
 
 
 @pytest.mark.definition(_approval_required, {})
