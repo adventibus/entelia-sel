@@ -123,13 +123,10 @@ def test_an_inference_past_its_deadline_fails_the_turn_and_a_late_answer_is_drop
     sim.call(1, {"op": "message", "text": "hi"})
     sim.settle()
     [(k, p)] = [(k, p) for k, p in sim.s.pending.items() if p.purpose == "infer"]
-    assert p.due == clock[0] + 600_000      # committed; the rest wakes a tick later at most (README §8a), so the answer,
-    assert sim.rests[-1].after_ms == TIMING["tick_ms"]     # or any input, waits no longer than that
-    clock[0] += TIMING["tick_ms"]
-    n = len(sim.commits)
-    assert sim.step().kind == "later" and len(sim.commits) == n     # woken by its time alone, not due yet: rests again
-    clock[0] += 600_000 - TIMING["tick_ms"]
-    sim.settle()                            # nothing arrives: the deadline is acted on by its own wake
+    assert p.due == clock[0] + 600_000      # committed; an awaited answer's deadline is no timed duty (README §8a): a
+    assert sim.rests == []                  # hint would hold back the answer itself, so the rest has none
+    clock[0] += 600_000
+    sim.settle()                            # the next activation (an input, a stop, any message) acts on the deadline
     out = said(sim, 1)
     assert out["status"] == "failed" and out["reason"] == "no_answer" and sim.s.inference is None
     sim.release()                                                   # the answer comes after all: not current

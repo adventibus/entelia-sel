@@ -216,11 +216,12 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @staticmethod
     def deadlines(s: AgentState, now: int) -> list[int]:
-        """The committed deadlines still ahead, the Agent's timed duties (README §8a): a progress, question or
-        helper-work deadline (``PendingCall.due``), a helper's ``close`` and a ``dispose`` repeated, a refused
-        ``resolver`` asked again. One already past is acted on by the state its selector enters, never by a rest."""
-        times = [p.due for p in s.pending.values() if p.due is not None and not p.abandoned]
-        times += [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
+        """The committed deadlines still ahead that no message will end, the Agent's timed duties (README §8a): a
+        helper's ``close`` and a ``dispose`` repeated, a refused ``resolver`` asked again. One already past is acted on by
+        the state its selector enters, never by a rest. An awaited call's deadline (``PendingCall.due``) is not one: the
+        answer that ends it would itself wait behind a hint (scheduler.md §3), so it is looked at in every activation
+        (an answer, an input, a stop) and never by waking."""
+        times = [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
         times += [b.dispose["next"] for b in s.held.values() if b.dispose is not None and b.status == "DISPOSING"]
         times += [u.end_next for u in s.unsettled if u.end_refused and u.end_next is not None]
         return [t for t in times if t > now]

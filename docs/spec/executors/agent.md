@@ -918,7 +918,7 @@ responsibility per state function, joined by explicit transitions (II.5.0); noth
 | R13 | `ended` notice | a helper end (after the parent's `Stop`) |
 | R14 | any other well-formed standard message (`member`, `leave`, `offer`, `consent`, `moved`, `prompt`, `respond`, `resolved`, `not_admitted`, a `stale` or `admin_end` not expected) | any |
 | R15 | an end transferred with a request (`task`, `configure`, `offer_tool`) or in an answer | the request's or answer's channel |
-| R16 | no message: an activation woken by the Agent's own `RetryLater` (a committed deadline of II.5.0 or II.5.2 due, or a tick passed: a progress, question or helper-work deadline, a helper's `close`, a `dispose`, a `resolver` retry; II.5.0 Time) | – |
+| R16 | no message: an activation woken by the Agent's own `RetryLater` (a timed duty of II.5.0 due, or a tick passed: a helper's `close`, a `dispose`, a `resolver` retry; II.5.0 Time) | – |
 
 **Sent.** Replies to every taken call; `release` to every service (shared bookkeeping); `call`s of II.1; the
 `withdraw` message (to `interaction`, for a question nobody waits for; for a relayed ask the helper withdrew); `Stop`
@@ -1372,12 +1372,14 @@ outstanding item is asked (or waits on a committed deadline) and nothing is read
 
 **Time.** A state function reads `now = max(wall clock, clock)` once; any commit it makes sets `clock = now`, so the
 committed time never goes back and a deadline a selector saw as passed is passed for the state it enters. Handlers read
-no time. Every deadline is a committed field (`Ms`). A selector that rests with any deadline ahead (a progress,
-question or helper-work deadline, a helper's `close`, a `dispose`, a refused `resolver`) commits what it did and raises
+no time. Every deadline is a committed field (`Ms`). A selector that rests with a timed duty ahead (a helper's `close`,
+a `dispose`, a refused `resolver`) commits what it did and raises
 `RetryLater(min(min(those) − now, tick_ms))` (SDK §4.3; README §8a), and the wake (R16) runs the selector again. The
 Engine keeps a release's `retry_after_ms` as `not_before` even against new input (scheduler.md §3), so the hint is
-never longer than a tick: an answer or a request waits at most one tick, and a deadline is met with no other traffic
-[26 December]. With no deadline ahead it rests without a hint.
+never longer than a tick: an answer or a request waits at most one tick, and a duty is met with no other traffic.
+A progress, question or helper-work deadline (`PendingCall.due`) waits on an answer, which a hint would hold back:
+it is checked in every activation (the answer, an input, a stop) and wakes nothing by itself (README §8a). With no
+timed duty ahead it rests without a hint.
 
 **Waits are bounded or are duties** [new]. Every pending record has one class (II.5.2 gives each record its class):
 
