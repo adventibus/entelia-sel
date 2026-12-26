@@ -375,7 +375,7 @@ SEL's effect ledger (README §4).
 ## 3. State schema
 
 [now] `SandboxState` (`sb/__init__.py:66-74`): `format` 4, `ws`, `driver`, `runtime {id, disposing, provisioned, lost,
-last_lost}`, `attaching`, `spawn`, `ended`, and the Tool state. [new] format 5:
+last_lost}`, `attaching`, `spawn`, `ended`, and the Tool state. [new] format 5 (`ended` replaced by the control states `ENDING`, `ENDED`):
 
 | Field | Type, initial | Fact it represents | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|
@@ -383,16 +383,16 @@ last_lost}`, `attaching`, `spawn`, `ended`, and the Tool state. [new] format 5:
 | `connection` | `"copy" \| "direct" \| null`, creator's | the attachment's connection | — | creation | null iff standalone | — |
 | `policy` | `Policy` (Part I §9), creator's | the committed limits | — | creation | never changes | ~1 KB |
 | `driver` | str, creator's | the backend | — | creation | [now, `:70`] | 64 B |
-| `setup` | `"unchecked" \| "ok" \| str`, `"unchecked"` | whether the driver's published abilities can enforce the policy | SF `serve` | first activation | once not `unchecked`, never changes | 64 B |
+| `setup` | `"unchecked" \| "ok" \| str`, `"unchecked"` | whether the driver's published abilities can enforce the policy | SF `CHECK` | first activation | once not `unchecked`, never changes | 64 B |
 | `ends` | dict[Endpoint, `"manage" \| "execute"`], `{handover: manage}` | each caller end's role | SF (`narrow` adds; a closed channel removes) | creation, `narrow` / channel closed | an end only while its channel is open | state bound |
-| `ws` | Endpoint \| null, creator's | the Workspace end | only SF `serve`, in the result commit (C5) of an accepted `bind`: `ws = binding` | creation or `bind` | set at most once; null iff standalone or unbound; never passed on | — |
-| `binding` [new] | Endpoint \| null, null | the end transferred with an accepted `bind`, held until its `attach` is answered | H4 (set); SF `serve` at the `bind`'s C5 (moved to `ws`); H11 (moved to `returns`); SF `serve` guard (f) (cleared when its channel came back) | accepted `bind` / `bind` answered | set only while that `bind` is in `attaching` or `work`; null whenever `ws` is set; never in `returns` at the same time | — |
+| `ws` | Endpoint \| null, creator's | the Workspace end | only SF `SERVE`, in the result commit (C5) of an accepted `bind`: `ws = binding` | creation or `bind` | set at most once; null iff standalone or unbound; never passed on | — |
+| `binding` [new] | Endpoint \| null, null | the end transferred with an accepted `bind`, held until its `attach` is answered | H4 (set); SF `SERVE` at the `bind`'s C5 (moved to `ws`); H11 (moved to `returns`); SF `ATTACH` (cleared when its channel came back) | accepted `bind` / `bind` answered | set only while that `bind` is in `attaching` or `work`; null whenever `ws` is set; never in `returns` at the same time | — |
 | `returns` [new] | list[`{end, via}`], [] | Workspace ends of refused `bind`s, to go back to the requester (B6 of 28 December): `via` is the end the `bind` call came through (`job.via`), never the Workspace channel | H5, H11 (append), SF (transfer, remove) | refused `bind` / transferred | each `end` owned and in no other field; `via` the `bind`'s own end | 32 |
 | `runtime` | `Runtime`, `{id, status: UNALLOCATED, generation: 0}` | the one runtime | SF (intent and result commits; self-dispose) | creation | `id` fixed before any outside call; transitions only as §5.2 | ~200 B |
-| `commands` [new] | dict[RunId, `Command {via, key, call_id, generation, status}`], {} | background runs started | SF (`start` result adds; `poll`, `cancel`, returned-end cancel update; `dispose` and self-dispose set every `running` one `cancelled`; removed when its poll is released, or cancelled with its end gone) | `start` / as said | running ones ≤ `policy.parallel`; each `via` in `ends` or holding an unsettled entry | `parallel` running + 256 ended |
+| `commands` [new] | dict[RunId, `Command {via, key, call_id, generation, status}`], {} | background runs started | SF (`start` result adds; `poll`, `cancel`, `CANCEL` update; `dispose` and `DISPOSE` set every `running` one `cancelled`; removed when its poll is released, or cancelled with its end gone) | `start` / as said | running ones ≤ `policy.parallel`; each `via` in `ends` or holding an unsettled entry | `parallel` running + 256 ended |
 | `attaching` | list[`Attaching {job, asked, answer}`], [] | calls waiting for an attachment | H R1, R2 (append), H R7 (answer), SF (ask; remove when served) | read / served or refused | each job in `attaching` or `work`, never both [now, `:59-63`] | 32 (with `work`) |
 | `spawn` | Endpoint \| null, creator's | its own end of its spawn channel | — | creation | [now, `:73`] | — |
-| `ended` | bool, false | every end given back | SF | — | true ⇒ only `terminate` remains | — |
+| `step` [new] | `CHECK \| SERVE \| RECOVER \| ADOPT \| ATTACH \| CANCEL \| DISPOSE \| ENDING \| ENDED`, `CHECK` | the control state (§5); replaces `ended` | `ctx.enter` in SF | creation | `ENDED` ⇒ every end given back; only `terminate` remains | — |
 | `work`, `answers`, `record`, `low`, `resolvers`, `ledger_id`, `ledger_seq`, `strays` | as [`workspace.md`](workspace.md) II §3 | the shared Tool record | as there | as there | `record`: `Kept.given` holds the attachment a command was run with, committed with its intent | as there |
 | `calls`, `links`, `next_key` | {}, {}, 0 | our own `attach` calls | SF (`call`), H R7 (settled) | per `attach` | each pending call names an `attaching` job | 32 |
 
@@ -401,7 +401,7 @@ call, `sb/__init__.py:230-231`]), `status: UNALLOCATED | PROVISIONING | READY | 
 DISPOSED`, `generation: int`, `backend_id: str | null`, `lost: int`, `last_lost: Call | null` [now].
 
 **Rest:** no `work`, `attaching`, `answers`, `returns`, no `INTENT`. A running background command keeps no Worker: it
-is observed by `poll`. **Termination:** `ended`, then `terminate` once no end is left [now, `sb/__init__.py:164-167`].
+is observed by `poll`. **Termination:** `ENDED`, then `terminate` once no end is left [now, `sb/__init__.py:164-167`].
 
 ## 4. Handlers
 
@@ -410,98 +410,139 @@ before an intent, since an earlier call may have changed the state meanwhile (e.
 
 | # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|---|
-| H1 | Part I §4 | `call run \| start` (R1) | execute, manage | role allows | not `ended` | typed fields [new]; `timeout_s`, `env` within policy [new]; `setup` not failed; attached mode: `ws` set (a pending `binding` is still unbound); runtime not `DISPOSING`/`DISPOSED`; standalone runtime not `LOST` | attached: `attaching += Attaching(job)` [now, `sb/__init__.py:142-147`]; standalone: `work += job`; else `answers += refused(bad_request {field} \| limit \| unsupported_policy \| unbound \| disposed \| runtime_lost)` | consume | `serve` |
-| H2 | Part I §4 | `call poll \| cancel` (R1) | execute, manage | own run, or manage [new] | not `ended` | `run` a `RunId`; in `commands` with `via` = this end, or manage | `rw` + `copy` `poll`: `attaching += Attaching(job)`; `cancel`, other `poll`: `work += job` [new; now every `poll` and `cancel` attaches, Gaps]; else `answers += refused(unknown_run \| bad_request)` | consume | `serve` |
-| H3 | Part I §4 | `call describe \| status \| suspend \| dispose \| narrow` (R1, R2) | per role | role allows | not `ended` | typed fields | `work += job` | consume | `serve` |
-| H4 | Part I §4 | `call bind {ws}` (R2) | manage | management, once | not `ended` | not standalone; `ws` and `binding` null; the end named by `ws` was transferred with the call | `binding =` that end; `attaching += Attaching(job)` | consume | `serve` (S2 through `binding`) |
-| H5 | Part I §4 | `call bind` refused | any | — | not `ended` | H4 failed | `answers += refused(not_permitted \| no_scope \| standalone \| not_bindable)`; if an end came with it: `returns += {end, via: job.via}` (back to the requester, B6) [new] | consume | `serve` (S5) |
-| H6 | Part I §3 | `call` without the role (R3) | execute, other | none | not `ended` | — | `answers += refused(no_scope)` (other) or `refused(not_permitted)` | consume | `serve` |
-| H7 | [`tool.md`](tool.md) §4.2 | settlement `call` (R4) | own end, resolver | rights and calls [now, `std/tool.py:149-153`] | not `ended` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `serve` (§5.3) |
-| H8 | README §1, §7 | malformed, unknown op, too large, released, repeat (R5) | any | — | any | shared [now, `std/keyed.py:146-165`] | `strays += 1`; `answers += refused(unknown_op \| too_large \| released)`; a repeat goes to `work` and is answered from the record | consume | `serve` |
-| H9 | README §7 | `call` that cannot be taken now (R6) | any | — | any | — | none | **defer**, until room is made (an answer sent, a call served), the waiting copy is served, or the earlier key is read | `serve` |
-| H10 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok`, check passes (R7) | the call's end | correlated: key in `calls`, same end and request | not `ended` | kind ∈ asked; `scope.mode` = `mode`; `connection` as asked [new] | `answer` set (the checked attachment); job to `work` [now, `:149-155`]; `ws` is not touched here | consume | `serve` |
-| H11 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok` failing the check, `refused` or `uncertain` (R7) | the call's end | correlated | not `ended` | — | remove the `Attaching`; `run`/`start`/`poll`: `answers += refused(attach_failed)` (not `ok`) or `refused(not_attachable {why})` (failed check) [now: `attach_failed`, `:156-157`]; `bind`: `answers += refused(not_attachable {why})`, `returns += {binding, via: the bind job's via}` (the requester's end, not the Workspace channel the reply came on; B6 of 28 December), `binding = null` [new] | consume; never answered | `serve` (S5) |
+| H1 | Part I §4 | `call run \| start` (R1) | execute, manage | role allows | not `ENDED` | typed fields [new]; `timeout_s`, `env` within policy [new]; `setup` not failed; attached mode: `ws` set (a pending `binding` is still unbound); runtime not `DISPOSING`/`DISPOSED`; standalone runtime not `LOST` | attached: `attaching += Attaching(job)` [now, `sb/__init__.py:142-147`]; standalone: `work += job`; else `answers += refused(bad_request {field} \| limit \| unsupported_policy \| unbound \| disposed \| runtime_lost)` | consume | `SERVE` |
+| H2 | Part I §4 | `call poll \| cancel` (R1) | execute, manage | own run, or manage [new] | not `ENDED` | `run` a `RunId`; in `commands` with `via` = this end, or manage | `rw` + `copy` `poll`: `attaching += Attaching(job)`; `cancel`, other `poll`: `work += job` [new; now every `poll` and `cancel` attaches, Gaps]; else `answers += refused(unknown_run \| bad_request)` | consume | `SERVE` |
+| H3 | Part I §4 | `call describe \| status \| suspend \| dispose \| narrow` (R1, R2) | per role | role allows | not `ENDED` | typed fields | `work += job` | consume | `SERVE` |
+| H4 | Part I §4 | `call bind {ws}` (R2) | manage | management, once | not `ENDED` | not standalone; `ws` and `binding` null; the end named by `ws` was transferred with the call | `binding =` that end; `attaching += Attaching(job)` | consume | `ATTACH` (S2 through `binding`) |
+| H5 | Part I §4 | `call bind` refused | any | — | not `ENDED` | H4 failed | `answers += refused(not_permitted \| no_scope \| standalone \| not_bindable)`; if an end came with it: `returns += {end, via: job.via}` (back to the requester, B6) [new] | consume | K (S5) |
+| H6 | Part I §3 | `call` without the role (R3) | execute, other | none | not `ENDED` | — | `answers += refused(no_scope)` (other) or `refused(not_permitted)` | consume | `SERVE` |
+| H7 | [`tool.md`](tool.md) §4.2 | settlement `call` (R4) | own end, resolver | rights and calls [now, `std/tool.py:149-153`] | not `ENDED` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `SERVE` (§5.3) |
+| H8 | README §1, §7 | malformed, unknown op, too large, released, repeat (R5) | any | — | any | shared [now, `std/keyed.py:146-165`] | `strays += 1`; `answers += refused(unknown_op \| too_large \| released)`; a repeat goes to `work` and is answered from the record | consume | `SERVE` |
+| H9 | README §7 | `call` that cannot be taken now (R6) | any | — | any | — | none | **defer**, until room is made (an answer sent, a call served), the waiting copy is served, or the earlier key is read | `SERVE` |
+| H10 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok`, check passes (R7) | the call's end | correlated: key in `calls`, same end and request | not `ENDED` | kind ∈ asked; `scope.mode` = `mode`; `connection` as asked [new] | `answer` set (the checked attachment); job to `work` [now, `:149-155`]; `ws` is not touched here | consume | `SERVE` |
+| H11 | [`attachment.md`](attachment.md) | `reply` to our `attach`, `ok` failing the check, `refused` or `uncertain` (R7) | the call's end | correlated | not `ENDED` | — | remove the `Attaching`; `run`/`start`/`poll`: `answers += refused(attach_failed)` (not `ok`) or `refused(not_attachable {why})` (failed check) [now: `attach_failed`, `:156-157`]; `bind`: `answers += refused(not_attachable {why})`, `returns += {binding, via: the bind job's via}` (the requester's end, not the Workspace channel the reply came on; B6 of 28 December), `binding = null` [new] | consume; never answered | K (S5) |
 | H12 | README §8a | uncorrelated `reply` (R8) | any | — | any | — | `strays += 1` | consume; never answered | none |
-| H13 | README §1 | `release` (R9) | any | the end's own keys | any | shared [now, `std/record.py:70-81`] | `low` raised; released `DONE` entries dropped; malformed: `strays += 1` | consume; **defer** while a call of that end below `below` waits, until it is answered | `serve` |
+| H13 | README §1 | `release` (R9) | any | the end's own keys | any | shared [now, `std/record.py:70-81`] | `low` raised; released `DONE` entries dropped; malformed: `strays += 1` | consume; **defer** while a call of that end below `below` waits, until it is answered | `SERVE` |
 | H14 | Part I §8 | notices (R10) | any | — | any | — | `strays += 1` [new; now deferred for ever, `std/keyed.py:187-191`] | consume; never answered | none |
 | H15 | README §8a | bytes (R11) | any | — | any | — | `strays += 1` | consume | none |
 
-R12 (a returned end) is a view change, handled by `serve` (§5.1, guard (h)).
+R12 (a returned end) is a view change, seen by `SERVE` (d) (`CANCEL`, `DISPOSE`, `ENDING`) and by K.
 
 ## 5. State functions
 
-One control state, `serve` [now, `sb/__init__.py:161-174`]; the `ended` flag is its first guard.
+[now] one state function, `serve` (`sb/__init__.py:161-174`), with the `ended` flag as its first guard: it checks the
+policy, asks for attachments, serves calls, cancels runs of returned ends, disposes of the runtime itself and ends, all
+in one function. [new, README §8a] Control field `step` (the shared Tool field): the shared `SERVE`, `RECOVER`,
+`ADOPT` (`tool.md` §II.5) and the Sandbox's own states, one responsibility each.
 
-### 5.1 `serve`
+| State | Responsibility | Waits for | Sends / outside | Next |
+|---|---|---|---|---|
+| `CHECK` | check once that the driver can enforce the policy | first activation | backend `describe()` | `SERVE` |
+| `SERVE` | serve each call in `work` once (§5.1) | calls, checked attachments | replies (S1), new ends (S4), `returns` (S5) | `RECOVER`, `ADOPT`; `ATTACH`, `CANCEL`, `DISPOSE`, `ENDING` by guard (d); else stays |
+| `ATTACH` | attach/bind: ask the Workspace for the attachments calls wait for; refuse what waits on a closed channel | `Attaching` with `asked` null; a `ws`/`binding` channel back | `call attach` (S2) | `SERVE` |
+| `CANCEL` | cancel the background runs of a returned execution end | that end returned, no open call | backend `cancel` per run | `SERVE` |
+| `DISPOSE` | runtime lifecycle: dispose of the runtime when no owner is left | last management end gone; no run running (or past `timeout_s`); no write-back owed | backend `dispose` | `SERVE` |
+| `ENDING` | give every end back once nobody can reach the Sandbox | Part I §8, *ends by itself* | give-backs (S7) | `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
 
-1. **Meaning.** Check the policy once; ask for attachments; answer every accepted call once, running its backend
-   operation at most once; keep the runtime's status; cancel runs of returned ends; dispose of the runtime when no
-   owner is left; end when nobody can reach the Sandbox.
-2. **Precondition.** The committed state meets §3's invariants.
+K (`tool.md` §II.5) runs at the top of each, with the Sandbox's own addition: each `returns` end transferred over its
+`via` (S5), in the same commit as the refusal it goes with; [new] if `via`'s channel has come back (the Sandbox holds
+both its ends), over itself instead (back to the Workspace). This is the giving back of an end a handler released,
+never a request.
+
+### 5.1 `SERVE`
+
+1. **Meaning.** Answer every accepted call once, running its backend operation at most once.
+2. **Precondition.** `setup ≠ unchecked`; the committed state meets §3's invariants.
 3. **Guards, in priority order.**
-   (a) `ended` → `terminate` if no end is left, else return;
-   (b) `setup == "unchecked"` → check;
-   (c) `answers` or `returns` not empty → send and transfer;
-   (d) an `INTENT` entry this activation did not make → recover;
-   (e) `work` not empty → serve the oldest call;
-   (f) an `Attaching` with `asked` null → send its `attach`; one whose `attach` went through `ws` or `binding` and
-   that channel came back unanswered → refuse its job `attach_failed` (a `bind`: `not_attachable {why: closed}`,
-   the channel closed, `binding = null`), its pending call dropped from `calls`;
-   (g) an `UNCERTAIN` entry whose caller is gone and that the operator settled → `DONE`;
-   (h) a returned execution end with running commands and no open call → cancel them; no management end left and
-   the runtime neither `UNALLOCATED` nor `DISPOSED`, no background run running (or past its `timeout_s`), no write-back
-   owed → self-dispose;
-   (i) released entries, settled resolvers, returned channels → tidy;
-   (j) unreachable (Part I §8, *ends by itself*) → give back, `ended = true`.
+   (a) an `INTENT` entry at activation start → enter `RECOVER`;
+   (b) K (answers, `returns`, released entries, settled resolvers, returned channels);
+   (c) `work` not empty → serve the oldest call (the per-operation table below);
+   (d) the Sandbox's own, in order: an `Attaching` with `asked` null, or one whose `attach` went through `ws` or
+   `binding` and that channel came back unanswered → `ATTACH`; a returned execution end with running commands and no
+   open call → `CANCEL`; no management end left and the runtime neither `UNALLOCATED` nor `DISPOSED`, with no
+   background run running (or past its `timeout_s`) and no write-back owed, or the runtime `DISPOSING` with no
+   `dispose` call open → `DISPOSE`; unreachable (Part I §8, *ends by itself*) and nothing owed → `ENDING`;
+   (e) an orphan due (`tool.md` §II.5.1 (e)) → `ADOPT`.
    None holds → return unchanged (Rest).
-4. **Private state.** Reads all of §3; changes `setup`, `answers`, `returns`, `work`, `attaching`, `record`,
-   `runtime`, `commands`, `ends`, `calls`, `resolvers`, `ended`.
-5. **Channel operations, in order.** (c) each reply (S1); each `returns` end transferred over its `via` (S5), in the
-   same commit as the refusal it goes with; [new] if `via`'s channel has come back (the Sandbox holds both its ends),
-   the end is transferred over itself instead (back to the Workspace);
-   (d) `uncertain` replies; (e) per call: its reply; `narrow`: `duplicate(via)`, `ends[new] = execute`, the reply
-   carrying it (S4); `resolver`: as [`workspace.md`](workspace.md) II §5.1; (f) `call attach` (S2) [now, `:176-179`];
-   (i) release keys (S3), give back settled resolvers, close returned channels (S6); (j) give back every end (S7).
-6. **Backend operations.** (b): `describe()` of the driver (a pure read of its published abilities); a Worker whose
-   own installation cannot meet the policy raises `NotHere` here. (e), once per call, after its intent: by the table
-   below. (h): `cancel(backend_id, run)` per run; `dispose(creation_id)`. Each idempotent by its ID.
+4. **Private state.** Reads all of §3; changes `answers`, `returns`, `work`, `record`, `runtime`, `commands`, `ends`,
+   `resolvers`, `ws`, `binding`.
+5. **Channel operations, in order.** K's; per call: its reply; `narrow`: `duplicate(via)`, `ends[new] = execute`, the
+   reply carrying it (S4); `resolver`: as [`workspace.md`](workspace.md) II §5.1.
+6. **Backend operations.** Once per call, after its intent: by the table below. Each idempotent by its ID.
 7. **Commit positions.**
-   - **C0** (b): `setup = ok | <limit name>`.
-   - **C1** (c): replies and transfers, a commit of their own if large; what was read, if large.
-   - **C2** per recovered intent: `UNCERTAIN` and its reply (S1); a runtime still `PROVISIONING` becomes `UNCERTAIN`.
-   - Per call (e): a refusal found on re-check: **C3** the reply, nothing recorded. Local (`describe`, `status`,
+   - **C1** (K): replies and transfers, a commit of their own if large; what was read, if large.
+   - Per call: a refusal found on re-check: **C3** the reply, nothing recorded. Local (`describe`, `status`,
      `narrow`, `bind`): **C4** the intent, then **C5** `DONE`, any new end and the reply [now, `std/tool.py:363-364`].
      Effectful (`run`, `start`, `poll`, `cancel`, `suspend`, `dispose`): **C4** the intent with `call_id`,
      `Kept.given` (the attachment) and the runtime change of the table (`PROVISIONING` if first, `DISPOSING` for
      `dispose`); the ledger reservation; the backend operation once; **C5** the result: `DONE` or `UNCERTAIN`, the
      runtime status, `backend_id`, `generation`, `commands`, the reply.
-   - **C6** (h): per cancelled run, its status `cancelled`; self-dispose: **C6a** `runtime.status = DISPOSING`,
-     then `dispose`, then **C6b** `DISPOSED` and every `commands` entry still `running` set `cancelled`.
-   - **C7**, by the SDK at return: (f), (g), (i); or (j) with `ended = true`.
-8. **Next control state.** None (one state); after (j), the next activation takes guard (a).
-9. **Rest or release.** Rest when no guard holds. `RetryLater` while (h) waits for a running background run's end or
-   timeout, and while the ledger cannot be used. `NotHere` at (b) or before an intent: nothing committed, another
-   Worker serves. `Unresolvable` driver [now, `sb/__init__.py:26-37`] is a `NotHere`.
-10. **Recovery if the Worker is lost** (by commit position):
+   - **C7**, by the SDK at return: K's tidying and the `ctx.enter` of (d) or (e).
+8. **Next control state.** `RECOVER`, `ATTACH`, `CANCEL`, `DISPOSE`, `ENDING`, `ADOPT`, or `SERVE`.
+9. **Rest or release.** Rest when no guard holds; `RetryLater` while a `DISPOSE` waits for a running background run's
+   end or timeout, and while the ledger cannot be used. `NotHere` before an intent: nothing committed, another Worker
+   serves. `Unresolvable` driver [now, `sb/__init__.py:26-37`] is a `NotHere`.
+10. **Recovery if the Worker is lost** (by commit position; C0, C2, C6 are the other states'):
 
 | Lost | Then |
 |---|---|
-| before C0 | `setup` checked again |
+| before C0 (`CHECK`) | `setup` checked again |
 | before C4 | nothing happened; the call is served from the start (attach again) |
-| after C4, before the reservation | the next activation closes the reservation; `uncertain`; nothing ran |
-| after the reservation, during `ensure` | `uncertain`; C2 also sets a runtime found `PROVISIONING` to `UNCERTAIN`; the next command looks it up (§5.2) |
+| after C4, before the reservation | `RECOVER` closes the reservation; `uncertain`; nothing ran |
+| after the reservation, during `ensure` | `uncertain`; C2 (`RECOVER`) also sets a runtime found `PROVISIONING` to `UNCERTAIN`; the next command looks it up (§5.2) |
 | `run`, during the pull | `uncertain`; the copy partly refreshed; the manifest is saved only at the end, so the next pull repeats [now, `sb/attachment.py:429`] |
 | `run`, while the command runs | `uncertain`; the bwrap command dies with its parent [now `--die-with-parent`]; its changes stay unwritten in the copy and the next command writes them back [now, `sb/runtimes.py:144-148`; `tests/test_sandbox_runtime.py:37`] |
 | `run`, during the write-back | `uncertain`; the next command's write-back finishes, conditionally |
 | `poll` of an ended run, before, during or after the write-back, before C5 | `uncertain`; the next poll compares again, skips files that already hold the command's content, writes the rest, then answers the run's result |
 | `dispose`, `suspend`, `cancel`, after C4 | `uncertain`; idempotent by ID: a new call finishes it |
-| between C6a and C6b | the next activation finds `DISPOSING` with no `dispose` call open and calls `dispose` again |
+| between C6a and C6b (`DISPOSE`) | `SERVE` finds `DISPOSING` with no `dispose` call open and enters `DISPOSE`, which calls `dispose` again |
 | after C5 | the recorded answer is sent again on a repeat |
+
+### 5.1a The Sandbox's other states [new as states]
+
+**`CHECK`** (initial). (1) Check the policy once. (2) `setup = unchecked`. (3) K; then act. (4) `setup`. (5) K's.
+(6) `describe()` of the driver (a pure read of its published abilities); a Worker whose own installation cannot meet
+the policy raises `NotHere` here. (7) **C0**: `setup = ok | <limit name>` with `ctx.enter(SERVE)`. (8) `SERVE`.
+(9) Never rests. (10) Lost before C0: checked again.
+
+**`RECOVER`** (`tool.md` §II.5.2), with the Sandbox's addition: **C2** per recovered intent holds `UNCERTAIN`, its
+reply (S1), and a runtime still `PROVISIONING` made `UNCERTAIN`; a local operation's intent (§5.3) is done again.
+
+**`ATTACH`.** (1) Ask for the attachments that calls wait for (attach/bind, [`attachment.md`](attachment.md)).
+(2) An `Attaching` with `asked` null, or one whose channel came back. (3) K; then each such `Attaching`. (4)
+`attaching`, `calls`, `binding`. (5) For each with `asked` null: `call attach {mode, connection, kinds}` (S2) through
+`ws`, or through `binding` for a `bind` [now, `:176-179`], all sent together (independent), `asked` set; for each
+whose `attach` went through `ws` or `binding` and that channel came back unanswered: its job refused
+`attach_failed` (a `bind`: `not_attachable {why: closed}`, the channel closed, `binding = null`), its pending call
+dropped from `calls`. (6) None. (7) One commit (paced if large) holding the calls with their `asked` and the
+refusals, with `ctx.enter(SERVE)`. (8) `SERVE`; the answers are taken by H10, H11. (9) Never rests. (10) Lost before
+the commit: nothing sent; asked again. After: each `attach` out once.
+
+**`CANCEL`.** (1) Cancel the background runs of a returned execution end. (2) Such an end with `running` commands and
+no open call. (3) K; then each such run. (4) `commands`. (5) K's. (6) `cancel(backend_id, run)` per run, idempotent
+by its ID. (7) **C6**: each cancelled run's status `cancelled`, with `ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests.
+(10) Lost before C6: cancelled again (idempotent).
+
+**`DISPOSE`.** (1) Runtime lifecycle: dispose of the runtime when no owner is left. (2) As `SERVE` (d) says. (3) K;
+a background run still running and not past its `timeout_s` → `ctx.enter(SERVE)` (it rests with `RetryLater`);
+else act. (4) `runtime`, `commands`. (5) K's. (6) `dispose(creation_id)`. (7) **C6a** `runtime.status = DISPOSING`
+(unless already), then `dispose`, then **C6b** `DISPOSED`, every `commands` entry still `running` set `cancelled`, and
+`ctx.enter(SERVE)`. `dispose` → `Unknown`: stays `DISPOSING`, `ctx.enter(SERVE)` with `RetryLater`. (8) `SERVE`.
+(9) Never rests. (10) As the table above.
+
+**`ENDING`.** (1) Give every end back once nobody can reach the Sandbox (Part I §8). (2) Unreachable; nothing owed.
+(3) K; a job, answer or `INTENT` → `SERVE`; else act. (4)–(5) The spawn end and the Workspace end, and every other end
+held, given back (S7). (6) None. (7) **C8**: the give-back with `ctx.enter(ENDED)`. (8) `ENDED`. (9) Never rests.
+(10) Lost before C8: `ENDING` again.
+
+**`ENDED`.** `terminate` once no end is left [now, `sb/__init__.py:164-167`], in the first commit of an activation;
+else Rest.
 
 A late write of a lost poll (an S3 PUT still in flight) fails its condition once the next poll changed the file; where
 versions can return, it can still land with the command's own content, which the write-back promises anyway.
 
-**Per operation, inside (e)** (after `repeated` [now, `:195-205`]):
+**Per operation, inside `SERVE` (c)** (after `repeated` [now, `:195-205`]):
 
 | Operation | Guard (re-checked; else refused) | Intent commit also | Backend operation | Result commit | Postcondition |
 |---|---|---|---|---|---|
@@ -540,27 +581,27 @@ in both modes: `generation` 0, `found: created`.
 | `LOST` (standalone) | any later `run` or `start` | stays `LOST`; refused `runtime_lost {generation}` |
 | `READY` | `suspend` confirmed, or a command finds it stopped by the backend | `DORMANT` |
 | `DORMANT` | `ensure` resumed it | `READY`, `found: resumed` |
-| any but `DISPOSED` | `dispose` intent, or C6a | `DISPOSING` |
+| any but `DISPOSED` | `dispose` intent, or C6a (`DISPOSE`) | `DISPOSING` |
 | `DISPOSING` | `dispose` confirmed (also "nothing there") | `DISPOSED`; every `running` command `cancelled` |
-| `DISPOSING` | Worker lost, or `dispose` → `Unknown` | stays `DISPOSING`; `dispose` again (by a new call, or by (h)); `dispose` is idempotent by the creation ID |
+| `DISPOSING` | Worker lost, or `dispose` → `Unknown` | stays `DISPOSING`; `dispose` again (by a new call, or by `DISPOSE`); `dispose` is idempotent by the creation ID |
 
 **The reclaim race:** a sweep and a command each take the backend's per-runtime exclusion; the first wins; the loser
 is a sweep that skips the runtime, or a command that finds it `DORMANT` and resumes it.
 
 ### 5.3 Settlement operations
 
-Served in `serve` (e) on the local path: **C4** the intent (no `call_id`, no ledger reservation), the ledger
+Served in `SERVE` (c) on the local path: **C4** the intent (no `call_id`, no ledger reservation), the ledger
 operation, **C5** the entry `DONE`, its reply and the changes below. A ledger that cannot be used: nothing past C4,
-`RetryLater`; the intent is served again by (d), which does a local operation again rather than answering
+`RetryLater`; the intent is served again by `RECOVER`, which does a local operation again rather than answering
 `uncertain` (`std/tool.py:360-367`).
 
 | Operation | Between C4 and C5 | C5 also holds | Lost between C4 and C5 |
 |---|---|---|---|
-| `check_effect` | ledger `row`; fences per Part I §6 (`ended` for `process_gone`); reads only | — | (d) reads again |
-| `record_resolution` | `Ledger.resolve(call_id, resolution)` (`effects.py:481-494`): the first `resolution_id` is kept | the settled entry `DONE` with the resolved answer ([`tool.md`](tool.md) §4.2); the `call_id` removed from every `resolvers` entry; reply `ok {recorded}` or `refused(already_resolved)` by what the ledger kept | (d) writes again; the same `resolution_id` is kept once, so the reply is the same |
-| `reconcile` | none | reply `refused(unsupported)` | (d) answers again |
-| `resolver` | none | the new `resolvers` entry and its duplicate end (S4) | (d) duplicates again; the earlier duplicate was never committed |
-| `unsettled` | ledger `unsettled` | — | (d) reads again |
+| `check_effect` | ledger `row`; fences per Part I §6 (`ended` for `process_gone`); reads only | — | `RECOVER` reads again |
+| `record_resolution` | `Ledger.resolve(call_id, resolution)` (`effects.py:481-494`): the first `resolution_id` is kept | the settled entry `DONE` with the resolved answer ([`tool.md`](tool.md) §4.2); the `call_id` removed from every `resolvers` entry; reply `ok {recorded}` or `refused(already_resolved)` by what the ledger kept | `RECOVER` writes again; the same `resolution_id` is kept once, so the reply is the same |
+| `reconcile` | none | reply `refused(unsupported)` | `RECOVER` answers again |
+| `resolver` | none | the new `resolvers` entry and its duplicate end (S4) | `RECOVER` duplicates again; the earlier duplicate was never committed |
+| `unsettled` | ledger `unsettled` | — | `RECOVER` reads again |
 
 A resolution of a `start` whose result commit never happened leaves no `commands` entry to tidy; of a `dispose`, the
 runtime stays as §5.2 has it (a new `dispose` settles the runtime, not the entry).
@@ -614,7 +655,7 @@ one-shot `run`. `NotAttachable` before running. Every operation is idempotent by
 | Record | Leaves when | Never dropped while |
 |---|---|---|
 | `ends` entry | its channel is closed | it has an open call |
-| `commands` entry | ended and its poll released; or cancelled by (h) with its end gone | running; its write-back owed |
+| `commands` entry | ended and its poll released; or cancelled by `CANCEL` with its end gone | running; its write-back owed |
 | `record` entry | as [`workspace.md`](workspace.md) II §7 | unsettled |
 | `attaching` entry | its job is served or refused | its `attach` call is open |
 | `returns` entry | transferred | — |
@@ -626,25 +667,25 @@ Trust boundaries: Part I §9.
 
 S is a commit of the Sandbox, W of the Workspace, C of the caller.
 
-1. **Normal attached run.** C: `call {1, run [make]}`. S: H1 → `attaching`; C7 `call attach`. W: `ok {attachment}`.
+1. **Normal attached run.** C: `call {1, run [make]}`. S: H1 → `attaching`; `SERVE` → `ATTACH`: `call attach`. W: `ok {attachment}`.
    S: H10 → `work`; C4 intent (runtime `PROVISIONING`); reserved; `ensure` → created; pull; run; write back; C5 `ok
    {exit 0, changes, runtime {generation 0, found created}}`, runtime `READY`.
-2. **Refused.** C: `run` with `cwd` outside the prefix. S: (e) re-check after the attachment: C3 `refused(out_of_scope
+2. **Refused.** C: `run` with `cwd` outside the prefix. S: `SERVE` (c) re-check after the attachment: C3 `refused(out_of_scope
    …)`; nothing ran. Attachment refused: W `refused(no_scope)`; S: H11 `refused(attach_failed)` [now].
 3. **Partly failed.** The command exits 2 after changing two files; one conflicts. C5 `ok {exit 2, changes {written:
    [a], conflicts: [b], complete: true}}`.
 4. **Stopped.** C: `start`; S: `ok {run}`. C: `cancel {run}` (H2 → `work`, no attach); S: `ok {cancelled: true}`. C:
    `poll` (attach, write back); S: `ok {status: cancelled, exit: -9, changes}`.
-5. **Recovered.** S (W1): C4 intent of `run`, reserved, the command runs; W1 dies. S (W2): (d) C2 `uncertain
+5. **Recovered.** S (W1): C4 intent of `run`, reserved, the command runs; W1 dies. S (W2): `SERVE` (a) → `RECOVER`: C2 `uncertain
    {call_id}`. Next `run`: the write-back takes the lost command's changes along (`unwritten`).
 6. **Lost runtime.** Attached: `ensure` creates it again; `ok {…, runtime {generation 1, found recreated}}`.
    Standalone: `refused(runtime_lost {generation 0})`, runtime `LOST`; again on the next run; the owner: `dispose`.
-7. **Refused bind** [new]. Manage: `bind {ws: E}`. S: H4 → `binding = E`, `attaching`; C7 `call attach` on E. W:
+7. **Refused bind** [new]. Manage: `bind {ws: E}`. S: H4 → `binding = E`, `attaching`; `ATTACH`: `call attach` on E. W:
    `refused(no_scope)`. S: H11 `answers += not_attachable {why: no_scope}`, `returns += {E, via: M}` (M, the
-   management end the `bind` came through), `binding = null`; (c) C1 reply and E transferred over M, back to the
-   requester (B6). Had the requester given M back first, E would go back over itself to the Workspace. Accepted instead: H10 keeps the attachment; (e) C5
+   management end the `bind` came through), `binding = null`; K: C1 reply and E transferred over M, back to the
+   requester (B6). Had the requester given M back first, E would go back over itself to the Workspace. Accepted instead: H10 keeps the attachment; `SERVE` (c) C5
    `ws = E`, `binding = null`, `ok {}`.
-8. **Owner gone** [new]. The last management end is given back while one execution end remains. S: (h) C6a
+8. **Owner gone** [new]. The last management end is given back while one execution end remains. S: `SERVE` (d) → `DISPOSE`: C6a
    `DISPOSING`; `dispose`; C6b `DISPOSED`; later `run` through the execution end: `refused(disposed)`.
 
 ## 9. [now] versus [new], and gaps
@@ -699,6 +740,7 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
 | 21 | a lost runtime is always recreated (`sb/__init__.py:234-243`) | attached: recreated; standalone: `runtime_lost` |
 | 22 | any end's first `bind` holds, unchecked (`:226-232`) | management end only, once, checked by an `attach` |
 | 23 | role, typed-field and state checks in `unfit`, in the state function | in the handler, re-checked before the intent |
+| 24 | one state function `serve` checks the policy, attaches, serves, cancels, disposes and ends (`sb/__init__.py:161-174`) | `CHECK`, `SERVE`, `RECOVER`, `ADOPT`, `ATTACH`, `CANCEL`, `DISPOSE`, `ENDING`, `ENDED`, one responsibility each (README §8a, 26 December) |
 
 **Gaps found in the code:**
 
@@ -715,8 +757,8 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
   though it uses none: a Workspace that refuses or no longer answers makes a running command impossible to cancel.
   Fix: H2.
 - [new] A run waiting in `attaching` whose `attach` call is never answered (the Workspace channel closed) waits for
-  ever, with nothing to end it. Fix: when the channel of `ws` or `binding` is closed (its far end came back), `serve`
-  (f) refuses every job waiting on it.
+  ever, with nothing to end it. Fix: when the channel of `ws` or `binding` is closed (its far end came back), `ATTACH`
+  refuses every job waiting on it.
 - [new] A `Stop` or other protocol notice sent to a Sandbox is deferred for ever (`std/keyed.py:187-191`), with no
   condition, so that channel can never be closed. Fix: H14.
 - The runtime root is the Worker's local disk; a replacement Worker on another host recreates the runtime and cannot
@@ -733,7 +775,9 @@ S is a commit of the Sandbox, W of the Workspace, C of the caller.
   any order with other calls, a refused `bind` (each reason, before and after its `attach`) sending its Workspace end
   back to the requester over the `bind`'s own end in the commit of the refusal, and over itself when that end's
   channel already came back (B6), notices and stray replies consumed;
-- `serve` per guard (a)–(j), with the Worker killed at each commit position C0–C7 and at each row of §5.1 item 10;
+- each state (`CHECK`, `SERVE`, `RECOVER`, `ATTACH`, `CANCEL`, `DISPOSE`, `ENDING`, `ENDED`) per guard, with the Worker
+  killed at each commit position C0–C8 and at each row of §5.1 item 10; `SERVE` never sends `attach` nor calls
+  `cancel`/`dispose` of its own (only for a served call); independent `attach` calls sent together by `ATTACH`;
   every runtime transition of §5.2;
 - `bind`: `binding` set by H4 and moved to `ws` only at C5 or to `returns` by H11; a `run` while the `bind` is open
   refused `unbound`; the binding channel closed before the answer; `dispose` with background runs leaves them

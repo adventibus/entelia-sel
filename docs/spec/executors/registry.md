@@ -310,23 +310,23 @@ this executor's own.
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
 | `format` | int | 3 ([new] 4) | state format | — | fixed | — | — |
-| `phase` | `OPEN \| ENDED` | `OPEN` | control state | `serve` | — | `ENDED` ⇒ `stopping` | — |
+| `phase` | [now] `OPEN \| ENDED`; [new] `SERVE \| OFFER \| CONSENT \| MOVE \| ENDING \| ENDED` | `OPEN` [now] / `SERVE` [new] | control state (II.5) | `ctx.enter` in state functions | — | `ENDING`, `ENDED` ⇒ `stopping` | — |
 | `stopping` | bool | false | an admin asked to end | `on_stop` | set once | never back to false | — |
 | `environment` | Endpoint \| None | creation | the registry above | `closed` (when it comes back) | creation | owned or None | 1 |
-| `table` | map text → `Entry` | creation | the names and their ends | `do_register`, `do_unregister`, `do_create`, `detach` | entry: `register`/`create`; removed: `unregister`, `move`, migration | names unique; every `end` owned when entered; never transferred while entered (R-2) | state bound |
+| `table` | map text → `Entry` | creation | the names and their ends | `do_register`, `do_unregister`, `do_create`, `MOVE` | entry: `register`/`create`; removed: `unregister`, `move`, migration | names unique; every `end` owned when entered; never transferred while entered (R-2) | state bound |
 | `version` [new] | int | 0 | the table's version, in cursors | each change of `table` | — | rises with every change | — |
 | `approved` [new] | sorted list text | creation | the types `create` may make (D2) | `do_approve` | creation; replaced whole | no duplicates | 1,024 names × 128 chars |
 | `approved_at` [new] | int ≥ 0 | creation (0 if absent) | the version of `approved` | `do_approve` | — | only grows | — |
-| `admins` | set Endpoint | creation (≤ 1) | ends changes are accepted from | `do_grantAdmin`; `detach`; `closed` | grant / end back | each owned | state bound |
-| `members` | set Endpoint | ∅ | registered members | `on_member`, `on_leave`, `on_moved`, `detach`, `serve` (drop unowned), `closed` | notice / leave, end gone | owned after each commit; [new] disjoint from `table` ends, `retired`, `migration` and `environment` | state bound |
-| `retired` | set Endpoint | ∅ | ends of unregistered names still held | `do_unregister`; [new] `serve` gives back; `closed` | unregister / [new] given back once unused | owned; not in `table` | state bound |
+| `admins` | set Endpoint | creation (≤ 1) | ends changes are accepted from | `do_grantAdmin`; `MOVE`; `closed` | grant / end back | each owned | state bound |
+| `members` | set Endpoint | ∅ | registered members | `on_member`, `on_leave`, `on_moved`, `MOVE`, K (drop unowned), `closed` | notice / leave, end gone | owned after each commit; [new] disjoint from `table` ends, `retired`, `migration` and `environment` | state bound |
+| `retired` | set Endpoint | ∅ | ends of unregistered names still held | `do_unregister`; [new] K gives back; `closed` | unregister / [new] given back once unused | owned; not in `table` | state bound |
 | `migration` | set Endpoint | creation (≤ 1) | ends `offer`/`moved` are accepted from | `do_create {mig}`, `closed` | — | owned | state bound |
-| `now` | list `Job` | [] | requests to serve this turn | `asked` | added in handlers, emptied by `serve` | **empty in every committed state**; at most one change | < 32 |
-| `upstream` | list `Answer` | [] | answers from above to pass on this turn | `answered` | emptied by `serve` | **empty in every committed state** | < 32 |
-| `later` | list `Job` | [] | `members`, `migrateOut` to serve on the committed record | `asked` | emptied by `serve` after its first commit | — | < 32 |
-| `forwards` | map int → `Job` | {} | our key upstream → the request it serves | `do_resolve`, `answered`, `detach` | forward / answer or migration | keys equal `calls` keys (`registry.py:145-146`) | < 32 |
-| `offers` | list `Offer` | [] | members on their way out | `do_migrateOut`, `on_consent`, `detach` | migrateOut / detach | ≤ 1 per member | < 32 |
-| `consents` | list `Consent` | [] | members on their way in | `on_offer`, `serve`, `on_moved` | offer / moved | ≤ 1 per `mu` | state bound |
+| `now` | list `Job` | [] | requests to serve this turn | `asked` | added in handlers, emptied by `SERVE` | [now] **empty in every committed state**; [new] empty in every commit of `SERVE` from C1 on; in a commit of another state it holds only what that activation's handlers read, and that state acts on nothing but enters `SERVE` (II.5, guard (0)), so no request or forwarded answer is ever passed over by a change, a move or the ending; at most one change | < 32 |
+| `upstream` | list `Answer` | [] | answers from above to pass on this turn | `answered` | emptied by `SERVE` | as `now` | < 32 |
+| `later` | list `Job` | [] | `members`, `migrateOut` to serve on the committed record | `asked` | `members` jobs emptied by `SERVE` after C1; `migrateOut` jobs by `OFFER` | — | < 32 |
+| `forwards` | map int → `Job` | {} | our key upstream → the request it serves | `do_resolve`, `answered`, `MOVE` | forward / answer or migration | keys equal `calls` keys (`registry.py:145-146`) | < 32 |
+| `offers` | list `Offer` | [] | members on their way out | `OFFER`, `on_consent`, `MOVE` | migrateOut / moved out | ≤ 1 per member | < 32 |
+| `consents` | list `Consent` | [] | members on their way in | `on_offer`, `CONSENT`, `on_moved` | offer / moved | ≤ 1 per `mu` | state bound |
 | `record` | list `Answer` | [] | answered changes by `(via, key)` | `perform`, `on_release`, `closed` | answer / release or end back | ≤ 1 per `(via, key)` | state bound |
 | `next_key` | int | 0 | our next key upstream | `call` | — | grows | — |
 | `calls` | map int → `Pending` | {} | our calls without an answer (forwards) | `call`, `settled`, `detach` | — | = `forwards` keys | < 32 |
@@ -342,51 +342,69 @@ requests are waiting (`keyed.py:127`).
 ## II.4 Handlers
 
 Shared rows come from `keyed.on_call`/`on_reply`/`on_other` (`keyed.py:146-191`); the Registry's own `asked` and
-handlers follow. All handlers run in both control states (none checks `ctx.control`), except where stated.
+handlers follow. All handlers run in every control state (none checks `ctx.control`), except where stated.
 
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
 | README §1 | `call` not of call shape | any | — | any | `P.is_call` false | `strays += 1` | consume | — |
-| README §1 | `call` on a channel both of whose ends are ours | ours | — | any | matches a call of ours | the forward settled as `refused(returned)` → `upstream` | consume | `serve` passes it on |
-| README §1 | `call` too large | any | — | any | size + room > limit | `answers += too_large` | consume | `serve` sends |
-| README §1 | `call` unknown op | any | — | any | `op ∉ OPS` | `answers += unknown_op` | consume | `serve` sends |
+| README §1 | `call` on a channel both of whose ends are ours | ours | — | any | matches a call of ours | the forward settled as `refused(returned)` → `upstream` | consume | `SERVE` passes it on |
+| README §1 | `call` too large | any | — | any | size + room > limit | `answers += too_large` | consume | K sends |
+| README §1 | `call` unknown op | any | — | any | `op ∉ OPS` | `answers += unknown_op` | consume | K sends |
 | README §1 | `call`, no room / same `(via, key)` waiting / earlier key unread | any | — | any | `full`, waiting, `out_of_turn` | none | **defer** until an answer is sent or a key released (room); until the first is answered; until the earlier key is read | — |
-| §4.2 | `call resolve` with a bad `budget` | any | use | any | `budget` not int ≥ 0 | `answers += bad_request` | consume | `serve` sends |
-| §3 | `call` of a change or record op | non-admin | — | any | `via ∉ admins` | `answers += not_permitted` [now `not_admin`] | consume | `serve` sends |
-| §4.4–4.7, §4.6a | `call` of a change | admin | admin | any | another change already in `now` | none | **defer** until the next activation (`now` is empty in every committed state) | — |
-| §4.1–4.7, §4.6a | `call lookup / resolve / list` or a change | any / admin | as §3 | any | [new] request schema, else `answers += bad_request` | `now += job` | consume | `serve` performs (repeat checked there) |
-| §4.8 | `call members / migrateOut` | admin | admin | any | as above | `later += job` | consume | `serve` performs after its first commit |
-| §4.2 | `reply` to a forward | `environment` | — | any | `calls[key]` with the same end and request | `calls`, `forwards` popped; `upstream += Answer` | consume | `serve` passes it on |
+| §4.2 | `call resolve` with a bad `budget` | any | use | any | `budget` not int ≥ 0 | `answers += bad_request` | consume | K sends |
+| §3 | `call` of a change or record op | non-admin | — | any | `via ∉ admins` | `answers += not_permitted` [now `not_admin`] | consume | K sends |
+| §4.4–4.7, §4.6a | `call` of a change | admin | admin | any | another change already in `now` | none | **defer** until `now` holds no change (`SERVE`'s C1 empties it) | — |
+| §4.1–4.7, §4.6a | `call lookup / resolve / list` or a change | any / admin | as §3 | any | [new] request schema, else `answers += bad_request` | `now += job` | consume | `SERVE` performs (repeat checked there) |
+| §4.8 | `call members / migrateOut` | admin | admin | any | as above | `later += job` | consume | `SERVE` (`members`) after C1; `OFFER` (`migrateOut`) |
+| §4.2 | `reply` to a forward | `environment` | — | any | `calls[key]` with the same end and request | `calls`, `forwards` popped; `upstream += Answer` | consume | `SERVE` passes it on |
 | README §1 | `reply` matching nothing (late, after a migration, or never asked) | any | — | any | no matching call | `strays += 1` (not for our own channel) | consume | — |
 | §4.9 | `release {below}` | any | any | any | — | `record` of that end below `below` removed | consume | — |
-| §4.9 | `Stop` | admin | admin | any | `via ∈ admins` | `stopping = true` | consume | `serve` ends when nothing is left |
+| §4.9 | `Stop` | admin | admin | any | `via ∈ admins` | `stopping = true` | consume | `ENDING` when nothing is left |
 | §3 | `Stop` | non-admin | — | any | `via ∉ admins` | [new] `strays += 1` | [now] **defer for ever** (gap); [new] consume | — |
 | §4.9 | `member` | an end toward a caller | use | any | [new] `via` is not an entry's end (`table`), a `retired`, `environment` or migration end; not already a member | `members += via` | consume | — |
 | §4.9 | `leave` | a member's end | member | any | [new] `via ∈ members` | `members -= via` | consume | — |
 | §4.9 | `member` / `leave` otherwise | any | — | any | [new] fails the above | [new] `strays += 1`; [now] taken from any end (`registry.py:179-186`), so a registered service could make its entry end a member, which `migrateOut` would then transfer (against R-2) | consume | — |
-| §4.9 | `offer {mu, ep}` | migration | migration | any | `via ∈ migration`, `ep` an end | `consents += Consent` once per `mu` | consume | `serve` sends `consent` |
+| §4.9 | `offer {mu, ep}` | migration | migration | any | `via ∈ migration`, `ep` an end | `consents += Consent` once per `mu` | consume | `CONSENT` sends `consent` |
 | §4.9 | `offer` otherwise | any | — | any | not a migration end, or no end | [new] `strays += 1` | [now] **defer for ever** (`registry.py:192-193`, gap); [new] consume | — |
-| §4.9 | `consent {mu, ep}` | migration | migration | any | matches an offer `(mu, member, to)` | that offer `agreed`; [new] otherwise `strays += 1` | consume | `serve` detaches |
+| §4.9 | `consent {mu, ep}` | migration | migration | any | matches an offer `(mu, member, to)` | that offer `agreed`; [new] otherwise `strays += 1` | consume | `MOVE` moves the member |
 | §4.9 | `moved {mu, ep}` | migration | migration | any | matches a consent and the member end is owned | consent removed; `members += member`; [new] otherwise `strays += 1` | consume | — |
 | — | other well-formed standard message | any | — | any | `well_formed` | [new] `strays += 1` | [now] **defer for ever** (`keyed.py:187-191`, gap); [new] consume | — |
 | — | uninterpretable bytes | any | — | any | not well formed | `strays += 1` | consume | — |
 
 No handler sends, transfers, closes or commits; what a message requires is in `now`, `later`, `upstream`, `answers`,
-`consents` or `offers`, and done by `serve`. No answer or notice is ever answered with an error.
+`consents` or `offers`, and done by the state function the row names. No answer or notice is ever answered with an error.
 
 ## II.5 State functions
 
-### `serve` (OPEN) [now, `registry.py:211-236`]
+[now] one state function `serve` (`registry.py:211-236`) answers requests and forwards, then sends offers and
+consents, moves members, gives back retired ends and ends, in one activation. [new, README §8a] Control field `phase`,
+one responsibility per state. Serving requests (and passing on the answers to the forwards they made) stays one
+state: it is the Registry's service. Migration is three outside steps, each its own state.
 
-1. **Meaning:** serve every request and answer taken this turn, then what is judged on the committed record; end once
-   stopping and nothing is left.
-2. **Precondition:** `phase = OPEN`; `now` and `upstream` hold only what this activation's handlers added.
-3. **Guards, in order:** none to run. Inside, in this order: (a) every `upstream` answer; (b) `now` sorted lookups and
-   resolves (0), the one change (1), listings (2); (c) after the first commit, answers decided in handlers, `later`,
-   unsent consents, agreed offers, [new] unused retired ends, keys to release, returned channels; (d) the end condition
-   `stopping ∧ no members ∧ no forwards ∧ no offers ∧ quiet`.
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | serve `now`, `upstream`, then `members` reads | requests, forwarded answers | replies, ends, `resolve` upstream, spawns | `OFFER`, `CONSENT`, `MOVE`, `ENDING` by guard (d); else stays |
+| `OFFER` | start a member's move out (`migrateOut`) | `migrateOut` in `later` | `offer {mu, ep}` with a new channel | `SERVE` |
+| `CONSENT` | accept a member coming in | an unsent `Consent` | `consent {mu, ep}` | `SERVE` |
+| `MOVE` | move a member out once the other Registry agreed | an `agreed` offer | `migrated` to its forwards, the member's end with `moved`, the `migrateOut` answer | `SERVE` |
+| `ENDING` | give every end back | `stopping ∧ no members ∧ no forwards ∧ no offers ∧ quiet` | every end | `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
+
+**Bookkeeping K**, in every state function after the state's own first commit (in `SERVE`, after C1), starting no
+request: `send_answers` (a commit between batches when large, `keyed.py:248-261`); [new] give back each retired end no
+longer used (`transfer(e, e)`); drop members whose end is no longer owned; `release_keys`; `close_returned`.
+
+### `SERVE` [now, `registry.py:211-236`]
+
+1. **Meaning:** serve every request and forwarded answer taken, then what is judged on the committed record.
+2. **Precondition:** `now` and `upstream` hold what handlers added since `SERVE` last ran ([new]: they may have waited
+   in a committed state while another state ran).
+3. **Guards, in order:** (a) every `upstream` answer; (b) `now` sorted: lookups and resolves (0), the one change (1),
+   listings (2); (c) after C1, K, then each `members` job of `later`; (d) the first that holds: a `migrateOut` in
+   `later` → `OFFER`; an unsent `Consent` → `CONSENT`; an `agreed` offer → `MOVE`; `stopping ∧ no members ∧ no
+   forwards ∧ no offers ∧ quiet` → `ENDING`.
 4. **State read / changed:** reads all; changes `table`, `version` [new], `admins`, `migration`, `retired`, `record`,
-   `forwards`, `calls`, `links`, `members`, `offers`, `consents`, `answers`, `now`, `upstream`, `later`, `phase`.
+   `forwards`, `calls`, `links`, `answers`, `now`, `upstream`, `later` (`members` jobs).
 5. **Channel operations, in order:**
    1. `pass_on`: transfer the end from above to the caller and reply, or re-look the name up here on `not_found`, or
       `unavailable` (`registry.py:276-285`).
@@ -397,27 +415,51 @@ No handler sends, transfers, closes or commits; what a message requires is in `n
       [new] `approve` replaces `approved` and `approved_at` when `at > approved_at`, else answers the current `at`;
       `list` builds the answer ([new] one page). The answer is bounded, recorded if a change, and sent.
       **[new] `create`, in this order:** `type ∉ approved` → `refused(not_approved)`; otherwise the descriptor is read
-      from the Worker's package set; if this Worker has none for an approved type, `serve` raises `NotHere` here,
+      from the Worker's package set; if this Worker has none for an approved type, `SERVE` raises `NotHere` here,
       before C1: nothing of the activation is committed, every message is unread again, and a Worker that has the
       descriptor serves it. Then `bad_init`, grants, spawn, as [now].
-   3. *(after commit C1)* `send_answers`; `perform` for each `later` job (`migrateOut` sends `offer` with a new channel
-      as `mu`); send each unsent `consent`; `detach` each agreed offer: answer the member's forwards `migrated`, remove
-      every trace of it, transfer its end and send `moved`, answer `migrateOut`; [new] give back each retired end no
-      longer used (`transfer(e, e)`); `release_keys`; `close_returned`; if the end condition holds, `give_back` every end.
+   3. *(after C1)* K; each `members` job answered from the committed record.
 6. **Backend operations:** none. `initial_payload` reads the local package set (II.6), only for an approved type.
-7. **Commits:** **C1** after step 5.2, always: it holds every handler's read and every answer and change of
-   steps 5.1–5.2, so a change and its answer are one commit. **C2** at the end of the activation (implicit), holding
-   step 5.3; `send_answers` may commit in between when the answers are large (`keyed.py:248-261`).
-8. **Next control state:** `ENDED` if the end condition held in step 5.3 (`ctx.enter` after `give_back`); else `OPEN`.
+7. **Commits:** **C1** after step 5.2, always: it holds every handler's read and every answer and change of steps
+   5.1–5.2, so a change and its answer are one commit. **C2** at the end of the activation (implicit), holding step
+   5.3 and the `ctx.enter` of (d).
+8. **Next control state:** `OFFER`, `CONSENT`, `MOVE`, `ENDING`, or `SERVE`.
 9. **Rest / release:** with nothing read and nothing to send, it changes nothing: Rest (sdk.md §4.3). The Registry
    takes no external input, so the empty commit is made.
 10. **Recovery:** lost before C1 (or `NotHere` raised before it [new]): nothing of the activation is committed; the
-    messages are unread again and served by the next Worker. Lost between C1 and C2: C1's answers, ends and forwards are delivered; `answers`, `later`,
-    unsent consents and agreed offers are in C1's state and done by the next activation; no send of step 5.3 happened,
-    so none is repeated. Lost after C2: nothing to redo.
+    messages are unread again and served by the next Worker. Lost between C1 and C2: C1's answers, ends and forwards
+    are delivered; `answers` and `later` are in C1's state and done by the next activation; no send of step 5.3
+    happened, so none is repeated. Lost after C2: nothing to redo.
 
-### `ended` (ENDED) [now, `registry.py:238-241`]
+### `OFFER`, `CONSENT`, `MOVE` (migration, §4.8–§4.9)
 
+Each of the three begins with guard (0): `now` or `upstream` not empty (read by this activation's handlers) → enter
+`SERVE`, nothing else (K aside). So a forwarded answer for a member is passed on before `MOVE` can move it, and the
+order of Part I §7 is kept.
+
+**`OFFER`.** (1) Start each requested move out. (2) A `migrateOut` job in `later`. (3) (0); K; then each such job.
+(4) `offers` (`Offer{mu, member, to, job}` added), `later`. (5) Per job: a new channel `mu`, `offer {mu, ep}` sent on
+the `to` migration end with the member's end named. (6) None. (7) One commit per job (the offer and its record
+together); the last with `ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests. (10) Lost before a job's commit: the job is
+still in `later`; offered again with a new `mu` (the earlier channel was never committed).
+
+**`CONSENT`.** (1) Accept a member offered to this Registry. (2) A `Consent` with `sent` false. (3) (0); K; then each.
+(4) `consents` (`sent = true`). (5) `consent {mu, ep}` per consent, sent together. (6) None. (7) One commit with
+`ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests. (10) Lost before the commit: sent again, once.
+
+**`MOVE`.** (1) Move each agreed member out. (2) An offer with `agreed`. (3) (0); K; then each. (4) `members`, `forwards`,
+`offers`, `calls`, every trace of the member removed. (5) The member's forwards answered `migrated`; its end
+transferred over `mu` with `moved`; the `migrateOut` answered. (6) None. (7) One commit per member (all of it
+together), the last with `ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests. (10) Lost before a member's commit:
+nothing sent; moved again.
+
+### `ENDING`, `ENDED` [now, `registry.py:232-241`]
+
+**`ENDING`.** (1) Give every end back. (2) `stopping ∧ no members ∧ no forwards ∧ no offers ∧ quiet`. (3) K; `now`,
+`upstream`, `later` or an answer owed → `SERVE`; else act. (4) None. (5) `give_back` every end. (6) None. (7) One
+commit with `ctx.enter(ENDED)`. (8) `ENDED`. (9) Never rests. (10) Lost before the commit: `ENDING` again.
+
+**`ENDED`.**
 1. **Meaning:** wait until no end is held, then terminate.
 2. **Precondition:** `phase = ENDED`; `give_back` was done.
 3. **Guards:** `ctx.view.endpoints` empty.
@@ -450,7 +492,7 @@ known at all is the Worker's package set (`known`, `registry.py:58-63`).
 | an admin end | its channel comes back |
 | a member | `leave`, its end gone, or migration |
 | an offer / consent | the move completes |
-| `now`, `upstream` | the end of the activation that filled them |
+| `now`, `upstream` | `SERVE`'s C1: in the activation that filled them, or the next one when another state ran (it enters `SERVE` at once) |
 
 Nothing in progress is dropped. **Trust boundary [new, D2]:** which types may be made is committed (`approved`); only
 `bad_init` reads the descriptor, of the approved type, and a Worker without it does not answer (II.6). [now] "type
@@ -463,34 +505,34 @@ the lock removes uninstalled types (`approve`), and the request is then refused 
 ```
 lookup, normal
   1 Caller    asks lookup {name: model}
-  2 Registry  handler: now += job.  serve: duplicates table[model].end; transfers; replies ok {ep}; C1
+  2 Registry  handler: now += job.  SERVE: duplicates table[model].end; transfers; replies ok {ep}; C1
 
 create with a grant
   1 Admin     asks create {name: s, type: std.sessions, init: {grants: {model: "$grant:model"}}}
-  2 Registry  serve: checks type and init; duplicates model's end; spawns s; transfers; enters s; records; replies ok {}; C1
+  2 Registry  SERVE: checks type and init; duplicates model's end; spawns s; transfers; enters s; records; replies ok {}; C1
 
 resolve forwarded, then the name registered here
   1 Caller    asks resolve {name: x, budget: 2}
   2 Registry  x absent; sends resolve {x, 1} upstream; forwards[k] = job; C1
   3 Admin     asks register {x, ep}           Registry enters x; replies ok {}; C1
-  4 Above     replies refused(not_found)      handler: upstream += answer.  serve: looks x up here; replies ok {ep}; C1
+  4 Above     replies refused(not_found)      handler: upstream += answer.  SERVE: looks x up here; replies ok {ep}; C1
 
 create of a type outside the approved list [new]
   1 Admin     asks create {name: x, type: app.unknown, ...}
-  2 Registry  serve: app.unknown not in approved -> refused(not_approved), recorded; C1 (on every Worker alike)
+  2 Registry  SERVE: app.unknown not in approved -> refused(not_approved), recorded; C1 (on every Worker alike)
 
 create on a Worker without the descriptor [new]
   1 Admin     asks create {name: s, type: std.sessions, ...}   (approved)
-  2 Registry  Worker W1 has no std.sessions descriptor: serve raises NotHere before C1; nothing committed
+  2 Registry  Worker W1 has no std.sessions descriptor: SERVE raises NotHere before C1; nothing committed
   3 Registry  Worker W2 reads the same call; checks init; spawns; replies ok {}; C1
 
 refused
   1 Caller    asks register through a use end
-  2 Registry  handler: answers += not_permitted.  serve: sends it (C1 holds the read and the answer)
+  2 Registry  handler: answers += not_permitted.  SERVE: sends it (C1 holds the read and the answer)
 
 stopped with a member
-  1 Admin     sends Stop          handler: stopping = true; a member remains: stays OPEN
-  2 Member    sends leave         serve: no member, no forward: give_back; ENDED.  ended: terminates later
+  1 Admin     sends Stop          handler: stopping = true; a member remains: stays in SERVE
+  2 Member    sends leave         SERVE -> ENDING: no member, no forward: give_back; ENDED terminates later
 
 recovered
   1 Caller    asks lookup         Worker lost before C1: nothing committed
@@ -535,6 +577,7 @@ recovered
 | R12 | `member` and `leave` are taken from any end (`registry.py:179-186`) | `member` only through an end toward a caller, `leave` only from a member; otherwise `strays += 1` |
 | R13 | `create` judged by the Worker's package set (`known`, `registry.py:58-63`) | committed `approved`: outside it `not_approved`; inside it a Worker without the descriptor raises `NotHere` (decision D2, 28 December) |
 | R14 | no way to change what a Registry may create | `approve {types, at}` through an admin end; `approved`, `approved_at` in the state (format 4) |
+| R15 | one state function `serve` serves, offers, consents, moves members and ends (`registry.py:211-236`) | `SERVE`, `OFFER`, `CONSENT`, `MOVE`, `ENDING`, `ENDED`, one responsibility each; `now` may wait in a commit of another state, which then enters `SERVE` without acting (README §8a, 26 December) |
 
 **Gaps found in the code:**
 
@@ -558,8 +601,11 @@ forwards; member migration; `create` moves no member; only an admin stops; `memb
 without room waits unread. New:
 - one test per row of II.4, checking the state mutation and the disposition (consumed or deferred, and the defer's
   condition becoming true takes it);
-- `serve` with the Worker lost before C1, between C1 and C2, and after C2, for a lookup, a change, a forward, a
-  `migrateOut` and a detach: no send twice, no answer lost; `now` and `upstream` empty in every committed state;
+- `SERVE` with the Worker lost before C1, between C1 and C2, and after C2, for a lookup, a change and a forward;
+  `OFFER`, `CONSENT`, `MOVE` with the Worker lost before and after each commit, for a `migrateOut` and a move: no send
+  twice, no answer lost; `now` and `upstream` empty in every commit of `SERVE` from C1 on; a request read while the
+  Registry is in `MOVE` is served by the next `SERVE`, and a forwarded answer read then for a member about to move is
+  passed on to it before the move; `SERVE` sends no `offer`, `consent` or `moved`;
 - R4, R9, R10: a `Stop` through a use end, a stray `offer` and an `env` are consumed and the channel can then close;
 - R7: an unregistered end goes back to the service at once; a looked-up end keeps working;
 - R12: `member` from an entry's end, the registry above or a migration end, and `leave` from a non-member, are

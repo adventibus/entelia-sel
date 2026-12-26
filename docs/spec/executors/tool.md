@@ -321,7 +321,7 @@ lists it with `unsettled`-like output of its own, and refuses new effectful requ
 
 `ToolService` (`std/src/entelia_std/tool.py`) on `Recorded` (`record.py`) on `Service` (`keyed.py`), with the effect
 ledger (`effects.py`). Workspace, Auth, MCP, Model, Sandbox and Interaction use it today. This Part states the shared
-rows and the shared `serve`; each of those executors restates the rows and steps that are its own (README §8a).
+rows and the shared states `SERVE`, `RECOVER`, `ADOPT` (§II.5); each of those executors restates the rows and steps that are its own (README §8a).
 Another implementation may keep entirely different state, provided Part I holds.
 
 ## II.1 Contracts
@@ -372,8 +372,8 @@ Columns: type and initial value; the fact; changed by; created and removed; inva
 
 | Field | Type, initial | Fact | Changed by | Created / removed | Invariant, max |
 |---|---|---|---|---|---|
-| `work` | `list[Job]`, `[]` | calls read and not served; `Job {via, key, req}` | `asked` appends; `serve` removes | handler / served | `len(answers) + len(work) < 32` before a new call is read (`record.py:55-56`) |
-| `record` | `list[Kept]`, `[]` | every served call still kept | `serve` (append, settle), resolution, `drop_released`, `closed` | served / released and told (`DONE` only) | one per `(via, key)`; state with owed room ≤ `bounds.state()` |
+| `work` | `list[Job]`, `[]` | calls read and not served; `Job {via, key, req}` | `asked` appends; `SERVE` removes | handler / served | `len(answers) + len(work) < 32` before a new call is read (`record.py:55-56`) |
+| `record` | `list[Kept]`, `[]` | every served call still kept | `SERVE` (append, settle), `RECOVER`, `ADOPT`, resolution, K3, K6 | served / released and told (`DONE` only) | one per `(via, key)`; state with owed room ≤ `bounds.state()` |
 | `low` | `dict[Endpoint, int]`, `{}` | per calling end, keys below it are released | `on_release`, `closed` | first release / channel closed | only grows per end |
 
 **`Kept`** (`record.py:28-34`): `job: Job`; `st: St` (`INTENT` → `UNCERTAIN` → `DONE`, or `INTENT` → `DONE`;
@@ -388,6 +388,9 @@ Columns: type and initial value; the fact; changed by; created and removed; inva
 | `resolvers` | `dict[Endpoint, Resolver]`, `{}` | by the Tool's own end: `Resolver {of, by, calls: [str], rights: [str]}` | `make_resolver` adds; a resolution removes from `calls`; `end_resolvers` gives back; `closed` drops | `ok` of `resolver` / given back or channel closed | ≤ 256; `calls` ⊆ unsettled `call_id`s of `of`; rights never wider than the asker's |
 | `ledger_id` | `str`, `""` | the ledger it is bound to | first reservation | — | set once |
 | `ledger_seq` | `int`, 0 | highest reservation committed | each reservation | — | only grows; a ledger ending below it is stale |
+| `step` [new] | `SERVE \| RECOVER \| ADOPT \| <the executor's own>`, `SERVE` | the control state (§II.5) | `ctx.enter` in state functions; an executor's own handler rows where its Part II says so | creation | `RECOVER` only while an `INTENT` entry exists |
+| `adopt_next` [new] | `int` (ms, Worker clock), 0 | earliest time `ADOPT` reads the ledger again for orphans | `ADOPT` | — | — |
+| `adopt_wait_ms` [new] | `int`, 60 000 | the adoption interval, a policy default committed at creation (README §8a) | creator only | creation | constant |
 
 **Invariants across fields.**
 - `st is DONE` ⇔ `out` is not `uncertain`, and `out` is the answer sent (`record.py:110-113`, `tool.py:218-222`).
@@ -398,21 +401,22 @@ Columns: type and initial value; the fact; changed by; created and removed; inva
 
 ## II.4 Handlers
 
-One control state, `serve`; every row is taken in it. "Answer later" means `answers += Answer(job, out)`; `serve` sends
-it (§II.5 step 1). No handler sends, transfers, closes or calls a backend.
+Every row is taken in every control state. "Answer later" means `answers += Answer(job, out)`; K1 of the next state
+function sends it (§II.5). No handler sends, transfers, closes or calls a backend, and no shared row changes `step`.
+"Then" names the state function that acts on what the row recorded.
 
 | # | Contract | Message type | Endpoint | Authority | Validation | State mutation | Disposition | Then |
 |---|---|---|---|---|---|---|---|---|
 | H1 | §4.1 | `call`, not `is_call` | any | — | form | `strays += 1` | consume | — |
 | H2 | README §6 | `call` | an end whose dual it holds | — | — | if it is its own unread call: settle it `refused(returned)` (`keyed.py:154-156`) | consume | — |
-| H3 | §5 | `call`, request + room > `min(message, LIMIT·2/3)` | calling, resolver | — | size | answer later `refused(too_large)` | consume | `serve` sends |
-| H4 | §5 | `call`, `req.op ∉ OPS` | calling, resolver | — | op | answer later `refused(unknown_op)` | consume | `serve` sends |
-| H5 | §7, §9 | `call` | calling, resolver | — | `full` (32 waiting, or the state bound); same `(via, key)` already in `work`; `out_of_turn` (`keyed.py:137-143`) | none | **defer**, taken when, in order: `serve` has emptied `work`/`answers` below the bound; the first copy has left `work`; the earlier key of that end has been read | — |
-| H6 | §3 | `call` | resolver | the resolver's `rights` and `calls` | `beyond` (`tool.py:258-264`) | answer later `refused(not_permitted \| unknown_call)` | consume | `serve` sends |
-| H7 | §5 | `call`, integer key `< low[via]` | calling, resolver | — | key | answer later `refused(released)` | consume | `serve` sends |
-| H8 | §4 | `call`, accepted | calling, resolver | as H6 | all above pass | `work += Job` | consume | `serve` serves it |
+| H3 | §5 | `call`, request + room > `min(message, LIMIT·2/3)` | calling, resolver | — | size | answer later `refused(too_large)` | consume | K1 sends |
+| H4 | §5 | `call`, `req.op ∉ OPS` | calling, resolver | — | op | answer later `refused(unknown_op)` | consume | K1 sends |
+| H5 | §7, §9 | `call` | calling, resolver | — | `full` (32 waiting, or the state bound); same `(via, key)` already in `work`; `out_of_turn` (`keyed.py:137-143`) | none | **defer**, taken when, in order: `SERVE` has emptied `work`/`answers` below the bound; the first copy has left `work`; the earlier key of that end has been read | — |
+| H6 | §3 | `call` | resolver | the resolver's `rights` and `calls` | `beyond` (`tool.py:258-264`) | answer later `refused(not_permitted \| unknown_call)` | consume | K1 sends |
+| H7 | §5 | `call`, integer key `< low[via]` | calling, resolver | — | key | answer later `refused(released)` | consume | K1 sends |
+| H8 | §4 | `call`, accepted | calling, resolver | as H6 | all above pass | `work += Job` | consume | `SERVE` serves it |
 | H9 | §4.1 | `release`, not `is_release` | any | — | form | `strays += 1` | consume | — |
-| H10 | §4.1 | `release {below}` | calling | — | a `Job` of this end with key `< below` is in `work` | none | **defer**, taken once `serve` has served those jobs (the same or next activation) | — |
+| H10 | §4.1 | `release {below}` | calling | — | a `Job` of this end with key `< below` is in `work` | none | **defer**, taken once `SERVE` has served those jobs (the same or next activation) | — |
 | H11 | §4.1 | `release {below}` | calling | — | — | `low[via] = max(below, low[via])`; `drop_released` | consume | — |
 | H12 | README §1 | `reply` matching `calls[key]` (end, request) | callee end | — | correlation | pop `calls[key]`; `links.owed +=`; subclass `answered` | consume | subclass state function |
 | H13 | README §8a | `reply` uncorrelated or late | any | — | correlation fails | `strays += 1` unless both ends are its own | consume; never an error reply | — |
@@ -422,73 +426,130 @@ it (§II.5 step 1). No handler sends, transfers, closes or calls a backend.
 A subclass that accepts a notice (Auth: `Stop`) adds its own row for it, with its endpoint, authority and condition;
 H14 covers only what no row names.
 
-## II.5 State function `serve` (`tool.py:156-173`)
+## II.5 State functions
 
-1. **Meaning.** Send what handlers decided; close intents left by an earlier activation; serve `work` oldest first;
-   adopt the operator's decisions; clean up.
-2. **Precondition.** A committed state. Every `INTENT` entry was made by an earlier activation (this one has made none).
-3. **Guards in priority order.** Owed answers; then `INTENT` entries; then `work`; then the operator's decisions; then
-   clean-up. Per call in `work`: `repeated` → class → (`nonrepeatable`, not local: `unfit` → the 64 bound →
-   `reachable` → `activation_live` → `commits_left(2)`) → the ledger usable.
+[now] one state function, `serve` (`tool.py:156-173`), with no control field: it sends owed answers, recovers intents
+left by a lost activation, serves `work`, adopts the operator's ledger decisions and tidies, all in one activation.
+[new] (README §8a, "one responsibility per state function") the shared Tool has a **control field `step`** and three
+control states, one per responsibility; each executor built on `ToolService` adds the states of its own other
+responsibilities (lifecycle, sweeps, retries, ending) and names them in its own Part II. Serving calls stays one state:
+it is the service's one responsibility, and its per-call steps are written out below.
+
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | serve each call in `work`, oldest first, once | calls (H8), answers owed | the call's reply; a resolver end with its `ok` | `RECOVER` when an `INTENT` is found at its start; `ADOPT` when it would rest and an adoption is due; an executor's own state by that executor's guards; else stays |
+| `RECOVER` | close the intents a lost activation left | — | `uncertain {call_id}` per intent | `SERVE` |
+| `ADOPT` | take the operator's ledger resolutions for `UNCERTAIN` entries nobody can settle through the protocol any more | the ledger (outside the view; checked at `adopt_next`) | nothing | `SERVE` |
+
+**Shared bookkeeping K** (a helper run at the top of every state function, `SERVE`, `RECOVER`, `ADOPT` and each
+executor's own; it starts no request and no outside effect, and decides nothing new):
+K1 `send_answers`: reply to each queued `Answer` (decided by a handler); **commit** between batches if large
+(`keyed.py:248-261`). K2 `keep_what_came`: **commit** what was read if it might not fit with the first answer
+(`record.py:83-88`). K3 `drop_released` (told `DONE` entries below `low`). K4 `end_resolvers`: give back each resolver
+end whose `calls` are all settled and with nothing unread (`tool.py:287-293`). K5 `release_keys` (subclass calls
+only). K6 `close_returned`: close each channel given back with nothing unread that `needs` does not name, and drop
+its `low`, `links` and released records (`keyed.py:266-283`). K's sends are committed in the state function's next
+commit, or its final one.
+
+### II.5.1 `SERVE`
+
+1. **Meaning.** Serve each call read, oldest first, each exactly once by its class.
+2. **Precondition.** A committed state; `step = SERVE`.
+3. **Guards in priority order.** (a) an `INTENT` entry in `record` at activation start (no activation of `SERVE` leaves
+   one committed, so it was left by a lost Worker) → enter `RECOVER`, nothing served. (b) K. (c) `work` not empty →
+   serve, per call: `repeated` → class → (`nonrepeatable`, not local: `unfit` → the 64 bound → `reachable` →
+   `activation_live` → `commits_left(2)`) → the ledger usable. (d) the executor's own guards (its Part II), in its
+   stated order. (e) it would rest, an `UNCERTAIN` entry's calling end is gone (an *orphan*), and `adopt_next ≤ now` →
+   enter `ADOPT`.
 4. **State read and changed.** `answers`, `work`, `record`, `low`, `resolvers`, `ledger_id`, `ledger_seq`, `links`; the
    subclass's own fields through `prepare` and `local`.
-5. **Channel operations.** `reply`; a duplicate of the calling end for a resolver, transferred with its `ok`; a resolver
-   end given back over itself; `release` (subclass calls only); `close` of a channel given back.
-6. **Backend operations.** `invoke` through the hooks (§II.6); the ledger: `reserve`, `run`, `told`, `unsettled`, `row`,
-   and `effects.serve` for the settlement operations (which may call the `reconcile` and `gone` hooks).
-7. **Execution order and commits.**
-   1. `send_answers`: reply to every `Answer`; **commit** between batches if large (`keyed.py:248-261`).
-   2. `keep_what_came`: **commit** what was read, if it might not fit with the first answer (`record.py:83-88`).
-   3. For each `INTENT` entry: `recover` (`tool.py:360-367`): a local operation is done now; otherwise the ledger row
-      is marked unsettled, or made `never_started` if none (`effects.py:436-450`); `settle` replies `uncertain
-      {call_id}`. **Commit** per entry.
-   4. While `work`: `next_call` (oldest; a `READS` call passes older ones only while the ledger is unusable,
-      `tool.py:175-183`); remove it; `serve_call`; **commit** per call. Inside `serve_call`:
-      - `repeated` → reply the recorded answer, or `conflict` (`record.py:102-108`). Ends here.
-      - **`read`, `idempotent`, `deduplicated`** (`tool.py:191-197`): append `Kept`; `act_local` or `invoke_again`
-        (`reachable`; reserve in the ledger except for `read`/`READS`; run; up to `FAILURES` attempts). If the outcome is
-        `uncertain` or the ledger says "never again": **commit** the intent first, then `settle` (`uncertain`). Else
-        `settle` the answer (the per-call commit above holds the result and the reply together).
-      - **`nonrepeatable`** (`tool.py:199-216`): guards; reserve the ledger identity (`ledger_call`, `unfenced`); append
-        `Kept` (`INTENT`, `call_id`, `given = prepare`); **commit** the intent; `invoke_once` (`reserve`,
-        `activation_live`, run once); `settle`; the per-call commit holds the result and the reply.
-      - **Settlement operations** (`act_local`, `tool.py:224-240`; `effects.serve`, `effects.py:682-700`): local,
-        never reserved in the ledger; the ledger must be usable, else `NotHere` and nothing committed.
-        - `check_effect`, `unsettled`: read the ledger row (and, for `check_effect`, the `reconcile` and `gone` hooks);
-          no ledger write; `settle` the answer in the per-call commit.
-        - `record_resolution`: [new] the `check_effect` test of the same disposition (refused `disallowed: <why>` if
-          it fails, nothing written); then the ledger write `resolve(call_id, resolution)`, one durable ledger
-          transaction that keeps the first resolution recorded (`effects.py:481-492`); then, in state, the call's
-          `UNCERTAIN` entry becomes `DONE` with the resolved answer (`resolved`) and its `call_id` leaves every
-          resolver's `calls`; `settle` `ok {recorded}` or `already_resolved` from what the ledger kept. The ledger
-          write comes **before** the per-call commit, which holds the state change and the reply together.
-        - `reconcile` [new]: if the ledger row already has a resolution, the answer is its disposition, and nothing
-          is asked of the backend. Otherwise the `reconcile` hook, once. On `happened` or `not_happened`: the ledger
-          write `resolve` with the `Resolution` `{resolution_id: "reconcile:" + call_id, call_id, disposition, by: <this
-          Tool>, at: now, basis: "reconciled", retry: "new_call_allowed"` for `not_happened`, else `"none"}`; the disposition answered is the one the
-          ledger kept; the state change as for `record_resolution`. On `unknown`: nothing written; `ok {disposition:
-          "unknown"}`. The ledger write, if any, comes **before** the per-call commit, which holds the state change
-          and the reply.
-   5. `told_by_the_operator`: each `UNCERTAIN` entry whose end is gone takes the ledger's resolution (`tool.py:246-255`).
-   6. `drop_released`; `end_resolvers` (`tool.py:287-293`); `release_keys`; `close_returned` (`keyed.py:218-290`). The
-      rest is committed when the function returns.
-8. **Next control state.** Always `serve`.
-9. **Rest or release.** Returning with nothing changed is Rest (no `work`, no `answers`, no `INTENT`, nothing to give
-   back). `NotHere` (an unreachable backend or an unusable ledger) and `Transient` end the activation with nothing
-   committed past the last commit; the Worker retries later or another Worker serves (README §3).
+5. **Channel operations.** K's; per call its `reply`; for `resolver`, a duplicate of the calling end transferred with
+   its `ok`.
+6. **Backend operations.** `invoke` through the hooks (§II.6); the ledger: `reserve`, `run`, `told`, `row`, and
+   `effects.serve` for the settlement operations (which may call the `reconcile` and `gone` hooks).
+7. **Execution order and commits.** K; then while `work`: `next_call` (oldest; a `READS` call passes older ones only
+   while the ledger is unusable, `tool.py:175-183`); remove it; serve it; **commit** per call. Per call:
+   - `repeated` → reply the recorded answer, or `conflict` (`record.py:102-108`). Ends.
+   - **`read`, `idempotent`, `deduplicated`** (`tool.py:191-197`): append `Kept`; `act_local` or `invoke_again`
+     (`reachable`; reserve in the ledger except for `read`/`READS`; run; up to `FAILURES` attempts). If the outcome is
+     `uncertain` or the ledger says "never again": **commit** the intent first, then `settle` (`uncertain`). Else
+     `settle` the answer (the per-call commit holds the result and the reply together).
+   - **`nonrepeatable`** (`tool.py:199-216`): guards; reserve the ledger identity (`ledger_call`, `unfenced`); append
+     `Kept` (`INTENT`, `call_id`, `given = prepare`); **commit** the intent; `invoke_once` (`reserve`,
+     `activation_live`, run once); `settle`; the per-call commit holds the result and the reply. Formal SEL4's order is
+     kept within the call: the result of a `nonrepeatable` call is committed only over its intent committed before
+     (T2), and `uncertain` is answered only for such an intent (T3).
+   - **Settlement operations** (`act_local`, `tool.py:224-240`; `effects.serve`, `effects.py:682-700`): calls like any
+     other, served in their key order on their end; local, never reserved in the ledger; the ledger must be usable,
+     else `NotHere` and nothing committed.
+     - `check_effect`, `unsettled`: read the ledger row (and, for `check_effect`, the `reconcile` and `gone` hooks);
+       no ledger write; `settle` the answer in the per-call commit.
+     - `record_resolution`: [new] the `check_effect` test of the same disposition (refused `disallowed: <why>` if
+       it fails, nothing written); then the ledger write `resolve(call_id, resolution)`, one durable ledger
+       transaction that keeps the first resolution recorded (`effects.py:481-492`); then, in state, the call's
+       `UNCERTAIN` entry becomes `DONE` with the resolved answer (`resolved`) and its `call_id` leaves every
+       resolver's `calls`; `settle` `ok {recorded}` or `already_resolved` from what the ledger kept. The ledger
+       write comes **before** the per-call commit, which holds the state change and the reply together.
+     - `reconcile` [new]: if the ledger row already has a resolution, the answer is its disposition, and nothing
+       is asked of the backend. Otherwise the `reconcile` hook, once. On `happened` or `not_happened`: the ledger
+       write `resolve` with the `Resolution` `{resolution_id: "reconcile:" + call_id, call_id, disposition, by: <this
+       Tool>, at: now, basis: "reconciled", retry: "new_call_allowed"` for `not_happened`, else `"none"}`; the
+       disposition answered is the one the ledger kept; the state change as for `record_resolution`. On `unknown`:
+       nothing written; `ok {disposition: "unknown"}`. The ledger write, if any, comes **before** the per-call
+       commit, which holds the state change and the reply.
+   Then (d), then (e). The rest is committed when the function returns.
+8. **Next control state.** `RECOVER` (a); an executor's own state (d); `ADOPT` (e); else `SERVE`.
+9. **Rest or release.** Returning with nothing changed is Rest (no `work`, no `answers`, nothing K does, no guard of
+   (d)); with an orphan whose `adopt_next` is later, the activation ends with `RetryLater(adopt_next − now)` (the one
+   time read of `SERVE`, read once per activation). `NotHere` (an unreachable backend or an unusable ledger) and
+   `Transient` end the activation with nothing committed past the last commit; the Worker retries later or another
+   Worker serves (README §3).
 10. **Recovery, Worker lost:**
 
 | Lost after | State found | Next activation | Outside |
 |---|---|---|---|
 | a handler's read, before any commit | message unread again | read again | nothing |
-| commit 7.1/7.2 | answers sent or `work` kept | continues | nothing |
-| the intent commit (7.4, `nonrepeatable`), before the reservation | `INTENT` | 7.3: row `never_started`, answer `uncertain`; `check_effect(not_happened)` allowed by `never_started` | nothing sent |
-| the reservation, during or after the call | `INTENT` | 7.3: row unsettled, answer `uncertain`; never invoked again (`effects.py:540-549`) | may have happened |
+| K1/K2's commit | answers sent or `work` kept | continues | nothing |
+| the intent commit (`nonrepeatable`), before the reservation | `INTENT` | `RECOVER`: row `never_started`, answer `uncertain`; `check_effect(not_happened)` allowed by `never_started` | nothing sent |
+| the reservation, during or after the call | `INTENT` | `RECOVER`: row unsettled, answer `uncertain`; never invoked again (`effects.py:540-549`) | may have happened |
 | the per-call result commit | `DONE`, reply sent | nothing to do | as answered |
 | before the result commit, `read`/`idempotent`/`deduplicated` | call in `work` (or unread) | made again; for `deduplicated` only within `dedup_ttl_ms`, then intent committed and `uncertain` (`tool.py:343-344`, `effects.py:546-548`) | harmless by class |
-| `record_resolution`'s ledger write, before its commit | ledger resolved; the entry still `UNCERTAIN`; the call in `work` or unread | served again: `resolve` returns the resolution already kept, so the same `resolution_id` is `ok {recorded}` and the state change and reply are committed then. If the calling end was given back meanwhile, `told_by_the_operator` (7.5) adopts the ledger's resolution | nothing |
+| `record_resolution`'s ledger write, before its commit | ledger resolved; the entry still `UNCERTAIN`; the call in `work` or unread | served again: `resolve` returns the resolution already kept, so the same `resolution_id` is `ok {recorded}` and the state change and reply are committed then. If the calling end was given back meanwhile, `ADOPT` takes the ledger's resolution | nothing |
 | `reconcile`'s hook, before its ledger write | the entry `UNCERTAIN`; the call in `work` or unread | served again: the hook is asked again and, by its contract (§II.6), gives the same definite answer and does nothing more | only what the hook does, once per `call_id` |
 | `reconcile`'s ledger write, before its commit | ledger resolved; the entry `UNCERTAIN` | served again: answered from the ledger's resolution, the hook not asked; state change and reply committed | nothing |
+
+### II.5.2 `RECOVER`
+
+1. **Meaning.** Close every intent a lost activation left, so that each such call is answered `uncertain` once.
+2. **Precondition.** `step = RECOVER`, entered by `SERVE` (a); every `INTENT` entry was made by an earlier activation.
+3. **Guards.** K; then each `INTENT` entry, oldest first; none left → enter `SERVE`.
+4. **State.** `record` (`INTENT` → `UNCERTAIN`, or `DONE` for a local operation), the ledger row.
+5. **Channels.** K's; `reply uncertain {call_id}` per entry (or the local operation's answer).
+6. **Backend.** The ledger: `unsettled`, or `never_started` if no reservation was made (`effects.py:436-450`). A
+   `LOCAL` operation is done now instead (`tool.py:360-367`): it has no outside effect.
+7. **Commits.** One per entry: the entry's new status and its reply (`recover`, `tool.py:360-367`). The last commit
+   holds `ctx.enter(SERVE)`.
+8. **Next.** `SERVE`.
+9. **Rest.** Never: it acts or enters `SERVE`. An unusable ledger ends the activation with `NotHere`, nothing
+   committed past the last commit.
+10. **Recovery.** Lost before an entry's commit: the entry is still `INTENT`; marking the ledger row again is
+    idempotent; the reply is sent once, with the commit. Lost after: the entry is `UNCERTAIN`, its reply out.
+
+### II.5.3 `ADOPT`
+
+1. **Meaning.** Take the operator's resolution, recorded in the ledger, for each orphan (an `UNCERTAIN` entry whose
+   calling end and every resolver of it are gone): nobody can settle it through the protocol any more (§3).
+2. **Precondition.** `step = ADOPT`, entered by `SERVE` (e).
+3. **Guards.** K; then each orphan, oldest first.
+4. **State.** `record` (`UNCERTAIN` → `DONE` with the resolved answer), `adopt_next`.
+5. **Channels.** K's only: nobody is there to be told.
+6. **Backend.** The ledger: `row` per orphan (`told_by_the_operator`, `tool.py:246-255`); no write.
+7. **Commits.** One: every adopted entry, `adopt_next = now + adopt_wait_ms` (the policy default 60 000, a committed
+   setting, README §8a), and `ctx.enter(SERVE)`.
+8. **Next.** `SERVE`.
+9. **Rest.** Never. An unusable ledger: `NotHere`, nothing committed; another activation tries again.
+10. **Recovery.** Lost before its commit: nothing changed; the ledger is read again. After: the adopted entries are
+    `DONE`; K closes their channels.
 
 **The window that remains [now, documented]:** between the Engine revoking the activation's right and the first byte
 of the call, `activation_live` narrows but does not close the window (`tool.py:317-319`). Only the other system could
@@ -505,7 +566,7 @@ What a subclass gives (`tool.py:76-143`):
 | `reachable(s, job)` | raises `NotHere` if this Worker cannot reach the backend: nothing recorded, another Worker serves |
 | `unfit(s, job)` | a refusal decided before any intent |
 | `prepare(s, job)` | what goes into the intent's commit besides the request |
-| `local(ctx, job)` | a `LOCAL` operation: state changes only, in `serve` |
+| `local(ctx, job)` | a `LOCAL` operation: state changes only, in `SERVE` (or `RECOVER`) |
 | `target`, `identified`, `shown` | the call identity's target (never a secret), the request as identified (credential references left out), what the ledger shows |
 | `client_wait_ms`, `effect_deadline_ms`, `dedup_ttl_ms`, `retain_results` | declared limits; `None` means no guarantee |
 | `reconcile(s, call_id, row)` | `happened` / `not_happened` / `unknown`, if the backend can tell. Called by `reconcile` and by `check_effect` (`effects.py:710-713`), possibly again after a lost Worker, so it must be repeatable per `call_id`: asked again it gives the same definite answer, and any backend write it makes (a fence, ending a grant nobody holds) is done under `call_id` and leaves the same state when repeated |
@@ -553,8 +614,9 @@ refusal of late requests makes `deadline` real.
    basis: statement}`; caller commits its decision; `record_resolution(c5, {resolution_id: r, …})` → `ok {recorded: r}`;
    `call(5)` again → `ok {resolved: happened}`.
 4. **Stopped:** the caller gives its end back with `c5` unsettled. The end stays open at the Tool; the operator resolves
-   `c5` in the ledger; `told_by_the_operator` makes the entry `DONE`; the channel closes.
-5. **Recovered:** Worker lost after the reservation of `c6`. Next activation: `recover` → `reply(6, uncertain{c6})`.
+   `c5` in the ledger; at `adopt_next` `SERVE` enters `ADOPT`, which makes the entry `DONE`; K closes the channel.
+5. **Recovered:** Worker lost after the reservation of `c6`. Next activation: `SERVE` finds the `INTENT` → `RECOVER`
+   → `reply(6, uncertain{c6})` → `SERVE`.
    The caller asks `resolver {calls: [c6], rights: [check, settle]}` → `ok {ep}`, and passes `ep` up in its own `ok`.
    The holder settles `c6`; the Tool gives the resolver end back; the holder closes it.
 6. **A notice nobody handles [now]:** a caller sends `withdraw {key: 7}` on its calling end. H14 defers it for ever; the
@@ -596,6 +658,7 @@ refusal of late requests makes `deadline` real.
 | 13 | two closings | `superseded {by}` under §6's conditions |
 | 14 | a recovered call of an operation with no outside effect can be closed only `happened` by statement | basis `no_effect` for `effect_free` operations |
 | 15 | `Service.on_other` defers every well-formed message it has no handler for, with no condition (`keyed.py:187-191`) | H14: consumed and counted, no reply; an executor that accepts a notice gives it its own row |
+| 16 | one state function `serve` recovers, serves, adopts and tidies in one activation (`tool.py:156-173`); the operator's resolutions are looked up on every activation | control field `step`: `SERVE`, `RECOVER`, `ADOPT` (§II.5), each one responsibility; the shared bookkeeping K starts nothing; adoption at `adopt_next` (README §8a, 26 December) |
 
 **Gaps found in the code.**
 - **`keyed.py`'s fallback defers known but unhandled messages with no condition** (`keyed.py:187-191`). A `withdraw`,
@@ -619,8 +682,11 @@ refusal of late requests makes `deadline` real.
 - one test per handler row H1–H15, including: a deferred call taken once room is made (H5); a release deferred until
   the lower key is served (H10); an uncorrelated reply read with no reply sent (H13); a `withdraw` and a `Stop` read and
   counted, after which a given-back channel closes and a settled resolver goes back (H14);
-- `serve`: each step's guard; a Worker lost after every commit of 7.1–7.6, for each class; never invoked twice for
-  `nonrepeatable`; every outcome the same or `uncertain`; a Worker lost between the ledger write of `record_resolution`
+- `SERVE`, `RECOVER`, `ADOPT`: each guard; a Worker lost after every commit of each (K's, each per-call commit, each
+  recovered entry, the adoption), for each class; never invoked twice for `nonrepeatable`; every outcome the same or
+  `uncertain`; an `INTENT` found at `SERVE`'s start enters `RECOVER` before any call is served; an orphan is adopted
+  only after the operator's ledger write, never sooner than `adopt_next`, and `SERVE` rests with `RetryLater` until
+  then; K never sends a `call` (a check over every commit of the suite); a Worker lost between the ledger write of `record_resolution`
   or `reconcile` and its commit, and between `reconcile`'s hook and its ledger write: one resolution, the same answer;
 - the ledger unusable: no intent, no answer, `READS` still served.
 
