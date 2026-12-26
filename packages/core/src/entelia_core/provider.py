@@ -77,8 +77,12 @@ SCHEMAS: dict[str, tuple[dict, dict]] = {                       # each request's
 }
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
+class Phase(enum.Enum):                     # the control state (provider.md II.5): one responsibility each
+    SERVE = "serve"                         # make each allowed child
+    DETACH = "detach"                       # Stop to each Provider below the admin detached, with its answer
+    PASS_ON = "pass_on"                     # send each Provider below the change or retry it lacks, all together
+    ANSWER = "answer"                       # answer the changes the tree below has settled
+    ENDING = "ending"                       # give every end back
     ENDED = "ended"
 
 
@@ -105,8 +109,8 @@ class Below(State):                         # a provider made here, and still he
 
 class ProviderState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "provs", "passing", "record", "changes", "below", "next_id")
-    format: int = 4
-    phase: Phase = Phase.OPEN
+    format: int = 5
+    phase: Phase = Phase.SERVE
     stopping: bool = False
     grants: dict[str, Endpoint] = {}
     policies: dict = {}                     # type -> {"init": template, "overrides": {field: schema}, "all"?: schema}
@@ -199,7 +203,10 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
     def check(self, before, after):
         lowest = min((b.version for b in after.below.values() if b.detaching is None), default=after.policy_version)
         return super().check(before, after) and len(after.passing) <= PASSING and len(after.changes) <= AHEAD \
-            and [c.version for c in after.changes] == list(range(lowest + 1, after.policy_version + 1))
+            and [c.version for c in after.changes] == list(range(lowest + 1, after.policy_version + 1)) \
+            and (before is None or after.calls.keys() <= before.calls.keys() or before.phase is Phase.PASS_ON) \
+            and (before is None or after.phase not in (Phase.ENDING, Phase.ENDED) or after.stopping)
+        # a call below is started only by PASS_ON; ENDING and ENDED only once stopping
 
     # ---- what arrives -------------------------------------------------------------------------
     def asked(self, ctx: HandlerContext[ProviderState], job):
@@ -354,10 +361,39 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         s.stopping = True
 
     # ---- what it does -------------------------------------------------------------------------
-    @state(Phase.OPEN)
-    def serve(self, ctx: TransitionContext[ProviderState]):
+    def upkeep(self, ctx: TransitionContext[ProviderState]):
+        """Bookkeeping K, at the top of every state function; it starts no request: the parent or admin end given
+        back is a ``Stop`` (P4; its channel then closes), a Provider below whose end is gone with no call out is
+        forgotten, then owed answers, releases and returned channels."""
         s = ctx.state
+        for field in ("parent", "admin"):
+            e = getattr(s, field)
+            if e is not None and ctx.owns(e) and ctx.owns(e.dual):
+                s.stopping = True
+                setattr(s, field, None)
+        asked = {c.to for c in s.calls.values()}
+        s.below = {e: b for e, b in s.below.items() if self.there(ctx, e) or e in asked}
+        trim(s)
         self.send_answers(ctx)
+        self.release_keys(ctx)
+        self.close_returned(ctx)
+
+    def due(self, s, e: Endpoint, b: Below) -> bool:
+        """Whether PASS_ON has something to send ``b``: a retry, or the next change it lacks (not while it refuses)."""
+        return b.detaching is None and all(c.to != e for c in s.calls.values()) \
+            and (bool(b.retry_due) or b.version < s.policy_version and b.refused is None)
+
+    def tree_settled(self, s) -> bool:
+        """Every Provider below has answered what it was sent and has nothing due, or is detaching (D3)."""
+        asked = {c.to for c in s.calls.values()}
+        return all(b.detaching is not None or e not in asked and not self.due(s, e, b) for e, b in s.below.items())
+
+    @state(Phase.SERVE)
+    def serve(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: ``prov`` (its handler). Sends: each allowed child, its ends and ``ok {ep: g}``, one a commit.
+        Next, the first that has work: DETACH, PASS_ON, ANSWER, ENDING; else SERVE (rests)."""
+        s = ctx.state
+        self.upkeep(ctx)
         while s.provs:                      # one child a commit
             job = s.provs.pop(0)
             if ctx.owns(job.via):
@@ -365,20 +401,75 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
                 s.record.append(Answer(job, out))
                 self.reply(ctx, job, out)
             ctx.commit()
-        for field in ("parent", "admin"):   # given back: its holder ends the relation (P4); its channel then closes
-            e = getattr(s, field)
-            if e is not None and ctx.owns(e) and ctx.owns(e.dual):
-                s.stopping = True
-                setattr(s, field, None)
-        self.pass_on(ctx)
-        self.release_keys(ctx)
-        self.close_returned(ctx)
+        if any(b.detaching == "due" for b in s.below.values()):
+            return ctx.enter(Phase.DETACH)
+        if any(self.there(ctx, e) and self.due(s, e, b) for e, b in s.below.items()):
+            return ctx.enter(Phase.PASS_ON)
+        if s.passing and self.tree_settled(s):
+            return ctx.enter(Phase.ANSWER)
         if s.stopping and not s.passing and self.quiet(ctx):
-            self.give_back(ctx)
-            ctx.enter(Phase.ENDED)
+            return ctx.enter(Phase.ENDING)
+
+    @state(Phase.DETACH)
+    def detach_below(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: ``detach`` (its handler marks the Provider below ``due``). Sends: ``Stop`` to each, with the
+        ``detach`` answer, in one commit. Next: SERVE."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for e, b in s.below.items():
+            if b.detaching == "due":
+                if self.there(ctx, e):
+                    ctx.send(e, P.Stop())
+                b.detaching = "sent"
+                assert b.detach_job is not None  # set with "due"
+                self.reply(ctx, b.detach_job, P.ok({"detached": b.id}))
+                b.detach_job = None
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.PASS_ON)
+    def pass_on(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: an applied change, a ``retry``, an answer from below. Sends: to each Provider below with
+        something due, its ``retry`` or the next change it lacks, all together in one commit. Next: SERVE."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for e, b in s.below.items():
+            if not self.there(ctx, e) or not self.due(s, e, b):
+                continue
+            if b.retry_due:
+                self.call(ctx, e, {"op": "retry", "version": b.retry_due}, "retry")
+                b.retry_due = 0
+            else:
+                c = next(c for c in s.changes if c.version == b.version + 1)
+                self.call(ctx, e, {"op": c.op, "types": c.types, "version": c.version}, "policy")
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.ANSWER)
+    def answer(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: every Provider below settled (answers from below, ``detach``). Sends: each waiting change's
+        answer, with ``complete`` and ``not_applied`` from the tree as it stands; ``changes`` trimmed. Next: SERVE."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if self.tree_settled(s):
+            for p in s.passing:
+                self.reply(ctx, p.job, P.ok({"version": s.policy_version, "withdrawn": s.withdrawn, **self.outcome(s, p.version)}))
+            s.passing = []
+            trim(s)
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.ENDING)
+    def ending(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: stopping, no change passing, nothing outstanding. Sends: every end, over itself. Next: ENDED;
+        SERVE if something came in meanwhile."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.provs or s.passing or not self.quiet(ctx):
+            return ctx.enter(Phase.SERVE)
+        self.give_back(ctx)
+        ctx.enter(Phase.ENDED)
 
     @state(Phase.ENDED)
     def ended(self, ctx: TransitionContext[ProviderState]):
+        """Waits for: no end in view. Then terminates."""
         if not ctx.view.endpoints:
             ctx.terminate()
 
@@ -424,37 +515,6 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         ctx.transfer(toward, via=job.via)
         s.made += 1
         return P.ok({"ep": P.ref(toward)})
-
-    def pass_on(self, ctx: TransitionContext[ProviderState]):
-        """Providers below (provider.md II.5 ``pass_on``): the gone forgotten, detaches sent, what is due sent, each
-        change answered once every provider below is settled, and ``changes`` trimmed."""
-        s = ctx.state
-        asked = {c.to for c in s.calls.values()}
-        s.below = {e: b for e, b in s.below.items() if self.there(ctx, e) or e in asked}     # 1. gone: cut off
-        trim(s)
-        for e, b in s.below.items():                                                        # 2. detach
-            if b.detaching == "due":
-                if self.there(ctx, e):
-                    ctx.send(e, P.Stop())
-                b.detaching = "sent"
-                assert b.detach_job is not None  # set with "due"
-                self.reply(ctx, b.detach_job, P.ok({"detached": b.id}))
-                b.detach_job = None
-        for e, b in s.below.items():                                                        # 3. what is due
-            if b.detaching is not None or e in asked or not self.there(ctx, e):
-                continue
-            if b.retry_due:
-                self.call(ctx, e, {"op": "retry", "version": b.retry_due}, "retry")
-                b.retry_due = 0
-            elif b.version < s.policy_version and b.refused is None:
-                c = next(c for c in s.changes if c.version == b.version + 1)
-                self.call(ctx, e, {"op": c.op, "types": c.types, "version": c.version}, "policy")
-        asked = {c.to for c in s.calls.values()}
-        if all(b.detaching is not None or e not in asked and not b.retry_due for e, b in s.below.items()):
-            for p in list(s.passing):                                                       # 4. answers
-                s.passing.remove(p)
-                self.reply(ctx, p.job, P.ok({"version": s.policy_version, "withdrawn": s.withdrawn, **self.outcome(s, p.version)}))
-        trim(s)                                                                             # 5. trim
 
     @staticmethod
     def outcome(s, version: int) -> dict:

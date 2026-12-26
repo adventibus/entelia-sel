@@ -110,8 +110,12 @@ def filled(init: Any, grants: dict[str, Any], me: Any) -> Any:
     return [filled(v, grants, me) for v in init] if isinstance(init, list) else init
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
+class Phase(enum.Enum):                     # the control state (registry.md II.5): one responsibility each
+    SERVE = "serve"                         # serve requests and forwarded answers, then ``members`` reads
+    OFFER = "offer"                         # start each member's move out (``migrateOut``)
+    CONSENT = "consent"                     # accept each member offered here
+    MOVE = "move"                           # move each agreed member out
+    ENDING = "ending"                       # give every end back
     ENDED = "ended"
 
 
@@ -136,8 +140,8 @@ class Consent(State):                       # a member on its way in
 
 
 class RegistryState(ServiceState):
-    format: int = 4
-    phase: Phase = Phase.OPEN
+    format: int = 5
+    phase: Phase = Phase.SERVE
     stopping: bool = False
     environment: Endpoint | None = None     # the registry above this one, given at creation (E1, E2)
     table: dict[str, Entry] = {}
@@ -148,7 +152,7 @@ class RegistryState(ServiceState):
     members: set[Endpoint] = set()
     retired: set[Endpoint] = set()          # of unregistered names: still owned
     migration: set[Endpoint] = set()        # ends members may move through
-    now: list[Job] = []                     # read in this commit: empty in every committed state
+    now: list[Job] = []                     # read in this commit and served in it by SERVE: empty in every committed state
     upstream: list[Answer] = []             # the same, for answers from above
     later: list[Job] = []                   # read, answered on the committed record
     forwards: dict[int, Job] = {}           # our key upstream -> the request it is for
@@ -183,7 +187,11 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
 
     def check(self, before, after):
         return super().check(before, after) and after.forwards.keys() == after.calls.keys() \
-            and after.approved == sorted(set(after.approved)) and (before is None or before.approved_at <= after.approved_at)
+            and after.approved == sorted(set(after.approved)) and (before is None or before.approved_at <= after.approved_at) \
+            and (before is None or after.calls.keys() <= before.calls.keys() or before.phase is Phase.SERVE) \
+            and (before is None or all(o.mu in [b.mu for b in before.offers] for o in after.offers) or before.phase is Phase.OFFER) \
+            and (before is None or after.phase not in (Phase.ENDING, Phase.ENDED) or after.stopping)
+        # a forward is started only by SERVE, an offer only by OFFER; ENDING and ENDED only once stopping
 
     def asked(self, ctx: HandlerContext[RegistryState], job):
         s, op = ctx.state, job.req["op"]
@@ -191,11 +199,17 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
             return self.answer_later(ctx, job, P.refused("not_permitted"))
         if not Q.well_formed(job.req, *SCHEMAS[op]):
             return self.answer_later(ctx, job, P.refused("bad_request"))
+        if op in ON_RECORD:
+            return s.later.append(job)
+        if ctx.control is not Phase.SERVE:
+            return ctx.defer()              # until SERVE: what is read is served in the commit that reads it (SEL5.2)
         if op in CHANGES and any(j.req["op"] in CHANGES for j in s.now):
             return ctx.defer()              # one change in a commit; unread, so it is not late
-        (s.later if op in ON_RECORD else s.now).append(job)
+        s.now.append(job)
 
     def answered(self, ctx: HandlerContext[RegistryState], key, call, out):
+        if ctx.control is not Phase.SERVE:
+            return ctx.defer()              # until SERVE, which passes it on in the commit that reads it (SEL5.2)
         ctx.state.upstream.append(Answer(ctx.state.forwards.pop(key), out))
 
     @handle(P.Release)
@@ -258,39 +272,100 @@ class Registry(Service[RegistryState], StandardExecutor[RegistryState]):
         s.strays += not match                   # R11
 
     # ---- what it does -------------------------------------------------------------------------
-    @state(Phase.OPEN)
-    def serve(self, ctx: TransitionContext[RegistryState]):
+    def upkeep(self, ctx: TransitionContext[RegistryState]):
+        """Bookkeeping K, in every state function; it starts no request: members whose end is gone dropped, owed
+        answers sent, each retired end no longer used given back to its service (R7), releases, returned channels."""
         s = ctx.state
-        # 1. what belongs to the commit that read it
-        for a in s.upstream:
+        s.members = {m for m in s.members if ctx.owns(m)}
+        self.send_answers(ctx)
+        for e in sorted(s.retired, key=Endpoint.sort_key):
+            if ctx.owns(e) and not self.depended(s, e):
+                s.retired.discard(e)
+                ctx.transfer(e, via=e)
+        self.release_keys(ctx)
+        self.close_returned(ctx)
+
+    @staticmethod
+    def unread(ctx: TransitionContext[RegistryState]) -> bool:
+        return any(ctx.view.unread(e) for e in ctx.view.endpoints)
+
+    def consent_due(self, ctx: TransitionContext[RegistryState]) -> list[Consent]:
+        return [k for k in ctx.state.consents if not k.sent and ctx.owns(k.to)]
+
+    @state(Phase.SERVE)
+    def serve(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: requests and forwarded answers (``now``, ``upstream``, filled only while SERVE runs), ``members``
+        reads (``later``). Sends: answers, looked-up ends, forwards upstream, children; C1 holds them with what was
+        read; then K and the ``members`` answers on the committed record. Next, the first that has work: OFFER,
+        CONSENT, MOVE, ENDING; else SERVE (rests)."""
+        s = ctx.state
+        for a in s.upstream:                # C1: what belongs to the commit that read it
             self.pass_on(ctx, a.job, a.out)
         for job in sorted(s.now, key=lambda j: ORDER.get(j.req["op"], 1)):
             self.perform(ctx, job)
         s.upstream, s.now = [], []
         s.members = {m for m in s.members if ctx.owns(m)}
         ctx.commit()
-        # 2. what is judged by the committed record
-        self.send_answers(ctx)
-        for job in s.later:
+        self.upkeep(ctx)                    # then what is judged by the committed record
+        for job in [j for j in s.later if j.req["op"] == "members"]:
+            s.later.remove(job)
             self.perform(ctx, job)
-        s.later = []
-        for k in [k for k in s.consents if not k.sent and ctx.owns(k.to)]:
+        if any(j.req["op"] == "migrateOut" for j in s.later):
+            return ctx.enter(Phase.OFFER)
+        if self.consent_due(ctx):
+            return ctx.enter(Phase.CONSENT)
+        if any(o.agreed for o in s.offers):
+            return ctx.enter(Phase.MOVE)
+        if s.stopping and not (s.members or s.forwards or s.offers or s.later) and self.quiet(ctx) and not self.unread(ctx):
+            return ctx.enter(Phase.ENDING)
+
+    @state(Phase.OFFER)
+    def offer(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: a ``migrateOut`` in ``later``. Sends: per job, ``offer {mu, ep}`` on a new channel to the other
+        Registry (or the refusal), one job a commit. Next: SERVE."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for job in [j for j in s.later if j.req["op"] == "migrateOut"]:
+            s.later.remove(job)
+            self.perform(ctx, job)
+            ctx.commit()
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.CONSENT)
+    def consent(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: an ``offer`` read (a ``Consent`` not sent). Sends: ``consent {mu, ep}`` for each, together, in
+        one commit. Next: SERVE."""
+        self.upkeep(ctx)
+        for k in self.consent_due(ctx):
             ctx.send(k.to, P.Consent(k.mu, P.ref(k.member)))
             k.sent = True
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.MOVE)
+    def move(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: a matching ``consent`` (an ``agreed`` offer). Sends: per member, ``migrated`` to its forwards,
+        its end with ``moved``, the ``migrateOut`` answer, one member a commit. Next: SERVE."""
+        s = ctx.state
+        self.upkeep(ctx)
         for o in [o for o in s.offers if o.agreed]:
             self.detach(ctx, o)
-        for e in sorted(s.retired, key=Endpoint.sort_key):     # R7: back to its service once nothing depends on it
-            if ctx.owns(e) and not self.depended(s, e):
-                s.retired.discard(e)
-                ctx.transfer(e, via=e)
-        self.release_keys(ctx)
-        self.close_returned(ctx)
-        if s.stopping and not (s.members or s.forwards or s.offers) and self.quiet(ctx):
-            self.give_back(ctx)
-            ctx.enter(Phase.ENDED)
+            ctx.commit()
+        ctx.enter(Phase.SERVE)
+
+    @state(Phase.ENDING)
+    def ending(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: stopping, no member, forward or offer, nothing outstanding. Sends: every end, over itself.
+        Next: ENDED; SERVE if something came in meanwhile."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.later or s.members or s.forwards or s.offers or not self.quiet(ctx) or self.unread(ctx):
+            return ctx.enter(Phase.SERVE)       # a request left unread here is read by SERVE
+        self.give_back(ctx)
+        ctx.enter(Phase.ENDED)
 
     @state(Phase.ENDED)
     def ended(self, ctx: TransitionContext[RegistryState]):
+        """Waits for: no end in view. Then terminates."""
         if not ctx.view.endpoints:
             ctx.terminate()
 
