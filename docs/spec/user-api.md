@@ -242,8 +242,9 @@ repeats it, and does not make the same call again, until a person says what beca
     (abandoned) or `unknown`; `effect` is `finished`, `failed`, `running`, `unknown` or `none`. It
     is a report: nothing is undone and nothing is repeated. An effect is the session's by the end its call came
     through: the operator's reconciliation (X5 step 5) finds who holds that end's other side in the present
-    history, and records the session if it is the session's `U` or a target `U` spawned for one of its conversations
-    (`provenance.session`). The ends are per session (each session derives its own end of a service, session.md
+    history, and records the session if it is the session's `U`, a target `U` spawned for one of its conversations, or a
+    subagent made through the session's agents provider for one of those, or for another such subagent, by the end
+    chain: the end its parent Agent keeps for it (agent.md §5.7, `helpers[id].end`) (`provenance.session`). The ends are per session (each session derives its own end of a service, session.md
     §4.4, and makes its own Sandboxes), so no end is held for two sessions; no Agent writes an attribution field
     into a tool call (agent.md I.6.3). A call whose end nobody of a session holds any more is listed to the
     operator only (`entelia-effects effects`).

@@ -216,18 +216,34 @@ def channel(snapshot: dict, end: dict) -> dict | None:
 
 
 def acting_for(snapshot: dict) -> dict[str, str]:
-    """The executors that act for a session, by executor: its User Session, and each target it spawned for a
-    conversation (the other side of the conversation's spawn channel)."""
-    out = {}
-    for name, e in snapshot["executors"].items():
-        s = state_of(e["data"])
+    """The executors that act for a session, by executor: its User Session, each target it spawned for a
+    conversation (the other side of the conversation's spawn channel), and each subagent made through the session's
+    agents provider, by the end chain: the other side of the end an acting Agent keeps for each of its helpers
+    (agent.md §5.7, ``helpers[id].end``, the provider's handover end), and so on down to helpers of helpers."""
+    out: dict[str, str] = {}
+    states = {name: state_of(e["data"]) for name, e in snapshot["executors"].items()}
+
+    def other_side(end: Any) -> str | None:
+        ch = channel(snapshot, end) if isinstance(end, dict) and isinstance(end.get("chan"), dict) else None
+        return ch["-" if end["sign"] == "+" else "+"]["owner"] if ch is not None else None
+
+    for name, s in states.items():
         if s is None or s[0] != "std.session" or not isinstance(s[1], dict) or not isinstance(s[1].get("session"), str):
             continue
         out[name] = s[1]["session"]
         for c in (s[1].get("conversations") or {}).values():
-            ch = channel(snapshot, c["end"]) if isinstance(c, dict) and isinstance(c.get("end"), dict) else None
-            if ch is not None:
-                out[ch["-" if c["end"]["sign"] == "+" else "+"]["owner"]] = s[1]["session"]
+            if isinstance(c, dict) and (t := other_side(c.get("end"))) is not None:
+                out[t] = s[1]["session"]
+    todo = list(out)
+    while todo:                                 # the helpers' chain: each Agent acting for a session, its helpers
+        name = todo.pop()
+        s = states.get(name)
+        helpers = s[1].get("helpers") if s is not None and isinstance(s[1], dict) else None
+        for h in helpers.values() if isinstance(helpers, dict) else ():
+            child = other_side(h.get("end")) if isinstance(h, dict) else None
+            if child is not None and child not in out:
+                out[child] = out[name]
+                todo.append(child)
     return out
 
 

@@ -434,6 +434,32 @@ def test_provenance_is_by_the_commits_never_by_a_missing_record(effect_ledger):
     assert [e["call_id"] for e in shown] == ids[1:]  # the normal one is not among those to look at
 
 
+def test_a_subagents_effect_is_its_sessions_by_the_helpers_end_chain():
+    """user-api.md ``effects_abandoned``: an effect is the session's by the end its call came through. The holder of
+    that end's other side acts for the session when it is the session's ``U``, a conversation's target, or a subagent
+    made through the session's agents provider for one of those, at any depth: the other side of the end its parent
+    Agent keeps for it (``helpers[id].end``). An Agent outside every session, and its helpers, act for none."""
+    def end(k: int, sign: str = "+") -> dict:
+        return {"chan": {"init": k}, "sign": sign}
+
+    def agent(helpers: dict) -> dict:
+        return {"data": typed("std.agent", {"helpers": {h: {"status": "WORKING", "end": end(k)} for h, k in helpers.items()}})}
+
+    snap = {"executors": {"u": {"data": typed("std.session", {"session": "s1", "conversations": {"c1": {"end": end(1)}}})},
+                          "target": agent({"h1": 2}), "child": agent({"h2": 3}), "grandchild": agent({}),
+                          "stranger": agent({"h3": 4}), "its_child": agent({}), "workspace": {"data": typed("test.tool", {})}},
+            "channels": {"init:1": {"+": {"owner": "u"}, "-": {"owner": "target"}},
+                         "init:2": {"+": {"owner": "target"}, "-": {"owner": "child"}},
+                         "init:3": {"+": {"owner": "child"}, "-": {"owner": "grandchild"}},
+                         "init:4": {"+": {"owner": "stranger"}, "-": {"owner": "its_child"}},
+                         **{f"init:{k}": {"+": {"owner": "workspace"}, "-": {"owner": o}}
+                            for k, o in ((10, "target"), (11, "child"), (12, "grandchild"), (13, "its_child"))}}}
+    acting = effects_admin.acting_for(snap)
+    assert acting == {"u": "s1", "target": "s1", "child": "s1", "grandchild": "s1"}
+    of = lambda k: effects_admin.session_of(snap, acting, {"identity": {"end": end(k)}})  # noqa: E731
+    assert [of(k) for k in (10, 11, 12, 13)] == ["s1", "s1", "s1", None]
+
+
 # ---- C-a: what allows ``not_happened`` ------------------------------------------------------------------------------
 
 
