@@ -321,8 +321,8 @@ this executor's own.
 | `members` | set Endpoint | ∅ | registered members | `on_member`, `on_leave`, `on_moved`, `MOVE`, K (drop unowned), `closed` | notice / leave, end gone | owned after each commit; [new] disjoint from `table` ends, `retired`, `migration` and `environment` | state bound |
 | `retired` | set Endpoint | ∅ | ends of unregistered names still held | `do_unregister`; [new] K gives back; `closed` | unregister / [new] given back once unused | owned; not in `table` | state bound |
 | `migration` | set Endpoint | creation (≤ 1) | ends `offer`/`moved` are accepted from | `do_create {mig}`, `closed` | — | owned | state bound |
-| `now` | list `Job` | [] | requests to serve this turn | `asked` | added in handlers, emptied by `SERVE` | [now] **empty in every committed state**; [new] empty in every commit of `SERVE` from C1 on; in a commit of another state it holds only what that activation's handlers read, and that state acts on nothing but enters `SERVE` (II.5, guard (0)), so no request or forwarded answer is ever passed over by a change, a move or the ending; at most one change | < 32 |
-| `upstream` | list `Answer` | [] | answers from above to pass on this turn | `answered` | emptied by `SERVE` | as `now` | < 32 |
+| `now` | list `Job` | [] | requests to serve this turn | `asked`, only while the control state is `SERVE` | added in handlers of a `SERVE` activation, emptied by its C1 | **empty in every committed state** (Formal SEL5.2: what a commit reads it serves in that commit); outside `SERVE` a request is left unread (deferred, condition: `SERVE`), so no request is ever passed over by a change, a move or the ending; at most one change | < 32 |
+| `upstream` | list `Answer` | [] | answers from above to pass on this turn | `answered`, only while the control state is `SERVE` | emptied by `SERVE`'s C1 | as `now`: outside `SERVE` a forwarded answer is left unread (deferred, condition: `SERVE`) | < 32 |
 | `later` | list `Job` | [] | `members`, `migrateOut` to serve on the committed record | `asked` | `members` jobs emptied by `SERVE` after C1; `migrateOut` jobs by `OFFER` | — | < 32 |
 | `forwards` | map int → `Job` | {} | our key upstream → the request it serves | `do_resolve`, `answered`, `MOVE` | forward / answer or migration | keys equal `calls` keys (`registry.py:145-146`) | < 32 |
 | `offers` | list `Offer` | [] | members on their way out | `OFFER`, `on_consent`, `MOVE` | migrateOut / moved out | ≤ 1 per member | < 32 |
@@ -353,10 +353,12 @@ handlers follow. All handlers run in every control state (none checks `ctx.contr
 | README §1 | `call`, no room / same `(via, key)` waiting / earlier key unread | any | — | any | `full`, waiting, `out_of_turn` | none | **defer** until an answer is sent or a key released (room); until the first is answered; until the earlier key is read | — |
 | §4.2 | `call resolve` with a bad `budget` | any | use | any | `budget` not int ≥ 0 | `answers += bad_request` | consume | K sends |
 | §3 | `call` of a change or record op | non-admin | — | any | `via ∉ admins` | `answers += not_permitted` [now `not_admin`] | consume | K sends |
-| §4.4–4.7, §4.6a | `call` of a change | admin | admin | any | another change already in `now` | none | **defer** until `now` holds no change (`SERVE`'s C1 empties it) | — |
-| §4.1–4.7, §4.6a | `call lookup / resolve / list` or a change | any / admin | as §3 | any | [new] request schema, else `answers += bad_request` | `now += job` | consume | `SERVE` performs (repeat checked there) |
+| §4.1–4.7, §4.6a | `call lookup / resolve / list` or a change | any / admin | as §3 | not `SERVE` | form, authority and schema as below | none | **defer** until the control state is `SERVE` (SEL5.2: served in the commit that reads it) | `SERVE` reads it |
+| §4.4–4.7, §4.6a | `call` of a change | admin | admin | `SERVE` | another change already in `now` | none | **defer** until `now` holds no change (`SERVE`'s C1 empties it) | — |
+| §4.1–4.7, §4.6a | `call lookup / resolve / list` or a change | any / admin | as §3 | `SERVE` | [new] request schema, else `answers += bad_request` | `now += job` | consume | `SERVE` performs (repeat checked there) |
 | §4.8 | `call members / migrateOut` | admin | admin | any | as above | `later += job` | consume | `SERVE` (`members`) after C1; `OFFER` (`migrateOut`) |
-| §4.2 | `reply` to a forward | `environment` | — | any | `calls[key]` with the same end and request | `calls`, `forwards` popped; `upstream += Answer` | consume | `SERVE` passes it on |
+| §4.2 | `reply` to a forward | `environment` | — | not `SERVE` | `calls[key]` with the same end and request | none | **defer** until the control state is `SERVE` | `SERVE` reads it |
+| §4.2 | `reply` to a forward | `environment` | — | `SERVE` | `calls[key]` with the same end and request | `calls`, `forwards` popped; `upstream += Answer` | consume | `SERVE` passes it on in the commit that reads it |
 | README §1 | `reply` matching nothing (late, after a migration, or never asked) | any | — | any | no matching call | `strays += 1` (not for our own channel) | consume | — |
 | §4.9 | `release {below}` | any | any | any | — | `record` of that end below `below` removed | consume | — |
 | §4.9 | `Stop` | admin | admin | any | `via ∈ admins` | `stopping = true` | consume | `ENDING` when nothing is left |
@@ -402,7 +404,7 @@ longer used (`transfer(e, e)`); drop members whose end is no longer owned; `rele
 3. **Guards, in order:** (a) every `upstream` answer; (b) `now` sorted: lookups and resolves (0), the one change (1),
    listings (2); (c) after C1, K, then each `members` job of `later`; (d) the first that holds: a `migrateOut` in
    `later` → `OFFER`; an unsent `Consent` → `CONSENT`; an `agreed` offer → `MOVE`; `stopping ∧ no members ∧ no
-   forwards ∧ no offers ∧ quiet` → `ENDING`.
+   forwards ∧ no offers ∧ quiet ∧ nothing unread in view` (the guard over deferred messages, `ENDING` (3)) → `ENDING`.
 4. **State read / changed:** reads all; changes `table`, `version` [new], `admins`, `migration`, `retired`, `record`,
    `forwards`, `calls`, `links`, `answers`, `now`, `upstream`, `later` (`members` jobs).
 5. **Channel operations, in order:**
@@ -433,9 +435,11 @@ longer used (`transfer(e, e)`); drop members whose end is no longer owned; `rele
 
 ### `OFFER`, `CONSENT`, `MOVE` (migration, §4.8–§4.9)
 
-Each of the three begins with guard (0): `now` or `upstream` not empty (read by this activation's handlers) → enter
-`SERVE`, nothing else (K aside). So a forwarded answer for a member is passed on before `MOVE` can move it, and the
-order of Part I §7 is kept.
+None of the three reads a request or a forwarded answer: their handlers leave them unread outside `SERVE` (deferred,
+condition: `SERVE`; II.4), and each of the three ends with `ctx.enter(SERVE)`, which reads them next. `now` and
+`upstream` are empty in every committed state (Formal SEL5.2's in-commit checker), so no state other than `SERVE` has a
+request to pass over. A forward of a member that `MOVE` moves out is answered `migrated` there; its upstream answer,
+read later by `SERVE`, matches no call and is counted as a stray (II.4).
 
 **`OFFER`.** (1) Start each requested move out. (2) A `migrateOut` job in `later`. (3) (0); K; then each such job.
 (4) `offers` (`Offer{mu, member, to, job}` added), `later`. (5) Per job: a new channel `mu`, `offer {mu, ep}` sent on
@@ -455,8 +459,12 @@ nothing sent; moved again.
 
 ### `ENDING`, `ENDED` [now, `registry.py:232-241`]
 
-**`ENDING`.** (1) Give every end back. (2) `stopping ∧ no members ∧ no forwards ∧ no offers ∧ quiet`. (3) K; `now`,
-`upstream`, `later` or an answer owed → `SERVE`; else act. (4) None. (5) `give_back` every end. (6) None. (7) One
+**`ENDING`.** (1) Give every end back. (2) `stopping ∧ no members ∧ no forwards ∧ no offers ∧ quiet`. (3) K; `later`
+or an answer owed, or anything unread in view → `SERVE`; else act. The "nothing unread" guard is a guard over
+deliberately deferred messages only: every message a handler takes is consumed, so what is unread in `ENDING` is a
+request or forwarded answer its handler deferred until `SERVE`, or a call waiting for room or its turn; `ENDING` reads
+none of them and gives no end back over one (an unread message blocks the give-back), it enters `SERVE`, which reads
+them. (4) None. (5) `give_back` every end. (6) None. (7) One
 commit with `ctx.enter(ENDED)`. (8) `ENDED`. (9) Never rests. (10) Lost before the commit: `ENDING` again.
 
 **`ENDED`.**

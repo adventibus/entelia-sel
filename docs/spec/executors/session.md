@@ -557,7 +557,8 @@ the rows below are `SP`'s own. [now] One state function, `serve` (no control fie
 
 ## A.3 State schema
 
-**`SessionsState`** (format 4 [now], `provider.py:72-81`; [new] format 5):
+**`SessionsState`** (format 4 [now], `provider.py:72-81`; [new] format 6: format 5 had these fields with the
+earlier control states, `docs/operations/formats.md`):
 
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
@@ -779,7 +780,7 @@ authority, or when it commits.
 | A4 | alias `session.<id>`; a retired id guarded only by keeping every record (`provider.py:237`) | `session.<id>-<n>` from `next_n` |
 | A5 | the `agents` Provider is a `session` service with no `admin`, outside withdrawal (`provider.py:227-228`) | `provisioned` by `prov` of a managed `std.provider`; a `session` service of a Provider type refused |
 | A6 | `session_limits` from the Worker | committed `limits`, copied into `U` |
-| A7 | format 4 | format 5 (`Making.returning`, `Session.why/cleanup/n/alias/exp/held/acknowledged_by`, `next_n`, `retired_exp`, `limits`, `held_count`, `open_count`) |
+| A7 | format 4 | format 6 (`Making.returning`, `Session.why/cleanup/n/alias/exp/held/acknowledged_by`, `next_n`, `retired_exp`, `limits`, `held_count`, `open_count`) |
 | A8 | a failed creation's leftovers have no bound (`provider.py:165-171`) | `held` records, at most `keep_held`; admission stops at the bound; `acknowledge` by the operator (decision A7, 28 December) |
 | A9 | `createSession` taken with no bound on sessions in progress | `max_open`; rejections only counted; the gateway's admission limit stated (decision C1, 28 December) |
 | A10 | one state function `serve` asks, binds, creates, returns and retires (`provider.py:178-204`) | control field `step`: `SELECT`, `ASK`, `BIND`, `CREATE`, `RETURN`, `RETIRE`, one responsibility each; `SELECT` runs the bookkeeping K and starts no request (README §8a, 26 December) |
@@ -879,7 +880,8 @@ Code: `user.py`, `state.py`, `lanes.py`, over `keyed.py`'s bookkeeping (shared c
 
 ## B.3 State schema
 
-**`SessionState`** (format 6 [now], `state.py:117-143`; [new] format 7):
+**`SessionState`** (format 6 [now], `state.py:117-143`; [new] format 8: format 7 had these fields with the earlier
+control states, `docs/operations/formats.md`):
 
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
@@ -1300,7 +1302,7 @@ commits.
 | 9 | target contract only in `building-on-sel.md` | §4.4 |
 | 10 | no committed progress | `inspect` → `ok {progress}` |
 | 11 | lists do not all say when cut | every list states it (README §7) |
-| 12 | format 6 | format 7 (`once`, `stopping`, `left`, `close_out`, `ui`, `ui_stopped`, `admin_asked`, `limits`, `admin_to`, `handovers`, `leftovers`); old format refused (`docs/operations/formats.md`) |
+| 12 | format 6 | format 8 (`once`, `stopping`, `left`, `close_out`, `ui`, `ui_stopped`, `admin_asked`, `limits`, `admin_to`, `handovers`, `leftovers`); old format refused (`docs/operations/formats.md`) |
 | 13 | older unknown-effects form (`user.py:528-557`) | README §5's `unknown`, `resolvers`, `more: bool`; `call_id: null` listed as the operator's |
 | 14 | `respond` passes any `answer` (`user.py:701-714`) | `{choice, note?}`; `bad_answer`, `too_long` |
 | 15 | `session_limits` from the Worker (`lanes.py:61`, `user.py:227`) | committed `limits` |

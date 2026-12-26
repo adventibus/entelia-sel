@@ -819,7 +819,7 @@ step's pending record (README §8a) is its `st`: `waiting` is wanted, `sent` ask
 | `ASK_RESOLVERS` | obtain a resolver for each `uncertain` step | `uncertain` steps with `resolver = unasked` | `resolver` calls, together | `SELECT` |
 | `ANSWER_RUN` | answer the run and hand every end back | no call out; all done, or failed with every resolver settled | the run's reply with the ends | `SELECT` |
 | `ABANDON` | while stopping, abandon each switch still `prepared` (A5) | `stopping`, a `prepared` switch | lock entries restored | `SELECT` |
-| `ENDING` | give every end back | `stopping`, no step `sent`, no switch, nothing owed, `quiet` | every end | `ENDED` |
+| `ENDING` | give every end back | `stopping`, no step `sent`, no switch, nothing owed, `quiet`, nothing deferred unread | every end | `ENDED` |
 | `ENDED` | terminate | no end in view | — | — |
 
 **Bookkeeping K** (`tend_all`), run at the top of every state function, `SELECT` included; it starts no request to
@@ -930,8 +930,12 @@ the commit: abandoned again from the same state. A switch in `fencing` or `activ
 for the supervisor's `advance` (taken while stopping), and a policy version above `complete` does not hold the end
 (it is the Providers' state, §8).
 
-**`ENDING`** [new]: (1) Give every end back. (2) `stopping`; no step `sent`; no switch; nothing owed; `quiet`. (3) K; a
-queued change or an answer owed → enter SELECT; else act. (4) `ends = {}`, `phase = ended`. (5) Every end transferred
+**`ENDING`** [new]: (1) Give every end back. (2) `stopping`; no step `sent`; no switch; nothing owed; `quiet`; nothing
+unread in view. (3) K; a queued change, an answer owed, or anything unread in view → enter SELECT (IDLE before the
+run); else act. The "nothing unread" guard is a guard over deliberately deferred messages only: every message a handler
+takes is consumed, so what is unread here is a change its handler deferred (the run end's 32 recorded changes full,
+until a key is released or that end comes back); `ENDING` reads none of them and gives back no end with one unread (an
+unread message blocks the give-back), it enters the state that serves them. (4) `ends = {}`, `phase = ended`. (5) Every end transferred
 over itself. (6) None. (7) One commit with `enter(ENDED)`. (8) ENDED. (9) Never rests. (10) Lost before the commit:
 ENDING again.
 
