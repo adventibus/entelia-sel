@@ -198,6 +198,18 @@ def agent5(x: dict) -> dict:
                             for u in x.get("unsettled", []) if u.get("decision") or u.get("resolving")]}
 
 
+def agent6(x: dict) -> dict:
+    """Format 6 (agent.md Part II, one logical step per activation): as format 5, with the helper calls of CANCEL_WORK
+    and CLOSE_HELPERS under their own purposes, and closing read from ``closer`` (the duty states run while closing)."""
+    out = agent5(x)
+    for c in out["calls"]:
+        if c["purpose"] in ("helper_stop", "helper_close"):
+            c["purpose"] = AGENT5["helper"]
+    closing = x.get("closer") is not None and x.get("turn") is None and x.get("refresh") is None
+    out["closing"] = "ended" if x["phase"] == "ended" else "closing" if closing or x["phase"] == "handover" else None
+    return out
+
+
 # What a ``Tool`` (``record.RecordState``, ``tool.ToolState``) leaves out when it is at its default.
 TOOL = {**KEYED, "work": [], "record": [], "low": {}, "resolvers": {}, "ledger_id": "", "ledger_seq": 0}
 
@@ -230,7 +242,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.ui", 3): older(interaction, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "phase": "open"}),
     ("std.ui", 4): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
-    ("std.agent", 4): agent, ("std.agent", 5): agent5, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): tool}
+    ("std.agent", 4): agent, ("std.agent", 5): agent5, ("std.agent", 6): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

@@ -15,14 +15,50 @@ from entelia_std.keyed import Job, ServiceState
 
 
 class Phase(enum.Enum):
-    IDLE = "idle"                           # no turn
-    PREPARE = "prepare"                     # make the sources current; build and send the input
-    INFER = "infer"                         # one inference in flight
-    ACT = "act"                             # the Model's calls of this round
-    COMPACT = "compact"                     # a summary being made
-    CLOSING = "closing"                     # nothing new; answer last, hand over, give back
+    """The control states of agent.md II.5.0: four selectors, the specialised states (one responsibility each), and the
+    two ending states."""
+    # selectors: read the state and enter the one state that has work; they send nothing
+    IDLE = "idle"                           # no turn: intake or background duty
+    PREPARE = "prepare"                     # a turn (or refresh) with no open work: what the next inference needs
+    ACT = "act"                             # a turn with open work: the next step of that work
+    CLOSING = "closing"                     # closer set: what must end before, and after, the last answer
+    # specialised
+    MAKE_ENDS = "make_ends"                 # the admin and handover ends
+    TAKE_JOB = "take_job"                   # the inbox head
+    DISCOVER = "discover"                   # ends for wanted roles; the services list; member
+    LOAD_TOOLS = "load_tools"               # describe and listing pages
+    LOAD_INSTRUCTIONS = "load_instructions"  # project instructions
+    DISCOVER_SKILLS = "discover_skills"     # the Skill index
+    LOAD_SKILL = "load_skill"               # Skill bodies
+    PREPARE_SANDBOX = "prepare_sandbox"     # the Agent's own Sandbox: make, narrow, bind
+    INFER = "infer"                         # the turn's inference: send it, take its answer
+    COMPACT = "compact"                     # the summary of the oldest rounds
+    APPROVE = "approve"                     # approval and plan questions
+    AUTHORIZE = "authorize"                 # credentials and consent
+    INVOKE_TOOLS = "invoke_tools"           # ready tool calls
+    RUN_HELPERS = "run_helpers"             # the Model's agent__* calls
+    RELAY = "relay"                         # helpers' questions to interaction
+    ANSWER = "answer"                       # the job served
+    # duties
+    CANCEL_WORK = "cancel_work"             # stop what was started
+    WITHDRAW_QUESTIONS = "withdraw_questions"
+    SETTLE_EFFECTS = "settle_effects"       # unknown effects: evidence steps, resolver ends, the retry policy
+    ARCHIVE = "archive"                     # archive writes
+    CLOSE_HELPERS = "close_helpers"         # close, its repeats and giving up; unresolved; release
+    DISPOSE_SANDBOX = "dispose_sandbox"     # dispose an owned Sandbox, its repeats and giving up
+    # ending
+    HANDOVER = "handover"                   # the last answer, unresolved answers, handover, the final give-back
     ENDED = "ended"                         # everything handed over: end once no peer holds an end
 
+
+SELECTORS = (Phase.IDLE, Phase.PREPARE, Phase.ACT, Phase.CLOSING)
+DUTIES = (Phase.CANCEL_WORK, Phase.WITHDRAW_QUESTIONS, Phase.RELAY, Phase.SETTLE_EFFECTS, Phase.CLOSE_HELPERS,
+          Phase.DISPOSE_SANDBOX, Phase.ARCHIVE)
+
+
+# The policy defaults of I.9 and II.5.0 (README §8a): committed at creation in ``timing``, never changed by ``configure``.
+TIMING = {"close_waits_ms": [10_000, 30_000, 60_000], "resolver_first_ms": 60_000, "resolver_max_ms": 3_600_000,
+          "call_wait_ms": 600_000, "question_wait_ms": 600_000, "helper_wait_ms": 3_600_000}
 
 USE = ("converse", "configure", "observe", "offer", "settle", "manage")     # the creation end's rights (I.3.1)
 RIGHTS = (*USE, "admin", "relay", "handover")
@@ -33,16 +69,29 @@ class P_:                                   # what a call the Agent sent is for 
     SKILL_LOCATE, SKILL_INDEX, SKILL_BODY = "skill_locate", "skill_index", "skill_body"
     INFER, SUMMARY, ARCHIVE, APPROVE, PLAN, AUTHORIZE, CREDENTIAL = "infer", "summary", "archive", "approve", "plan", "authorize", "credential"
     INVOKE, STOP_STARTED, WS_NARROW, BIND, DISPOSE, HELPER, RELAY = "invoke", "stop_started", "ws_narrow", "bind", "dispose", "helper", "relay"
+    HELPER_STOP, HELPER_CLOSE = "helper_stop", "helper_close"
     RESOLVER, CHECK, RECORD, RECONCILE = "resolver", "check", "record", "reconcile"
 
 
 EFFECT_STEPS = (P_.RESOLVER, P_.CHECK, P_.RECORD, P_.RECONCILE)
 QUESTIONS = (P_.APPROVE, P_.PLAN, P_.AUTHORIZE, P_.RELAY)
 
+# Invariant 25 (II.5.0): the one state that may add a ``pending`` entry of each purpose. ``PROV`` and ``WS_NARROW`` are
+# owned by ``PREPARE_SANDBOX`` for the ``sandbox`` role and by ``DISCOVER`` otherwise.
+OWNER = {P_.LOOKUP: Phase.DISCOVER, P_.REG_LIST: Phase.DISCOVER, P_.DESCRIBE: Phase.LOAD_TOOLS, P_.LIST: Phase.LOAD_TOOLS,
+         P_.PROJECT: Phase.LOAD_INSTRUCTIONS, P_.SKILL_LOCATE: Phase.DISCOVER_SKILLS, P_.SKILL_INDEX: Phase.DISCOVER_SKILLS,
+         P_.SKILL_BODY: Phase.LOAD_SKILL, P_.BIND: Phase.PREPARE_SANDBOX, P_.INFER: Phase.INFER, P_.SUMMARY: Phase.COMPACT,
+         P_.APPROVE: Phase.APPROVE, P_.PLAN: Phase.APPROVE, P_.CREDENTIAL: Phase.AUTHORIZE, P_.AUTHORIZE: Phase.AUTHORIZE,
+         P_.INVOKE: Phase.INVOKE_TOOLS, P_.HELPER: Phase.RUN_HELPERS, P_.RELAY: Phase.RELAY,
+         P_.STOP_STARTED: Phase.CANCEL_WORK, P_.HELPER_STOP: Phase.CANCEL_WORK, P_.ARCHIVE: Phase.ARCHIVE,
+         P_.HELPER_CLOSE: Phase.CLOSE_HELPERS, P_.DISPOSE: Phase.DISPOSE_SANDBOX,
+         **dict.fromkeys(EFFECT_STEPS, Phase.SETTLE_EFFECTS)}
+
 
 class Binding(State):
-    """An end held for one role (II.3.3). ``status``: WANTED ASKED ACTIVE RELEASING DISPOSE_DUE DISPOSING FAILED."""
-    omit_defaults = ("end", "owned", "delegation", "rule", "offer", "name", "sandbox", "why")
+    """An end held for one role (II.3.3). ``status``: WANTED ASKED ACTIVE RELEASING DISPOSE_DUE DISPOSING GIVEN_UP
+    FAILED."""
+    omit_defaults = ("end", "owned", "delegation", "rule", "offer", "name", "sandbox", "why", "dispose")
     role: str
     status: str
     end: Endpoint | None = None
@@ -53,6 +102,7 @@ class Binding(State):
     name: str | None = None                 # looked up by this name, or made by ``prov`` of this type
     sandbox: SandboxUse | None = None
     why: str | None = None
+    dispose: dict | None = None             # {call, sent, next}: DISPOSE_SANDBOX's repeats (II.5.26)
 
 
 class SandboxUse(State):
@@ -152,7 +202,8 @@ class Approval(State):
 
 class Work(State):
     """A call of the Model's until its result is an event. ``status``: CHECKED ASKING APPROVED CREDENTIAL CONSENT
-    CONSENTING AUTHORIZED SENT OWN."""
+    CONSENTING AUTHORIZED SENT LATE OWN. ``LATE``: sent and past its wait; ``{no_answer}`` was shown for it, its call is
+    still pending and its answer is recorded late."""
     omit_defaults = ("binding", "tool_rev", "req", "digest", "input_digest", "scope", "approval", "consents", "auth_pending",
                      "helper", "cred", "renewed", "own")
     cid: str
@@ -175,7 +226,9 @@ class Work(State):
 
 
 class PendingCall(State):
-    omit_defaults = ("binding", "gen", "work", "helper", "effect", "source", "started")
+    """What a call the Agent sent is for. ``due``: the progress, question or helper-work deadline (II.5.0), set at the
+    send; ``abandoned``: past it, kept for correlation only."""
+    omit_defaults = ("binding", "gen", "work", "helper", "effect", "source", "started", "due", "abandoned")
     purpose: str
     binding: int | None = None
     gen: int = 0
@@ -184,6 +237,8 @@ class PendingCall(State):
     effect: str | None = None               # the unsettled entry's call_id (or its event seq for an archive write)
     source: str | None = None
     started: int | None = None
+    due: int | None = None
+    abandoned: bool = False
 
 
 class Unsettled(State):
@@ -288,8 +343,9 @@ class Plan(State):
 
 
 class AgentState(ServiceState):
-    format: int = 5
+    format: int = 6
     phase: Phase = Phase.IDLE
+    clock: int = 0                                      # the committed time (ms): never decreases (II.5.0, Time)
 
     # ---- creation parameters (I.8.1; settings, II.3.3): committed, never read from a Worker's configuration
     bindings: dict[str, Endpoint] = {}                  # at creation: role -> end (the records are ``held``)
@@ -307,7 +363,7 @@ class AgentState(ServiceState):
     once: bool = False
     admin: Any = False                                  # false | true | "separate"
     handover: str = "none"                              # "none" | "creator" | "separate"
-    timing: dict = {}
+    timing: dict = TIMING
     stream: str = ""
     home: str = ""
     skills: list = []
@@ -320,7 +376,7 @@ class AgentState(ServiceState):
     admin_due: bool = False
     handover_due: bool = False
     handover_ep: Endpoint | None = None
-    records: dict[Endpoint, dict[str, dict]] = {}       # key (JSON) -> {req, out}
+    records: dict[Endpoint, dict[str, dict]] = {}       # key (JSON) -> {req: its digest, out}
     revision: int = 0
     instr_rev: list[int] = [0, 0]                       # [system, user]
 
@@ -387,7 +443,7 @@ class AgentState(ServiceState):
         "bindings", "tools", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
         "approval", "allow", "once", "admin", "handover", "timing", "stream", "home", "skills", "working_dir",
         "disabled_skills")
-    omit_defaults = (*ServiceState.omit_defaults, "started_up", "rights", "admin_due", "handover_due", "handover_ep", "records",
+    omit_defaults = (*ServiceState.omit_defaults, "clock", "started_up", "rights", "admin_due", "handover_due", "handover_ep", "records",
                      "revision", "instr_rev", "held", "active_bindings", "next_binding", "sources", "describes", "services",
                      "project", "offers", "next_offer", "tool_table", "excluded", "skill_index", "skill_notes", "approvals", "plan",
                      "credentials", "inbox", "refresh", "turn", "inference", "next_inference", "compaction", "work", "next_work",

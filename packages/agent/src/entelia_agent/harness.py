@@ -16,7 +16,7 @@ from entelia_std import bounds, decimals, jcs
 from entelia_std import protocol as P
 from entelia_std import stream
 
-from .state import AgentState, Approval, Binding, ToolRec, Unsettled, Work
+from .state import TIMING, AgentState, Approval, Binding, ToolRec, Unsettled, Work
 
 # ---- settings (I.9; README §8a: reference-implementation policy defaults, committed at creation) -------------------
 
@@ -29,7 +29,6 @@ LIMITS = {
 }
 FEATURES = {"workspace": True, "instructions": True, "skills": True, "tools": True, "listings": True, "sandbox": True,
             "helpers": True, "relay": False, "archive": True, "compaction": True, "model": True}
-TIMING = {"close_waits_ms": [10_000, 30_000, 60_000], "resolver_first_ms": 60_000, "resolver_max_ms": 3_600_000}
 UNKNOWN_MAX = 64                            # unsettled entries plus reserved calls (I.6.3)
 CHARS_PER_TOKEN = 3
 
@@ -58,7 +57,7 @@ def timing(s: AgentState) -> dict:
     waits = own.get("close_waits_ms")
     return {"close_waits_ms": waits if isinstance(waits, list) and waits and all(type(w) is int and w > 0 for w in waits)
             else TIMING["close_waits_ms"],
-            **{k: own[k] if type(own.get(k)) is int and own[k] > 0 else TIMING[k] for k in ("resolver_first_ms", "resolver_max_ms")}}
+            **{k: own[k] if type(own.get(k)) is int and own[k] > 0 else TIMING[k] for k in TIMING if k != "close_waits_ms"}}
 
 
 def admin_mode(s: AgentState) -> str:
@@ -87,9 +86,41 @@ def provider_of(s: AgentState, kind: str) -> str | None:
             continue
         name = role.removeprefix("provider:")
         desc = s.services.get(name) or s.descs.get(name) or {}
-        if desc.get("kind") == kind or kind == "sandbox" and name == "sandbox" or kind == "agents" and name == "agents":
+        if desc.get("kind") == kind or desc.get("kind") == "provider" and name == kind or kind == "agents" and name == "agents":
             return role
     return None
+
+
+# Kinds and names a Registry entry may have that are bound under their own role, never as a described service.
+OWN_ROLES = ("model", "workspace", "archive", "registry", "interaction", "auth", "sandbox", "ui", "mcp", "agents", "provider")
+
+
+def described_ops(name: str, desc: Any) -> dict | None:
+    """A Registry candidate (I.1.1 ``tools``): an entry whose description declares its operations and that is no basic
+    role, provider or listing. Its operations, as kept: ``{op: {description, input_schema}}``."""
+    if not isinstance(desc, dict) or name in OWN_ROLES or desc.get("kind") in OWN_ROLES or desc.get("interface") == "mcp" \
+            or isinstance(desc.get("listing"), dict) or not NAME.match(name):
+        return None
+    ops = desc.get("operations")
+    if not isinstance(ops, dict) or not ops:
+        return None
+    return {op: {"description": str(spec.get("description", ""))[:1024], "input_schema": spec.get("input_schema")}
+            for op, spec in sorted(ops.items())[:32] if isinstance(op, str) and NAME.match(op) and isinstance(spec, dict)}
+
+
+def described_offer(ops: dict, described: dict) -> list[dict]:
+    """The tool entries of a Registry candidate's declared operations (I.4.5: the document its description carries),
+    each with the revision its ``describe`` gives (an operation its ``describe`` does not list is not offered)."""
+    revisions = described.get("ops") if isinstance(described.get("ops"), dict) else {}
+    out = []
+    for op, spec in sorted(ops.items()):
+        rev = (revisions.get(op) or {}).get("revision") if isinstance(revisions.get(op), dict) else None
+        if rev is None:
+            continue
+        schema = spec.get("input_schema") if isinstance(spec.get("input_schema"), dict) else {"type": "object"}
+        out.append({"name": op, "description": spec.get("description", ""), "operation": op, "input_schema": schema,
+                    "answer": "result", "revision": rev})
+    return out
 
 
 def sandbox_provider(s: AgentState) -> str | None:
@@ -594,14 +625,29 @@ def window(s: AgentState) -> int:
 
 
 def cut(s: AgentState) -> int:
-    """How many of the oldest events compaction removes: whole rounds only, each archived first (with the archive on),
-    enough to bring the window to ``keep_chars`` or as many as can go. 0 when none can."""
+    """How many of the oldest events compaction summarizes: whole rounds only, each archived first (with the archive
+    on), enough to bring the window to ``keep_chars`` or as many as can go. 0 when none can. Finished rounds of the
+    current turn may go too (owner decision of 26 December): its request is kept (COMPACT keeps that event, whatever it
+    summarizes around it), and so is its latest round while the rounds before it can go; when none can, the latest
+    round goes too once finished (II.5.14). A round still open never goes."""
+    request = s.turn.seq if s.turn is not None else None
+    rounds = [e["seq"] for e in s.events if e["kind"] == "assistant" and request is not None and e["seq"] > request]
+    if not rounds:
+        return cut_before(s, request + 1 if request is not None else None)
+    return cut_before(s, rounds[-1]) or cut_before(s, None)
+
+
+def cut_before(s: AgentState, limit: int | None) -> int:
+    """``cut``'s count with the events from ``limit`` on kept (``None``: none kept but the turn's request)."""
     keep, kept = limits(s)["keep_chars"], archiving(s)
     open_calls: set[str] = set()
     best, rest = 0, window(s) - len(s.summary)
+    request = s.turn.seq if s.turn is not None else None
     for i, e in enumerate(s.events):
-        if kept and e.get("arch") != "acked" or s.turn is not None and e["seq"] >= s.turn.seq:
+        if kept and e.get("arch") != "acked" or limit is not None and e["seq"] >= limit:
             break
+        if e["seq"] == request:                 # kept: it neither ends a round nor frees room
+            continue
         if e["kind"] == "assistant":
             open_calls |= {c["id"] for c in e.get("calls", [])}
         elif e["kind"] == "result":
@@ -796,8 +842,8 @@ def text_result(text: str) -> dict:
 
 
 def progress(s: AgentState) -> dict:
-    status = "closing" if s.phase.value in ("closing", "ended") else "idle" if s.turn is None and not s.inbox \
-        else "waiting" if s.phase.value == "infer" else "working"
+    status = "closing" if s.closer is not None and s.turn is None or s.phase.value in ("handover", "ended") \
+        else "idle" if s.turn is None and not s.inbox else "waiting" if s.inference is not None else "working"
     last = next((e for e in reversed(s.events) if e["kind"] in ("answer", "user", "assistant")), None)
     summary = (last.get("text") or "") if last else ""
     return {"status": status, "summary": summary[:2048], "through": s.next_seq}
@@ -825,7 +871,8 @@ def inspect(s: AgentState, req: dict) -> dict:
         waiting = [f"helper {n}: close ({c.close['sent']} of {len(timing(s)['close_waits_ms'])})"
                    for n, c in s.helpers.items() if c.close is not None]
         out["turn"] = {"seq": t.seq, "status": t.status, "calls": t.calls, "inferences": t.inferences,
-                       "waiting_for": waiting + [p.purpose for p in s.pending.values() if p.purpose in ("infer", "invoke", "approve")][:16]}
+                       "waiting_for": waiting + [p.purpose for p in s.pending.values()
+                                                 if p.purpose in ("infer", "invoke", "approve") and not p.abandoned][:16]}
     if "input" in (req.get("parts") or []) and s.last_input is not None:
         out["input"] = {k: v for k, v in s.last_input.items() if k != "request" or s.inference is not None}
     return out
