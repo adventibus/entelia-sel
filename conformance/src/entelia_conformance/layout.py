@@ -119,6 +119,13 @@ def user(x: dict) -> dict:
             "resolutions": [{"call_id": e["call_id"], "st": "refused" if e.get("unrecorded") else "decided", "resolution": e["decision"]} for e in x["effects"] if e.get("decision")]}
 
 
+def user8(x: dict) -> dict:
+    """Format 8 (session.md B.5): no ``joined``; ``member`` is sent once the control state ``step`` has left ``JOIN``."""
+    shown = user({**x, "joined": x["step"] != "JOIN"})
+    del shown["joined"]
+    return shown
+
+
 def agent(x: dict) -> dict:
     """The message of the turn is the inbox's active one; work is an invocation; an effect's ``resolve`` and its decision
     are a resolution."""
@@ -198,8 +205,8 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): auth_grants,
     ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): workspace5,
     ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}), ("std.sandbox", 5): sandbox,
-    ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions,
-    ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user,
+    ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
+    ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
     ("std.agent", 4): agent, ("std.agent", 5): agent5, ("acme.echo", 3): tool}
 
 

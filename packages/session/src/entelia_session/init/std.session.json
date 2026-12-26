@@ -106,8 +106,7 @@
   "conversations": {},
   "delegations": [],
   "descs": {},
-  "format": 7,
-  "joined": false,
+  "format": 8,
   "lanes": {},
   "lend": {},
   "limits": {},
@@ -122,6 +121,7 @@
   "session": "",
   "settled": 0,
   "spawned": [],
+  "step": "JOIN",
   "target": {
    "type": "std.agent"
   }
