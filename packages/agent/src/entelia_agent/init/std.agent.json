@@ -1,6 +1,12 @@
 {
  "params": {
-  "admin": {},
+  "admin": {
+   "enum": [
+    false,
+    true,
+    "separate"
+   ]
+  },
   "allow": {
    "anyOf": [
     {
@@ -68,7 +74,11 @@
    "type": "object"
   },
   "handover": {
-   "type": "string"
+   "enum": [
+    "none",
+    "creator",
+    "separate"
+   ]
   },
   "home": {
    "type": "string"

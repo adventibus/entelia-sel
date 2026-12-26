@@ -66,7 +66,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     INIT = AgentState.INITS
     PARAMS = {"limits": LIMIT_SCHEMA, "once": {"type": "boolean"}, "features": FEATURE_SCHEMA, "approval": NAMES,
               "allow": {"anyOf": [{"type": "null"}, NAMES]}}
-    PARAM_SCHEMAS = {"env": P.ENV_SCHEMA}
+    PARAM_SCHEMAS = {"env": P.ENV_SCHEMA, "admin": {"enum": [False, True, "separate"]},   # I.4.7
+                     "handover": {"enum": ["none", "creator", "separate"]}}
     LIMIT = staticmethod(bounds.state)
     HISTORY = ("links", "records", "rights", "relay_ends", "heir", "handover_ep", "owner", "env", "bindings", "tools")
 
@@ -135,7 +136,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if ctx.owns(r.end):
                 ctx.transfer(r.end, via=r.via)
         s.returns = []
-        for a in self.paced(ctx, list(s.answers), lambda a: bounds.size(a.out)):
+        for a in self.paced(ctx, list(s.answers), lambda a: bounds.size(a.out) + bounds.size(a.job.req)):   # and its record
             s.answers.remove(a)
             self.answer(ctx, a.job, a.out)
         for job in list(s.askers):
@@ -215,9 +216,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     def u5(self, ctx: TransitionContext[AgentState]) -> None:
         s = ctx.state
         busy = {p.effect for p in s.pending.values() if p.purpose in (P_.CHECK, P_.RECORD, P_.RECONCILE)}
-        for u in s.unsettled:
-            if u.next is None or u.call_id in busy or u.given:
-                continue
+        due = [u for u in s.unsettled if u.next is not None and u.call_id not in busy and not u.given]
+        for u in self.paced(ctx, due, lambda u: bounds.RESOLUTION):     # each a call of at most a resolution
             b = s.held.get(u.binding)
             to = u.end if u.end is not None and ctx.owns(u.end) else b.end if b is not None else None
             if to is None or not self.there(ctx, to):
@@ -520,9 +520,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         """Rows 3–7, in one commit: what is wanted and due. Whether anything was sent."""
         s, sent = ctx.state, False
         registry = H.active(s, "registry")
-        for bid, b in sorted(s.held.items()):                           # row 3
-            if b.status != "WANTED" or s.active_bindings.get(b.role) != bid:
-                continue
+        wanted = [(bid, b) for bid, b in sorted(s.held.items()) if b.status == "WANTED" and s.active_bindings.get(b.role) == bid]
+        for bid, b in self.paced(ctx, wanted, lambda _: bounds.SMALL):   # row 3; paced: each send costs about the state
             if b.role == "archive":
                 ws = H.active(s, "workspace")
                 if ws is None:
@@ -545,9 +544,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             else:
                 continue
             b.status, sent = "ASKED", True
-        for name, x in sorted(s.sources.items()):                       # rows 4–6
-            if not (F.due(s, name) or x.cursor is not None and x.held != x.gen and not self.asked_now(s, name)):
-                continue
+        due = [(name, x) for name, x in sorted(s.sources.items())
+               if F.due(s, name) or x.cursor is not None and x.held != x.gen and not self.asked_now(s, name)]
+        for name, x in self.paced(ctx, due, lambda _: 4 * bounds.SMALL):  # rows 4–6 (a source may ask in parts)
             b = s.held.get(x.supplier) if x.supplier is not None else None
             if b is None or b.status != "ACTIVE" or b.end is None or s.active_bindings.get(b.role) != x.supplier:
                 continue
@@ -766,7 +765,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         conv = stream.conversation_of(s.stream)
         mine = [n for n, w in s.work.items() if w.turn == t.seq]
         sent = sum(s.work[n].status == "SENT" or self.helper_open(s, n) for n in mine)
-        for n in mine:
+        for n in self.paced(ctx, mine, lambda n: bounds.size(s.work[n].req) if n in s.work else 0):
             w = s.work.get(n)
             if w is None:
                 continue

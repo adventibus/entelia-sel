@@ -200,12 +200,13 @@ class Service(Generic[S]):
     @staticmethod
     def paced(ctx: TransitionContext[S], items: Iterable[X], size: Callable[[X], int]) -> Iterator[X]:
         """``items``, for each of which one message of at most ``size`` is sent, in as few commits as they take: one at the
-        end of what has room, and one at the end of all if together they were large."""
+        end of what has room, and one at the end of all if together they were large. ``size`` counts what the state
+        keeps of the item too (a record of the answer, say): the commit holds the state after it, about twice."""
         spent = 0
         for x in items:
             held = bounds.size(ctx.state.to_value())
-            cost = 2 * (held + size(x))
-            if spent and spent + cost + held > bounds.transition(held):
+            cost = 2 * (held + size(x))     # the state and the write that carries the rest
+            if spent and spent + cost + held + size(x) > min(bounds.transition(held), bounds.payload()):
                 ctx.commit()
                 spent = 0
             spent += cost

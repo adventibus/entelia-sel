@@ -137,8 +137,14 @@ class Handlers(Service[AgentState]):
             return self.queue(s, job, rec["out"] if rec["req"] == m.req else P.refused("conflict"))
         if any(j.via == via and j.key == m.key for j in jobs(s)) or any(a.job.via == via and a.job.key == m.key for a in s.answers):
             return ctx.defer()                                          # H4: being served
-        if len(s.records.get(via, {})) + sum(a.job.via == via for a in s.answers) >= RECORDS:
+        # what will be recorded for this end: its records, the answers queued and the requests being served
+        kept = len(s.records.get(via, {})) + sum(a.job.via == via for a in s.answers) + sum(j.via == via for j in jobs(s))
+        if kept >= RECORDS:
             return ctx.defer()                                          # H4: no room until a release
+        if type(m.key) is int and kept + sum(P.is_call(c) and type(c.key) is int and c.key < m.key
+                                             for c in ctx.view.messages(via, P.Call)) >= RECORDS:
+            return ctx.defer()                                          # H4: the earlier keys take the room first: a caller
+            #                                                             releases none while one below it is open (README §1)
         if bounds.size(m.req) + bounds.answer() > bounds.message():
             return self.queue(s, job, P.refused("too_large"))
         if op not in OPS:
