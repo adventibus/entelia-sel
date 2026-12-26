@@ -674,7 +674,9 @@ def test_an_ended_askers_channel_takes_its_told_results_and_no_other():
     w = asked()
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
-    w.put(w.asker, P.Withdraw(key=w.ask("again?")))
+    again = w.ask("again?")
+    w.settle()  # shown first: read together, the withdrawal could take it unshown (H7), as the order of reading decides
+    w.put(w.asker, P.Withdraw(key=again))
     w.settle()
     asker_ended(w)
     w.settle()
@@ -1298,7 +1300,9 @@ def _run_ended() -> World:
     w = asked()
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
     w.settle()
-    w.put(w.asker, P.Withdraw(key=w.ask("again?")))
+    again = w.ask("again?")
+    w.settle()  # shown first: read together, the withdrawal could take it unshown (H7), as the order of reading decides
+    w.put(w.asker, P.Withdraw(key=again))
     w.settle()
     asker_ended(w)
     w.settle()

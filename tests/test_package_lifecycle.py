@@ -92,7 +92,22 @@ SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],
                  "tools": ["entelia/workspace", "entelia/sandbox", "entelia/mcp", "entelia/auth"]}
 
 
+def provisioned_sandbox(doc: dict) -> None:
+    """The session's Sandbox provisioned by the definition's provider (session.md, kind ``provisioned``): the
+    standard definition now gives each Agent its own through a session provider, so no ``prov`` reaches the
+    definition's provider from a session there; this operator's change restores the provisioned path."""
+    sessions = doc["services"]["sessions"]["init"]
+    sessions["grants"]["sandbox"] = "$grant:sandbox"
+    sessions["services"] = [s for s in sessions["services"] if s["name"] != "sandbox"] + [{
+        "name": "sandbox", "kind": "provisioned", "grant": "sandbox",
+        "call": {"op": "prov", "type": "std.sandbox", "def": {}},
+        "bind": {"op": "bind", "field": "ws", "grant": "workspace",
+                 "call": {"op": "narrow", "prefix": "/users/{principal}", "mode": "rw"}},
+        "end": {"op": "dispose"}, "lend": {"op": "narrow"}}]
+
+
 @pytest.mark.pools(SPLIT_CONTROL)
+@pytest.mark.definition(provisioned_sandbox, {})
 def test_a_delayed_provisioning_is_refused_and_a_restore_brings_the_policy_back(deployment):
     """A session asked for before the withdrawal, whose ``prov`` reaches the provider after it, is
     refused ``withdrawn`` (the provider reads its own committed policy; no Worker has a lock file
