@@ -125,5 +125,7 @@ def test_while_the_ledger_is_lost_reads_and_writes_wait_and_are_served_when_it_i
     assert (d.dir / "ws" / PATH.lstrip("/")).read_text() == "hello"
     away.rename(path)
     back = time.monotonic()
-    assert d.done(ALICE, sid, "r")["result"]["ok"]["text"] == "hello" and "ok" in d.done(ALICE, sid, "w")["result"]
+    # The read and the write wait together, neither acknowledged: workspace.md §7 promises no order between them, only
+    # an atomic replace, so the read sees the old file or the new one, never a mix.
+    assert d.done(ALICE, sid, "r")["result"]["ok"]["text"] in ("hello", "new") and "ok" in d.done(ALICE, sid, "w")["result"]
     assert time.monotonic() - back < 30 and c.file("read", PATH)["ok"]["text"] == "new"
