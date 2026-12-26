@@ -411,7 +411,7 @@ SEL's effect ledger (README §4) for every operation that is not local.
 |---|---|---|
 | S1 | `reply {key, req, out}` | the caller's end |
 | S2 | a new scoped end (other side of a duplicate), with the `narrow`/`derive` reply | the caller's end |
-| S3 | a new resolver end, with the `resolver` reply; at `close`, resolver ends with the `close` reply; [new] in `HANDING`, a hand-over resolver with the reply to `resolver` through manage | the caller's end; manage |
+| S3 | a new resolver end, with the `resolver` reply; at `close`, resolver ends with the `close` reply; [new] in stage `handing`, a hand-over resolver with the reply to `resolver` through manage | the caller's end; manage |
 | S4 | a settled resolver end given back (transfer over itself) | that resolver end |
 | S5 | close of a returned channel | — |
 | S6 | at the end, every remaining end given back | itself |
@@ -432,10 +432,11 @@ a handler (§4).
 | `conditional` [new] | bool, false | conditional changes are offered | — | creation | true ⇒ `nonrepeatable` | — |
 | `limits` [new] | `Limits`, creator's | Part I §4.2 `describe.limits` | — | creation | never changes (F1) | — |
 | `attach_excluded` [new] | list[str], `["**/.entelia"]` | paths no attachment gives | — | creation | contains the default; never shrinks | 16 × 256 B |
-| `manage` [new] | Endpoint \| null, creator's | the management end | SF `serve` (cleared when its channel closes) | creation / when closed | never in `scopes` | — |
-| `phase` [new] | `SERVING \| CLOSING \| HANDING \| ENDED`, `SERVING` | the control state (`HANDING`: the `close` was answered with `more`, the rest not yet handed over; B2 of 28 December) | `ctx.enter` in SF | — | only advances | — |
-| `closer` [new] | `Job \| null`, null | the accepted `close` call, answered at the end | SF `serve` (set), SF `closing` (answered) | at `close` | set iff `phase ≠ SERVING` | one job |
-| `scopes` | list[`Scope {end, prefix, mode}`], creator's | who may use which files | SF `serve` (`narrow`, `derive` add; a closed channel removes) | creation, `narrow`/`derive` / channel closed | each `end` at most once [new: stated]; `prefix` a normalized `Path`; `mode ∈ {r, rw}`; an entry only while its channel is open; a narrowed entry within its parent's when made | state bound; ~100 B each |
+| `manage` [new] | Endpoint \| null, creator's | the management end | K6 (cleared when its channel closes) | creation / when closed | never in `scopes` | — |
+| `step` [new] | `SERVE \| RECOVER \| ADOPT \| SWEEP \| CLOSING \| HANDING \| ENDED`, `SERVE` | the control state (§5) | `ctx.enter` in SF | — | `CLOSING` only with `stage = closing`, `HANDING` only with `stage = handing`; `ENDED` never left | — |
+| `stage` [new] | `open \| closing \| handing`, `open` | how far ending has gone (`handing`: the `close` was answered with `more`, the rest not yet handed over; B2 of 28 December) | SF `SERVE` (`closing`, with the `close` call's C2), SF `CLOSING` (`handing`, at C6) | — | only advances | — |
+| `closer` [new] | `Job \| null`, null | the accepted `close` call, answered at the end | SF `SERVE` (set), SF `CLOSING` (answered) | at `close` | set iff `stage ≠ open` | one job |
+| `scopes` | list[`Scope {end, prefix, mode}`], creator's | who may use which files | SF `SERVE` (`narrow`, `derive` add); K6 (a closed channel removes) | creation, `narrow`/`derive` / channel closed | each `end` at most once [new: stated]; `prefix` a normalized `Path`; `mode ∈ {r, rw}`; an entry only while its channel is open; a narrowed entry within its parent's when made | state bound; ~100 B each |
 | `work` | list[`Job {via, key, req}`], [] | calls accepted, not yet served | H R1 (append), SF (remove when served) | read / served | each `(via, key)` once; with `answers` ≤ 32 | 32 |
 | `answers` | list[`Answer {job, out}`], [] | replies decided by handlers, owed | H R2–R6, R9 (append), SF (sent) | refusal / sent | every entry's `via` is kept (`needs`) | 32 |
 | `record` | list[`Kept {job, st, out, call_id, made, given}`], [] | each served call: `INTENT` (begun, outcome open), `UNCERTAIN` (caller told `uncertain`), `DONE` (answer recorded) | SF (append; settle), H R10 (drop released `DONE`), SF (drop on channel close, on resolution) | served / `DONE` and released, or its channel closed | the answer sent is the answer recorded; `INTENT`/`UNCERTAIN` never dropped by a release or a close; ≤ 64 unsettled per end | state bound |
@@ -443,7 +444,7 @@ a handler (§4).
 | `resolvers` | dict[Endpoint, `Resolver {of, by, calls, rights}`], {} | live resolver channels; `by = manage` marks one handed over to the management end's holder (at `close` or in `HANDING`) | SF (`resolver` adds; settled ones go back; `record_resolution` shrinks `calls`) | `resolver` / all calls settled, or channel closed | `calls` ⊆ unsettled `call_id`s of `of`; [new] a hand-over resolver made in `HANDING` has `of = manage` and `calls` ⊆ unsettled `call_id`s of any end, ≤ 64; an unsettled `call_id` is in at most one resolver with `by = manage` | 256 |
 | `ledger_id`, `ledger_seq` | str "", int 0 | the effect ledger bound and its highest reservation | SF (first effect; each reservation) | first effect | `ledger_seq` only grows | — |
 | `calls`, `links`, `next_key` | {}, {}, 0 | the Workspace's own calls | never | — | always empty / 0 | — |
-| `swept_at` [new] | int, 0 | the Worker clock (s) when abandoned uploads were last swept | SF `serve` guard (f) | first sweep | only grows | — |
+| `swept_at` [new] | int, 0 | the Worker clock (s) when abandoned uploads were last swept | SF `SWEEP` | first sweep | only grows | — |
 | `strays` | int, 0 | messages that name nothing it holds | H R3, R11–R14 | — | only grows | — |
 
 **Not in state:** file contents, parts, versions (parts are staged in the storage [now, `ws/parts.py:13-16`]).
@@ -452,62 +453,75 @@ every other field at its default [now, `std/keyed.py:111-115`].
 
 ## 4. Handlers
 
-Every handler changes state only; replies, transfers and closes are done by a state function. "Role" is [new]: today
+Every handler changes state only; replies, transfers and closes are done by a state function. The "Control state"
+column names the `stage` (`open`, `closing`, `handing`) or `ENDED`; rows are taken in every `step`. "Role" is [new]: today
 `no_scope`, `read_only`, `out_of_scope` and `bad_request` are decided in `invoke`, after a commit (§9, row 12).
 
 | # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|---|
-| H1 | Part I §4 | `call {key, req}` (R1) | scoped | the end's scope: `prefix`, `mode` | `SERVING`; in `CLOSING` and `HANDING` only the settlement operations | call shape; `op` in OPS; size; key ≥ `low`; typed request schema of the op [new]; path normalized, within `prefix`, not hidden [new]; `mode == rw` for a change (`write_status` is a read) [new]; for `move` both paths | `work += job`; or `answers += refused(bad_request {field} \| out_of_scope \| read_only)` | consume | `serve` / `closing` / `handing` |
-| H2 | Part I §4, management | `call` (R2) | manage | the management role | `SERVING` (not `unsettled`, `resolver`: H3 `not_permitted`) | as H1 | `work += job` | consume | `serve` |
-| H2a | Part I §8 (B2 of 28 December) | `call unsettled \| resolver` (R9a) [new] | manage | the management role, over the rest | `HANDING` | as H1; `resolver`: 1..64 distinct `calls`, each an unsettled `call_id` of some end not already in a resolver with `by = manage`, else `answers += refused(unknown_call)` | `work += job` | consume (or defer by H10 while `resolvers` holds 256, until one is given back) | `handing` |
-| H3 | Part I §3 | `call` (R1, R2) with no role for it | other, or a role lacking the op | none | `SERVING` | — | `answers += refused(no_scope)` (other end) or `refused(not_permitted)` | consume | `serve` |
-| H4 | [`tool.md`](tool.md) §4.2 | `call check_effect \| record_resolution \| resolver \| reconcile \| unsettled` | resolver | its `rights` and `calls` [now, `std/tool.py:149-153`] | `SERVING`, `CLOSING`, `HANDING` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `serve` / `closing` / `handing` |
+| H1 | Part I §4 | `call {key, req}` (R1) | scoped | the end's scope: `prefix`, `mode` | `open`; in `closing` and `handing` only the settlement operations | call shape; `op` in OPS; size; key ≥ `low`; typed request schema of the op [new]; path normalized, within `prefix`, not hidden [new]; `mode == rw` for a change (`write_status` is a read) [new]; for `move` both paths | `work += job`; or `answers += refused(bad_request {field} \| out_of_scope \| read_only)` | consume | `SERVE` |
+| H2 | Part I §4, management | `call` (R2) | manage | the management role | `open` (not `unsettled`, `resolver`: H3 `not_permitted`) | as H1 | `work += job` | consume | `SERVE` |
+| H2a | Part I §8 (B2 of 28 December) | `call unsettled \| resolver` (R9a) [new] | manage | the management role, over the rest | `handing` | as H1; `resolver`: 1..64 distinct `calls`, each an unsettled `call_id` of some end not already in a resolver with `by = manage`, else `answers += refused(unknown_call)` | `work += job` | consume (or defer by H10 while `resolvers` holds 256, until one is given back) | `SERVE` |
+| H3 | Part I §3 | `call` (R1, R2) with no role for it | other, or a role lacking the op | none | `open` | — | `answers += refused(no_scope)` (other end) or `refused(not_permitted)` | consume | `SERVE` |
+| H4 | [`tool.md`](tool.md) §4.2 | `call check_effect \| record_resolution \| resolver \| reconcile \| unsettled` | resolver | its `rights` and `calls` [now, `std/tool.py:149-153`] | `open`, `closing`, `handing` | `beyond(r, req)` | `work += job`; or `answers += refused(not_permitted \| unknown_call)` | consume | `SERVE` |
 | H5 | README §1 | malformed `call` (R3) | any | — | any | — | `strays += 1` | consume | none |
 | H6 | README §1 | `call`, unknown op (R4) | any | — | any | — | `answers += refused(unknown_op)` | consume | the current state's function |
 | H7 | README §7 | `call`, no room for request or answer (R5) | any | — | any | — | `answers += refused(too_large)` | consume | the current state's function |
 | H8 | README §1 | `call`, released key (R6) | any | — | any | — | `answers += refused(released)` | consume | the current state's function |
-| H9 | README §1 | repeated key (R7) | any | as H1 | `SERVING`, `CLOSING`, `HANDING` | — | `work += job` (the state function answers from the record or `conflict`) | consume | `serve` / `closing` / `handing` |
+| H9 | README §1 | repeated key (R7) | any | as H1 | `open`, `closing`, `handing` | — | `work += job` (the state function answers from the record or `conflict`) | consume | `SERVE` |
 | H10 | README §7 | `call` that cannot be taken now (R8) | any | — | any | — | none | **defer**, until: an answer is sent or a call served (room); the waiting copy is served; the earlier key is read | the current state's function |
-| H11 | Part I §8 | a well-formed `call` after `close` accepted (R9) that is neither a repeat (H9) nor a settlement operation through a scoped end (H1) or a resolver end (H4), nor (in `HANDING`) H2a | any | — | `CLOSING`, `HANDING` | call shape | `answers += refused(ending)` [new] | consume | `closing` / `handing` |
-| H11a | Part I §8 | any well-formed `call` after the `close` answer (R9) | any | — | `ENDED` | call shape | a repeat of a recorded key: `answers +=` the recorded answer, or `refused(conflict)` for another request; every other call, settlement included: `answers += refused(ending)` [new] | consume | `ended` |
-| H12 | README §1 | `release {below}` (R10) | any | the end's own keys | any | — | `low[via] = max(below, low)`; drop told `DONE` entries below it | consume; **defer** while a call of that end below `below` is in `work` or `answers`, until it is answered | `serve` |
+| H11 | Part I §8 | a well-formed `call` after `close` accepted (R9) that is neither a repeat (H9) nor a settlement operation through a scoped end (H1) or a resolver end (H4), nor (in `handing`) H2a | any | — | `closing`, `handing` | call shape | `answers += refused(ending)` [new] | consume | K1 sends |
+| H11a | Part I §8 | any well-formed `call` after the `close` answer (R9) | any | — | `ENDED` | call shape | a repeat of a recorded key: `answers +=` the recorded answer, or `refused(conflict)` for another request; every other call, settlement included: `answers += refused(ending)` [new] | consume | `ENDED` sends |
+| H12 | README §1 | `release {below}` (R10) | any | the end's own keys | any | — | `low[via] = max(below, low)`; drop told `DONE` entries below it | consume; **defer** while a call of that end below `below` is in `work` or `answers`, until it is answered | `SERVE` |
 | H13 | README §1 | malformed `release` (R11) | any | — | any | — | `strays += 1` | consume | none |
 | H14 | README §8a | `reply` (R12) | any | — | any | none correlates | `strays += 1` (not when both ends are ours) | consume; never answered | none |
 | H15 | README §8a | another protocol message (R13) | any | — | any | — | `strays += 1` [new; now deferred for ever, `std/keyed.py:187-191`] | consume; never answered | none |
 | H16 | README §8a | bytes (R14) | any | — | any | — | `strays += 1` | consume | none |
 
-R15 (a returned end) is no message: `serve` finds it in the view (S5).
+R15 (a returned end) is no message: K6 finds it in the view (S5).
 
 ## 5. State functions
 
-The control field is `phase`. Each function is one activation's work; `ctx.enter` takes effect after its commit.
+[now] one state function `serve` that recovers, serves, adopts, tidies and sweeps. [new, README §8a] The control field
+is `step` (the shared Tool field, `tool.md` §II.5); a separate committed `stage` (`open → closing → handing`) says how
+far ending has gone, so that serving, which stays one state, can run in every stage. Each function is one
+activation's work; `ctx.enter` takes effect after its commit.
 
-### 5.1 `serve` (`SERVING`) [now, `std/tool.py:156-173`]
+| State | Responsibility | Waits for | Sends / outside | Next |
+|---|---|---|---|---|
+| `SERVE` | serve each accepted call once (§5.1) | calls | replies, new ends | `RECOVER`, `ADOPT` (shared); `SWEEP` when due (`stage = open`); `CLOSING` (`stage = closing`) or `HANDING` (`stage = handing`) when nothing is left to serve |
+| `RECOVER`, `ADOPT` | as `tool.md` §II.5.2, §II.5.3 | | | `SERVE` |
+| `SWEEP` | remove abandoned uploads (a sweep) | `swept_at + 3600` | storage `tree`, `remove`; no call, no reply | `SERVE` |
+| `CLOSING` | answer `close`, handing unsettled entries over as resolvers | nothing owed | resolvers, the `close` reply | `SERVE`, `HANDING`, `ENDED` |
+| `HANDING` | keep the rest until handed over or settled | settlement calls, H2a, the operator | nothing of its own | `SERVE`, `ADOPT`, `ENDED` |
+| `ENDED` | answer what is owed, give every end back, terminate | no end in view | replies (H11a), give-backs | — |
 
-1. **Meaning.** Answer every accepted call once, recover intents an earlier activation left, and keep channels tidy.
-2. **Precondition.** `phase == SERVING`; the committed state meets §3's invariants.
-3. **Guards, in priority order.** (a) `answers` not empty → send them; (b) an `INTENT` entry this activation did not
-   make → recover it; (c) `work` not empty → serve the oldest call (in an `idempotent` Workspace a read may pass a
-   change while the ledger cannot be used [now, `std/tool.py:175-183`]); (d) an `UNCERTAIN` entry whose caller is
-   gone and that the operator settled in the ledger → mark it `DONE`; (e) released or closed entries, settled
-   resolvers, returned channels → tidy; (f) the backend stages parts (`place`) and the Worker clock is at least
-   `swept_at + 3600` → sweep abandoned uploads. None holds → return unchanged (Rest).
+### 5.1 `SERVE` [now, `std/tool.py:156-173`]
+
+1. **Meaning.** Answer every accepted call once (the shared `SERVE` of `tool.md` §II.5.1, with the Workspace's steps).
+2. **Precondition.** `step == SERVE`; the committed state meets §3's invariants.
+3. **Guards, in priority order.** (a) an `INTENT` entry at activation start → enter `RECOVER`; (b) K (`tool.md`
+   §II.5: owed answers, released entries, settled resolvers, returned channels); (c) `work` not empty → serve the
+   oldest call (in an `idempotent` Workspace a read may pass a change while the ledger cannot be used [now,
+   `std/tool.py:175-183`]); (d) the Workspace's own, with nothing left in `work`: `stage = closing` → enter `CLOSING`;
+   `stage = handing` → enter `HANDING`; `stage = open`, the backend stages parts (`place`) and the Worker clock is at
+   least `swept_at + 3600` → enter `SWEEP`; (e) an orphan due for adoption → enter `ADOPT` (`tool.md`). None holds →
+   return unchanged (Rest).
 4. **Private state.** Reads all of §3. Changes `answers`, `work`, `record`, `scopes`, `resolvers`, `ledger_*`,
-   `swept_at`, `closer`, `phase`.
-5. **Channel operations, in order.** (a) send each `answers` reply (S1); (b) recovery: send `uncertain` (S1); (c) per
-   call: the reply (S1); for `narrow`/`derive` first `duplicate(via)`, then the reply carrying the new end (S2); for
-   `resolver`, `duplicate(via)` and the reply (S3); (d) none (state only); (e) give back resolvers whose calls are all settled (S4); close
-   each returned channel not in `needs` (S5), removing its scope, its released records and its `low`.
+   `closer`, `stage`.
+5. **Channel operations, in order.** K's sends (owed replies, S1; settled resolvers given back, S4; each returned
+   channel not in `needs` closed, S5, removing its scope, its released records and its `low`); per call: the reply
+   (S1); for `narrow`/`derive` first `duplicate(via)`, then the reply carrying the new end (S2); for `resolver`,
+   `duplicate(via)` and the reply (S3).
 6. **Backend operations.** In (c), only for a non-local operation, once per call, after the scope check, by the
    table below. Local operations (`narrow`, `derive`, `attach`, `describe`, `holders`, `close`, settlement) call no
    storage backend; settlement uses the effect ledger (§5.4). `attach` builds the attachment from `scopes`, `driver`,
    `resource` and `attach_excluded`, and a credential reference where the backend can, minted as
-   [`attachment.md`](attachment.md) §4.2 says. In (f): `tree` of the staging place, then `remove` of each upload with
-   no part newer than 24 h (`parts.sweep`); no call, no reply.
+   [`attachment.md`](attachment.md) §4.2 says. The sweep's storage operations are `SWEEP`'s (§5.1a).
 7. **Commit positions.**
    - **C0**: after (a), a commit of its own only if the answers are large (`send_answers`); then a commit of what was
      read, if large (`keep_what_came`).
-   - **C1**, per recovered intent: the entry `UNCERTAIN` and its `uncertain` reply.
+   - **C1**, per recovered intent (`RECOVER`, `tool.md` §II.5.2): the entry `UNCERTAIN` and its `uncertain` reply.
    - Per call, by class:
      - local operation: **C2** the entry `DONE`, any new end and the reply, one commit;
      - `idempotent`: invoke, then **C2** the entry `DONE` and the reply; [new] if the backend raised `Unknown` on a
@@ -515,11 +529,12 @@ The control field is `phase`. Each function is one activation's work; `ctx.enter
      - `nonrepeatable` [new]: **C3** the entry `INTENT` with its `call_id` (ledger row made, `unfenced`); then the
        ledger reservation; then invoke once; then **C4** `DONE` or `UNCERTAIN` and the reply;
      - a repeat: **C2** the recorded answer (or `conflict`), nothing recorded.
-   - **C5**, by the SDK at return: (d), (e), and `swept_at` after (f).
-8. **Next control state.** `SERVING`; serving an accepted `close` sets `closer` and `ctx.enter(CLOSING)` in its
-   commit (C2).
-9. **Rest or release.** Rest when guards (a)–(f) found nothing. A sweep whose `tree` or `remove` fails
-   (`NotSent`, `Unknown`) stops there and commits `swept_at` all the same; the next sweep is due an hour later. `NotHere` (this Worker cannot reach the backend:
+   - **C5**, by the SDK at return: K's tidying, and the `ctx.enter` of (d) or (e).
+8. **Next control state.** `RECOVER`, `ADOPT`, `SWEEP`, `CLOSING`, `HANDING`, or `SERVE`. Serving an accepted
+   `close` sets `closer` and `stage = closing` in its commit (C2); `SERVE` goes on serving what is left, then (d)
+   enters `CLOSING`.
+9. **Rest or release.** Rest when no guard holds (with `RetryLater` until `adopt_next` or `swept_at + 3600`, whichever
+   is due first, when one is pending). `NotHere` (this Worker cannot reach the backend:
    `targets.resolve` fails) before an intent: nothing committed for that call, another Worker serves it. A ledger
    that cannot be used: no intent, the call stays in `work`, `RetryLater`.
 10. **Recovery if the Worker is lost.** Before C0/C2: the messages are unread again and handled anew. `idempotent`,
@@ -529,10 +544,19 @@ The control field is `phase`. Each function is one activation's work; `ctx.enter
     (b). `nonrepeatable`: after C3 and before the reservation: the next activation closes the reservation (`unsettled`)
     and answers `uncertain`; `reconcile` can then say `not_happened`; after the reservation, before or during the
     backend call, or after it and before C4: `uncertain`, never invoked again (H_NR); `reconcile` as §5.4. After C4
-    or C1: the recorded answer is sent again on a repeat. During a sweep, before C5: the next activation sweeps again;
-    removing an upload already removed finds nothing. A part written by another Worker into an upload the sweep is
-    removing (possible only after 24 h without a part) leaves a gap: `write_end` is refused `missing_part`, and
-    `write_status` tells the client where to go on.
+    or C1: the recorded answer is sent again on a repeat.
+
+### 5.1a `SWEEP` [new as a state; now a background thread, §9 row 16]
+
+1. **Meaning.** Remove uploads abandoned for 24 h. 2. **Precondition.** `stage = open`; the backend has `place`;
+`swept_at + 3600 ≤ now`. 3. **Guards.** K; then act. 4. **State.** `swept_at`. 5. **Channels.** K's; no call, no reply.
+6. **Backend.** `tree` of the staging place, then `remove` of each upload with no part newer than 24 h
+(`parts.sweep`). 7. **Commits.** **C5s**: `swept_at = now` with `ctx.enter(SERVE)`; a `tree` or `remove` that fails
+(`NotSent`, `Unknown`) stops the sweep there and `swept_at` is committed all the same; the next sweep is due an hour
+later. 8. **Next.** `SERVE`. 9. **Rest.** Never. 10. **Recovery.** Lost before C5s: `SERVE` enters `SWEEP` again and it
+sweeps again; removing an upload already removed finds nothing. A part written by another Worker into an upload the
+sweep is removing (possible only after 24 h without a part) leaves a gap: `write_end` is refused `missing_part`, and
+`write_status` tells the client where to go on.
 
 **Per operation, inside (c):**
 
@@ -552,59 +576,54 @@ The control field is `phase`. Each function is one activation's work; `ctx.enter
 | check, record, resolver, reconcile, unsettled | §5.4 | the effect ledger; `reconcile` also `tag_of` | §5.4 |
 | `narrow`, `derive` | the caller's end still open; `narrow` within scope, else `beyond_scope` | none | `scopes` has the new entry iff the answer is `ok` |
 | `attach` | [`attachment.md`](attachment.md) §5 | none | an attachment for exactly the asked scope; nothing else changes |
-| `close` | management | none | `closer` set; `CLOSING` |
+| `close` | management | none | `closer` set, `stage = closing` (C2) |
 
 Every storage operation above, `uploads` and `cancel_upload` included, takes the per-class path of item 7 (C2 or
 C3–C4); only the rows marked "none" are local.
 
-### 5.2 `closing` (`CLOSING`) [new]
+### 5.2 `CLOSING` [new]
 
-1. **Meaning.** Finish what was accepted before `close`, hand over unsettled entries, give every end back.
-2. **Precondition.** `closer` set.
-3. **Guards.** (a) `answers` not empty → send; (b) `work` not empty (calls accepted before `close`, repeats,
-   settlement calls, H1, H4, H9) or an `INTENT` entry → serve or recover as `serve` (c), (b); (c) otherwise → answer
-   `closer`.
-4. **Private state.** As `serve`; then `resolvers`, `closer`.
-5. **Channel operations.** As `serve` (a)–(c); then, for each end with `UNCERTAIN` entries among the oldest that fit
-   (at most 64 `call_id`s and the reply's room; B2 of 28 December), `duplicate(end)` as a resolver for those
-   `call_id`s (`by = manage`), carried in the `close` reply (S3), with `more: true` iff any `UNCERTAIN` entry was left
-   out.
-6. **Backend operations.** Only those of `serve` (c) for calls accepted before `close`, and the effect ledger for
-   settlement (§5.4).
-7. **Commit positions.** As `serve` C0–C4 for remaining calls; then **C6**: the resolvers, the `close` reply and
-   `ctx.enter(ENDED)`, or [new] `ctx.enter(HANDING)` when the reply says `more: true`. The activation ends with C6
-   (README §8a); `ended` gives the ends back.
-8. **Next control state.** `ENDED` or `HANDING` at C6.
-9. **Rest or release.** Releases after C6; never rests with `closer` unanswered.
-10. **Recovery.** Before C6: `closing` runs again from committed state (the resolvers are made again; the earlier
-    duplicates were never committed). After C6: `ended` or `handing`.
+1. **Meaning.** Answer `close`: hand the unsettled entries over as resolvers, then end or keep the rest.
+2. **Precondition.** `stage = closing`; `closer` set and unanswered; entered by `SERVE` (d).
+3. **Guards.** (0) `work` not empty (calls accepted before `close`, repeats, settlement calls, H1, H4, H9), an answer
+   owed or an `INTENT` entry → enter `SERVE`, nothing else; (a) otherwise → answer `closer`.
+4. **Private state.** `resolvers`, `closer`, `stage`.
+5. **Channel operations.** K's; for each end with `UNCERTAIN` entries among the oldest that fit (at most 64
+   `call_id`s and the reply's room; B2 of 28 December), `duplicate(end)` as a resolver for those `call_id`s
+   (`by = manage`), carried in the `close` reply (S3), with `more: true` iff any `UNCERTAIN` entry was left out.
+6. **Backend operations.** The effect ledger: `unsettled`, read only.
+7. **Commit positions.** **C6**: the resolvers, the `close` reply and `ctx.enter(ENDED)`, or [new] `stage = handing`
+   and `ctx.enter(HANDING)` when the reply says `more: true`. The activation ends with C6 (README §8a); `ENDED` gives
+   the ends back.
+8. **Next control state.** `SERVE` (0); `ENDED` or `HANDING` at C6.
+9. **Rest or release.** Never rests with `closer` unanswered: it acts or enters `SERVE`.
+10. **Recovery.** Before C6: `CLOSING` runs again from committed state (the resolvers are made again; the earlier
+    duplicates were never committed). After C6: `ENDED` or `HANDING`.
 
-### 5.2a `handing` (`HANDING`) [new] (decision B2 of 28 December)
+### 5.2a `HANDING` [new] (decision B2 of 28 December)
 
 1. **Meaning.** Keep the rest of the unsettled entries until each is settled or handed over to the management end's
    holder; then end.
-2. **Precondition.** `closer` answered at C6 with `more: true`.
-3. **Guards, in priority order.** (a) `answers` not empty → send; (b) `work` not empty (H1, H4 settlement calls, H9
-   repeats, H2a) → serve the oldest; (c) an `UNCERTAIN` entry whose caller is gone and that the operator settled →
-   `DONE` (as `serve` (d)); (d) settled resolvers, returned channels → tidy (as `serve` (e)); (e) **no `UNCERTAIN`
-   entry whose `call_id` is in no resolver with `by = manage`** → `ctx.enter(ENDED)`. None holds → Rest.
-4. **Private state.** `answers`, `work`, `record`, `resolvers`, `phase`.
-5. **Channel operations.** Replies (S1); for H2a `resolver`: `duplicate(manage)` as a resolver with `of = manage`,
-   `by = manage` and the asked `calls`, carried in the reply (S3); settled resolvers given back (S4); returned channels
-   closed (S5).
-6. **Backend operations.** The effect ledger only, as §5.4 (`unsettled` through manage: the ledger's `unsettled`
-   filtered to `call_id`s in no `by = manage` resolver, oldest first, ≤ 64 per page, `next` as README §7).
-7. **Commit positions.** Per call, **C2** as §5.4 (a hand-over `resolver`: the new `resolvers` entry, its end and the
-   reply, one commit); **C5** for (c), (d); **C9**: `ctx.enter(ENDED)` alone, at (e).
-8. **Next control state.** `HANDING`; `ENDED` at C9.
+2. **Precondition.** `stage = handing`: `closer` answered at C6 with `more: true`.
+3. **Guards, in priority order.** (0) `work` not empty (H1, H4 settlement calls, H9 repeats, H2a), an answer owed or an
+   `INTENT` entry → enter `SERVE`; (a) **no `UNCERTAIN` entry whose `call_id` is in no resolver with `by = manage`** →
+   enter `ENDED`; (b) an orphan due for adoption (`tool.md` §II.5.3) → enter `ADOPT`. None holds → Rest.
+4. **Private state.** `step` only; the entries change in `SERVE` (settlement, H2a's hand-over resolvers) and `ADOPT`.
+5. **Channel operations.** K's only.
+6. **Backend operations.** None. (`unsettled` through manage, served by `SERVE` as §5.4: the ledger's `unsettled`
+   filtered to `call_id`s in no `by = manage` resolver, oldest first, ≤ 64 per page, `next` as README §7; a hand-over
+   `resolver` (H2a): `duplicate(manage)` with `of = manage`, `by = manage` and the asked `calls`, carried in its reply,
+   S3, the new `resolvers` entry, its end and the reply in one commit C2.)
+7. **Commit positions.** **C9**: `ctx.enter(ENDED)` alone, at (a); or the `ctx.enter` of (0) or (b).
+8. **Next control state.** `SERVE`, `ADOPT`, `ENDED`, or `HANDING`.
 9. **Rest or release.** Rest while entries remain unhanded and nothing is owed: it holds no Worker and waits for the
-   management holder, a caller's settlement or the operator's decision (adopted at (c)). No `RetryLater` and no time
-   limit: a wait proves nothing about an effect. If `manage`'s channel has closed, H2a can no longer arrive; the
-   Workspace still waits, as Part I §8 says.
-10. **Recovery.** Before a C2: the call is read again and served (a resolver duplicated again; the earlier duplicate
-    was never committed). Before C9: (e) is checked again. After C9: `ended`.
+   management holder, a caller's settlement or the operator's decision (adopted by `ADOPT`; its `RetryLater` wake
+   only looks at the ledger again and is never a time limit: a wait proves nothing about an effect). If `manage`'s
+   channel has closed, H2a can no longer arrive; the Workspace still waits, as Part I §8 says.
+10. **Recovery.** Before a C2 (in `SERVE`): the call is read again and served (a resolver duplicated again; the earlier
+    duplicate was never committed). Before C9: (a) is checked again. After C9: `ENDED`.
 
-### 5.3 `ended` (`ENDED`) [new]
+### 5.3 `ENDED` [new]
 
 1. **Meaning.** Answer what is owed, give every end back, terminate.
 2. **Precondition.** `closer` answered (C6) and, if it said `more: true`, every entry settled or handed over (C9).
@@ -622,7 +641,7 @@ C3–C4); only the rows marked "none" are local.
 
 ### 5.4 Settlement operations
 
-Served in `serve` (c) and `closing` (b) as local operations, whatever the class: no intent, one commit **C2** that
+Served in `SERVE` (c), in every stage, as local operations, whatever the class: no intent, one commit **C2** that
 holds the call's `DONE` entry, its reply and every state change below. The effect ledger is used before C2; if it
 cannot be used, nothing is committed for the call, it stays in `work`, and the activation ends `RetryLater`.
 
@@ -703,11 +722,11 @@ Workspace Workers' code.
 
 W is a commit of the Workspace, C of a caller.
 
-1. **Normal read** (`idempotent`). C: `call {1, read /u/a/x}`. W: H1 → `work`; `serve`: `read_version`; C2 `DONE`,
+1. **Normal read** (`idempotent`). C: `call {1, read /u/a/x}`. W: H1 → `work`; `SERVE`: `read_version`; C2 `DONE`,
    `reply ok {text, version}`.
 2. **Narrow.** C: `call {2, narrow /u/a/sub r}`. W: `duplicate`; C2 `Scope(new, /u/a/sub, r)`, reply `ok {ep}` with
    the new end.
-3. **Refused.** C: `call {3, write /u/b/y}` through `/u/a`. W: H1 `answers += out_of_scope`; `serve` sends it; storage
+3. **Refused.** C: `call {3, write /u/b/y}` through `/u/a`. W: H1 `answers += out_of_scope`; K1 sends it; storage
    untouched. Through a looked-up duplicate: H3 `no_scope`.
 4. **Edit, normal** (`nonrepeatable`) [new]. W: C3 intent; reservation; `replace_if(v7)` → `Done(v8)`; C4 `ok
    {version: v8}`.
@@ -715,19 +734,19 @@ W is a commit of the Workspace, C of a caller.
 6. **Partly failed: write, no answer from the storage** [new]. `write` raises `Unknown`; C2a entry; C2b `uncertain`.
    C, the path's only writer, sends the same write under a new key: `ok`. The first entry stays, listed by
    `unsettled`; on `filesystem` and `s3` it is not superseded (nothing fenced).
-7. **Recovered.** W1: C3 intent; `replace_if` → `Done(v8)`; lost. W2: `serve` (b): ledger `unsettled`; C1 `uncertain
+7. **Recovered.** W1: C3 intent; `replace_if` → `Done(v8)`; lost. W2: `SERVE` (a) → `RECOVER`: ledger `unsettled`; C1 `uncertain
    {call_id}`. C: `check_effect` → `reconcile` finds the tag → `happened`.
-8. **Stopped** [new]. Manage: `call {9, close}`. W: C2 `closer`, `CLOSING`. `closing`: one accepted read answered;
+8. **Stopped** [new]. Manage: `call {9, close}`. W: C2 `closer`, `stage = closing`; `SERVE`: one accepted read answered; then `CLOSING`,
    C6: two unsettled entries of end E become a resolver, reply `ok {unknown: [...], resolvers: [{ep, calls}]}`,
-   `ENDED`. A late `write` through E: H11a `refused(ending)`; `ended`: C8 that reply and every end given back; then
+   `ENDED`. A late `write` through E: H11a `refused(ending)`; `ENDED`: C8 that reply and every end given back; then
    terminate.
 8a. **Closed with many unsettled entries** [new, B2]. 100 `UNCERTAIN` entries over three ends. C6: the oldest 64,
-   resolvers for their ends, `ok {unknown: [64], resolvers, more: true}`, `HANDING`. Manage: `unsettled {}` → 36
-   calls; `resolver {calls: [36 ids], rights: [check, settle]}` → C2 a hand-over resolver, reply `ok {ep}`. Meanwhile
-   a caller settles one of its own entries through its scoped end (C2). (e) holds: C9 `ENDED`; `ended` gives every
+   resolvers for their ends, `ok {unknown: [64], resolvers, more: true}`, `stage = handing`, `HANDING`. Manage: `unsettled {}` → 36
+   calls; `resolver {calls: [36 ids], rights: [check, settle]}` → `SERVE`: C2 a hand-over resolver, reply `ok {ep}`. Meanwhile
+   a caller settles one of its own entries through its scoped end (C2). `HANDING` (a) holds: C9 `ENDED`; `ENDED` gives every
    end back and terminates. Had manage's channel closed first, the Workspace would rest in `HANDING` until the
    callers or the operator settled the 36.
-9. **End given back.** C transfers its end over itself. W: `serve` (e): close, drop the scope and its settled entries.
+9. **End given back.** C transfers its end over itself. W: K6: close, drop the scope and its settled entries.
 
 ## 9. [now] versus [new], and gaps
 
@@ -765,10 +784,11 @@ W is a commit of the Workspace, C of a caller.
 | 11 | no request proof stored with a file | `tag` where `proof` |
 | 12 | `bad_request`, `no_scope`, `read_only`, `out_of_scope` decided in `invoke`, after a commit | in the handler (H1, H3) |
 | 13 | `conflict` for a part sent twice (`ws/parts.py:185`) | `part_conflict` |
-| 14 | no management end; never ends | `manage`; `CLOSING`, `HANDING` (B2), `ENDED` |
+| 14 | no management end; never ends | `manage`; `stage`; states `CLOSING`, `HANDING` (B2), `ENDED` |
 | 15 | limits are Worker configuration (`:144`) | committed `limits` (F1) |
-| 16 | abandoned uploads swept by a background thread of every Worker (`ws/parts.py:236-262`) | a guarded step of `serve` (§5.1 (f)), `swept_at` committed |
+| 16 | abandoned uploads swept by a background thread of every Worker (`ws/parts.py:236-262`) | its own state `SWEEP` (§5.1a), entered by `SERVE` when due, `swept_at` committed |
 | 17 | staging directories named by a digest of the prefix (`ws/parts.py:68-69`); no listing | `uploads` with `prefix: null` for a scope no longer held; `id` a management identifier, no authority (F) |
+| 18 | one state function `serve` recovers, serves, adopts, tidies and sweeps; `closing` and `handing` serve calls themselves | `SERVE`, `RECOVER`, `ADOPT`, `SWEEP`, `CLOSING`, `HANDING`, `ENDED`, one responsibility each; serving in every stage stays `SERVE`'s (`stage`) (README §8a, 26 December) |
 
 **Gaps found in the code:**
 
@@ -797,17 +817,19 @@ W is a commit of the Workspace, C of a caller.
 
 - every handler row H1–H16: each refusal, deferral with its condition (full, same call waiting, out of turn, release
   below a waiting call), strays for replies and notices, nothing left unread for ever;
-- `serve` per guard and per class, with the Worker killed after each commit position C0–C4 and between the backend
-  call and the commit; `closing` killed before C6 and `ended` before C8; in `CLOSING` a repeat answered from the
-  record and settlement through scoped and resolver ends served, in `ENDED` both refused `ending` except a repeat;
+- `SERVE` per guard and per class, with the Worker killed after each commit position C0–C4 and between the backend
+  call and the commit; `CLOSING` killed before C6 and `ENDED` before C8; in stage `closing` a repeat answered from
+  the record and settlement through scoped and resolver ends served (by `SERVE`; a call read in `CLOSING`'s
+  activation sends it back to `SERVE` first), in `ENDED` both refused `ending` except a repeat; [new] each state's
+  guard, and `SERVE` enters `SWEEP`, `CLOSING`, `HANDING` only with nothing left in `work`;
   [new, B2] `close` with more than 64 unsettled entries: one answer with `more: true`, `HANDING`; manage `unsettled`
   lists only what is not handed over, pages with `next`; a hand-over `resolver` naming a call already handed over or
-  settled is `unknown_call`; `unsettled`/`resolver` through manage before `HANDING` is `not_permitted`; the Workspace
-  never reaches `ENDED` while one entry is unhanded, also after manage's channel closed; `handing` killed before each
-  C2 and before C9;
+  settled is `unknown_call`; `unsettled`/`resolver` through manage before stage `handing` is `not_permitted`; the Workspace
+  never reaches `ENDED` while one entry is unhanded, also after manage's channel closed; `HANDING` killed before C9 and
+  `SERVE` before each hand-over C2;
 - [new, F] `uploads` after the staging scope's end was given back shows `prefix: null`; `cancel_upload` through a
   scoped end is `not_permitted` and through a duplicate `no_scope`, whatever `id`;
-  every row of §5.4 killed before its C2; the sweep killed before C5 and raced with a late part;
+  every row of §5.4 killed before its C2; `SWEEP` killed before C5s and raced with a late part;
 - per operation guard and postcondition; `narrow` beyond scope; scope dropped on close; answers in any order;
 - backend levels (§6): the common contract, each declared ability, each backend's own statements; no `refused` hides
   an effect (each backend made to fail before, during and after a change, the answer checked against the storage);

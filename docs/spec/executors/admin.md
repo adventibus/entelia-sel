@@ -487,9 +487,10 @@ arrive is bounded by the input API (Part I §4.1), outside the model.
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
 | `format` | int | 3 ([new] 4) | state format | — | fixed | — | — |
-| `phase` [new] | `OPEN \| ENDING \| ENDED` | `OPEN` | control state | `end` input handler (→ ENDING), `ending` (→ ENDED) | fixed field | only forward | — |
+| `phase` [new] | `SERVE \| ENDING \| ENDED` | `SERVE` | control state (A.5) | `ctx.enter` in state functions | fixed field | only forward; `ENDING`, `ENDED` only with `ending` | — |
+| `ending` [new] | bool | false | the operator's `end` was taken | `end` input handler | — | only false → true | — |
 | `ends` | map[text, Endpoint] | `{root}` | ends held, by name | `answered` handler (adds); `serve` (removes a `give` end, a given-back end) | an answer's `ep`/`left`/[new] `resolvers`; removed when given | every value owned | within `bounds.service`; [now] unchecked |
-| `orders` | list[Order] | `[]` | inputs taken, not yet carried out | input handler (adds); `serve`/`ending` (removes) | input; carried out | key unique across `orders`, `calls`, `results` | inputs of one activation |
+| `orders` | list[Order] | `[]` | inputs taken, not yet carried out | input handler (adds); `serve` (removes) | input; carried out | key unique across `orders`, `calls`, `results` | inputs of one activation |
 | `results` | map[text, Out] | `{}` | the answer of each finished order | `answered`, `serve` | answer or own refusal (`no_such_end`); [new] removed by `forget` | key in exactly one of `orders`, `calls`, `results`, `notes` (`admin.py:41-44`) | [new] 256 keys in `orders`, `calls` and `results` together, and bytes: state + `bounds.result` × (outstanding calls + `call` orders in `orders`) ≤ `bounds.state` (C1); [now] unbounded (gap A-G1) |
 | `notes` [new] | list[{key, out}] | `[]` | the notes ring: short results `no_room`, `bad_order`, `ending`, and the answers of `forget` and `end`; published, so the input API can refuse at admission while it is full | input handlers; `forget` | appended by a handler only while fewer than `limits.notes` are held; removed only by `forget` (never pushed out unread) | keys unique; `len(notes) ≤ limits.notes` | `limits.notes` (default 64) entries × (128-char key + small `out`) |
 | `limits` [new, 26 December] | `{keys: int, notes: int}` | creator; defaults `{keys: 256, notes: 64}` | the reference-implementation defaults (README §8a) for held keys and the notes ring | never | creation | — | small |
@@ -508,17 +509,17 @@ and `too_large` only.
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
 | §4.1 | input with a used key | alias | — | any | key in `orders`, `calls`, `results` or `notes` | none | consume | none |
-| §9 [new, C1] | input `call`, `deliver` or `give_back` when it cannot be taken | alias | alias credential | OPEN | key unused; well formed; 256 keys held, or `fits(state + this order + bounds.result × (outstanding calls + unsent call orders + 1))` false (`bounds.state`; *unsent call orders*: `call` orders in `orders`, taken but not yet sent) | `note(key, refused(no_room))` | consume | none |
-| §4.1 | input `call {key, to, req, give?}` | alias | alias credential | OPEN | JSON; text key unused (≤ 128 chars); `req.op` text; room as above | append `Order(call)` (its result room now counted) | consume | `serve` |
-| §4.1 | input `deliver {key, to, registry}` | alias | alias credential | OPEN | as above | append `Order(deliver)` | consume | `serve` |
-| §4.1 [new] | input `give_back {key, name}` | alias | alias credential | OPEN | as above; `name` text | append `Order(give_back)` | consume | `serve` |
-| §4.1 [new] | input `forget {key, keys}` | alias | alias credential | OPEN, ENDING | key unused; `keys` list of ≤ 256 texts | drop `results[k]` and the `notes` entry of `k` for each `k` in `keys` (outstanding keys untouched); `note(key, ok {})` | consume | none |
-| §8 [new] | input `end {key}` | alias | alias credential | OPEN | key unused | `note(key, ok {})`; `ctx.enter(ENDING)` | consume | `ending` |
-| §5.1 | input, valid unused key, unknown `op` or bad `req` | alias | — | OPEN | — | [now] none; [new] `note(key, refused(bad_order))` | consume | none |
+| §9 [new, C1] | input `call`, `deliver` or `give_back` when it cannot be taken | alias | alias credential | not `ending` | key unused; well formed; 256 keys held, or `fits(state + this order + bounds.result × (outstanding calls + unsent call orders + 1))` false (`bounds.state`; *unsent call orders*: `call` orders in `orders`, taken but not yet sent) | `note(key, refused(no_room))` | consume | none |
+| §4.1 | input `call {key, to, req, give?}` | alias | alias credential | not `ending` | JSON; text key unused (≤ 128 chars); `req.op` text; room as above | append `Order(call)` (its result room now counted) | consume | `serve` |
+| §4.1 | input `deliver {key, to, registry}` | alias | alias credential | not `ending` | as above | append `Order(deliver)` | consume | `serve` |
+| §4.1 [new] | input `give_back {key, name}` | alias | alias credential | not `ending` | as above; `name` text | append `Order(give_back)` | consume | `serve` |
+| §4.1 [new] | input `forget {key, keys}` | alias | alias credential | any | key unused; `keys` list of ≤ 256 texts | drop `results[k]` and the `notes` entry of `k` for each `k` in `keys` (outstanding keys untouched); `note(key, ok {})` | consume | none |
+| §8 [new] | input `end {key}` | alias | alias credential | not `ending` | key unused | `note(key, ok {})`; `ending = true` | consume | `serve` (then `ending`) |
+| §5.1 | input, valid unused key, unknown `op` or bad `req` | alias | — | not `ending` | — | [now] none; [new] `note(key, refused(bad_order))` | consume | none |
 | — | input not JSON or without text `op`/`key` | alias | — | any | — | none | consume | none |
-| §8 [new] | any order input except `forget`, key unused | alias | — | ENDING, ENDED | — | `note(key, refused(ending))` | consume | none |
+| §8 [new] | any order input except `forget`, key unused | alias | — | `ending` | — | `note(key, refused(ending))` | consume | none |
 | §1.1 | `call` | any | any | any | keyed shape | `answers += refused(too_large \| unknown_op)`; both ends ours: our own call settled `returned` (`keyed.py:154-156`) | consume | `tend` in the active state function |
-| §4.1 | `reply` | the called end | — | any | `calls[key]` exists, same `to`, same `req` | `results[about] = out`; keep owned ends named under `ep`, `left` (as `<key>:<name>`), [new] `resolvers` (as `<key>:resolver:<i>`); `links[to].owed` grows | consume | `serve`/`ending` (releases) |
+| §4.1 | `reply` | the called end | — | any | `calls[key]` exists, same `to`, same `req` | `results[about] = out`; keep owned ends named under `ep`, `left` (as `<key>:<name>`), [new] `resolvers` (as `<key>:resolver:<i>`); `links[to].owed` grows | consume | `serve` (releases) |
 | README §1 | `reply` uncorrelated | any | — | any | no match | `strays += 1` unless both ends are ours | consume | none |
 | README §1 | `release`, and every other well-formed standard message (`Stop`, `env`, `member`, prompts, …) | any | — | any | — | [now] `release` read and ignored; the others **deferred with no condition** (`keyed.py:187-191`, gap A-G3); [new] `strays += 1` | [new] consume | none |
 | — | uninterpretable bytes | any | — | any | — | `strays += 1` | consume | none |
@@ -532,40 +533,51 @@ function. The reply handler (`reply` row) records a service's `out` larger than 
 
 ## A.5 State functions
 
-[now] one `@state` without a control field (`admin.py:73-80`). [new] the control field `phase`, with three.
+[now] one `@state` without a control field (`admin.py:73-80`). [new] the control field `phase`, with three states, one
+responsibility each (README §8a); `ending` (set by the `end` handler) says that `end` was taken. Carrying out orders is
+the Admin User's one service and stays in `serve`, also after `end`; `ending` gives back and nothing else.
 
-**`serve` (OPEN)**
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `serve` (SERVE) | carry out each order, in input order | inputs (orders) | calls, deliveries, give-backs | `ENDING` when `ending` and nothing is outstanding |
+| `ending` (ENDING) | give every end back | no order, no outstanding call, no owed answer | every end | `ENDED` |
+| `ended` (ENDED) | terminate | no end in view | — | — |
+
+**`serve` (SERVE)**
 1. *Meaning:* carry out the orders taken, in input order, then tend the keyed bookkeeping.
-2. *Precondition:* handlers of this activation have run; `phase = OPEN`.
+2. *Precondition:* handlers of this activation have run.
 3. *Guards, per order, in priority order:* a named end (`to`, `registry` for a delivery, `give`) not in `ends` or not
    owned, or `give == to` → result `refused(no_such_end)`; [new] a `give_back` whose end has an outstanding call →
-   stays in `orders` (taken again once that call is answered); otherwise by kind.
+   stays in `orders` (taken again once that call is answered); otherwise by kind. Then (d): `ending`, no order, no
+   outstanding call, no owed answer → enter ENDING.
 4. *State:* reads `ends`, `calls`; changes `orders`, `ends`, `results`, `calls`, `links`, `answers`.
 5. *Channel operations:* `deliver`: duplicate `ends[registry]`, transfer the new end over `ends[to]`, send `env {d}`,
    `results[key] = ok {d}`. `call`: if `give`, remove it from `ends` and transfer it over `ends[to]` with
    `req.ep = ref(give)`; send `call` (keyed, `about = key`). [new] `give_back`: transfer `ends[name]` over itself, remove
-   it, `results[key] = ok {}`. Then `tend`: owed replies, `release`, closing channels whose other end came back with
-   nothing unread.
+   it, `results[key] = ok {}`. Then `tend` (shared bookkeeping, starting no request): owed replies, `release`, closing
+   channels whose other end came back with nothing unread.
 6. *Backend:* none.
 7. *Commits:* one per order, holding its removal from `orders`, its result and its sends; the first also holds the
-   handlers' changes. Then the `tend` sends in the final commit.
-8. *Next control state:* none chosen (OPEN; ENDING is entered only by the `end` handler).
+   handlers' changes. Then the `tend` sends and the `enter` of (d) in the final commit.
+8. *Next control state:* ENDING (d), else SERVE.
 9. *Rest:* no order that can be carried out and nothing to tend: the function changes nothing (Rest). Inputs keep it
-   offered (`accepts_input`), so no empty commit.
+   offered (`accepts_input`), so no empty commit. A callee that never answers keeps it in SERVE with `ending` set
+   (stated, not hidden).
 10. *Recovery:* lost before order *k*'s commit: it is still in committed `orders` and is carried out by the next Worker;
     lost after: its call was sent with its removal, so never twice; the reply waits in the channel.
 
 **`ending` (ENDING)** [new]
-1. *Meaning:* finish what was taken before `end`, then give every end back.
-2. *Precondition:* `phase = ENDING`.
-3. *Guards:* orders left → as `serve`; then no order, no outstanding call, no owed answer → give back.
-4. *State:* as `serve`; finally `ends = {}`.
-5. *Channel operations:* as `serve`; then every end transferred over itself (`give_back`, `keyed.py:296-299`).
+1. *Meaning:* give every end back.
+2. *Precondition:* `ending`; entered by `serve` (d).
+3. *Guards:* an order, an outstanding call or an owed answer (none can arrive after `end` but a reply or a refusal
+   noted by a handler) → enter SERVE; else give back.
+4. *State:* finally `ends = {}`.
+5. *Channel operations:* every end transferred over itself (`give_back`, `keyed.py:296-299`).
 6. *Backend:* none.
-7. *Commits:* one per order; the give-back and `enter(ENDED)` in one final commit.
-8. *Next:* ENDED when nothing is outstanding; else stays.
-9. *Rest:* waiting for answers: Rest. A callee that never answers keeps it in ENDING (stated, not hidden).
-10. *Recovery:* every commit stands alone; a lost Worker resumes from it.
+7. *Commits:* the give-back and `enter(ENDED)` in one commit.
+8. *Next:* ENDED, or SERVE.
+9. *Rest:* never.
+10. *Recovery:* lost before the commit: `ending` again.
 
 **`ended` (ENDED)** [new]: (1) end the executor; (2) `phase = ENDED`; (3) no end in view; (4) none; (5) `terminate`;
 (6) none; (7) the terminating commit is the activation's first; (8) —; (9) ends still returning: Rest; (10) a lost Worker
@@ -612,9 +624,9 @@ recovered
   2 Admin     (next Worker) k not in orders: nothing sent again; reply read when it comes
 
 end [new]
-  1 operator  input end {key: e}                                      handler: results[e] = ok {}; ENDING
-  2 Admin     ending: a call still out: waits
-  3 service   reply                                                   ending: gives every end back; ENDED; terminates
+  1 operator  input end {key: e}                                      handler: results[e] = ok {}; ending = true
+  2 Admin     serve: a call still out: waits (SERVE)
+  3 service   reply                                                   serve: nothing outstanding -> ENDING; ending: gives every end back; ENDED; terminates
 ```
 
 ## A.9 [now] versus [new], and gaps found in the code
@@ -644,7 +656,7 @@ end [new]
 |---|---|---|
 | A1 | `results` and `ends` grow without bound (`admin.py:31-33`) | `forget {keys}`, `give_back {name}` |
 | A2 | a malformed order with a valid key is ignored, nothing recorded (`admin.py:59-62`) | recorded `refused(bad_order)` |
-| A3 | no control field; never ends (`admin.py:73`) | `phase: OPEN \| ENDING \| ENDED`; `end` input |
+| A3 | no control field; never ends (`admin.py:73`) | `phase: SERVE \| ENDING \| ENDED`, `ending`; `end` input; `ending` gives back and serves nothing (README §8a) |
 | A4 | resolver ends in an answer are not kept | kept as `<key>:resolver:<i>` |
 | A5 | `on_other` defers every well-formed message without a handler (`keyed.py:187-191`) | counted in `strays` and consumed |
 | A6 | every input taken with no room check (`admin.py:49-62`) | taken only with its result's room reserved; otherwise `refused(no_room)` as a short result in the notes ring (at most 64, never overwritten unread); the input API bounds what arrives over all clients and refuses at admission while the ring is full (decision C1, 28 December) |
@@ -729,22 +741,24 @@ end [new]
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
 | `format` | int | 4 ([new] 5) | state format | — | fixed | — | — |
-| `phase` | `IDLE \| RUNNING \| FAILING \| DONE \| FAILED` ([new] `\| ENDED`) | `IDLE` | control state | `run` handler, `answered` handler, state functions | fixed | `idle → running → done`, `running → failing → failed`; [new] any → `ended` | — |
+| `phase` | `IDLE \| RUNNING \| FAILING \| DONE \| FAILED` ([new] `\| ENDED`) | `IDLE` | [now] the control state; [new] the published stage only (`status`, the run's answer) | [now] `run` handler, `answered` handler, state functions; [new] `IDLE` (→ running), the step reply handlers and `FAIL_STEP` (→ failing), `ANSWER_RUN` (→ done, failed), `ENDING` (→ ended) | fixed | `idle → running → done`, `running → failing → failed`; [new] any → `ended` | — |
+| `step` [new] | `IDLE \| SELECT \| CHANGE \| SEND_STEPS \| FAIL_STEP \| ASK_RESOLVERS \| ANSWER_RUN \| ABANDON \| ENDING \| ENDED` | `IDLE` | the control state (B.5) | `ctx.enter` in state functions | fixed | `IDLE` only while `phase = idle`; `ENDING`, `ENDED` only with `stopping` | — |
+| `queued` [new] | list[Job] | `[]` | lifecycle changes read through the run end, not yet decided | change handler (append), `CHANGE` (remove) | per change | one per `(end, key)`; with `record` ≤ 32 | 32 with `record` |
 | `plan` | list[Step] | `[]` | the plan | `run` handler | once | `plan_error(plan)` false | one message |
-| `steps` | map[id, StepState] | `{}` | each step's status and answer | `run` handler (creates), `answered`, `running` (sent, blocked) | at `run`; for life | keys = plan ids; `st` only forward; `st == sent` ⇔ an outstanding call `purpose = step` with `about = id` (`configurator.py:317-321`) | plan size × one result |
-| `ends` | map[name, Endpoint] | `{}` | `root` and ends answers gave | `run` handler, `answered`, `take`, `answer_run` | at `run`/answers; given with a step or the run's answer | every value owned while held | ≤ 1 + 2 × steps |
-| `run` | Job \| None | None | the `run` request until answered | `run` handler; `answer_run` | — | set ⇔ phase in RUNNING, FAILING | one |
+| `steps` | map[id, StepState] | `{}` | each step's status and answer | `IDLE` (creates), `answered`, `SEND_STEPS` (sent), `FAIL_STEP` (failed) | at `run`; for life | keys = plan ids; `st` only forward; `st == sent` ⇔ an outstanding call `purpose = step` with `about = id` (`configurator.py:317-321`) | plan size × one result |
+| `ends` | map[name, Endpoint] | `{}` | `root` and ends answers gave | `run` handler, `answered`, `SEND_STEPS`, `ANSWER_RUN` | at `run`/answers; given with a step or the run's answer | every value owned while held | ≤ 1 + 2 × steps |
+| `run` | Job \| None | None | the `run` request until answered | `run` handler (recorded), `IDLE` (refused when stopping), `ANSWER_RUN` | — | set ⇔ `phase` in running, failing, or a `run` recorded and not yet accepted | one |
 | `run_end` [new] | Endpoint \| None | None | the end changes and `Stop` are accepted through | `run` handler | at `run`; for life | set ⇔ `run` was read | one |
-| `manage` [new] | Endpoint \| None | creation (`init.manage`, the creator's choice; none if absent) | the management end: `Stop` only (A6) | `serve`'s returned-ends step (→ None when its channel closes) | creation | never `run_end`; never lent | one |
-| `failed` | id \| None | None | the step that failed the run | `answered`, `running` (blocked) | once | — | — |
-| `lock` | map[package, Entry] | `{}` | hosted versions, a switch in an entry | `run` handler, change handler, ending [new] (abandon) | — | one switch per package | packages × entry; [new] each Entry ≤ 64 KiB (C2); within `bounds.service` |
-| `changes` | list[{op, package, out, entry?}] | `[]` | lifecycle requests, refusals included, with what a restore to that point hosts | change handler | per request; [new] oldest beyond 256 dropped | — | [now] unbounded (gap C-G6); [new] 256 |
-| `generation` | int | 0 | version of lock/policy/switch | change handler | — | only grows | — |
-| `policy` | `{version, withdrawn, log, complete, acked}` | zeros | withdrawal policy | change handler | — | `log` consecutive up to `version` [now]; [new] from its oldest kept; `complete ≤ version` | [new] `log`: entries above `complete` + 256; `acked` providers ≤ 16 KiB (C2) |
-| `uninstalled` | map[package, Entry] | `{}` | entries whose hosting ended | change handler | per package ever uninstalled | — | packages ever installed |
-| `namespace` | text | `""` | the system's namespace | `run` handler | once | never changed | short |
-| `stopping` [new] | bool | false | `Stop` read through the run end or `manage`, or `manage`'s dual given back | `Stop` handler; `tend` (dual back) | — | only false → true | — |
-| `record` [new] | list[Answer] | `[]` | answered changes and `run`, by `(end, key)` | change handlers (applied or refused through the run end), `answer_run`, `release` handler, step `tend` (end closed) | until released or the end closes | one per `(end, key)`; only the run end's answers (other ends' refusals are not recorded) | 32: a change that would make a 33rd is deferred until the run end releases one (B.4) |
+| `manage` [new] | Endpoint \| None | creation (`init.manage`, the creator's choice; none if absent) | the management end: `Stop` only (A6) | K (→ None when its channel closes) | creation | never `run_end`; never lent | one |
+| `failed` | id \| None | None | the step that failed the run | `answered`, `FAIL_STEP` | once | — | — |
+| `lock` | map[package, Entry] | `{}` | hosted versions, a switch in an entry | `IDLE` (the run's), `CHANGE`, `ABANDON` [new] | — | one switch per package | packages × entry; [new] each Entry ≤ 64 KiB (C2); within `bounds.service` |
+| `changes` | list[{op, package, out, entry?}] | `[]` | lifecycle requests, refusals included, with what a restore to that point hosts | `IDLE`, `CHANGE`, `ABANDON` | per request; [new] oldest beyond 256 dropped | — | [now] unbounded (gap C-G6); [new] 256 |
+| `generation` | int | 0 | version of lock/policy/switch | `CHANGE`, `ABANDON` | — | only grows | — |
+| `policy` | `{version, withdrawn, log, complete, acked}` | zeros | withdrawal policy | `CHANGE` | — | `log` consecutive up to `version` [now]; [new] from its oldest kept; `complete ≤ version` | [new] `log`: entries above `complete` + 256; `acked` providers ≤ 16 KiB (C2) |
+| `uninstalled` | map[package, Entry] | `{}` | entries whose hosting ended | `CHANGE` | per package ever uninstalled | — | packages ever installed |
+| `namespace` | text | `""` | the system's namespace | `IDLE` | once | never changed | short |
+| `stopping` [new] | bool | false | `Stop` read through the run end or `manage`, or `manage`'s dual given back | `Stop` handler; K (dual back) | — | only false → true | — |
+| `record` [new] | list[Answer] | `[]` | answered changes and `run`, by `(end, key)` | `CHANGE` (every change decided through the run end, `ending` refusals included), `ANSWER_RUN`, `release` handler, K (end closed) | until released or the end closes | one per `(end, key)`; only the run end's answers (other ends' refusals are not recorded) | 32: a change that would make a 33rd is deferred until the run end releases one (B.4) |
 | `returning` [new] | list[{job, ep}] | `[]` | an `ep` received with a refused `run`, to transfer back with the refusal | `run` handler | removed when sent | — | calls of one activation |
 | `unknown` [new] | list[{step, call_id \| null, what}] | `[]` | unknown effects of the run | `answered` (step, resolver) | removed with the run's answer | — | ≤ steps (+ a composite's list, cut with `more`) |
 | `resolvers` [new] | list[{ep, calls}] | `[]` | resolver ends to hand back | `answered` | transferred with the run's answer | each `ep` owned | ≤ steps |
@@ -752,7 +766,7 @@ end [new]
 
 `StepState` [now `Step`, `configurator.py:103-105`]: `st: waiting | sent | done | failed` ([new] `| uncertain`),
 `out: map | None`, [new] `call_id: text | None` (initial None; set by the `uncertain` reply handler; set to None when
-no resolver can be had), [new] `resolver: unasked | asked | got | none` (initial `unasked`; `failing` (a) sets
+no resolver can be had), [new] `resolver: unasked | asked | got | none` (initial `unasked`; `ASK_RESOLVERS` sets
 `asked` in the commit that sends the call, or `none` when the step's end is not owned; the `resolver` reply handler
 sets `got` or `none`; the `uncertain` reply handler sets `none` when the answer gives no `call_id`; only forward). `Pending.purpose`: `step`,
 [new] `resolver`.
@@ -761,100 +775,167 @@ sets `got` or `none`; the `uncertain` reply handler sets `none` when the answer 
 
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
-| README §1 | `call` (any op) | any | — | any | keyed: shape; size (`too_large`); `op ∈ OPS` (`unknown_op`) | `answers += refusal` | consume | `tend` |
-| README §7 | `call` with no room, or same `(end, key)` still waiting (incl. [new] the `run` job) | any | — | any | `full()`, `waiting()` (`keyed.py:161-163`) | none | **defer until** an answer is sent and room is free, or the waiting one is answered | the current state function |
+| README §1 | `call` (any op) | any | — | any | keyed: shape; size (`too_large`); `op ∈ OPS` (`unknown_op`) | `answers += refusal` | consume | K |
+| README §7 | `call` with no room, or same `(end, key)` still waiting (incl. [new] the `run` job) | any | — | any | `full()`, `waiting()` (`keyed.py:161-163`) | none | **defer until** an answer is sent and room is free, or the waiting one is answered | K of the next state function |
 | README §1 [new] | change through the run end while `record` holds 32 answers | run end | run end | any | not a repeat of a recorded key | none | **defer until** a `release` from the run end, or that end coming back, removes a recorded answer. The run end's holder makes that room: the Admin User sends `release` for each key whose answer it has recorded (keyed `release_keys`), so only a holder that never releases waits, and only for its own changes | the current state function |
-| §4.2 | `call run`, first | any | any | IDLE, [new] not stopping | `plan_error` false; `ep` owned; [new] every `lock` Entry ≤ 64 KiB (else `bad_plan`) | `run, plan, steps, ends = {root}, lock, namespace, changes`; [new] `run_end = via`; `ctx.enter(RUNNING)` | consume | `running` |
-| §5.2 | `call run`, refused | any | any | any | `already_run`, `bad_plan`, `no_admin_end`, [new] `ending` (stopping) | `answers += refusal`; [new] an owned `ep` → `returning` | consume | `tend` (and [new] the transfer back) |
-| §5.2 [new] | `call run` repeat, same `(end, key)`, answered | any | — | after the answer | in `record` | `answers += recorded` (`conflict` if the request differs) | consume | `tend` |
-| §4.3 | `call status \| lock \| namespace` | any | any | any | [new] `limit` in range; `cursor` one this Configurator made (`lock`: at the current `generation`, else `cursor_stale`); `step` a plan id (else `no_such_step`) | `answers +=` [new] one page, bounded to `bounds.result` (C2: `status` pages in plan order, `lock` walks lock, uninstalled, withdrawn, log), or the one step; [now] the whole, unbounded (C-G10) | consume | `tend` |
-| §4.4 | change | run end ([now] any) | run end | not IDLE [new]; not stopping, except the two changes the next row lets through [new] | [new] `record` by `(end, key)`: same → recorded, other → `conflict` | `lock_change` (lock, policy, switch, generation); `changes` append; `answers += out`; [new] `record` append | consume | `tend` |
-| §5.3 [new] | change, not through the run end | other | — | any | — | `answers += refused(not_permitted)` | consume | `tend` |
-| §5.3 [new] | change before `run` | any | — | IDLE | — | `answers += refused(not_configured)` | consume | `tend` |
-| §8 [new] | change after `Stop` | run end | — | stopping | not `advance` of a switch in `fencing`/`activating` to its next phase, not `acknowledged` (those take the change row: they finish a change already in progress, A5) | `answers += refused(ending)`; `record` append | consume | `tend` |
-| §4.2 | `reply` to a step, `ok` | the step's end | — | RUNNING, FAILING | `calls[key]` matches | `steps[id] = done, out`; owned `ep` → `ends[id]`, with `pair` the dual → `ends[id:peer]`; [new] a composite's `unknown`/`resolvers`: entries → `unknown`, owned ends → `resolvers` | consume | `running`/`failing` |
-| §5.2 | `reply` to a step, `refused` | the step's end | — | RUNNING, FAILING | matches | `steps[id] = failed`; first: `failed = id`, `ctx.enter(FAILING)` | consume | `failing` |
-| §6 [new] | `reply` to a step, `uncertain` | the step's end | — | RUNNING, FAILING | matches | `steps[id] = uncertain, call_id` ([now] `failed`, `configurator.py:375`); `unknown` entry; first non-`ok`: `failed = id`, `ctx.enter(FAILING)` | consume | `failing` (asks the resolver) |
-| §6 [new] | `reply` to `resolver` | the step's end | — | FAILING | matches | `ok {ep}` owned → `resolvers += {ep, calls: [call_id]}`, `resolver = got`; otherwise the `unknown` entry's `call_id = null`, `resolver = none` | consume | `failing` |
+| §4.2 | `call run`, first | any | any | `phase = idle`, [new] not stopping | `plan_error` false; `ep` owned; [new] every `lock` Entry ≤ 64 KiB (else `bad_plan`) | [new] `run`, `ends = {root}`, `run_end = via` recorded; `IDLE` accepts it (plan, steps, lock, namespace, changes), as the code does (`configurator.py:439-471`) | consume | `IDLE` |
+| §5.2 | `call run`, refused | any | any | any | `already_run`, `bad_plan`, `no_admin_end`, [new] `ending` (stopping) | `answers += refusal`; [new] an owned `ep` → `returning` | consume | K (and [new] the transfer back) |
+| §5.2 [new] | `call run` repeat, same `(end, key)`, answered | any | — | after the answer | in `record` | `answers += recorded` (`conflict` if the request differs) | consume | K |
+| §4.3 | `call status \| lock \| namespace` | any | any | any | [new] `limit` in range; `cursor` one this Configurator made (`lock`: at the current `generation`, else `cursor_stale`); `step` a plan id (else `no_such_step`) | `answers +=` [new] one page, bounded to `bounds.result` (C2: `status` pages in plan order, `lock` walks lock, uninstalled, withdrawn, log), or the one step; [now] the whole, unbounded (C-G10) | consume | K |
+| §4.4 | change | run end ([now] any) | run end | not `phase = idle` [new]; not stopping (the next row) | [new] `record` by `(end, key)`: same → recorded, other → `conflict` (answered here); the same `(end, key)` in `queued` → **defer until** `CHANGE` has decided it | [now] `lock_change` decided here; [new] `queued += job`, decided by `CHANGE` | consume | `CHANGE` |
+| §5.3 [new] | change, not through the run end | other | — | any | — | `answers += refused(not_permitted)` | consume | K |
+| §5.3 [new] | change before `run` | any | — | `phase = idle` | — | `answers += refused(not_configured)` | consume | K |
+| §8 [new] | change after `Stop` | run end | — | stopping | as the change row; whether it finishes a change in progress (`advance` of a switch in `fencing`/`activating` to its next phase, or `acknowledged`, A5) is decided by `CHANGE` on the committed lock | [new] `queued += job`; `CHANGE` answers `refused(ending)` and records it | consume | `CHANGE` |
+| §4.2 | `reply` to a step, `ok` | the step's end | — | `phase` running, failing | `calls[key]` matches | `steps[id] = done, out`; owned `ep` → `ends[id]`, with `pair` the dual → `ends[id:peer]`; [new] a composite's `unknown`/`resolvers`: entries → `unknown`, owned ends → `resolvers` | consume | `SELECT` |
+| §5.2 | `reply` to a step, `refused` | the step's end | — | `phase` running, failing | matches | `steps[id] = failed`; first: `failed = id`, `phase = failing` ([now] `ctx.enter(FAILING)`) | consume | `SELECT` |
+| §6 [new] | `reply` to a step, `uncertain` | the step's end | — | `phase` running, failing | matches | `steps[id] = uncertain, call_id` ([now] `failed`, `configurator.py:375`); `unknown` entry; first non-`ok`: `failed = id`, `phase = failing` | consume | `SELECT` → `ASK_RESOLVERS` |
+| §6 [new] | `reply` to `resolver` | the step's end | — | `phase` failing | matches | `ok {ep}` owned → `resolvers += {ep, calls: [call_id]}`, `resolver = got`; otherwise the `unknown` entry's `call_id = null`, `resolver = none` | consume | `SELECT` |
 | README §1 | `reply` uncorrelated | any | — | any | no match | `strays += 1` unless both ends ours | consume | none |
 | README §1 | `release {below}` | any | caller | any | — | [new] drop `record` entries of that end below `below`; [now] ignored | consume | none |
-| §8 [new] | `Stop` | run end or management end | management | any | `via ∈ {run_end, manage}` | `stopping = True` | consume | the current state function (`idle` ends at once, A6) |
+| §8 [new] | `Stop` | run end or management end | management | any | `via ∈ {run_end, manage}` | `stopping = True` | consume | `IDLE` ends at once (A6); else `SELECT` |
 | §3.2 [new] | `Stop` | other | — | any | — | `strays += 1` | consume | none |
 | — | other well-formed standard messages | any | — | any | — | [now] deferred with no condition (gap C-G7); [new] `strays += 1` | [new] consume | none |
 | — | uninterpretable bytes | any | — | any | — | `strays += 1` | consume | none |
 
 ## B.5 State functions
 
-Every state function begins with `tend` (`send_answers`, `release_keys`, `close_returned`) unless stated, and [new] sends
-each `returning` end back over its caller's end with the refusal, in the same commit as that refusal. [new, A6] When
-`close_returned` finds `manage`'s other end come back (the creator gave it back), it closes that channel, sets
-`manage = None` and `stopping = True` in the same commit: the give-back is the creator's request to end.
+[now] five state functions over `phase`; `done` and `failed` are two lines each but call `after_run`, `tend_all` and
+`end_if_done`, and every lifecycle change (`prepare`, `advance`, `abandon`, `upgrade`, `withdraw`, `allow`,
+`acknowledged`, `uninstall`) is decided **in the change handler** (`change` → `change_lock` → `lock_change`,
+`_prepare`, `_advance`, `configurator.py:280-392, 473-552`): a phase machine of the package lifecycle hidden in a
+handler and its helpers, beside the run's own machine hidden in `running`/`failing`/`answer_run`. [new, README §8a]
+The control field is `step`, one responsibility per state; `phase` stays the published stage (Part I §4.3 `status`),
+changed by the states and handlers named in B.3. A change is recorded by its handler and decided by `CHANGE`. A plan
+step's pending record (README §8a) is its `st`: `waiting` is wanted, `sent` asked, `done` ready, `failed` or
+`uncertain` failed; a resolver's is `resolver` (`unasked`, `asked`, `got`, `none`).
 
-**`idle` (IDLE)**
-1. *Meaning:* answer reads and refusals until `run`; [new] end if stopped first (A6). 2. *Precondition:* no run read.
-3. *Guards:* [new] `stopping` (a `Stop` through `manage`, or its other end come back) and nothing owed → give back
-every end, enter ENDED. A `run` read in the same activation as the `Stop` is refused `ending` (it never starts), its
-`ep` returned with the refusal. 4. *State:* `answers`, `links`, `returning`, [new] `manage`, `phase`. 5. *Channels:*
-replies, releases, closes; [new] at the end every end transferred over itself. 6. *Backend:* none. 7. *Commits:* the
-final one (give-back and `enter(ENDED)` together). 8. *Next:* [new] ENDED, or none (RUNNING is entered by the `run`
-handler). 9. *Rest:* nothing owed. 10. *Recovery:* unsent answers stay in committed `answers`; a lost Worker before the
-give-back commit leaves `stopping` committed (or `manage`'s dual still in view) and the next activation ends.
+| State | Responsibility | Waits for | Sends / decides | Next |
+|---|---|---|---|---|
+| `IDLE` | accept the `run`, or end if stopped first (A6) | `run` (handler), `Stop` | accepts the plan | `SELECT`, `ENDING` |
+| `SELECT` | selector: K, then read state and enter the state that has work | — | K's only (replies, give-backs) | the states below; rests when none has work |
+| `CHANGE` | decide and answer each queued lifecycle change | `queued` (handler) | the change's answer; `lock`, `policy`, a switch | `SELECT` |
+| `SEND_STEPS` | send every ready plan step | steps whose `after` are done and ends owned | each step's call or delivery | `SELECT` |
+| `FAIL_STEP` | decide that the run cannot go on: the first waiting step fails | a step waiting with none ready and none sent (`blocked`), or `stopping` (`ending`) | `failed`, `phase = failing` | `SELECT` |
+| `ASK_RESOLVERS` | obtain a resolver for each `uncertain` step | `uncertain` steps with `resolver = unasked` | `resolver` calls, together | `SELECT` |
+| `ANSWER_RUN` | answer the run and hand every end back | no call out; all done, or failed with every resolver settled | the run's reply with the ends | `SELECT` |
+| `ABANDON` | while stopping, abandon each switch still `prepared` (A5) | `stopping`, a `prepared` switch | lock entries restored | `SELECT` |
+| `ENDING` | give every end back | `stopping`, no step `sent`, no switch, nothing owed, `quiet` | every end | `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
 
-**`running` (RUNNING)**
-1. *Meaning:* send every ready step, one at a time, until all are done.
-2. *Precondition:* `run` set; no step failed.
-3. *Guards in order:* [new, A5] (0) `stopping` and a step still `waiting` → the first waiting step in plan order fails
-   `refused(ending)`, `failed = id`, enter FAILING (no new step is sent; those `sent` are waited for in FAILING);
-   (a) the first waiting step in plan order whose `after` are all `done` and whose named ends are
-   owned → `take` it, repeat; (b) a step `sent` → stay; (c) a step still `waiting` → it fails `refused(blocked)`,
-   `failed = id`, enter FAILING; (d) otherwise → `answer_run(DONE)`.
-4. *State:* reads `plan`, `steps`, `ends`; changes `steps`, `ends`, `calls`, `failed`.
-5. *Channels:* `take`: a delivery duplicates `ends[registry]`, transfers it over `ends[to]`, sends `env`, step `done`; a
-   call transfers `give` (removed from `ends`) and sends the keyed call, step `sent`. Then `tend`.
+**Bookkeeping K** (`tend_all`), run at the top of every state function, `SELECT` included; it starts no request to
+another executor and no outside effect, and no state exists only to run it: [new] each
+`returning` end sent back over its caller's end with the refusal, in the same commit as that refusal; [new, A6] when
+`manage`'s other end has come back (the creator gave it back), that channel closed, `manage = None` and `stopping =
+True` in the same commit: the give-back is the creator's request to end; then `send_answers`, `release_keys`,
+`close_returned`.
+
+**`IDLE`**
+1. *Meaning:* accept the recorded `run`; [new] end if stopped first (A6). 2. *Precondition:* `phase = idle`.
+3. *Guards:* K; (a) [new] `stopping` (a `Stop` through `manage`, or its other end come back): a recorded `run` is
+refused `ending` (it never starts), its `ep` to `returning`, `run`, `run_end`, `ends` cleared; nothing owed → enter
+ENDING; (b) a recorded `run` → accept: `plan`, `steps` (all `waiting`), `lock`, `namespace`, `changes` (the run's
+lock, for retention), `phase = running`, enter SELECT. 4. *State:* `run`, `plan`, `steps`, `lock`, `namespace`,
+`changes`, `phase`, `returning`. 5. *Channels:* K's. 6. *Backend:* none. 7. *Commits:* one (the acceptance with its
+`enter`, or the refusal). 8. *Next:* SELECT, ENDING, or IDLE. 9. *Rest:* nothing recorded and nothing owed.
+10. *Recovery:* lost before the commit: the `run` is still recorded (its handler's commit), accepted again; a lost
+Worker before (a)'s commit leaves `stopping` committed (or `manage`'s dual still in view) and the next activation
+ends.
+
+**`SELECT`** (selector; it starts no request and changes nothing but `step`, K's records aside)
+1. *Meaning:* choose the one state that has work. 2. *Precondition:* `phase ≠ idle`.
+3. *Guards:* K first (owed answers, `returning`, returned channels, `manage`'s dual); then, in order: (1) `queued` not
+empty → `CHANGE`; (2) `run` set and `failed` unset: `stopping` with a step `waiting` →
+`FAIL_STEP`; a ready step (waiting, its `after` all `done`, its named ends owned) → `SEND_STEPS`; no step `sent` and
+a step `waiting` → `FAIL_STEP`; (3) `run` set and `failed` set: an `uncertain` step with `call_id` and `resolver =
+unasked` → `ASK_RESOLVERS`; (4) `run` set, no call out, and every step `done` or `failed` set → `ANSWER_RUN`; (5)
+`run` unset, `stopping`: a switch `prepared` → `ABANDON`; no switch at all, no step `sent`, nothing owed, `quiet` →
+`ENDING`. 4. *State:* reads all; K's records. 5. *Channels:* K's only. 6. None. 7. *Commits:* K's; then the `enter`
+(with K's last commit when it has one).
+8. *Next:* as chosen. 9. *Rest:* none holds (steps `sent` and nothing else; or after the run, nothing owed and not
+stopping; or a switch in `fencing`/`activating` waiting for the supervisor's `advance`, which is still taken while
+stopping, B.4); K's commits stand. 10. *Recovery:* lost before a K commit: K is done again; nothing else to redo.
+
+**`CHANGE`** [new as a state; now decided in the handler]
+1. *Meaning:* decide each lifecycle change recorded by its handler, in the order read, and answer it.
+2. *Precondition:* `queued` not empty.
+3. *Guards, per change:* `stopping` and not `finishing` (not `advance` of a switch in `fencing`/`activating` to its
+   next phase, not `acknowledged`: A5) → `refused(ending)`; otherwise `lock_change` (pure: `prepare` → a switch
+   `prepared` at `generation + 1`, or `stale_generation`, `switch_in_progress`, the compatibility refusals; `advance`
+   one phase at a time, `fencing` → `activating` only with `evidence`, then `active`; `abandon` only while `prepared`;
+   `withdraw`/`allow` → a new policy version; `acknowledged` → `complete`; `uninstall` only withdrawn, acknowledged,
+   with no switch, not in the plan (exact type names, C5), with `disabled`; `upgrade` with no switch).
+4. *State:* `queued`, `lock`, `policy`, `generation`, `changes` (append; the last 256 kept), `policy.log` (trimmed
+   below `complete`), `uninstalled`, `record`.
+5. *Channels:* K's; the change's answer.
+6. *Backend:* none: the supervisor's statements (`acknowledged`, `disabled`, `evidence`) are taken on trust (§1.2).
+7. *Commits:* one per change: its removal from `queued`, the state change (with `generation + 1` when `ok` changed
+   the lock or policy), its `record` entry and its answer. The last holds `enter(SELECT)`.
+8. *Next:* SELECT. 9. *Rest:* never.
+10. *Recovery:* lost before a change's commit: it is still in `queued` and decided again on the same committed state
+    (the same answer); after: recorded and answered, never decided twice; a repeat of its key is answered from
+    `record` by its handler.
+
+**`SEND_STEPS`**
+1. *Meaning:* send every ready step; independent steps go out together and run in parallel at their services.
+2. *Precondition:* `run` set, `failed` unset, not `stopping`.
+3. *Guards:* K; each waiting step in plan order whose `after` are all `done` and whose named ends are owned.
+4. *State:* `steps`, `ends`, `calls`.
+5. *Channels:* per step: a delivery duplicates `ends[registry]`, transfers it over `ends[to]`, sends `env`, step
+   `done`; a call transfers `give` (removed from `ends`) and sends the keyed call, step `sent`.
 6. *Backend:* none.
-7. *Commits:* one after each `take` (the step's status and its send together; the first also holds the handlers');
-   then `tend` and (c)/(d) in the final commit; `answer_run` is one commit.
-8. *Next:* FAILING (c, or the `answered` handler), DONE (d), or stays.
-9. *Rest:* only `sent` steps left and nothing to tend.
-10. *Recovery:* lost before a step's commit: it is still `waiting` and is taken again; lost after: it is `sent` and never
-    sent again; its reply is read from the channel (`configurator.py:30-36`).
+7. *Commits:* one per step (its status and its send together; the first also holds the handlers'); the last holds
+   `enter(SELECT)`. A delivery that makes a further step ready is sent by the next `SEND_STEPS`.
+8. *Next:* SELECT. 9. *Rest:* never.
+10. *Recovery:* lost before a step's commit: it is still `waiting` and is taken again; lost after: it is `sent` and
+    never sent again; its reply is read from the channel (`configurator.py:30-36`).
 
-**`failing` (FAILING)**
-1. *Meaning:* send nothing new; wait for every sent step; [new] obtain resolvers for `uncertain` steps; then answer.
-2. *Precondition:* `failed` set.
-3. *Guards in order:* (a) [new] an `uncertain` step with `call_id` and `resolver = unasked`: `ends[step.to]` owned → ask
-   `{op: "resolver", calls: [call_id], rights: ["check", "settle"]}` through it, `resolver = asked`; not owned →
-   `call_id = null`, `resolver = none`; (b) a step `sent` or a resolver call out → stay; (c) → `answer_run(FAILED)`.
-4. *State:* `steps`, `calls`, `unknown`.
-5. *Channels:* resolver calls; `tend`.
+**`FAIL_STEP`**: (1) Decide that the run cannot go on. (2) `run` set, `failed` unset; `stopping` with a step waiting
+([new, A5]), or no step sent and a step waiting with none ready (`blocked`). (3) K; then act. (4) The first waiting step
+in plan order fails `refused(ending)` (stopping) or `refused(blocked)`; `failed = id`; `phase = failing`. No new step is
+sent; those `sent` are waited for. (5) K's. (6) None. (7) One commit with `enter(SELECT)`. (8) SELECT. (9) Never
+rests. (10) Lost before the commit: decided again, the same.
+
+**`ASK_RESOLVERS`** [new]
+1. *Meaning:* obtain a resolver for each `uncertain` step, so that the run's answer hands it back (§6).
+2. *Precondition:* `failed` set; an `uncertain` step with `call_id` and `resolver = unasked`.
+3. *Guards:* K; per such step: `ends[step.to]` owned → ask; not owned → `call_id = null` (in the step and its
+   `unknown` entry), `resolver = none`.
+4. *State:* `steps`, `unknown`, `calls`.
+5. *Channels:* `{op: "resolver", calls: [call_id], rights: ["check", "settle"]}` per step through its end, all sent
+   together.
 6. *Backend:* none.
-7. *Commits:* one per resolver call (with its `resolver = asked`); `answer_run` one commit.
-8. *Next:* FAILED or stays.
-9. *Rest:* waiting for answers.
+7. *Commits:* one, holding every call with its `resolver = asked` (and each `none`), with `enter(SELECT)`.
+8. *Next:* SELECT. 9. *Rest:* never.
 10. *Recovery:* a resolver asked is committed with its call: never asked twice; its answer is read later.
 
-**`answer_run`** (helper of `running` and `failing`, one commit): if the run's caller is there, transfer `root`, every
-held end (`left`) and [new] every `resolvers` end over `run.via`; reply `ok {phase, failed, steps, ep, left, unknown?,
-resolvers?, more?}` (the lists cut to the answer's room, `more: true` if cut; what is cut stays with the operator
-through the step's end in `left`); [new] record it; clear `run`, `unknown`, `resolvers`; enter DONE or FAILED. [now] if
-the caller is gone, the ends stay held for ever (gap C-G9); [new] each is given back over itself.
-
-**`done` / `failed` (DONE, FAILED)**
-1. *Meaning:* serve reads and lifecycle changes (decided in handlers); [new] end on `Stop`.
-2. *Precondition:* run answered.
-3. *Guards [new, A5]:* `stopping` and a switch `prepared` → abandon it (lock entry restored, `changes` append, `generation +
-   1`); `stopping`, no step `sent`, no switch in `fencing` or `activating`, nothing owed → give back every end, enter
-   ENDED. A policy version above `complete` does not hold the end (it is the Providers' state, §8).
-4. *State:* `answers`, `links`, `lock`, `changes`, `generation`.
-5. *Channels:* `tend`; at the end every end transferred over itself.
+**`ANSWER_RUN`** (was the helper `answer_run` of `running` and `failing`)
+1. *Meaning:* answer the run and hand back every end it holds.
+2. *Precondition:* `run` set; no call out; every step `done`, or `failed` set and every resolver call answered.
+3. *Guards:* K; then act.
+4. *State:* `ends`, `resolvers`, `unknown`, `run`, `record`, `phase`.
+5. *Channels:* if the run's caller is there, transfer `root`, every held end (`left`) and [new] every `resolvers` end
+   over `run.via`; reply `ok {phase, failed, steps, ep, left, unknown?, resolvers?, more?}` (the lists cut to the
+   answer's room, `more: true` if cut; what is cut stays with the operator through the step's end in `left`). [now] if
+   the caller is gone, the ends stay held for ever (gap C-G9); [new] each is given back over itself.
 6. *Backend:* none.
-7. *Commits:* the final one (abandon and give-back may share it).
-8. *Next:* ENDED [new], or stays.
-9. *Rest:* nothing owed; a switch in `fencing` or `activating` waits for the supervisor's `advance`, which is
-   still taken while stopping (B.4), so the wait ends when the supervisor finishes its step.
-10. *Recovery:* every commit stands alone.
+7. *Commits:* one: the transfers, the reply, [new] its `record` entry, `run`, `unknown`, `resolvers`, `ends` cleared,
+   `phase = done | failed`, `enter(SELECT)`.
+8. *Next:* SELECT. 9. *Rest:* never.
+10. *Recovery:* lost before the commit: nothing sent; answered again from the same state.
 
-**`ended` (ENDED)** [new]: terminate when no end is in view (first commit of an activation); else Rest.
+**`ABANDON`** [new, A5]: (1) While stopping, abandon each switch still `prepared`. (2) `stopping`, `run` unset, a switch
+`prepared`. (3) K; then each such switch. (4) Its lock entry restored (removed for a fresh install), `changes` append,
+`generation + 1`. (5) K's. (6) None. (7) One commit with `enter(SELECT)`. (8) SELECT. (9) Never rests. (10) Lost before
+the commit: abandoned again from the same state. A switch in `fencing` or `activating` is never abandoned: it waits
+for the supervisor's `advance` (taken while stopping), and a policy version above `complete` does not hold the end
+(it is the Providers' state, §8).
+
+**`ENDING`** [new]: (1) Give every end back. (2) `stopping`; no step `sent`; no switch; nothing owed; `quiet`. (3) K; a
+queued change or an answer owed → enter SELECT; else act. (4) `ends = {}`, `phase = ended`. (5) Every end transferred
+over itself. (6) None. (7) One commit with `enter(ENDED)`. (8) ENDED. (9) Never rests. (10) Lost before the commit:
+ENDING again.
+
+**`ENDED`** [new]: terminate when no end is in view (first commit of an activation); else Rest.
 
 ## B.6 Backend interface
 
@@ -882,24 +963,24 @@ Engine's credential list and repeats its step (idempotent per phase, `package-sw
 bootstrap, normal                    (Admin u, Root R, Configurator C)
   1 u  call grantAdmin, create configurator      R  answers ok {ep: a}, ok {}
   2 u  call lookup configurator                  R  answers ok {ep: c}
-  3 u  call run {plan} give a, through c         C  handler: run read, run_end = c, RUNNING
-  4 C  running: create:model sent; commit        R  creates; answers ok {}
+  3 u  call run {plan} give a, through c         C  handler: run recorded, run_end = c; IDLE accepts
+  4 C  SEND_STEPS: create:model sent; commit        R  creates; answers ok {}
   5 C  create:sessions sent (after model)        R  creates; answers ok {}
-  6 C  answer_run: transfers a and left; ok {phase: done, ...}; DONE
+  6 C  ANSWER_RUN: transfers a and left; ok {phase: done, ...}
 
 a step fails while another is out
   1 C  sends create:x and create:y (independent)
-  2 R  answers create:x refused(bad_init)        C  handler: FAILING; nothing more is sent
-  3 R  answers create:y ok                       C  failing: ok {phase: failed, failed: create:x, steps: {x: failed, y: done, z: waiting}}
+  2 R  answers create:x refused(bad_init)        C  handler: failed, phase failing; nothing more is sent
+  3 R  answers create:y ok                       C  ANSWER_RUN: ok {phase: failed, failed: create:x, steps: {x: failed, y: done, z: waiting}}
 
 an uncertain step [new]
   1 C  step t sent to a nonrepeatable test Tool  Tool's Worker lost: uncertain {call_id: c7}
-  2 C  handler: t uncertain, call_id c7; FAILING
-  3 C  failing: resolver {calls: [c7]} sent      Tool  ok {ep: r}       handler: resolvers += {r, [c7]}
-  4 C  answer_run: ok {phase: failed, steps: {t: uncertain}, unknown: [{call_id: c7, …}], resolvers: [{ep: r, calls: [c7]}]}
+  2 C  handler: t uncertain, call_id c7; phase failing
+  3 C  ASK_RESOLVERS: resolver {calls: [c7]} sent      Tool  ok {ep: r}       handler: resolvers += {r, [c7]}
+  4 C  ANSWER_RUN: ok {phase: failed, steps: {t: uncertain}, unknown: [{call_id: c7, …}], resolvers: [{ep: r, calls: [c7]}]}
 
 version switch, supervisor crash after fencing
-  1 S  prepare {p, manifest, digest, generation: 9}  C  ok {switch: {id: 10, phase: prepared}}
+  1 S  prepare {p, manifest, digest, generation: 9}  C  CHANGE: ok {switch: {id: 10, phase: prepared}}
   2 S  advance {p, 10, fencing}                      C  the entry becomes `to`; ok
      (S disables p's old credential, then crashes)
   3 S  (restarted) reads lock: phase fencing; reads the Engine's list: disabled
@@ -908,21 +989,21 @@ version switch, supervisor crash after fencing
 
 stopped [new]
   1 S  Stop through the run end                  C  handler: stopping; a switch is in fencing: waits
-  2 S  advance … active                          C  done: nothing under way: gives every end back; ENDED; terminates
+  2 S  advance … active                          C  CHANGE: ok; ENDING: gives every end back; ENDED; terminates
 
 stopped before run [new, A6]
   1 u  call unregister configurator to root      R  entry removed; the entry's end given back (registry.md §4.5)
-  2 C  idle: manage's other end in view: stopping; nothing owed: gives every end back; ENDED; terminates
+  2 C  IDLE: manage's other end in view (K): stopping; nothing owed: ENDING gives every end back; ENDED; terminates
 
 stopped during a run [new, A5]
   1 S  Stop through the run end                  C  handler: stopping
-  2 C  running: create:y still waiting -> failed refused(ending); FAILING; create:x (sent) awaited
-  3 R  answers create:x ok                       C  answer_run: ok {phase: failed, failed: create:y, ...}; FAILED
-  4 C  failed: stopping, nothing under way: gives every end back; ENDED
+  2 C  FAIL_STEP: create:y still waiting -> failed refused(ending); phase failing; create:x (sent) awaited
+  3 R  answers create:x ok                       C  ANSWER_RUN: ok {phase: failed, failed: create:y, ...}
+  4 C  ENDING: stopping, nothing under way: gives every end back; ENDED
 
 lock read across pages [new, C2]
   1 S  lock {limit: 64}                          C  ok {generation: 12, lock: {64 entries}, next: "12:64"}
-  2 S  prepare {...}                             C  generation 13
+  2 S  prepare {...}                             C  CHANGE: generation 13
   3 S  lock {cursor: "12:64"}                    C  refused(cursor_stale); S reads from the first page
 
 recovered run
@@ -947,6 +1028,7 @@ recovered run
 | C10 | no management end; no `Stop` before `run` | `manage` named at creation; `Stop` through it, or its dual given back, at any time (A6, 28 December) |
 | C11 | `status` and `lock` answered whole (`configurator.py:331-339`) | paged with `limit`/`cursor`; `status {step}`; Entry ≤ 64 KiB, `acked` ≤ 16 KiB; `cursor_stale` on `lock` (C2, 28 December) |
 | C12 | — | while stopping no new run step is sent, a waiting step fails `refused(ending)`; only switch phases past `prepared` and `acknowledged` are taken (A5, 28 December) |
+| C13 | lifecycle changes decided in the change handler (`configurator.py:473-552`); the run's steps, failure, resolvers and answer in `running`/`failing`/`answer_run`; `done`/`failed` hide stopping, abandoning and ending in `after_run` | control field `step`: `IDLE`, `SELECT` (a selector, running K), `CHANGE`, `SEND_STEPS`, `FAIL_STEP`, `ASK_RESOLVERS`, `ANSWER_RUN`, `ABANDON`, `ENDING`, `ENDED`; `phase` only published; a change recorded by its handler, decided by `CHANGE` (README §8a, 26 December) |
 
 **Gaps:**
 - C-G1 no keyed record (C2). C-G2 `uncertain` and `refused` steps both `failed` (C3). C-G3 changes before `run`
@@ -991,8 +1073,13 @@ recovered run
   withdraws and uninstalls a package, stops a Configurator before and after `run`, and checks each refusal name of
   §5.3; I-5 a step whose service is lost answers `uncertain`: the
   run is `failed` [now] / the step `uncertain` [new], and nothing is sent again.
-- **Isolation:** I-2 lifecycle changes moved from the handler into a state function of their own: I-1 and the package
-  lifecycle tests pass unchanged; I-3 an independently written Configurator with the same messages runs the standard
+- **Implementation, states [new, C13]:** each state's guard and its recovery before and after each commit; `SELECT`
+  starts no request and commits only K's records and its `enter`; no state exists only to run K; a change read during a run is decided between two `SEND_STEPS`
+  without delaying a sent step; a change whose key is still in `queued` is deferred, then answered from `record`; a
+  `Stop` while a switch is `prepared` and another in `fencing`: `ABANDON` restores the first, `ENDING` waits for the
+  second's `advance`; the `status` `phase` values stay those of Part I in every state.
+- **Isolation:** I-2 lifecycle changes moved from the handler into a state function of their own (`CHANGE`, now the
+  reference design): I-1 and the package lifecycle tests pass unchanged; I-3 an independently written Configurator with the same messages runs the standard
   plan; I-4 a plan whose `root` is a plain test service (not a Registry) runs to `done`, with no Registry, Provider or
   Agent.
 

@@ -307,7 +307,7 @@ Provider or Agent is needed.
 
 # Part II: reference implementation
 
-SEL's Interaction is a `Recorded` service (`std/record.py`, `std/keyed.py`) with three control states. The shared
+SEL's Interaction is a `Recorded` service (`std/record.py`, `std/keyed.py`) with five control states (§5). The shared
 code gives keyed bookkeeping (accepting calls, `release`, sending owed answers, closing returned channels); every row
 and step below is nonetheless Interaction's own.
 
@@ -358,8 +358,9 @@ and step below is nonetheless Interaction's own.
 |---|---|---|---|---|---|---|
 | `format` | int, 3 | the encoding | — | creation | constant | — |
 | `parent` | Endpoint \| null, creator's | the end toward the presenter | — | creation | never changed; null ⇒ every `ask`/`notify` is `bad_request` [now, `:153`] | — |
-| `phase` | `OPEN \| STOPPING \| ENDED`, `OPEN` | the control state | H `stop` (`OPEN → STOPPING`), SF `stopping` (`→ ENDED`) | — | only advances | — |
-| `questions` | dict[Endpoint, `Question {via, key, withdrawn}`], {} | which call each ι stands for, and whether its asker withdrew it | SF `serve` (add at `ask`; prune), H `withdraw` (`withdrawn = true`) | `ask` shown / ι gone and its entry gone | every `INTENT` entry has exactly one ι here, added in the commit that recorded it; ι names one call over the whole history (a channel name is never reused) | one per recorded call |
+| `step` | `SERVE \| NOTIFY \| WITHDRAW \| ENDING \| ENDED`, `SERVE` | the control state (§5) | `ctx.enter` in SF | — | `ENDING`, `ENDED` only with `stopping`; `ENDED` never left | — |
+| `stopping` [new] | bool, false | `stop` was read from `parent` | H14 | — | only false → true | — |
+| `questions` | dict[Endpoint, `Question {via, key, withdrawn}`], {} | which call each ι stands for, and whether its asker withdrew it | SF `SERVE` (add at `ask`), K (prune), H `withdraw` (`withdrawn = true`) | `ask` shown / ι gone and its entry gone | every `INTENT` entry has exactly one ι here, added in the commit that recorded it; ι names one call over the whole history (a channel name is never reused) | one per recorded call |
 | `notices` | list[`Notice {iota, request, said}`], [] | notices owed on ι; `said` is `{answer, by}` or `{why}` | H11, H12 (append), SF (written, removed) | response read / written | each written once, in order, before its ι is given back; **at most one per ι** (H12a defers a further `respond` on that ι) | one per held ι, so bounded by the shown questions; each ≤ `prompt()` bytes |
 | `record` | list[`Kept {job, st, out}`], [] | each shown call: `INTENT` (pending), `DONE` (`ok {answer, by}`, or `ok {}` for `notify`/`describe`), `UNCERTAIN` (withdrawn after shown) | SF (append at `ask`; settle at withdrawal), H `respond` (`INTENT → DONE`), H `release` (drop) | shown / `DONE`, released and told | `call_id` always null; an `INTENT` or `UNCERTAIN` entry is never dropped; a refused `ask` is not recorded | state bound |
 | `work` | list[`Job`], [] | asked, not yet shown | H `call` (append), H `withdraw` (remove), SF (remove) | read / shown, refused or withdrawn | with `answers` ≤ 32 | 32 |
@@ -377,92 +378,123 @@ Every row changes state only; replies, prompts, notices, transfers and closes ar
 
 | # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|---|
-| H1 | §4.1, §4.3, §4.4 | `call ask \| notify \| describe` (R1) | ask | any holder of an end may ask | `OPEN` | call shape; `op` ∈ OPS; size; key ≥ `low` [now, `std/keyed.py:146-165`, `std/record.py:65-68`] | `work += job` | consume | `serve` |
-| H1a | §8 | `call ask \| notify \| describe` (R1), not a repeat (H3, H4 come first) [new] | ask | — | `STOPPING` (in `ENDED` every end is given back, so a call comes back to its sender unread) | as H1 | `answers += refused(ending)` (A3 of 28 December); nothing recorded, nothing shown | consume (or defer by H5 until `answers` has room) | `stopping` sends |
-| H2 | README §1, §7 | malformed, unknown op, too large, released (R2) | ask | — | any | — | `strays += 1`, or `answers += refused(unknown_op \| too_large \| released)` | consume | same |
-| H3 | §7 | repeat after resolution, or with another request (R3) | ask | the same end | any | an entry for `(via, key)` | `work += job` (answered from the record, or `conflict`) | consume | same |
+| H1 | §4.1, §4.3, §4.4 | `call ask \| notify \| describe` (R1) | ask | any holder of an end may ask | not `stopping` | call shape; `op` ∈ OPS; size; key ≥ `low` [now, `std/keyed.py:146-165`, `std/record.py:65-68`] | `work += job` | consume | `SERVE` |
+| H1a | §8 | `call ask \| notify \| describe` (R1), not a repeat (H3, H4 come first) [new] | ask | — | `stopping` (in `ENDED` every end is given back, so a call comes back to its sender unread) | as H1 | `answers += refused(ending)` (A3 of 28 December); nothing recorded, nothing shown | consume (or defer by H5 until `answers` has room) | K sends |
+| H2 | README §1, §7 | malformed, unknown op, too large, released (R2) | ask | — | any | — | `strays += 1`, or `answers += refused(unknown_op \| too_large \| released)` | consume | `SERVE` |
+| H3 | §7 | repeat after resolution, or with another request (R3) | ask | the same end | any | an entry for `(via, key)` | `work += job` (answered from the record, or `conflict`) | consume | `SERVE` |
 | H4 | §7 | repeat of a pending `ask`, same request (R3) [new] | ask | the same end | any | the entry is `INTENT` and its request equals | none: the one reply comes with the resolution or withdrawal | consume | none |
 | H5 | README §7 | `call` that cannot be taken now (R4) | ask | — | any | — | none | **defer**, until room is made (an answer sent, a question shown), the waiting copy is shown (then H4 takes it), or the earlier key is read | same |
-| H6 | §4.2 | `withdraw` of a shown call (R5) | ask | calls made through this end | any | `(via, key)` names a `questions` entry [now, `ui/__init__.py:96-108`] | `withdrawn = true` (a resolved one is left as it is) | consume | same (withdrawal, S5) |
-| H7 | §4.2 | `withdraw` of a call in `work` (R5) | ask | as H6 | any | `(via, key)` in `work` | remove it; `answers += refused(withdrawn)` | consume | same |
+| H6 | §4.2 | `withdraw` of a shown call (R5) | ask | calls made through this end | any | `(via, key)` names a `questions` entry [now, `ui/__init__.py:96-108`] | `withdrawn = true` (a resolved one is left as it is) | consume | `WITHDRAW` (S5) |
+| H7 | §4.2 | `withdraw` of a call in `work` (R5) | ask | as H6 | any | `(via, key)` in `work` | remove it; `answers += refused(withdrawn)` | consume | `SERVE` |
 | H8 | §4.2 | `withdraw` before its `ask` is read (R5) | ask | as H6 | any | a `call` with that key unread on the same end | none | **defer**, until that `ask` is read | same |
 | H9 | §4.2 | `withdraw` of an unknown key (R5) | ask | — | any | none of the above | none | consume | none |
 | H10 | README §1 | `release` (R6) | ask | the end's own keys | any | shared [now, `std/record.py:70-81`] | raise `low`; drop told `DONE` entries below it, except those with an unwritten notice (`ui/__init__.py:68-69`); malformed: `strays += 1` | consume; **defer** while a call of that end below `below` waits, until it is answered | same |
-| H11 | §4.6, SEL10 | `respond` admitted (R7) | ι | the principal is admitted by `responders` (`P.may_respond`) | any | ι in `questions`; names ι; `request` a key [now, `:73-94`]; [new] `answer` meets `choices` and ≤ `prompt()` bytes | `INTENT`: `DONE`, `out = ok {answer, by}`, `answers += out`; then `notices += {ι, request, out.ok}` (or `{why: withdrawn}` for an `UNCERTAIN` entry, unreachable: ι is given back only with nothing unread) | consume | same (S1, S3) |
-| H12 | §5 | `respond` not admitted (R7) | ι | — | any | entry gone; principal outside `responders`; [new] bad answer; [new] too large | `notices += {ι, request, why: unknown_prompt \| not_responder \| bad_answer \| too_long}`; the question stays pending | consume | same (S3) |
-| H12a | §4.6 | `respond` on ι while a notice for ι is still in `notices` (R7, a presenter that did not wait) | ι | — | any | a `notices` entry names ι (checked before H11, H12) | none | **defer**, until that notice is written (§5.1 step 3, in this activation's state function); then H11 or H12 takes it | same |
+| H11 | §4.6, SEL10 | `respond` admitted (R7) | ι | the principal is admitted by `responders` (`P.may_respond`) | any | ι in `questions`; names ι; `request` a key [now, `:73-94`]; [new] `answer` meets `choices` and ≤ `prompt()` bytes | `INTENT`: `DONE`, `out = ok {answer, by}`, `answers += out`; then `notices += {ι, request, out.ok}` (or `{why: withdrawn}` for an `UNCERTAIN` entry, unreachable: ι is given back only with nothing unread) | consume | K (S1), `NOTIFY` (S3) |
+| H12 | §5 | `respond` not admitted (R7) | ι | — | any | entry gone; principal outside `responders`; [new] bad answer; [new] too large | `notices += {ι, request, why: unknown_prompt \| not_responder \| bad_answer \| too_long}`; the question stays pending | consume | `NOTIFY` (S3) |
+| H12a | §4.6 | `respond` on ι while a notice for ι is still in `notices` (R7, a presenter that did not wait) | ι | — | any | a `notices` entry names ι (checked before H11, H12) | none | **defer**, until that notice is written (by `NOTIFY`); then H11 or H12 takes it | same |
 | H13 | SEL10 | `respond` not for us (R8) | any | — | any | — | `strays += 1` | consume; never answered | none |
-| H14 | §8 | `stop` from `parent` (R9) | parent | the presenter | `OPEN` | — | `ctx.enter(STOPPING)`; [new] each job in `work` that is not a repeat is removed and `answers += refused(ending)` for it (asked, not shown: nothing is shown after `stop`) | consume | `stopping` |
-| H15 | §8 | `stop` from `parent` (R9) | parent | — | `STOPPING`, `ENDED` | — | none | consume | none |
+| H14 | §8 | `stop` from `parent` (R9) | parent | the presenter | not `stopping` | — | `stopping = true`; [new] each job in `work` that is not a repeat is removed and `answers += refused(ending)` for it (asked, not shown: nothing is shown after `stop`) | consume | `SERVE` → `WITHDRAW` → `ENDING` |
+| H15 | §8 | `stop` from `parent` (R9) | parent | — | `stopping` | — | none | consume | none |
 | H16 | §8 | `stop` from another end (R9) | other | none | any | — | `strays += 1` [new; now deferred for ever, `:112-113`] | consume | none |
 | H17 | README §8a | `reply` (R10) | any | — | any | — | `strays += 1` | consume; never answered | none |
 | H18 | README §8a | other protocol messages (R11) | any | — | any | — | `strays += 1` [new; now deferred for ever, `std/keyed.py:187-191`] | consume; never answered | none |
 | H19 | README §8a | bytes (R12) | any | — | any | — | `strays += 1` | consume | none |
 
-R13 (a returned end) is a view change, handled by the state functions (§5.1 step 6).
+R13 (a returned end) is a view change, seen by K and by `SERVE` (d) (§5).
 
 ## 5. State functions
 
-Control field `phase`. `serve` and `stopping` share one helper, `steps` (the steps of §5.1), called by each; neither
-calls the other state function [new; now `stopping` calls the `@state` function `serve`, `ui/__init__.py:136-141`].
+[now] `serve` does five things in one activation (answers, showing questions, writing notices, withdrawing, tidying),
+and `stopping` calls the `@state` function `serve` (`ui/__init__.py:119-146`). [new, README §8a] Control field `step`,
+one responsibility per state; a committed `stopping` (set by H14) says that `stop` was read.
 
-### 5.1 `serve` (`OPEN`) [now, `ui/__init__.py:119-134`]
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | serve each call in `work` once: show an `ask`, `notify`, `describe`, answer a repeat | calls (H1, H3) | `prompt` on a new ι (S2), `show` (S4), replies (S1) | `NOTIFY`, `WITHDRAW`, `ENDING` by its guard (d); else stays |
+| `NOTIFY` | write each owed notice on its ι | responses read (H11, H12) | `resolved`, `not_admitted` (S3) | `SERVE` |
+| `WITHDRAW` | withdraw the questions nobody waits for (all pending ones once `stopping`) | a withdrawn question, a gone asker, `stop`; ι held with nothing unread | ι given back (S5); `uncertain` to the asker (S1) | `SERVE` |
+| `ENDING` | give every end back | `stopping`, `quiet`, no notice, nothing to withdraw | every end (S6) | `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
 
-1. **Meaning.** Show each asked question once on its own ι, answer what handlers decided, write notices, withdraw
-   questions nobody waits for, and keep channels tidy.
-2. **Precondition.** `phase == OPEN`; §3's invariants hold.
-3. **Guards, in priority order.** (a) `answers` not empty → send; (b) `work` not empty → take the oldest; (c) `notices`
-   not empty → write; (d) an `INTENT` entry whose question is withdrawn or whose asker's end came back, with ι held and
-   nothing unread on ι → withdraw; (e) released entries, returned channels, pruned questions → tidy. None → return
-   unchanged (Rest).
-4. **Private state.** Reads all; changes `answers`, `work`, `record`, `questions`, `notices`.
-5. **Channel operations, in order.**
-   1. send each owed reply (S1);
-   2. per job in `work`: a repeat → its recorded answer or `conflict` (S1); `ask` with bad fields, no `parent` held, or
-      over `prompt()` bytes → `refused(bad_request | too_long)` (S1), nothing recorded; a valid `ask` → `ι =
-      duplicate(parent)`, `prompt` on ι (S2); [new] `notify` → `show` on `parent` (S4) and `ok {}` (S1); [new]
-      `describe` → `ok {…}` (S1);
-   3. write each notice on its ι, if ι is still held (S3), **before** any ι is given back;
-   4. per withdrawn question: transfer ι over itself (S5), then `uncertain` to the asker if it can read it (S1);
-   5. send nothing else; 6. close each returned channel not needed (S6); drop questions whose ι is gone and whose entry
-      is gone.
+**Bookkeeping K**, at the top of every state function, starting no request: send each owed reply (S1; **C0**, a
+commit of its own if large; what was read, if large); drop released entries (`std/record.py`); close each returned
+channel not needed (S6); drop questions whose ι is gone and whose entry is gone.
+
+### 5.1 `SERVE` [now, `ui/__init__.py:119-134`]
+
+1. **Meaning.** Show each asked question once on its own ι; serve `notify`, `describe` and repeats.
+2. **Precondition.** §3's invariants hold.
+3. **Guards, in priority order.** (a) K; (b) `work` not empty → take each, oldest first; (c) — ; (d) with `work` empty:
+   `notices` not empty → enter `NOTIFY`; an `INTENT` entry whose question is withdrawn, whose asker's end came back,
+   or (with `stopping`) any `INTENT` entry, with ι held and nothing unread on ι → enter `WITHDRAW`; `stopping`,
+   `quiet` (no `work`, `answers`, `INTENT`; no channel whose other end came back) and no `notices` → enter `ENDING`.
+   None → return unchanged (Rest).
+4. **Private state.** Reads all; changes `answers`, `work`, `record`, `questions`.
+5. **Channel operations, in order.** K's; per job in `work`: a repeat → its recorded answer or `conflict` (S1); `ask`
+   with bad fields, no `parent` held, or over `prompt()` bytes → `refused(bad_request | too_long)` (S1), nothing
+   recorded; a valid `ask` → `ι = duplicate(parent)`, `prompt` on ι (S2); [new] `notify` → `show` on `parent` (S4)
+   and `ok {}` (S1); [new] `describe` → `ok {…}` (S1). Once `stopping`, (b) finds only repeats (H14 and H1a answered
+   every other call `refused(ending)`), so [new] nothing is shown after `stop`.
 6. **Backend operations.** None.
-7. **Commit positions.**
-   - **C0**: the owed replies, a commit of their own if large; what was read, if large.
-   - **C1**, one per job: for `ask`, the `INTENT` entry, ι, `questions[ι]` and the prompt together (shown =
-     recorded); for `notify`, the `DONE` entry, `show` and the reply together; otherwise the reply.
-   - **C2**, as many as the notices need (`ui/__init__.py:180-190`).
-   - **C3**, by the SDK at return: withdrawals (ι transferred, entry `UNCERTAIN`, reply), released entries dropped,
-     channels closed, questions pruned.
-8. **Next control state.** `OPEN` (only H14 enters `STOPPING`).
-9. **Rest or release.** Rest when guards (a)–(e) found nothing. No `RetryLater`: nothing outside the view.
+7. **Commit positions.** **C1**, one per job: for `ask`, the `INTENT` entry, ι, `questions[ι]` and the prompt together
+   (shown = recorded); for `notify`, the `DONE` entry, `show` and the reply together; otherwise the reply. The final
+   commit holds the `ctx.enter` of (d).
+8. **Next control state.** `NOTIFY`, `WITHDRAW`, `ENDING`, or `SERVE`.
+9. **Rest or release.** Rest when no guard holds. No `RetryLater`: nothing outside the view.
 10. **Recovery if the Worker is lost.** Before C1: the call is read again (or found in `work`) and shown once. After
     C1: the prompt is on ι, the entry `INTENT`. A `respond` read but not committed: still unread on ι, read again.
-    After a resolution's commit, before C2 or the reply: both are in `notices` and `answers` and written next (I-12).
-    After C3: ι is with the presenter, the entry `UNCERTAIN`. No point exists where something outside may have
-    happened.
+    No point exists where something outside may have happened.
+
+### 5.2 `NOTIFY`
+
+1. **Meaning.** Write each owed notice on its ι, so that a resolution reaches the presenter before ι can leave.
+2. **Precondition.** `notices` not empty.
+3. **Guards.** K; then each notice, in order.
+4. **Private state.** `notices` (written ones removed).
+5. **Channel operations.** Each notice on its ι, if ι is still held (S3).
+6. **Backend operations.** None.
+7. **Commit positions.** **C2**, as many as the notices need (`ui/__init__.py:180-190`); the last holds
+   `ctx.enter(SERVE)`.
+8. **Next.** `SERVE`.
+9. **Rest.** Never.
+10. **Recovery.** After a resolution's commit, before C2 or the reply: both are in `notices` and `answers` and written
+    next (I-12).
 
 **Why notices go before withdrawals:** a resolution read in this activation must reach the presenter before ι leaves;
-otherwise the presenter could see ι come back and take the question as withdrawn.
+otherwise the presenter could see ι come back and take the question as withdrawn. So `SERVE` (d) enters `WITHDRAW`
+only with `notices` empty, and `WITHDRAW` goes back to `SERVE` (and so to `NOTIFY`) if a notice was recorded meanwhile.
 
-### 5.2 `stopping` (`STOPPING`) [now, `ui/__init__.py:136-141`]
+### 5.3 `WITHDRAW`
 
-1. **Meaning.** Withdraw everything pending, write every notice, then give every end back.
-2. **Precondition.** `phase == STOPPING` (entered by H14).
-3. **Guards.** (a)–(e) of `serve`, with (b) finding only repeats (H14 and H1a answered every other call
-   `refused(ending)`, so [new] nothing is shown in `STOPPING`) and (d) taking **every** pending question (the service
-   is stopped); then (f) `quiet` (no `work`, `answers`, `INTENT`; no channel whose other end came back) and no
-   `notices` → give back.
-4. **Private state.** As `serve`.
-5. **Channel operations.** `steps`; then, under (f), every end given back (S6): `parent`, ask ends, any ι still held.
+1. **Meaning.** Withdraw the questions nobody waits for: withdrawn by the asker, or whose asker's end came back, and,
+   once `stopping`, every pending one (the service is stopped).
+2. **Precondition.** Such an `INTENT` entry with ι held and nothing unread on ι.
+3. **Guards.** K; `notices` not empty → enter `SERVE` (it writes them first); else each such question.
+4. **Private state.** `record` (`INTENT` → `UNCERTAIN`), `questions`.
+5. **Channel operations.** Per question: transfer ι over itself (S5), then `uncertain` to the asker if it can read it
+   (S1).
 6. **Backend operations.** None.
-7. **Commit positions.** As `serve` C0–C3; under (f), the give-back and `ctx.enter(ENDED)` in the final commit (C4).
-8. **Next control state.** `ENDED` at C4; otherwise `STOPPING`.
-9. **Rest or release.** Rest while waiting for a response already written on ι to be read, or for a returned channel;
-   never rests with (f) true.
-10. **Recovery.** Every step is from committed state; a Worker lost before C4 repeats `stopping`.
+7. **Commit positions.** **C3**: the withdrawals (ι transferred, entry `UNCERTAIN`, reply) with `ctx.enter(SERVE)`.
+8. **Next.** `SERVE`.
+9. **Rest.** Never.
+10. **Recovery.** Before C3: nothing transferred; done again. After C3: ι is with the presenter, the entry
+    `UNCERTAIN`.
 
-### 5.3 `ended` (`ENDED`) [now, `ui/__init__.py:143-146`]
+### 5.4 `ENDING` (was `stopping`, `STOPPING`) [now, `ui/__init__.py:136-141`]
+
+1. **Meaning.** Give every end back once `stop` was read and nothing is left.
+2. **Precondition.** `stopping`; entered by `SERVE` (d).
+3. **Guards.** K; anything in `work`, `answers`, `notices`, or a question to withdraw → enter `SERVE`; else act.
+4. **Private state.** None but `step`.
+5. **Channel operations.** Every end given back (S6): `parent`, ask ends, any ι still held.
+6. **Backend operations.** None.
+7. **Commit positions.** **C4**: the give-back and `ctx.enter(ENDED)`.
+8. **Next control state.** `ENDED`, or `SERVE`.
+9. **Rest or release.** Never rests; the waits (a response already written on ι to be read, a returned channel) are
+   rests of `SERVE`.
+10. **Recovery.** Before C4: `ENDING` again (or `SERVE`, if something was read).
+
+### 5.5 `ENDED` [now, `ui/__init__.py:143-146`]
 
 1. Meaning: terminate. 2. Precondition: every end given back at C4. 3. Guard: no end in the view → `terminate`.
 4. State: unchanged. 5. Channels: none. 6. Backend: none. 7. Commit: `terminate`, the first commit of the activation.
@@ -489,7 +521,7 @@ Trust boundary: Part I §9.
 
 1. **Normal.** Agent `ask {kind: approve, …}` key 7 → C1: `INTENT`, ι₁, `prompt` on ι₁. `U` shows it; Alice answers;
    `U` writes `respond {iota: ι₁, request: 41, answer: {choice: "approve"}, principal: "alice"}`. H11: `DONE ok
-   {answer, by: alice}`, reply and notice owed; `serve`: C0 reply to key 7; C2 `resolved {ι₁, 41, …}`.
+   {answer, by: alice}`, reply and notice owed; K: C0 reply to key 7; `NOTIFY`: C2 `resolved {ι₁, 41, …}`.
 2. **Refused.** `ask {kind: "approve", about: {tool: "x"}}` → C1 `refused(bad_request)`, nothing recorded or shown.
 3. **Not admitted.** Bob, outside `responders`, answers first: H12 `not_admitted {why: not_responder}`; Alice's
    response, written next by `U`, resolves it.
@@ -497,12 +529,12 @@ Trust boundary: Part I §9.
    comes, with Alice's answer.
 5. **Race.** The Agent writes `withdraw {key: 7}` while Alice's `respond` is on ι₁; both read in one activation: H11
    resolves it, H6 finds it resolved and leaves it. The Agent gets `ok`, and ignores it because its work is gone.
-6. **Withdrawn.** No response yet: C3 transfers ι₁ back through ι₁ and answers key 7 `uncertain`. `U` holds both ends
+6. **Withdrawn.** No response yet: `WITHDRAW` C3 transfers ι₁ back through ι₁ and answers key 7 `uncertain`. `U` holds both ends
    with nothing unread and marks the prompt withdrawn.
-7. **Stopped.** `U` sends `stop`: H14 `STOPPING`; an `ask` (key 9) read in the same activation after it, and one in
-   `work` not yet shown (key 8), are answered `refused(ending)` (H1a, H14) with no ι made; `stopping`: pending
-   questions withdrawn (their askers get `uncertain`), notices written, C4 every end given back, `ENDED`; `ended`:
-   terminate.
+7. **Stopped.** `U` sends `stop`: H14 sets `stopping`; an `ask` (key 9) read in the same activation after it, and one in
+   `work` not yet shown (key 8), are answered `refused(ending)` (H1a, H14) with no ι made; `NOTIFY`: notices
+   written; `WITHDRAW`: pending questions withdrawn (their askers get `uncertain`); `ENDING`: C4 every end given back,
+   `ENDED`: terminate.
 8. **Recovered.** Worker lost after the resolution's commit: the next activation writes the reply and `resolved`.
 
 ## 9. [now] versus [new], and gaps
@@ -526,7 +558,7 @@ Trust boundary: Part I §9.
 | answer size | not checked (`ui/__init__.py:90`); kept twice | `too_long` above `prompt()` |
 | `stop` from a non-parent end | deferred for ever (`:112-113`) | H16: consumed |
 | other protocol messages | deferred for ever (`std/keyed.py:187-191`) | H18: consumed |
-| `stopping` | calls the `@state` function `serve` (`:136-141`) | a shared helper `steps` |
+| `stopping` | calls the `@state` function `serve` (`:136-141`) | states `SERVE`, `NOTIFY`, `WITHDRAW`, `ENDING`, `ENDED`, one responsibility each; `stopping` a flag (README §8a, 26 December) |
 | a call read after `stop` | an `ask` shown on a new ι and withdrawn at once, `uncertain` (`:136-141`, `:167-178`) | `refused(ending)`, nothing shown (H1a, H14; A3 of 28 December) |
 | `describe` | none | §4.4 |
 | `not_admitted {why: withdrawn}` | coded (`:93`), unreachable | kept as defensive, listed as unreachable |
@@ -550,7 +582,7 @@ Trust boundary: Part I §9.
 6. The Agent's approval is not bound to an endpoint, revision or scope (`tools.py:160-165`); a plan approval holds by
    tool name for the turn (`tools.py:242-244`).
 7. `not_admitted {why: "withdrawn"}` cannot occur (`ui/__init__.py:93`): ι is given back only when nothing is unread.
-8. An `ask` read while `STOPPING` is shown on a new ι and withdrawn in the same activation (`stopping` runs the `ask`
+8. An `ask` read after `stop` is shown on a new ι and withdrawn in the same activation (`stopping` runs the `ask`
    step, then the withdrawal step, `ui/__init__.py:136-141`, `:167-178`): the presenter receives a prompt and ι back
    at once, and the asker gets `uncertain` for a question nobody can answer. Fix (A3 of 28 December): H1a and H14
    answer `refused(ending)`, nothing shown.
@@ -570,7 +602,8 @@ Trust boundary: Part I §9.
   many `respond`s on one ι at once: one notice at a time, `notices` never above one per ι;
 - [new] H4: a repeat of a pending ask gets exactly one reply; H12: `bad_answer` and `too_long` leave the question
   pending; H16, H18: a `stop` from another end and a stray `prompt` are consumed and the channel can be closed;
-- each state function per guard, with a Worker lost after every commit position C0–C4 (I-07);
+- each state function per guard, with a Worker lost after every commit position C0–C4 (I-07); `WITHDRAW` never runs
+  with a notice owed; `SERVE` shows nothing once `stopping`;
 - internals changed, no caller change: questions stored inside the record entries instead of `questions`.
 
 **Protocol conformance** (from Part I alone): an asker written only from Part I asks, withdraws, repeats, and checks

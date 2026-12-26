@@ -336,6 +336,28 @@ executors and has Part I only, plus what each side must hold.
   recorded.
 - **Simple executors need one state function** (`serve`); control states are added only where execution really has
   phases.
+- **One responsibility per state function; no big transition** [owner review of 26 December]. A control state
+  exists for one execution responsibility (one kind of outside work, or one decision), not for a phase of the whole
+  executor, and the number of control states is never kept small by hiding several responsibilities in one function or
+  in a helper it calls. Each state function shows, at its top, **what it waits for, what it sends and where it goes
+  next**. It starts outside requests only for its own responsibility. Independent requests are sent together from the
+  same function, so parallel work stays parallel; their progress is kept as **pending records** in private state
+  (`wanted` → `asked` → `ready` | `failed`), and a request that needs another's answer is sent in a later activation.
+  The four stages are meanings, not required field values: each specification keeps its own fields and says which
+  value is which stage (`agent.md` II.5.2). The control field is `step`; where a specification names it `phase` and
+  has no separate published stage (Agent, Provider, Registry, Admin User) that name is kept, and where both exist
+  (User Session, Configurator) `step` is the control state and `phase` the published stage.
+  A **selector** state (such as an Agent's `PREPARE` or `ACT`) only reads state and enters the specialised state that
+  has work; it starts no request. Bookkeeping that every state shares (sending queued answers, giving back released ends,
+  counting strays) may be one helper that runs in every state, selectors included; it **never starts a request to
+  another executor or an outside effect**, and no state exists only to run it.
+  **One activation performs one logical step;** the next step is reached by an explicit transition to a later
+  activation, so every step has its own recovery point and recovery never depends on an internal control flow. Length
+  or several commits are not by themselves the problem; several logical steps, or an execution policy hidden in a
+  helper, are. A helper that runs in every state (an "upkeep") must not become a second execution system across
+  states. A service whose one responsibility is serving independent calls keeps one serving state, with its per-call
+  steps explicit, and its other responsibilities (retry scheduling, settlement, sweeps, lifecycle, ending) in states
+  of their own. Code that runs on Entelia is not, for that reason alone, a good Entelia program.
 - **Helpers are allowed** for pure lookups and computation. Sending, passing ends and execution decisions stay visible
   in the state function. No dispatcher, scheduler, workflow engine, state-machine DSL, Agent runtime, static Agent YAML,
   implicit multi-executor client, multi-activation abstraction, hidden commit or hidden retry.

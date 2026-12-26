@@ -459,3 +459,15 @@ Workspace:
 - `ws/__init__.py:41`: class `idempotent` though paths are shared; a repeated plain write can overwrite a later one.
 - `ws/storage.py:93-95`: the filesystem version can recur.
 - `ws/parts.py:236-262`: abandoned uploads removed by a daemon thread outside any activation.
+
+## Owner review of 26 December: one logical step per activation
+
+Applied: README §8a "One responsibility per state function; no big transition"; every executor's Part II re-split into
+specialised states (selectors start no request; shared bookkeeping runs in every state and starts no request; pending
+records wanted → asked → ready | failed). Each Agent has its own Sandbox by default (programs.md §10).
+
+New policy defaults to confirm (agent.md): a call unanswered after 10 min stops being waited for (a read fails, an
+inference ends the turn `failed`, a tool call goes late with `no_answer` and its effect stays unsettled; a call that
+may have an effect is never ended by time); a question unanswered after 10 min is withdrawn and taken as a denial; a
+helper's task or message has 1 h; an unanswered Sandbox `dispose` follows the helper `close` give-up (3 sends, then
+handed over).

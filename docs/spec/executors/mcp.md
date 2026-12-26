@@ -298,8 +298,8 @@ elif "uncertain" in out:                        # keep P.uncertain_call(out), or
 
 # Part II: reference implementation (`entelia/mcp`)
 
-`Mcp` is a [`tool.md`](tool.md) Part II `ToolService`: it reuses the shared bookkeeping, handlers H1–H15 and `serve`.
-What follows is MCP's own, [new] including the control state `STOPPING` and its function `stopping`.
+`Mcp` is a [`tool.md`](tool.md) Part II `ToolService`: it reuses the shared bookkeeping, handlers H1–H15 and the states
+`SERVE`, `RECOVER`, `ADOPT`. What follows is MCP's own, [new] including its states `ENDING` and `ENDED`.
 
 ## II.1 Contracts
 
@@ -326,7 +326,7 @@ What follows is MCP's own, [new] including the control state `STOPPING` and its 
 | any `call` after `Stop` [new] | a repeat; a settlement call; any other (answered `ending`) |
 
 **Sent:** `reply`; a narrowed or derived end with its `ok` [new]; resolver ends; `close` of given-back channels; [new]
-in `stopping`, every end given back over itself.
+in `ENDING`, every end given back over itself.
 
 ## II.3 State schema
 
@@ -340,43 +340,45 @@ in `stopping`, every end given back over itself.
 | `effect` | `str`, `"nonrepeatable"` | the class | creator only | creation | never changes (`__init__.py:89-90`) |
 | `ends` | `"open" \| "bound"`, `"bound"` | [new] whether ends are bound | creator only | creation | constant |
 | `timeout_s` | `int`, 30 | [new, 26 December] the wait per request past which a call is `uncertain`: a reference-implementation default (README §8a), committed here; [now] the Worker's `mcp_timeout_s` | creator only | creation | constant |
-| `narrowed` | `dict[Endpoint, list[str] \| None]`; initial: with `ends: bound`, each end the creator named → `None`; with `ends: open`, `{}` | [new] (`bound` only) by the executor's own end: its tools; `None` is every tool | creator; `serve` adds in the commit of a `narrow`/`derive` `ok`; `closed` removes | creation or `ok` / channel closed | each key a live end of this executor; a made end's list ⊆ its maker's; empty with `ends: open`, always; ≤ state bound |
+| `narrowed` | `dict[Endpoint, list[str] \| None]`; initial: with `ends: bound`, each end the creator named → `None`; with `ends: open`, `{}` | [new] (`bound` only) by the executor's own end: its tools; `None` is every tool | creator; `SERVE` adds in the commit of a `narrow`/`derive` `ok`; `closed` removes | creation or `ok` / channel closed | each key a live end of this executor; a made end's list ⊆ its maker's; empty with `ends: open`, always; ≤ state bound |
 | `limits` | `{effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke: bool, supersedable_invoke: bool}` | [new] the server's stated guarantees (F1); [now] read from the Worker's configuration (`__init__.py:104-108`) | creator only | creation | constant |
 | `manage` | `Endpoint \| null`, `null` | [new] the management end (A1 of 28 December) | creator only; cleared when its channel closes | creation | never a key of `narrowed`; ≤ 1 |
-| `phase` | `OPEN \| STOPPING`, `OPEN` | [new] the control state | X12 (`ctx.enter(STOPPING)`) | creation | only advances |
+| `step` | `SERVE \| RECOVER \| ADOPT \| ENDING \| ENDED`, `SERVE` | [new] the control state (`tool.md` §II.5, §II.5a) | `ctx.enter` in state functions | creation | `ENDING`, `ENDED` only with `stopping` |
+| `stopping` | `bool`, `false` | [new] `Stop` came through `manage` | X12 | — | only false → true |
 | `fixed_tools` | `dict[str, str] \| None`, `None` | [new] with `tools_fixed: true`, each tool's name and `digest` | creator only | creation | constant |
 
 No secret, URL credential or tool list for callers is ever in the state.
 
 ## II.4 Handlers
 
-X1–X7 are taken in control state `OPEN`; [new] X14–X15 replace them in `STOPPING` (X13 in both, before X1); the others
-in both. "Answer later" is recorded in `answers` and sent by the state function (`serve` or `stopping`). The envelope
+X1–X7 are taken while `stopping` is false; [new] X14–X15 replace them once it is true (X13 in both, before X1); the
+others always, in every control state. "Answer later" is recorded in `answers` and sent by K1 of the next state
+function. The envelope
 rows H1–H7 of `tool.md` §II.4 come first; then:
 
 | # | Contract | Message type | Endpoint | Authority | Validation | State mutation | Disposition | Then |
 |---|---|---|---|---|---|---|---|---|
-| X1 | §3, §4.3 | `call` any op but settlement through a resolver, `describe` included (D1 of 28 December) | calling end ∉ `narrowed`, ≠ `manage`, `ends: bound` | none: unbound | [new] end lookup | answer later `refused(unbound)` | consume | `serve` sends |
-| X2 | §4.2 | `call invoke` | bound or open end | `operation` in the end's list | [new] `operation` text, `input` object; the tool in `narrowed[via]` | answer later `refused(bad_request \| not_permitted)` when it fails | consume | `serve` sends |
-| X3 | §4.1, §4.2 | `call list` / `invoke`, valid | bound or open end | as X2 | as above | `work += Job` | consume (or defer by H5) | `serve` step 4 |
-| X4 | §4.3 | `call describe` [new] | bound or open end, or `manage` | — | envelope | `work += Job` | consume | `serve`, local |
-| X5 | §4.4 | `call narrow` / `derive` [new] | bound end | the maker's list | `ends: open` → `refused(unsupported)`; else (`narrow`) `tools` not a non-empty distinct list of text → `refused(bad_request)` | `work += Job` when both pass; else answer later that refusal | consume | `serve`, local |
-| X6 | §4.5 | `call` settlement | calling or resolver | resolver rights (H6) | envelope | `work += Job` | consume | `serve`; `read` → `unknown_call` |
-| X7 | §5 | `call` other op | any | — | `op ∉ OPS` | answer later `unknown_op` | consume | `serve` sends |
+| X1 | §3, §4.3 | `call` any op but settlement through a resolver, `describe` included (D1 of 28 December) | calling end ∉ `narrowed`, ≠ `manage`, `ends: bound` | none: unbound | [new] end lookup | answer later `refused(unbound)` | consume | K1 sends |
+| X2 | §4.2 | `call invoke` | bound or open end | `operation` in the end's list | [new] `operation` text, `input` object; the tool in `narrowed[via]` | answer later `refused(bad_request \| not_permitted)` when it fails | consume | K1 sends |
+| X3 | §4.1, §4.2 | `call list` / `invoke`, valid | bound or open end | as X2 | as above | `work += Job` | consume (or defer by H5) | `SERVE` step 7 |
+| X4 | §4.3 | `call describe` [new] | bound or open end, or `manage` | — | envelope | `work += Job` | consume | `SERVE`, local |
+| X5 | §4.4 | `call narrow` / `derive` [new] | bound end | the maker's list | `ends: open` → `refused(unsupported)`; else (`narrow`) `tools` not a non-empty distinct list of text → `refused(bad_request)` | `work += Job` when both pass; else answer later that refusal | consume | `SERVE`, local |
+| X6 | §4.5 | `call` settlement | calling or resolver | resolver rights (H6) | envelope | `work += Job` | consume | `SERVE`; `read` → `unknown_call` |
+| X7 | §5 | `call` other op | any | — | `op ∉ OPS` | answer later `unknown_op` | consume | K1 sends |
 | X8 | `tool.md` §4.1 | `release` | calling | — | H9–H11 | as H11 | consume / defer by H10 | — |
 | X9 | README §8a | `reply` | any | — | never correlated (MCP makes no calls) | `strays += 1` | consume | — |
-| X10 | §8 | `Stop` through any end but `manage`, or through `manage` in `STOPPING`; `withdraw`, other notices | any | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
-| X12 | §8 | `Stop` [new] | `manage` | management | well-formed; `phase = OPEN` | `ctx.enter(STOPPING)` | consume | `stopping` (next activation) |
+| X10 | §8 | `Stop` through any end but `manage`, or through `manage` once `stopping`; `withdraw`, other notices | any | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
+| X12 | §8 | `Stop` [new] | `manage` | management | well-formed; not `stopping` | `stopping = true` | consume | `SERVE` → `ENDING` |
 | X13 | §3 | `call` other than `describe` [new] | `manage` | none for it | op ≠ `describe` | answer later `refused(not_permitted)` | consume | the state function sends |
-| X14 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as in `OPEN` | `phase = STOPPING` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `stopping` has served `work`) | `stopping` |
-| X15 | §8 | any other well-formed `call` (a new `list`, `invoke`, `describe`, `narrow`, `derive`, `resolver`) [new] | any | — | `phase = STOPPING`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | `stopping` sends |
+| X14 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as before `Stop` | `stopping` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `SERVE` has served `work`) | `SERVE` |
+| X15 | §8 | any other well-formed `call` (a new `list`, `invoke`, `describe`, `narrow`, `derive`, `resolver`) [new] | any | — | `stopping`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | K1 sends |
 | X11 | README §8a | uninterpretable | any | — | — | `strays += 1` | consume | — |
 
-## II.5 State function `serve`
+## II.5 State function `SERVE`
 
-The `serve` of `tool.md` §II.5, with MCP's steps.
+The `SERVE` of `tool.md` §II.5.1, with MCP's steps.
 
-1. **Meaning.** Answer each `list`, `invoke`, `describe`, `narrow`, `derive` read, as the shared `serve`.
+1. **Meaning.** Answer each `list`, `invoke`, `describe`, `narrow`, `derive` read, as the shared `SERVE`.
 2. **Precondition.** As `tool.md` §II.5.
 3. **Guards in priority order.** As `tool.md`; per call: `repeated` → (`nonrepeatable`: `unresolved_effects` bound) →
    `reachable` (`connect`, `__init__.py:121-122`) → the ledger usable.
@@ -409,40 +411,42 @@ The `serve` of `tool.md` §II.5, with MCP's steps.
    - **`describe`, `narrow`, `derive`** [new]: local. `narrow`/`derive`: duplicate the asking end; `narrowed[mine] =
      tools ∩ narrowed[via]` (or `narrowed[via]`); `ok {ep: mine.dual}`; **commit** all three together, so the new end is
      recorded before any message can arrive on it (as Workspace `narrow` does).
-8. **Next control state.** `serve`; [new] X12 moves it to `STOPPING`.
+8. **Next control state.** As `tool.md` §II.5.1; [new] with `stopping` and nothing to serve, `ENDING` (§II.5a).
 9. **Rest or release.** As `tool.md`. `Unresolvable` (no configured server, transport or trust domain, or the
    connection's secret not resolvable): nothing committed, another Worker serves.
 10. **Recovery, Worker lost:** as `tool.md` §II.5 item 10. For `nonrepeatable`: after the intent and before the
     reservation, `never_started`; after it, `uncertain`, never sent again. Sessions are the Worker's, never committed: a
     replacement Worker opens its own (`http.py:16-17`).
 
-## II.5a State function `stopping` (control state `STOPPING`) [new]
+## II.5a Ending: states `ENDING` and `ENDED` [new]
 
-1. **Meaning.** Finish what was read before `Stop`, then give every end back and end (A1 of 28 December).
-2. **Precondition.** `phase = STOPPING`, entered by X12 in an earlier activation.
-3. **Guards in priority order.** No end left: terminate → nothing owed at activation start (`answers`, `work` and
-   `INTENT` entries all empty before this function runs, so no handler of this activation read anything needing an
-   answer, and none deferred: H5 and H10 defer only while something waits): give every end back → else owed answers →
-   `INTENT` entries → calls in `work`.
-4. **State read and changed.** As `serve`; `work` grows only by X14.
-5. **Channel operations.** `reply`; `close` of given-back channels; `transfer(e, via=e)` of every end it holds (bound,
-   plain, resolver and `manage`); `ctx.terminate()`.
-6. **Backend operations.** Only for calls already read, as `serve` step 4; the ledger for settlement calls. No server
-   session is closed by this function: sessions are the Worker's (§II.6).
-7. **Execution order and commits.**
-   1. If no end is left: `ctx.terminate()`, the first and only commit of this activation. Ends.
-   2. If `answers`, `work` and `INTENT` entries were empty when this function began: give every end back; **commit**.
-      Ends. `UNCERTAIN` entries stay in the ledger, where the operator settles them (`tool.md` §3).
-   3. Otherwise steps 1–6 of `serve` for what is read (X14's repeats and settlement calls, X15's `refused(ending)`
-      answers, calls read before `Stop`), with their commits. Ends; the give-back waits for an activation that starts
-      with nothing owed.
-8. **Next control state.** `STOPPING`, until it terminates.
-9. **Rest or release.** Never at rest while it holds an end: after 7.3 another activation follows; after the give-back
-   commit the next activation terminates. Callers that keep sending settlement calls keep the executor in `STOPPING` as
-   long as they send; each is answered.
-10. **Recovery.** Lost during 7.3: the next activation repeats it from what was committed (`serve`'s item 10; an
-    `invoke` past its reservation is `uncertain`, never sent again). Lost before the give-back commit: the messages are
-    read again and 7.2 or 7.3 runs again. Lost after it: the next activation finds no end and terminates.
+[now] one state function. [new] MCP's control states (README §8a): the shared `SERVE`, `RECOVER`, `ADOPT`
+(`tool.md` §II.5), and its own `ENDING` and `ENDED`. MCP has no retry scheduling and no sweep, so serving keeps no
+other state.
+
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | serve each call once (§II.5) | calls | replies | shared; `ENDING` when `stopping` and nothing is owed |
+| `ENDING` | give every end back once `Stop` came and nothing is owed | `work`, `answers`, `INTENT` empty | every end given back | `SERVE` (something to serve), `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
+
+**`ENDING`.**
+1. **Meaning.** End after `Stop` through `manage` (A1 of 28 December).
+2. **Precondition.** `stopping` (X12), entered by `SERVE` when it had nothing to serve.
+3. **Guards in priority order.** (a) a job in `work`, an answer owed or an `INTENT` entry (X14's repeats and settlement
+   calls, X15's refusals, read in this activation) → enter `SERVE`; (b) otherwise give every end back.
+4. **State.** None changed but `step`.
+5. **Channels.** K's; `transfer(e, via=e)` of every end it holds (bound, plain, resolver and `manage`).
+6. **Backend.** None. No server session is closed: sessions are the Worker's (§II.6).
+7. **Commits.** (b): one, the give-back with `ctx.enter(ENDED)`. `UNCERTAIN` entries stay in the ledger, where the
+   operator settles them (`tool.md` §3).
+8. **Next.** `SERVE` or `ENDED`.
+9. **Rest.** Never while it holds an end. Callers that keep sending settlement calls keep MCP between `SERVE` and
+   `ENDING` as long as they send; each is answered.
+10. **Recovery.** Lost before the give-back commit: the messages are read again and (a) or (b) holds again. After:
+    `ENDED`.
+
+**`ENDED`.** Terminate in the first commit of an activation with no end in view; else Rest.
 
 ## II.6 Backend interface
 
@@ -477,13 +481,12 @@ Entelia commits; it never sees a reference, only the resolved secret, and never 
    c})` → commit intent `call_id=k` → reserve → `tools/call` with `_meta.idempotencyKey: k` → result → commit,
    `ok {content, error: false}`.
 2. **Refused:** `call(2, invoke …)` with an expired reference → `refused(bad_credential)`; nothing sent. Through a plain
-   duplicate of a bound end → X1 records `refused(unbound)`; `serve` sends it; nothing recorded.
+   duplicate of a bound end → X1 records `refused(unbound)`; K1 sends it; nothing recorded.
 3. **Partly failed:** the tool answers `isError: true` → `ok {content: [{type: text, text: "quota exceeded"}], error: true}`.
 4. **Stopped:** the HTTP connection drops after the POST → `Uncertain` → `uncertain {call_id: k}`; the session is closed
-   and never reused. [new] **Ended:** the creator sends `Stop` through `manage`: X12 enters `STOPPING`. `stopping`
-   answers an `invoke` read before `Stop` (commit), a new `invoke` `refused(ending)` (X15) and a `check_effect` on `k`
-   (X14); in an activation that starts with nothing owed it gives every end back (commit); the next activation
-   terminates. `k` stays `UNCERTAIN` in the ledger for the operator. The Worker's stdio session ends after
+   and never reused. [new] **Ended:** the creator sends `Stop` through `manage`: X12 sets `stopping`. `SERVE`
+   answers an `invoke` read before `Stop` (commit), K1 a new `invoke` `refused(ending)` (X15), `SERVE` a `check_effect`
+   on `k` (X14); then `ENDING`, with nothing owed, gives every end back (commit); `ENDED` terminates. `k` stays `UNCERTAIN` in the ledger for the operator. The Worker's stdio session ends after
    `mcp_session_idle_s`.
 5. **Recovered:** Worker lost after the reservation of `k` → next Worker: `uncertain {call_id: k}`, never sent again;
    the caller settles it or hands a resolver up.
@@ -524,8 +527,9 @@ Entelia commits; it never sees a reference, only the resolved secret, and never 
 | 14 | `cred` is left out of the identity, whatever principal it stands for (`__init__.py:118-119`) | principal and scope in the identity |
 | 15 | no check of a tool's digest at the call | `expect` → `tool_changed`; no re-list with `tools_fixed` |
 | 16 | `effect_deadline_ms`, `dedup_ttl_ms` from the Worker's configuration (`__init__.py:104-108`) | in state at creation |
-| 17 | `Stop`, `withdraw` and other notices deferred for ever (`keyed.py:187-191`) | read and ignored (X10); `Stop` through `manage` accepted (X12, `stopping`) |
-| 18 | no management end, never ends | `manage`; `OPEN`, `STOPPING`; `refused(ending)`; `not_permitted` through `manage` (X13) |
+| 17 | `Stop`, `withdraw` and other notices deferred for ever (`keyed.py:187-191`) | read and ignored (X10); `Stop` through `manage` accepted (X12, `stopping`, `ENDING`) |
+| 18 | no management end, never ends | `manage`; `stopping`, states `ENDING`, `ENDED`; `refused(ending)`; `not_permitted` through `manage` (X13) |
+| 19 | `stopping` serves calls itself, as a second copy of `serve` | ending in its own state `ENDING`, which serves nothing; what is read after `Stop` is served by `SERVE` (README §8a, 26 December) |
 
 **Gaps found in the code.**
 - **A notice that reaches an MCP executor is never read** (`keyed.py:187-191`), so the channel it came on can never be
@@ -547,12 +551,13 @@ Entelia commits; it never sees a reference, only the resolved secret, and never 
 - one per row X1–X15: an unbound end refused with nothing recorded (X1); a bad `input` and a tool outside the end's list
   refused by the handler (X2); `narrow` under `ends: open` (X5); a notice read, after which a given-back channel closes
   (X10); [new] `describe` through a plain end of a `bound` executor `unbound` (X1); `Stop` through a bound end or a
-  duplicate of `manage` changes nothing (X10), through `manage` enters `STOPPING` (X12); `invoke` through `manage`
+  duplicate of `manage` changes nothing (X10), through `manage` sets `stopping` (X12); `invoke` through `manage`
   `not_permitted` (X13); after `Stop` a repeat and a settlement call served (X14), a new call `refused(ending)` and
   nothing left unread at the give-back (X15);
-- `stopping`: calls read before `Stop` answered; every end given back in an activation that began with nothing owed;
-  termination in the next; the Worker lost before and after each commit;
-- `serve`: a narrowed end recorded in the commit of its `ok`, before any message on it; `expect` with a changed tool sends
+- `ENDING`: calls read before `Stop` answered first (by `SERVE`); a call read in `ENDING`'s activation sends it back to
+  `SERVE`; every end given back only with nothing owed; termination in the next; the Worker lost before and after
+  each commit;
+- `SERVE`: a narrowed end recorded in the commit of its `ok`, before any message on it; `expect` with a changed tool sends
   no `tools/call`; with `fixed_tools`, no `tools/list`; the principal read before the intent; Worker lost after each
   commit of `invoke` and of `list`: one answer per key, one `tools/call` at most;
 - a fake server (stdio and HTTP) for each row of the outcomes table: not started, connect refused, `initialize` error,

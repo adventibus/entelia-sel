@@ -34,7 +34,7 @@ concept; everything below is ordinary programs.
 | `entelia/agent` | `std.agent`: the pure Agent | SEL13, SEL14 |
 | `entelia/model` | `std.model`; the demonstration model script | SEL16 |
 | `entelia/workspace` | `std.workspace` | SEL11 |
-| `entelia/sandbox` | `std.sandbox` (one per session, §10) | SEL12 |
+| `entelia/sandbox` | `std.sandbox` (one per Agent by default, never shared between sessions, §10) | SEL12 |
 | `entelia/mcp` | `std.mcp` | SEL15 |
 | `entelia/auth` | `std.auth` | SEL9 |
 | `entelia/interaction` | `std.ui` | SEL10 |
@@ -211,9 +211,9 @@ service reads no new call from anyone until room is made. Neither removes an uns
 | | `lock`, `namespace`; `upgrade`, `uninstall`, `withdraw`, `allow`, `prepare`, `advance`, `abandon`, `acknowledged` | the package lock and its switches ([`../operations/formats.md`](../operations/formats.md), proposals/package-switch.md) | the lock, or the change made | — |
 | Model | `infer` | `system` (text), `messages` (`{role: user, text}`, `{role: assistant, text?, calls}`, `{role: tool, id, content}`), `tools` (`{name, description, input_schema}`) | `{"text", "calls": [{id, name, input}…], "stop"}`, `stop` one of `end`, `tool`, `refusal`, `max_tokens` | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write` (with `exclusive: true`: created once, the same text again ok, other text `refused(exists)`), `delete`; `write_part`, `write_end`, `write_status`, `write_cancel` (§10.1); `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text", "version"}`, `{"names"}`, `{"kind", "size"?, "version"?}`, `{}`, `{"deleted"}` / `{"ep": ē}` / `{"resource", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
-| Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
 | | `start` (non-repeatable), `poll`, `cancel` | `argv, dir?` / `run` / `run` | `{"run", "runtime"}` / `{"status": running\|exited\|cancelled\|lost\|unknown, …, "runtime"}` (ended: `exit, stdout, stderr`, written back) / `{"cancelled"}` | SEL12 |
-| | `status` (local), `dispose` (by its session's closer) | — | `{"driver", "runtime", "running"}` / `{"disposed"}` | — |
+| | `status` (local), `dispose` (by its provisioner: the Agent that made it) | — | `{"driver", "runtime", "running"}` / `{"disposed"}` | — |
 | Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (the server's configured class) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
 | Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / `resources?` (a subset of the scope's) / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
@@ -530,14 +530,19 @@ committed by `U` under BoundAuthorized (§7.2).
   the caller's scope. Storage is a local directory (`root`) ($H_W$).
 - **Attachment:** `attach` returns a credential for the end's scope; the Sandbox uses only such
   credentials ($H_K$).
-- **One Sandbox per session:** no Sandbox is shared between sessions. The configuration's
-  `sandbox` service is a provider (`std.provider` allowed `std.sandbox`), held only by the Session
-  Provider; each session's Sandbox is made by it and bound once, by `bind` through its handover end
-  `g`, to a Workspace end of the session's principal. Only the provider's spawn end and `g` lead to a
-  new Sandbox, so the end it is bound to came from its provisioner: no end is ever told apart by its
-  name. `g` is then moved into the session's registry (`dup` entry), so only the session's Agents
-  reach it. A later `bind` is refused (`not_bindable`), a `run` before one `unbound`. The physical
-  runtime (`local`, `bwrap`, later containers) is shared by every Sandbox a Worker hosts.
+- **Each Agent its own Sandbox (the default):** no Sandbox is shared between sessions, and the
+  Agents of one session do not share one by default. The Agent definition gives each Agent a
+  `provider:sandbox` binding (an end of the session's managed Provider, whose policy allows
+  `std.sandbox`), turns the `sandbox` feature on and binds no `sandbox` role
+  ([`executors/agent.md`](executors/agent.md) I.8.4, II.5.12). The Agent makes its Sandbox with
+  `prov`, holds its handover end `g`, and binds it once, by `bind` through `g`, to a Workspace end
+  narrowed from its own (the session principal's scope); it disposes of it before it ends or on a
+  Workspace switch. Only the provider's spawn end and `g` lead to a new Sandbox, so the end it is
+  bound to came from its provisioner: no end is ever told apart by its name. `g` stays with that
+  Agent, so no other Agent, and no caller outside the session, reaches it. A definition that binds
+  a `sandbox` role shares that Sandbox knowingly (within one session only), and the Agent never
+  disposes of it. A later `bind` is refused (`not_bindable`), a `run` before one `unbound`. The
+  physical runtime (`local`, `bwrap`, later containers) is shared by every Sandbox a Worker hosts.
 - **Sandbox:** `run` attaches the bound end ($H_K$) and executes `argv` over a copy of `dir` (within
   the bound scope; the whole scope by default), non-repeatable. A call read twice while its attach
   is outstanding records one intent (SEL4 T0). Runtime
@@ -645,8 +650,8 @@ if refused).
 ## 13. Standard configuration [F: SEL18]
 
 The standard system is a **system definition**, `definitions/standard-agent-system.yaml`
-(sel-target.md §8): the services `model`, `workspace`, `sandbox` (a provider of per-session
-Sandboxes), `mcp`, `auth`, then the Session Provider with a new end to each service, the Workspace
+(sel-target.md §8): the services `model`, `workspace`, `sandbox` (a provider of
+Sandboxes, one per Agent), `mcp`, `auth`, then the Session Provider with a new end to each service, the Workspace
 root scope and the Auth admin end moved to it, and its `services` (§7.1). Its Worker exposes it as
 `sessions`. A definition names resources (a storage resource, an MCP server, a model), never host
 paths, commands or secrets: the Workers' configuration binds them (§1.3).

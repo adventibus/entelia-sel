@@ -509,7 +509,8 @@ c.release("t1")
 # Part II-A: reference implementation of the Session Provider
 
 Code: `provider.py`, over the keyed bookkeeping of `keyed.py` (`Service`, `ServiceState`), reused as shared code;
-the rows below are `SP`'s own. One state function, `serve` (no control field).
+the rows below are `SP`'s own. [now] One state function, `serve` (no control field); [new] control field `step`
+(A.5).
 
 ## A.1 Contracts
 
@@ -565,26 +566,27 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 | `descriptions` | `dict` | creator | descriptions per service | never | creation | — | as configured |
 | `target` | `dict` | `{type: std.agent}` | what tasks go to | never | creation | has `type` | as configured |
 | `limits` [new] | `{session_limits, keep_finished, keep_created, keep_created_total, keep_held, max_open}` | creator | limits copied into each `U`, the record policy (`keep_created` per principal, 64; `keep_created_total` across all principals, 1,024), and [new, A7/C1] the bound on held records (16) and on sessions in progress (64); every number is a default, committed here (README §8a) | never | creation | — | small |
-| `sessions` | `dict[str, Session]` | `{}` | the published records | `take_input`, `answered`, `serve` (create, retire, [new] held) | by an admitted input; [new] removed by retire | `principal`, `allowed` never change; `status` changes only from `asking`; [new] an `asking` record, one whose `Making` remains, or a `held` one never leaves | [now] half a payload; [new] `keep_finished` + `keep_created_total` created (each principal also at most `keep_created`) + `max_open` asking or returning + `keep_held` held |
-| `making` | `dict[str, Making]` | `{}` | what a session in progress or [new] a failed one still holds | `take_input`, `answered`, `serve` | created at admission; removed at creation, or [new] once a failed session returns nothing and has no call out | [now] `sid ∈ making ⇔ status = asking`; [new] `status ∈ {asking, failed}` | one per `asking` or returning session |
+| `sessions` | `dict[str, Session]` | `{}` | the published records | `take_input`, `answered`, `CREATE`, `RETIRE`, `RETURN` ([new] held) | by an admitted input; [new] removed by retire | `principal`, `allowed` never change; `status` changes only from `asking`; [new] an `asking` record, one whose `Making` remains, or a `held` one never leaves | [now] half a payload; [new] `keep_finished` + `keep_created_total` created (each principal also at most `keep_created`) + `max_open` asking or returning + `keep_held` held |
+| `making` | `dict[str, Making]` | `{}` | what a session in progress or [new] a failed one still holds | `take_input`, `answered`, `CREATE`, `RETURN` | created at admission; removed at creation, or [new] once a failed session returns nothing and has no call out | [now] `sid ∈ making ⇔ status = asking`; [new] `status ∈ {asking, failed}` | one per `asking` or returning session |
 | `refused` | `int` | 0 | inputs not taken | `take_input` | — | only grows | — |
-| `held_count`, `open_count` [new] | `int` | 0 | published: records `held`; sessions `asking` or returning | `take_input`, `answered`, `serve` | — | equal to the counts in `sessions` / `making` (`check`) | — |
-| `held_reserved` [new, 26 December] | `int` | 0 | places of `keep_held` reserved for creations that could still become `held` | `take_input` (+1 at admission when `owes_end(services)`), `answered` (−1 when the record becomes `held`, its place taken by `held_count += 1`), `serve` (−1 when `making[sid]` is removed from a record not `held`) | — | equal to the `sid`s in `making` whose record is not `held`, when `owes_end`, else 0; `held_count + held_reserved ≤ keep_held` | — |
+| `held_count`, `open_count` [new] | `int` | 0 | published: records `held`; sessions `asking` or returning | `take_input`, `answered`, `CREATE`, `RETURN` | — | equal to the counts in `sessions` / `making` (`check`) | — |
+| `held_reserved` [new, 26 December] | `int` | 0 | places of `keep_held` reserved for creations that could still become `held` | `take_input` (+1 at admission when `owes_end(services)`), `answered` (−1 when the record becomes `held`, its place taken by `held_count += 1`), `CREATE`, `RETURN` (−1 when `making[sid]` is removed from a record not `held`) | — | equal to the `sid`s in `making` whose record is not `held`, when `owes_end`, else 0; `held_count + held_reserved ≤ keep_held` | — |
 | `next_n` [new] | `int` | 0 | the next session number | `take_input` | — | only grows | — |
-| `retired_exp` [new] | `int` | 0 | the latest assertion expiry among records that left | `serve` (retire) | — | only grows | — |
-| `calls`, `links`, `answers`, `next_key`, `strays` | keyed bookkeeping (`keyed.py:53-60`) | empty | calls out, release marks, answers owed, invalid messages | keyed handlers, `call`, `tend` | per call | `calls` keys unique | bounded by `making` |
+| `step` [new] | `SELECT \| ASK \| BIND \| CREATE \| RETURN \| RETIRE` | `SELECT` | the control state (A.5) | `ctx.enter` in state functions | creation | — | — |
+| `retired_exp` [new] | `int` | 0 | the latest assertion expiry among records that left | `RETIRE` | — | only grows | — |
+| `calls`, `links`, `answers`, `next_key`, `strays` | keyed bookkeeping (`keyed.py:53-60`) | empty | calls out, release marks, answers owed, invalid messages | keyed handlers, `ASK`, `BIND`, `RETURN`, `tend` | per call | `calls` keys unique | bounded by `making` |
 
 **`Session`** (`provider.py:57-62`):
 
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
-| `status` | `asking \| created \| denied \| failed` | at admission | outcome | `answered` (failed), `serve` (created) | with the record | only from `asking` | — |
+| `status` | `asking \| created \| denied \| failed` | at admission | outcome | `answered` (failed), `CREATE` (created) | with the record | only from `asking` | — |
 | `principal` | `str` | `sub` | who asked | never | — | one path segment (or as given, if denied) | 128 chars |
 | `allowed` | `list[str]` | decision | the services granted | never | — | ⊆ service names | services |
 | `left` | `list[str] \| None` | None | services whose ends had come, at failure | `answered` | at failure | — | services |
 | `why` [new] | `str \| None` | None | failing service and its refusal | `answered` | at failure | — | small |
 | `cleanup` [new] | `dict[str, Out]` | `{}` | answers to end calls of a failed session | `answered` (RETURN) | — | — | services × small |
-| `held` [new, A7] | `bool` | False | a failed creation left something unconfirmed | `answered` (failure: true; RETURN not `ok`: stays true), `serve` (cleared when every end call answered `ok` and nothing is out), `acknowledge` handler (cleared) | at failure | `held` ⇒ `status = failed`; counted in `held_count` | — |
+| `held` [new, A7] | `bool` | False | a failed creation left something unconfirmed | `answered` (failure: true; RETURN not `ok`: stays true), `RETURN` (cleared when every end call answered `ok` and nothing is out), `acknowledge` handler (cleared) | at failure | `held` ⇒ `status = failed`; counted in `held_count` | — |
 | `acknowledged_by` [new] | `str \| None` | None | the operator who took the clean-up over | `acknowledge` handler | — | set ⇒ `held = false` | 128 chars |
 | `n`, `alias`, `exp` [new] | `int`, `str`, `int` | at admission | creation order, alias, assertion expiry | never | — | `alias = session.<sid>-<base36 n>` | small |
 
@@ -593,70 +595,140 @@ the rows below are `SP`'s own. One state function, `serve` (no control field).
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
 | `ends` | `dict[str, Endpoint]` | `{}` | ends that came, by service | `answered` (END) | with `Making`; [new] emptied into `returning` at failure | owned | services |
-| `to_bind` | `dict[str, Endpoint]` | `{}` | bind ends not yet sent | `answered` (BIND_END), `serve` (bind) | — | owned | services |
+| `to_bind` | `dict[str, Endpoint]` | `{}` | bind ends not yet sent | `answered` (BIND_END), `BIND` | — | owned | services |
 | `bound` | `list[str]` | `[]` | services bound | `answered` (BIND) | — | — | services |
-| `returning` [new] | `list[Return{name, end, call?, sent}]` | `[]` | ends of a failed session to end and give back | `answered` (failure, late `ok`), `serve` (return) | at failure; each removed once given back | each `end` owned; `call` only for a provisioned handover end with `end` configured | services × 2 |
+| `returning` [new] | `list[Return{name, end, call?, sent}]` | `[]` | ends of a failed session to end and give back | `answered` (failure, late `ok`), `RETURN` | at failure; each removed once given back | each `end` owned; `call` only for a provisioned handover end with `end` configured | services × 2 |
 
 ## A.4 Handlers
 
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
-| §4.1 | input `createSession` | ingress | assertion verifies for `sessions`, claims name `session` | any | JSON; `session` matches the pattern, not in `sessions`; [new] `exp > retired_exp`; [new] `open_count < max_open` and, when `owes_end(services)`, `held_count + held_reserved < keep_held` (C1, A7, 26 December: room for the record, its calls and its failure clean-up reserved); [now] room in the record | `denied` record if principal malformed or `Allow` fails; else `asking` record with `allowed`, [new] `n = next_n`, `next_n += 1`, `alias`, `exp`, `open_count += 1`, [new] `held_reserved += 1` when `owes_end(services)`; `making[sid] = Making()` | consume | `serve`: ask |
-| §4.1 [new, A7] | input `acknowledge` | ingress | assertion verifies for `sessions`; `Allow(u, sessions:acknowledge)` | any | JSON; the record exists, `held`, and `sid ∉ making` (no end call out) | `held = false`, `acknowledged_by = u`, `held_count -= 1` | consume | `serve`: retire may now take it |
+| §4.1 | input `createSession` | ingress | assertion verifies for `sessions`, claims name `session` | any | JSON; `session` matches the pattern, not in `sessions`; [new] `exp > retired_exp`; [new] `open_count < max_open` and, when `owes_end(services)`, `held_count + held_reserved < keep_held` (C1, A7, 26 December: room for the record, its calls and its failure clean-up reserved); [now] room in the record | `denied` record if principal malformed or `Allow` fails; else `asking` record with `allowed`, [new] `n = next_n`, `next_n += 1`, `alias`, `exp`, `open_count += 1`, [new] `held_reserved += 1` when `owes_end(services)`; `making[sid] = Making()` | consume | `ASK` |
+| §4.1 [new, A7] | input `acknowledge` | ingress | assertion verifies for `sessions`; `Allow(u, sessions:acknowledge)` | any | JSON; the record exists, `held`, and `sid ∉ making` (no end call out) | `held = false`, `acknowledged_by = u`, `held_count -= 1` | consume | `RETIRE` may now take it |
 | §4.1 | input, anything else (other op, malformed, unverified, repeat, non-JSON) | ingress | — | any | fails the above | `refused += 1` | consume | none |
-| §4.1 | `reply` (END/BIND_END), `ok` with an owned end | grant end | the called end | any | keyed: key, end and request match a call (`keyed.py:168-175`) | end into `making[sid].ends` or `to_bind` | consume | `serve`: bind or create |
-| §4.1 | `reply` (BIND) `ok` | handover end | as above | any | as above | `bound += name` | consume | `serve`: create |
-| §5 | `reply` not `ok`, or an END/BIND_END `ok` whose end is not owned | grant / handover end | as above | any | as above, session `asking` | `failed`, `left = sorted(ends)`, [new] `why`; [new] every end in `ends` and `to_bind` into `returning` (with the service's `end` call for a provisioned handover end); [new] `held = true`, `held_count += 1`, `held_reserved -= 1` if any `Return` has a `call` (an end call is owed: the reserved place becomes the held one); [now] `making[sid]` removed (ends left unnamed) | consume | [new] `serve`: return |
-| §8 [new] | `reply` (any purpose) for a session already `failed` | any | as above | any | as above, session `failed` | an `ok` owned end into `returning` (with its end call if provisioned; [new] the record becomes `held` if it was not, `held_count += 1`, `held_reserved -= 1`); otherwise only the call settled. [now] settled only: the end is left owned and unnamed (`provider.py:165-166`) | consume | `serve`: return |
-| §8 [new] | `reply` (RETURN) | handover end | as above | any | as above | `cleanup[name] = out` (bounded); the `Return` marked answered; [new, A7] `out` not `ok` → the record stays `held` (no silence or time ever clears it) | consume | `serve`: give back |
+| §4.1 | `reply` (END/BIND_END), `ok` with an owned end | grant end | the called end | any | keyed: key, end and request match a call (`keyed.py:168-175`) | end into `making[sid].ends` or `to_bind` | consume | `BIND` or `CREATE` |
+| §4.1 | `reply` (BIND) `ok` | handover end | as above | any | as above | `bound += name` | consume | `CREATE` |
+| §5 | `reply` not `ok`, or an END/BIND_END `ok` whose end is not owned | grant / handover end | as above | any | as above, session `asking` | `failed`, `left = sorted(ends)`, [new] `why`; [new] every end in `ends` and `to_bind` into `returning` (with the service's `end` call for a provisioned handover end); [new] `held = true`, `held_count += 1`, `held_reserved -= 1` if any `Return` has a `call` (an end call is owed: the reserved place becomes the held one); [now] `making[sid]` removed (ends left unnamed) | consume | [new] `RETURN` |
+| §8 [new] | `reply` (any purpose) for a session already `failed` | any | as above | any | as above, session `failed` | an `ok` owned end into `returning` (with its end call if provisioned; [new] the record becomes `held` if it was not, `held_count += 1`, `held_reserved -= 1`); otherwise only the call settled. [now] settled only: the end is left owned and unnamed (`provider.py:165-166`) | consume | `RETURN` |
+| §8 [new] | `reply` (RETURN) | handover end | as above | any | as above | `cleanup[name] = out` (bounded); the `Return` marked answered; [new, A7] `out` not `ok` → the record stays `held` (no silence or time ever clears it) | consume | `RETURN` gives back |
 | README §8a | `reply` to no call, or with another request | any | — | any | no match | `strays += 1` (not if both ends ours) | consume | none |
-| README §1 | `call` (any op) | any | — | any | too large → `too_large`; else `unknown_op` (`OPS` empty) | `answers += …` | consume | `serve`: `tend` sends it |
-| README §7 | `call` with no room for its answer | any | — | any | `full` (`keyed.py:161`) | — | defer until `tend` has sent the answers owed (next activation) | `serve` |
+| README §1 | `call` (any op) | any | — | any | too large → `too_large`; else `unknown_op` (`OPS` empty) | `answers += …` | consume | K sends it, in whatever state runs next |
+| README §7 | `call` with no room for its answer | any | — | any | `full` (`keyed.py:161`) | — | defer until `tend` has sent the answers owed (a later activation) | K |
 | README §8a | other well-formed notice (`release`, `Stop`, `member`, …) | any | — | any | no handler | [now] deferred with no condition (`keyed.py:187-191`); [new] `strays += 1` | [now] defer (gap); [new] consume | none |
 | README §8a | uninterpretable bytes | any | — | any | not a standard message | `strays += 1` | consume | none |
 
 ## A.5 State functions
 
-**`serve`** (`provider.py:178-204`; [new] steps marked):
+[now] one state function `serve` (`provider.py:178-204`) asks for ends, binds, creates, returns a failed session's
+ends and retires records, in one activation. [new, README §8a] Control field `step`, one responsibility per state:
+creating a session is several outside steps, each needing the answers of the one before, and a failed creation's
+clean-up is a responsibility of its own. Every state, `SELECT` included, begins with K (`tend`: owed answers,
+`release`, closing returned channels; it starts no request and no outside effect, and no state exists only to run it). Independent requests of all sessions in progress go out together;
+their progress is the pending record of each session (`Making.ends`, `to_bind`, `bound`, `returning`, and the keyed
+`calls`).
 
-1. **Meaning:** obtain each admitted session's ends, make the session when all have come, [new] return what a failed
-   session obtained, [new] retire old records.
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SELECT` | selector: K, then enter the state that has work | — | K's only (replies, `release`) | the states below; rests when none has work |
+| `ASK` | obtain each session's ends | an `asking` session with a service whose end (or bind end) is neither here nor asked | `END`, `BIND_END` calls | `SELECT` |
+| `BIND` | attach/bind: bind a provisioned end over the obtained end | both ends of a `bind` service here, not bound, no `BIND` out | `BIND` calls, with the bind end transferred | `SELECT` |
+| `CREATE` | make the session | an `asking` session with nothing to wait for | spawns of children, `R`, `U`; transfers | `SELECT` |
+| `RETURN` | a failed session's clean-up: end calls, then ends given back | a failed session with `returning` to act on, or finished | `RETURN` calls; ends given back | `SELECT` |
+| `RETIRE` | retire records beyond the policy | finished records beyond `keep_finished`, `keep_created`, `keep_created_total` | nothing | `SELECT` |
+
+**`SELECT`** (selector)
+1. **Meaning:** choose the one state that has work.
 2. **Precondition:** committed state; handlers of this activation have run.
-3. **Guards, in order:** (a) answers owed → `tend`; (b) per `sid` in `making` (key order): failed with `returning` →
-   return; `asking` → ask/bind; nothing to wait for → create; (c) [new] records beyond the policy → retire.
-4. **Private state:** reads `services`, `grants`, `sessions`, `making`, `calls`; changes `making`, `sessions`
-   (`status`, retire), `retired_exp`, keyed bookkeeping.
-5. **Channel operations, in execution order:**
-   1. `tend`: send owed answers, `release`, close returned channels.
-   2. for each `asking` `sid`: a keyed `call` to the grant for each `scoped`/`provisioned` service with no end and no
-      call out (`END`); for a `bind` service with both ends here, `call` through the handover end with the bind end
-      transferred (`BIND`); with no bind end and none asked, `call` to `bind.grant` (`BIND_END`). **Commit** (one per
-      session's asks).
-   3. if nothing waits: `create` — spawn `session` children, `R` (table, `admins = [me]`), transfer entries to `R`,
-      spawn `U`, transfer `R`, scoped ends, children, closers' duplicates and `U`'s spawn end to `U`; status
-      `created`; `making[sid]` removed, `open_count -= 1`, [new] `held_reserved -= 1` when `owes_end(services)`. **Commit** (one per session, alone).
-   4. [new] for each failed `sid` with `returning`: for each entry with a `call` not `sent`, a keyed `call` through
-      its end (`RETURN`) and `sent = true`; for each entry with no `call`, or whose `RETURN` was answered,
-      `transfer(e, e)` and the entry removed; when `returning` is empty and no call of `sid` is out, `making[sid]`
-      removed, `open_count -= 1`, and [new, A7] `held = false`, `held_count -= 1` if every `cleanup` answer is `ok`;
-      [new] a record not `held` at that point gives its reserved place back (`held_reserved -= 1`).
-      **Commit** after each session's returns.
-   5. [new] retire: while finished records exceed `keep_finished`, a principal's `created` exceed `keep_created`, or
-      all principals' `created` together exceed `keep_created_total`, the oldest such record by `n` (of that kind, that
-      principal, or any principal) with no `Making` and not `held` leaves `sessions`; `retired_exp = max(retired_exp, its exp)`. In the commit of
-      step 5's last session, or its own commit.
-6. **Backend operations:** none; `info` for the target is not checked here (`U` does it).
-7. **Commits:** as marked; each committed state is one the next activation can go on from (a session is either asking
-   with its calls recorded, created and gone from `making`, or returning with each `sent` recorded).
-8. **Next control state:** none (no control field).
-9. **Rest:** returns having changed nothing when no answer is owed, no session needs a call, and nothing is to return
-   or retire. `SP` takes external inputs, so it makes no empty commit (sdk.md §4.3); it is offered again on a new
-   input or message.
-10. **Recovery:** lost before step 2's commit → the calls are not sent; the next Worker sends them (no call is
-    recorded without its send). Lost after → the answers arrive and handlers record them. Lost before step 3's commit
-    → nothing spawned; created again from the same `making`. After → `R`, `U` exist, `created`. Lost before step 4's
-    commit → no end call sent, no end given back; done again. After → each `RETURN` is out exactly once (`sent`), and
-    each given-back end is gone from `returning`; an end call is never sent twice.
+3. **Guards:** K first; then, in order: (a) per
+   `sid` in `making` (key order): an `asking` session with a `scoped`/`provisioned` service with no end and no call
+   out, or a `bind` service with no bind end and none asked → `ASK`; (b) a `bind` service with both ends here, not
+   bound, no `BIND` out → `BIND`; (c) an `asking` session with every end here and every bind done → `CREATE`; (d) a
+   failed session with a `Return` whose `call` is not `sent`, a `Return` with no `call` or whose `RETURN` was
+   answered, or `returning` empty with no call of `sid` out → `RETURN`; (e) records beyond the policy, one with no
+   `Making` and not `held` → `RETIRE`.
+4. **Private state:** reads all; changes only `step` (and K's records).
+5.–6. **Channel and backend operations:** K only; no request.
+7. **Commits:** K's; then the `enter` (with K's last commit when it has one).
+8. **Next control state:** as chosen.
+9. **Rest:** none holds: K's commits stand, and with nothing of K's the activation makes no commit (`SP` takes
+   external inputs, so it makes no empty commit, sdk.md §4.3); it is offered again on a new input or message.
+10. **Recovery:** lost before a K commit: K is done again; nothing else to redo.
+
+**`ASK`**
+1. **Meaning:** ask, for every session in progress at once, for each end it still lacks.
+2. **Precondition:** as `SELECT` (a).
+3. **Guards:** K; then per `asking` `sid`, per service in configuration order.
+4. **State:** keyed `calls` (`about = sid`), `links`, `next_key`.
+5. **Channels:** a keyed `call` to the grant for each `scoped`/`provisioned` service with no end and no call out
+   (`END`); for a `bind` service with no bind end and none asked, `call` to `bind.grant` (`BIND_END`). All sent
+   together: they are independent.
+6. **Backend:** none.
+7. **Commits:** one per session's asks (paced if large); the last with `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before a session's commit → its calls are not sent; asked again (no call is recorded without
+    its send). After → the answers arrive and handlers record them in `Making`.
+
+**`BIND`**
+1. **Meaning:** bind each provisioned handover end over the end it needs (e.g. Sandbox `bind {ws}`).
+2. **Precondition:** as `SELECT` (b): both answers it needs are recorded (a later activation than their asks).
+3. **Guards:** K; then each such service of each `asking` session.
+4. **State:** `Making.to_bind` (the bind end leaves it), keyed `calls`.
+5. **Channels:** `call {op: bind.op or "bind", <field>: ref}` through the handover end, with the bind end transferred
+   (`BIND`); all such calls together.
+6. **Backend:** none.
+7. **Commits:** one, the calls with their pending records and the transfers, with `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before the commit → nothing sent, the bind end still in `to_bind`; sent again once. After →
+    each `BIND` out once.
+
+**`CREATE`**
+1. **Meaning:** make each session whose ends have all come.
+2. **Precondition:** as `SELECT` (c).
+3. **Guards:** K; then each such `sid`, in key order.
+4. **State:** `sessions[sid].status = created`; `making[sid]` removed; `open_count -= 1`; [new] `held_reserved -= 1`
+   when `owes_end(services)`.
+5. **Channels:** spawn `session` children, `R` (table, `admins = [me]`), transfer entries to `R`, spawn `U`, transfer
+   `R`, scoped ends, children, closers' duplicates and `U`'s spawn end to `U`.
+6. **Backend:** none; `info` for the target is not checked here (`U` does it).
+7. **Commits:** one per session, alone; the last with `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before a session's commit → nothing spawned; created again from the same `making`. After →
+    `R`, `U` exist, `created`.
+
+**`RETURN`** [new]
+1. **Meaning:** return what a failed session obtained: the configured end call for a provisioned handover end, then
+   every end given back over itself; then release its `Making`.
+2. **Precondition:** as `SELECT` (d).
+3. **Guards:** K; then per failed `sid` with a `Making`.
+4. **State:** `Making.returning` (`sent`; entries removed), `making`, `open_count`, `held`, `held_count`,
+   `held_reserved`, keyed `calls`.
+5. **Channels:** for each entry with a `call` not `sent`, a keyed `call` through its end (`RETURN`) and `sent = true`
+   (all together); for each entry with no `call`, or whose `RETURN` was answered, `transfer(e, e)` and the entry
+   removed.
+6. **Backend:** none.
+7. **Commits:** one after each session's returns: when `returning` is empty and no call of `sid` is out, `making[sid]`
+   removed, `open_count -= 1`, and [new, A7] `held = false`, `held_count -= 1` if every `cleanup` answer is `ok`;
+   [new] a record not `held` at that point gives its reserved place back (`held_reserved -= 1`). The last commit holds
+   `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before a session's commit → no end call sent, no end given back; done again. After → each
+    `RETURN` is out exactly once (`sent`), and each given-back end is gone from `returning`; an end call is never sent
+    twice.
+
+**`RETIRE`** [new]
+1. **Meaning:** keep the record policy.
+2. **Precondition:** as `SELECT` (e).
+3. **Guards:** K; while finished records exceed `keep_finished`, a principal's `created` exceed `keep_created`, or all
+   principals' `created` together exceed `keep_created_total`: the oldest such record by `n` (of that kind, that
+   principal, or any principal) with no `Making` and not `held`.
+4. **State:** `sessions` (the record leaves); `retired_exp = max(retired_exp, its exp)`.
+5.–6. None.
+7. **Commits:** one, with `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before the commit → retired again, the same records.
+
+Each committed state is one the next activation can go on from: a session is asking with its calls recorded, created
+and gone from `making`, or returning with each `sent` recorded.
 
 ## A.6 Backend interface
 
@@ -680,11 +752,12 @@ authority, or when it commits.
 
 ## A.8 Traces
 
-- **Normal.** input `createSession` → `asking` (`n`, alias) → commit: calls to `workspace.narrow`, `agents.prov` →
-  answers → commit: `bind` through `g` with the Workspace end → `ok` → commit: spawn `R`, `U`; `created`.
+- **Normal.** input `createSession` → `asking` (`n`, alias) → `SELECT` → `ASK`: calls to `workspace.narrow`,
+  `agents.prov`, one commit → answers → `BIND`: `bind` through `g` with the Workspace end, commit → `ok` → `CREATE`:
+  spawn `R`, `U`; `created`, commit.
 - **Refused.** a repeat `createSession` of a kept id → `refused += 1`; nothing asked.
 - **Partly failed [new].** `workspace` answers `ok {ep}`, `sandbox` provider answers `refused(not_allowed)` → handler:
-  `failed`, `left: [workspace]`, `why: "sandbox: not_allowed"`, workspace end into `returning` → `serve`: gives it
+  `failed`, `left: [workspace]`, `why: "sandbox: not_allowed"`, workspace end into `returning` → `RETURN`: gives it
   back → `Making` removed. With a provisioned `sandbox` already made and a refused `bind`: `RETURN` `dispose` through
   `g` → answer `ok` recorded in `cleanup` → `g` given back.
 - **Late answer [new].** the `auth` call is still out when `sandbox` fails; `auth` later answers `ok {ep}` → handler
@@ -709,6 +782,7 @@ authority, or when it commits.
 | A7 | format 4 | format 5 (`Making.returning`, `Session.why/cleanup/n/alias/exp/held/acknowledged_by`, `next_n`, `retired_exp`, `limits`, `held_count`, `open_count`) |
 | A8 | a failed creation's leftovers have no bound (`provider.py:165-171`) | `held` records, at most `keep_held`; admission stops at the bound; `acknowledge` by the operator (decision A7, 28 December) |
 | A9 | `createSession` taken with no bound on sessions in progress | `max_open`; rejections only counted; the gateway's admission limit stated (decision C1, 28 December) |
+| A10 | one state function `serve` asks, binds, creates, returns and retires (`provider.py:178-204`) | control field `step`: `SELECT`, `ASK`, `BIND`, `CREATE`, `RETURN`, `RETIRE`, one responsibility each; `SELECT` runs the bookkeeping K and starts no request (README §8a, 26 December) |
 
 **Gaps found in the code:**
 - A failed session's ends, and a late answer's end, stay owned and unnamed; a provisioned Sandbox is never disposed
@@ -721,8 +795,9 @@ authority, or when it commits.
 
 - **Implementation tests (Part II-A):** each handler row: admission, denial, each refused input, `exp ≤ retired_exp`;
   an answer of each purpose; a refusal fails the session and moves its ends to `returning`; a late `ok` joins it; an
-  uncorrelated reply counts in `strays`. `serve`: a Worker lost after every commit of a normal creation and of a failed
-  one (no session made twice, no end call sent twice, every end given back). [new] A7: an end call answered
+  uncorrelated reply counts in `strays`. Each state of A.5: a Worker lost after every commit of a normal creation and of
+  a failed one (no session made twice, no end call sent twice, every end given back); `SELECT` sends nothing but K's replies and releases; `BIND`
+  is never sent in the activation of the asks it needs; the asks of several sessions go out in one `ASK`. [new] A7: an end call answered
   `uncertain`, `refused`, or never answered keeps the record `held`; at `keep_held` held records a `createSession` is
   counted refused and nothing is asked; [new, 26 December] with 15 held records only one creation that could owe an
   end call is admitted, and when 16 creations in progress all fail with uncertain end calls, `held_count` reaches 16
@@ -742,7 +817,7 @@ authority, or when it commits.
 # Part II-B: reference implementation of the User Session
 
 Code: `user.py`, `state.py`, `lanes.py`, over `keyed.py`'s bookkeeping (shared code); the rows below are `U`'s own.
-Control field `phase`.
+[now] Control field `phase`; [new] control field `step`, `phase` only the stage (B.5).
 
 ## B.1 Contracts
 
@@ -808,52 +883,55 @@ Control field `phase`.
 
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
-| `phase` | `Phase` | `open` | session stage | `take_request` (`end` → `ending`), `end`, `leave`, `stop_own` | — | `open → ending → leaving → stopping → ended`, never back | — |
+| `phase` | `Phase` | `open` | session stage; [new] no longer the control state | `take_request` (`end` → `ending`), [new] `LEAVE` (→ `leaving`), `STOP_CHILDREN` (→ `stopping`), `GIVE_BACK` (→ `ended`) | — | `open → ending → leaving → stopping → ended`, never back | — |
+| `step` [new] | `JOIN \| SELECT \| HAND_OVER \| RESPOND \| DROP_PROMPTS \| RETIRE \| FILES \| ASK_ENDS \| SPAWN \| RELAY \| SETTLE \| ASK_UNTOLD \| CLOSE_CONVERSATIONS \| STOP_TARGETS \| CLOSE_SERVICES \| ANSWER_END \| LEAVE_TARGETS \| LEAVE \| STOP_CHILDREN \| GIVE_BACK \| ENDED` | `JOIN` | the control state (B.5) | `ctx.enter` in state functions | creation | the `phase` each state requires (B.5 `SELECT`) | — |
 | `principal`, `session`, `alias` | `str` | creator | whose session, its id and alias | never | creation | fixed (`check`) | small |
-| `r` | `Endpoint \| None` | creator | `U`'s admin end of `R` | `work` step 3a (→ None) | creation; None when `R` gives it back | owned while `open`/`ending`; [new] may be None from creation | — |
-| `joined` | `bool` | False | `member` sent to `r` | `serve` | — | set once | — |
-| `scoped` | `dict[str, Endpoint]` | creator | the session's scoped ends | `work` step 3a (removes one whose service gave it back) | creation; given back at `ended` | never duplicated | services |
+| `r` | `Endpoint \| None` | creator | `U`'s admin end of `R` | K3 (→ None) | creation; None when `R` gives it back | owned while `open`/`ending`; [new] may be None from creation | — |
+| `joined` | `bool` | False | [now] `member` sent to `r`; [new] gone: the control state `JOIN` says it | `serve` | — | set once | — |
+| `scoped` | `dict[str, Endpoint]` | creator | the session's scoped ends | K3 (removes one whose service gave it back) | creation; given back at `ended` | never duplicated | services |
 | `descs` | `dict` | creator | scoped descriptions | never | creation | — | small |
-| `children` | `dict[str, Endpoint]` | creator | session executors (parent `U`) | `work` step 3a (removes) | creation; each when its end comes back | — | services |
-| `closers` | `dict[str, Closer]` | creator | provisioned end calls | `answered` (CLOSER), `close_services`, `take_request` (repeat `end`) | creation | — | services |
+| `children` | `dict[str, Endpoint]` | creator | session executors (parent `U`) | K3 (removes) | creation; each when its end comes back | — | services |
+| `closers` | `dict[str, Closer]` | creator | provisioned end calls | `answered` (CLOSER), `CLOSE_SERVICES`, K3, `take_request` (repeat `end`) | creation | — | services |
 | `target` | `dict` | creator | target type and init | never | creation | has `type` | small |
 | `limits` [new] | dict | creator (from `SP`) | `session_limits` | never | creation | — | small |
-| `admin_to` [new] | `Endpoint \| None` | creator | managing party's end | `work` step 3a (→ None) | creation; given back at `ended` | only `managed` sent on it | — |
+| `admin_to` [new] | `Endpoint \| None` | creator | managing party's end | K3 (→ None) | creation; given back at `ended` | only `managed` sent on it | — |
 | `delegations` | `list[Delegation]` | `[]` | who may act for `u₀` | `take` (`delegate`, [new] `revoke`) | per admitted input; [new] removed by `revoke` | added only by an admitted input | [new] 32 |
 | `lanes` | `dict[str, Lane]` | `{}` | reserved number ranges | lane operations, `take_request` (marks), `drop_lanes` | `reserve`; removed one commit after finished | `start ≤ low ≤ to = start + 1024` | `work_lanes` + control lanes |
 | `next_seq` | `int` | 0 | first number never given | `reserve` | — | only grows | — |
 | `requests` | `dict[str, Request]` | `{}` | the ingress record | `take_request`, handlers, state steps | admitted input; removed by `release` | status only forward; `digest` fixed; `out` fixed once `done` | `entries` (4,096), `bytes` |
 | `conflicts` | `list[str]` | `[]` | numbers that got another request | `take_request`, `release` | removed with their entry | each names an entry | entries |
 | `refused`, `settled` | `int` | 0 | inputs not taken; prompts settled | handlers | — | only grow | — |
-| `fresh` | `list[str]` | `[]` | marks of what this commit's inputs made | input handlers, `serve` | cleared at `serve`'s start | empty in every committed state after `serve` begins | inputs of a commit |
-| `prompts` | `list[Prompt]` | `[]` | mirrored questions | `on_prompt`, `on_resolved`, `on_not_admitted`, `withdraw`, `respond`, `drop_prompts` | by `Prompt`; removed by `drop_prompts` | `pending → resolved \| withdrawn`; `sent` only while a response is dispatched | 64 settled + pending within `bytes` |
-| `conversations` | `dict[str, Conversation]` | `{}` | conversations | `make_agent`, `relay`, reply handlers, `work` steps 3a and 5, `end` | spawn; [new] removed once target and Interaction are gone and nothing names it | `open → closing → closed` | `work_lanes`-bounded by entries |
-| `handovers` [new] | `list[Handover{end, conversation, to}]` | `[]` | received `admin` ends to pass on (`to = "managed"`) or give back (`to = "stray"`) | `on_admin_end`, `serve` (hand over) | by `admin_end`; removed when transferred | each `end` owned; empty in every committed state that ends an activation with `serve` | one per message read |
-| `spawned` | `list[Endpoint]` | `[]` | targets not yet ended | `make_agent`, `work` step 3a | spawn; target's end back | — | conversations |
-| `effects` | `list[Unresolved]` | `[]` | unsettled effects handed over | `note_effects`, `checked`, `recorded`, `answered`, `work` step 3a | by an answer or [new] `ended`; removed when settled or its resolver's channel closes | ≤ 256 | 256 |
-| `untold` | `list[Untold]` | `[]` | targets with `more` to name | `note_effects`, `settle_effects`, `work` step 3a | — | — | conversations |
+| `fresh` | `list[str]` | `[]` | marks of what this commit's inputs made | input handlers, K1 (every state, `SELECT` included) | cleared by the first state function after the handlers that made them | empty in every committed state that is not a handler's own intake commit | inputs of a commit |
+| `prompts` | `list[Prompt]` | `[]` | mirrored questions | `on_prompt`, `on_resolved`, `on_not_admitted`, K3 (withdraw), `RESPOND`, `DROP_PROMPTS`, `GIVE_BACK` | by `Prompt`; removed by `DROP_PROMPTS` | `pending → resolved \| withdrawn`; `sent` only while a response is dispatched | 64 settled + pending within `bytes` |
+| `conversations` | `dict[str, Conversation]` | `{}` | conversations | `SPAWN`, `RELAY`, reply handlers, K3, `RETIRE`, `CLOSE_CONVERSATIONS`, `STOP_TARGETS`, `LEAVE_TARGETS` | spawn; [new] removed once target and Interaction are gone and nothing names it | `open → closing → closed` | `work_lanes`-bounded by entries |
+| `handovers` [new] | `list[Handover{end, conversation, to}]` | `[]` | received `admin` ends to pass on (`to = "managed"`) or give back (`to = "stray"`) | `on_admin_end`, `HAND_OVER` | by `admin_end`; removed when transferred | each `end` owned; empty in every commit of `HAND_OVER` | one per message read |
+| `spawned` | `list[Endpoint]` | `[]` | targets not yet ended | `SPAWN`, K3, `LEAVE_TARGETS` | spawn; target's end back | — | conversations |
+| `effects` | `list[Unresolved]` | `[]` | unsettled effects handed over | `note_effects`, `checked`, `recorded`, `answered`, K3, `SETTLE` | by an answer or [new] `ended`; removed when settled or its resolver's channel closes | ≤ 256 | 256 |
+| `untold` | `list[Untold]` | `[]` | targets with `more` to name | `note_effects`, `ASK_UNTOLD`, K3 | — | — | conversations |
 | `leftovers` [new] | `dict[C, Any]` | `{}` | what a stopped target reported not cleaned up, published as `conversations[C].ended` with the count of unknown effects (A8) | `on_ended` | removed with its conversation, which an `end` entry naming it keeps | — | 1 KiB per conversation (else `{bytes}`) |
 | keyed bookkeeping | `calls`, `links`, `answers`, `next_key`, `strays` | empty | | | | | bounded by requests |
 
 **`Request`** (`state.py:33-53`): `op, by, digest, seq, lane` (fixed at admission); `status` (forward only); `out`
 (fixed once done); `key`; `own`; `text`, `input`, `file`, `resolve`, `prompt`, `answer` (what it asks; replaced by
 digest and size once dispatched, `user.py:105-112`); `conversation`; `ends` (derived ends for its target, owned; given
-to the target or back); `settings` (user settings, or [new] `configure`'s checked fields); [new, A8] `names: [C]`, for
+to the target or back); `settings` (user settings, or [new] `configure`'s checked fields); [new] `needs: {name:
+wanted | asked | ready | failed}`, the pending record of a start's outside requests (`derive:<n>` per scoped end,
+`settings`), set by `ASK_ENDS`, advanced by the DERIVE and SETTINGS handlers, cleared by `SPAWN`; [new, A8] `names: [C]`, for
 an `end` entry, the conversations its answer named `stopping` (set with the answer; such an entry is settled only once
 none of them is `stopping`). Created by an admitted input; removed by `release`. Max: `most(op)` bytes.
 
-**`Conversation`** (`state.py:74-76`; created by `make_agent`, removed by `work` step 5):
+**`Conversation`** (`state.py:74-76`; created by `SPAWN`, removed by `RETIRE`):
 
 | Field | Type | Initial | Fact | Changed by | Removed / max |
 |---|---|---|---|---|---|
-| `end` | `Endpoint \| None` | the spawn channel | `U`'s end of the spawn channel | `work` step 3a (→ None when the target's end comes back), `end` (e) (→ None when given back) | — |
-| `status` | `open \| closing \| closed` | `open` | the conversation's stage | `relay` (`closing`), CLOSE/TASK reply handlers, step 3a (`closed`) | forward only |
+| `end` | `Endpoint \| None` | the spawn channel | `U`'s end of the spawn channel | K3 (→ None when the target's end comes back), `LEAVE_TARGETS` (→ None when given back) | — |
+| `status` | `open \| closing \| closed` | `open` | the conversation's stage | `RELAY`, `CLOSE_CONVERSATIONS` (`closing`), CLOSE/TASK reply handlers, K3 (`closed`) | forward only |
 | `once` [new] | bool | at spawn | made for a `task` | never | — |
-| `stopping` [new] | bool | False | `Stop` sent during `end` | `end` (d), in the commit that sends it | cleared by step 3a |
-| `left` [new] | bool | False | a second `end` decided to leave the target | the second-`end` handler | cleared when `end` (e) gives the spawn end back, or by `work` step 3a when the target's end came back first (`left ⇒ stopping` kept) |
+| `stopping` [new] | bool | False | `Stop` sent during `end` | `STOP_TARGETS`, in the commit that sends it | cleared by K3 |
+| `left` [new] | bool | False | a second `end` decided to leave the target | the second-`end` handler | cleared when `LEAVE_TARGETS` gives the spawn end back, or by K3 when the target's end came back first (`left ⇒ stopping` kept) |
 | `close_out` [new] | `Out \| None` | None | the target's `close` answer, for `cleanup_required` | CLOSE reply handler (bounded to 1 KiB, else `{bytes}`) | with the conversation |
-| `ui` [new] | `Endpoint \| None` | its Interaction's parent end | the conversation's Interaction | step 3a (→ None when that end comes back) | — |
-| `ui_stopped` [new] | bool | False | `Stop` sent on `ui` | `work` step 5, in the commit that sends it | — |
+| `ui` [new] | `Endpoint \| None` | its Interaction's parent end | the conversation's Interaction | K3 (→ None when that end comes back) | — |
+| `ui_stopped` [new] | bool | False | `Stop` sent on `ui` | `RETIRE`, in the commit that sends it | — |
 | `admin_asked` [new] | bool | at spawn: `admin: "separate"` was added | an `admin_end` is expected | the `admin_end` handler (→ False) | — |
 
 Invariant: `stopping ⇒ status = closed ∧ end ≠ None`; `left ⇒ stopping`.
@@ -869,7 +947,7 @@ asked, decision, unrecorded`), **`Untold`** (`end, conversation`), **`Lane`** (`
 |---|---|---|---|---|---|---|---|---|
 | §4.2 | input `reserve` | ingress | admitted (R7) | any; work lanes only in `open` | lane id, `at = next_seq`, kind, lane limits (from committed `limits` [new]) | new `Lane`, `next_seq += 1024`, `fresh` mark; a repeat of a live lane: none | consume (refused → `refused += 1`) | none |
 | §4.2 | input `lane_close` | ingress | owner or principal | any | lane in the view | `open = false` | consume | none |
-| §4.2 | input `release` | ingress | owner or principal | any | `low < below ≤ to`; covered entries settled in the view ([new, A8] an `end` entry only once no conversation in its `names` is `stopping`); no call names them | `low`, `by`; entries and conflict marks under `below` removed | consume | `serve`: `drop_lanes` |
+| §4.2 | input `release` | ingress | owner or principal | any | `low < below ≤ to`; covered entries settled in the view ([new, A8] an `end` entry only once no conversation in its `names` is `stopping`); no call names them | `low`, `by`; entries and conflict marks under `below` removed | consume | K4 (`drop_lanes`) |
 | §3 | input failing JSON / assertion / `Allow` / delegation | ingress | — | any | — | `refused += 1` | consume | none |
 | §4.2 | input misplaced, bad `key` | ingress | admitted | any | `placed` fails | `refused += 1` | consume | none |
 | §7 | input same `seq`, equal | ingress | admitted | any | digest equal | none | consume | none |
@@ -877,151 +955,281 @@ asked, decision, unrecorded`), **`Untold`** (`end, conversation`), **`Lane`** (`
 | §9 | input without room | ingress | admitted | any | `room` fails (not the first `end`) | `refused += 1`, lane bit marked | consume | none |
 | §8 | input after `end` (not `respond`, not a repeated `end` with refused closers) | ingress | admitted | `ending`… | — | `refused += 1` | consume | none |
 | §4.3 | input too large / unrepresentable | ingress | admitted | any | `most(op)` | entry `done`, own `too_large` / `bad_request` | consume | none |
-| §4.3 | input `task` | ingress | admitted | `open` | `asked_of`; effects < 256 | entry `accepted` with `text`, `input` | consume | `serve`: `make_agents` |
-| §4.3 | input `open` | ingress | admitted | `open` | effects < 256 | entry `accepted` | consume | `serve`: `make_agents` |
-| §4.3 | input `message`, `stop`, `close`, `refresh`, [new] `steer`, `inspect` | ingress | admitted | `open` | conversation known and open (`take_relayed`); `message`/`steer` text or input | entry `accepted` with `conversation`, text; or own `unknown_conversation` / `already_stopped` / `closed` / `bad_request` | consume | `serve`: `relay` |
-| §4.3 [new] | input `configure` | ingress | admitted | `open` | as above; each field in `overrides` with its type | entry with `settings`; or own `not_settable: <field>` | consume | `serve`: `relay` |
-| §4.3 | input `resolve` | ingress | admitted | `open` | `resolve_request`; effect / conversation | entry with `resolve`, for `relay` (target open) or `settle_effects` (target ended); or own `unknown_effect` / `closed` / `bad_request` | consume | `serve`: `relay` or `settle_effects` |
-| §4.3 | input `file` | ingress | principal | `open` | `file_request` | entry with `file` | consume | `serve`: `ask_files` |
-| §4.3 | input `respond` | ingress | admitted | any phase | prompt known; `allowed`; `responders` | entry with `prompt`, `answer`; or own `unknown_prompt` / `not_permitted` / `not_responder` | consume | `serve`: `respond` |
+| §4.3 | input `task` | ingress | admitted | `open` | `asked_of`; effects < 256 | entry `accepted` with `text`, `input` | consume | `ASK_ENDS` |
+| §4.3 | input `open` | ingress | admitted | `open` | effects < 256 | entry `accepted` | consume | `ASK_ENDS` |
+| §4.3 | input `message`, `stop`, `close`, `refresh`, [new] `steer`, `inspect` | ingress | admitted | `open` | conversation known and open (`take_relayed`); `message`/`steer` text or input | entry `accepted` with `conversation`, text; or own `unknown_conversation` / `already_stopped` / `closed` / `bad_request` | consume | `RELAY` |
+| §4.3 [new] | input `configure` | ingress | admitted | `open` | as above; each field in `overrides` with its type | entry with `settings`; or own `not_settable: <field>` | consume | `RELAY` |
+| §4.3 | input `resolve` | ingress | admitted | `open` | `resolve_request`; effect / conversation | entry with `resolve`, for `relay` (target open) or `settle_effects` (target ended); or own `unknown_effect` / `closed` / `bad_request` | consume | `RELAY` or `SETTLE` |
+| §4.3 | input `file` | ingress | principal | `open` | `file_request` | entry with `file` | consume | `FILES` |
+| §4.3 | input `respond` | ingress | admitted | any phase | prompt known; `allowed`; `responders` | entry with `prompt`, `answer`; or own `unknown_prompt` / `not_permitted` / `not_responder` | consume | `RESPOND` |
 | §3 | input `delegate` | ingress | principal | `open` | `Allow(delegate-to:to)`, scope ⊆ `DELEGABLE` | `delegations += …`, `fresh` mark; own `ok` / `not_permitted` / `bad_request` | consume | none |
 | §3 [new] | input `revoke` | ingress | principal | `open` | `to` text, scope ⊆ `DELEGABLE` | delegations of `to` narrowed or removed; own `ok {revoked}` | consume | none |
-| §8 | input `end` (first) | ingress | principal | `open` | — | entry `accepted`; `fresh = []`; `ctx.enter(ending)` | consume | `end` |
-| §8 | input `end` (again, refused closers) | ingress | principal | `ending` | no `end` entry accepted | entry; refused closers back to `held` | consume | `end`: `close_services` |
-| §8 [new] | input `end` (again, `stopping` conversations) | ingress | principal | `ending` | a conversation `stopping` | entry; those conversations `left = true` (to give our spawn end back) | consume | `end` |
-| §8 [new, A8] | input `end` (again, an outcome to report) | ingress | principal | `ending` | a conversation named `stopping` by an earlier `end` has since ended (`leftovers[C]` or its end came back) | entry (answered by `end` with that outcome) | consume | `end` |
+| §8 | input `end` (first) | ingress | principal | `open` | — | entry `accepted`; `fresh = []`; `phase = ending` ([now] `ctx.enter(ending)`) | consume | `SELECT` → `CLOSE_CONVERSATIONS` |
+| §8 | input `end` (again, refused closers) | ingress | principal | `ending` | no `end` entry accepted | entry; refused closers back to `held` | consume | `CLOSE_SERVICES` |
+| §8 [new] | input `end` (again, `stopping` conversations) | ingress | principal | `ending` | a conversation `stopping` | entry; those conversations `left = true` (to give our spawn end back) | consume | `LEAVE_TARGETS` |
+| §8 [new, A8] | input `end` (again, an outcome to report) | ingress | principal | `ending` | a conversation named `stopping` by an earlier `end` has since ended (`leftovers[C]` or its end came back) | entry (answered by `ANSWER_END` with that outcome) | consume | `ANSWER_END` |
 | §4.3 | input, unknown `op` | ingress | admitted | any | — | entry `done`, own `bad_request` [now] / `unknown_op` [new] | consume | none |
 | §4.4 | `Prompt` | a new ι | the asker (Interaction) | any | not a second prompt on ι; room beyond headroom | `prompts += Prompt(…, allowed from the view)`; [new] in `stopping` or `ended`: the prompt is added `withdrawn` (nobody can answer it any more), no room needed | consume; defer while no room (only in `open`, `ending`, `leaving`), until an answer arrives or entries are released; a second prompt on ι → `strays` | the phase's function: `respond`, or [new] giving ι back (`stop_own`, `ended`) |
-| §4.3 | `Resolved` | ι | the service | any | names ι and its prompt | prompt `resolved`; the named dispatched response `done ok {answer, by}` | consume (unnamed → `strays`) | `serve`: `drop_prompts` |
-| §4.3 | `NotAdmitted` | ι | the service | any | as above | the named response `done refused(why)`; `prompt.sent = None` | consume | `serve`: `respond` |
-| §4.4 | our own `Respond`, returned unread | ι (both ends ours) | — | any | its prompt held | [now] none | [now] defer while its prompt is held (gap, A.9); [new] consume, nothing resolved | [new] `serve`: `withdraw` |
-| §4.4 | `reply` DERIVE | scoped end | the called end | any | keyed match | `r.ends[n] = end` (owned) or None | consume | `serve`: `make_agents` |
-| §4.4 | `reply` SETTINGS | Workspace end | as above | any | keyed match | `r.settings = user_settings(…)` | consume | `serve`: `make_agents` |
-| §4.3 | `reply` TASK, CONVERSATION, FILE | spawn channel / Workspace end | as above | any | keyed match | entry `done` with `out`, or own `result_too_large` ([new] `ok {result_too_large}`); `close` → conversation `closed`; `resolve` `ok` → effect removed; [new] `task` → `once` conversation `closed`; effects and resolver ends noted (`note_effects`) | consume | `serve` |
-| §8 | `reply` CLOSE | spawn channel | as above | `ending` | keyed match | conversation `closed`; [new] `close_out = out` (bounded) for `cleanup_required`; effects noted | consume | `end` |
-| README §1 | our own `call`, returned unread (the target's end came back first) | spawn channel (both ends ours) | — | any | matches a call of ours (`keyed.py:154-156`) | settled; a relayed request or `task` → entry `done`, own `closed`; CLOSE → `close_out` stays None (the target's end came back: confirmed, not in `cleanup_required`); UNTOLD → its `untold` removed | consume | `work` step 3a closes the channel |
-| §8 | `reply` CLOSER | closer end | as above | `ending` | keyed match | `st`, `out`, `retry` | consume | `end` |
-| §6 | `reply` CHECK | resolver | as above | any | keyed match | `checked`: own `ok {resolution}` (the decision) or refusal; effect removed on `already_resolved` | consume | `serve`: `settle_effects` |
+| §4.3 | `Resolved` | ι | the service | any | names ι and its prompt | prompt `resolved`; the named dispatched response `done ok {answer, by}` | consume (unnamed → `strays`) | `DROP_PROMPTS` |
+| §4.3 | `NotAdmitted` | ι | the service | any | as above | the named response `done refused(why)`; `prompt.sent = None` | consume | `RESPOND` |
+| §4.4 | our own `Respond`, returned unread | ι (both ends ours) | — | any | its prompt held | [now] none | [now] defer while its prompt is held (gap, A.9); [new] consume, nothing resolved | [new] K3 (withdraw) |
+| §4.4 | `reply` DERIVE | scoped end | the called end | any | keyed match | `r.ends[n] = end` (owned) or None; [new] `needs[derive:n]` → `ready` or `failed` | consume | `SPAWN` |
+| §4.4 | `reply` SETTINGS | Workspace end | as above | any | keyed match | `r.settings = user_settings(…)`; [new] `needs[settings]` → `ready` or `failed` | consume | `SPAWN` |
+| §4.3 | `reply` TASK, CONVERSATION, FILE | spawn channel / Workspace end | as above | any | keyed match | entry `done` with `out`, or own `result_too_large` ([new] `ok {result_too_large}`); `close` → conversation `closed`; `resolve` `ok` → effect removed; [new] `task` → `once` conversation `closed`; effects and resolver ends noted (`note_effects`) | consume | `SELECT` |
+| §8 | `reply` CLOSE | spawn channel | as above | `ending` | keyed match | conversation `closed`; [new] `close_out = out` (bounded) for `cleanup_required`; effects noted | consume | `SELECT` (`STOP_TARGETS`, `ANSWER_END`) |
+| README §1 | our own `call`, returned unread (the target's end came back first) | spawn channel (both ends ours) | — | any | matches a call of ours (`keyed.py:154-156`) | settled; a relayed request or `task` → entry `done`, own `closed`; CLOSE → `close_out` stays None (the target's end came back: confirmed, not in `cleanup_required`); UNTOLD → its `untold` removed | consume | K3 closes the channel |
+| §8 | `reply` CLOSER | closer end | as above | `ending` | keyed match | `st`, `out`, `retry` | consume | `ANSWER_END` |
+| §6 | `reply` CHECK | resolver | as above | any | keyed match | `checked`: own `ok {resolution}` (the decision) or refusal; effect removed on `already_resolved` | consume | `SETTLE` |
 | §6 | `reply` RECORD | resolver | as above | any | keyed match | effect removed, or `unrecorded` | consume | none |
-| §4.4 | `reply` UNTOLD | spawn channel | as above | any | keyed match | effects noted | consume | `serve`: `settle_effects` |
+| §4.4 | `reply` UNTOLD | spawn channel | as above | any | keyed match | effects noted | consume | `SETTLE` |
 | README §8a | `reply` to no call / another request | any | — | any | no match | `strays += 1` | consume | none |
-| §4.4 [new] | `admin_end {end}` | spawn channel of `C` | the target | any | end owned; `C.admin_asked` and `admin_to` held | `handovers += Handover(end, C, "managed")`; `admin_asked = false`; otherwise `Handover(end, C, "stray")`, `strays += 1` | consume | `serve`: hand over |
-| §4.4 [new] | `ended {unknown?, resolvers?, more?, leftovers}` | spawn channel | the target | `ending` (any) | `C` known | effects and resolver ends noted as for an answer (README §5 shape); `leftovers[C]` recorded (bounded), published in the conversation's record as `ended {leftovers, unknown, more?}` (A8) | consume (unknown `C` → `strays`) | `end` |
-| README §1 | `call` | any | — | any | too large / `unknown_op` | `answers += …` | consume; defer when full, until `tend` has sent answers | `serve`: `tend` |
+| §4.4 [new] | `admin_end {end}` | spawn channel of `C` | the target | any | end owned; `C.admin_asked` and `admin_to` held | `handovers += Handover(end, C, "managed")`; `admin_asked = false`; otherwise `Handover(end, C, "stray")`, `strays += 1` | consume | `HAND_OVER` |
+| §4.4 [new] | `ended {unknown?, resolvers?, more?, leftovers}` | spawn channel | the target | `ending` (any) | `C` known | effects and resolver ends noted as for an answer (README §5 shape); `leftovers[C]` recorded (bounded), published in the conversation's record as `ended {leftovers, unknown, more?}` (A8) | consume (unknown `C` → `strays`) | `ANSWER_END` |
+| README §1 | `call` | any | — | any | too large / `unknown_op` | `answers += …` | consume; defer when full, until `tend` has sent answers | K |
 | README §8a | other well-formed notice | any | — | any | no handler | [now] deferred with no condition (`keyed.py:187-191`); [new] `strays += 1` | [now] defer (gap); [new] consume | none |
 | README §8a | uninterpretable bytes | any | — | any | — | `strays += 1` | consume | none |
 
-No handler sends, transfers, closes or spawns. The only handler-side control change is `ctx.enter(ending)` on the
-first `end`.
+No handler sends, transfers, closes or spawns, and [new] none enters a control state: the first `end` sets `phase =
+ending`, which `SELECT` reads.
 
 ## B.5 State functions
 
-The work steps are one plain helper, `work(ctx)` [new name; today `serve` itself, which `end` calls,
-`user.py:612`]. It is not a state function: `open` and `ending` each run once per activation and call it.
+[now] `serve` (`open`, `user.py:590-607`) runs thirteen work steps: returned ends, hand-over, conversation clean-up,
+lanes, prompts, files, deriving ends, spawning targets, relaying, settling effects; `end` (`ending`,
+`user.py:609-627`) runs them all and adds closing conversations, `Stop`s, closers, the `end` answer and leaving;
+`leave` and `stop_own` run a prompt-only part of them. One activation carries many outside responsibilities, and both
+halves of a conversation's start (derive, then spawn), so its recovery depends on where inside that chain it was lost.
 
-**`work` steps, in execution order** (each sends only what its guard allows; commits as marked):
+[new, README §8a] **The control field is `step`; one state per responsibility.** The committed `phase` (`open → ending →
+leaving → stopping → ended`, forward only) is no longer the control state: it says how far the session has gone, the
+fact handlers and `SELECT` read, and is changed only where B.3 says. `SELECT` is a selector. Every state, `SELECT`
+included, begins with K; no state exists only to run it. Each state starts outside requests only for its own
+responsibility, and `SELECT` starts none; independent requests (the derives of one start, the
+calls of several requests) are sent together, their progress kept as pending records (`Request.needs`, `status`,
+`Conversation` flags, `Closer.st`, keyed `calls`), and a request that needs another's answer (spawning a target needs
+its derived ends) is sent by another state in a later activation.
 
-1. `fresh = []`. If the state is above 1/16 of a payload: **commit** (inputs apart from sends).
-2. join: `r` owned and not `joined` → `member` to `r`; `joined = true` (committed with the next commit).
-3. `tend`: owed answers, `release` (`send_answers` may **commit** per batch).
-3a. returned ends [new as a stated step; today `close_returned` with the `closed()` callback, `user.py:663-671`]: for
-    each end `U` holds whose other end has come back with nothing unread, close the channel and clear the one field
-    that names it: `r` → None; `children[n]` removed; a target's spawn end → removed from `spawned`, its conversation
-    `closed` with `end = None`, `stopping = false`, `left = false`, and every `untold` of it removed; `conversations[C].ui` → None; a
-    resolver end → each effect it settles removed (README §5: the duty is the operator's once its resolver is gone)
-    and listed in no `untold`; a closer's end → `st = refused`, `out = refused("returned")` if not settled; a
-    scoped end → removed from `scoped` (a `file` then answers own `no_files`); `admin_to` → None (a `Handover` to
-    `managed` then becomes a `stray`).
-    The closes and the field changes are in one commit: the next marked commit, or the activation's final one.
-    Recovery: lost before it, nothing is committed, the ends are still in view, and the step is done again.
-4. [new] hand over: for each `Handover`: `managed` → `transfer(end, admin_to)` and send `managed {session, C,
-   principal, end}` on `admin_to`; `stray` → `transfer(end, end)`. Removed. **Commit** if any.
-5. [new] conversations: for each conversation with `end = None`, `ui` set and not `ui_stopped` → `Stop` on `ui`,
-   `ui_stopped = true`; a conversation `closed` with `end = None`, `ui = None`, and named by no entry or effect →
-   removed with its `leftovers`. **Commit** if any.
-6. `drop_lanes`: finished lanes marked `over`, **commit**, then removed.
-7. `withdraw`: a pending prompt whose ι is wholly ours with nothing unread → `withdrawn`.
-8. `respond`: per pending prompt with nothing sent, the first accepted response → `Respond` on ι; `dispatched`,
-   `prompt.sent`; **commit** per prompt.
-9. `drop_prompts`: settled prompts beyond the kept ones, named by no response → close ι or give our end back through
-   it; removed; **commit**.
-10. `ask_files`: per accepted `file` → `call` to the Workspace end with `origin`, `dispatched`; or own `no_files` /
-    `quota`; **commit** per request. A read waits while another read is out and there is no room.
-11. `make_agents`: (`r` owned [now]; [new] or none configured) accepted `task`/`open` → `making`; `derive` per scoped
-    end and `read` of the settings file (paced commits); when no `DERIVE`/`SETTINGS` call is out → `make_agent`,
-    **commit** alone: check the target's descriptor (refused → derived ends given back, own `bad_target`); spawn the
-    target with `env` (dup of `r`) and `tools`; [new] spawn the conversation's Interaction and pass a duplicate as
-    `tools.interaction`; [new] add `admin: "separate"` and set `admin_asked` where configured; transfer; `spawned +=`;
-    `open` → own `ok {conversation}`; `task` → [new] `Conversation(once=True)`, `call task`, `dispatched`.
-12. `relay`: per accepted relayed request whose conversation is open and target there → `call` to the target
-    (`close` marks `closing`; `configure` carries the checked `settings`), `dispatched`; else own `closed`;
-    **commit** per request.
-13. `settle_effects`: an accepted `resolve` whose effect `U` owns → `check_effect`, **commit**; decided effects not
-    yet recorded → `record_resolution`, **commit**; untold targets, while there is room → `unresolved`, **commit**.
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `JOIN` | join the session's Registry (SEL5.4) | creation | `member` on `r` | `SELECT` |
+| `SELECT` | selector: K, then enter the state that has work | — | K's only (replies, `release`; closes) | the states below; rests when none has work |
+| `HAND_OVER` | pass each received `admin` end on, or back | `handovers` (H `admin_end`) | `managed` with the end; strays back | `SELECT` |
+| `RESPOND` | dispatch the first accepted response of each pending prompt | `respond` entries, pending prompts | `Respond` on ι | `SELECT` |
+| `DROP_PROMPTS` | retire settled prompts beyond the kept ones | settled prompts no response names | ι closed or given back | `SELECT` |
+| `RETIRE` | retire a conversation: stop its Interaction once its target is gone; remove it once both are gone and nothing names it | target end back | `Stop` on `ui` | `SELECT` |
+| `FILES` | carry out `file` requests through the Workspace end | accepted `file` entries | Workspace calls (`FILE`) | `SELECT` |
+| `ASK_ENDS` | obtain what a new target needs: derived ends and the settings file | accepted `task`/`open`; `needs` `wanted` | `derive` (`DERIVE`), settings `read` (`SETTINGS`), together | `SELECT` |
+| `SPAWN` | start the target (Agent start) and its Interaction | a `making` entry with no `need` `asked` | spawns, transfers; `call task` | `SELECT` |
+| `RELAY` | relay requests to a conversation's target | accepted relayed entries | `call message / stop / close / refresh / resolve / steer / configure / inspect` | `SELECT` |
+| `SETTLE` | settle effects handed over by targets that ended | accepted `resolve` of an owned effect; decided effects | `check_effect`, `record_resolution` | `SELECT` |
+| `ASK_UNTOLD` | ask an ended target for the effects it has not named yet | `untold`, with room | `unresolved` | `SELECT` |
+| `CLOSE_CONVERSATIONS` | ask every open conversation's target to close | `phase = ending`, an open conversation | `call close` | `SELECT` |
+| `STOP_TARGETS` | ask a target that answered `close` but holds its ends to end | `phase = ending` | `Stop` on the spawn channel | `SELECT` |
+| `CLOSE_SERVICES` | tell each provisioned service its end call | `end` accepted, nothing running, a closer `held` | `call <end>` per closer | `SELECT` |
+| `ANSWER_END` | answer `end` | `end` accepted, nothing running, every closer settled | nothing (the entry's answer) | `SELECT` |
+| `LEAVE_TARGETS` | give our spawn end back over a target a later `end` left | a `left` conversation | `transfer(e, e)` | `SELECT` |
+| `LEAVE` | leave the Registry and stop it | `phase = ending`, nothing left | `leave`, `Stop` on `r` | `SELECT` (`phase = leaving`) |
+| `STOP_CHILDREN` | stop the session children | `phase = leaving`, `r` given back | `Stop` per child | `SELECT` (`phase = stopping`) |
+| `GIVE_BACK` | withdraw what nobody can answer and give every end back | `phase = stopping`, no child, no response dispatched, `quiet` | own answers; every end | `ENDED` |
+| `ENDED` | terminate | no end in view | late ι given back | — |
 
-**`serve` (`open`)** (`user.py:590-607`):
-1. Meaning: take and carry out the session's requests.
-2. Precondition: `phase = open`; handlers ran.
-3. Guards: none beyond each step's own (order above: answers and room first, prompts before work, new targets before
-   relays).
-4. State: as the steps.
-5. Channel operations: the steps above.
-6. Backend operations: none.
-7. Commits: at the marked steps; the rest with the final commit.
-8. Next control state: stays `open`; `ending` is entered only by the `end` input handler.
-9. Rest: nothing accepted, no call to send, no prompt to send, no handover. `U` takes external inputs, so it makes no
-   empty commit (sdk.md §4.3).
-10. Recovery: lost before a commit → nothing of that part is committed; the next activation does it again from
-    committed state (no call is recorded without its send, so none is sent twice). After `make_agent`'s commit →
-    the target exists with its task and the entry is `dispatched` (never spawned twice). After a hand-over commit →
-    the end is with the managing party and gone from `handovers`.
+**Bookkeeping K** (a helper at the top of every state, `SELECT` included; it starts no request to another executor and
+no outside effect: it sends only answers already decided and `release`, and closes or gives back ends that came back):
+K1 `fresh = []` and revocations applied to the delegations (pure); if the state is above 1/16 of a payload,
+**commit** (inputs apart from sends). K2 `tend`: owed answers, `release` (`send_answers` may **commit** per batch).
+K3 returned ends [new as a stated step; today `close_returned` with the `closed()` callback, `user.py:663-671`]: for
+each end `U` holds whose other end has come back with nothing unread, close the channel and clear the one field that
+names it: `r` → None; `children[n]` removed; a target's spawn end → removed from `spawned`, its conversation `closed`
+with `end = None`, `stopping = false`, `left = false`, and every `untold` of it removed; `conversations[C].ui` → None;
+a resolver end → each effect it settles removed (README §5: the duty is the operator's once its resolver is gone) and
+listed in no `untold`; a closer's end → `st = refused`, `out = refused("returned")` if not settled; a scoped end →
+removed from `scoped` (a `file` then answers own `no_files`); `admin_to` → None (a `Handover` to `managed` then becomes
+a `stray`); a pending prompt whose ι is wholly ours with nothing unread → `withdrawn` (R4: the asker gave its end
+back). The closes and the field changes are in one commit: the state's next marked commit, or its final one. K4
+`drop_lanes`: finished lanes marked `over`, **commit**, then removed. Recovery: lost before a K commit, nothing of it is
+committed, the ends are still in view, and the step is done again.
 
-**`end` (`ending`)** (`user.py:609-627`):
-1. Meaning: finish what runs, close conversations, tell provisioned services, answer `end`, then stop `R`.
-2. Precondition: `phase = ending`.
-3. Guards, in order: (a) `work`; (b) open conversations, [new] a running `once` conversation included (its target
-   must take `close`, §4.4; it answers the `task` and the `close`, and if it ends first the `close` comes back unread,
-   B.4) → `close`; (c) `end` accepted and nothing running → closers; all closers settled → answer `end`; (d) [new] a
-   conversation `closed` with `end ≠ None` (the target still holds its ends) and not `stopping` → `Stop`,
-   `stopping = true`; (e) [new] a conversation with `left` → give our spawn end back over itself, `end = None`,
-   removed from `spawned`, `left = stopping = false`; (f) nothing left → `leave`, `Stop` to `r`, enter `leaving`.
-4. State: `conversations`, `spawned`, `closers`, `requests`, `effects`, `leftovers`.
-5. Channel operations: `work`'s; `call close` per open conversation (paced **commits**); `call <end>` per held closer
-   (paced **commits**); own `ok {cleanup_required: {services?, conversations?: {C: close_out | "stopping" | "left" |
-   {ended: {leftovers, unknown}}}}}`, naming each conversation whose `close_out` is not `ok`, each `stopping` one,
-   [new, A8] each one an earlier `end` named `stopping` that has since ended (`ended`, from `leftovers[C]`) or that this
-   `end` leaves (`"left"`), and setting the entry's `names` to the `stopping` ones ([now] services only); [new] `Stop` on
-   spawn channels; [new] `transfer(e, e)` of a left target's end; `leave`, `Stop` on `r`.
-6. Backend: none.
-7. Commits: as above; the final state with `ctx.enter(leaving)`.
-8. Next: `leaving` when no request, no spawned target, nothing untold, `quiet`, every conversation closed.
-9. Rest: waiting for answers, the target's ends or releases.
-10. Recovery: each `close`, closer call and `Stop` is recorded (`closing`, `st = sent`, `stopping`) in the commit
-    that sends it, and a left target's end is given back in the commit that sets `end = None`, so none is done twice;
-    the `end` answer is in the entry once committed.
+**`SELECT`** (selector)
+1. **Meaning:** choose the one state that has work.
+2. **Precondition:** handlers of this activation have run.
+3. **Guards:** K first (a pending prompt whose ι came back is K3's); then, in priority order: (1) `handovers` →
+   `HAND_OVER`; (2) a pending prompt with nothing sent
+   and an accepted response for it → `RESPOND`; (3) settled prompts beyond the kept ones that no response names →
+   `DROP_PROMPTS`. With `phase ∈ {open, ending}`: (4) a conversation with `end = None`, `ui` set and not `ui_stopped`,
+   or `closed` with `end = None`, `ui = None` and named by no entry or effect → `RETIRE`; (5) an accepted `file` →
+   `FILES`; (6) (`r` owned or none configured) an accepted `task`/`open`, or a `making` entry with a need `wanted` →
+   `ASK_ENDS`; (7) a `making` entry with no need `wanted` or `asked` → `SPAWN`; (8) an accepted relayed entry →
+   `RELAY`; (9) an accepted `resolve` whose effect `U` owns and has not asked, or a decided effect not recorded with
+   no `RECORD` out → `SETTLE`; (10) `untold`, with room → `ASK_UNTOLD`. With `phase = ending`: (11) an `open`
+   conversation (a running `once` one included) → `CLOSE_CONVERSATIONS`; (12) a conversation `closed` with `end ≠
+   None`, not `stopping`, no call out on it → `STOP_TARGETS`; (13) `end` accepted, nothing running (B.5 `running`),
+   a closer `held` → `CLOSE_SERVICES`; (14) `end` accepted, nothing running, every closer settled → `ANSWER_END`; (15)
+   a conversation with `left`, no `end` entry accepted, no call out on it → `LEAVE_TARGETS`; (16) no request, no
+   spawned target, nothing untold, no handover, `quiet`, every conversation closed with `ui = None` → `LEAVE`. With
+   `phase = leaving`: (17) `r` given back (not owned) → `STOP_CHILDREN`. With `phase = stopping`: (18) no child, no
+   response `dispatched` (its `Resolved` or `NotAdmitted` still to come), `quiet` → `GIVE_BACK`.
+4. **Private state:** reads all; changes `step` and K's records (K1 clears `fresh`, the marks of this commit's own
+   intake, R0: they must not outlive the commit that made them; no decision).
+5.–6. **Channel and backend operations:** K only; no request.
+7. **Commits:** K's; then the `enter` (with K's last commit when it has one).
+8. **Next control state:** as chosen.
+9. **Rest:** none holds: nothing accepted to carry out, no call to send, no prompt to send, no handover, or waiting
+   for answers, the target's ends or releases. K's commits stand; with nothing of K's the activation makes no commit
+   (`U` takes external inputs, so it makes no empty commit, sdk.md §4.3).
+10. **Recovery:** lost before a K commit: K is done again; nothing else to redo.
 
-**Prompts after `ending` [new].** Responses are taken in every phase (§8), and a session-wide Interaction (a child)
-may still hold questions. So `leave` and `stop_own` also run `work` steps 1, 3, 3a, 7, 8 and 9 (tend, returned ends,
-`withdraw`, `respond`, `drop_prompts`) before their own step, with those steps' commits.
+**`JOIN`** (initial): (1) join `R` as its environment (SEL5.4). (2) Creation. (3) K; `r` owned → `member` on `r`.
+(4) None ([new]: `joined` is gone; the control state says it). (5) `member`. (6) None. (7) One commit with
+`ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Lost before the commit: `member` not sent; sent again once.
 
-**`leave` (`leaving`)** (`user.py:629-636`): (1) wait for `R` to give `r` back; (2) `phase = leaving`; (3) `r = None`
-(step 3a); (4) reads `r`, `children`, `prompts`; (5) the `work` steps above; `Stop` to each child still there; (6) none;
-(7) one commit with `ctx.enter(stopping)`; (8) `stopping`; (9) rest while `R` holds its end; (10) lost before the
-commit → done again; after → children have `Stop` once.
+**`HAND_OVER`** [new]: (1) Pass each received `admin` end on unused, or back. (2) `handovers` not empty. (3) K; each
+`Handover`. (4) `handovers` emptied. (5) `managed` → `transfer(end, admin_to)` and `managed {session, C, principal,
+end}` on `admin_to`; `stray` (or `admin_to` gone) → `transfer(end, end)`. (6) None. (7) One commit with
+`ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Lost before the commit: the ends are still owned and recorded;
+passed on once. After: the end is with the managing party and gone from `handovers`.
 
-**`stop_own` (`stopping`)** (`user.py:638-643`): (1) wait for the children to end, then give everything back; (2)
-`phase = stopping`; (3) no child left, no response `dispatched` (its `Resolved` or `NotAdmitted` still to come), and
-`quiet`; (4) `children`, `prompts`, `requests`; (5) the `work` steps above; then every prompt not settled →
-`withdrawn` and its ι given back over itself, every `respond` still `accepted` → own `unknown_prompt`, and
-`transfer(e, e)` of every end; (6) none; (7) one commit with `ctx.enter(ended)`, holding the withdrawals, the own
-answers and the transfers; (8) `ended`; (9) rest while a child lives or a response is dispatched; (10) lost before →
-again; after → every end given back.
+**`RESPOND`**: (1) R2, R3: for each pending prompt one `Respond`, the first accepted response's, with its responder;
+the next only if the service refuses it. (2) As `SELECT` (2). (3) K; per pending prompt with nothing sent and ι held,
+the first accepted `respond` (by `seq`). (4) `prompt.sent`, the entry `dispatched`. (5) `Respond {iota, request,
+answer, principal}` on ι. (6) None. (7) One commit per prompt (the send with its record); the last with
+`ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Lost before a prompt's commit: nothing sent; sent again once.
+Taken in every phase (responses are taken in every phase, §8; a session-wide Interaction, a child, may still ask).
 
-**`ended` (`ended`)** (`user.py:645-648`): (1) terminate; (2) `phase = ended`; (3) no end in view; (4) `prompts`; (5)
-[new] a ι that arrived after `stop_own` (its prompt recorded `withdrawn` by the handler) is given back over itself;
-then `terminate`, in the first commit of an activation with no end in view; (6) none; (7) the terminating commit, or
-the commit of the give-back; (8) —; (9) rest while ends are still to be closed by their holders; (10) lost before →
-done again in the next activation.
+**`DROP_PROMPTS`**: (1) R5: a settled prompt no unreleased response names, outside the last `settled_prompts` (within
+half the bytes headroom, always the last one), goes, and ι with it. (2) As `SELECT` (3). (3) K; each such prompt.
+(4) `prompts`. (5) ι closed when wholly ours with nothing unread, or `U`'s end given back through ι; a prompt with
+something unread on ι stays. (6) None. (7) One commit with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests.
+(10) Lost before the commit: done again.
+
+**`RETIRE`** [new]: (1) Retire conversations. (2) As `SELECT` (4). (3) K; each such conversation. (4) `ui_stopped`;
+`conversations`, `leftovers`. (5) `Stop` on `ui` for a conversation whose target's end is back (`end = None`) and whose
+Interaction is not yet stopped, `ui_stopped = true`; a conversation `closed` with `end = None`, `ui = None` and named
+by no entry or effect → removed with its `leftovers`. (6) None. (7) One commit with `ctx.enter(SELECT)`. (8) `SELECT`.
+(9) Never rests. (10) Each `Stop` recorded (`ui_stopped`) in the commit that sends it: sent once.
+
+**`FILES`**: (1) A file of the session's workspace scope, through the session's own end: the Workspace answers within
+the principal's scope only. (2) An accepted `file`. (3) K; per accepted `file`, by `seq`: no Workspace end → own
+`no_files`; a read with no room for its answer → waits while another read is out, else own `quota`; else send.
+(4) The entry `dispatched`, its `file` replaced by its digest. (5) `call` to the Workspace end with `origin` (`FILE`).
+(6) None. (7) One commit per request; the last with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests.
+(10) Lost before a request's commit: not sent; sent again once.
+
+**`ASK_ENDS`** (first half of starting a conversation)
+1. **Meaning:** obtain what a new target needs: a new end of each scoped service (`derive`, or its `lend` call) and the
+   user's settings file.
+2. **Precondition:** `r` owned or none configured; an accepted `task`/`open`, or a `making` entry with a need `wanted`.
+3. **Guards:** K; each accepted `task`/`open` becomes `making` with its `needs`: `derive:<n>` per owned scoped end,
+   `settings` when a settings path and a Workspace end exist, each `wanted`; then every `wanted` need of every
+   `making` entry.
+4. **State:** `Request.status`, `Request.needs` (`wanted` → `asked`), keyed `calls`.
+5. **Channels:** `derive` per scoped end (`DERIVE`), `read` of the settings file (`SETTINGS`), all sent together.
+6. **Backend:** none.
+7. **Commits:** paced commits (`paced`), each holding its sends with their `asked` records; the last with
+   `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. The answers are recorded by the DERIVE and SETTINGS handlers (`ready` with the end or the
+   settings, `failed`); `SPAWN` acts on them in a later activation.
+9. **Rest:** never.
+10. **Recovery:** lost before a commit: those needs are still `wanted`, nothing sent; asked again once. After: each
+    need `asked` once; its answer is read later.
+
+**`SPAWN`** (Agent start; second half)
+1. **Meaning:** start the conversation's target with the ends that came, and its Interaction.
+2. **Precondition:** a `making` entry with no need `wanted` or `asked` (every derive and settings answer recorded).
+3. **Guards:** K; each such entry, by `seq`: the target's descriptor refuses the initialization (with `admin:
+   "separate"` if configured and `admin_to` held, else without) → derived ends given back over themselves, own
+   `bad_target`; else start it.
+4. **State:** `spawned`, `conversations[C] = Conversation(end, once = (op == task), ui, admin_asked)`, `Request`
+   (`conversation`; `open` → own `ok {conversation}`; `task` → `dispatched`, text and input replaced by digests),
+   `needs` cleared.
+5. **Channels:** spawn the conversation's Interaction (its parent end `ui`); spawn the target with `env` (a duplicate
+   of `r`, when held), `tools` (the ready derived ends, and a duplicate of the Interaction as `tools.interaction`),
+   the settings and [new] `admin: "separate"` where configured; transfer `env` and `tools` to it; a `task` → `call
+   task` (`TASK`).
+6. **Backend:** the target's descriptor (`packages.initial_payload`, `takes`), a pure read of the package set.
+7. **Commits:** one per entry, alone: the spawns, transfers, the conversation and the entry's answer or call; the last
+   with `ctx.enter(SELECT)`.
+8. **Next:** `SELECT`. 9. **Rest:** never.
+10. **Recovery:** lost before an entry's commit: nothing spawned; spawned again from the same needs. After: the target
+    exists with its task and the entry is `dispatched` or answered (never spawned twice).
+
+**`RELAY`**: (1) Relay a conversation's request to its target; answered with its answer. (2) An accepted relayed
+entry. (3) K; per entry by `seq`: a `resolve` whose conversation is gone is `SETTLE`'s (skipped); the conversation not
+open or its target not there → own `closed`; else send. (4) `close` marks the conversation `closing`; the entry
+`dispatched`, its text, input and resolve replaced by digests. (5) `call` to the target with `{op, …}` (`message`/
+`steer` text and input; `configure` the checked `settings`; `resolve` with who decides) (`CONVERSATION`). (6) None.
+(7) One commit per entry; the last with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Lost before an
+entry's commit: not sent; sent again once.
+
+**`SETTLE`**: (1) Settle an effect a target handed over and whose target ended. (2) As `SELECT` (9). (3) K; each
+accepted `resolve` whose effect `U` owns: already decided → own `already_resolved`; its resolver gone → own `closed`;
+not yet asked → ask; then each decided effect not recorded with no `RECORD` out. (4) `Unresolved.asked`; keyed
+`calls`. (5) `check_effect` through the effect's resolver (`CHECK`); `record_resolution` with the decision
+(`RECORD`); sent together (different effects). (6) None. (7) One commit per send (with its record); the last with
+`ctx.enter(SELECT)`. (8) `SELECT`. The `record_resolution` of an effect needs its `check_effect` answer, recorded by
+its handler (`decision`), so it is sent in a later activation. (9) Never rests. (10) Lost before a commit: not sent;
+sent again once.
+
+**`ASK_UNTOLD`**: (1) Ask a target that ended with `more: true` for the effects it has not named. (2) `untold` not
+empty, with room for an answer. (3) K; while room: pop the first `untold`. (4) `untold`. (5) `unresolved` on its end
+(`UNTOLD`), if there. (6) None. (7) One commit per ask; the last with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never
+rests. (10) Lost before a commit: still in `untold`; asked again once.
+
+**`CLOSE_CONVERSATIONS`**: (1) Ask every open conversation's target to close (§4.4), a running `once` one included (it
+answers the `task` and the `close`; if it ends first, the `close` comes back unread, B.4). (2) `phase = ending`; an
+open conversation. (3) K; each open conversation: target there → `close`, `closing`; else `closed`. (4)
+`conversations[C].status`. (5) `call close` per conversation (`CLOSE`), together. (6) None. (7) Paced commits, each
+with its `closing` records; the last with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Each `close`
+recorded (`closing`) in the commit that sends it: sent once.
+
+**`STOP_TARGETS`** [new]: (1) A target that answered `close` and still holds its ends is asked to end. (2) As `SELECT`
+(12). (3) K; each such conversation. (4) `stopping = true`. (5) `Stop` on its spawn channel. (6) None. (7) One commit
+with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Recorded with its send: sent once.
+
+**`CLOSE_SERVICES`**: (1) Each provisioned service's configured end call (a Sandbox's `dispose`). (2) As `SELECT`
+(13). (3) K; each `held` closer: its end owned → send; else `st = refused`, `out = refused(not_held)`, `retry =
+false`. (4) `closers[n].st`. (5) `call <end>` per closer (`CLOSER`), together. (6) None. (7) Paced commits with the
+`st = sent` records; the last with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Each call recorded
+(`st = sent`) in the commit that sends it: sent once. A second `end` puts refused closers back to `held` (B.4); an
+`uncertain` one is not asked again.
+
+**`ANSWER_END`**: (1) Answer the accepted `end`. (2) As `SELECT` (14). (3) K; then act. (4) The `end` entry `done` with
+`ok {cleanup_required: {services?, conversations?: {C: close_out | "stopping" | "left" | {ended: {leftovers,
+unknown}}}}}` naming each closer not settled `ok`, each conversation whose `close_out` is not `ok`, each `stopping`
+one, [new, A8] each one an earlier `end` named `stopping` that has since ended (`ended`, from `leftovers[C]`) or that
+this `end` leaves (`"left"`) ([now] services only); the entry's `names` set to the `stopping` ones. (5)–(6) None.
+(7) One commit with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) The answer is in the entry once
+committed; decided again from the same state before.
+
+**`LEAVE_TARGETS`** [new]: (1) Give our spawn end back over a target a later `end` decided to leave. (2) As `SELECT`
+(15). (3) K; each such conversation. (4) `end = None`, removed from `spawned`, `left = stopping = false`. (5)
+`transfer(e, e)` of the spawn end. (6) None. (7) One commit (the give-back with the field changes) with
+`ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Given back in the commit that sets `end = None`: never twice.
+
+**`LEAVE`**: (1) Leave `R` and stop it. (2) As `SELECT` (16). (3) K; then act. (4) `phase = leaving`. (5) `leave`,
+`Stop` on `r` (when held). (6) None. (7) One commit with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests. (10) Lost
+before the commit: done again; after: sent once (`phase` says so).
+
+**`STOP_CHILDREN`** (was `leave`, `leaving`, `user.py:629-636`): (1) Stop the session's children once `R` has given
+`r` back. (2) `phase = leaving`; `r` not owned (K3 set it None). (3) K; each child still there. (4) `phase =
+stopping`. (5) `Stop` per child. (6) None. (7) One commit with `ctx.enter(SELECT)`. (8) `SELECT`. (9) Never rests; the
+wait for `r` is `SELECT`'s rest. (10) Lost before the commit: done again; after: children have `Stop` once.
+
+**`GIVE_BACK`** (was `stop_own`, `stopping`, `user.py:638-643`): (1) Give everything back once the children have
+ended. (2) As `SELECT` (18). (3) K; then act. (4) `phase = ended`; every prompt not settled → `withdrawn`; every `respond` still
+`accepted` → own `unknown_prompt`. (5) Each withdrawn prompt's ι given back over itself, and `transfer(e, e)` of every
+end. (6) None. (7) One commit with `ctx.enter(ENDED)`, holding the withdrawals, the own answers and the transfers.
+(8) `ENDED`. (9) Never rests; the wait for children and dispatched responses is `SELECT`'s rest. (10) Lost before:
+again; after: every end given back.
+
+**`ENDED`** (`user.py:645-648`): (1) terminate; (2) every end given back; (3) no end in view; (4) `prompts`; (5) [new]
+a ι that arrived after `GIVE_BACK` (its prompt recorded `withdrawn` by the handler) is given back over itself; then
+`terminate`, in the first commit of an activation with no end in view; (6) none; (7) the terminating commit, or the
+commit of the give-back; (8) —; (9) rest while ends are still to be closed by their holders; (10) lost before → done
+again in the next activation.
+
+`running` (a pure function, as today): a conversation not `closed`, or a request other than `end`
+not settled for release (a `respond` only while `dispatched`). A `stopping` target is not running: `ANSWER_END` names
+it.
 
 ## B.6 Backend interface
 
@@ -1035,31 +1243,31 @@ commits.
 ## B.7 Lifetime, clean-up and trust boundaries
 
 - **Session (`U`):** from its spawn to `terminate` (`ended`, no end). Independent of `SP`'s record.
-- **Conversation:** created by `make_agent` (spawn of target and, [new], Interaction); `closing` on `close`; `closed`
-  when the `close`/`task` answer comes or the target's end comes back (`work` step 3a); [new] its Interaction is sent
+- **Conversation:** created by `SPAWN` (spawn of target and, [new], Interaction); `closing` on `close`; `closed`
+  when the `close`/`task` answer comes or the target's end comes back (K3); [new] its Interaction is sent
   `Stop` once the target's end has come back, and `ui` is cleared when the Interaction's end comes back; removed
   only after both, and when no entry (`conversation`) and no effect names it. A `stopping` conversation stays until
   its target ends or a second `end` leaves it.
 - **Task:** the entry; `accepted → making → dispatched → done`; removed by `release` once settled and no call names
   it. Its `once` conversation lives by the rule above, independently of the entry's release.
-- **Other records:** prompts by `drop_prompts` (last 64 settled kept); effects until settled or their resolver's
-  channel closes; `handovers` [new] within the activation that read them; delegations by `revoke` [new], at most 32;
+- **Other records:** prompts by `DROP_PROMPTS` (last 64 settled kept); effects until settled or their resolver's
+  channel closes; `handovers` [new] until the next `HAND_OVER`; delegations by `revoke` [new], at most 32;
   lanes one commit after finished.
 - **Trust boundaries:** Part I §9; the gateway's filter is outside the model.
 
 ## B.8 Traces
 
-- **Normal task.** input `task` → `accepted` → `making`, `derive(workspace)`, `derive(auth)`, `read settings` →
-  answers → commit: spawn `std.agent` (+ [new] its Interaction), `call task`, `dispatched` → reply `ok {text}` →
+- **Normal task.** input `task` → `accepted` → `ASK_ENDS`: `making`, `derive(workspace)`, `derive(auth)`, `read
+  settings` sent together, `needs` asked, commit → answers (`needs` ready) → `SPAWN`, commit: spawn `std.agent` (+ [new] its Interaction), `call task`, `dispatched` → reply `ok {text}` →
   `done` → client reads → `release` → entry gone; target returns its ends → channel closed; [new] Interaction stopped
   → conversation removed.
 - **Refused.** `message {C}` for an unknown `C` → `done`, own `refused(unknown_conversation)`, with the input.
-- **Target refused.** a target whose descriptor lacks `tools` → `make_agent` gives the derived ends back → own
+- **Target refused.** a target whose descriptor lacks `tools` → `SPAWN` gives the derived ends back → own
   `refused(bad_target)`.
-- **Administration [new].** the target sends `admin_end {e}` → handler records `Handover(e, C, managed)` → `work`
-  step 4: `e` transferred to `admin_to` with `managed {…}`; `U` keeps nothing.
-- **Partly failed end.** `end` → conversations `closing` → all `closed` → `dispose` to the Sandbox closer answers
-  `uncertain` → `end` answered `ok {cleanup_required: {sandbox: {uncertain: …}}}`; a later `end` does not ask again
+- **Administration [new].** the target sends `admin_end {e}` → handler records `Handover(e, C, managed)` →
+  `HAND_OVER`: `e` transferred to `admin_to` with `managed {…}`; `U` keeps nothing.
+- **Partly failed end.** `end` → `CLOSE_CONVERSATIONS`: `closing` → all `closed` → `CLOSE_SERVICES`: `dispose` to
+  the Sandbox closer answers `uncertain` → `ANSWER_END`: `end` answered `ok {cleanup_required: {sandbox: {uncertain: …}}}`; a later `end` does not ask again
   (only refused ones are, `user.py:302-304`).
 - **Stopped.** `stop {C}` (control lane) → relayed → the target answers `ok` → the turn ends; the conversation stays.
   [new] A target answers `close` and stays → `Stop` → its `ended` notice lists `leftovers` and resolvers → noted.
@@ -1067,13 +1275,14 @@ commits.
   {cleanup_required: {conversations: {C: "stopping"}}}`, entry `names: [C]` → client's `release` of it is not applied
   (not settled) → the target sends `ended {leftovers: {sandbox: …}}` → `leftovers[C]` and `conversations[C].ended`
   published → the target gives its ends back → the `end` entry is settled; the client looks the conversation up,
-  or sends `end` again and reads `{C: {ended: …}}`, then releases → conversation removed → `leaving`.
+  or sends `end` again and reads `{C: {ended: …}}`, then releases → conversation removed → `LEAVE`: `leaving`.
 - **Recovered effect.** a target answers `close` with `ok {unknown: [{call_id: x, what: {tool: …}}], resolvers: [{ep,
   calls: [x]}]}` ([now] `uncertain: [{call_id: x}]`) → `U` lists `x` with its resolver → target ends → `resolve
   {call_id: x, disposition: happened}` → `check_effect` → allowed → own `ok {resolution}` → `record_resolution` →
   `ok` → `x` leaves the list.
-- **Recovered Worker.** lost after `make_agent`'s commit → the next activation finds the entry `dispatched`; no second
-  target.
+- **Recovered Worker.** lost after `SPAWN`'s commit → the next activation finds the entry `dispatched`; no second
+  target. Lost after `ASK_ENDS`'s commit → `needs` asked; the answers are read and `SPAWN` runs; no derive is sent
+  twice.
 - **[new] Unknown op.** `inspect {C}` to a target without it → relayed → `refused(unknown_op)` → the request's result.
 
 ## B.9 [now] versus [new], and gaps found in the code
@@ -1099,9 +1308,10 @@ commits.
 | 17 | no `revoke` | `revoke` |
 | 18 | no target without `r` (`user.py:777-778`) | `r` optional |
 | 19 | one Interaction per session (`provider.py:18,228`) | one per conversation |
-| 20 | no `admin` end for targets | `admin_end` recorded by a handler, passed on by `work` step 4 |
-| 21 | `end` calls `serve` (`user.py:612`) | the steps are a plain helper `work`, called by both state functions |
+| 20 | no `admin` end for targets | `admin_end` recorded by a handler, passed on by `HAND_OVER` |
+| 21 | `end` calls `serve` (`user.py:612`) | [superseded by 23] the steps are a plain helper `work`, called by both state functions |
 | 22 | — | a stopped target's ending result in `conversations[C].ended` and in later `end`s' `cleanup_required`; an `end` entry naming `stopping` conversations settled only once they end or are left (decision A8, 28 December) |
+| 23 | `serve`/`end` run thirteen work steps and the ending steps in one activation (`user.py:590-627`); `leave`, `stop_own` run part of them | control field `step`, one state per responsibility (B.5): `JOIN`, `SELECT` (a selector, running K), `HAND_OVER`, `RESPOND`, `DROP_PROMPTS`, `RETIRE`, `FILES`, `ASK_ENDS`, `SPAWN`, `RELAY`, `SETTLE`, `ASK_UNTOLD`, `CLOSE_CONVERSATIONS`, `STOP_TARGETS`, `CLOSE_SERVICES`, `ANSWER_END`, `LEAVE_TARGETS`, `LEAVE`, `STOP_CHILDREN`, `GIVE_BACK`, `ENDED`; `phase` only the stage; `Request.needs` the start's pending record; `joined` gone (README §8a, 26 December) |
 
 **Where Part I's [now] statements are in the code** (moved out of Part I; `provider.py` is the Session Provider's):
 - §1: `provider.py:227-228`.
@@ -1139,18 +1349,21 @@ Documents that disagree with the code [now], to fix with this change:
 - **New:** `keyed.py:187-191` defers every well-formed message without a handler (`Stop`, `member`, `env`, …) with no
   condition; on `U` this blocks closing that channel, and so `ended`. [new] consumed, counted in `strays`.
 - **New:** `end` calls `serve` (`user.py:612`), a state function used as a helper; harmless today, but against README
-  §8a's "never chained" reading; [new] a plain helper.
+  §8a's "never chained" reading; [new] gone: each responsibility its own state (row 23).
 
 ## B.10 Tests
 
 - **Implementation tests (Part II-B):** every handler row of B.4 (each input op, each refusal, repeats and conflicts,
   each reply purpose, `Prompt`/`Resolved`/`NotAdmitted`, uncorrelated replies counted, [new] `admin_end` asked /
-  unasked, `ended`, other notices consumed); each `work` step and state function with the Worker lost after every
+  unasked, `ended`, other notices consumed); each state of B.5 with the Worker lost before and after every
   commit of a task, a conversation, a resolve, a hand-over and an `end` (no target spawned twice, no request
   dispatched twice, no `admin` end kept); two Workers with different configured `session_limits` decide alike
   (committed `limits`); a returned `Respond` is consumed and the prompt withdrawn; a conversation's Interaction is
-  stopped after its target ends and the conversation then removed; [new] each end of step 3a returned clears its
-  field in one commit (recovery before it); `end` during a running `task` sends `close`, and a `close` returned unread
+  stopped after its target ends and the conversation then removed; [new] each end K3 handles clears its
+  field in one commit (recovery before it); `SELECT` sends nothing but K's and commits only K's records and its `enter`; no state exists only to run K; `SPAWN` never runs
+  in the activation of its `derive`s; the derives of one start and the calls of several requests go out together; a
+  `respond`, a `release` and a returned end are served in `ending`, `leaving` and `stopping` alike; a request read
+  while `CLOSE_SERVICES` runs is served after it without blocking the closers; `end` during a running `task` sends `close`, and a `close` returned unread
   confirms the conversation; a `respond` taken in `leaving` is dispatched and one left `accepted` in `stopping` is
   answered `unknown_prompt`; a `Prompt` arriving in `ended` is given back and `U` terminates; [new, A8] an `ended`
   notice after `end` was answered is published in the conversation's record, a release of the first `end` entry is

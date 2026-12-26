@@ -240,8 +240,8 @@ The same code serves any backend.
 # Part II: reference implementation (`entelia/model`)
 
 `Model` is a [`tool.md`](tool.md) Part II `ToolService`: it reuses the shared bookkeeping, handlers H1–H15 and
-`serve`. What follows is Model's own: its rows, its state, the steps of `serve` that differ, [new] the control state
-`STOPPING` with its function `stopping`, and its backend.
+`SERVE`, `RECOVER` and `ADOPT`. What follows is Model's own: its rows, its state, the steps of `SERVE` that differ,
+[new] its own control states `RETRY`, `ENDING` and `ENDED`, and its backend.
 
 ## II.1 Contracts
 
@@ -270,7 +270,7 @@ The same code serves any backend.
 | `withdraw {key}` | from a caller that stopped waiting |
 | other notices, uninterpretable bytes | as `tool.md` §II.2 |
 
-**Sent:** `reply` per call; resolver ends (non-read only); `close` of given-back channels; [new] in `stopping`, every
+**Sent:** `reply` per call; resolver ends (non-read only); `close` of given-back channels; [new] in `ENDING`, every
 end given back over itself.
 
 ## II.3 State schema
@@ -283,114 +283,133 @@ end given back over itself.
 | `target` | `dict`, `{"driver": "scripted"}` | which backend: `{driver, service}`, `{driver, endpoint}` or `{driver}` (`targets.py:66-74`) | creator only (`INIT`, `__init__.py:67`) | creation | no secret or URL credential |
 | `model` | `str`, `"echo"` | the backend's name for the model | creator only | creation | ≤ 64 characters |
 | `options` | `dict`, `{}` | `maxTokens` (1..200000), `temperature` | creator only | creation | schema `__init__.py:69-72` |
-| `effect` | `str`, `"read"` | the executor's class | creator; `serve` makes it stricter before a call's first serving (`__init__.py:85-89`) | creation | only gets stricter (`__init__.py:78-80`) |
+| `effect` | `str`, `"read"` | the executor's class | creator; `SERVE` makes it stricter before a call's first serving (`__init__.py:85-89`) | creation | only gets stricter (`__init__.py:78-80`) |
 | `limits` | `dict`, `{}` | [new] `context_tokens`, `output_tokens`, `input_parts`, `tools`, `streaming` (F1) | creator only | creation | constant |
 | `retry_s` | `int`, 600 | [new] the retry bound (F1) | creator only | creation | constant |
 | `fallback` | `bool`, `false` | [new] whether the provider's own fallback may be asked for | creator only | creation | constant |
 | `manage` | `Endpoint \| null`, `null` | [new] the management end (A1 of 28 December) | creator only; cleared when its channel closes | creation | never a calling end; ≤ 1 |
-| `phase` | `OPEN \| STOPPING`, `OPEN` | [new] the control state | M8a (`ctx.enter(STOPPING)`) | creation | only advances |
-| `retrying` | `list[Retry]`, `[]` | [new] `Retry {via, key, since: int, next: int}`: `since`, the first passing failure of a call not yet answered; `next`, the earliest time of its next attempt; both in ms from the Worker's clock (a backend fact, like the ledger's `at`) | `serve` on a passing failure (adds, or sets `next`; `since` never changes); removed when the call is settled or its channel closes | first passing failure / settled | one per job in `work`, so ≤ 32 |
+| `step` | `SERVE \| RECOVER \| ADOPT \| RETRY \| ENDING \| ENDED`, `SERVE` | [new] the control state (`tool.md` §II.5; §II.5 here) | `ctx.enter` in state functions | creation | `ENDING`, `ENDED` only with `stopping` |
+| `stopping` | `bool`, `false` | [new] `Stop` came through `manage` | M8a | — | only false → true |
+| `retrying` | `list[Retry]`, `[]` | [new] `Retry {via, key, since: int, next: int}`: `since`, the first passing failure of a call not yet answered; `next`, the earliest time of its next attempt; both in ms from the Worker's clock (a backend fact, like the ledger's `at`) | `SERVE` adds on a first passing failure; `RETRY` sets `next` or removes; `ENDING` removes; `since` never changes; removed also when its channel closes | first passing failure / settled | one per job in `work`, so ≤ 32 |
 
 No conversation, secret or stream position is ever in the state.
 
 ## II.4 Handlers
 
 Model has no handler class of its own; these are the rows of `tool.md` §II.4 as they apply to Model's messages. M1–M5
-are taken in control state `OPEN`; [new] M12–M13 replace them in `STOPPING` (M11 in both, before M1); the others in
-both. "Answer later" is
-recorded in `answers` and sent by the state function (`serve` or `stopping`).
+are taken while `stopping` is false; [new] M12–M13 replace them once it is true (M11 in both, before M1); the others
+always, in every control state. "Answer later" is recorded in `answers` and sent by K1 of the next state function.
 
 | # | Contract | Message type | Endpoint | Authority | Validation | State mutation | Disposition | Then |
 |---|---|---|---|---|---|---|---|---|
-| M1 | §4.1 | `call infer` | any | any end | envelope (H1–H7); [new] `request_error` and the `unsupported`/`wait_s` checks against `limits` and `retry_s` | `work += Job` | consume (or defer by H5) | `serve` step 4 |
-| M2 | §5 | `call infer`, schema-invalid | any | any end | [new] the checks of M1 fail | answer later `refused(<why>)`; nothing reaches the ledger | consume | `serve` sends. [now] found only in `invoke`, after any intent |
-| M3 | §4.2 | `call describe` [new] | any | any end | envelope | `work += Job` | consume | `serve`, local |
-| M4 | §4.3 | `call` settlement | calling or resolver | resolver rights (H6) | envelope | `work += Job` | consume | `serve`: for class `read`, `unknown_call` (`tool.py:225-226`) |
-| M5 | §5 | `call`, other op | any | — | `op ∉ OPS` | answer later `unknown_op` (H4) | consume | `serve` sends |
+| M1 | §4.1 | `call infer` | any | any end | envelope (H1–H7); [new] `request_error` and the `unsupported`/`wait_s` checks against `limits` and `retry_s` | `work += Job` | consume (or defer by H5) | `SERVE` 7.1–7.4 |
+| M2 | §5 | `call infer`, schema-invalid | any | any end | [new] the checks of M1 fail | answer later `refused(<why>)`; nothing reaches the ledger | consume | K1 sends. [now] found only in `invoke`, after any intent |
+| M3 | §4.2 | `call describe` [new] | any | any end | envelope | `work += Job` | consume | `SERVE`, local |
+| M4 | §4.3 | `call` settlement | calling or resolver | resolver rights (H6) | envelope | `work += Job` | consume | `SERVE`: for class `read`, `unknown_call` (`tool.py:225-226`) |
+| M5 | §5 | `call`, other op | any | — | `op ∉ OPS` | answer later `unknown_op` (H4) | consume | K1 sends |
 | M6 | `tool.md` §4.1 | `release` | calling | — | H9–H11 | as H11 | consume / defer by H10 | — |
 | M7 | README §8a | `reply` | any | — | never correlated | `strays += 1` (H13) | consume | — |
-| M8 | §8 | `Stop` | any end but `manage`; or `manage` in `STOPPING` | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
-| M8a | §8 | `Stop` [new] | `manage` | management | well-formed; `phase = OPEN` | `ctx.enter(STOPPING)` | consume | `stopping` (next activation) |
+| M8 | §8 | `Stop` | any end but `manage`; or `manage` once `stopping` | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
+| M8a | §8 | `Stop` [new] | `manage` | management | well-formed; not `stopping` | `stopping = true` | consume | `SERVE` (d) → `ENDING` |
 | M9 | `tool.md` §5 | `withdraw {key}` | calling | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition; [new] consume: the call is still served and answered | — |
 | M10 | — | other notices; uninterpretable | any | — | — | `strays += 1` [new for notices] | consume | — |
-| M11 | §3 | `call` other than `describe` [new] | `manage` | none for it | op ≠ `describe` | answer later `refused(not_permitted)` | consume | the state function sends |
-| M12 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as in `OPEN` | `phase = STOPPING` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `stopping` has served `work`) | `stopping` |
-| M13 | §8 | any other well-formed `call` (a new `infer` or `describe`, `resolver` included) [new] | any | — | `phase = STOPPING`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | `stopping` sends |
+| M11 | §3 | `call` other than `describe` [new] | `manage` | none for it | op ≠ `describe` | answer later `refused(not_permitted)` | consume | K1 sends |
+| M12 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as before `Stop` | `stopping` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `SERVE` has served `work`) | `SERVE` |
+| M13 | §8 | any other well-formed `call` (a new `infer` or `describe`, `resolver` included) [new] | any | — | `stopping`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | K1 sends |
 
-## II.5 State function `serve`
+## II.5 State functions
 
-The `serve` of `tool.md` §II.5, with Model's steps marked.
+[now] one state function, `serve` (the shared one), which also retries passing failures inside the call. [new] The
+shared states `SERVE`, `RECOVER`, `ADOPT` of `tool.md` §II.5, and Model's own, one responsibility each (README §8a):
 
-1. **Meaning.** Answer every `infer` and `describe` read, as the shared `serve`.
-2. **Precondition.** As `tool.md` §II.5.
-3. **Guards in priority order.** As `tool.md` §II.5; per `infer`: `repeated` → (first serving) class made stricter →
-   class path → `reachable` (`targets.resolve`, `__init__.py:105-106`) → [new] retry bound reached. [new] Which call
-   next: the oldest job in `work` with no `Retry` or with `Retry.next ≤ now`; a job whose `next` is later is passed
-   over, so it never holds up the others.
-4. **State read and changed.** As `tool.md`, plus `effect`, [new] `retrying`.
-5. **Channel operations.** `reply`; for non-read classes, resolver ends; `close`.
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | serve each new call once (`infer` attempted once) | calls (M1, M3, M4, M12) | the call's reply | `RECOVER`, `ADOPT` (shared); `RETRY` when a `Retry` is due; `ENDING` when `stopping` and nothing is owed; else stays |
+| `RETRY` | retry scheduling: attempt again each job whose `Retry.next` has come, or give it up at its bound | `Retry.next` (time) | the reply of a job answered or given up | `SERVE` |
+| `ENDING` | ending: refuse the jobs waiting between attempts, then give every end back | `work`, `answers`, `INTENT` empty | `refused(ending)`; every end given back | `SERVE` (something to serve), `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
+
+### II.5.1 `SERVE` (Model's steps)
+
+1. **Meaning.** Answer every new `infer` and `describe` read, each attempted once here.
+2. **Precondition.** As `tool.md` §II.5.1.
+3. **Guards in priority order.** As `tool.md` §II.5.1 (a)–(c); per `infer`: `repeated` → (first serving) class made
+   stricter → class path → `reachable` (`targets.resolve`, `__init__.py:105-106`). [new] A job with a `Retry` is not
+   served here (it is `RETRY`'s); the oldest job without one is next, so a waiting job never holds up the others.
+   (d), Model's own, in order: a `Retry` with `next ≤ now` → enter `RETRY`; `stopping`, and `work` holds only jobs
+   with a `Retry` or nothing → enter `ENDING`. Then (e) of `tool.md`.
+4. **State read and changed.** As `tool.md`, plus `effect`, [new] `retrying` (added only).
+5. **Channel operations.** `reply`; for non-read classes, resolver ends.
 6. **Backend operations.** `targets.resolve` and `infer` or `infer_stream`; the stream poster (outside commits); the
    ledger only for non-read classes.
-7. **Execution order and commits.** Steps 1–3 and 5–6 of `tool.md` §II.5. Step 4, per `infer`:
+7. **Execution order and commits.** K, then per call:
    1. `repeated` → recorded answer. Ends.
    2. If the call has no entry: `effect = stricter(effect, driver promise)` (`__init__.py:85-89`); this change goes into
       the call's first commit, so the class a call was recorded under holds on every Worker.
-   3. Class `read` (every shipped driver): `invoke` (`__init__.py:108-129`): [now] `request_error` → refused; resolve the
-      adapter; body `{system, messages, tools, options}`; stream through `infer_stream` if the adapter has it and the
-      request has a usable `stream`; the poster is ended in every case; `BackendError` or an unknown `stop` →
-      `refused(backend_error)`; else `ok`. **Commit** the result and the reply together.
-   4. [new] A passing failure (`Transient`): if `now − since ≥ min(retry_s, wait_s)` for its `Retry`, answer
-      `refused(rate_limited)` (429) or `refused(unavailable)` (`read`) / `uncertain` (other classes), remove the
-      `Retry`, **commit**. Otherwise add the `Retry` (`since = now`) if absent, set `next = now + min(max(now − since,
-      1000), 60000)` (the pause grows with the time already waited, at most a minute), leave the job where it is in
-      `work`, **commit**, and go on with the next call due (item 3). When no job in `work` is due, the activation ends
-      after its last commit with `RetryLater(min(next) − now)`.
-   5. Other classes: the `idempotent`/`deduplicated`/`nonrepeatable` paths of `tool.md` §II.5 step 4, with the ledger
+   3. Class `read` (every shipped driver): `invoke` once (`__init__.py:108-129`): [now] `request_error` → refused;
+      resolve the adapter; body `{system, messages, tools, options}`; stream through `infer_stream` if the adapter has
+      it and the request has a usable `stream`; the poster is ended in every case; `BackendError` or an unknown `stop`
+      → `refused(backend_error)`; else `ok`. **Commit** the result and the reply together.
+   4. [new] A passing failure (`Transient`): add `Retry {via, key, since: now, next: now + 1000}`, leave the job in
+      `work`, **commit**, go on with the next call. No second attempt and no bound decision here: both are `RETRY`'s.
+   5. Other classes: the `idempotent`/`deduplicated`/`nonrepeatable` paths of `tool.md` §II.5.1, with the ledger
       keeping only `{op}` (`shown`, `__init__.py:100-101`) and no result body (`retain_results = False`).
    `describe` [new]: local; reads `model`, `limits`, `options`, `retry_s`, `fallback`, `effect`; **commit** with the reply.
-8. **Next control state.** `serve`; [new] M8a moves it to `STOPPING`.
-9. **Rest or release.** Rest as `tool.md`. `Unresolvable` (no such driver, service, secret or allowed endpoint): the
-   activation ends with nothing committed; another Worker serves. [now] `Transient` ends the activation with nothing
-   committed and no bound; [new] `RetryLater` once every job left in `work` waits for its `next` (step 4.4).
+8. **Next control state.** `RECOVER`, `ADOPT`, `RETRY`, `ENDING`, or `SERVE`.
+9. **Rest or release.** Rest as `tool.md`; with a `Retry` whose `next` is later, `RetryLater(min(next) − now)`, whose
+   wake runs `SERVE`, which then enters `RETRY`. `Unresolvable` (no such driver, service, secret or allowed
+   endpoint): the activation ends with nothing committed; another Worker serves. [now] `Transient` ends the activation
+   with nothing committed and no bound.
 10. **Recovery, Worker lost:**
 
 | Lost | Next activation | Outside |
 |---|---|---|
 | during or after the inference, before its commit (`read`) | the call is read again and inferred again | paid again; the caller sees one answer |
-| after the `Retry` commit [new] | the same call, the same `since` and `next`: the bound is not restarted, and the calls behind it are served | — |
-| non-read class | as `tool.md` §II.5 item 10 | as there |
+| after the `Retry` commit [new] | the job waits for `RETRY`, with the same `since` and `next`: the bound is not restarted, and the calls behind it are served | — |
+| non-read class | as `tool.md` §II.5.1 item 10 | as there |
 
-## II.5a State function `stopping` (control state `STOPPING`) [new]
+### II.5.2 `RETRY` [new]
 
-1. **Meaning.** Finish what was read before `Stop`, then give every end back and end (A1 of 28 December).
-2. **Precondition.** `phase = STOPPING`, entered by M8a in an earlier activation.
-3. **Guards in priority order.** No end left: terminate → jobs in `work` with a `Retry`: answer `refused(ending)` →
-   nothing owed at activation start (`answers`, `work` and `INTENT` entries all empty before this function runs, so no
-   handler of this activation read anything needing an answer, and none deferred: H5 and H10 defer only while something
-   waits): give every end back → else owed answers → `INTENT` entries → calls in `work`.
-4. **State read and changed.** As `serve`; `work` grows only by M12; `retrying` only shrinks.
-5. **Channel operations.** `reply`; `close` of given-back channels; `transfer(e, via=e)` of every end it holds
-   (calling, resolver and `manage`); `ctx.terminate()`.
-6. **Backend operations.** Only for calls already read, as `serve` step 4 (no new attempt for a job with a `Retry`);
-   the ledger for settlement calls (non-read classes).
-7. **Execution order and commits.**
-   1. If no end is left: `ctx.terminate()`, the first and only commit of this activation. Ends.
-   2. Each job with a `Retry`: answer `refused(ending)`, remove the `Retry` and the job; for a non-read class the
-      call's reservation is closed as for a call refused before sending (`tool.md` §II.5). **Commit** with the replies.
-      Its last attempt was `NotSent`, `Rejected(rate_limited)`, or (class `read`) `Unknown(lost)` with no effect to
-      settle, so this refusal is not a guess about an effect.
-   3. If `answers`, `work` and `INTENT` entries were empty when this function began: give every end back; **commit**.
-      Ends. `UNCERTAIN` entries stay in the ledger, where the operator settles them (`tool.md` §3).
-   4. Otherwise steps 1–6 of `serve` for what is read (M12's repeats and settlement calls, M13's `refused(ending)`
-      answers, calls read before `Stop`), with their commits. Ends; the give-back waits for an activation that starts
-      with nothing owed.
-8. **Next control state.** `STOPPING`, until it terminates.
-9. **Rest or release.** Never at rest while it holds an end: after item 7.2 or 7.4 another activation follows; after
-   the give-back commit the next activation terminates. Callers that keep sending settlement calls keep the Model in
-   `STOPPING` as long as they send; each is answered.
-10. **Recovery.** Lost before a commit of 7.2 or 7.4: the next activation repeats it from what was committed (`serve`'s
-    item 10). Lost before the give-back commit: the messages are read again and 7.3 or 7.4 runs again. Lost after it:
-    the next activation finds no end and terminates.
+1. **Meaning.** Retry scheduling: each job whose `Retry.next` has come is attempted again, or given up at its bound.
+2. **Precondition.** `step = RETRY`, entered by `SERVE` (d); at least one `Retry` with `next ≤ now` (`now` read once).
+3. **Guards, per due `Retry`, oldest `since` first.** (a) `now − since ≥ min(retry_s, wait_s)` → give up; (b) `stopping`
+   → leave it (it is `ENDING`'s); (c) otherwise attempt.
+4. **State.** `retrying`, `work`, `record`.
+5. **Channels.** K's; the reply of each job answered or given up.
+6. **Backend.** `invoke` once per attempted job, as `SERVE` 7.3 (class `read`) or 7.5.
+7. **Commits.** Per job: give up → `refused(rate_limited)` (429) or `refused(unavailable)` (`read`) / `uncertain` (other
+   classes), `Retry` and job removed, **commit**; attempt → answer: result and reply, `Retry` and job removed,
+   **commit**; `Transient` again → `next = now + min(max(now − since, 1000), 60000)` (the pause grows with the time
+   already waited, at most a minute), **commit**. The last commit holds `ctx.enter(SERVE)`.
+8. **Next.** `SERVE`.
+9. **Rest.** Never: it acts on each due job, then enters `SERVE`.
+10. **Recovery.** Lost before a job's commit: its `Retry` is unchanged; it is attempted again (class `read`: paid
+    again, one answer). After: answered, or a later `next` committed.
+
+### II.5.3 `ENDING` [new]
+
+1. **Meaning.** Finish ending once `Stop` came through `manage` (A1 of 28 December): refuse the jobs that wait between
+   attempts, then give every end back.
+2. **Precondition.** `stopping` (M8a), entered by `SERVE` (d).
+3. **Guards in priority order.** (a) a job in `work` without a `Retry`, an `answer` owed or an `INTENT` entry (read by
+   M12 or M13 in this or an earlier activation) → enter `SERVE`, nothing else; (b) jobs with a `Retry` → answer each
+   `refused(ending)`; (c) none of the above → give every end back.
+4. **State.** `work`, `retrying`, `answers`.
+5. **Channels.** K's; the refusals; `transfer(e, via=e)` of every end it holds (calling, resolver and `manage`).
+6. **Backend.** None; for a non-read class the reservation of a refused job is closed as for a call refused before
+   sending (`tool.md` §II.5.1). Its last attempt was `NotSent`, `Rejected(rate_limited)`, or (class `read`)
+   `Unknown(lost)` with no effect to settle, so this refusal is not a guess about an effect.
+7. **Commits.** (b): one, the refusals with the `Retry`s and jobs removed. (c): one, the give-back with
+   `ctx.enter(ENDED)`. `UNCERTAIN` entries stay in the ledger, where the operator settles them (`tool.md` §3).
+8. **Next.** `SERVE` (a), `ENDING` after (b), `ENDED` after (c).
+9. **Rest.** Never while it holds an end. Callers that keep sending settlement calls keep the Model between `SERVE` and
+   `ENDING` as long as they send; each is answered.
+10. **Recovery.** Lost before (b)'s commit: the same jobs are refused again, once. Lost before (c)'s commit: the
+    messages are read again and (a) or (c) holds again. After: `ENDED`.
+
+### II.5.4 `ENDED` [new]
+
+Terminate in the first commit of an activation with no end in view; else Rest. Recovery: checked again.
 
 ## II.6 Backend interface
 
@@ -444,16 +463,17 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 
 ## II.8 Traces
 
-1. **Normal:** `call(0, infer)` → `serve`: invoke → `ok {text, calls: [], stop: end}` → commit `DONE`, `reply`.
-2. **Refused:** `call(1, infer {messages: []})` → [new] M2 records `refused(bad_request)`; `serve` sends it; nothing
+1. **Normal:** `call(0, infer)` → `SERVE`: invoke → `ok {text, calls: [], stop: end}` → commit `DONE`, `reply`.
+2. **Refused:** `call(1, infer {messages: []})` → [new] M2 records `refused(bad_request)`; K1 sends it; nothing
    sent to the backend.
-3. **Passing failure:** `call(2, infer)` → 503 → [now] `Transient`, nothing committed, later `ok`. [new] `Retry {since}`
-   committed, `RetryLater`; past `retry_s`: `refused(unavailable)`.
+3. **Passing failure:** `call(2, infer)` → 503 → [now] `Transient`, nothing committed, later `ok`. [new] `SERVE`: `Retry {since}`
+   committed, `RetryLater`; at `next`, `RETRY` attempts again; past `retry_s`, `RETRY` answers `refused(unavailable)`.
 4. **Stopped:** the caller stops waiting on its own side (or sends `withdraw`, read by M9 and ignored); the Model still
    answers; the caller ignores the answer and releases the key. [new] **Ended:** the creator sends `Stop` through
-   `manage`: M8a enters `STOPPING`. `stopping` answers a job waiting for its `Retry.next` `refused(ending)` (commit),
-   answers a call read before `Stop`, answers a new `infer` `refused(ending)` (M13) and a repeat from its record (M12);
-   in an activation that starts with nothing owed it gives every end back (commit); the next activation terminates. A
+   `manage`: M8a sets `stopping`. `SERVE` answers a call read before `Stop`, K1 a new `infer` `refused(ending)` (M13),
+   `SERVE` a repeat from its record (M12); then `SERVE` enters `ENDING`, which answers a job waiting for its
+   `Retry.next` `refused(ending)` (commit) and, with nothing owed, gives every end back (commit, `ENDED`); the next
+   activation terminates. A
    `Stop` through a duplicate of `manage` is read and changes nothing (M8).
 5. **Recovered:** Worker lost after the inference and before the commit → next Worker reads `call(3)` again → infers
    again → `ok` (possibly a different text). The caller sees one answer.
@@ -491,7 +511,8 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 | 13 | no way to wait less than the retry bound for one request | optional `wait_s` ≤ `retry_s`, in the call's identity (F4) |
 | 14 | the request schema is checked in `invoke`, after the intent and the ledger reservation for a non-read class | checked by the handler (M2): nothing recorded |
 | 15 | `Stop` and `withdraw` deferred for ever (`keyed.py:187-191`) | `withdraw` read and ignored (M9); `Stop` accepted through `manage` only (M8a, `stopping`), elsewhere read and ignored (M8) |
-| 16 | no management end, never ends | `manage`; `OPEN`, `STOPPING`; `refused(ending)`, `not_permitted` through `manage` |
+| 16 | no management end, never ends | `manage`; `stopping`, states `ENDING`, `ENDED`; `refused(ending)`, `not_permitted` through `manage` |
+| 17 | retries are made inside the serving of the call (`targets.py:32-35`) | retry scheduling in its own state `RETRY`; `SERVE` attempts a call once (README §8a, 26 December) |
 
 **Gaps found in the code.**
 - **A `Stop` or `withdraw` that reaches a Model is never read** (`keyed.py:187-191`): the channel it came on can never be
@@ -517,15 +538,17 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 **Implementation tests:**
 - one per row M1–M13: each schema refusal recorded by the handler with nothing sent and no ledger row (M2); `Stop`
   through a calling end or a duplicate of `manage`, and `withdraw`, read with no effect, after which a given-back
-  channel closes (M8, M9); `Stop` through `manage` enters `STOPPING` (M8a); `infer` through `manage` is
+  channel closes (M8, M9); `Stop` through `manage` sets `stopping` and `SERVE` enters `ENDING` (M8a); `infer` through `manage` is
   `not_permitted` (M11); after `Stop` a repeat answered from the record and a settlement call served (M12), a new call
   `refused(ending)` and nothing left unread at the give-back (M13); an uncorrelated reply dropped with no reply (M7);
-- `stopping`: a job waiting for its `next` answered `ending` with no backend attempt; calls read before `Stop` answered;
-  every end given back in an activation that began with nothing owed; termination in the next; the Worker lost before
-  and after each commit;
-- `serve`: the class grows before the first serving and never after (a Worker whose driver promises `nonrepeatable`
-  makes a `read` executor `nonrepeatable` for good); the retry bound from a committed `since`, kept across a lost
-  Worker; `wait_s` shorter than `retry_s`; a call waiting for its `next` while a later call is served and answered;
+- `ENDING`: a job waiting for its `next` answered `ending` with no backend attempt; a call read in the same activation
+  sends it back to `SERVE` first; every end given back only with nothing owed; `ENDED` terminates in the next
+  activation; the Worker lost before and after each commit;
+- `SERVE`: the class grows before the first serving and never after (a Worker whose driver promises `nonrepeatable`
+  makes a `read` executor `nonrepeatable` for good); a passing failure is attempted once and recorded, never retried in
+  `SERVE`; a call waiting for its `next` while a later call is served and answered;
+- `RETRY`: entered only with a due `Retry`; the bound from a committed `since`, kept across a lost Worker; `wait_s`
+  shorter than `retry_s`; the pause grows and is at most a minute; the Worker lost before and after each job's commit;
 - backend faults (a fake driver for each row of §II.6): before sending, rejected with each kind, lost after sending,
   unreadable after 200 (`bad_response` at once for `read`, never retried), under `read` and `idempotent`;
 - Worker lost after each commit, for `read` and for a non-read service: one answer per key; never two outside calls for

@@ -326,20 +326,20 @@ rows and steps below, which are this executor's own.
 | Field | Type | Initial | Fact | Changed by | Created / removed | Invariant | Max size |
 |---|---|---|---|---|---|---|---|
 | `format` | int | 3 ([new] 4) | state format | — | fixed | — | — |
-| `phase` | `OPEN \| ENDED` | `OPEN` | control state | `serve` | — | `ENDED` ⇒ `stopping` | — |
-| `stopping` | bool | false | the management right asked to end | `on_stop`; [new] `serve` (parent or admin end back) | set once | never back | — |
+| `phase` | [now] `OPEN \| ENDED`; [new] `SERVE \| DETACH \| PASS_ON \| ANSWER \| ENDING \| ENDED` | `OPEN` [now] / `SERVE` [new] | control state (II.5) | `ctx.enter` in state functions | — | `ENDING`, `ENDED` ⇒ `stopping` | — |
+| `stopping` | bool | false | the management right asked to end | `on_stop`; [new] K (parent or admin end back) | set once | never back | — |
 | `grants` | map text → Endpoint | creation | ends the templates may name | — | fixed | each owned | creation |
 | `policies` | map type → `{init, overrides, all?}` | creation | what can be made, with which fields | — | fixed | checked when used (`bad_policy`) | creation |
 | `parent` | Endpoint \| None | creation | the end `Stop` is accepted from | — | fixed | — | 1 |
 | `admin` | Endpoint \| None | creation | the only end policy operations are accepted from | — | fixed | — | 1 |
 | `withdrawn` | list text, sorted | creation | types refused | `change_policy` | — | equals the initial set folded with every applied change | state bound |
 | `policy_version` | int ≥ 0 | creation | the version of `withdrawn` | `change_policy` | — | grows by 1 per applied change | — |
-| `changes` | list `Change` | [] | [now] every change applied here; [new] the changes some Provider below still lacks | `change_policy`; [new] `serve` trims | applied / [new] removed once every Provider below not detaching has it | versions consecutive, ending at `policy_version`; [new] exactly the versions above the lowest `version` among the Providers in `below` not detaching (none when there is none) | [now] unbounded; [new] ≤ 32 (`lagging_below`, §4.3) |
-| `below` | [now] map Endpoint → int; [new] map Endpoint → `Below` | {} | each Provider made here and still held: [now] the version it acknowledged; [new] its record | `provide`, `answered`, `serve`, `closed`, [new] `retry`/`detach` handlers | made / its end comes back (detached or not) and no call to it is out | each `version ≤ policy_version`; ids unique | state bound |
+| `changes` | list `Change` | [] | [now] every change applied here; [new] the changes some Provider below still lacks | `change_policy`; [new] `ANSWER` trims | applied / [new] removed once every Provider below not detaching has it | versions consecutive, ending at `policy_version`; [new] exactly the versions above the lowest `version` among the Providers in `below` not detaching (none when there is none) | [now] unbounded; [new] ≤ 32 (`lagging_below`, §4.3) |
+| `below` | [now] map Endpoint → int; [new] map Endpoint → `Below` | {} | each Provider made here and still held: [now] the version it acknowledged; [new] its record | `provide`, `answered`, `PASS_ON`, `DETACH`, K (forget), `closed`, [new] `retry`/`detach` handlers | made / its end comes back (detached or not) and no call to it is out | each `version ≤ policy_version`; ids unique | state bound |
 | `next_id` [new] | int | 0 | the next id for a Provider below | `provide` | — | only grows; an id is never reused | — |
-| `provs` | list `Job` | [] | `prov` allowed when read, not yet served | `asked`, `serve` | handler / served | — | < 32 |
-| `passing` | list `Passing` | [] | changes ([new] and `retry`s) taken, not yet answered | `change_policy`, [new] `retry` handler, `serve` | handler / answered once the tree below has answered (D3) | each `version ≤ policy_version` | [new] 32, its own bound, not counted in the shared cap of waiting requests; [now] < 32 within it |
-| `record` | list `Answer` | [] | served `prov`s by `(via, key)` | `serve`, `on_release`, `closed` | served / released or end back | ≤ 1 per `(via, key)` | state bound |
+| `provs` | list `Job` | [] | `prov` allowed when read, not yet served | `asked`, `SERVE` | handler / served | — | < 32 |
+| `passing` | list `Passing` | [] | changes ([new] and `retry`s) taken, not yet answered | `change_policy`, [new] `retry` handler, `ANSWER` | handler / answered once the tree below has answered (D3) | each `version ≤ policy_version` | [new] 32, its own bound, not counted in the shared cap of waiting requests; [now] < 32 within it |
+| `record` | list `Answer` | [] | served `prov`s by `(via, key)` | `SERVE`, `on_release`, `closed` | served / released or end back | ≤ 1 per `(via, key)` | state bound |
 | `made` | int | 0 | children made (inspection and tests) | `provide` | — | grows | — |
 | `next_key`, `calls`, `links`, `answers`, `strays` | as `keyed.py:53-60` | | our calls to Providers below; answers decided in handlers; consumed strays | | | `calls` ⊆ one per Provider below | < 32 |
 
@@ -356,105 +356,147 @@ state and so outside its bound (§9).
 
 ## II.4 Handlers
 
-Shared rows come from `keyed.on_call`/`on_reply`/`on_other` (`keyed.py:146-191`). All handlers run in both control
-states.
+Shared rows come from `keyed.on_call`/`on_reply`/`on_other` (`keyed.py:146-191`). All handlers run in every control
+state.
 
 | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
 |---|---|---|---|---|---|---|---|---|
 | README §1 | `call` not of call shape | any | — | any | `P.is_call` false | `strays += 1` | consume | — |
-| README §1 | own `call` returned | ours | — | any | matches a call of ours | settled `refused(returned)` (no effect: `answered` reads only `ok`) | consume | `serve` sends the change again if still behind |
-| README §1 | `call` too large / unknown op | any | — | any | size; `op ∉ OPS` | `answers += too_large / unknown_op` | consume | `serve` sends |
+| README §1 | own `call` returned | ours | — | any | matches a call of ours | settled `refused(returned)` (no effect: `answered` reads only `ok`) | consume | `PASS_ON` sends the change again if still behind |
+| README §1 | `call` too large / unknown op | any | — | any | size; `op ∉ OPS` | `answers += too_large / unknown_op` | consume | K sends |
 | README §1 | `call`, no room / same key waiting / earlier key unread | any | — | any | `full` ([new] not counting `passing`), waiting, `out_of_turn` | none | **defer** until room (an answer sent, a key released); until the first is answered; until the earlier key is read | — |
 | §9 [new] | `call withdraw / allow / retry` while `passing` holds 32 | `admin` | admin | any | — | none | **defer** until a `Passing` is answered. With D3 a `Passing` is answered once every Provider below has answered (applied, partly applied or refused) or is detaching, so only a Provider below that never answers keeps it; `detach` of that Provider makes the condition true | — |
-| §4.1 | `call prov`, key recorded | any | use | any | `(via, key)` in `record` | `answers +=` the recorded answer, or `conflict` | consume | `serve` sends |
-| §4.1 | `call prov`, refused | any | use | any | `refusal` (type, policy, `def`) not None | `answers += refused(reason)` | consume | `serve` sends |
-| §4.1 | `call prov`, allowed | any | use | any | `refusal` None | `provs += job` | consume | `serve` makes the child |
-| §4.2 [new] | `call describe` | any | use | any | `limit`, `cursor` well formed and current | `answers +=` the page, or `bad_request` / `cursor_stale` | consume | `serve` sends |
-| §3 | `call withdraw / allow / policy` | not `admin` | — | any | `via ≠ admin` | `answers += not_permitted` [now `not_admin`] | consume | `serve` sends |
-| §4.4 | `call policy` | `admin` | admin | any | [new] `limit`, `cursor` well formed and current | `answers += ok {version, withdrawn, subs}` ([new] one page of `below` by `id`, with `complete`; or `bad_request` / `cursor_stale`) | consume | `serve` sends |
-| §4.3 | `call withdraw / allow`, malformed or beyond the next version | `admin` | admin | any | types a text list, `version` int ≥ 1; `version ≤ policy_version + 1` | `answers += bad_request / version_gap` | consume | `serve` sends |
-| §4.3 [new] | `call withdraw / allow`, the next version, too far ahead | `admin` | admin | any | `version = policy_version + 1`; some `b` in `below`, not detaching, with `version − b.version > 32` | `answers += refused(lagging_below {ids})`; nothing applied | consume | `serve` sends |
-| §4.3 | `call withdraw / allow`, the next version | `admin` | admin | any | `version = policy_version + 1`; [new] not too far ahead | `withdrawn`, `policy_version` set; `changes += Change`; `passing += Passing`; [new] every `below[e].refused` cleared (the next change resends what each lacks) | consume | `serve` passes it down, answers when the tree has answered |
-| §4.3 | `call withdraw / allow`, old or equal version | `admin` | admin | any | `version ≤ policy_version` | `passing += Passing(job, version)` | consume | `serve` answers from the tree's current state |
-| §4.3a [new] | `call retry {version}` | `admin` | admin | any | `1 ≤ version ≤ policy_version`, else `bad_request` | for each `b` in `below`, not detaching: `b.refused` with `refused.version ≤ version` → cleared; `b.partial` with `partial.version ≤ version` → `retry_due = true`; `passing += Passing(job, version)` | consume | `serve` sends what is due, answers when the tree has answered |
-| §4.3b [new] | `call detach {id}` | `admin` | admin | any | a `b` in `below` with that `id` and `detaching = None`, else `bad_request` / `no_such_provider` | `b.detaching = "due"`, `b.detach_job = job` | consume | `serve` sends `Stop` and answers in one commit |
-| §4.3 | `reply ok {version, complete?, not_applied?, more?}` from below | `below` | — | any | matches our call | `below[to].version = max(…, min(version, policy_version))`; [new] `refused = None`; `complete` false → `partial = {version, not_applied (cut to 64, paths to 16), more}`; true or absent ([now] Providers) → `partial = None` | consume | `serve` passes on, answers |
-| §4.3 | `reply` refusal or other from below | `below` | — | any | matches our call | [now] none, so the same change is sent again at once (gap); [new] `below[to].refused = {version of the call, reason}` | consume | [new] `serve` sends it nothing until `retry` or the next applied change |
+| §4.1 | `call prov`, key recorded | any | use | any | `(via, key)` in `record` | `answers +=` the recorded answer, or `conflict` | consume | K sends |
+| §4.1 | `call prov`, refused | any | use | any | `refusal` (type, policy, `def`) not None | `answers += refused(reason)` | consume | K sends |
+| §4.1 | `call prov`, allowed | any | use | any | `refusal` None | `provs += job` | consume | `SERVE` makes the child |
+| §4.2 [new] | `call describe` | any | use | any | `limit`, `cursor` well formed and current | `answers +=` the page, or `bad_request` / `cursor_stale` | consume | K sends |
+| §3 | `call withdraw / allow / policy` | not `admin` | — | any | `via ≠ admin` | `answers += not_permitted` [now `not_admin`] | consume | K sends |
+| §4.4 | `call policy` | `admin` | admin | any | [new] `limit`, `cursor` well formed and current | `answers += ok {version, withdrawn, subs}` ([new] one page of `below` by `id`, with `complete`; or `bad_request` / `cursor_stale`) | consume | K sends |
+| §4.3 | `call withdraw / allow`, malformed or beyond the next version | `admin` | admin | any | types a text list, `version` int ≥ 1; `version ≤ policy_version + 1` | `answers += bad_request / version_gap` | consume | K sends |
+| §4.3 [new] | `call withdraw / allow`, the next version, too far ahead | `admin` | admin | any | `version = policy_version + 1`; some `b` in `below`, not detaching, with `version − b.version > 32` | `answers += refused(lagging_below {ids})`; nothing applied | consume | K sends |
+| §4.3 | `call withdraw / allow`, the next version | `admin` | admin | any | `version = policy_version + 1`; [new] not too far ahead | `withdrawn`, `policy_version` set; `changes += Change`; `passing += Passing`; [new] every `below[e].refused` cleared (the next change resends what each lacks) | consume | `PASS_ON` passes it down; `ANSWER` answers when the tree has answered |
+| §4.3 | `call withdraw / allow`, old or equal version | `admin` | admin | any | `version ≤ policy_version` | `passing += Passing(job, version)` | consume | `ANSWER` answers from the tree's current state |
+| §4.3a [new] | `call retry {version}` | `admin` | admin | any | `1 ≤ version ≤ policy_version`, else `bad_request` | for each `b` in `below`, not detaching: `b.refused` with `refused.version ≤ version` → cleared; `b.partial` with `partial.version ≤ version` → `retry_due = true`; `passing += Passing(job, version)` | consume | `PASS_ON` sends what is due; `ANSWER` answers when the tree has answered |
+| §4.3b [new] | `call detach {id}` | `admin` | admin | any | a `b` in `below` with that `id` and `detaching = None`, else `bad_request` / `no_such_provider` | `b.detaching = "due"`, `b.detach_job = job` | consume | `DETACH` sends `Stop` and answers in one commit |
+| §4.3 | `reply ok {version, complete?, not_applied?, more?}` from below | `below` | — | any | matches our call | `below[to].version = max(…, min(version, policy_version))`; [new] `refused = None`; `complete` false → `partial = {version, not_applied (cut to 64, paths to 16), more}`; true or absent ([now] Providers) → `partial = None` | consume | `PASS_ON`, `ANSWER` |
+| §4.3 | `reply` refusal or other from below | `below` | — | any | matches our call | [now] none, so the same change is sent again at once (gap); [new] `below[to].refused = {version of the call, reason}` | consume | [new] `PASS_ON` sends it nothing until `retry` or the next applied change |
 | README §1 | `reply` matching nothing | any | — | any | no matching call | `strays += 1` | consume | — |
 | §4.5 | `release {below}` | any | any | any | — | `record` of that end below `below` removed | consume | — |
-| §4.5 | `Stop` | `parent`, [new] `admin` | management | any | `via ∈ {parent, admin}` | `stopping = true` | consume | `serve` ends when nothing passes |
-| §4.5 [new] | (view) the dual of `parent` or `admin` back | — | management | any | — | — (`serve` step (c) sets `stopping`) | — | `serve` |
+| §4.5 | `Stop` | `parent`, [new] `admin` | management | any | `via ∈ {parent, admin}` | `stopping = true` | consume | `ENDING` when nothing passes |
+| §4.5 [new] | (view) the dual of `parent` or `admin` back | — | management | any | — | — (K sets `stopping`) | — | `ENDING` |
 | §3 | `Stop` | any other | — | any | — | [new] `strays += 1` | [now] **defer for ever** (`provider.py:185-186`, gap); [new] consume | — |
 | — | other well-formed standard message | any | — | any | `well_formed` | [new] `strays += 1` | [now] **defer for ever** (`keyed.py:187-191`, gap); [new] consume | — |
 | — | uninterpretable bytes | any | — | any | not well formed | `strays += 1` | consume | — |
 
 Policy changes are decided in the handler [now, `provider.py:158-169`]: a change is state only, and its answer waits in
 `passing` until the tree has answered. No handler sends, spawns, transfers or commits: `retry` and `detach` only mark
-`Below` records, and `serve` sends.
+`Below` records; `DETACH` and `PASS_ON` send.
 
 ## II.5 State functions
 
-### `serve` (OPEN) [now, `provider.py:190-206`]
+[now] one state function `serve` (`provider.py:190-206`) makes children, passes policy changes down, detaches, answers
+changes, trims and ends, in one activation. [new, README §8a] Control field `phase`, one responsibility per state.
+Serving `prov` stays one state: it is the Provider's service.
 
-1. **Meaning:** make each allowed child, pass policy changes down, answer what the tree has acknowledged; end once
-   stopping and nothing passes.
-2. **Precondition:** `phase = OPEN`.
-3. **Guards, in order:** (a) answers decided in handlers; (b) `provs` in order, each only if the caller's end is still
-   held; (c) [new] the dual of `parent` or `admin` in view → `stopping`; (d) `pass_on`; (e) keys to release, returned
-   channels; (f) the end condition `stopping ∧ passing empty ∧ quiet`.
-4. **State read / changed:** `answers`, `provs`, `record`, `below`, `made`, `calls`, `links`, `passing`, [new]
-   `changes` (trim), [new] `below` records and `next_id`, `stopping`, `phase`.
-5. **Channel operations, in order:**
-   1. `send_answers`.
-   2. Per job of `provs` (popped first): `provide` (below) — judged again by `refusal`; every template token known and
-      every named grant held (`not_granted`); the filled initial state checked with probes (`bad_init`); duplicate each
-      named grant; spawn the child; duplicate the spawn end as `g`; for a `std.provider` child duplicate again as its
-      admin channel and enter it in `below` at `policy_version` ([new] with `id = next_id`, `next_id += 1`); transfer
-      the grants to the child and `g` to the caller. [new, D2] The type is judged by committed `policies` and
-      `withdrawn` (`refusal`); its descriptor is then read from the Worker's package set, and a Worker that has none
-      raises `NotHere` here, before this job's commit: nothing of the activation after the last commit is kept, and a
-      Worker with the descriptor serves the job.
-      The answer is recorded and sent. A job whose caller end is gone is dropped (nobody can read an answer).
-   3. `pass_on` (`provider.py:254-265`), [new] in this order:
-      1. forget each Provider below whose end is gone and that has no call out (a detached one is then cut off);
-      2. to each `b` with `detaching = "due"`: send `Stop` on its end, `detaching = "sent"`, and reply `ok {detached:
-         id}` to `detach_job`;
-      3. to each `b` not detaching, still there, with no call out: `retry_due` → send `retry {version}` (the
-         `Passing`'s), `retry_due = false`; else behind (`version < policy_version`) and `refused = None` → send the next
-         change it lacks [now: also when it refused];
-      4. answer each `Passing` (version `v`) once every `b` is **settled**: detaching, or with no call out and nothing
-         due (caught up, refused, or partial with no retry due). `complete` = no `b` is detaching or refused, and
-         every `b` has `version ≥ v` and `partial = None` (only a `b` already forgotten in step 1, cut off, no longer
-         counts; a detaching `b` keeps it `false` until its end has come back); `not_applied` = each detaching `b` (`"detaching"`), each refused `b` (its reason), and
-         each entry of each `partial` with `b.id` prefixed to its path, cut at 64 (`more`). [now] a `Passing` is
-         answered only when every Provider below has its version;
-      5. remove from `changes` every version ≤ the lowest `version` among the Providers in `below` not detaching (all
-      when there is none): a detaching Provider is sent no further change, so it never holds a change back.
-   4. `release_keys`; `close_returned`; if the end condition holds, `give_back` every end.
+| State | Responsibility | Waits for | Sends | Next |
+|---|---|---|---|---|
+| `SERVE` | make each allowed child (`provs`), one per commit | `prov` (handler) | spawn, transfers, `ok {ep: g}` | `DETACH`, `PASS_ON`, `ANSWER`, `ENDING` by guard (d); else stays |
+| `DETACH` | detach: `Stop` to each Provider below marked `due`, with its `detach` answer | `detach` (handler) | `Stop`; `ok {detached}` | `SERVE` |
+| `PASS_ON` | policy pass-on: send each Provider below the change or `retry` it lacks, all together | an applied change, `retry`, an answer from below | `withdraw`/`allow`/`retry` calls | `SERVE` |
+| `ANSWER` | answer each `Passing` the tree has settled; trim `changes` | answers from below, `detach` | the `Passing`s' replies | `SERVE` |
+| `ENDING` | give every end back | `stopping ∧ passing empty ∧ quiet` | every end | `ENDED` |
+| `ENDED` | terminate | no end in view | — | — |
+
+**Bookkeeping K**, at the top of every state function, starting no request: `send_answers` (a commit first when large,
+`keyed.py:248-261`); `release_keys`; `close_returned`; [new] the dual of `parent` or `admin` in view → `stopping`
+(an observation, like a handler's); [new] a Provider below whose end is gone and that has no call out is forgotten
+(a detached one is then cut off).
+
+### `SERVE` [now, `provider.py:190-206`]
+
+1. **Meaning:** make each allowed child.
+2. **Precondition:** none beyond committed state.
+3. **Guards, in order:** (a) K; (b) `provs` in order, each only if the caller's end is still held; (c) — ; (d) with
+   `provs` empty, the first that holds: a `b` with `detaching = "due"` → `DETACH`; a `b` not detaching, still there,
+   with no call out, and `retry_due`, or behind (`version < policy_version`) with `refused = None` → `PASS_ON`; a
+   `Passing` whose every `b` is settled (below), or a version in `changes` no `b` lacks → `ANSWER`; `stopping ∧
+   passing empty ∧ quiet` → `ENDING`.
+4. **State read / changed:** `answers`, `provs`, `record`, `below`, `made`, `next_id`.
+5. **Channel operations, in order:** K's; per job of `provs` (popped first): `provide` — judged again by `refusal`;
+   every template token known and every named grant held (`not_granted`); the filled initial state checked with
+   probes (`bad_init`); duplicate each named grant; spawn the child; duplicate the spawn end as `g`; for a
+   `std.provider` child duplicate again as its admin channel and enter it in `below` at `policy_version` ([new] with
+   `id = next_id`, `next_id += 1`); transfer the grants to the child and `g` to the caller. [new, D2] The type is
+   judged by committed `policies` and `withdrawn` (`refusal`); its descriptor is then read from the Worker's package
+   set, and a Worker that has none raises `NotHere` here, before this job's commit: nothing of the activation after
+   the last commit is kept, and a Worker with the descriptor serves the job. The answer is recorded and sent. A job
+   whose caller end is gone is dropped (nobody can read an answer).
 6. **Backend operations:** none. `info_of` and `initial_payload` read the local package set (II.6).
-7. **Commits:** `send_answers` may commit first when its answers are large (`keyed.py:248-261`). Then **one commit per
-   job of `provs`** (`provider.py:194-200`): the first also holds every handler's read; each holds one child, its
-   transfers, its record and its reply. Then the activation's final commit (implicit) holds steps 5.3–5.4; with no
-   `provs`, it holds the handlers' reads as well.
-8. **Next control state:** `ENDED` if the end condition held in step 5.4; else `OPEN`.
+7. **Commits:** **one commit per job of `provs`** (`provider.py:194-200`): the first also holds every handler's read;
+   each holds one child, its transfers, its record and its reply. The final commit holds the `ctx.enter` of (d).
+8. **Next control state:** `DETACH`, `PASS_ON`, `ANSWER`, `ENDING`, or `SERVE`.
 9. **Rest / release:** nothing read and nothing to do → Rest (sdk.md §4.3; no external input, so the empty commit is
    made). A Provider waiting for an answer from below rests until it comes; there is no timer (a silent Provider below
    is the admin's to `detach`, never presumed by time).
 10. **Recovery:** lost before the first commit: nothing committed; the requests are unread and judged again. Lost after
-    the commit of child *k*: children 1..*k*, their transfers, records and replies are committed together; the rest wait
-    in the committed `provs` and are served, judged again, by the next Worker. Lost before the final commit: no change was
-    sent down and no `passing` answer sent; the next activation sends them (a key not committed is reused, so no
-    duplicate key). [new] `retry_due`, `detaching = "due"` and `detach_job` are committed by their handlers, and are
-    cleared only in the commit that sends the `retry`, the `Stop` and the `detach` answer, so each is sent once. No
-    point exists at which a child exists without its record and reply. `NotHere` [new] before a job's commit is the
-    same as a loss before it.
+    the commit of child *k*: children 1..*k*, their transfers, records and replies are committed together; the rest
+    wait in the committed `provs` and are served, judged again, by the next Worker. No point exists at which a child
+    exists without its record and reply. `NotHere` [new] before a job's commit is the same as a loss before it.
 
-### `ended` (ENDED) [now, `provider.py:208-211`]
+### `DETACH` [new, D3]
 
-1. **Meaning:** terminate once no end is held. 2. **Precondition:** `give_back` done. 3. **Guard:** `ctx.view.endpoints`
-empty. 4. **State:** none. 5. **Channel operations:** `terminate`. 6. **Backend:** none. 7. **Commits:** the terminating
-commit, first of its activation. 8. **Next:** none. 9. **Rest** while an end is still in view. 10. **Recovery:** checks
-again in the next activation.
+(1) Detach the Providers below the admin asked to detach. (2) A `b` with `detaching = "due"`. (3) K; then each such `b`.
+(4) `below` (`detaching = "sent"`, `detach_job` answered). (5) `Stop` on `b`'s end; `ok {detached: id}` to
+`detach_job`. (6) None. (7) One commit holding every `Stop`, its answer and `detaching = "sent"`, with
+`ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests. (10) `detaching = "due"` and `detach_job` are committed by the
+handler and cleared only in the commit that sends the `Stop` and the answer, so each is sent once.
+
+### `PASS_ON` [now, `provider.py:254-265`]
+
+1. **Meaning:** pass policy changes down: each Provider below gets what it lacks, all of them in parallel.
+2. **Precondition:** some `b` as `SERVE` (d) names for `PASS_ON`.
+3. **Guards:** K; then each `b` not detaching, still there, with no call out: `retry_due` → `retry {version}` (its
+   `Passing`'s), `retry_due = false`; else behind and `refused = None` → the next change it lacks [now: also when it
+   refused]. A detaching `b` is sent nothing, so it never holds a change back.
+4. **State:** `below`, keyed `calls`, `links`, `next_key`.
+5. **Channels:** one keyed call per such `b`, sent together (independent requests: their progress is each `b`'s
+   record and its pending call).
+6. **Backend:** none.
+7. **Commits:** one, holding every call with its pending record and `retry_due` cleared, with `ctx.enter(SERVE)`.
+8. **Next:** `SERVE`.
+9. **Rest:** never.
+10. **Recovery:** lost before the commit: no change was sent (a key not committed is reused, so no duplicate key);
+    sent again. After: each call out once; its answer is taken by a handler.
+
+### `ANSWER` [new, D3]
+
+1. **Meaning:** answer what the tree has acknowledged, and keep `changes` to what some Provider below still lacks.
+2. **Precondition:** as `SERVE` (d) names for `ANSWER`.
+3. **Guards:** K; each `Passing` (version `v`) whose every `b` is **settled**: detaching, or with no call out and
+   nothing due (caught up, refused, or partial with no retry due); then the trim.
+4. **State:** `passing`, `changes`.
+5. **Channels:** each such `Passing`'s reply: `complete` = no `b` is detaching or refused, and every `b` has `version ≥
+   v` and `partial = None` (only a `b` already forgotten by K, cut off, no longer counts; a detaching `b` keeps it
+   `false` until its end has come back); `not_applied` = each detaching `b` (`"detaching"`), each refused `b` (its
+   reason), and each entry of each `partial` with `b.id` prefixed to its path, cut at 64 (`more`). [now] a `Passing`
+   is answered only when every Provider below has its version.
+6. **Backend:** none.
+7. **Commits:** one: the replies, the answered `Passing`s removed, and every version ≤ the lowest `version` among the
+   Providers in `below` not detaching removed from `changes` (all when there is none), with `ctx.enter(SERVE)`.
+8. **Next:** `SERVE`.
+9. **Rest:** never.
+10. **Recovery:** lost before the commit: no answer sent; answered again from the same state.
+
+### `ENDING` and `ENDED` [now, `provider.py:206-211`]
+
+**`ENDING`.** (1) Give every end back. (2) `stopping ∧ passing empty ∧ quiet`. (3) K; `provs`, `answers` or a call out
+→ `SERVE`; else act. (4) `phase`. (5) `give_back` every end. (6) None. (7) One commit with `ctx.enter(ENDED)`.
+(8) `ENDED`. (9) Never rests. (10) Lost before the commit: `ENDING` again.
+
+**`ENDED`.** 1. **Meaning:** terminate once no end is held. 2. **Precondition:** `give_back` done. 3. **Guard:**
+`ctx.view.endpoints` empty. 4. **State:** none. 5. **Channel operations:** `terminate`. 6. **Backend:** none.
+7. **Commits:** the terminating commit, first of its activation. 8. **Next:** none. 9. **Rest** while an end is still in
+view. 10. **Recovery:** checks again in the next activation.
 
 ## II.6 Backend interface
 
@@ -494,40 +536,40 @@ admits. **Unbounded:** the spawn ends of long-lived children (gap).
 ```
 prov, normal
   1 Caller    asks prov {type: std.sandbox, def: {}}
-  2 Provider  handler: allowed -> provs.  serve: duplicates grants; spawns child; g = duplicate of the spawn end;
+  2 Provider  handler: allowed -> provs.  SERVE: duplicates grants; spawns child; g = duplicate of the spawn end;
               transfers; records; replies ok {ep: g}; commit
   3 Caller    holds g; asks bind on g (the child's contract)
 
 prov withdrawn between reading and serving
   1 Caller    asks prov {type: t}          handler: allowed -> provs
   2 Admin     asks withdraw {[t], v+1}     (taken in the same activation) handler: applied; passing
-  3 Provider  serve: refusal again -> refused(withdrawn), recorded; nothing spawned; commit
+  3 Provider  SERVE: refusal again -> refused(withdrawn), recorded; nothing spawned; commit
 
 withdrawal through a tree
   1 Admin     asks withdraw {[t], 4}       P0 handler: applied; passing
-  2 P0        serve: calls P1 withdraw {[t], 4}; final commit
+  2 P0        PASS_ON: calls P1 withdraw {[t], 4}; commit
   3 P1        applies; no Provider below: answers ok {version: 4}
-  4 P0        handler: below[P1] = 4.  serve: replies admin ok {version: 4, withdrawn: [t]}; trims changes to []
+  4 P0        handler: below[P1] = 4.  ANSWER: replies admin ok {version: 4, withdrawn: [t]}; trims changes to []
 
 a Provider below refuses (partly failed) [new, D3]
   1 Admin     asks withdraw {[t], 5}        P0 handler: applied (version 5); passing
-  2 P0        passes 5 to P1 (id 0) and P2 (id 1)
+  2 P0        PASS_ON: passes 5 to P1 (id 0) and P2 (id 1)
   3 P1        answers refused(bad_request)  P0 handler: below[P1].refused = {5, bad_request}
   4 P2        applies; its child P3 (id 0) refuses; answers ok {version: 5, complete: false,
               not_applied: [{path: [0], version: 4, reason: bad_request}]}   P0 handler: below[P2].partial = {...}
-  5 P0        serve: every Provider below settled: replies admin ok {version: 5, withdrawn, complete: false,
+  5 P0        ANSWER: every Provider below settled: replies admin ok {version: 5, withdrawn, complete: false,
               not_applied: [{path: [0], version: 4, reason: bad_request}, {path: [1, 0], version: 4, reason: bad_request}]}
-  6 Admin     (cause fixed) asks retry {5}  P0: P1's refusal cleared -> sends withdraw 5; P2 retry_due -> sends retry {5}
+  6 Admin     (cause fixed) asks retry {5}  P0 PASS_ON: P1's refusal cleared -> sends withdraw 5; P2 retry_due -> sends retry {5}
   7 P1, P2    answer ok {version: 5, complete: true}   P0: replies admin ok {version: 5, complete: true}
 
 a Provider below that never answers, detached [new, D3]
   1 P0        passes 6 to P1; no answer      the admin's answer waits (never on a timeout); policy shows P1 at 5
-  2 Admin     asks detach {id: 0}           P0 serve: sends Stop to P1; replies ok {detached: 0}; P1 detaching:
-              the Passing for 6 is answered ok {complete: false, not_applied: [{path: [0], version: 5, reason: detaching}]}
-  3 P1        ends; its end comes back      P0 serve: P1 forgotten (cut off); policy complete = 6
+  2 Admin     asks detach {id: 0}           P0 DETACH: sends Stop to P1; replies ok {detached: 0}; P1 detaching:
+              ANSWER: the Passing for 6 is answered ok {complete: false, not_applied: [{path: [0], version: 5, reason: detaching}]}
+  3 P1        ends; its end comes back      P0 K: P1 forgotten (cut off); policy complete = 6
 
 stopped
-  1 Parent    gives g back (or sends Stop)  serve: stopping; nothing passing: give_back; ENDED.  ended: terminates
+  1 Parent    gives g back (or sends Stop)  K: stopping; ENDING gives back; ENDED terminates
 
 recovered
   1 Caller    asks prov                     Worker lost before the commit: nothing committed
@@ -566,6 +608,7 @@ recovered
 | P12 | a refusal below keeps the admin's answer and any `Stop` waiting for ever (`provider.py:254-265`) | answered `ok {complete, not_applied, more}` once the tree has answered; never `refused` once applied; `lagging_below` before applying; ids and paths (decision D3, 28 December). This replaces P9's interim |
 | P13 | no way to resend to a refusing Provider below, or to cut one off | `retry {version}`, `detach {id}`; the admin end given back counts as `Stop` (D3) |
 | P14 | `prov` judged by the Worker's package set (`provider.py:88-104`) | committed `policies` less `withdrawn`; a Worker without the descriptor raises `NotHere` (decision D2, 28 December) |
+| P15 | one state function `serve` makes children, passes changes down, detaches, answers changes and ends (`provider.py:190-206`) | `SERVE`, `DETACH`, `PASS_ON`, `ANSWER`, `ENDING`, `ENDED`, one responsibility each (README §8a, 26 December) |
 
 **Gaps found in the code:**
 
@@ -590,8 +633,10 @@ answered; a session's Provider ends when its session says so; a `prov` withdrawn
 nothing; only public overridable fields with valid values; no end at any depth; delayed provisioning refused and a
 restore brings the policy back; sub-providers inherit. New:
 - one test per row of II.4 (mutation and disposition; each defer taken once its condition holds);
-- `serve` with the Worker lost before the first commit, after each child's commit, and before the final commit: one
-  child per request, each change sent down once per committed key;
+- `SERVE` with the Worker lost before the first commit and after each child's commit; `PASS_ON`, `DETACH`, `ANSWER`
+  and `ENDING` each with the Worker lost before and after its commit: one child per request, each change sent down
+  once per committed key; independent changes to several Providers below in one `PASS_ON` commit; `SERVE` sends no
+  policy call;
 - P8: after 1 000 changes with every Provider below acknowledging, `changes` is empty; with one lagging, it holds only
   the versions it lacks and never 32 or more; once that one is detaching, `changes` is trimmed to what the others lack;
 - P9, P12: a Provider below that refuses is not asked again until `retry` or the next change, and the admin is answered
@@ -628,4 +673,4 @@ restore brings the policy back; sub-providers inherit. New:
 ## Open questions
 
 None. A Provider below that refuses a change was settled by decision D3 of 28 December (§4.3, §4.3a, §4.3b, §8; II.5
-`pass_on`), and `prov` judged from committed state by D2 (§4.1, II.6).
+`PASS_ON`, `ANSWER`, `DETACH`), and `prov` judged from committed state by D2 (§4.1, II.6).
