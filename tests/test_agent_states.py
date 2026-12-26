@@ -134,7 +134,7 @@ def test_a_sent_tool_call_past_its_deadline_goes_late_and_its_answer_is_recorded
     [w] = sim.s.work.values()
     assert w.status == "LATE"
     shown = [e["content"] for e in sim.s.events if e["kind"] == "result"]
-    assert shown[0] == {"no_answer": True, "outcome": "unknown"}
+    assert shown[0] == P.refused("no_answer: outcome unknown")
     sim.release()
     sim.settle()
     assert sim.s.work == {} and sim.s.events[-1]["kind"] == "result" and sim.s.events[-1].get("late") is True

@@ -1171,10 +1171,10 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @state(Phase.INFER)
     def infer(self, ctx: TransitionContext[AgentState]) -> None:
-        """The turn's one inference. Waits for: nothing (entered with its answer in, or to start it). Sends: the ``infer``
-        (step a) only. Steps: (a) start: build the input and send it, or decide a compaction or a limit; (b) obsolete:
-        dropped; (c) answer: a final text, calls as works, or a failure; (d) past due: the turn ``failed``. A status set
-        here is ``turn.end``; ANSWER answers it. Next: home (ACT with work, else PREPARE)."""
+        """The turn's one inference. Waits for: nothing. Sends: the ``infer`` (step a) only. Steps: (a) start: build the
+        input and send it, or decide a compaction or a limit; (b) obsolete: dropped; (c) an answer recorded and not yet
+        digested (H37 digests it in the commit that reads it, Formal A1); (d) past due: the turn ``failed``. A status
+        set here is ``turn.end``; ANSWER answers it. Next: home (ACT with work, else PREPARE)."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_infer(ctx, now):
@@ -1322,18 +1322,24 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             self.ask(ctx, now, model.end, H.summarize_request(s.summary, upto, H.limits(s)["summary_chars"]), P_.SUMMARY,
                      binding=s.active_bindings["model"], gen=c.id)
         elif c.answer is not None:
-            text = H.summary_of(c.answer)
-            if text is not None:                # the current request is kept, whatever was summarized around it
-                s.summary, s.summary_through = text[:H.limits(s)["summary_chars"]], c.through
-                s.events = [e for e in s.events if e["seq"] > c.through or e["seq"] == t.seq]
-            else:
-                t.compact_failed = True
-            s.compaction = None
+            self.apply_summary(s, t, c)
         else:
             for _, p in self.overdue(s, now, (P_.SUMMARY,)):
                 p.abandoned = True
             t.compact_failed, s.compaction = True, None
         self.go(ctx, now, self.home(s))
+
+    @staticmethod
+    def apply_summary(s: AgentState, t: Turn, c: Compaction) -> None:
+        """A summary answer (H38, in the commit that reads it): the rounds up to ``through`` replaced, the current
+        request kept whatever was summarized around it; a cut off or refused one is ``compact_failed``."""
+        text = H.summary_of(c.answer)
+        if text is not None:
+            s.summary, s.summary_through = text[:H.limits(s)["summary_chars"]], c.through
+            s.events = [e for e in s.events if e["seq"] > c.through or e["seq"] == t.seq]
+        else:
+            t.compact_failed = True
+        s.compaction = None
 
     # ---- APPROVE (II.5.15) --------------------------------------------------------------------------------------------
 
@@ -1478,8 +1484,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             p.abandoned = True
             w = s.work.get(p.work or "")
             if w is not None and w.status == "SENT":
-                w.status = "LATE"
-                F.tell(s, "result", cid=w.cid, content={"no_answer": True, "outcome": "unknown"})
+                w.status = "LATE"               # a result of the harness's own: a refusal (Formal A1)
+                F.tell(s, "result", cid=w.cid, content=P.refused("no_answer: outcome unknown"))
         sent = self.in_flight(s)
         for n in self.paced(ctx, self.ready(s), lambda n: bounds.size(s.work[n].req) if n in s.work else 0):
             if sent >= H.limits(s)["parallel_calls"]:
@@ -1529,7 +1535,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             op = s.calls[k].req.get("op") if k in s.calls else None
             c = s.helpers.get(p.helper or "")
             if p.work in s.work:
-                F.result(s, p.work, P.ok({"no_answer": True}) if op in ("task", "message") else P.refused("no_answer"))
+                F.result(s, p.work, P.refused("no_answer: still working" if op in ("task", "message") else "no_answer"))
             if c is not None and c.task == p.work:
                 c.task = None
             if c is not None and op in ("narrow", "derive", "configure"):
@@ -1908,7 +1914,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 ctx.transfer(e, via=e)
         c.ends, c.stop_due, c.unresolved_due, c.close_due = {}, False, False, False
         if c.task is not None and c.task in s.work:
-            F.result(s, c.task, P.ok({"closed": False, "given_up": True}))
+            F.result(s, c.task, P.refused("given_up: no close answer"))
             c.task = None
 
     # ---- DISPOSE_SANDBOX (II.5.26) ------------------------------------------------------------------------------------

@@ -838,7 +838,13 @@ class Handlers(Service[AgentState]):
     def on_infer(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
         s = ctx.state
         if s.inference is not None and s.inference.id == p.gen:
-            s.inference.answer = out
+            # digested in the commit that reads it (Formal A1: an assistant event only from a Model answer read in
+            # the same commit); an obsolete inference's answer is dropped
+            if s.inference.obsolete or s.turn is None:
+                s.inference = None
+            else:
+                s.inference.answer = out
+                self.take_answer(s, s.turn, s.inference)
         elif P.is_answer(out) and P.outcome(out) == "uncertain" and H.model_class(s) != "read":
             F.unsettle(s, p.binding, {"tool": "model", "op": "infer"}, "", "", P.uncertain_call(out), None)
 
@@ -846,7 +852,9 @@ class Handlers(Service[AgentState]):
     def on_summary(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
         s = ctx.state
         if s.compaction is not None and s.compaction.id == p.gen:
-            s.compaction.answer = out
+            s.compaction.answer = out           # applied in the commit that reads it (Formal A1/summary)
+            if s.turn is not None:
+                self.apply_summary(s, s.turn, s.compaction)
 
     # H39
     def on_archive(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
