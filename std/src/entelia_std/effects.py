@@ -505,10 +505,11 @@ class Ledger:
             return t.row(call_id)
 
     def seen(self, call_id: str) -> dict | None:
-        """The row, with what can be said now of the Workers that never returned (``lose``)."""
+        """The row, with what can be said now of the Workers that never returned (``lose``): judged on that, and
+        written unless the ledger is fenced, when it takes no write (X5); then it is written when next seen."""
         with self._write() as t:
             row = t.row(call_id)
-            if row is not None and lose(row):
+            if row is not None and lose(row) and not t.meta["fence"]:
                 t.put("lost", row)
             return row
 
@@ -535,13 +536,14 @@ def lose(row: dict) -> bool:
     return bool(found)
 
 
-def abandoned(held: Ledger, origin: str) -> list[dict]:
-    """The effects of the session ``origin`` that the operator's last reconciliation
-    (``effects_admin``) found outside the current history, or could not place: what a user is told
-    of them. No result, no request."""
+def abandoned(held: Ledger, session: str) -> list[dict]:
+    """The effects of ``session`` that the operator's last reconciliation (``effects_admin``) found outside the
+    current history, or could not place: what a user is told of them. No result, no request. A call is the
+    session's by the end it came through, as that reconciliation placed it (``provenance.session``)."""
     return [{"call_id": r["call_id"], "op": r["identity"]["op"], "intent": r["provenance"]["intent"],
              "effect": r["provenance"]["effect"]}
-            for r in held.rows(origin) if r["provenance"] and r["provenance"]["intent"] != "applied"]
+            for r in held.rows() if r["provenance"] and r["provenance"].get("session") == session
+            and r["provenance"]["intent"] != "applied"]
 
 
 def repeatable(row: dict, now: int) -> bool:

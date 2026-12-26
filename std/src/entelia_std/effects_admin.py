@@ -209,6 +209,36 @@ def provenance(row: dict, engine: Engine) -> dict:
             "result": _together([engine.outcome(x, n)["status"] for _, x, n in row["results"]], "none")}
 
 
+def channel(snapshot: dict, end: dict) -> dict | None:
+    """The snapshot's entry of the channel an end (``Endpoint.to_json``) names."""
+    (kind, parts), = end["chan"].items()
+    return snapshot["channels"].get(":".join([kind, *map(str, parts if isinstance(parts, list) else [parts])]))
+
+
+def acting_for(snapshot: dict) -> dict[str, str]:
+    """The executors that act for a session, by executor: its User Session, and each target it spawned for a
+    conversation (the other side of the conversation's spawn channel)."""
+    out = {}
+    for name, e in snapshot["executors"].items():
+        s = state_of(e["data"])
+        if s is None or s[0] != "std.session" or not isinstance(s[1], dict) or not isinstance(s[1].get("session"), str):
+            continue
+        out[name] = s[1]["session"]
+        for c in (s[1].get("conversations") or {}).values():
+            ch = channel(snapshot, c["end"]) if isinstance(c, dict) and isinstance(c.get("end"), dict) else None
+            if ch is not None:
+                out[ch["-" if c["end"]["sign"] == "+" else "+"]["owner"]] = s[1]["session"]
+    return out
+
+
+def session_of(snapshot: dict, acting: dict[str, str], row: dict) -> str | None:
+    """The session a call belongs to, by the end it came through (user-api.md §4, agent.md I.6.3): the session of
+    whoever holds that end's other side in the present history; None if nobody acting for a session holds it."""
+    end = row["identity"]["end"]
+    ch = channel(snapshot, end) if isinstance(end, dict) and isinstance(end.get("chan"), dict) else None
+    return acting.get(ch["-" if end["sign"] == "+" else "+"]["owner"]) if ch is not None else None
+
+
 def unresolved(row: dict) -> bool:
     return bool(row["results"]) and row["results"][-1][0] == "uncertain" and row["resolution"] is None
 
@@ -221,7 +251,7 @@ def notable(row: dict, p: dict) -> bool:
 def view(row: dict, p: dict | None, bodies: bool = False) -> dict:
     i = row["identity"]
     return {"call_id": row["call_id"], "tool": i["tool"], "op": i["op"], "target": i["target"], "key": i["key"],
-            "class": row["class"], "session": row["origin"], "request": row["req"].get("shown", {"digest": row["req"]["digest"]}),
+            "class": row["class"], "session": (row["provenance"] or {}).get("session", row["origin"]), "request": row["req"].get("shown", {"digest": row["req"]["digest"]}),
             "generation": row["generation"], **(p or {}), "uncertain": unresolved(row), "resolution": row["resolution"],
             "reserved_at": row["reserved_at"], "limits": row["limits"],
             "attempts": [{k: a[k] for k in ("n", "at", "ended", "outcome", "owner")} for a in row["attempts"]],
@@ -241,11 +271,13 @@ def report(held: Ledger, engine: Engine, all_: bool = False, bodies: bool = Fals
 
 
 def reconcile(held: Ledger, engine: Engine) -> dict:
-    """X5 step 5: each call's provenance in the present history, recorded with the generation."""
-    generation = engine.point()["generation"]
+    """X5 step 5: each call's provenance in the present history, recorded with the generation, and the session it
+    is reported to (user-api.md ``effects_abandoned``)."""
+    snap = now_of(engine)
+    generation, acting = snap["generation"], acting_for(snap)
     out = {"generation": generation, "abandoned": [], "unknown": [], "result_rolled_back": [], "uncertain": []}
     for row in held.rows():
-        p = provenance(row, engine)
+        p = {**provenance(row, engine), "session": session_of(snap, acting, row)}
         if p["intent"] != "applied":
             out["abandoned" if p["intent"] == "rolled_back" else "unknown"].append(row["call_id"])
         elif p["result"] == "rolled_back":
@@ -438,9 +470,8 @@ def executable(snapshot: dict, tools: dict[str, dict], row: dict) -> bool:
     i = row["identity"]
     if i["tool"] not in snapshot["executors"]:
         return False
-    (kind, parts), = i["end"]["chan"].items()
-    channel = snapshot["channels"].get(":".join([kind, *map(str, parts if isinstance(parts, list) else [parts])]))
-    if channel is None or channel[i["end"]["sign"]]["owner"] != i["tool"]:
+    ch = channel(snapshot, i["end"])
+    if ch is None or ch[i["end"]["sign"]]["owner"] != i["tool"]:
         return False
     s = tools.get(i["tool"], {})
     low = next((b for end, b in s.get("low", []) if end == i["end"]), 0)

@@ -240,9 +240,13 @@ repeats it, and does not make the same call again, until a person says what beca
   - `effects_abandoned`: `[{call_id, op, intent, effect}]`, or `null` if this gateway cannot tell.
     After a restore, what the session's removed history had done outside. `intent` is `rolled_back`
     (abandoned) or `unknown`; `effect` is `finished`, `failed`, `running`, `unknown` or `none`. It
-    is a report: nothing is undone and nothing is repeated. An effect is the session's by the per-session end its
-    call came through (each session derives its own end of a service, session.md §4.4); no Agent writes an
-    attribution field into a tool call (agent.md I.6.3).
+    is a report: nothing is undone and nothing is repeated. An effect is the session's by the end its call came
+    through: the operator's reconciliation (X5 step 5) finds who holds that end's other side in the present
+    history, and records the session if it is the session's `U` or a target `U` spawned for one of its conversations
+    (`provenance.session`). The ends are per session (each session derives its own end of a service, session.md
+    §4.4, and makes its own Sandboxes), so no end is held for two sessions; no Agent writes an attribution field
+    into a tool call (agent.md I.6.3). A call whose end nobody of a session holds any more is listed to the
+    operator only (`entelia-effects effects`).
 - `POST …/effects/{call_id}`, or `POST …/requests` with `{op: "resolve", call_id, …}`:
   - `disposition`: `happened` or `not_happened`. `evidence` and `note`: text of at most 1,024
     characters each, kept in the records and shown to the Model: no secrets.
