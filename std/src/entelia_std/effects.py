@@ -66,11 +66,18 @@ CREATE TABLE attempts (call_id TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT
 FORMAT = 1  # of the ledger, said in its own record; raised with every change of what it keeps. No other is read
 
 
+# How soon a Worker tries again an activation that found the ledger unusable. Not the Worker's growing pause for a
+# transient failure: the executor is not offered before the time its release names, whatever arrives, so the calls
+# that need no ledger (``READS``, the answers of resolvers) would wait that long too (scheduler.md §3).
+AGAIN_MS = 2_000
+
+
 class Unusable(runtime.NotHere):
-    """Nothing may be invoked: ``why`` is ``ledger_unavailable``, ``ledger_incomplete`` or ``fenced``."""
+    """Nothing may be invoked: ``why`` is ``ledger_unavailable``, ``ledger_incomplete`` or ``fenced``. The call
+    stays where it was, nothing committed for it, and is tried again in ``AGAIN_MS``."""
 
     def __init__(self, why: str, detail: str) -> None:
-        super().__init__(f"{why}: {detail}")
+        super().__init__(f"{why}: {detail}", after_ms=AGAIN_MS)
         self.why = why
 
 

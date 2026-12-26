@@ -1,5 +1,5 @@
 """Files written in parts over a real deployment (user-api.md, Files): the app's case, Workers killed
-during an upload, and reading while the effect ledger is lost. Each history is checked in full."""
+during an upload, and calls that wait while the effect ledger is lost. Each history is checked in full."""
 
 from __future__ import annotations
 
@@ -103,7 +103,11 @@ def test_a_vanished_clients_upload_is_continued_by_another_session_and_wrong_one
     assert bob.file("write_part", "/users/bob/x", upload="u", size=1 << 40, sha256="0" * 64, offset=0, data="eA==")["refused"].startswith("too_large")
 
 
-def test_files_are_read_while_the_ledger_is_lost_and_written_when_it_is_back(deployment):
+def test_while_the_ledger_is_lost_reads_and_writes_wait_and_are_served_when_it_is_back(deployment):
+    """The system's Workspace is ``nonrepeatable`` (shared paths, no one-writer statement: workspace.md §6.1): every
+    answer of it comes from an intent, reads included, so nothing is served while its effect ledger cannot be used.
+    Nothing is refused or lost either: the calls wait in ``work``, and the Worker looks at the ledger again every
+    ``effects.AGAIN_MS`` (not its growing pause for a transient failure), so they are served soon after it is back."""
     d = deployment
     sid = d.session(ALICE)
     c = d.client(ALICE, sid)
@@ -112,10 +116,14 @@ def test_files_are_read_while_the_ledger_is_lost_and_written_when_it_is_back(dep
     away = path.with_name("away")
     name, _ = tools_worker(d)
     path.rename(away)
-    assert c.file("read", PATH)["ok"]["text"] == "hello" and c.file("stat", PATH)["ok"]["size"] == 5
-    assert c.file("list", "/users/alice/in") == {"ok": {"names": ["report.pdf"]}}
-    assert d.post(ALICE, sid, "w", {"op": "file", "action": "write", "path": PATH, "text": "new"})[0] == 202
+    file = {"op": "file", "path": PATH}
+    assert d.post(ALICE, sid, "r", {**file, "action": "read"})[0] == 202
+    assert d.post(ALICE, sid, "w", {**file, "action": "write", "text": "new"})[0] == 202
     until(lambda: not json.loads((d.dir / "health" / f"{name}.json").read_text())["ok"], what="the health report")
-    assert c.file("read", PATH)["ok"]["text"] == "hello" and d.request(ALICE, sid, "w")["status"] != "done"
+    time.sleep(5)                                       # a while longer: still nothing served
+    assert d.request(ALICE, sid, "r")["status"] != "done" and d.request(ALICE, sid, "w")["status"] != "done"
+    assert (d.dir / "ws" / PATH.lstrip("/")).read_text() == "hello"
     away.rename(path)
-    assert "ok" in d.done(ALICE, sid, "w")["result"] and c.file("read", PATH)["ok"]["text"] == "new"
+    back = time.monotonic()
+    assert d.done(ALICE, sid, "r")["result"]["ok"]["text"] == "hello" and "ok" in d.done(ALICE, sid, "w")["result"]
+    assert time.monotonic() - back < 30 and c.file("read", PATH)["ok"]["text"] == "new"
