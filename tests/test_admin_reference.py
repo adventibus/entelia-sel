@@ -1,4 +1,4 @@
-"""The Admin User against admin.md Part II-A (format 4): admission with result room reserved for every call
+"""The Admin User against admin.md Part II-A (format 5): admission with result room reserved for every call
 outstanding and every call order not yet sent (``no_room``), the notes ring that never overwrites an unread note,
 ``forget``, ``give_back``, ``end``, and an answer too large to keep. In one process, with the contract checkers."""
 
@@ -141,7 +141,7 @@ def test_give_back_waits_for_the_ends_own_call_and_end_gives_every_end_back():
                 order(s, **call("b", {"op": "list"}))
             elif s.step == 1:
                 x = s.state("admin")
-                assert x.phase is Phase.ENDING and [o.kind for o in x.orders] == ["give_back"], "waits for its call"
+                assert x.ending and x.phase is Phase.SERVE and [o.kind for o in x.orders] == ["give_back"], "waits for its call"
                 s.root.send(s.far, P.Reply(s.call.key, s.call.req, P.ok({"entries": []})))
             else:
                 return
@@ -163,6 +163,6 @@ def test_ending_answers_ending_to_new_orders():
     order(s, **call("b", {"op": "list"}))
     s.run()
     x = s.state("admin")
-    assert x.phase is Phase.ENDING and noted(s) == {"e": P.ok(), "b": P.refused("ending")}
+    assert x.ending and x.phase is Phase.SERVE and noted(s) == {"e": P.ok(), "b": P.refused("ending")}
     assert [c.about for c in x.calls.values()] == ["a"], "what was taken is still finished"
     judged(s, UNANSWERED)

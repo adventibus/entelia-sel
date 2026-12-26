@@ -271,11 +271,11 @@ def test_dispatch_target_by_its_descriptor():
 def test_declared_contracts():
     """Contract-driven: what each program itself says of its states (``check``), read from its code."""
     from entelia import codec
-    from entelia_core.configurator import ConfiguratorState, Phase, Step
+    from entelia_core.configurator import ConfiguratorState, Control, Phase, Step
     from entelia_std.keyed import Pending
 
     def at(st: str, **fields) -> checks.Snapshot:
-        x = ConfiguratorState(phase=Phase.RUNNING, steps={"a": Step(st)}, **fields)
+        x = ConfiguratorState(step=Control.SEND_STEPS, phase=Phase.RUNNING, steps={"a": Step(st)}, **fields)
         return checks.Snapshot({"executors": {"x": {"data": codec.typed("std.configurator", x.to_value()).to_json()}}, "channels": {}})
     waiting, done = at("waiting"), at("done")
     assert checks.declared_contracts([waiting, done]) == []

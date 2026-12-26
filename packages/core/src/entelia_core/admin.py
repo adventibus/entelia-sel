@@ -36,9 +36,9 @@ from entelia_std.keyed import Service, ServiceState
 KEY_LONGEST, FORGET_MOST = 128, 256
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
-    ENDING = "ending"                       # ``end`` taken: what was taken is finished, then every end goes back
+class Phase(enum.Enum):                     # the control state (admin.md A.5): one responsibility each
+    SERVE = "serve"                         # carry out the orders taken; also after ``end``
+    ENDING = "ending"                       # give every end back, once ``end`` was taken and nothing is outstanding
     ENDED = "ended"
 
 
@@ -62,8 +62,9 @@ class Limits(State):                        # reference-implementation defaults 
 
 
 class AdminState(ServiceState):
-    format: int = 4
-    phase: Phase = Phase.OPEN
+    format: int = 5
+    phase: Phase = Phase.SERVE
+    ending: bool = False                    # the operator's ``end`` was taken: no new order, then every end goes back
     ends: dict[str, Endpoint] = {}          # what it calls through, by name
     orders: list[Order] = []
     results: dict[str, dict] = {}
@@ -84,7 +85,9 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         noted = [n.key for n in after.notes]
         return super().check(before, after) and len(set(open_)) == len(open_) and len(set(noted)) == len(noted) \
             and not set(open_) & set(after.results) and not (set(open_) | set(after.results)) & set(noted) \
-            and len(after.notes) <= after.limits.notes
+            and len(after.notes) <= after.limits.notes \
+            and (before is None or after.calls.keys() <= before.calls.keys() or before.phase is Phase.SERVE) \
+            and (before is None or before.ending <= after.ending)    # a call is started only by SERVE; ``ending`` never undone
 
     def needs(self, s):
         return super().needs(s) | set(s.ends.values())
@@ -129,11 +132,12 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
             s.results = {k: v for k, v in s.results.items() if k not in keys}
             s.notes = [n for n in s.notes if n.key not in keys]
             return self.note(s, key, P.ok())
-        if s.phase is not Phase.OPEN:
+        if s.ending:
             return self.note(s, key, P.refused("ending"))
         if op == "end":
             self.note(s, key, P.ok())
-            return ctx.enter(Phase.ENDING)
+            s.ending = True                 # SERVE finishes what was taken, then enters ENDING
+            return
         order = self.order(key, x)
         if order is None:
             return self.note(s, key, P.refused("bad_order"))
@@ -168,23 +172,31 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         s.results[call.about] = out if n <= bounds.result() else {"too_large": {"bytes": n, "outcome": P.outcome(out)}}
 
     # ---- what it does -------------------------------------------------------------------------
-    @state(Phase.OPEN)
+    @state(Phase.SERVE)
     def serve(self, ctx: TransitionContext[AdminState]):
-        self.carry_out_all(ctx)
-        self.tend(ctx)
-
-    @state(Phase.ENDING)
-    def ending(self, ctx: TransitionContext[AdminState]):
+        """Waits for: orders (inputs), replies. Sends: each order's call, delivery or give-back, one order a commit;
+        then the keyed bookkeeping. Next: ENDING once ``end`` was taken and nothing is outstanding; else SERVE."""
         s = ctx.state
         self.carry_out_all(ctx)
         self.tend(ctx)
-        if not s.orders and not s.calls and not s.answers:
-            s.ends = {}
-            self.give_back(ctx)
-            ctx.enter(Phase.ENDED)
+        if s.ending and not s.orders and not s.calls and not s.answers:
+            ctx.enter(Phase.ENDING)
+
+    @state(Phase.ENDING)
+    def ending(self, ctx: TransitionContext[AdminState]):
+        """Waits for: nothing outstanding. Sends: every end, over itself. Next: ENDED; SERVE if anything is
+        outstanding again (a reply or a refusal noted since)."""
+        s = ctx.state
+        self.tend(ctx)
+        if s.orders or s.calls or s.answers:
+            return ctx.enter(Phase.SERVE)
+        s.ends = {}
+        self.give_back(ctx)
+        ctx.enter(Phase.ENDED)
 
     @state(Phase.ENDED)
     def ended(self, ctx: TransitionContext[AdminState]):
+        """Waits for: no end in view. Then terminates."""
         if not ctx.view.endpoints:
             ctx.terminate()
 

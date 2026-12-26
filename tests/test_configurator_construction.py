@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 from entelia.errors import ProgramError
 from entelia.testing.system import System, crash_everywhere
-from entelia_core.configurator import Configurator, ConfiguratorState, Phase, Step
+from entelia_core.configurator import Configurator, ConfiguratorState, Control, Phase, Step
 from entelia_core.registry import Registry, RegistryState
 from entelia_std import protocol as P
 from inprocess import judged, replies
@@ -159,7 +159,7 @@ def test_a_whole_plan_on_a_registry_with_a_crash_after_every_commit():
 
 def test_a_step_moves_forward_only():
     conf = Configurator()
-    at = lambda st: ConfiguratorState(phase=Phase.RUNNING, steps={"a": Step(st)})  # noqa: E731
+    at = lambda st: ConfiguratorState(step=Control.SELECT, phase=Phase.RUNNING, steps={"a": Step(st)})  # noqa: E731
     assert conf.check(at("waiting"), at("done")) and not conf.check(at("done"), at("failed"))
     assert not conf.check(at("waiting"), at("sent")), "sent with no call outstanding"
     with pytest.raises(ProgramError):
