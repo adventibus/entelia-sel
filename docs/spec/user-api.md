@@ -240,7 +240,9 @@ repeats it, and does not make the same call again, until a person says what beca
   - `effects_abandoned`: `[{call_id, op, intent, effect}]`, or `null` if this gateway cannot tell.
     After a restore, what the session's removed history had done outside. `intent` is `rolled_back`
     (abandoned) or `unknown`; `effect` is `finished`, `failed`, `running`, `unknown` or `none`. It
-    is a report: nothing is undone and nothing is repeated.
+    is a report: nothing is undone and nothing is repeated. An effect is the session's by the per-session end its
+    call came through (each session derives its own end of a service, session.md §4.4); no Agent writes an
+    attribution field into a tool call (agent.md I.6.3).
 - `POST …/effects/{call_id}`, or `POST …/requests` with `{op: "resolve", call_id, …}`:
   - `disposition`: `happened` or `not_happened`. `evidence` and `note`: text of at most 1,024
     characters each, kept in the records and shown to the Model: no secrets.

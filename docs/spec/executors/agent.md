@@ -639,6 +639,10 @@ README §6's rule, with Interaction's fields (`interaction.md` §4.5). Which cal
 
 - The Agent never sends a call again by itself. An `uncertain` answer is kept as an unsettled entry and shown to the
   Model as "may have happened; not repeated".
+- The Agent adds no `origin` (or any other attribution field) to a tool call [owner decision, 26 December]: a request
+  carries only what the Model's call and the tool entry make of it. Which session an effect belongs to (user-api.md
+  `effects_abandoned`) follows from the per-session end the call came through (each session derives its own end of a
+  service, session.md §4.4), never from a field the Agent writes.
 - A later call with the same effect (same binding role, operation, fixed fields and input, or the same `effect_group`)
   is `refused(uncertain_not_repeated)` while the entry is unsettled, unless the Tool's `describe.effects.repeat_safe`
   names the operation **and** the Tool's `check_effect` has reported the first call fenced. Then it is sent under a new
@@ -1669,12 +1673,15 @@ whole, last first, each named; the conversation over budget is `COMPACT`'s.
 
 ### II.5.14 `COMPACT`
 
-1. Meaning: replace the oldest whole rounds by a summary, archived first when `archive` is on. 2. Precondition:
+1. Meaning: replace the oldest whole rounds by a summary, archived first when `archive` is on. Finished rounds
+of the current turn may be summarized too [owner decision, 26 December]: `cut(s)` never takes the turn's request
+event, which stays as it is, nor the turn's latest round (its assistant event and the results after it), so a long
+turn of many tool rounds can go on instead of ending `context_full`. 2. Precondition:
 `has_compact`: `compaction` set and (a) not `asked` and every event up to `through` `ACKED` (or `archive` off); (b) an
 event up to `through` `FAILED`; (c) `answer` set; (d) the `SUMMARY` call past due. Events still `NEW`/`SENT` are
 `ARCHIVE`'s; `PREPARE` rests meanwhile. 3. Guards: (a) summary `infer` with `PendingCall {SUMMARY, gen:
 compaction.id, due}`, `asked`; (b), (d), or (c) not `ok` with a text → `turn.compact_failed`, `compaction = None`; (c)
-`ok` → events up to `through` replaced by the summary, `compaction = None`. 4. State: `events`, `summary`,
+`ok` → events up to `through` replaced by the summary (the current turn's request event kept), `compaction = None`. 4. State: `events`, `summary`,
 `summary_through`, `compaction`, `turn`. 5. Channels: the summary `infer`. 10. Recovery: common; a summary answer is
 matched by `compaction.id` and can never replace the wrong events.
 
