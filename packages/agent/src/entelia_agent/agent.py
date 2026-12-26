@@ -1995,13 +1995,20 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if self.holding(ctx, now):
                 return self.go(ctx, now, Phase.CLOSING)
             self.last_answer(ctx, now)
+            if self.exit_ready(s):              # nothing left: the exit in the same commit; a session stops a target
+                return self.exit(ctx, now)      # that still holds its ends when it reads the ``close`` answer
             return self.go(ctx, now, Phase.CLOSING)
         if s.askers or any(c.release_due for c in s.helpers.values()) or self.party(ctx) is not None and self.left_over(s):
             self.hand_over(ctx)
             return self.go(ctx, now, Phase.CLOSING)
         if not self.exit_ready(s):
             return self.go(ctx, now, Phase.CLOSING)
-        for bid, b in list(s.held.items()):                             # the exit: every end given back
+        self.exit(ctx, now)
+
+    def exit(self, ctx: TransitionContext[AgentState], now: int) -> None:
+        """The exit: every end given back, ``ENDED``."""
+        s = ctx.state
+        for bid, b in list(s.held.items()):
             if b.end is not None and ctx.owns(b.end):
                 ctx.transfer(b.end, via=b.end)
             F.gone_binding(s, bid)

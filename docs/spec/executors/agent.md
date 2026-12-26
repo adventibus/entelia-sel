@@ -1868,7 +1868,9 @@ that holds:
      more, leftovers?}` with as many resolver ends as fit and every kept `GIVEN_UP` end as `ep`, those entries `given`
      and those records removed, `heir = handover_ep`.
    - **The exit** (`last_sent`; no entry that is not settled or `given`, no helper, no `GIVEN_UP` binding, no pending
-     call): bindings still held given back (invariant 6); enter `ENDED`.
+     call): bindings still held given back (invariant 6); enter `ENDED`. When the exit already holds once the last
+     answer is made, it is taken in the last answer's commit [found in implementation: a session reading a `close`
+     answer stops a target that still holds its ends, and reports it `stopping` (session.md)].
 4. State: `answers`, `records`, `askers`, `unsettled.given`, `heir`, `helpers`, `bindings`, `tools`, `leftovers`,
 `last_sent`, `pending`. 5. Channels: the replies, `ended`, `handover`, `leave`, transfers, closes. 7. Commits: one per
 step; the last answer's commit holds its replies, transfers, `records` entries, the `given` marks, the give-backs and
