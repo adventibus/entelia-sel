@@ -760,14 +760,17 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @state(Phase.IDLE)
     def idle(self, ctx: TransitionContext[AgentState]) -> None:
-        """No turn. Waits for: a job in the inbox, a duty, ``closer``. Sends: nothing (U only). Next: MAKE_ENDS, CLOSING,
-        a duty, TAKE_JOB, or rest."""
+        """No turn. Waits for: a job in the inbox, a duty, ``closer``, the member notice due. Sends: nothing (U only).
+        Next: MAKE_ENDS, CLOSING, DISCOVER (the member notice, written from creation, agent.md §5.1), a duty, TAKE_JOB,
+        or rest."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if self.has_make_ends(ctx, now):
             return self.go(ctx, now, Phase.MAKE_ENDS)
         if s.closer is not None:
             return self.go(ctx, now, Phase.CLOSING)
+        if self.member_due(ctx):
+            return self.go(ctx, now, Phase.DISCOVER)
         self.select(ctx, now, self.duty(ctx, now) or (Phase.TAKE_JOB if self.take_now(s) else None))
 
     @state(Phase.PREPARE)

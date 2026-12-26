@@ -1341,7 +1341,7 @@ closing. Closing is not one function: `CLOSING` selects the same duty states, th
 **Transitions** (text diagram; every arrow is one `ctx.enter`, ending the activation after its commit):
 
 ```
-IDLE     ──► MAKE_ENDS | CLOSING | duty | TAKE_JOB                           (or rest)
+IDLE     ──► MAKE_ENDS | CLOSING | DISCOVER | duty | TAKE_JOB                (or rest)
 PREPARE  ──► ANSWER | duty | INFER | COMPACT | DISCOVER | PREPARE_SANDBOX
              | LOAD_TOOLS | LOAD_INSTRUCTIONS | DISCOVER_SKILLS | LOAD_SKILL  (or rest)
 ACT      ──► ANSWER | duty | LOAD_SKILL | APPROVE | AUTHORIZE | INVOKE_TOOLS
@@ -1487,11 +1487,12 @@ are `None`. 3. *Rows, first that holds:*
 |---|---|---|
 | 1 | `admin_due` or `handover_due` | `MAKE_ENDS` |
 | 2 | `closer` set | `CLOSING` |
-| 3 | `duty(s, now)` | that state |
-| 4 | an inbox head, unless it is a `task`/`message` while the state is more than half full and `ARCHIVE` can still free it | `TAKE_JOB` |
-| 5 | otherwise | rest |
+| 3 | `member` due to a session Registry (the notice is written from creation, without waiting for a turn: `docs/spec/agent.md` §5.1; found in implementation, 27 December) | `DISCOVER` |
+| 4 | `duty(s, now)` | that state |
+| 5 | an inbox head, unless it is a `task`/`message` while the state is more than half full and `ARCHIVE` can still free it | `TAKE_JOB` |
+| 6 | otherwise | rest |
 
-8. *Next:* `MAKE_ENDS`, `CLOSING`, a duty, `TAKE_JOB`, or rest.
+8. *Next:* `MAKE_ENDS`, `CLOSING`, `DISCOVER`, a duty, `TAKE_JOB`, or rest.
 
 **`PREPARE`.** 1. *Meaning:* a turn (or a `refresh`) has no open work; select what the next inference (or the
 `refresh` answer) needs. 2. *Precondition:* `turn` or `refresh` set; `open_work(s)` false. 3. *Rows:*
