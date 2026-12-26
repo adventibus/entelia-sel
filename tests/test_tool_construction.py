@@ -263,9 +263,10 @@ def test_a_release_drops_the_results_below_it_and_waits_for_a_call_it_covers(eff
     judged(b.s, played=("[caller/",))  # the test released keys it had no answer to
 
 
-def test_a_returned_channel_takes_its_results_and_leaves_what_is_unsettled(effect_ledger):
+def test_a_returned_channel_takes_its_results_and_leaves_what_is_unsettled(effect_ledger, monkeypatch):
     """T0″. An unknown effect keeps its channel, whose holder may say what happened, until an operator has."""
     b = bench()
+    monkeypatch.setattr(tool, "now_ms", lambda: 1_000_000 + b.s.time)
     b.ask("a", (1, do()), (2, do("cannot tell")))
     b.ask("b", (1, do()))
     b.give_back("b")
@@ -274,7 +275,7 @@ def test_a_returned_channel_takes_its_results_and_leaves_what_is_unsettled(effec
     assert b.own["a"] in b.s.incoming and sorted(b.kept()) == [(1, "done"), (2, "uncertain")]
     ledger = Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
     ledger.resolve(next(k.call_id for k in b.state.record if k.st is St.UNCERTAIN), {"resolution_id": "r", "disposition": "happened", "by": "operator", "at": 1})
-    b.s.executors["it"].declared = None  # offered again, as the Engine does with an exposed executor
+    b.s.time = b.state.adopt_next - 1_000_000  # nothing arrives: it looks again by its own time (README §8a)
     b.s.run()
     assert b.state.record == [] and b.state.low == {} and b.own["a"] not in b.s.incoming
 

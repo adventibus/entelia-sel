@@ -273,8 +273,9 @@ def report(held: Ledger, engine: Engine, all_: bool = False, bodies: bool = Fals
 def reconcile(held: Ledger, engine: Engine) -> dict:
     """X5 step 5: each call's provenance in the present history, recorded with the generation, and the session it
     is reported to (user-api.md ``effects_abandoned``)."""
-    snap = now_of(engine)
-    generation, acting = snap["generation"], acting_for(snap)
+    point = engine.point()
+    snap = engine.snapshot(point["journal_length"])
+    generation, acting = point["generation"], acting_for(snap)
     out = {"generation": generation, "abandoned": [], "unknown": [], "result_rolled_back": [], "uncertain": []}
     for row in held.rows():
         p = {**provenance(row, engine), "session": session_of(snap, acting, row)}
