@@ -294,20 +294,21 @@ def admin_call(d, body):
 
 
 def test_each_session_has_its_own_sandbox(deployment):
-    """SEL12, SEL-21: no Sandbox is shared between sessions. Each session gets a Sandbox bound,
-    through its handover end, to a Workspace end of the session's principal; the Sandbox the
-    registry ``root`` names is a provider, and a Sandbox made through it is bound to nothing (found
-    by review: a shared Sandbox could be made to run over another caller's Workspace end)."""
+    """SEL12, SEL-21: no Sandbox is shared between sessions, nor between the Agents of one by default
+    (programs.md §10): each Agent makes its own through its ``provider:sandbox`` binding and binds it,
+    through its handover end, to a Workspace end of the session's principal; the Sandbox the registry
+    ``root`` names is a provider, and a Sandbox made through it is bound to nothing (found by review:
+    a shared Sandbox could be made to run over another caller's Workspace end)."""
     d = deployment
     s1, s2 = d.session(ALICE), d.session(ALICE)
-    d.post(ALICE, s1, "t1", {"text": "summarize /users/alice/notes/plan.md"})
-    d.prompted(ALICE, s1)
+    for sid in (s1, s2):
+        d.post(ALICE, sid, "t1", {"text": "summarize /users/alice/notes/plan.md"})
+        d.prompted(ALICE, sid)
     sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
     assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
+    assert len({json.dumps(x["ws"], sort_keys=True) for x in sandboxes.values()}) == 2  # each bound to its own end
     runs = [[e for e in x["record"] if e["job"]["req"]["op"] == "run"] for x in sandboxes.values()]
-    ran = [r for r in runs if r]
-    assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"]["text"].split()[0] == "3", runs
-    assert s2  # the other session's Sandbox ran nothing
+    assert all(len(r) == 1 and r[0]["out"]["ok"]["stdout"]["text"].split()[0] == "3" for r in runs), runs  # each its own run
     admin_call(d, {"op": "call", "key": "lk", "to": "root", "req": {"op": "lookup", "name": "sandbox"}})
     made = admin_call(d, {"op": "call", "key": "sb", "to": "lk", "req": {"op": "prov", "type": "std.sandbox", "def": {}}})
     assert "ok" in made, made

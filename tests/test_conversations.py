@@ -386,8 +386,8 @@ def test_an_asynchronous_run_is_started_cancelled_and_observed_across_a_worker_r
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deployment):
-    """C3 lifecycle: the session's Sandbox is provisioned for it, and its configured end call
-    (``end: {op: dispose}``) is made by U when the session ends, after its conversations closed.
+    """C3 lifecycle: each Agent makes its own Sandbox (programs.md §10) and disposes of it before it
+    ends (agent.md II.5.26); ending the session closes its conversations, so their Sandboxes go first.
     A run started in the background and never polled is ended with it; the runtime's files are
     removed; ``end`` is answered only after the disposal."""
     d = deployment
@@ -402,15 +402,17 @@ def test_ending_a_session_disposes_its_sandbox_and_ends_its_started_runs(deploym
     until(lambda: _gone(pid) is False, what="the run is running")
     assert post(d, sid, "e1", op="end") == {"ok": {}}
     assert _gone(pid) and not runtime.exists()
-    [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
-    assert u["closers"]["sandbox"]["st"] == "settled" and u["closers"]["sandbox"]["out"] == {"ok": {"disposed": True}}
+    disposed = [e["out"] for _, t, x, _ in d.states() if t == "std.sandbox" for e in x.get("record", [])
+                if e["job"]["req"]["op"] == "dispose"]
+    assert disposed in ([], [{"ok": {"disposed": True}}]), disposed  # disposed (an ended Sandbox keeps no state)
+    assert not any(t == "std.agent" for _, t, *_ in d.states())
 
 
 @pytest.mark.definition(lambda doc: None, {"model": "chat"})
 def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     """Gate item 11 (C3): the Agent stops what its calls started (Sandbox ``start`` declares
-    ``on_stop: cancel``). Closing the conversation cancels its background run while the session,
-    and its Sandbox, go on."""
+    ``on_stop: cancel``). Closing the conversation cancels its background run, then the Agent
+    disposes of its own Sandbox (agent.md II.5.26), while the session goes on."""
     d = deployment
     sid = d.session(ALICE)
     opened(d, sid, "c1")
@@ -421,7 +423,10 @@ def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     until(lambda: _gone(pid) is False, what="the run is running")
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
     until(lambda: _gone(pid), 30, "the run cancelled")
-    assert (pid_file.parent / "cancelled").exists() and runtime.exists()  # cancelled; the Sandbox stays
+    until(lambda: not runtime.exists(), 30, "the Agent's Sandbox disposed")  # cancelled first: dispose waits for it
+    ops = [e["job"]["req"]["op"] for snap in d.history() for x in snap.of("std.sandbox").values() for e in x["record"]
+           if e["st"] == "done"]
+    assert "cancel" in ops and ops.index("cancel") < (ops.index("dispose") if "dispose" in ops else len(ops)), ops
     opened(d, sid, "c2")  # the session goes on
 
 
