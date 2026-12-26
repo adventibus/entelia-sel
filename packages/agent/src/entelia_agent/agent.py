@@ -215,9 +215,12 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @staticmethod
     def deadlines(s: AgentState, now: int) -> list[int]:
-        """Every committed deadline still ahead (II.5.2): a selector that rests wakes at the first."""
-        times = [p.due for p in s.pending.values() if p.due is not None and not p.abandoned]
-        times += [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
+        """The committed deadlines still ahead that a rest asks to be woken at: a helper's ``close`` and a ``dispose``
+        repeated, a refused ``resolver`` asked again. A progress, question or helper-work deadline is not among them:
+        the Engine holds a ``RetryLater`` hint even against new input (scheduler.md §4, ``not_before``), so resting with
+        it would delay the very answer waited for. Such a deadline is acted on by the first activation after it (any
+        answer, request or wake-up), never before."""
+        times = [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
         times += [b.dispose["next"] for b in s.held.values() if b.dispose is not None and b.status == "DISPOSING"]
         times += [u.end_next for u in s.unsettled if u.end_refused and u.end_next is not None]
         return [t for t in times if t > now]

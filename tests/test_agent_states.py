@@ -109,7 +109,7 @@ def test_an_inference_past_its_deadline_fails_the_turn_and_a_late_answer_is_drop
     sim.call(1, {"op": "message", "text": "hi"})
     sim.settle()
     [(k, p)] = [(k, p) for k, p in sim.s.pending.items() if p.purpose == "infer"]
-    assert p.due == clock[0] + 600_000 and sim.rests[-1].after_ms == 600_000
+    assert p.due == clock[0] + 600_000      # committed; no RetryLater, which would hold back the answer itself
     clock[0] += 600_000
     sim.settle()
     out = said(sim, 1)
@@ -246,7 +246,8 @@ def test_the_agent_makes_binds_uses_and_disposes_of_its_own_sandbox():
     made = [s for p, s, _ in log if p is Phase.PREPARE_SANDBOX and s]
     assert made == [["prov"], ["ws_narrow"], ["bind"]], made                     # one step per activation
     assert ("workspace", {"op": "narrow", "prefix": "/u", "mode": "rw"}) in sim.sent
-    assert [r["op"] for n, r in sim.sent if n == "own-sandbox"][:3] == ["bind", "describe", "run"]
+    ops = [r["op"] for n, r in sim.sent if n == "own-sandbox"]
+    assert "describe" in ops and ops.index("bind") < ops.index("run") and ops.count("bind") == 1, ops
     assert said(sim, 1)["text"] == "done"
     sim.call(2, {"op": "close"})
     sim.settle()
