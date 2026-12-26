@@ -20,7 +20,7 @@ from entelia import codec
 from entelia.wire import Close, Dup, Endpoint, Init, Payload, Read, Spawn, View, Write, Xfer
 from entelia_session import provider as sp_
 from entelia_session.provider import SessionProvider, SessionsState
-from entelia_session.state import Phase, SessionState, Stage
+from entelia_session.state import Phase, SessionState, Stage, Step
 from entelia_session import user as user_
 from entelia_session.user import AdminEnd, Ended, Managed, UserSession
 from entelia_std import authz, runtime
@@ -550,7 +550,7 @@ def test_two_workers_with_different_configured_limits_decide_alike():
 
 def test_a_prompt_that_comes_after_the_session_stopped_is_withdrawn_and_given_back():
     n = Net(UserSession(), None)
-    n.s = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc-0", phase=Phase.ENDED)
+    n.s = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc-0", phase=Phase.ENDED, step=Step.ENDED)
     iota = n.end(7, "UI")
     n.put(iota, P.Prompt("late?"))
     n.settle()

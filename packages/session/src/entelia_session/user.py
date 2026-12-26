@@ -27,8 +27,11 @@ holds its ends is sent ``Stop``, the provisioned services told, and the client t
 then the session's own executors, gives every end back and terminates: in this order no two executors hand back the
 two ends of one channel at once. Its alias stays bound in the Engine (engine.md §13).
 
-**Handlers only digest; the state functions act** (README §8a). The work steps are one plain helper, ``work``,
-called once by ``serve`` (``open``) and ``end`` (``ending``).
+**Handlers only digest; the state functions act** (README §8a). The control field is ``step``, one state per
+responsibility (session.md B.5); ``phase`` is only how far the session has gone. ``SELECT`` runs the bookkeeping K
+(``upkeep``: answers owed, releases, returned ends, withdrawn questions, finished lanes; it starts no request) and enters
+the one state that has work; that state does its one step and enters ``SELECT`` again, so every step has its own
+recovery point. The pure ``*_due`` methods say what each state has to do; ``SELECT`` and the state read the same one.
 
 Everything a user may see is in what ``U`` has committed (K4 egress, SEL21.4)."""
 
@@ -59,6 +62,7 @@ from .state import (
     Request,
     SessionState,
     Stage,
+    Step,
     Unresolved,
     Untold,
     most,
@@ -103,6 +107,10 @@ class For:
 
 
 OF_A_REQUEST = (For.DERIVE, For.SETTINGS, For.TASK, For.CONVERSATION, For.FILE)
+# the calls each state alone starts (B.5; ``check``): every other state, ``SELECT`` included, starts none
+STARTS_CALLS = {Step.ASK_ENDS: {For.DERIVE, For.SETTINGS}, Step.SPAWN: {For.TASK}, Step.RELAY: {For.CONVERSATION},
+                Step.FILES: {For.FILE}, Step.SETTLE: {For.CHECK, For.RECORD}, Step.ASK_UNTOLD: {For.UNTOLD},
+                Step.CLOSE_CONVERSATIONS: {For.CLOSE}, Step.CLOSE_SERVICES: {For.CLOSER}}
 
 
 # ---- notices of session-target/v1 (session.md §4.4) ------------------------------------------------------------
@@ -288,7 +296,7 @@ def effects_in(said: dict) -> list[dict]:
 
 class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     type = "std.session"
-    control_field = "phase"
+    control_field = "step"
     INIT = ("principal", "session", "alias", "r", "scoped", "lend", "descs", "children", "closers", "target", "limits", "admin_to",
             "next_key")
     # a target, the registry, an executor of the session, an Interaction or a Tool done with a resolver gives its end
@@ -307,6 +315,8 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             return False
         if before is None:
             return super().check(None, after)
+        if not {c.purpose for k, c in after.calls.items() if k not in before.calls} <= STARTS_CALLS.get(before.step, set()):
+            return False                    # B.5: an outside request is started only by the state that owns it
         return (before.principal, before.session, before.alias, before.limits) == (after.principal, after.session, after.alias, after.limits) \
             and before.next_seq <= after.next_seq and all(
                 r.digest == old.digest and ORDER.index(old.status) <= ORDER.index(r.status)
@@ -399,7 +409,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             s.fresh.append(L.seq_mark(seq))
         if op == "end" and not ending and r.status is Stage.ACCEPTED:
             s.fresh = []                    # the last of this commit
-            ctx.enter(Phase.ENDING)
+            s.phase = Phase.ENDING          # read by ``SELECT``: no handler enters a control state
 
     def take(self, s: SessionState, r: Request, value: dict) -> dict | None:
         """What an admitted request asks (I1), kept in ``r``; or ``U``'s own answer to it."""
@@ -493,7 +503,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def revoke(s: SessionState, value: dict) -> dict:
         """§3: the named operations (all, without ``scope``) leave ``to``'s delegations, with the same timing as a
         delegation: from the next commit's requests on. So the change is marked here (the commit's view still has the
-        delegation, R8) and made by ``work`` step 1; the answer names what goes."""
+        delegation, R8) and made by K1 (``upkeep``); the answer names what goes."""
         scope = value.get("scope")
         if scope is not None and (not isinstance(scope, list) or not all(q in DELEGABLE for q in scope)):
             return P.refused("bad_request")
@@ -600,7 +610,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     @handle(AdminEnd)
     def on_admin_end(self, ctx: HandlerContext[SessionState], m: AdminEnd) -> None:
-        """C2: a target's separate ``admin`` end, asked for: passed on unused to the managing party (``work`` step 4);
+        """C2: a target's separate ``admin`` end, asked for: passed on unused to the managing party (``HAND_OVER``);
         one not asked for is a stray, and goes back to the target over itself."""
         s, end = ctx.state, P.ep(m.end)
         name = self.conversation_of(s, ctx.via)
@@ -639,9 +649,13 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         match call.purpose:
             case For.DERIVE:                # one refused is left out
                 end = P.ep(P.ok_end(out)) if P.outcome(out) == "ok" else None
-                s.requests[about].ends[next(n for n, e in s.scoped.items() if e == call.to)] = end if ctx.owns(end) else None
+                r, n = s.requests[about], next(n for n, e in s.scoped.items() if e == call.to)
+                r.ends[n] = end if ctx.owns(end) else None
+                r.needs[f"derive:{n}"] = "ready" if r.ends[n] is not None else "failed"
             case For.SETTINGS:
-                s.requests[about].settings = user_settings(s.target, out)
+                r = s.requests[about]
+                r.settings = user_settings(s.target, out)
+                r.needs["settings"] = "ready" if P.outcome(out) == "ok" else "failed"
             case For.TASK | For.CONVERSATION if unread:
                 r = s.requests[about]
                 self.say(r, P.refused("closed"))
@@ -752,152 +766,25 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         """Who decides, and under what: the principal, or a delegation."""
         return {"by": r.by, "under": "principal" if r.by == s.principal else "delegation"}
 
-    # ---- what it does -------------------------------------------------------------------------------------------------
+    # ---- the bookkeeping K, at the top of every state (B.5) -----------------------------------------------------------
 
-    def work(self, ctx: TransitionContext[SessionState]) -> None:
-        """B.5's work steps, in order: a plain helper, not a state function (``serve`` and ``end`` each call it once)."""
+    def upkeep(self, ctx: TransitionContext[SessionState]) -> None:
+        """K, in every state, ``SELECT`` included. It starts no request to another executor and no outside effect: it
+        sends only answers already decided and ``release``, and closes or gives back ends that came back.
+        K1: the revocations of the commit before applied, ``fresh`` cleared (a large intake gets a commit of its own).
+        K2: answers owed, ``release`` (``tend``). K3: each end whose other end came back closed, the one field naming it
+        cleared (``closed``); a question whose asker gave ι back withdrawn (R4). K4: finished lanes dropped."""
         s = ctx.state
         self.revoked(s)
-        s.fresh = []                        # 1. no input of this commit is left
+        s.fresh = []
         if bounds.size(s.to_value()) > bounds.payload() // 16:
             ctx.commit()                    # what came has a commit of its own
-        if not s.joined and s.r is not None and ctx.owns(s.r):  # 2. SEL5.4: the registry is its environment
-            ctx.send(s.r, P.Member())
-            s.joined = True
-        self.tend(ctx)                      # 3, 3a: owed answers, releases, returned ends (``closed``)
-        self.hand_over(ctx)                 # 4
-        self.conversations(ctx)             # 5
-        self.drop_lanes(ctx)                # 6
-        self.withdraw(ctx)                  # 7
-        self.respond(ctx)                   # 8
-        self.drop_prompts(ctx)              # 9
-        self.ask_files(ctx)                 # 10
-        self.make_agents(ctx)               # 11
-        self.relay(ctx)                     # 12
-        self.settle_effects(ctx)            # 13
-
-    def prompts_only(self, ctx: TransitionContext[SessionState]) -> None:
-        """Steps 1, 3, 3a, 7, 8, 9: responses are taken in every phase, and a session-wide Interaction may still ask."""
-        self.revoked(ctx.state)
-        ctx.state.fresh = []
         self.tend(ctx)
         self.withdraw(ctx)
-        self.respond(ctx)
-        self.drop_prompts(ctx)
-
-    @state(Phase.OPEN)
-    def serve(self, ctx: TransitionContext[SessionState]) -> None:
-        self.work(ctx)
-
-    @state(Phase.ENDING)
-    def end(self, ctx: TransitionContext[SessionState]) -> None:
-        s = ctx.state
-        self.work(ctx)
-        # (b) every open conversation is closed, a running ``once`` one too
-        for name, c in self.paced(ctx, [(n, c) for n, c in s.conversations.items() if c.status == "open"], lambda _: L.ENTRY):
-            if c.end is not None and self.there(ctx, c.end):
-                c.status = "closing"        # its target hands over its duties and ends
-                self.call(ctx, c.end, {"op": "close"}, For.CLOSE, name)
-            else:
-                c.status = "closed"
-        # (d) a target that answered ``close`` and still holds its ends is asked to end
-        stopped = False
-        for c in s.conversations.values():
-            if c.status == "closed" and c.end is not None and not c.stopping and self.there(ctx, c.end) \
-                    and not any(x.to == c.end for x in s.calls.values()):
-                ctx.send(c.end, P.Stop())
-                c.stopping = stopped = True
-        if stopped:
-            ctx.commit()
-        # (c) once nothing runs: the closers; once they are settled, the answer
-        asked = self.each(s, Stage.ACCEPTED, "end")
-        if asked and not self.running(s):
-            self.close_services(ctx)
-            if all(c.st in SETTLED for c in s.closers.values()):
-                self.answer_end(s, asked[0][1])
-        # (e) a target left by a later ``end``: our spawn end goes back over it
-        for c in s.conversations.values():
-            if c.left and c.end is not None and not any(r.op == "end" and r.status is Stage.ACCEPTED for r in s.requests.values()) \
-                    and not any(x.to == c.end for x in s.calls.values()):
-                if ctx.owns(c.end):
-                    s.spawned = [e for e in s.spawned if e != c.end]
-                    ctx.transfer(c.end, via=c.end)
-                c.end, c.left, c.stopping = None, False, False
-        # (f) nothing left: the registry is told, then stopped
-        if not s.requests and not s.spawned and not s.untold and not s.handovers and self.quiet(ctx) \
-                and all(c.status == "closed" and c.ui is None for c in s.conversations.values()):
-            if s.r is not None and ctx.owns(s.r):
-                ctx.send(s.r, P.Leave())
-                ctx.send(s.r, P.Stop())
-            ctx.enter(Phase.LEAVING)
-
-    def answer_end(self, s: SessionState, r: Request) -> None:
-        """``ok``, or ``ok {cleanup_required}`` naming each service and conversation that did not confirm its end: a
-        closer's answer, a target's ``close`` answer that is not ``ok``, a ``stopping`` target, and (A8) an earlier
-        ``end``'s ``stopping`` target that has since ended (``{ended}``) or that this ``end`` leaves (``"left"``)."""
-        services = {n: c.out for n, c in sorted(s.closers.items()) if c.st != "settled"}
-        conversations: dict[str, Any] = {}
-        for n in self.reportable(s):
-            conversations[n] = {"ended": s.leftovers.get(n, {})}
-        for n, c in sorted(s.conversations.items()):
-            if c.left:
-                conversations[n] = "left"
-            elif c.stopping:
-                conversations[n] = "stopping"
-            elif c.close_out is not None and P.outcome(c.close_out) != "ok":
-                conversations[n] = c.close_out
-        left = {**services, **({"conversations": conversations} if conversations else {})}
-        self.say(r, P.ok({"cleanup_required": left} if left else {}))
-        r.names = sorted(n for n, c in s.conversations.items() if c.stopping and not c.left)
-
-    @state(Phase.LEAVING)
-    def leave(self, ctx: TransitionContext[SessionState]) -> None:
-        self.prompts_only(ctx)
-        if not ctx.owns(ctx.state.r):       # it has given every end back, this one too
-            for e in ctx.state.children.values():
-                if self.there(ctx, e):
-                    ctx.send(e, P.Stop())
-            ctx.enter(Phase.STOPPING)
-
-    @state(Phase.STOPPING)
-    def stop_own(self, ctx: TransitionContext[SessionState]) -> None:
-        s = ctx.state
-        self.prompts_only(ctx)
-        if s.children or any(r.op == "respond" and r.status is Stage.DISPATCHED for r in s.requests.values()) or not self.quiet(ctx):
-            return
-        for p in s.prompts:                 # nobody can answer them any more
-            if p.status == "pending":
-                self.settle_prompt(s, p, "withdrawn")
-        for r in [r for r in s.requests.values() if r.op == "respond" and r.status is Stage.ACCEPTED]:
-            self.say(r, P.refused("unknown_prompt"))
-        self.give_back(ctx)
-        ctx.enter(Phase.ENDED)
-
-    @state(Phase.ENDED)
-    def ended(self, ctx: TransitionContext[SessionState]) -> None:
-        s = ctx.state
-        late = [p for p in s.prompts if ctx.owns(p.iota)]
-        for p in late:                      # a ι that came after ``stop_own``: given back over itself
-            ctx.transfer(p.iota, via=p.iota)
-            s.prompts.remove(p)
-        if not late and not ctx.view.endpoints:
-            ctx.terminate()
-
-    @staticmethod
-    def each(s: SessionState, stage: Stage, *ops: str) -> list[tuple[str, Request]]:
-        """The requests in ``stage``, in the order of their numbers (R1)."""
-        return sorted(((k, r) for k, r in s.requests.items() if r.status is stage and r.op in ops), key=lambda x: x[1].seq)
-
-    @staticmethod
-    def running(s: SessionState) -> bool:
-        """A request is still being carried out, or a conversation is not closed (a dispatched response to a
-        withdrawn question is not running: nobody will reply to it; nor is a ``stopping`` target: ``end`` names it)."""
-        return any(c.status != "closed" for c in s.conversations.values()) or any(
-            r.op != "end" and not settled_for_release(s, r) and (r.op != "respond" or r.status is Stage.DISPATCHED)
-            for r in s.requests.values())
+        self.drop_lanes(ctx)
 
     def closed(self, s: SessionState, ends: set) -> None:
-        """Step 3a: an end whose other end came back is closed; the one field that names it is cleared."""
+        """K3: an end whose other end came back is closed; the one field that names it is cleared."""
         super().closed(s, ends)
         s.spawned = [e for e in s.spawned if e not in ends]
         s.untold = [u for u in s.untold if u.end not in ends]
@@ -914,41 +801,16 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         if s.admin_to in ends:
             s.admin_to = None
 
-    def hand_over(self, ctx: TransitionContext[SessionState]) -> None:
-        """Step 4: each received ``admin`` end, passed on unused to the managing party with ``managed``, or (a stray,
-        or with nobody to take it) given back to its target over itself."""
-        s = ctx.state
-        for h in s.handovers:
-            if h.to == "managed" and s.admin_to is not None and self.there(ctx, s.admin_to):
-                ctx.send(s.admin_to, Managed(s.session, h.conversation, s.principal, P.ref(h.end)))
-                ctx.transfer(h.end, via=s.admin_to)
-            elif ctx.owns(h.end):
-                ctx.transfer(h.end, via=h.end)
-        if s.handovers:
-            s.handovers = []
-            ctx.commit()
-
-    def conversations(self, ctx: TransitionContext[SessionState]) -> None:
-        """Step 5: a conversation whose target has ended has its Interaction stopped; one whose target and
-        Interaction are gone, named by no entry and no effect, goes (with its leftovers)."""
-        s = ctx.state
-        named = {r.conversation for r in s.requests.values()} | {n for r in s.requests.values() for n in r.names} \
-            | {e.conversation for e in s.effects}
-        changed = False
-        for name, c in list(s.conversations.items()):
-            if c.end is None and c.ui is not None and not c.ui_stopped and self.there(ctx, c.ui):
-                ctx.send(c.ui, P.Stop())
-                c.ui_stopped = changed = True
-            elif c.status == "closed" and c.end is None and c.ui is None and name not in named:
-                del s.conversations[name]
-                s.leftovers.pop(name, None)
-                changed = True
-        if changed:
-            ctx.commit()
+    def withdraw(self, ctx: TransitionContext[SessionState]) -> None:
+        """K3, R4: the asker is gone (the service returned its end of ι). No response to the question has a result; each
+        observes the withdrawal."""
+        for p in ctx.state.prompts:
+            if p.status == "pending" and self.whole(ctx, p.iota):
+                self.settle_prompt(ctx.state, p, "withdrawn")
 
     @staticmethod
     def drop_lanes(ctx: TransitionContext[SessionState]) -> None:
-        """R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the recorded
+        """K4, R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the recorded
         acknowledgement)."""
         s = ctx.state
         done = [n for n, ln in s.lanes.items() if L.finished(ln)]
@@ -958,42 +820,54 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             ctx.commit()
             s.lanes = {n: ln for n, ln in s.lanes.items() if n not in done}
 
-    # ---- questions ------------------------------------------------------------------------------------------------------
+    # ---- what each state has to do: pure reads of the state and the view (B.5) ------------------------------------------
+
+    @staticmethod
+    def each(s: SessionState, stage: Stage, *ops: str) -> list[tuple[str, Request]]:
+        """The requests in ``stage``, in the order of their numbers (R1)."""
+        return sorted(((k, r) for k, r in s.requests.items() if r.status is stage and r.op in ops), key=lambda x: x[1].seq)
+
+    @staticmethod
+    def running(s: SessionState) -> bool:
+        """A request is still being carried out, or a conversation is not closed (a dispatched response to a
+        withdrawn question is not running: nobody will reply to it; nor is a ``stopping`` target: ``end`` names it)."""
+        return any(c.status != "closed" for c in s.conversations.values()) or any(
+            r.op != "end" and not settled_for_release(s, r) and (r.op != "respond" or r.status is Stage.DISPATCHED)
+            for r in s.requests.values())
 
     @staticmethod
     def whole(ctx: TransitionContext[SessionState], iota: Endpoint) -> bool:
         """ι's two ends are both here, with nothing unread on either (R4)."""
         return ctx.owns(iota) and ctx.owns(iota.dual) and not ctx.view.unread(iota) and not ctx.view.unread(iota.dual)
 
-    def withdraw(self, ctx: TransitionContext[SessionState]) -> None:
-        """R4: the asker is gone (the service returned its end of ι). No response to the question has a result; each
-        observes the withdrawal."""
-        for p in ctx.state.prompts:
-            if p.status == "pending" and self.whole(ctx, p.iota):
-                self.settle_prompt(ctx.state, p, "withdrawn")
+    @staticmethod
+    def files(ctx: TransitionContext[SessionState]) -> Endpoint | None:
+        """The session's scoped end to a workspace (by its description's kind), if it is held."""
+        s = ctx.state
+        name = next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
+        return s.scoped[name] if name is not None and ctx.owns(s.scoped[name]) else None
 
-    def respond(self, ctx: TransitionContext[SessionState]) -> None:
-        """R2, R3: for each pending prompt one ``Respond``, the first one's, with its responder; the next only if the
-        service refuses it."""
+    @staticmethod
+    def conversation(s: SessionState, r: Request) -> Conversation | None:
+        return s.conversations.get(r.conversation) if r.conversation is not None else None
+
+    def responses_due(self, ctx: TransitionContext[SessionState]) -> list[tuple[Prompt, Request]]:
+        """``RESPOND``'s work: per pending prompt with nothing sent and ι held, its first accepted response (by ``seq``)."""
         s = ctx.state
         pending = {prompt_id(p.iota): p for p in s.prompts if p.status == "pending" and p.sent is None and self.there(ctx, p.iota)}
-        first: dict[str, tuple[str, Request]] = {}
-        for k, r in self.each(s, Stage.ACCEPTED, "respond"):
+        first: dict[str, Request] = {}
+        for _, r in self.each(s, Stage.ACCEPTED, "respond"):
             if r.prompt in pending:
-                first.setdefault(r.prompt, (k, r))
-        for pid, (_, r) in first.items():
-            p = pending[pid]
-            p.sent, r.status = r.seq, Stage.DISPATCHED
-            ctx.send(p.iota, P.Respond(iota=P.ref(p.iota)["chan"], request=r.seq, answer=r.answer, principal=r.by))
-            ctx.commit()
+                first.setdefault(r.prompt, r)
+        return [(pending[pid], r) for pid, r in first.items()]
 
-    def drop_prompts(self, ctx: TransitionContext[SessionState]) -> None:
-        """R5: a settled prompt no unreleased response names, outside the last ``settled_prompts``, goes, and ι with it:
-        closed here, or U's end given back through ι so that the service closes it. Those kept take no more than half the
-        bytes headroom holds, but always the last one is."""
+    def prompts_due(self, ctx: TransitionContext[SessionState]) -> list[Prompt]:
+        """``DROP_PROMPTS``'s work (R5): settled prompts no unreleased response names, outside the last ``settled_prompts``
+        (those kept take no more than half the bytes headroom holds, but always the last one is), whose ι can go: wholly
+        ours with nothing unread, or ours to give back. One with something unread on ι stays."""
         s, lim = ctx.state, self.limits(ctx.state)
         def latest_first(p: Prompt) -> int:
-            assert p.settled is not None    # set together with its status (``respond``)
+            assert p.settled is not None    # set together with its status (``settle_prompt``)
             return -p.settled
         settled = sorted((p for p in s.prompts if p.status != "pending"), key=latest_first)
         left, kept_ = lim["bytes_headroom"] // 2, 0
@@ -1003,105 +877,311 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 break
             kept_ += 1
         names = {r.prompt for r in s.requests.values() if r.op == "respond"}
-        for p in [p for p in settled[kept_:] if prompt_id(p.iota) not in names]:
-            if self.whole(ctx, p.iota):
-                ctx.close(p.iota)
-            elif ctx.owns(p.iota) and not ctx.owns(p.iota.dual):
-                ctx.transfer(p.iota, via=p.iota)
-            else:
-                continue                    # something is unread on it
-            s.prompts.remove(p)
-        ctx.commit()
+        return [p for p in settled[kept_:] if prompt_id(p.iota) not in names
+                and (self.whole(ctx, p.iota) or ctx.owns(p.iota) and not ctx.owns(p.iota.dual))]
 
-    # ---- files ------------------------------------------------------------------------------------------------------------
+    def retirements_due(self, ctx: TransitionContext[SessionState]) -> tuple[list[Conversation], list[str]]:
+        """``RETIRE``'s work: conversations whose target has ended and whose Interaction is still to be stopped; and those
+        whose target and Interaction are both gone, named by no entry and no effect."""
+        s = ctx.state
+        named = {r.conversation for r in s.requests.values()} | {n for r in s.requests.values() for n in r.names} \
+            | {e.conversation for e in s.effects}
+        stop = [c for c in s.conversations.values() if c.end is None and c.ui is not None and not c.ui_stopped
+                and self.there(ctx, c.ui)]
+        gone = [n for n, c in s.conversations.items() if c.status == "closed" and c.end is None and c.ui is None and n not in named]
+        return stop, gone
+
+    def read_room(self, s: SessionState) -> bool:
+        """There is room for one more read's answer (R9)."""
+        lim = self.limits(s)
+        return bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.content() <= lim["bytes"] - lim["bytes_headroom"]
 
     @staticmethod
-    def files(ctx: TransitionContext[SessionState]) -> Endpoint | None:
-        """The session's scoped end to a workspace (by its description's kind), if it is held."""
-        s = ctx.state
-        name = next((n for n in sorted(s.scoped) if (s.descs.get(n) or {}).get("kind") == "workspace"), None)
-        return s.scoped[name] if name is not None and ctx.owns(s.scoped[name]) else None
+    def read_out(s: SessionState) -> bool:
+        return any(x.op == "file" and x.status is Stage.DISPATCHED and x.file is not None and x.file["op"] in L.READS
+                   for x in s.requests.values())
 
+    def files_due(self, ctx: TransitionContext[SessionState]) -> bool:
+        """``FILES``'s work: an accepted ``file``, unless the first is a read with no room that waits for another read."""
+        first = next(iter(self.each(ctx.state, Stage.ACCEPTED, "file")), None)
+        if first is None:
+            return False
+        f = first[1].file
+        assert f is not None                # a file request is taken only with one
+        return not (self.files(ctx) is not None and f["op"] in L.READS and not self.read_room(ctx.state) and self.read_out(ctx.state))
+
+    @staticmethod
+    def target_env(ctx: TransitionContext[SessionState]) -> bool:
+        """A target's environment is here: ``r`` held, or none configured."""
+        return ctx.state.r is None or ctx.owns(ctx.state.r)
+
+    def asks_due(self, ctx: TransitionContext[SessionState]) -> bool:
+        """``ASK_ENDS``'s work: an accepted ``task``/``open``, or a start with a need ``wanted``."""
+        s = ctx.state
+        return self.target_env(ctx) and bool(self.each(s, Stage.ACCEPTED, *STARTS) or any(
+            "wanted" in r.needs.values() for _, r in self.each(s, Stage.MAKING, *STARTS)))
+
+    def spawns_due(self, ctx: TransitionContext[SessionState]) -> list[tuple[str, Request]]:
+        """``SPAWN``'s work: starts with every need answered (none ``wanted`` or ``asked``)."""
+        if not self.target_env(ctx):
+            return []
+        return [(k, r) for k, r in self.each(ctx.state, Stage.MAKING, *STARTS)
+                if not {"wanted", "asked"} & set(r.needs.values())]
+
+    def relays_due(self, s: SessionState) -> list[tuple[str, Request]]:
+        """``RELAY``'s work: accepted relayed entries; a ``resolve`` with no conversation is ``SETTLE``'s."""
+        return [(k, r) for k, r in self.each(s, Stage.ACCEPTED, *RELAYED) if r.op != "resolve" or self.conversation(s, r) is not None]
+
+    def settles_due(self, ctx: TransitionContext[SessionState]) -> bool:
+        """``SETTLE``'s work: an accepted ``resolve`` of an effect ``U`` owns (no conversation) that is not waiting for a
+        check already asked; or a decided effect not recorded, with no ``RECORD`` out."""
+        s = ctx.state
+        for _, r in self.each(s, Stage.ACCEPTED, "resolve"):
+            assert r.resolve is not None    # a resolve is taken only with one
+            e = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
+            if self.conversation(s, r) is None and not (e is not None and e.decision is None and ctx.owns(e.end) and e.asked is not None):
+                return True
+        return bool(self.records_due(ctx))
+
+    @staticmethod
+    def records_due(ctx: TransitionContext[SessionState]) -> list[Unresolved]:
+        s = ctx.state
+        telling = {c.about for c in s.calls.values() if c.purpose == For.RECORD}
+        return [e for e in s.effects if e.decision is not None and e.unrecorded is None and e.call_id not in telling and ctx.owns(e.end)]
+
+    def untold_room(self, s: SessionState) -> bool:
+        return bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.answer() <= self.limits(s)["bytes"]
+
+    def stops_due(self, ctx: TransitionContext[SessionState]) -> list[Conversation]:
+        """``STOP_TARGETS``'s work: a target that answered ``close`` and still holds its ends, no call out on it."""
+        s = ctx.state
+        return [c for c in s.conversations.values() if c.status == "closed" and c.end is not None and not c.stopping
+                and self.there(ctx, c.end) and not any(x.to == c.end for x in s.calls.values())]
+
+    def leavings_due(self, ctx: TransitionContext[SessionState]) -> list[Conversation]:
+        """``LEAVE_TARGETS``'s work: a target a later ``end`` left, once that ``end`` is answered and no call is out on it."""
+        s = ctx.state
+        if self.each(s, Stage.ACCEPTED, "end"):
+            return []
+        return [c for c in s.conversations.values() if c.left and c.end is not None and not any(x.to == c.end for x in s.calls.values())]
+
+    def next_step(self, ctx: TransitionContext[SessionState]) -> Step | None:
+        """``SELECT``'s choice, in B.5's priority order: the first state with work, or none."""
+        s = ctx.state
+        if s.handovers:
+            return Step.HAND_OVER
+        if self.responses_due(ctx):
+            return Step.RESPOND
+        if self.prompts_due(ctx):
+            return Step.DROP_PROMPTS
+        if s.phase in (Phase.OPEN, Phase.ENDING):
+            stop, gone = self.retirements_due(ctx)
+            for due, step in ((stop or gone, Step.RETIRE), (self.files_due(ctx), Step.FILES), (self.asks_due(ctx), Step.ASK_ENDS),
+                              (self.spawns_due(ctx), Step.SPAWN), (self.relays_due(s), Step.RELAY),
+                              (self.settles_due(ctx), Step.SETTLE), (s.untold and self.untold_room(s), Step.ASK_UNTOLD)):
+                if due:
+                    return step
+        if s.phase is Phase.ENDING:
+            quiet_end = bool(self.each(s, Stage.ACCEPTED, "end")) and not self.running(s)
+            if any(c.status == "open" for c in s.conversations.values()):
+                return Step.CLOSE_CONVERSATIONS
+            if self.stops_due(ctx):
+                return Step.STOP_TARGETS
+            if quiet_end and any(c.st == "held" for c in s.closers.values()):
+                return Step.CLOSE_SERVICES
+            if quiet_end and all(c.st in SETTLED for c in s.closers.values()):
+                return Step.ANSWER_END
+            if self.leavings_due(ctx):
+                return Step.LEAVE_TARGETS
+            if not s.requests and not s.spawned and not s.untold and not s.handovers and self.quiet(ctx) \
+                    and all(c.status == "closed" and c.ui is None for c in s.conversations.values()):
+                return Step.LEAVE
+        if s.phase is Phase.LEAVING and not ctx.owns(s.r):
+            return Step.STOP_CHILDREN
+        if s.phase is Phase.STOPPING and not s.children and self.quiet(ctx) \
+                and not any(r.op == "respond" and r.status is Stage.DISPATCHED for r in s.requests.values()):
+            return Step.GIVE_BACK
+        return None
+
+    # ---- the state functions (B.5): each begins with K; each but ``SELECT`` and ``ENDED`` ends by entering the next ------
+
+    @state(Step.SELECT)
+    def select(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: inputs, answers, notices, returned ends. Sends: K's only. Next: ``next_step``, or rests."""
+        self.upkeep(ctx)
+        if (step := self.next_step(ctx)) is not None:
+            ctx.enter(step)
+
+    @state(Step.JOIN)
+    def join(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: its creation. Sends: ``member`` on ``r`` (SEL5.4: the registry is its environment). Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.r is not None and ctx.owns(s.r):
+            ctx.send(s.r, P.Member())
+        ctx.enter(Step.SELECT)
+
+    @state(Step.HAND_OVER)
+    def hand_over(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: ``handovers`` (an ``admin_end``). Sends: each received ``admin`` end passed on unused to the managing
+        party with ``managed``, or (a stray, or with nobody to take it) given back to its target over itself. Next:
+        SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for h in s.handovers:
+            if h.to == "managed" and s.admin_to is not None and self.there(ctx, s.admin_to):
+                ctx.send(s.admin_to, Managed(s.session, h.conversation, s.principal, P.ref(h.end)))
+                ctx.transfer(h.end, via=s.admin_to)
+            elif ctx.owns(h.end):
+                ctx.transfer(h.end, via=h.end)
+        s.handovers = []
+        ctx.enter(Step.SELECT)
+
+    @state(Step.RESPOND)
+    def respond(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: an accepted ``respond`` to a pending prompt with nothing sent. Sends: per prompt one ``Respond`` on ι,
+        the first response's, with its responder (R2, R3); the next only if the service refuses it. One commit per
+        prompt. Next: SELECT."""
+        self.upkeep(ctx)
+        for n, (p, r) in enumerate(self.responses_due(ctx)):
+            if n:
+                ctx.commit()
+            p.sent, r.status = r.seq, Stage.DISPATCHED
+            ctx.send(p.iota, P.Respond(iota=P.ref(p.iota)["chan"], request=r.seq, answer=r.answer, principal=r.by))
+        ctx.enter(Step.SELECT)
+
+    @state(Step.DROP_PROMPTS)
+    def drop_prompts(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: settled prompts beyond those kept (``prompts_due``). Sends: ι closed when wholly ours, else ``U``'s
+        end given back through ι so that the service closes it. Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for p in self.prompts_due(ctx):
+            if self.whole(ctx, p.iota):
+                ctx.close(p.iota)
+            else:
+                ctx.transfer(p.iota, via=p.iota)
+            s.prompts.remove(p)
+        ctx.enter(Step.SELECT)
+
+    @state(Step.RETIRE)
+    def retire(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a target's end back. Sends: ``Stop`` on the conversation's Interaction (``ui_stopped`` in the same
+        commit); a conversation whose target and Interaction are gone, named by nothing, goes with its leftovers. Next:
+        SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        stop, gone = self.retirements_due(ctx)
+        for c in stop:
+            assert c.ui is not None         # ``retirements_due``
+            ctx.send(c.ui, P.Stop())
+            c.ui_stopped = True
+        for name in gone:
+            del s.conversations[name]
+            s.leftovers.pop(name, None)
+        ctx.enter(Step.SELECT)
+
+    @state(Step.FILES)
     def ask_files(self, ctx: TransitionContext[SessionState]) -> None:
-        """A file of the session's workspace scope, through the session's own end: the Workspace answers within the
-        principal's scope only. A read waits while there is no room for its answer and another read is still to be
-        answered; with none, it is refused (R9)."""
-        s, end, lim = ctx.state, self.files(ctx), self.limits(ctx.state)
-        for k, r in self.each(s, Stage.ACCEPTED, "file"):
+        """Waits for: accepted ``file`` requests. Sends: each through the session's own Workspace end, which answers
+        within the principal's scope only (``FILE``); one commit per request. A read waits while there is no room for its
+        answer and another read is still out; with none out it is refused (R9). Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        end = self.files(ctx)
+        for n, (k, r) in enumerate(self.each(s, Stage.ACCEPTED, "file")):
+            if n:
+                ctx.commit()
+            assert r.file is not None       # a file request is taken only with one
             if end is None:
                 self.say(r, P.refused("no_files"))
-                continue
-            assert r.file is not None       # a file request is taken only with one
-            if r.file["op"] in L.READS and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.content() \
-                    > lim["bytes"] - lim["bytes_headroom"]:
-                if any(x.op == "file" and x.status is Stage.DISPATCHED and x.file is not None and x.file["op"] in L.READS for x in s.requests.values()):
-                    return
+            elif r.file["op"] in L.READS and not self.read_room(s):
+                if self.read_out(s):
+                    break                   # it waits for that answer
                 self.say(r, P.refused("quota"))
-                continue
-            r.status = Stage.DISPATCHED
-            self.call(ctx, end, {**r.file, "origin": s.session}, For.FILE, k)
-            r.file = brief(r.file)
-            ctx.commit()
+            else:
+                r.status = Stage.DISPATCHED
+                self.call(ctx, end, {**r.file, "origin": s.session}, For.FILE, k)
+                r.file = brief(r.file)
+        ctx.enter(Step.SELECT)
 
-    # ---- targets ------------------------------------------------------------------------------------------------------------
-
-    def make_agents(self, ctx: TransitionContext[SessionState]) -> None:
-        """For each request that makes one: what its target needs is asked for; when all has come, the target."""
+    @state(Step.ASK_ENDS)
+    def ask_ends(self, ctx: TransitionContext[SessionState]) -> None:
+        """First half of a start. Waits for: an accepted ``task``/``open`` (it becomes ``making`` with its ``needs``: a new
+        end of each scoped service, made by the service (SEL11 W1, ``derive`` or its ``lend`` call), and the user's
+        settings file), or a need ``wanted``. Sends: every wanted need's call together, each recorded ``asked`` in the
+        commit that sends it. Next: SELECT; the answers are recorded by their handlers and ``SPAWN`` acts on them later."""
         s = ctx.state
-        if s.r is not None and not ctx.owns(s.r):
-            return                          # its environment is not here (it never is without a registry: none is given)
+        self.upkeep(ctx)
+        files, path = self.files(ctx), settings_path(s.target)
         for _, r in self.each(s, Stage.ACCEPTED, *STARTS):
             r.status = Stage.MAKING
-        for k, r in self.each(s, Stage.MAKING, *STARTS):
-            asked = {(c.purpose, c.to) for c in s.calls.values() if c.about == k}
-            # a new end of the same scope, made by the service (SEL11 W1): ``derive``, or its ``lend`` call
-            due: list[tuple[str, Endpoint, dict[str, Any]]] = [(For.DERIVE, e, s.lend.get(n, {"op": "derive"}))
-                                                                for n, e in s.scoped.items() if n not in r.ends and ctx.owns(e)]
-            if (path := settings_path(s.target)) and r.settings is None and (files := self.files(ctx)):
-                due.append((For.SETTINGS, files, {"op": "read", "path": path, "length": 4 * SETTINGS_MAX}))
-            for purpose, to, req in self.paced(ctx, [d for d in due if d[:2] not in asked], lambda _: L.ENTRY):
-                self.call(ctx, to, req, purpose, k)
-            if not any(c.about == k and c.purpose in (For.DERIVE, For.SETTINGS) for c in s.calls.values()):
-                self.make_agent(ctx, k, r)
-                ctx.commit()
+            r.needs = {f"derive:{n}": "wanted" for n, e in s.scoped.items() if ctx.owns(e)}
+            if path and files is not None:
+                r.needs["settings"] = "wanted"
+        wanted = [(k, r, need) for k, r in self.each(s, Stage.MAKING, *STARTS) for need, st in r.needs.items() if st == "wanted"]
+        for k, r, need in self.paced(ctx, wanted, lambda _: L.ENTRY):
+            if need == "settings":
+                to, req, purpose = files, {"op": "read", "path": path, "length": 4 * SETTINGS_MAX}, For.SETTINGS
+            else:
+                name = need.split(":", 1)[1]
+                to, req, purpose = s.scoped.get(name), s.lend.get(name, {"op": "derive"}), For.DERIVE
+            if to is None or not ctx.owns(to):
+                r.needs[need] = "failed"    # its service is gone: the target gets nothing of it
+                continue
+            self.call(ctx, to, req, purpose, k)
+            r.needs[need] = "asked"
+        ctx.enter(Step.SELECT)
 
-    def make_agent(self, ctx: TransitionContext[SessionState], k: str, r: Request) -> None:
-        """One commit: the target, its environment a new end to ``R`` (if the session has one), its tools the ends that
-        came and its conversation's own Interaction, and its task. The conversation is named by the spawn channel's name
-        (request-identity.md §6 item 3): never reused, restores included."""
+    @state(Step.SPAWN)
+    def spawn(self, ctx: TransitionContext[SessionState]) -> None:
+        """Second half of a start. Waits for: a ``making`` entry with every need answered. Sends, in one commit per entry:
+        the target, its environment a new end to ``R`` (if the session has one), its tools the ends that came and its
+        conversation's own Interaction, and its task (``TASK``); or, if the target's own initialization contract refuses
+        it, the derived ends back and own ``bad_target``. The conversation is named by the spawn channel's name
+        (request-identity.md §6 item 3): never reused, restores included. Next: SELECT."""
         s = ctx.state
-        target, given = s.target["type"], {**agent_init(s, "", r.op), **(r.settings or {})}
-        tools = {n: e for n, e in r.ends.items() if e is not None and ctx.owns(e)}
-        r.ends = {}
-        ui_type = interaction_type(s)
-        probe = {**given, **({"env": P.endpoint_env(PROBE)} if s.r is not None else {}),
-                 "tools": dict.fromkeys([*tools, *(["interaction"] if ui_type else [])], PROBE)}
-        admin = s.admin_to is not None and self.takes(target, {**probe, "admin": "separate"})
-        if not admin and not self.takes(target, probe):  # the target's own initialization contract decides
-            for e in tools.values():
-                ctx.transfer(e, via=e)
-            return self.say(r, P.refused("bad_target"))
-        registry = ctx.duplicate(s.r) if s.r is not None else None
-        ui = ctx.spawn(ui_type, lambda me: {"parent": P.ref(me)}) if ui_type else None
-        if ui is not None:
-            tools["interaction"] = ctx.duplicate(ui)     # its ask end
+        self.upkeep(ctx)
+        for n, (k, r) in enumerate(self.spawns_due(ctx)):
+            if n:
+                ctx.commit()
+            r.needs = {}
+            target, given = s.target["type"], {**agent_init(s, "", r.op), **(r.settings or {})}
+            tools = {name: e for name, e in r.ends.items() if e is not None and ctx.owns(e)}
+            r.ends = {}
+            ui_type = interaction_type(s)
+            probe = {**given, **({"env": P.endpoint_env(PROBE)} if s.r is not None else {}),
+                     "tools": dict.fromkeys([*tools, *(["interaction"] if ui_type else [])], PROBE)}
+            admin = s.admin_to is not None and self.takes(target, {**probe, "admin": "separate"})
+            if not admin and not self.takes(target, probe):
+                for e in tools.values():
+                    ctx.transfer(e, via=e)
+                self.say(r, P.refused("bad_target"))
+                continue
+            registry = ctx.duplicate(s.r) if s.r is not None else None
+            ui = ctx.spawn(ui_type, lambda me: {"parent": P.ref(me)}) if ui_type else None
+            if ui is not None:
+                tools["interaction"] = ctx.duplicate(ui)     # its ask end
 
-        def params(me: Endpoint) -> dict:
-            named = agent_init(s, prompt_id(me), r.op)
-            return {**given, **{f: named[f] for f in ("home", "stream") if f in session_fields(s.target)},
-                    **({"env": P.endpoint_env(P.ref(registry))} if registry is not None else {}),
-                    **({"admin": "separate"} if admin else {}), "tools": {n: P.ref(e) for n, e in tools.items()}}
-        agent = ctx.spawn(target, params)
-        for e in (*([registry] if registry is not None else []), *tools.values()):
-            ctx.transfer(e, via=agent)
-        s.spawned.append(agent)
-        r.conversation = prompt_id(agent)
-        s.conversations[r.conversation] = Conversation(agent, once=r.op == "task", ui=ui, admin_asked=admin)
-        if r.op == "open":                  # until closed; its messages are relayed
-            return self.say(r, P.ok({"conversation": r.conversation}))
-        r.status = Stage.DISPATCHED
-        self.call(ctx, agent, {"op": "task", **said_of(r)}, For.TASK, k)
-        r.text, r.input = brief(r.text), digest_of(r.input)
+            def params(me: Endpoint, r: Request = r, tools: dict = tools, registry: Endpoint | None = registry,
+                       admin: bool = admin, given: dict = given) -> dict:
+                named = agent_init(s, prompt_id(me), r.op)
+                return {**given, **{f: named[f] for f in ("home", "stream") if f in session_fields(s.target)},
+                        **({"env": P.endpoint_env(P.ref(registry))} if registry is not None else {}),
+                        **({"admin": "separate"} if admin else {}), "tools": {name: P.ref(e) for name, e in tools.items()}}
+            agent = ctx.spawn(target, params)
+            for e in (*([registry] if registry is not None else []), *tools.values()):
+                ctx.transfer(e, via=agent)
+            s.spawned.append(agent)
+            r.conversation = prompt_id(agent)
+            s.conversations[r.conversation] = Conversation(agent, once=r.op == "task", ui=ui, admin_asked=admin)
+            if r.op == "open":              # until closed; its messages are relayed
+                self.say(r, P.ok({"conversation": r.conversation}))
+                continue
+            r.status = Stage.DISPATCHED
+            self.call(ctx, agent, {"op": "task", **said_of(r)}, For.TASK, k)
+            r.text, r.input = brief(r.text), digest_of(r.input)
+        ctx.enter(Step.SELECT)
 
     @staticmethod
     def takes(target: str, params: dict) -> bool:
@@ -1111,13 +1191,16 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             return False
         return True
 
+    @state(Step.RELAY)
     def relay(self, ctx: TransitionContext[SessionState]) -> None:
-        """To the conversation's target; answered with its answer. A decision on an effect whose target has ended is ours."""
+        """Waits for: accepted relayed entries. Sends: each to its conversation's target (``CONVERSATION``), answered with
+        its answer; one commit per entry. A conversation not open, or its target gone: own ``closed``. Next: SELECT."""
         s = ctx.state
-        for k, r in self.each(s, Stage.ACCEPTED, *RELAYED):
-            c = s.conversations.get(r.conversation) if r.conversation is not None else None
-            if c is None and r.op == "resolve":
-                continue                    # ``settle_effects``
+        self.upkeep(ctx)
+        for n, (k, r) in enumerate(self.relays_due(s)):
+            if n:
+                ctx.commit()
+            c = self.conversation(s, r)
             if c is None or c.status != "open" or c.end is None or not self.there(ctx, c.end):
                 self.say(r, P.refused("closed"))
                 continue
@@ -1134,11 +1217,20 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             r.status = Stage.DISPATCHED
             self.call(ctx, c.end, {"op": r.op, **said}, For.CONVERSATION, k)
             r.text, r.input, r.resolve = brief(r.text), digest_of(r.input), brief(r.resolve)
-            ctx.commit()
+        ctx.enter(Step.SELECT)
 
-    def settle_effects(self, ctx: TransitionContext[SessionState]) -> None:
+    @state(Step.SETTLE)
+    def settle(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: an accepted ``resolve`` of an effect whose target ended, or a decision committed and not recorded.
+        Sends: ``check_effect`` through the effect's resolver (``CHECK``); ``record_resolution`` with the decision
+        (``RECORD``), which needs its check's answer and so comes in a later activation. One commit per send. Next:
+        SELECT."""
         s = ctx.state
+        self.upkeep(ctx)
+        sent = False
         for k, r in self.each(s, Stage.ACCEPTED, "resolve"):
+            if self.conversation(s, r) is not None:
+                continue                    # RELAY's
             assert r.resolve is not None    # a resolve is taken only with one
             e = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
             if e is None or e.decision is not None:
@@ -1146,25 +1238,162 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             elif not ctx.owns(e.end):
                 self.say(r, P.refused("closed"))
             elif e.asked is None:           # else it waits for the decision being made
-                e.asked = k
+                if sent:
+                    ctx.commit()
+                e.asked, sent = k, True
                 self.call(ctx, e.end, {"op": "check_effect", "call_id": e.call_id, "disposition": r.resolve["disposition"],
                                        "evidence": r.resolve.get("evidence")}, For.CHECK, e.call_id)
+        for e in self.records_due(ctx):
+            if sent:
                 ctx.commit()
-        telling = {c.about for c in s.calls.values() if c.purpose == For.RECORD}
-        for e in [e for e in s.effects if e.decision is not None and e.unrecorded is None and e.call_id not in telling and ctx.owns(e.end)]:
+            sent = True
             self.call(ctx, e.end, {"op": "record_resolution", "call_id": e.call_id, "resolution": e.decision}, For.RECORD, e.call_id)
-            ctx.commit()
-        while s.untold and bounds.size(s.to_value()) + L.outstanding(s.requests) + bounds.answer() <= self.limits(s)["bytes"]:
-            u = s.untold.pop(0)             # it ends only when it has told everything
+        ctx.enter(Step.SELECT)
+
+    @state(Step.ASK_UNTOLD)
+    def ask_untold(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a target that ended with ``more`` to name, and room for its answer. Sends: ``unresolved`` on its end
+        (``UNTOLD``), one commit per ask; it ends only when it has told everything. Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        n = 0
+        while s.untold and self.untold_room(s):
+            if n:
+                ctx.commit()
+            n += 1
+            u = s.untold.pop(0)
             if self.there(ctx, u.end):
                 self.call(ctx, u.end, {"op": "unresolved"}, For.UNTOLD, u.conversation or "")
-            ctx.commit()
+        ctx.enter(Step.SELECT)
 
+    @state(Step.CLOSE_CONVERSATIONS)
+    def close_conversations(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: ``end`` admitted, an open conversation (a running ``once`` one too). Sends: ``close`` to each target
+        there (``CLOSE``), recorded ``closing`` in the commit that sends it; one with no target is ``closed``. Next:
+        SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for name, c in self.paced(ctx, [(n, c) for n, c in s.conversations.items() if c.status == "open"], lambda _: L.ENTRY):
+            if c.end is not None and self.there(ctx, c.end):
+                c.status = "closing"        # its target hands over its duties and ends
+                self.call(ctx, c.end, {"op": "close"}, For.CLOSE, name)
+            else:
+                c.status = "closed"
+        ctx.enter(Step.SELECT)
+
+    @state(Step.STOP_TARGETS)
+    def stop_targets(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a target that answered ``close`` and still holds its ends. Sends: ``Stop`` on its spawn channel,
+        ``stopping`` in the same commit. Next: SELECT."""
+        self.upkeep(ctx)
+        for c in self.stops_due(ctx):
+            assert c.end is not None        # ``stops_due``
+            ctx.send(c.end, P.Stop())
+            c.stopping = True
+        ctx.enter(Step.SELECT)
+
+    @state(Step.CLOSE_SERVICES)
     def close_services(self, ctx: TransitionContext[SessionState]) -> None:
-        """Each provisioned service's configured end call (a Sandbox's ``dispose``: its runtime and its runs removed)."""
+        """Waits for: ``end`` accepted, nothing running, a closer ``held``. Sends: each provisioned service's configured end
+        call (a Sandbox's ``dispose``; ``CLOSER``), ``sent`` in the commit that sends it; one whose end is gone is refused
+        ``not_held``. Next: SELECT."""
+        self.upkeep(ctx)
         for n, c in self.paced(ctx, [(n, c) for n, c in sorted(ctx.state.closers.items()) if c.st == "held"], lambda _: 4 * bounds.SMALL):
             if ctx.owns(c.end):
                 c.st = "sent"
                 self.call(ctx, c.end, c.call, For.CLOSER, n)
             else:
                 c.st, c.out, c.retry = "refused", P.refused("not_held"), False
+        ctx.enter(Step.SELECT)
+
+    @state(Step.ANSWER_END)
+    def answer_end(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: ``end`` accepted, nothing running, every closer settled. Sends: nothing; the entry's answer is ``ok``,
+        or ``ok {cleanup_required}`` naming each service and conversation that did not confirm its end: a closer's
+        answer, a target's ``close`` answer that is not ``ok``, a ``stopping`` target, and (A8) an earlier ``end``'s
+        ``stopping`` target that has since ended (``{ended}``) or that this ``end`` leaves (``"left"``). Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        asked = self.each(s, Stage.ACCEPTED, "end")
+        if asked and not self.running(s) and all(c.st in SETTLED for c in s.closers.values()):
+            r = asked[0][1]
+            services = {n: c.out for n, c in sorted(s.closers.items()) if c.st != "settled"}
+            conversations: dict[str, Any] = {}
+            for n in self.reportable(s):
+                conversations[n] = {"ended": s.leftovers.get(n, {})}
+            for n, c in sorted(s.conversations.items()):
+                if c.left:
+                    conversations[n] = "left"
+                elif c.stopping:
+                    conversations[n] = "stopping"
+                elif c.close_out is not None and P.outcome(c.close_out) != "ok":
+                    conversations[n] = c.close_out
+            left = {**services, **({"conversations": conversations} if conversations else {})}
+            self.say(r, P.ok({"cleanup_required": left} if left else {}))
+            r.names = sorted(n for n, c in s.conversations.items() if c.stopping and not c.left)
+        ctx.enter(Step.SELECT)
+
+    @state(Step.LEAVE_TARGETS)
+    def leave_targets(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a target a later ``end`` left. Sends: our spawn end given back over it, in the commit that clears
+        it. Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for c in self.leavings_due(ctx):
+            if c.end is not None and ctx.owns(c.end):
+                s.spawned = [e for e in s.spawned if e != c.end]
+                ctx.transfer(c.end, via=c.end)
+            c.end, c.left, c.stopping = None, False, False
+        ctx.enter(Step.SELECT)
+
+    @state(Step.LEAVE)
+    def leave(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: everything said and released. Sends: ``leave`` and ``Stop`` on ``r``. ``phase = leaving``. Next:
+        SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.r is not None and ctx.owns(s.r):
+            ctx.send(s.r, P.Leave())
+            ctx.send(s.r, P.Stop())
+        s.phase = Phase.LEAVING
+        ctx.enter(Step.SELECT)
+
+    @state(Step.STOP_CHILDREN)
+    def stop_children(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: ``R`` to have given ``r`` back (it gives every end back, that one last). Sends: ``Stop`` to each of
+        the session's own executors. ``phase = stopping``. Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for e in s.children.values():
+            if self.there(ctx, e):
+                ctx.send(e, P.Stop())
+        s.phase = Phase.STOPPING
+        ctx.enter(Step.SELECT)
+
+    @state(Step.GIVE_BACK)
+    def give_back_all(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: no child, no response dispatched, nothing out. Sends: every end given back; a question nobody can
+        answer any more is withdrawn, a response still accepted answered ``unknown_prompt``. ``phase = ended``. Next:
+        ENDED."""
+        s = ctx.state
+        self.upkeep(ctx)
+        for p in s.prompts:
+            if p.status == "pending":
+                self.settle_prompt(s, p, "withdrawn")
+        for r in [r for r in s.requests.values() if r.op == "respond" and r.status is Stage.ACCEPTED]:
+            self.say(r, P.refused("unknown_prompt"))
+        self.give_back(ctx)
+        s.phase = Phase.ENDED
+        ctx.enter(Step.ENDED)
+
+    @state(Step.ENDED)
+    def ended(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: no end in view. Sends: a ι that came after ``GIVE_BACK`` (its prompt taken ``withdrawn``) given back
+        over itself; then it terminates, in the first commit of an activation with no end in view."""
+        s = ctx.state
+        late = [p for p in s.prompts if ctx.owns(p.iota)]
+        for p in late:
+            ctx.transfer(p.iota, via=p.iota)
+            s.prompts.remove(p)
+        if not late and not ctx.view.endpoints:
+            ctx.terminate()

@@ -30,6 +30,12 @@ Records leave by the lifetime policy (§9): an alias comes from a counter (``ses
 refused by the latest expiry of the assertions that have left (``retired_exp``). The assertion is verified, never
 committed.
 
+**One responsibility per state** (session.md A.5, README §8a): handlers only digest; ``SELECT`` runs the bookkeeping
+(``tend``) and enters the one state that has work; ``ASK`` asks for ends, ``BIND`` binds, ``CREATE`` makes sessions,
+``RETURN`` cleans up a failed one, ``RETIRE`` keeps the record policy. Each enters ``SELECT`` again, so every step has
+its own recovery point. The pure ``*_due`` functions say what each state has to do; ``SELECT`` and the state read the
+same one.
+
 """
 
 from __future__ import annotations
@@ -59,6 +65,19 @@ WHY = 256                                   # characters of a failure's reason
 # session.md §9: the reference policy, committed in each Session Provider's ``limits`` (README §8a)
 LIMITS = {"session_limits": {}, "keep_finished": 256, "keep_created": 64, "keep_created_total": 1024, "keep_held": 16,
           "max_open": 64}
+
+
+class Step(enum.Enum):                      # the control state (A.5)
+    SELECT = "SELECT"
+    ASK = "ASK"
+    BIND = "BIND"
+    CREATE = "CREATE"
+    RETURN = "RETURN"
+    RETIRE = "RETIRE"
+
+
+# the calls each state alone starts (A.5; ``check``): SELECT, CREATE and RETIRE start none
+STARTS = {Step.ASK: {END, BIND_END}, Step.BIND: {BIND}, Step.RETURN: {RETURN}}
 
 
 class Stage(enum.Enum):
@@ -105,7 +124,8 @@ class Making(State):
 
 class SessionsState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "making")
-    format: int = 5
+    format: int = 6
+    step: Step = Step.SELECT
     grants: dict[str, Endpoint] = {}        # the ends the definition gives it, by name
     services: list[dict] = []               # [{name, kind, grant?, call?, bind?, end?, lend?, type?, init?}]
     descriptions: dict = {}                 # Δ_SP: a description per service name
@@ -205,8 +225,70 @@ def limits_error(limits: Any) -> str | None:
     return None
 
 
+# ---- what each state has to do: pure reads of the committed state (A.5) ----------------------------------------
+
+
+def allowed(s: SessionsState, sid: str) -> list[dict]:
+    return [svc for svc in s.services if svc["name"] in s.sessions[sid].allowed]
+
+
+def asks_due(s: SessionsState) -> dict[str, list[tuple[str, str, str, dict]]]:
+    """``ASK``'s work: per ``asking`` session, ``(purpose, service, grant, request)`` for each end it lacks that is not
+    asked for: a service's end (``END``), or the end to bind to a provisioned one (``BIND_END``)."""
+    asked = {(c.purpose, c.about) for c in s.calls.values()}
+    due: dict[str, list[tuple[str, str, str, dict]]] = {}
+    for sid, m in s.making.items():
+        x = s.sessions[sid]
+        if x.status is not Stage.ASKING:
+            continue
+        for svc in allowed(s, sid):
+            name, bind, about = svc["name"], svc.get("bind"), f"{sid} {svc['name']}"
+            if svc["kind"] in ("scoped", "provisioned") and name not in m.ends and (END, about) not in asked:
+                due.setdefault(sid, []).append((END, name, svc["grant"], fill(svc["call"], x.principal)))
+            if bind and name not in m.bound and name not in m.to_bind \
+                    and not asked & {(BIND_END, about), (BIND, about)}:
+                due.setdefault(sid, []).append((BIND_END, name, bind["grant"], fill(bind["call"], x.principal)))
+    return due
+
+
+def binds_due(s: SessionsState) -> list[tuple[str, dict]]:
+    """``BIND``'s work: ``(sid, service)`` whose handover end and end to bind are both here, not yet bound."""
+    return [(sid, svc) for sid, m in s.making.items() if s.sessions[sid].status is Stage.ASKING
+            for svc in allowed(s, sid) if svc.get("bind") and svc["name"] not in m.bound
+            and svc["name"] in m.ends and svc["name"] in m.to_bind]
+
+
+def creations_due(s: SessionsState) -> list[str]:
+    """``CREATE``'s work: ``asking`` sessions with every end here and every bind done."""
+    return [sid for sid, m in s.making.items() if s.sessions[sid].status is Stage.ASKING
+            and all(svc["name"] in m.ends for svc in allowed(s, sid) if svc["kind"] in ("scoped", "provisioned"))
+            and all(svc["name"] in m.bound for svc in allowed(s, sid) if svc.get("bind"))]
+
+
+def returns_due(s: SessionsState) -> list[str]:
+    """``RETURN``'s work: failed sessions with an end call to send, an end to give back, or nothing left to wait for."""
+    return [sid for sid, m in s.making.items() if s.sessions[sid].status is Stage.FAILED
+            and (any(r.call is None or not r.sent or r.answered for r in m.returning)
+                 or not m.returning and not any(c.about.startswith(sid + " ") for c in s.calls.values()))]
+
+
+def retirements_due(s: SessionsState) -> list[str]:
+    """``RETIRE``'s work: the oldest finished records beyond ``keep_finished``, each principal's oldest ``created`` beyond
+    ``keep_created``, then all principals' oldest ``created`` beyond ``keep_created_total``; never one in flight, owed or
+    held."""
+    def oldest(sids: list[str], keep: int) -> list[str]:
+        return sorted(sids, key=lambda k: s.sessions[k].n)[:max(len(sids) - keep, 0)]
+    free = [k for k, x in s.sessions.items() if k not in s.making and not x.held]
+    gone = oldest([k for k in free if s.sessions[k].status in (Stage.DENIED, Stage.FAILED)], limit(s, "keep_finished"))
+    created = [k for k in free if s.sessions[k].status is Stage.CREATED]
+    for principal in sorted({s.sessions[k].principal for k in created}):
+        gone += oldest([k for k in created if s.sessions[k].principal == principal], limit(s, "keep_created"))
+    return gone + oldest([k for k in created if k not in gone], limit(s, "keep_created_total"))
+
+
 class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
     type = "std.sessions"
+    control_field = "step"
     INIT = ("grants", "services", "descriptions", "target", "limits")
 
     @staticmethod
@@ -228,6 +310,13 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
         if before is None:
             return super().check(None, after) and counted and services_error(after.services, after.grants) is None \
                 and target_error(after.target, after.grants) is None and limits_error(after.limits) is None
+        # A.5: a call is started only by the state that owns it; a session is made only by CREATE, retired only by RETIRE
+        started = {c.purpose for k, c in after.calls.items() if k not in before.calls}
+        if not started <= STARTS.get(before.step, set()) or before.step is not Step.CREATE and any(
+                x.status is Stage.CREATED and before.sessions[sid].status is not Stage.CREATED
+                for sid, x in after.sessions.items() if sid in before.sessions) \
+                or before.step is not Step.RETIRE and not set(before.sessions) <= set(after.sessions):
+            return False
         return counted and before.next_n <= after.next_n and before.retired_exp <= after.retired_exp and all(
             (x.principal, x.allowed, x.n) == ((y := after.sessions[sid]).principal, y.allowed, y.n)
             and (x.status is y.status or x.status is Stage.ASKING) if sid in after.sessions
@@ -343,144 +432,157 @@ class SessionProvider(Service[SessionsState], StandardExecutor[SessionsState]):
                 m.reserved = False
                 s.held_reserved -= 1
 
-    # ---- the state function ----------------------------------------------------------------------------------
+    # ---- the state functions (A.5) ---------------------------------------------------------------------------------
+    # Each begins with the bookkeeping K (``tend``: answers owed, ``release``, returned channels closed), which starts no
+    # request; each but ``SELECT`` ends by entering ``SELECT``, in its last commit.
 
-    @state()
-    def serve(self, ctx: TransitionContext[SessionsState]) -> None:
+    @state(Step.SELECT)
+    def select(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: inputs and answers. Sends: K's only. Next: the first state with work (ASK, BIND, CREATE, RETURN,
+        RETIRE), or rests."""
         s = ctx.state
         self.tend(ctx)
-        for sid, m in list(s.making.items()):
-            if s.sessions[sid].status is Stage.FAILED:
-                self.give_back(ctx, sid, m)
-                ctx.commit()
-                continue
-            if self.ask(ctx, sid, m):
-                ctx.commit()
-                continue
-            ctx.commit()
-            self.create(ctx, sid, m)
-            ctx.commit()
-        self.retire(s)
+        if asks_due(s):
+            ctx.enter(Step.ASK)
+        elif binds_due(s):
+            ctx.enter(Step.BIND)
+        elif creations_due(s):
+            ctx.enter(Step.CREATE)
+        elif returns_due(s):
+            ctx.enter(Step.RETURN)
+        elif retirements_due(s):
+            ctx.enter(Step.RETIRE)
 
-    def ask(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> bool:
-        """Each end not here and not asked for is asked for; a bind sent when both its ends are here. Whether it waits."""
+    @state(Step.ASK)
+    def ask(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: an ``asking`` session lacking an end not asked for. Sends: ``END`` and ``BIND_END`` calls of every
+        session together (independent), one commit per session. Next: SELECT."""
         s = ctx.state
-        asked = {(c.purpose, c.about) for c in s.calls.values()}
-        waits = False
-        for svc in self.allowed(s, sid):
-            name, bind, principal = svc["name"], svc.get("bind"), s.sessions[sid].principal
-            if svc["kind"] in ("scoped", "provisioned") and name not in m.ends:
-                waits = True
-                if (END, f"{sid} {name}") not in asked:
-                    self.call(ctx, s.grants[svc["grant"]], fill(svc["call"], principal), END, f"{sid} {name}")
-            if not bind or name in m.bound:
+        self.tend(ctx)
+        for n, (sid, due) in enumerate(asks_due(s).items()):
+            if n:
+                ctx.commit()
+            for purpose, name, grant, req in due:
+                self.call(ctx, s.grants[grant], req, purpose, f"{sid} {name}")
+        ctx.enter(Step.SELECT)
+
+    @state(Step.BIND)
+    def bind(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: both ends of a ``bind`` service recorded (answers to an earlier ``ASK``). Sends: ``BIND`` through
+        the handover end, which only this executor holds, with the end to bind transferred: the new executor is bound to
+        that end alone. One commit. Next: SELECT."""
+        s = ctx.state
+        self.tend(ctx)
+        for sid, svc in binds_due(s):
+            m, name, b = s.making[sid], svc["name"], svc["bind"]
+            given = m.to_bind.pop(name)
+            self.call(ctx, m.ends[name], {"op": b.get("op", "bind"), b["field"]: P.ref(given)}, BIND, f"{sid} {name}")
+            ctx.transfer(given, via=m.ends[name])
+        ctx.enter(Step.SELECT)
+
+    @state(Step.CREATE)
+    def create(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: an ``asking`` session with every end here and every bind done. Sends: per session, in one commit
+        of its own, the session's own executors, ``R`` with exactly the allowed names, then ``U``; this executor keeps
+        none of the session's ends. Next: SELECT."""
+        s = ctx.state
+        self.tend(ctx)
+        for n, sid in enumerate(creations_due(s)):
+            if n:
+                ctx.commit()
+            m, x = s.making[sid], s.sessions[sid]
+            principal = x.principal
+            table: dict[str, Endpoint] = {}
+            scoped: dict[str, Endpoint] = {}
+            lend: dict[str, dict] = {}
+            children: dict[str, Endpoint] = {}
+            closers: dict[str, Closer] = {}
+            for svc in allowed(s, sid):
+                name = svc["name"]
+                match svc["kind"]:
+                    case "scoped":
+                        scoped[name] = m.ends[name]
+                    case "provisioned" if svc.get("lend") is not None:
+                        # its handover end is the management end: ``U`` keeps it, for the end call and for each target's
+                        # own end (``lend``, e.g. a Sandbox's ``narrow``); no plain duplicate of it goes anywhere
+                        scoped[name], lend[name] = m.ends[name], fill(svc["lend"], principal)
+                        if svc.get("end") is not None:
+                            closers[name] = Closer(m.ends[name], svc["end"])
+                    case "provisioned":
+                        table[name] = m.ends[name]
+                        if svc.get("end") is not None:      # ``U`` keeps an end of its own, for the end call
+                            closers[name] = Closer(ctx.duplicate(m.ends[name]), svc["end"])
+                    case "session":         # another package's type, by name, from its descriptor (worker-package.md §5)
+                        children[name] = ctx.spawn(svc["type"], lambda me, svc=svc: {**svc.get("init", {}), "parent": P.ref(me)})
+                        table[name] = ctx.duplicate(children[name])
+                    case "shared":
+                        table[name] = ctx.duplicate(s.grants[svc["grant"]])
+            entries = {k: {"end": P.ref(e), "desc": s.descriptions.get(k)} for k, e in table.items()}
+            r = ctx.spawn("std.registry", lambda me, entries=entries: {"table": entries, "admins": [P.ref(me)]})
+            for e in table.values():
+                ctx.transfer(e, via=r)
+            admin = s.target.get("admin")
+            admin_to = ctx.duplicate(s.grants[admin]) if admin is not None else None
+            target = fill({k: v for k, v in s.target.items() if k != "admin"}, principal)
+            assert x.alias is not None      # set at admission
+            u = ctx.spawn(UserSession, SessionState(
+                principal=principal, session=sid, alias=x.alias, r=r, scoped=scoped, lend=lend, children=children,
+                closers=closers, descs={k: s.descriptions[k] for k in scoped if k in s.descriptions}, target=target,
+                limits=dict(limit(s, "session_limits")), admin_to=admin_to,
+                # a lent end has carried this executor's calls (a Sandbox's ``bind``) and maybe a release: U's keys on
+                # it start above every key this executor ever used (SEL4: a key is never used again on a channel)
+                next_key=s.next_key))
+            for e in (r, *scoped.values(), *children.values(),
+                      *(c.end for c in closers.values() if c.end not in scoped.values()), *([admin_to] if admin_to is not None else [])):
+                ctx.transfer(e, via=u)
+            ctx.transfer(u, via=u)
+            x.status = Stage.CREATED
+            del s.making[sid]
+            s.open_count -= 1
+            if m.reserved:
+                s.held_reserved -= 1
+        ctx.enter(Step.SELECT)
+
+    @state(Step.RETURN)
+    def give_back_failed(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: a failed session with an end call to send, an end to give back, or nothing left out. Sends: each
+        end call once (``sent``), each end given back once no call uses it; one commit per session. When nothing is
+        left the record leaves ``making``, and ``held`` when every end call was answered ``ok``. Next: SELECT."""
+        s = ctx.state
+        self.tend(ctx)
+        for n, sid in enumerate(returns_due(s)):
+            if n:
+                ctx.commit()
+            m, x = s.making[sid], s.sessions[sid]
+            for r in list(m.returning):
+                if r.call is not None and not r.sent:
+                    if ctx.owns(r.end) and not ctx.owns(r.end.dual):
+                        r.sent = True
+                        self.call(ctx, r.end, r.call, RETURN, f"{sid} {r.name}")
+                        continue
+                    x.cleanup[r.name] = P.refused("returned")   # its executor gave its end back first: nobody to ask
+                    r.call = None
+                if r.call is None or r.answered:
+                    if ctx.owns(r.end):
+                        ctx.transfer(r.end, via=r.end)
+                    m.returning.remove(r)
+            if m.returning or any(c.about.startswith(sid + " ") for c in s.calls.values()):
                 continue
-            waits = True
-            if name in m.ends and name in m.to_bind:
-                # through the handover end, which only this executor holds: the new one is bound to that end alone
-                given = m.to_bind.pop(name)
-                self.call(ctx, m.ends[name], {"op": bind.get("op", "bind"), bind["field"]: P.ref(given)}, BIND, f"{sid} {name}")
-                ctx.transfer(given, via=m.ends[name])
-            elif name not in m.to_bind and not asked & {(BIND_END, f"{sid} {name}"), (BIND, f"{sid} {name}")}:
-                self.call(ctx, s.grants[bind["grant"]], fill(bind["call"], principal), BIND_END, f"{sid} {name}")
-        return waits
+            del s.making[sid]
+            s.open_count -= 1
+            if m.reserved:
+                s.held_reserved -= 1
+            if x.held and x.cleanup and all(P.outcome(o) == "ok" for o in x.cleanup.values()):
+                x.held = False
+                s.held_count -= 1
+        ctx.enter(Step.SELECT)
 
-    def give_back(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> None:
-        """A.5 step 4: each end call sent once; each end given back once no call uses it; the record leaves ``making``
-        when nothing is left, and ``held`` when every end call was answered ``ok``."""
-        s, x = ctx.state, ctx.state.sessions[sid]
-        for r in list(m.returning):
-            if r.call is not None and not r.sent:
-                if ctx.owns(r.end) and not ctx.owns(r.end.dual):
-                    r.sent = True
-                    self.call(ctx, r.end, r.call, RETURN, f"{sid} {r.name}")
-                    continue
-                x.cleanup[r.name] = P.refused("returned")   # its executor gave its end back first: nobody to ask
-                r.call = None
-            if r.call is None or r.answered:
-                if ctx.owns(r.end):
-                    ctx.transfer(r.end, via=r.end)
-                m.returning.remove(r)
-        if m.returning or any(c.about.startswith(sid + " ") for c in s.calls.values()):
-            return
-        del s.making[sid]
-        s.open_count -= 1
-        if m.reserved:
-            s.held_reserved -= 1
-        if x.held and x.cleanup and all(P.outcome(o) == "ok" for o in x.cleanup.values()):
-            x.held = False
-            s.held_count -= 1
-
-    @staticmethod
-    def retire(s: SessionsState) -> None:
-        """A.5 step 5: the oldest finished record beyond ``keep_finished``, a principal's oldest ``created`` beyond
-        ``keep_created``, all principals' oldest ``created`` beyond ``keep_created_total`` leave; nothing in flight, owed
-        or held does. ``retired_exp`` keeps what refuses a repeat of any of them."""
-        def gone(sids: list[str], keep: int) -> None:
-            for sid in sorted(sids, key=lambda k: s.sessions[k].n)[:max(len(sids) - keep, 0)]:
-                s.retired_exp = max(s.retired_exp, s.sessions.pop(sid).exp)
-        free = [k for k, x in s.sessions.items() if k not in s.making and not x.held]
-        gone([k for k in free if s.sessions[k].status in (Stage.DENIED, Stage.FAILED)], limit(s, "keep_finished"))
-        created = [k for k in free if s.sessions[k].status is Stage.CREATED]
-        for principal in sorted({s.sessions[k].principal for k in created}):
-            gone([k for k in created if s.sessions[k].principal == principal], limit(s, "keep_created"))
-        gone([k for k in created if k in s.sessions], limit(s, "keep_created_total"))
-
-    @staticmethod
-    def allowed(s: SessionsState, sid: str) -> list[dict]:
-        return [svc for svc in s.services if svc["name"] in s.sessions[sid].allowed]
-
-    def create(self, ctx: TransitionContext[SessionsState], sid: str, m: Making) -> None:
-        """One commit: the session's own executors, then ``R`` with exactly the allowed names, then ``U``; this
-        executor keeps none of the session's ends."""
-        s, x = ctx.state, ctx.state.sessions[sid]
-        principal = x.principal
-        table: dict[str, Endpoint] = {}
-        scoped: dict[str, Endpoint] = {}
-        lend: dict[str, dict] = {}
-        children: dict[str, Endpoint] = {}
-        closers: dict[str, Closer] = {}
-        for svc in self.allowed(s, sid):
-            name = svc["name"]
-            match svc["kind"]:
-                case "scoped":
-                    scoped[name] = m.ends[name]
-                case "provisioned" if svc.get("lend") is not None:
-                    # its handover end is the management end: ``U`` keeps it, for the end call and for each target's
-                    # own end (``lend``, e.g. a Sandbox's ``narrow``); no plain duplicate of it goes anywhere
-                    scoped[name], lend[name] = m.ends[name], fill(svc["lend"], principal)
-                    if svc.get("end") is not None:
-                        closers[name] = Closer(m.ends[name], svc["end"])
-                case "provisioned":
-                    table[name] = m.ends[name]
-                    if svc.get("end") is not None:      # ``U`` keeps an end of its own, for the end call
-                        closers[name] = Closer(ctx.duplicate(m.ends[name]), svc["end"])
-                case "session":             # another package's type, by name, from its descriptor (worker-package.md §5)
-                    children[name] = ctx.spawn(svc["type"], lambda me, svc=svc: {**svc.get("init", {}), "parent": P.ref(me)})
-                    table[name] = ctx.duplicate(children[name])
-                case "shared":
-                    table[name] = ctx.duplicate(s.grants[svc["grant"]])
-        entries = {n: {"end": P.ref(e), "desc": s.descriptions.get(n)} for n, e in table.items()}
-        r = ctx.spawn("std.registry", lambda me: {"table": entries, "admins": [P.ref(me)]})
-        for e in table.values():
-            ctx.transfer(e, via=r)
-        admin = s.target.get("admin")
-        admin_to = ctx.duplicate(s.grants[admin]) if admin is not None else None
-        target = fill({k: v for k, v in s.target.items() if k != "admin"}, principal)
-        assert x.alias is not None          # set at admission
-        u = ctx.spawn(UserSession, SessionState(
-            principal=principal, session=sid, alias=x.alias, r=r, scoped=scoped, lend=lend, children=children, closers=closers,
-            descs={n: s.descriptions[n] for n in scoped if n in s.descriptions}, target=target,
-            limits=dict(limit(s, "session_limits")), admin_to=admin_to,
-            # a lent end has carried this executor's calls (a Sandbox's ``bind``) and maybe a release: U's keys on it
-            # start above every key this executor ever used (SEL4: a key is never used again on a channel)
-            next_key=s.next_key))
-        for e in (r, *scoped.values(), *children.values(), *(c.end for c in closers.values() if c.end not in scoped.values()),
-                  *([admin_to] if admin_to is not None else [])):
-            ctx.transfer(e, via=u)
-        ctx.transfer(u, via=u)
-        x.status = Stage.CREATED
-        del s.making[sid]
-        s.open_count -= 1
-        if m.reserved:
-            s.held_reserved -= 1
+    @state(Step.RETIRE)
+    def retire(self, ctx: TransitionContext[SessionsState]) -> None:
+        """Waits for: records beyond the policy (§9). Sends: nothing. ``retired_exp`` keeps what refuses a repeat of
+        any of them. One commit. Next: SELECT."""
+        s = ctx.state
+        self.tend(ctx)
+        for sid in retirements_due(s):
+            s.retired_exp = max(s.retired_exp, s.sessions.pop(sid).exp)
+        ctx.enter(Step.SELECT)

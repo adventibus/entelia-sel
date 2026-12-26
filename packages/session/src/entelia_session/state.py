@@ -23,6 +23,30 @@ class Phase(enum.Enum):
     ENDED = "ended"                         # every end given back
 
 
+class Step(enum.Enum):                      # the control state (session.md B.5); ``phase`` is only the stage
+    JOIN = "JOIN"
+    SELECT = "SELECT"
+    HAND_OVER = "HAND_OVER"
+    RESPOND = "RESPOND"
+    DROP_PROMPTS = "DROP_PROMPTS"
+    RETIRE = "RETIRE"
+    FILES = "FILES"
+    ASK_ENDS = "ASK_ENDS"
+    SPAWN = "SPAWN"
+    RELAY = "RELAY"
+    SETTLE = "SETTLE"
+    ASK_UNTOLD = "ASK_UNTOLD"
+    CLOSE_CONVERSATIONS = "CLOSE_CONVERSATIONS"
+    STOP_TARGETS = "STOP_TARGETS"
+    CLOSE_SERVICES = "CLOSE_SERVICES"
+    ANSWER_END = "ANSWER_END"
+    LEAVE_TARGETS = "LEAVE_TARGETS"
+    LEAVE = "LEAVE"
+    STOP_CHILDREN = "STOP_CHILDREN"
+    GIVE_BACK = "GIVE_BACK"
+    ENDED = "ENDED"
+
+
 class Stage(enum.Enum):                     # of a request; only forward
     ACCEPTED = "accepted"
     MAKING = "making"                       # its Agent's ends and the user's settings are being asked for
@@ -32,7 +56,7 @@ class Stage(enum.Enum):                     # of a request; only forward
 
 class Request(State):
     """An entry of the ingress record (I0–I4), under the decimal form of its number."""
-    omit_defaults = ("key", "own", "text", "input", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings", "names")
+    omit_defaults = ("key", "own", "text", "input", "file", "resolve", "prompt", "answer", "conversation", "ends", "settings", "needs", "names")
     op: str
     by: str
     digest: str                             # of what was asked (R3)
@@ -51,6 +75,7 @@ class Request(State):
     conversation: str | None = None
     ends: dict[str, Endpoint | None] = {}   # for its Agent, by service (None: the service refused)
     settings: dict | None = None            # the user's settings file's fields, or ``configure``'s checked fields
+    needs: dict[str, str] = {}              # a start's outside requests (``derive:<n>``, ``settings``): wanted → asked → ready | failed
     names: list[str] = []                   # an ``end``'s: the conversations its answer named ``stopping`` (A8)
 
 
@@ -135,13 +160,13 @@ class Untold(State):
 
 class SessionState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "effects", "untold", "fresh", "handovers", "leftovers")
-    format: int = 7
+    format: int = 8
+    step: Step = Step.JOIN
     phase: Phase = Phase.OPEN
     principal: str = ""
     session: str = ""
     alias: str = ""
     r: Endpoint | None = None               # toward the session's registry: its first admin end, and U's environment
-    joined: bool = False                    # U has told it that it is a member (SEL5.4)
     scoped: dict[str, Endpoint] = {}        # the session's scoped ends, by service
     descs: dict = {}                        # their descriptions, given to each Agent
     children: dict[str, Endpoint] = {}      # the executors made for the session (their parent is U)
