@@ -108,8 +108,9 @@ def test_a_users_settings_set_only_what_the_target_allows(deployment):
     settings = {"limits": {"turn_tool_calls": 0}, "home": "/users/bob", "model_source": {"name": "other"}}
     assert "ok" in file(d, ALICE, sid, "s1", action="write", path="/users/alice/.entelia/settings.json", text=json.dumps(settings))
     c1 = d.open(ALICE, sid, "c1")
-    out = post("m1", op="message", conversation="c1", text="sh echo hi")["ok"]["text"]
-    assert "0 tool calls" in out, out  # the user's limit: no tool call in a turn
+    out = post("m1", op="message", conversation="c1", text="sh echo hi")["ok"]
+    # the user's limit: no tool call in a turn (agent.md II.5.4: the turn ends at the limit, its reason named)
+    assert (out["text"], out["status"], out["reason"]) == ("too many tool calls", "limit", "turn_tool_calls"), out
     [u] = [x for _, t, x, _ in d.states() if t == "std.session"]
     by_key = {r.get("key"): r for r in u["requests"].values()}
     assert by_key["c0"]["settings"] == {} and by_key["c1"]["settings"] == {"limits": {"turn_tool_calls": 0}}
