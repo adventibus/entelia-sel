@@ -195,18 +195,14 @@ class Deployment:
             out.append((e["executor"], s[0] if s else None, s[1] if s else e["data"], e["executable"]))
         return out
 
-    def history(self) -> list:
-        """The states after every prefix of the retained journal (operator's view, not recorded)."""
-        from entelia_conformance import checks
-        headers = {"Authorization": f"Bearer {self.server.token('admin.token')}"}
+    def history(self) -> Any:
+        """The states after every prefix of the retained journal (operator's view, not recorded): replayed from its
+        records, checked against the Engine's snapshots (``saved.history``)."""
+        return self.history_of(self.records())
 
-        def get(i: int) -> dict:
-            r = httpx.get(f"{self.server.direct_url}/v1/admin/snapshot", params={"prefix": i},
-                          headers=headers, timeout=60)
-            r.raise_for_status()
-            return r.json()
-
-        return checks.history(get, get(0)["journal_length"])
+    def history_of(self, records: list) -> Any:
+        from entelia_conformance import saved
+        return saved.history(retained.reader(self.server)[0], records)
 
     def records(self) -> list:
         """The retained journal's records (operator's view): the steps SEL-21's premises are about."""
@@ -225,9 +221,9 @@ class Deployment:
         from entelia_conformance import checks
         from entelia_std.authz import LocalPolicy
         policy = LocalPolicy({"policy": POLICY})  # the deployment's own Allow, tenants included
-        h = self.history()
         records = self.records()
-        retained.keep(retained.reader(self.server)[0], records[:len(h) - 1], policy=POLICY)
+        h = self.history_of(records)
+        retained.keep(retained.reader(self.server)[0], records, policy=POLICY)
         taken = checks.evidence(self.submitted, self.input_status) if self.submitted else None
         return checks.all_checks(h, policy.allow, records, taken) + self.effect_violations(h, policy.allow)
 

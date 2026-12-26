@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, overload
 
-from .checks import Snapshot, key
+from .checks import Snapshot, Spilled, key
 
 
 def _payload(value: list) -> dict[str, int]:
@@ -132,9 +132,10 @@ def _same(a: dict, b: dict) -> bool:
     return norm(a) == norm(b)
 
 
-def save(path: Path, snapshot: Callable[[int], dict], records: Sequence[dict], **more: Any) -> None:
-    """Writes ``M0``, the records and ``more`` (what the checks of that deployment also take). The
-    replay is compared with the Engine's snapshot at the end and at eight points between."""
+def check_replay(snapshot: Callable[[int], dict], records: Sequence[dict],
+                 each: Callable[[dict], None] = lambda state: None) -> dict:
+    """``M0``, once the replay of ``records`` from it was compared with the Engine's snapshot at the end and at eight
+    points between (``snapshot(i)`` is the state after the prefix ``i``). ``each`` is given every state on the way."""
     m0 = snapshot(0)
     n = len(records)
     points = sorted({n, *(n * k // 8 for k in range(8))})
@@ -144,7 +145,24 @@ def save(path: Path, snapshot: Callable[[int], dict], records: Sequence[dict], *
             apply(state, records[i - 1])
         if i in points and not _same(state, snapshot(i)):
             raise AssertionError(f"the replay differs from the Engine's snapshot at {i}")
-    doc = {"m0": {"executors": m0["executors"], "channels": m0["channels"]}, "records": list(records), **more}
+        each(state)
+    return {"executors": m0["executors"], "channels": m0["channels"]}
+
+
+def history(snapshot: Callable[[int], dict], records: Sequence[dict]) -> Sequence[Snapshot]:
+    """The states after every prefix of ``records``, as ``checks.history`` reads them from the Engine, but replayed here
+    from ``M0`` (``check_replay``: compared with the Engine at nine points). The Engine rebuilds the state after a
+    prefix by replaying the journal up to it, so reading every prefix from it takes time quadratic in the journal's
+    length: a deployment test with some thousands of large commits did not finish its checks in 25 minutes."""
+    out = Spilled(Snapshot)
+    check_replay(snapshot, records, out.append)
+    return out
+
+
+def save(path: Path, snapshot: Callable[[int], dict], records: Sequence[dict], **more: Any) -> None:
+    """Writes ``M0``, the records and ``more`` (what the checks of that deployment also take), the replay checked
+    (``check_replay``)."""
+    doc = {"m0": check_replay(snapshot, records), "records": list(records), **more}
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.GzipFile(path, "wb", mtime=0) as f:
         f.write(json.dumps(doc, sort_keys=True).encode())

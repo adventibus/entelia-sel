@@ -25,17 +25,19 @@ def reader(server: Any) -> tuple[Callable[[int], dict], Callable[[int, int], dic
 
 
 def history(server: Any) -> Any:
-    snapshot, _ = reader(server)
-    return checks.history(snapshot, snapshot(0)["journal_length"])
+    """The states after every prefix of the retained journal (``saved.history``: replayed, checked against the
+    Engine's snapshots)."""
+    snapshot, journal = reader(server)
+    return saved.history(snapshot, checks.journal(journal, journal(1, 1)["journal_length"]))
 
 
 def violations(server: Any) -> list[str]:
     """Every checker on the retained history of a server with no sessions (nobody is allowed
     anything)."""
     snapshot, journal = reader(server)
-    h = history(server)
     records = checks.journal(journal, journal(1, 1)["journal_length"])
-    keep(snapshot, records[:len(h) - 1])
+    h = saved.history(snapshot, records)
+    keep(snapshot, records)
     return checks.all_checks(h, lambda principal, action: False, records)
 
 
