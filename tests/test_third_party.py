@@ -61,7 +61,9 @@ def test_a_worker_package_is_composed_into_a_non_root_registry_by_ordinary_execu
     time.sleep(1.0)
     assert acme_executors(d) == {}  # a running Worker creates, registers and connects nothing
 
-    policy = {"std.registry": {"init": {"admins": [{"$ref": "handover"}]}, "overrides": {}}}
+    # the team's Registry may make the third party's type: its approved list is part of its init (registry.md §2, D2)
+    policy = {"std.registry": {"init": {"admins": [{"$ref": "handover"}], "approved": ["acme.echo"], "approved_at": 1},
+                               "overrides": {}}}
     assert "ok" in d.admin("teams", "root", {"op": "create", "name": "teams", "type": "std.provider",
                                              "init": {"policies": policy}})
     assert "ok" in d.admin("teams:end", "root", {"op": "lookup", "name": "teams"})

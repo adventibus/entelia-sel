@@ -230,8 +230,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 self.ask(ctx, to, {"op": "reconcile", "call_id": u.call_id}, P_.RECONCILE, binding=u.binding, effect=u.call_id)
             elif u.next == "CHECK" and u.resolving is not None:
                 req = u.resolving.req
+                # ``by`` is for ``superseded`` only (tool.md §4.2): the person is in the decision recorded next
                 self.ask(ctx, to, {"op": "check_effect", "call_id": u.call_id, "disposition": req["disposition"],
-                                   **({"evidence": req["evidence"]} if "evidence" in req else {}), "by": req["by"]},
+                                   **({"evidence": req["evidence"]} if "evidence" in req else {})},
                          P_.CHECK, binding=u.binding, effect=u.call_id)
             elif u.next == "CHECK" and u.candidate is not None:
                 self.ask(ctx, to, {"op": "check_effect", "call_id": u.call_id, "disposition": "superseded"},
