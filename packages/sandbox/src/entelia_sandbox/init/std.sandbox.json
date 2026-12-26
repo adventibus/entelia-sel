@@ -190,7 +190,7 @@
   "connection": "copy",
   "driver": "bwrap",
   "effective": {},
-  "format": 5,
+  "format": 6,
   "handover": null,
   "mode": "rw",
   "policy": {},

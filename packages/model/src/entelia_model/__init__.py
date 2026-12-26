@@ -8,25 +8,27 @@ What changes what is sent or answered is committed state, fixed when the executo
 ``retry_s``, ``fallback``, the management end ``manage``, and what the backend guarantees of a call
 (``dedup_ttl_ms``, ``effect_deadline_ms``); never a Worker's configuration. A passing failure is retried within
 ``retry_s`` from the committed ``Retry.since``, and a call waiting for its next attempt never holds up the others.
-``Stop`` through ``manage`` ends the executor (control state ``STOPPING``)."""
+
+Control states (``step``; model.md §II.5), one responsibility each: the shared ``SERVE`` (each call attempted once),
+``RECOVER`` and ``ADOPT``; ``RETRY`` (each due ``Retry`` attempted again, or given up at its bound); ``ENDING``
+(after ``Stop`` through ``manage``: the waiting calls refused, then every end given back); ``ENDED``."""
 
 from __future__ import annotations
 
-import enum
 import logging
 import time
 from typing import Any, Protocol
 
 from entelia.errors import ActivationOver
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, handle, state
+from entelia.standard import HandlerContext, State, TransitionContext, handle, state
 
 from entelia_std import decimals, runtime
 from entelia_std import protocol as P
 from entelia_std.jcs import sha256
 from entelia_std.keyed import Job
-from entelia_std.record import Kept, St
-from entelia_std.tool import CLASSES, NotSent, Rejected, ToolService, ToolState, stricter
+from entelia_std.record import Kept
+from entelia_std.tool import CLASSES, SERVE, NotSent, Rejected, ToolService, ToolState, stricter
 
 from . import targets
 from .protocol import PART_TYPES, input_parts, readable, request_error
@@ -35,6 +37,7 @@ log = logging.getLogger("entelia_model")
 
 SETTLING = frozenset({"check_effect", "record_resolution", "unsettled"})    # still served after ``Stop`` (non-read classes)
 PAUSE_MS = (1_000, 60_000)          # the pause before the next attempt grows with the time waited, within these
+RETRY, ENDING, ENDED = "RETRY", "ENDING", "ENDED"     # Model's own control states (model.md §II.5)
 
 
 def now_ms() -> int:
@@ -68,11 +71,6 @@ def poster(stream: Any) -> Any:
     return S.Poster(cfg["stream_url"], key, stream["ref"], stream.get("turn")) if key else None
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
-    STOPPING = "stopping"           # ``Stop`` accepted through ``manage``: what was read is answered, then every end goes back
-
-
 class Retry(State):
     """A call waiting out a passing failure (model.md §II.3)."""
     via: Endpoint
@@ -93,8 +91,8 @@ MS_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
 
 
 class ModelState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "retrying", "phase")
-    format: int = 4
+    omit_defaults = (*ToolState.omit_defaults, "retrying", "stopping")
+    format: int = 5
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
     options: dict = {}  # maxTokens, temperature (a backend without one refuses it)
@@ -106,7 +104,7 @@ class ModelState(ToolState):
     dedup_ttl_ms: int | None = None  # how long the backend knows an idempotency key (``deduplicated``): the creator's,
     #                                  or the driver's promise taken with the class at a call's first serving
     effect_deadline_ms: int | None = None  # after it the backend guarantees a call can land no more, if the creator says so
-    phase: Phase = Phase.OPEN
+    stopping: bool = False  # ``Stop`` came through ``manage`` (M8a)
     retrying: list[Retry] = []  # one per call in ``work`` that waits out a passing failure
 
 
@@ -123,7 +121,6 @@ class Model(ToolService[ModelState]):
     INIT = ("target", "model", "options", "effect", "limits", "retry_s", "fallback", "manage", "dedup_ttl_ms",
             "effect_deadline_ms")
     HISTORY = (*ToolService.HISTORY, "manage")      # the management end never keeps its channel open: it leaves with it
-    control_field = "phase"
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}, "limits": LIMITS_SCHEMA, "retry_s": RETRY_S_SCHEMA,
                      "dedup_ttl_ms": MS_SCHEMA, "effect_deadline_ms": MS_SCHEMA}
     PARAMS = {"model": {"type": "string", "maxLength": 64}, "target": targets.TARGET_SCHEMA,
@@ -145,7 +142,7 @@ class Model(ToolService[ModelState]):
         return before is None or stricter(before.effect, after.effect) == after.effect \
             and all(getattr(before, f) == getattr(after, f) for f in self.FIXED) \
             and after.manage in (before.manage, None) and before.dedup_ttl_ms in (None, after.dedup_ttl_ms) \
-            and (before.phase is Phase.OPEN or after.phase is Phase.STOPPING)
+            and (not before.stopping or after.stopping) and (after.stopping or after.step not in (ENDING, ENDED))
 
     def class_of(self, s: ModelState) -> str:
         return s.effect
@@ -202,7 +199,7 @@ class Model(ToolService[ModelState]):
             return self.answer_later(ctx, job, P.refused("unknown_op"))
         if s.manage is not None and job.via == s.manage and op != "describe":            # M11
             return self.answer_later(ctx, job, P.refused("not_permitted"))
-        if s.phase is Phase.STOPPING:
+        if s.stopping:
             k = self.entry(s, job)
             if k is not None and k.job == job or op in SETTLING and s.effect != "read":     # M12
                 return super().asked(ctx, job)
@@ -214,116 +211,128 @@ class Model(ToolService[ModelState]):
     @handle(P.Stop)
     def on_stop(self, ctx: HandlerContext[ModelState], m: P.Stop) -> None:
         s = ctx.state
-        if s.manage is not None and ctx.via == s.manage and s.phase is Phase.OPEN:        # M8a
-            ctx.enter(Phase.STOPPING)
+        if s.manage is not None and ctx.via == s.manage and not s.stopping:               # M8a
+            s.stopping = True
         else:                                                                             # M8: read, no effect
             s.strays += 1
 
-    # ---- what it does (§II.5, §II.5a) -----------------------------------------------------------------------
+    # ---- what it does (§II.5) --------------------------------------------------------------------------------
 
-    @state(Phase.OPEN)
-    def serving(self, ctx: TransitionContext[ModelState]) -> None:
-        """``serve`` of model.md §II.5 (the shared ``serve``'s name is the stateless Tool's own)."""
+    def next_call(self, s: ModelState) -> Job | None:
+        """``SERVE`` serves the oldest call with no ``Retry``: one that waits for its next attempt is ``RETRY``'s, and
+        holds up nobody."""
+        return next((j for j in s.work if self.retry_of(s, j) is None), None)
+
+    def after_serving(self, ctx: TransitionContext[ModelState]) -> str | None:
+        """``SERVE`` (d): a ``Retry`` due (or whose caller is gone) → ``RETRY``; ``stopping`` with only waiting calls
+        left → ``ENDING``."""
+        s, now = ctx.state, now_ms()
+        if any(r.next <= now or not self.there(ctx, r.via) for r in s.retrying) and not s.stopping:
+            return RETRY
+        if s.stopping and len(s.work) == len(s.retrying):
+            return ENDING
+        return None
+
+    def wake_in(self, ctx: TransitionContext[ModelState]) -> int | None:
         s = ctx.state
-        self.serve_read(ctx)
-        if s.work:                          # every call left waits for its next attempt
+        return min(r.next for r in s.retrying) - now_ms() if s.retrying and not s.stopping else None
+
+    @state(RETRY)
+    def retrying_(self, ctx: TransitionContext[ModelState]) -> None:
+        """Attempt again each job whose ``Retry.next`` has come, or give it up at its bound (§II.5.2).
+        Waits for: ``Retry.next``. Sends: the reply of each job answered or given up. Next: ``SERVE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        now = now_ms()
+        due = sorted((r for r in s.retrying if r.next <= now or not self.there(ctx, r.via)), key=lambda r: r.since)
+        for retry in due:
+            if s.stopping:                  # (b) the waiting calls are ``ENDING``'s
+                break
+            job = next(j for j in s.work if (j.via, j.key) == (retry.via, retry.key))
+            if not self.there(ctx, job.via) or now - retry.since >= self.bound_ms(s, job):
+                self.give_up(ctx, job, retry)                       # (a) nobody waits any more, or the bound has passed
+            elif (failed := self.try_once(ctx, job)) is not None:   # (c) a passing failure again: a later attempt
+                retry.last, retry.landed = failed[0], retry.landed or failed[1]
+                retry.next = now + min(max(now - retry.since, PAUSE_MS[0]), PAUSE_MS[1])
+            else:
+                s.work.remove(job)
+                s.retrying.remove(retry)
             ctx.commit()
-            raise RetryLater(max(1, min(r.next for r in s.retrying) - now_ms()), "a model call waits for its next attempt")
+        ctx.enter(SERVE)
 
-    @state(Phase.STOPPING)
-    def stopping(self, ctx: TransitionContext[ModelState]) -> None:
+    @state(ENDING)
+    def ending(self, ctx: TransitionContext[ModelState]) -> None:
+        """After ``Stop`` through ``manage``: refuse the calls waiting between attempts, then give every end back
+        (§II.5.3). Waits for: nothing owed. Sends: ``refused(ending)``; every end given back. Next: ``SERVE`` (something
+        to serve), ``ENDED``."""
         s = ctx.state
-        if not ctx.view.endpoints:
-            ctx.terminate()
-            return
-        waiting = [(j, r) for j in s.work if (r := self.retry_of(s, j)) is not None]
-        if waiting:                         # its last attempt changed nothing, or (non-read) it is answered ``uncertain``
-            for job, retry in waiting:
+        if s.answers or any(self.retry_of(s, j) is None for j in s.work) or self.lost_intents(s):
+            return ctx.enter(SERVE)                                 # (a)
+        self.upkeep(ctx)
+        if s.retrying:                                              # (b) its last attempt changed nothing, or ``uncertain``
+            for retry in list(s.retrying):
+                job = next(j for j in s.work if (j.via, j.key) == (retry.via, retry.key))
                 self.give_up(ctx, job, retry, "ending")
-            ctx.commit()
-            return
-        if not s.answers and not s.work and not any(k.st is St.INTENT for k in s.record):
-            self.give_back_all(ctx)
-            return
-        self.serve_read(ctx)
-
-    def serve_read(self, ctx: TransitionContext[ModelState]) -> None:
-        """The steps of the shared ``serve``: answers owed, intents of an earlier activation, every call due, clean-up."""
-        s = ctx.state
-        self.send_answers(ctx)
-        self.keep_what_came(ctx)
-        for k in [k for k in s.record if k.st is St.INTENT]:
-            self.recover(ctx, k)            # an earlier activation's: this one has made none yet
-            ctx.commit()
-        while (job := self.next_due(s)) is not None:
-            self.serve_call(ctx, job)
-            ctx.commit()
-        self.told_by_the_operator(ctx)
-        self.drop_released(s)
-        self.end_resolvers(ctx)
-        self.release_keys(ctx)
-        self.close_returned(ctx)
-
-    def give_back_all(self, ctx: TransitionContext[ModelState]) -> None:
-        """Every end to its holder through itself (calling, resolver and ``manage``); a channel whose other end came back
-        is closed. The record stays as it is until the executor ends (its keys were not released); unsettled calls stay
-        in the ledger, where the operator settles them."""
-        for e in list(ctx.view.endpoints):
+            return ctx.commit()
+        for e in list(ctx.view.endpoints):                          # (c) calling, resolver and ``manage``
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)
-            elif e.sign == "+":
+            elif e.sign == "+":             # a channel whose other end came back: closed
                 ctx.close(e)
-                self.closed(ctx.state, {e, e.dual})
+                self.closed(s, {e, e.dual})
+        ctx.enter(ENDED)
+
+    @state(ENDED)
+    def ended(self, ctx: TransitionContext[ModelState]) -> None:
+        """Terminate in the first commit of an activation with no end in view (§II.5.4); else rest."""
+        if not ctx.view.endpoints:
+            ctx.terminate()
 
     @staticmethod
     def retry_of(s: ModelState, job: Job) -> Retry | None:
         return next((r for r in s.retrying if (r.via, r.key) == (job.via, job.key)), None)
 
-    def next_due(self, s: ModelState) -> Job | None:
-        """The oldest call with no ``Retry``, or whose next attempt is due: one that waits is passed over."""
-        now = now_ms()
-        return next((j for j in s.work if (r := self.retry_of(s, j)) is None or r.next <= now), None)
-
     def bound_ms(self, s: ModelState, job: Job) -> int:
         return 1000 * min(s.retry_s, job.req.get("wait_s", s.retry_s))
 
     def serve_call(self, ctx: TransitionContext[ModelState], job: Job) -> None:
+        """``SERVE`` 7.1–7.5: an ``infer`` attempted once; a passing failure leaves the job in ``work`` with a ``Retry``."""
         s = ctx.state
         if job.req["op"] != "infer":
-            s.work.remove(job)
             return super().serve_call(ctx, job)
-        retry = self.retry_of(s, job)
-        if retry is None:
-            if self.repeated(ctx, job):
-                s.work.remove(job)
-                return
-            promise = targets.promise(s.target, runtime.config())   # its first serving: the class the call is recorded under
-            s.effect = stricter(s.effect, promise.effect)
-            if s.effect == "deduplicated" and s.dedup_ttl_ms is None:
-                s.dedup_ttl_ms = promise.dedup_ttl_ms
-            if s.effect == "nonrepeatable":
-                s.work.remove(job)
-                return super().serve_call(ctx, job)             # an intent, then one attempt (tool.md §II.5)
-            if self.over_bound(s, job):
-                s.work.remove(job)
-                self.reply(ctx, job, P.refused("unresolved_effects"))
-                return
-        elif not self.there(ctx, job.via) or now_ms() - retry.since >= self.bound_ms(s, job):
-            return self.give_up(ctx, job, retry)                # nobody waits any more, or the bound has passed
+        if self.repeated(ctx, job):
+            return
+        promise = targets.promise(s.target, runtime.config())   # its first serving: the class the call is recorded under
+        s.effect = stricter(s.effect, promise.effect)
+        if s.effect == "deduplicated" and s.dedup_ttl_ms is None:
+            s.dedup_ttl_ms = promise.dedup_ttl_ms
+        if s.effect == "nonrepeatable":
+            return super().serve_call(ctx, job)                 # an intent, then one attempt (tool.md §II.5)
+        if self.over_bound(s, job):
+            self.reply(ctx, job, P.refused("unresolved_effects"))
+            return
+        if (failed := self.try_once(ctx, job)) is not None:     # 7.4: no second attempt here, and no bound decision
+            now = now_ms()
+            s.work.append(job)
+            s.retrying.append(Retry(job.via, job.key, now, now + PAUSE_MS[0], *failed))
+
+    def try_once(self, ctx: TransitionContext[ModelState], job: Job) -> tuple | None:
+        """One attempt of a repeatable class, its answer settled; ``(last, landed)`` for a passing failure, with nothing
+        recorded of the attempt."""
+        s = ctx.state
         self.reachable(s, job)
         k = Kept(job)
         s.record.append(k)
         out = self.attempt(ctx, k)
-        if isinstance(out, tuple):                              # a passing failure: nothing recorded of the attempt
+        if isinstance(out, tuple):
             s.record.remove(k)
-            return self.passed(ctx, job, retry, *out)
-        s.work.remove(job)
-        if retry is not None:
-            s.retrying.remove(retry)
+            return out
         if out is None or P.outcome(out) == "uncertain":
             ctx.commit()                    # ``uncertain`` is said only of an intent already committed
-            return self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
-        self.settle(ctx, k, out)
+            self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
+        else:
+            self.settle(ctx, k, out)
+        return None
 
     def attempt(self, ctx: TransitionContext[ModelState], k: Kept) -> dict | tuple | None:
         """One attempt, mapped as §II.6 says: an answer; ``(last, landed)`` for a passing failure; ``None`` where the
@@ -369,17 +378,6 @@ class Model(ToolService[ModelState]):
     def lost(e: Exception) -> bool:
         """Sent, then no answer, and it may pass: ``Lost``, or a transport failure of a driver that does not say."""
         return isinstance(e, targets.Lost) or not isinstance(e, targets.Unknown) and runtime.transient(e)
-
-    def passed(self, ctx: TransitionContext[ModelState], job: Job, retry: Retry | None, last: str, landed: bool) -> None:
-        """A passing failure: its ``Retry`` (``since`` kept from the first), or the answer of a passed bound."""
-        s, now = ctx.state, now_ms()
-        if retry is None:
-            retry = Retry(job.via, job.key, now, now)
-            s.retrying.append(retry)
-        retry.last, retry.landed = last, retry.landed or landed
-        if now - retry.since >= self.bound_ms(s, job):
-            return self.give_up(ctx, job, retry)
-        retry.next = now + min(max(now - retry.since, PAUSE_MS[0]), PAUSE_MS[1])
 
     def give_up(self, ctx: TransitionContext[ModelState], job: Job, retry: Retry, why: str | None = None) -> None:
         """Answers a waiting call without another attempt: ``refused(why or retry.last)`` where no attempt may have

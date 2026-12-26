@@ -10,10 +10,11 @@ else) carries nothing: every call through it is ``refused(no_scope)``.
 **Effect class** (Part I §6.1): fixed at creation in ``effect_class``. ``idempotent`` only where the creator states
 that no two writers share a path; ``nonrepeatable`` otherwise, and always where conditional changes are offered.
 
-**Control states** (Part II §5): ``SERVING`` (``serving``), ``CLOSING`` after an accepted ``close`` (``closing``: what
-was accepted is answered, then the ``close`` answer hands the unsettled entries over), ``HANDING`` when that answer
-said ``more`` (``handing``: the rest is taken through the management end), ``ENDED`` (``ended``: every end given back,
-then the executor ends). Handlers digest into state only; each state function acts, once per activation."""
+**Control states** (``step``; Part II §5), one responsibility each: the shared ``SERVE``, ``RECOVER``, ``ADOPT``;
+``SWEEP`` (abandoned uploads removed, hourly); ``CLOSING`` (the accepted ``close`` answered, handing the unsettled
+entries over); ``HANDING`` (when that answer said ``more``: the rest kept until handed over or settled); ``ENDED``
+(every end given back, then the executor ends). ``stage`` (``open → closing → handing``) says how far ending has gone,
+so that serving, one state, runs in every stage. Handlers digest into state only; each state function acts."""
 
 from __future__ import annotations
 
@@ -29,13 +30,13 @@ from entelia_std import protocol as P
 from entelia_std import scope as S
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_std.tool import EFFECT_OPS, PAGE, RESOLVERS, RIGHTS, Resolver, ToolService, ToolState
+from entelia_std.tool import ADOPT, EFFECT_OPS, PAGE, RESOLVERS, RIGHTS, SERVE, Resolver, ToolService, ToolState, now_ms
 
 from . import attachment, files, parts, targets
 from .backend import Conflict, Done, Exists, NotSent, OutOfScope, Rejected, StorageBackend
 from .requests import CHANGES, DESCRIPTIONS, FILES, MANAGE, PATHS, SCHEMAS, SCOPED, changes, conditional, decoded, fault, refuse
 
-__all__ = ["Limits", "Phase", "Scope", "Workspace", "WorkspaceState", "operate"]
+__all__ = ["Limits", "Scope", "Workspace", "WorkspaceState", "operate"]
 
 log = logging.getLogger("entelia_workspace")
 
@@ -52,14 +53,8 @@ class EffectClass(str, enum.Enum):
     IDEMPOTENT = "idempotent"
 
 
-class Phase(enum.Enum):
-    SERVING = "serving"
-    CLOSING = "closing"
-    HANDING = "handing"
-    ENDED = "ended"
-
-
-ORDER = list(Phase)
+SWEEP, CLOSING, HANDING, ENDED = "SWEEP", "CLOSING", "HANDING", "ENDED"     # its own control states (Part II §5)
+STAGES = ["open", "closing", "handing"]     # how far ending has gone: only advances
 
 
 class Scope(State):
@@ -81,7 +76,7 @@ class Limits(State):
 
 
 class WorkspaceState(ToolState):
-    format: int = 5
+    format: int = 6
     resource: str = ""                  # the storage's identity, the same for every Worker serving it (targets)
     driver: str = "filesystem"          # which backend: "filesystem", "s3", or a Worker's own (targets)
     effect_class: EffectClass = EffectClass.NONREPEATABLE   # fixed at creation
@@ -89,7 +84,7 @@ class WorkspaceState(ToolState):
     limits: Limits = Limits()
     attach_excluded: list[str] = list(EXCLUDED)     # paths no attachment gives; EXCLUDED is given never, listed or not
     manage: Endpoint | None = None      # the management end; cleared when its channel closes
-    phase: Phase = Phase.SERVING
+    stage: str = "open"                 # open, closing (a ``close`` accepted), handing (answered with ``more``)
     closer: Job | None = None           # the accepted ``close``, answered when the work before it is done
     scopes: list[Scope] = []
     swept_at: int = 0                   # the Worker clock (s) when abandoned uploads were last swept
@@ -214,7 +209,6 @@ class Workspace(ToolService[WorkspaceState]):
 
     type = "std.workspace"
     effect = "idempotent"   # the type's least class; each executor's own is ``effect_class`` (``class_of``)
-    control_field = "phase"
     READS = READS
     LOCAL = frozenset({"narrow", "derive", "attach", "holders", "close"})
     OPS = READS | LOCAL | FILES | MANAGE
@@ -228,7 +222,8 @@ class Workspace(ToolService[WorkspaceState]):
     # ---- what the executor is -------------------------------------------------------------------------------
 
     def check(self, before: WorkspaceState | None, after: WorkspaceState) -> bool:
-        """§3's invariants: the creator's fields lawful at creation and constant afterwards; ``phase`` only advances."""
+        """§3's invariants: the creator's fields lawful at creation and constant afterwards; ``stage`` only advances,
+        ``ENDED`` is never left."""
         if not super().check(before, after):
             return False
         if before is None:
@@ -242,8 +237,9 @@ class Workspace(ToolService[WorkspaceState]):
                 and all(v > 0 for v in after.limits.to_value().values())
         constant = ("resource", "driver", "effect_class", "conditional", "limits", "attach_excluded")
         return all(getattr(before, f) == getattr(after, f) for f in constant) \
-            and ORDER.index(after.phase) >= ORDER.index(before.phase) \
-            and (after.closer is not None) == (after.phase is not Phase.SERVING)
+            and after.stage in STAGES and STAGES.index(after.stage) >= STAGES.index(before.stage) \
+            and (after.closer is not None) == (after.stage != "open") and (before.step != ENDED or after.step == ENDED) \
+            and (after.step != CLOSING or after.stage == "closing") and (after.step != HANDING or after.stage == "handing")
 
     def class_of(self, s: WorkspaceState) -> str:
         return s.effect_class.value
@@ -284,10 +280,10 @@ class Workspace(ToolService[WorkspaceState]):
             return self.answer_later(ctx, job, P.refused("released"))                              # H8
         kept = self.entry(s, job)
         if kept is not None:                                                                       # H9, H11a
-            if s.phase is Phase.ENDED:
+            if s.step == ENDED:
                 return self.answer_later(ctx, job, P.refused("conflict") if kept.job != job else kept.out)
             return s.work.append(job)
-        if s.phase is Phase.ENDED:
+        if s.step == ENDED:
             return self.answer_later(ctx, job, P.refused("ending"))                                # H11a
         r = s.resolvers.get(via)
         if r is not None:                                                                          # H4
@@ -297,7 +293,7 @@ class Workspace(ToolService[WorkspaceState]):
         if via == s.manage and s.manage is not None:
             return self.managed(ctx, job)                                                          # H2, H2a
         scope = self.scope(s, via)
-        if s.phase is not Phase.SERVING and not (scope is not None and op in SETTLEMENT):
+        if s.stage != "open" and not (scope is not None and op in SETTLEMENT):
             return self.answer_later(ctx, job, P.refused("ending"))                                # H11
         if scope is None:
             return self.answer_later(ctx, job, P.refused("no_scope"))                              # H3
@@ -319,7 +315,7 @@ class Workspace(ToolService[WorkspaceState]):
         ``HANDING``)."""
         s, op = ctx.state, job.req["op"]
         if op in ("unsettled", "resolver"):
-            if s.phase is not Phase.HANDING:
+            if s.stage != "handing":
                 return self.answer_later(ctx, job, P.refused("not_permitted"))
             if op == "resolver":
                 if why_ := self.unhandable(s, job.req):
@@ -327,7 +323,7 @@ class Workspace(ToolService[WorkspaceState]):
                 if len(s.resolvers) >= RESOLVERS:
                     return ctx.defer()      # taken once a resolver has been given back
             return s.work.append(job)
-        if s.phase is not Phase.SERVING:
+        if s.stage != "open":
             return self.answer_later(ctx, job, P.refused("ending"))
         if op not in MANAGE and op != "describe":
             return self.answer_later(ctx, job, P.refused("not_permitted"))
@@ -346,61 +342,81 @@ class Workspace(ToolService[WorkspaceState]):
 
     # ---- state functions (Part II §5) -----------------------------------------------------------------------
 
-    @state(Phase.SERVING)
-    def serving(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """§5.1: answer every accepted call once, recover intents an earlier activation left, keep channels tidy,
-        sweep abandoned uploads when due."""
+    def serve_call(self, ctx: TransitionContext[WorkspaceState], job: Job) -> None:
+        """An accepted ``close`` sets ``closer`` and ``stage = closing`` in its commit (C2), its entry an intent answered
+        at C6; ``SERVE`` goes on serving what is left. Every other call, as the shared Tool's."""
         s = ctx.state
-        self.send_answers(ctx)                                          # (a) C0
-        self.keep_what_came(ctx)
-        self.recover_intents(ctx)                                       # (b) C1
-        while s.work:                                                   # (c)
-            job = self.next_call(s)
-            s.work.remove(job)
-            if job.req["op"] == "close" and self.entry(s, job) is None:
-                s.closer = job
-                s.record.append(Kept(job, made=list(runtime.current_commit())))   # its intent: answered at C6
-                return ctx.enter(Phase.CLOSING)                         # C2
-            self.serve_call(ctx, job)                                   # C2, or C3 and C4
-            ctx.commit()
-        self.told_by_the_operator(ctx)                                  # (d)
-        self.tidy(ctx)                                                  # (e)
-        self.sweep(ctx)                                                 # (f), committed at return (C5)
+        if job.req["op"] == "close" and self.entry(s, job) is None:
+            s.closer, s.stage = job, "closing"
+            s.record.append(Kept(job, made=list(runtime.current_commit())))
+            return
+        super().serve_call(ctx, job)
 
-    @state(Phase.CLOSING)
+    def lost_intents(self, s: WorkspaceState) -> list[Kept]:
+        """The accepted ``close`` is an intent answered by ``CLOSING``, never one a lost activation left."""
+        return [k for k in super().lost_intents(s) if s.closer is None or k.job != s.closer]
+
+    def sweeps(self, s: WorkspaceState) -> bool:
+        """Whether its backend stages parts, so that abandoned uploads can be left (§5.1a)."""
+        facts = targets.facts(s.driver)
+        return s.stage == "open" and facts is not None and hasattr(facts, "place")
+
+    def after_serving(self, ctx: TransitionContext[WorkspaceState]) -> str | None:
+        """``SERVE`` (d): ``CLOSING`` or ``HANDING`` by ``stage``; ``SWEEP`` when one is due."""
+        s = ctx.state
+        if s.stage == "closing":
+            return CLOSING
+        if s.stage == "handing":
+            return HANDING
+        return SWEEP if self.sweeps(s) and int(time.time()) >= s.swept_at + SWEEP_S else None
+
+    @state(SWEEP)
+    def sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
+        """§5.1a: remove the uploads with no new part for ``upload_ttl_s``. Waits for: ``swept_at + 3600``. Sends: no call,
+        no reply; storage ``tree`` and ``remove``. Next: ``SERVE``. A failure stops the sweep, and ``swept_at`` is
+        committed all the same; a Worker that cannot reach the storage leaves it to another."""
+        s = ctx.state
+        self.upkeep(ctx)
+        store = targets.resolve(s.driver, s.resource, runtime.config())     # NotHere: another Worker sweeps
+        try:
+            if n := parts.sweep(store, s.resource, s.limits.upload_ttl_s):
+                log.info("%d abandoned uploads removed from %s", n, s.resource)
+        except Exception as e:  # noqa: BLE001 — NotSent, Unknown or another failure: the next sweep, an hour later
+            log.warning("uploads of %s not swept: %s", s.resource, type(e).__name__)
+        s.swept_at = int(time.time())
+        ctx.enter(SERVE)                                                # C5s
+
+    def left_to_serve(self, s: WorkspaceState) -> bool:
+        """Guard (0) of the ending states: something read is still ``SERVE``'s."""
+        return bool(s.work or s.answers or self.lost_intents(s))
+
+    @state(CLOSING)
     def closing(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """§5.2: finish what was accepted before ``close``, hand the unsettled entries over in its one answer."""
+        """§5.2: answer ``close``, handing the unsettled entries over in its one answer. Waits for: nothing owed.
+        Sends: the resolvers and the ``close`` reply. Next: ``SERVE`` (0), ``HANDING`` or ``ENDED`` (C6)."""
         s = ctx.state
-        self.send_answers(ctx)
-        self.keep_what_came(ctx)
-        self.recover_intents(ctx)
-        while s.work:
-            job = self.next_call(s)
-            s.work.remove(job)
-            self.serve_call(ctx, job)
-            ctx.commit()
-        self.told_by_the_operator(ctx)
-        self.tidy(ctx)
-        more = self.answer_closer(ctx)                                  # C6
-        return ctx.enter(Phase.HANDING if more else Phase.ENDED)
+        if self.left_to_serve(s):                                                # (0)
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        if self.answer_closer(ctx):                                     # C6
+            s.stage = "handing"
+            return ctx.enter(HANDING)
+        ctx.enter(ENDED)
 
-    @state(Phase.HANDING)
+    @state(HANDING)
     def handing(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """§5.2a: keep the rest of the unsettled entries until each is settled or handed over; then end."""
+        """§5.2a: keep the rest of the unsettled entries until each is settled or handed over; then end. Waits for:
+        settlement calls, H2a, the operator. Sends: nothing of its own. Next: ``SERVE``, ``ADOPT``, ``ENDED``, or rests."""
         s = ctx.state
-        self.send_answers(ctx)                                          # (a)
-        self.keep_what_came(ctx)
-        self.recover_intents(ctx)
-        while s.work:                                                   # (b) C2
-            job = s.work.pop(0)
-            self.serve_call(ctx, job)
-            ctx.commit()
-        self.told_by_the_operator(ctx)                                  # (c)
-        self.tidy(ctx)                                                  # (d)
-        if not self.rest(s):                                            # (e) C9
-            return ctx.enter(Phase.ENDED)
+        if self.left_to_serve(s):                                                # (0)
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        if not self.rest(s):                                            # (a) C9
+            return ctx.enter(ENDED)
+        if self.orphans(ctx) and s.adopt_next <= now_ms():             # (b) at the first activation after ``adopt_next``
+            return ctx.enter(ADOPT)
 
-    @state(Phase.ENDED)
+    @state(ENDED)
     def ended(self, ctx: TransitionContext[WorkspaceState]) -> None:
         """§5.3: answer what is owed and give every end back (C8); an activation that finds no end left ends the
         executor, its first and only commit (the SDK's ``terminate`` is never after another commit)."""
@@ -419,40 +435,6 @@ class Workspace(ToolService[WorkspaceState]):
             had = True
         if had:
             ctx.commit()                                                # C8; the next activation ends it
-
-    # ---- steps of the state functions ---------------------------------------------------------------------
-
-    def recover_intents(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        closer = ctx.state.closer
-        for k in [k for k in ctx.state.record if k.st is St.INTENT and (closer is None or k.job != closer)]:
-            self.recover(ctx, k)            # an earlier activation's: this one has made none yet
-            ctx.commit()
-
-    def tidy(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        self.drop_released(ctx.state)
-        self.end_resolvers(ctx)
-        self.release_keys(ctx)
-        self.close_returned(ctx)
-
-    def sweep(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """(f): the uploads with no new part for ``upload_ttl_s``, removed at most once in ``SWEEP_S``. A failure stops
-        the sweep, and ``swept_at`` is committed all the same; a Worker that cannot reach the storage leaves it to
-        another."""
-        s, now = ctx.state, int(time.time())
-        if now < s.swept_at + SWEEP_S:
-            return
-        try:
-            store = targets.resolve(s.driver, s.resource, runtime.config())
-        except runtime.NotHere:
-            return
-        if not hasattr(store, "place"):
-            return
-        try:
-            if n := parts.sweep(store, s.resource, s.limits.upload_ttl_s):
-                log.info("%d abandoned uploads removed from %s", n, s.resource)
-        except Exception as e:  # noqa: BLE001 — NotSent, Unknown or another failure: the next sweep, an hour later
-            log.warning("uploads of %s not swept: %s", s.resource, type(e).__name__)
-        s.swept_at = now
 
     def reachable(self, s: WorkspaceState, job: Job) -> None:
         """Before any intent: a Worker that cannot reach the storage records nothing (``NotHere``)."""
@@ -634,7 +616,7 @@ class Workspace(ToolService[WorkspaceState]):
         management end's holder; whether some were left out (``more``)."""
         s = ctx.state
         closer = s.closer
-        assert closer is not None           # set iff the phase is not SERVING
+        assert closer is not None           # set iff the stage is not open
         rest, room = self.rest(s), bounds.result() - 2 * bounds.SMALL
         unknown, calls = [], []
         for k in s.record:
@@ -711,5 +693,5 @@ class Workspace(ToolService[WorkspaceState]):
     def closed(self, s: WorkspaceState, ends: set) -> None:
         super().closed(s, ends)
         s.scopes = [k for k in s.scopes if k.end not in ends]
-        if s.manage in ends and s.phase is Phase.SERVING:
+        if s.manage in ends and s.stage == "open":
             s.manage = None                 # after ``close`` it stays: the mark of the resolvers handed over (§5.2a (e))

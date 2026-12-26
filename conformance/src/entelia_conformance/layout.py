@@ -79,6 +79,22 @@ def workspace5(x: dict) -> dict:
     return {**workspace(x), "effect": x["effect_class"], "closing": None if x["phase"] == "serving" else x["phase"]}
 
 
+def workspace6(x: dict) -> dict:
+    """Format 6: ending is ``stage`` (open, closing, handing) and the control state ``ENDED``."""
+    closing = "ended" if x["step"] == "ENDED" else None if x["stage"] == "open" else x["stage"]
+    return {**workspace(x), "effect": x["effect_class"], "closing": closing}
+
+
+def sandbox6(x: dict) -> dict:
+    """Format 6: it has ended in the control state ``ENDED``."""
+    return sandbox({**x, "ended": x["step"] == "ENDED"})
+
+
+def interaction4(x: dict) -> dict:
+    """Format 4: ``stopping`` and the control state ``ENDED`` say how far it has ended."""
+    return interaction({**x, "phase": "ended" if x["step"] == "ENDED" else "stopping" if x["stopping"] else "open"})
+
+
 def sandbox(x: dict) -> dict:
     """Formats 4 and 5: the calls waiting for an attachment, and whether it has ended."""
     asked = {a["asked"]: _id(a["job"]) for a in x.get("attaching", [])}
@@ -194,13 +210,16 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.provider", 4): service,
     ("std.admin", 3): older(service, KEYED), ("std.admin", 4): service,
     ("std.configurator", 4): older(service, {**KEYED, "namespace": ""}), ("std.configurator", 5): service,
-    ("std.model", 3): older(tool, TOOL), ("std.model", 4): tool, ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): tool,
-    ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): auth_grants,
-    ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): workspace5,
-    ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}), ("std.sandbox", 5): sandbox,
-    ("std.ui", 3): interaction, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions,
+    ("std.model", 3): older(tool, TOOL), ("std.model", 4): older(tool, TOOL), ("std.model", 5): tool,
+    ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): tool,
+    ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): auth_grants,
+    ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): older(workspace5, TOOL), ("std.workspace", 6): workspace6,
+    ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}),
+    ("std.sandbox", 5): older(sandbox, {**TOOL, "attaching": [], "ended": False}), ("std.sandbox", 6): sandbox6,
+    ("std.ui", 3): older(interaction, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "phase": "open"}),
+    ("std.ui", 4): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions,
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user,
-    ("std.agent", 4): agent, ("std.agent", 5): agent5, ("acme.echo", 3): tool}
+    ("std.agent", 4): agent, ("std.agent", 5): agent5, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

@@ -104,7 +104,7 @@
   "conditional": false,
   "driver": "filesystem",
   "effect_class": "nonrepeatable",
-  "format": 5,
+  "format": 6,
   "limits": {
    "glob_limit": 1000,
    "list_page": 1000,
@@ -116,9 +116,9 @@
    "upload_ttl_s": 86400
   },
   "manage": null,
-  "phase": "serving",
   "resource": "",
   "scopes": [],
+  "stage": "open",
   "swept_at": 0
  },
  "type": "std.workspace"

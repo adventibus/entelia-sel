@@ -7,7 +7,7 @@ programs:
   - type: std.ui
     entrypoint: "entelia_interaction:UserInteraction"
     init: init/std.ui.json
-    state: {version: 3, accepts: [3, 3]}
+    state: {version: 4, accepts: [4, 4]}
     description:
       kind: interaction
       operations:

@@ -1,15 +1,16 @@
 """Auth (SEL9; docs/spec/executors/auth.md): ends bound to a principal, and credential references for one resource and
 one scope under the trust domain's policy; never the secret (H_cred).
 
-Two control states. ``serve`` (``OPEN``) is the shared Tool's, with Auth's local steps (``session``, ``derive``,
-``grantAdmin``, ``describe``) and outside steps (``acquireCredential``, ``resolveAuthorization``, ``refreshCredential``,
-``revoke``) against the credential store (``store.py``). ``stopping`` (``STOPPING``, after ``Stop`` through an admin
-end) answers what was read, settles each unsettled call by the store's evidence or hands it to the operator, and gives
-every end back only once none is left. Handlers decide refusals and record; the state functions act."""
+Control states (``step``; auth.md §II.5), one responsibility each. ``SERVE`` is the shared Tool's, with Auth's local
+steps (``session``, ``derive``, ``grantAdmin``, ``describe``) and outside steps (``acquireCredential``,
+``resolveAuthorization``, ``refreshCredential``, ``revoke``) against the credential store (``store.py``); ``RECOVER``
+and ``ADOPT`` are the shared Tool's. After ``Stop`` through an admin end (``stopping``): ``END_CHECK`` lists the
+unsettled calls, ``END_LOOKUP`` settles them by the store's evidence with bounded retries, ``END_OPERATOR`` keeps those
+the store could not tell until each is settled, ``ENDING`` gives every end back, ``ENDED`` terminates. Handlers decide
+refusals and record; the state functions act."""
 
 from __future__ import annotations
 
-import enum
 import logging
 
 from entelia import Endpoint
@@ -19,7 +20,7 @@ from entelia_std import authz, credentials, effects, oauth, resolution, runtime
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
 from entelia_std.record import St
-from entelia_std.tool import PAGE, ToolService, ToolState, is_page
+from entelia_std.tool import PAGE, SERVE, ToolService, ToolState, is_page
 
 from .store import AuthStore, Fenced, OutsideUnsupported, ScopeMismatch, ScopeUnsupported, Unknown
 
@@ -36,9 +37,8 @@ ADMIN_OPS = frozenset({"session", "revoke", "grantAdmin", "describe"}) | SETTLE
 BOUND_OPS = frozenset({"derive", "acquireCredential", "resolveAuthorization", "refreshCredential", "revoke", "describe"}) | SETTLE
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
-    STOPPING = "stopping"
+END_CHECK, END_LOOKUP, END_OPERATOR, ENDING, ENDED = "END_CHECK", "END_LOOKUP", "END_OPERATOR", "ENDING", "ENDED"
+ENDING_STATES = (END_CHECK, END_LOOKUP, END_OPERATOR, ENDING, ENDED)     # only with ``stopping``
 
 
 class Grant(State):
@@ -69,8 +69,9 @@ class EndCheck(State):                      # the unsettled calls at the end (B1
 
 
 class AuthState(ToolState):
-    format: int = 5
-    phase: Phase = Phase.OPEN
+    omit_defaults = (*ToolState.omit_defaults, "stopping")
+    format: int = 6
+    stopping: bool = False                  # ``Stop`` came through an admin end (A10)
     # The trust domain (M2-E): its issuer, policy and credential store, as the Worker's configuration names them
     # (``trust_domains``); "" is the Worker's own. Fixed at creation, like everything below that changes an answer.
     domain: str = ""
@@ -149,7 +150,6 @@ class Auth(ToolService[AuthState]):
     never the secret (H_cred), under ``Allow``."""
 
     type = "std.auth"
-    control_field = "phase"
     effect = "idempotent"                   # the type's; each executor's is ``AuthState.effect``
     OPS = frozenset({"session", "derive", "grantAdmin", "acquireCredential", "resolveAuthorization", "refreshCredential", "revoke"})
     LOCAL = frozenset({"session", "derive", "grantAdmin"})
@@ -172,7 +172,7 @@ class Auth(ToolService[AuthState]):
             return after.effect in ("idempotent", "nonrepeatable") and after.credential_ttl_s >= 1 \
                 and after.end_lookups >= 1 and after.end_wait_s >= 0 and len(after.admins) <= ADMINS
         return all(getattr(before, f) == getattr(after, f) for f in fixed) \
-            and not (before.phase is Phase.STOPPING and after.phase is Phase.OPEN)
+            and (not before.stopping or after.stopping) and (after.stopping or after.step not in ENDING_STATES)
 
     def class_of(self, s: AuthState) -> str:
         return s.effect
@@ -207,7 +207,7 @@ class Auth(ToolService[AuthState]):
 
     def asked(self, ctx: HandlerContext[AuthState], job: Job):
         s, op = ctx.state, job.req["op"]
-        if s.phase is Phase.STOPPING and self.entry(s, job) is None and op not in SERVED_ENDING:
+        if s.stopping and self.entry(s, job) is None and op not in SERVED_ENDING:
             return self.answer_later(ctx, job, P.refused("ending"))          # A9b
         if job.via not in s.resolvers and (why := self.refusal(s, job)):
             return self.answer_later(ctx, job, P.refused(why))              # A8
@@ -226,8 +226,8 @@ class Auth(ToolService[AuthState]):
     @handle(P.Stop)
     def on_stop(self, ctx: HandlerContext[AuthState], m: P.Stop):
         """A10 through an admin end while open; A11 otherwise: read, no effect."""
-        if ctx.via in ctx.state.admins and ctx.state.phase is Phase.OPEN:
-            ctx.enter(Phase.STOPPING)
+        if ctx.via in ctx.state.admins and not ctx.state.stopping:
+            ctx.state.stopping = True
         else:
             ctx.state.strays += 1
 
@@ -430,48 +430,40 @@ class Auth(ToolService[AuthState]):
 
     # ---- what it does (auth.md §II.5) -----------------------------------------------------------------------------
 
-    @state(Phase.OPEN)
-    def serving(self, ctx: TransitionContext[AuthState]):
-        """The shared Tool's ``serve`` (tool.md §II.5), with Auth's steps."""
-        self.serve(ctx)
-
-    @state(Phase.STOPPING)
-    def stopping(self, ctx: TransitionContext[AuthState]):
+    def after_serving(self, ctx: TransitionContext[AuthState]) -> str | None:
+        """``SERVE`` (d): with ``stopping`` and nothing left to serve, the first ending state that applies."""
         s = ctx.state
-        if not ctx.view.endpoints:                                          # 7.1
-            return ctx.terminate()
-        owed = bool(s.answers or s.work or any(k.st is St.INTENT for k in s.record))
-        if owed:                                                            # 7.2
-            return self.serve(ctx)
-        if s.ending_check is None:                                          # 7.3
-            s.ending_check = EndCheck(todo=[k.call_id for k in s.record if k.st is St.UNCERTAIN and k.call_id])
-            return ctx.commit()
+        if not s.stopping:
+            return None
         check = s.ending_check
-        if check.todo:                                                      # 7.4
-            return self.look_up(ctx, check)
-        if not check.operator:                                              # 7.5
-            self.close_returned(ctx)
-            if self.quiet(ctx):
-                self.give_back(ctx)
-                ctx.commit()
-            return
-        held = effects.ledger()                                             # 7.6
-        for cid in list(check.operator):
-            k = next((k for k in s.record if k.call_id == cid), None)
-            if k is not None and k.st is St.UNCERTAIN:
-                with effects.reported():
-                    row = held.row(cid)
-                if row is None or row["resolution"] is None:
-                    continue
-                self.adopt(s, cid, row["resolution"])
-            check.operator.remove(cid)
-        if check.operator:                  # committed, and listed by ``unsettled`` through an admin end; Auth rests
-            log.warning("%s: unsettled calls, for the operator: %s", self.type, check.operator)
+        return END_CHECK if check is None else END_LOOKUP if check.todo else END_OPERATOR if check.operator else ENDING
 
-    def look_up(self, ctx: TransitionContext[AuthState], check: EndCheck):
-        """One round: each call the ledger has not settled meanwhile is looked up in the store, as ``reconcile`` does.
-        A store that cannot be asked is never read as ``none``."""
-        s, held, store = ctx.state, effects.ledger(), self.store(ctx.state)
+    @staticmethod
+    def left_to_serve(s: AuthState, ctx: TransitionContext[AuthState]) -> bool:
+        """Guard (0) of every ending state: something read is still to be served (``SERVE``'s)."""
+        return bool(s.answers or s.work or [k for k in s.record if k.st is St.INTENT])
+
+    @state(END_CHECK)
+    def end_check(self, ctx: TransitionContext[AuthState]):
+        """List the unsettled calls ending must settle (B1). Waits for: nothing. Sends: nothing. Next: ``SERVE``."""
+        s = ctx.state
+        if self.left_to_serve(s, ctx):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        s.ending_check = EndCheck(todo=[k.call_id for k in s.record if k.st is St.UNCERTAIN and k.call_id])
+        ctx.enter(SERVE)
+
+    @state(END_LOOKUP)
+    def end_lookup(self, ctx: TransitionContext[AuthState]):
+        """One round: each listed call the ledger has not settled meanwhile is looked up in the store, as ``reconcile``
+        does; a store that cannot be asked is never read as ``none``. Waits for: the store; ``RetryLater`` after a round
+        that found it unavailable. Sends: store ``lookup``, the ledger's resolution. Next: ``SERVE``, or stays."""
+        s = ctx.state
+        if self.left_to_serve(s, ctx):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        check, held, store = s.ending_check, effects.ledger(), self.store(s)
+        assert check is not None            # entered only with a list
         asked = reached = 0
         for cid in check.todo[:LOOKUPS_PER_ROUND]:
             with effects.reported():
@@ -503,6 +495,53 @@ class Auth(ToolService[AuthState]):
             if check.tries >= s.end_lookups:
                 check.operator += check.todo
                 check.todo = []
-        ctx.commit()
-        if check.todo and unavailable:
+        if not check.todo:
+            return ctx.enter(SERVE)
+        ctx.commit()                        # a lookup is still due: at once, or after the wait
+        if unavailable:
             raise RetryLater(s.end_wait_s * 1000 * 2 ** (check.tries - 1), "the credential store did not answer")
+
+    @state(END_OPERATOR)
+    def end_operator(self, ctx: TransitionContext[AuthState]):
+        """Keep the calls the store could not settle until each is settled through the protocol or by the operator's
+        ledger decision. Waits for: a settlement call, the ledger. Sends: nothing. Next: ``SERVE`` once none is left,
+        or rests (listed by ``unsettled`` through an admin end)."""
+        s = ctx.state
+        if self.left_to_serve(s, ctx):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        check, held = s.ending_check, effects.ledger()
+        assert check is not None
+        for cid in list(check.operator):
+            k = next((k for k in s.record if k.call_id == cid), None)
+            if k is not None and k.st is St.UNCERTAIN:
+                with effects.reported():
+                    row = held.row(cid)
+                if row is None or row["resolution"] is None:
+                    continue
+                self.adopt(s, cid, row["resolution"])
+            check.operator.remove(cid)
+        if not check.operator:
+            return ctx.enter(SERVE)
+        log.warning("%s: unsettled calls, for the operator: %s", self.type, check.operator)
+
+    @state(ENDING)
+    def ending(self, ctx: TransitionContext[AuthState]):
+        """Give every end back (admin, bound, plain and resolver ends). Waits for: nothing owed. Next: ``ENDED``."""
+        s = ctx.state
+        if self.left_to_serve(s, ctx):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        for e in list(ctx.view.endpoints):
+            if not ctx.owns(e.dual):
+                ctx.transfer(e, via=e)
+            elif e.sign == "+" and not ctx.view.unread(e) and not ctx.view.unread(e.dual):
+                ctx.close(e)                # a channel given back, with nothing unread
+                self.closed(s, {e, e.dual})
+        ctx.enter(ENDED)
+
+    @state(ENDED)
+    def ended(self, ctx: TransitionContext[AuthState]):
+        """Terminate in the first commit of an activation with no end in view; else rest."""
+        if not ctx.view.endpoints:
+            ctx.terminate()

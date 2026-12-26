@@ -13,13 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 from entelia.testing.system import crash_everywhere
-from entelia_mcp import Bound, Limits, Mcp, McpState, Phase, client
+from entelia_mcp import Bound, Limits, Mcp, McpState, client
 from entelia_std import credentials, effects, effects_admin, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 
 HERE = Path(__file__).resolve().parent
 N = itertools.count()       # a ledger and a directory for each run of a scenario
@@ -138,7 +138,7 @@ def test_x10_a_stop_through_any_end_but_manage_and_other_notices_change_nothing(
     b.send("a", P.Stop())
     b.send("b", P.Stop(), P.Withdraw(key=1))
     b.s.run()
-    assert b.state.phase is Phase.OPEN and b.state.strays == 3
+    assert not b.state.stopping and b.state.strays == 3
     b.send("b", P.Withdraw(key=2))
     b.give_back("b")                # a notice read never keeps a given-back channel open
     assert b.own["b"] not in b.s.incoming and "ok" in one(b, "a", 1, {"op": "describe"})
@@ -181,7 +181,7 @@ def test_x14_x15_after_stop_a_new_call_is_ending_and_a_repeat_or_settlement_is_s
     unknown = one(b, "a", 1, invoke("drop", world.alice))
     cid = P.uncertain_call(unknown)
     left = b.state
-    left.phase = Phase.STOPPING     # as X12 leaves it; the channels of a new Bench are those of the first
+    left.stopping = True            # as X12 leaves it; the channels of a new Bench are those of the first
     b = bench(lambda own: left)
     b.send("a", (1, invoke("drop", world.alice)), (2, {"op": "check_effect", "call_id": cid, "disposition": "happened"}),
            (3, invoke("word_stats", world.alice)), (4, {"op": "unsettled"}), (5, {"op": "describe"}),
@@ -507,3 +507,14 @@ def test_an_invoke_is_superseded_only_where_the_definition_says_so(world):
         out = out["ok"]
         assert out["fenced"] == "process_gone"
         assert (out["allowed"], out.get("why")) == ((True, None) if says else (False, "not_superseding"))
+
+
+def test_stop_is_ended_by_ending_after_serve_has_answered_what_was_read(world):
+    b = managed(timeout_s=2)
+    b.send("a", (1, invoke("word_stats", world.alice, input={"text": "a b"})))
+    b.send("m", P.Stop())
+    b.s.run()
+    assert steps(b.s) == ["SERVE", "ENDING", "ENDED"] and gone(b)
+    assert [m.key for m in b.me.read(P.Reply, b.out["a"])] == [1]
+    last = b.commits[-1]
+    assert [type(x).__name__ for x in last] == ["Term"]     # ENDED: its activation's one step

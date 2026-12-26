@@ -7,14 +7,14 @@ from __future__ import annotations
 
 import pytest
 from entelia.testing.system import crash_everywhere
-from entelia_model import Model, ModelState, Phase, Retry, targets
+from entelia_model import Model, ModelState, Retry, targets
 from entelia_model.protocol import result
 from entelia_std import effects, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 
 SENT: list = []                 # what reached a fake backend, in order: (text, call_id); it outlives any Worker
 PLAN: dict = {}                 # text → the outcomes of its next attempts, in order; then ``ok``
@@ -175,14 +175,14 @@ def test_m8_m9_stop_through_a_calling_end_and_withdraw_are_read_with_no_effect()
     b.send("a", P.Stop(), (1, infer("slow")), P.Withdraw(key=1))
     b.send("m", P.Withdraw(key=7))
     b.s.run()
-    assert b.state.phase is Phase.OPEN and b.state.strays == 3
+    assert not b.state.stopping and b.state.strays == 3
     assert b.me.read(P.Reply) and SENT == [("slow", None), ("slow", None)]    # still served, and answered
     b.give_back("a")
     assert b.own["a"] not in b.s.incoming                                 # nothing left unread: closed
     n = Bench(Model, lambda own: ModelState())                            # made with no management end
     n.send("a", P.Stop())
     n.s.run()
-    assert n.state.phase is Phase.OPEN and n.state.strays == 1 and "ok" in one(n, "a", 1, infer())
+    assert not n.state.stopping and n.state.strays == 1 and "ok" in one(n, "a", 1, infer())
 
 
 def test_m11_through_the_management_end_only_describe():
@@ -206,7 +206,7 @@ def stopping_with_calls(service="plain", effect="read"):
     def make(own):
         job = Job(own.a, 1, infer())
         return ModelState(target={"driver": "ref-fake", "service": service}, model="m", manage=own.m, effect=effect,
-                          phase=Phase.STOPPING, record=[Kept(job, St.DONE, P.ok(result("m: hi")))])
+                          stopping=True, record=[Kept(job, St.DONE, P.ok(result("m: hi")))])
     b = Bench(Model, make, callers="abm")
     NOW["s"] = b.s
     return b
@@ -232,7 +232,7 @@ def test_m12_after_stop_a_non_read_model_still_serves_settlement(fakes):
     cid = P.uncertain_call(out)
     assert cid and b.kept() == [(1, "uncertain")]
     b.s.executors["it"].data = __import__("entelia").codec.typed(Model.type, ModelState.from_value(
-        {**b.state.to_value(), "phase": "stopping"}).to_value())
+        {**b.state.to_value(), "stopping": True}).to_value())
     got = b.ask("a", (2, {"op": "check_effect", "call_id": cid, "disposition": "happened"}), (3, {"op": "unsettled"}), (4, infer()))
     assert got[2]["ok"]["allowed"] is True and [c["call_id"] for c in got[3]["ok"]["calls"]] == [cid]
     assert got[4] == P.refused("ending") and b.s.named("std.model") == []
@@ -284,13 +284,15 @@ def test_the_bound_counts_from_the_committed_since_on_every_worker():
     [r] = b.state.retrying
     b.s.time = 4_000
     runtime.configure({**runtime.config(), "model_timeout_s": 1})        # another Worker, another configuration
-    b.s.activate("it")
+    b.s.activate("it")                                                    # SERVE: the retry is due, enters RETRY
+    b.s.activate("it")                                                    # RETRY: tries again
     [r2] = b.state.retrying
     assert (r2.since, r2.next) == (r.since, 4_000 + 4_000)
     b.s.time = 5_000
     b.s.activate("it")                                                    # not due yet: passed over
     assert b.state.retrying == [r2]
     b.s.time = 8_000
+    b.s.activate("it")
     b.s.activate("it")
     assert b.state.retrying == [] and [m.out for m in b.me.read(P.Reply)] == [P.refused("unavailable")]
 
@@ -381,7 +383,7 @@ def test_stopping_answers_a_waiting_call_ending_without_an_attempt_and_one_read_
     b.send("b", (1, infer("read before stop")))
     b.send("m", P.Stop())
     b.s.activate("it")                                                    # the handlers: M1, then M8a
-    assert b.state.phase is Phase.STOPPING
+    assert b.state.stopping
     b.s.run()
     got = {(m.key, m.out.get("refused") or m.out["ok"]["text"]) for m in b.me.read(P.Reply)}
     assert got == {(1, "ending"), (1, "m: read before stop")}
@@ -438,3 +440,53 @@ def test_a_worker_lost_after_every_commit_of_serve_and_stopping(service, fakes):
             assert len({c for t, c in SENT if t == "flaky"}) == 1
         judged(s)
     assert crash_everywhere(build, drive, holds) >= 6
+
+
+# ---- the control states (§II.5): SERVE attempts once, RETRY retries, ENDING ends -------------------------------------
+
+
+def test_serve_attempts_a_call_once_and_retry_is_entered_only_with_a_due_retry():
+    b = bench(retry_s=600)
+    PLAN["slow"] = ["429"]
+    b.send("a", (1, infer("slow")))
+    b.s.activate("it")
+    [r] = b.state.retrying
+    assert SENT == [("slow", None)] and b.state.step == "SERVE" and r.next == r.since + 1000
+    b.s.activate("it")                                                    # not due: SERVE rests, nothing sent again
+    assert SENT == [("slow", None)] and b.state.step == "SERVE"
+    b.s.time = r.next
+    b.s.activate("it")                                                    # due: SERVE enters RETRY, which attempts
+    assert b.state.step == "RETRY" and SENT == [("slow", None)]
+    b.s.activate("it")
+    assert b.state.step == "SERVE" and b.state.retrying == [] and [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: slow"]
+    assert steps(b.s) == ["SERVE", "RETRY", "SERVE"]
+    judged(b.s)
+
+
+def test_retry_pauses_grow_and_are_at_most_a_minute():
+    b = bench(retry_s=600)
+    PLAN["down"] = ["lost"] * 1000
+    b.send("a", (1, infer("down")))
+    b.s.activate("it")
+    pauses = []
+    while b.state.retrying:
+        [r] = b.state.retrying
+        b.s.time = r.next
+        b.s.activate("it")                  # SERVE → RETRY
+        b.s.activate("it")                  # RETRY: attempted, ``next`` committed
+        if b.state.retrying:
+            pauses.append(b.state.retrying[0].next - b.s.time)
+    assert pauses == sorted(pauses) and max(pauses) == 60_000 and pauses[0] >= 1000
+    assert [m.out for m in b.me.read(P.Reply)] == [P.refused("unavailable")]
+
+
+def test_ending_answers_waiting_calls_then_gives_every_end_back_and_ended_terminates():
+    b = bench(retry_s=600)
+    PLAN["down"] = ["429"] * 100
+    b.send("a", (1, infer("down")))
+    b.s.activate("it")
+    b.send("m", P.Stop())
+    b.s.run()
+    assert steps(b.s) == ["SERVE", "ENDING", "ENDED"] and b.s.named("std.model") == []
+    assert [m.out for m in b.me.read(P.Reply)] == [P.refused("ending")] and [t for t, _ in SENT] == ["down"]
+    judged(b.s)

@@ -21,7 +21,7 @@ from entelia.standard import state
 from entelia.wire import Close, Dup, Endpoint, Init, Payload, Read, Term, View, Write, Xfer
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
-from entelia_interaction import InteractionState, Phase, UserInteraction
+from entelia_interaction import SERVE, InteractionState, UserInteraction
 from entelia_session.state import SessionState, Stage, prompt_id
 from entelia_session.user import UserSession
 from entelia_std import authz, jcs, runtime
@@ -439,7 +439,7 @@ def test_i06_the_service_ending_withdraws_its_pending_prompt():
     w = asked()
     w.put(w.ui.parent.dual, P.Stop())  # U stops it (the session's end)
     w.settle("UI")
-    assert "UI" not in w.prog or w.ui.phase is Phase.ENDED
+    assert "UI" not in w.prog or w.ui.step == "ENDED"
     w.settle()
     assert w.prompt().status == "withdrawn"
     w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
@@ -604,7 +604,7 @@ def test_i10_a_short_run_conforms_with_a_small_limit():
 class ReadsFirst(UserInteraction):
     """What was read goes in a commit of its own, as it does when the state is large."""
 
-    @state(Phase.OPEN)
+    @state(SERVE)
     def serve(self, ctx):
         ctx.commit()
         super().serve(ctx)
@@ -1352,7 +1352,7 @@ def test_i11_ended_a_tool_closes_only_what_it_told(waits):
     (``needs``), not the order of what is done, keeps it behind the telling. Without the guard the
     results go while ``Resolved`` is queued: U is told a result recorded nowhere."""
     class ClosesFirst(UserInteraction):
-        @state(Phase.OPEN)
+        @state(SERVE)
         def serve(self, ctx):
             self.close_returned(ctx)
             ctx.commit()

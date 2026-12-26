@@ -20,7 +20,7 @@ from entelia_std import runtime
 from entelia_std import protocol as P
 from entelia_std.tool import Unknown
 from fixtures.issuer import Grant, Issuer, IssuerState
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 
 OUT = {"text": "", "cut": False, "bytes": 0}
 CHANGES = {"written": [], "deleted": [], "not_deleted": [], "conflicts": [], "pulled": [], "complete": True}
@@ -707,4 +707,36 @@ def test_not_attachable_before_running_is_a_refusal(host):
     host.fails["ensure"] = NotAttachable("no such storage here", "storage")
     assert b.ask("a", (2, run())) == {2: P.refused("not_attachable: storage")} and host.ran == []
     assert b.state.runtime.status == "unallocated"
+    judged(b.s)
+
+
+# ---- the control states (sandbox.md Part II): each outside request from its own state -------------------------------
+
+
+def test_a_new_sandbox_checks_its_policy_in_check_and_serves_after(host):
+    b = sandbox(mode="standalone")
+    b.ask("a", (1, run()))
+    assert steps(b.s, first="CHECK")[:2] == ["CHECK", "SERVE"] and host.ran
+
+
+def test_attach_requests_are_sent_by_attach_alone(host):
+    b = sandbox()
+    bind(b)
+    b.ask("a", (2, run("x")))
+    seen = steps(b.s, first="CHECK")
+    assert "ATTACH" in seen and attaches(b) >= 1
+    judged(b.s)
+
+
+def test_a_returned_end_is_cancelled_in_cancel_and_the_disposal_made_in_dispose(host):
+    b = sandbox(mode="standalone", spawn=True)
+    e = narrow(b)
+    rid = b.ask(e, (1, start()))[1]["ok"]["run"]
+    b.give_back(e)
+    assert host.cancelled == [rid] and "CANCEL" in steps(b.s, first="CHECK")
+    b.give_back("a")
+    assert host.disposed == [b.state.runtime.id] and "DISPOSE" in steps(b.s, first="CHECK")
+    b.give_back("b")
+    seen = steps(b.s, first="CHECK")
+    assert seen[-2:] == ["ENDING", "ENDED"] and b.s.named("std.sandbox") == []
     judged(b.s)

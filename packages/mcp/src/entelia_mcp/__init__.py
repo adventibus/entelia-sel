@@ -9,11 +9,12 @@ rights (``narrowed``: those its creator named, and those it made by ``derive`` o
 duplicate carries nothing (``unbound``). ``open``, only when the creator chooses it: every end may use every
 tool. The management end (``manage``) carries ``describe`` and the ``Stop`` notice only.
 
-**Ending.** A ``Stop`` through the management end moves it to ``STOPPING`` (``stopping``): what was read
-before is answered, new calls are ``refused(ending)``, settlement is still served; then, in an activation
-that starts with nothing owed, every end is given back, and the next one terminates.
+**Ending.** A ``Stop`` through the management end sets ``stopping``: what was read before is answered, new
+calls are ``refused(ending)``, settlement is still served; then ``ENDING`` gives every end back, and ``ENDED``
+terminates in the next activation.
 
-Handlers only digest into state (``asked``, ``on_stop``); the state functions ``serve`` and ``stopping`` act.
+Handlers only digest into state (``asked``, ``on_stop``). Control states (``step``; mcp.md §II.5, §II.5a): the
+shared ``SERVE``, ``RECOVER``, ``ADOPT``, and its own ``ENDING`` and ``ENDED``.
 Everything that changes what is sent or answered (the class, ``timeout_s``, ``limits``, ``fixed_tools``) is
 committed at creation, never read from a Worker's configuration."""
 
@@ -21,7 +22,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import enum
 import json
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,12 +34,12 @@ from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.jcs import jcs, sha256
 from entelia_std.keyed import Job
-from entelia_std.record import St
-from entelia_std.tool import CLASSES, UNRESOLVED, ToolService, ToolState, Unknown
+from entelia_std.tool import CLASSES, SERVE, UNRESOLVED, ToolService, ToolState, Unknown
 
 from .backend import McpClient, NotSent, Uncertain, Unresolvable
 
 SETTLING = frozenset({"check_effect", "record_resolution", "unsettled"})    # served after ``Stop`` too
+ENDING, ENDED = "ENDING", "ENDED"            # its own control states (mcp.md §II.5a)
 PAGES = 64                  # server pages one ``list`` answer follows at most
 LISTING_ROOM = 512          # what a ``list`` answer keeps free for its ``fingerprint`` and ``next``
 
@@ -208,11 +208,6 @@ def page(r: dict) -> tuple[list, Any] | None:
 # ---- the state ------------------------------------------------------------------------------------------------
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
-    STOPPING = "stopping"
-
-
 class Bound(State):
     omit_defaults = ("tools",)
     end: Endpoint               # ours; whoever holds the other end may use ``tools``
@@ -229,8 +224,8 @@ class Limits(State):
 
 
 class McpState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "phase")
-    format: int = 5
+    omit_defaults = (*ToolState.omit_defaults, "stopping")
+    format: int = 6
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"  # what Auth must grant for a ``cred``
     # The server's effect class (SEL4), fixed at initialization: nonrepeatable unless the definition
@@ -243,7 +238,7 @@ class McpState(ToolState):
     narrowed: list[Bound] = []      # with ``ends: bound``, the ends that carry rights (by the creator, ``narrow``, ``derive``)
     limits: Limits = Limits()
     manage: Endpoint | None = None  # the management end: ``describe`` and ``Stop`` only
-    phase: Phase = Phase.OPEN
+    stopping: bool = False          # ``Stop`` came through ``manage`` (X12)
     fixed_tools: dict[str, str] | None = None   # ``tools_fixed``: each tool's name and digest, fixed at creation
 
     def bound_to(self, e: Endpoint) -> Bound | None:
@@ -261,7 +256,6 @@ class Mcp(ToolService[McpState]):
 
     type = "std.mcp"
     effect = "nonrepeatable"  # of the type: the most a server may need. An executor's is its server's, in its state
-    control_field = "phase"
     LOCAL = frozenset({"narrow", "derive"})
     OPS = frozenset({"list", "invoke"}) | LOCAL
     EFFECT_FREE = frozenset({"list"})       # no outside effect: an unknown one is closed ``not_happened`` on ``no_effect``
@@ -285,7 +279,8 @@ class Mcp(ToolService[McpState]):
         if before is None:
             return True
         return all(getattr(before, f) == getattr(after, f) for f in CONSTANT) \
-            and after.manage in (before.manage, None) and (before.phase is Phase.OPEN or after.phase is Phase.STOPPING)
+            and after.manage in (before.manage, None) and (not before.stopping or after.stopping) \
+            and (after.stopping or after.step not in (ENDING, ENDED))
 
     # ---- what it declares of its effects (tool.md §4.3): committed at creation, the same on every Worker ----------
 
@@ -384,9 +379,9 @@ class Mcp(ToolService[McpState]):
         if via == s.manage:                                         # X13: describe only
             if op != "describe":
                 return self.answer_later(ctx, job, P.refused("not_permitted"))
-            if s.phase is Phase.STOPPING:
+            if s.stopping:
                 return self.answer_later(ctx, job, P.refused("ending"))
-        elif s.phase is Phase.STOPPING:                             # X14, X15
+        elif s.stopping:                             # X14, X15
             if self.entry(s, job) is None and not (op in SETTLING and self.class_of(s) != "read"):
                 return self.answer_later(ctx, job, P.refused("ending"))
         elif via not in s.resolvers:                                # a resolver's rights are the shared Tool's (H6)
@@ -400,35 +395,39 @@ class Mcp(ToolService[McpState]):
     def on_stop(self, ctx: HandlerContext[McpState], m: P.Stop):
         """X12: through the management end, once, it ends the executor; any other is read and has no effect (X10)."""
         s = ctx.state
-        if s.manage is not None and ctx.via == s.manage and s.phase is Phase.OPEN:
-            ctx.enter(Phase.STOPPING)
+        if s.manage is not None and ctx.via == s.manage and not s.stopping:
+            s.stopping = True
         else:
             s.strays += 1
 
     # ---- what it does -----------------------------------------------------------------------------------------
 
-    @state(Phase.OPEN)
-    def serving(self, ctx: TransitionContext[McpState]):
-        """``serve`` of tool.md II.5, with MCP's steps (II.5): the shared Tool's, in control state ``OPEN``."""
-        self.serve(ctx)
+    def after_serving(self, ctx: TransitionContext[McpState]) -> str | None:
+        """``SERVE`` (d): with ``stopping`` and nothing left to serve, ``ENDING``."""
+        return ENDING if ctx.state.stopping else None
 
-    @state(Phase.STOPPING)
-    def stopping(self, ctx: TransitionContext[McpState]):
-        """II.5a: what was read before ``Stop`` is answered; then, in an activation that starts with nothing owed, every end
-        goes back; then it terminates. Unsettled calls stay in the effect ledger, for the operator."""
+    @state(ENDING)
+    def ending(self, ctx: TransitionContext[McpState]):
+        """Give every end back once ``Stop`` came and nothing is owed (II.5a). Waits for: ``work``, ``answers`` and
+        intents empty. Sends: every end given back. Next: ``SERVE`` (something to serve), ``ENDED``. Unsettled calls stay
+        in the effect ledger, for the operator."""
         s = ctx.state
-        if not ctx.view.endpoints:
-            return ctx.terminate()
-        if s.answers or s.work or any(k.st is St.INTENT for k in s.record):
-            return self.serve(ctx)
-        for e in list(ctx.view.endpoints):
-            if ctx.owns(e.dual):            # a channel given back: closed, if nothing is unread on it
-                if e.sign == "+" and not ctx.view.unread(e) and not ctx.view.unread(e.dual):
-                    ctx.close(e)
-                    self.closed(s, {e, e.dual})
-            else:
+        if s.answers or s.work or self.lost_intents(s):                     # (a)
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        for e in list(ctx.view.endpoints):                                  # (b) bound, plain, resolver and ``manage``
+            if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)
-        ctx.commit()
+            elif e.sign == "+" and not ctx.view.unread(e) and not ctx.view.unread(e.dual):
+                ctx.close(e)                # a channel given back, with nothing unread
+                self.closed(s, {e, e.dual})
+        ctx.enter(ENDED)
+
+    @state(ENDED)
+    def ended(self, ctx: TransitionContext[McpState]):
+        """Terminate in the first commit of an activation with no end in view; else rest."""
+        if not ctx.view.endpoints:
+            ctx.terminate()
 
     def repeated(self, ctx: TransitionContext[McpState], job: Job) -> bool:
         """A renewed reference of the same principal and scope is the same call; one of another is ``conflict`` (§7)."""

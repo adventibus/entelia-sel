@@ -1,12 +1,13 @@
 """Interaction (``std.ui``), the Human executor: one question to a person, one answer (docs/spec/executors/interaction.md).
 
-Part II of the specification, row by row: the handlers H1–H19 only change the state; the state functions ``serve`` and
-``stopping`` (each running the steps of §5.1, ``steps``) show, answer, write notices, withdraw and tidy; ``ended``
-terminates."""
+Part II of the specification, row by row: the handlers H1–H19 only change the state. Control states (``step``; §5), one
+responsibility each: ``SERVE`` shows each asked question once and serves ``notify``, ``describe`` and repeats;
+``NOTIFY`` writes the owed notices; ``WITHDRAW`` withdraws the questions nobody waits for; ``ENDING`` gives every end
+back once ``stop`` was read (``stopping``); ``ENDED`` terminates. The bookkeeping ``upkeep`` (K) runs at the top of
+each and starts nothing."""
 
 from __future__ import annotations
 
-import enum
 from typing import Any
 
 from entelia import Endpoint
@@ -146,10 +147,7 @@ def described() -> dict:
 # ---- the state (Part II §3) ------------------------------------------------------------------------------
 
 
-class Phase(enum.Enum):
-    OPEN = "open"
-    STOPPING = "stopping"  # its presenter sent ``stop``
-    ENDED = "ended"  # every end given back
+SERVE, NOTIFY, WITHDRAW, ENDING, ENDED = "SERVE", "NOTIFY", "WITHDRAW", "ENDING", "ENDED"     # its control states (§5)
 
 
 class Question(State):
@@ -167,12 +165,13 @@ class Notice(State):
 
 
 class InteractionState(RecordState):
-    omit_defaults = (*RecordState.omit_defaults, "questions", "notices", "phase")
-    format: int = 3
+    omit_defaults = (*RecordState.omit_defaults, "questions", "notices", "step", "stopping")
+    format: int = 4
     parent: Endpoint | None = None  # the end toward the presenter, fixed at creation
     questions: dict[Endpoint, Question] = {}  # by ι, as long as the call is recorded or ι is open
     notices: list[Notice] = []
-    phase: Phase = Phase.OPEN
+    step: str = SERVE
+    stopping: bool = False  # ``stop`` was read from ``parent`` (H14)
 
 
 class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionState]):
@@ -185,7 +184,11 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
     OPS = frozenset({"ask", "notify", "describe"})
     INIT = ("parent",)
     HISTORY = (*Recorded.HISTORY, "questions")
-    control_field = "phase"
+    control_field = "step"
+
+    def check(self, before: InteractionState | None, after: InteractionState) -> bool:
+        return super().check(before, after) and (before is None or not before.stopping or after.stopping) \
+            and (after.stopping or after.step not in (ENDING, ENDED)) and (before is None or before.step != ENDED or after.step == ENDED)
 
     def room(self, req: dict) -> int:
         return bounds.SMALL + bounds.prompt()
@@ -213,7 +216,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             pass                                                                    # H4: its one reply is the resolution or withdrawal
         elif k is not None:
             s.work.append(job)                                                      # H3: from the record, or ``conflict``
-        elif s.phase is not Phase.OPEN:
+        elif s.stopping:
             self.answer_later(ctx, job, P.refused("ending"))                        # H1a: nothing is shown after ``stop``
         else:
             s.work.append(job)                                                      # H1
@@ -271,48 +274,103 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         s = ctx.state
         if ctx.via != s.parent:
             s.strays += 1                   # H16
-        elif s.phase is Phase.OPEN:         # H14
+        elif not s.stopping:                # H14
             for job in [j for j in s.work if self.entry(s, j) is None]:
                 s.work.remove(job)
                 self.answer_later(ctx, job, P.refused("ending"))
-            ctx.enter(Phase.STOPPING)
+            s.stopping = True
         # H15: stopped already
 
     # ---- what it does (§5) ------------------------------------------------------------------------------
 
-    @state(Phase.OPEN)
+    @state(SERVE)
     def serve(self, ctx: TransitionContext[InteractionState]) -> None:
-        self.steps(ctx)
-
-    @state(Phase.STOPPING)
-    def stopping(self, ctx: TransitionContext[InteractionState]) -> None:
-        self.steps(ctx)
-        if self.quiet(ctx) and not ctx.state.notices:
-            self.give_back(ctx)             # C4
-            ctx.enter(Phase.ENDED)
-
-    @state(Phase.ENDED)
-    def ended(self, ctx: TransitionContext[InteractionState]) -> None:
-        if not ctx.view.endpoints:
-            ctx.terminate()
-
-    def steps(self, ctx: TransitionContext[InteractionState]) -> None:
-        """§5.1 step 5, in order: owed replies (C0); each job (C1); notices (C2), before any ι is given back; then
-        withdrawals, released entries, returned channels and pruned questions (C3, at return)."""
+        """§5.1: show each asked question once on its own ι; serve ``notify``, ``describe`` and repeats.
+        Waits for: calls (H1, H3). Sends: a prompt on a new ι, ``show``, replies. Next: ``NOTIFY``, ``WITHDRAW``,
+        ``ENDING`` by (d); else stays."""
         s = ctx.state
-        self.send_answers(ctx)
-        self.keep_what_came(ctx)
-        self.answer_known(ctx)                    # a notify or describe whose intent was committed and its answer not
-        while s.work:
+        self.upkeep(ctx)                    # (a)
+        self.answer_known(ctx)              # a notify or describe whose intent was committed and its answer not
+        while s.work:                       # (b) C1, one per job
             job = s.work.pop(0)
             if not self.repeated(ctx, job):
                 self.take(ctx, job)
             ctx.commit()
-        self.send_notices(ctx)
-        self.withdraw(ctx)
+        self.upkeep(ctx)
+        if s.notices:                       # (d) notices go before any ι is given back
+            return ctx.enter(NOTIFY)
+        if self.withdrawable(ctx):
+            return ctx.enter(WITHDRAW)
+        if s.stopping and self.quiet(ctx):
+            return ctx.enter(ENDING)
+
+    @state(NOTIFY)
+    def notify(self, ctx: TransitionContext[InteractionState]) -> None:
+        """§5.2: write each owed notice on its ι, once, in as many commits as they take (C2).
+        Waits for: responses read. Sends: ``resolved``, ``not_admitted``. Next: ``SERVE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        while s.notices:
+            now = bounds.batch(bounds.size(s.to_value()), [bounds.size(n.to_value()) for n in s.notices])
+            for n in s.notices[:now]:
+                if ctx.owns(n.iota):
+                    named = {"iota": P.ref(n.iota)["chan"], "request": n.request}
+                    ctx.send(n.iota, P.NotAdmitted(**named, **n.said) if "why" in n.said else P.Resolved(**named, **n.said))
+            s.notices = s.notices[now:]
+            if s.notices:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(WITHDRAW)
+    def withdrawing(self, ctx: TransitionContext[InteractionState]) -> None:
+        """§5.3: withdraw the questions nobody waits for: ι goes back to the presenter through ι itself, which then holds
+        both ends with nothing unread and takes the prompt as withdrawn; the entry stays ``UNCERTAIN`` (Formal's
+        intent). Waits for: a withdrawn question, a gone asker, ``stop``. Sends: ι given back; ``uncertain``. Next:
+        ``SERVE`` (first, if a notice was recorded meanwhile)."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.notices:
+            return ctx.enter(SERVE)
+        for iota, k in self.withdrawable(ctx):
+            ctx.transfer(iota, via=iota)
+            self.settle(ctx, k, P.UNCERTAIN)
+        ctx.enter(SERVE)                    # C3
+
+    @state(ENDING)
+    def ending(self, ctx: TransitionContext[InteractionState]) -> None:
+        """§5.4: give every end back once ``stop`` was read and nothing is left. Next: ``ENDED`` (C4), or ``SERVE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if s.work or s.answers or s.notices or self.withdrawable(ctx) or not self.quiet(ctx):
+            return ctx.enter(SERVE)
+        self.give_back(ctx)
+        ctx.enter(ENDED)
+
+    @state(ENDED)
+    def ended(self, ctx: TransitionContext[InteractionState]) -> None:
+        """§5.5: terminate with no end in view."""
+        if not ctx.view.endpoints:
+            ctx.terminate()
+
+    def upkeep(self, ctx: TransitionContext[InteractionState]) -> None:
+        """K: owed replies (C0), what was read, released entries, returned channels, pruned questions. Starts nothing."""
+        s = ctx.state
+        self.send_answers(ctx)
+        self.keep_what_came(ctx)
         self.drop_released(s)
         self.close_returned(ctx)
         s.questions = {iota: q for iota, q in s.questions.items() if ctx.owns(iota) or self.under(s, q)}
+
+    def withdrawable(self, ctx: TransitionContext[InteractionState]) -> list[tuple[Endpoint, Kept]]:
+        """The pending questions nobody waits for (withdrawn, the asker's end gone, or the service stopped), with ι
+        held and nothing unread on it (a response already written is read first, and resolves it instead)."""
+        s, out = ctx.state, []
+        for iota, q in s.questions.items():
+            k = self.under(s, q)
+            if k is not None and k.st is St.INTENT and (q.withdrawn or s.stopping or not self.there(ctx, q.via)) \
+                    and ctx.owns(iota) and not ctx.view.unread(iota):
+                out.append((iota, k))
+        return out
 
     def repeated(self, ctx: TransitionContext[InteractionState], job: Job) -> bool:
         k = self.entry(ctx.state, job)
@@ -325,7 +383,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
     def take(self, ctx: TransitionContext[InteractionState], job: Job) -> None:
         """One job of ``work``, not a repeat: shown and recorded together, or answered (C1)."""
         s, req, op = ctx.state, job.req, job.req["op"]
-        if s.phase is not Phase.OPEN:       # H14 and H1a leave none: nothing is shown after ``stop``
+        if s.stopping:                      # H14 and H1a leave none: nothing is shown after ``stop``
             self.reply(ctx, job, P.refused("ending"))
         elif op == "describe":
             s.record.append(Kept(job))      # SEL4 T1: an ``ok`` is a recorded result; T2: after its intent
@@ -354,31 +412,6 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         for k in ctx.state.record:
             if k.st is St.INTENT and k.job.req["op"] != "ask":
                 self.settle(ctx, k, P.ok() if k.job.req["op"] == "notify" else P.ok(described()))
-
-    def withdraw(self, ctx: TransitionContext[InteractionState]) -> None:
-        """Guard (d): the asker withdrew the question, or gave its end back (nobody waits for the answer, or can read
-        one), or the service is stopped. ι goes back to the presenter through ι itself, which then holds both ends with
-        nothing unread and takes the prompt as withdrawn. A response already written is read first, and resolves it
-        instead. The entry stays ``UNCERTAIN`` (Formal's intent)."""
-        s = ctx.state
-        for iota, q in s.questions.items():
-            k = self.under(s, q)
-            if k is not None and k.st is St.INTENT and (q.withdrawn or s.phase is Phase.STOPPING or not self.there(ctx, q.via)) \
-                    and ctx.owns(iota) and not ctx.view.unread(iota):
-                ctx.transfer(iota, via=iota)
-                self.settle(ctx, k, P.UNCERTAIN)
-
-    def send_notices(self, ctx: TransitionContext[InteractionState]) -> None:
-        """Each on its ι, once, in as many commits as they take (C2)."""
-        s = ctx.state
-        while s.notices:
-            now = bounds.batch(bounds.size(s.to_value()), [bounds.size(n.to_value()) for n in s.notices])
-            for n in s.notices[:now]:
-                if ctx.owns(n.iota):
-                    named = {"iota": P.ref(n.iota)["chan"], "request": n.request}
-                    ctx.send(n.iota, P.NotAdmitted(**named, **n.said) if "why" in n.said else P.Resolved(**named, **n.said))
-            s.notices = s.notices[now:]
-            ctx.commit()
 
     @staticmethod
     def under(s: InteractionState, q: Question) -> Kept | None:

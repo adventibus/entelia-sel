@@ -7,7 +7,7 @@ programs:
   - type: acme.echo
     entrypoint: "acme_echo:Echo"
     init: init/acme.echo.json
-    state: {version: 3, accepts: [3, 3]}
+    state: {version: 4, accepts: [4, 4]}
     description:
       kind: echo
       operations:

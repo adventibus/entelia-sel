@@ -11,12 +11,12 @@ import entelia_auth
 import pytest
 from entelia.errors import RetryLater
 from entelia.testing.system import Crash
-from entelia_auth import ADMINS, MADE, Auth, AuthState, Bound, Grant, Phase
+from entelia_auth import ADMINS, MADE, Auth, AuthState, Bound, Grant
 from entelia_auth.store import AuthStore, Fenced, Unknown
 from entelia_std import credentials, effects, effects_admin, oauth, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
-from inprocess import Bench
+from inprocess import Bench, steps
 
 SECRETS = {"mcp": "s3cret-mcp", "github": "s3cret-gh"}
 POLICY = {"alice": ["credential:mcp", "credential:github:repo:read", "credential:notion"], "bob": ["credential:mcp"]}
@@ -291,7 +291,7 @@ def test_a12_a13_a14_release_replies_and_notices_are_read(cfg):
     alice = session(b)
     b.send(alice, P.Reply(7, {"op": "x"}, P.ok()), P.Withdraw(1), P.Stop())
     b.s.run()
-    assert b.state.strays == 3 and b.state.phase is Phase.OPEN                 # A11: a Stop through a bound end does nothing
+    assert b.state.strays == 3 and not b.state.stopping                 # A11: a Stop through a bound end does nothing
     assert "ok" in one(b, alice, 1, acquire())
     b.send(alice, P.Release(2))
     b.s.run()
@@ -376,7 +376,7 @@ def test_a10_a9_a9b_after_stop_new_calls_are_ending_repeats_and_settlement_are_s
     cid = unsure_issue(b, alice, 2, monkeypatch)
     monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")      # the store cannot say: the operator's
     stop(b)
-    assert b.state.phase is Phase.STOPPING and b.state.ending_check.operator == [cid]
+    assert b.state.stopping and b.state.ending_check.operator == [cid]
     b.send(alice, (1, acquire()), (3, acquire()), (4, {"op": "describe"}), (5, {"op": "resolver", "calls": [cid], "rights": ["check"]}),
            (6, {"op": "unsettled"}), (7, {"op": "reconcile", "call_id": cid}))
     b.s.run()
@@ -412,7 +412,7 @@ def test_the_end_check_settles_by_the_store_and_hands_the_rest_to_the_operator(c
     cred = one(b, alice, 2, acquire("notion"))["ok"]["cred"]
     c2 = unsure_refresh(b, alice, 3, cred, monkeypatch)
     stop(b)
-    assert not gone(b) and b.state.phase is Phase.STOPPING
+    assert not gone(b) and b.state.stopping
     made = next(x["executors"]["it"] for x in b.s.history if "it" in x["executors"]
                 and (s := P.state_of(x["executors"]["it"]["data"])) and s[1].get("ending_check"))
     assert P.state_of(made["data"])[1]["ending_check"] == {"todo": [c1, c2], "tries": 0, "operator": []}   # committed before any lookup
@@ -583,3 +583,21 @@ def test_no_secret_in_any_state_answer_or_ledger(cfg, consent):
     assert "cred-" in seen
     for secret in (*SECRETS.values(), "tok-secret-a"):
         assert secret not in seen
+
+
+def test_the_end_goes_through_its_control_states_in_order(cfg, consent, monkeypatch):
+    """auth.md Part II: SERVE → END_CHECK (commits what to look up) → END_LOOKUP (asks the store) → END_OPERATOR (waits
+    for a decision) → ENDING → ENDED; each of the first two hands back to SERVE, which picks the next."""
+    b = auth()
+    alice = session(b)
+    cid = unsure_issue(b, alice, 1, monkeypatch)
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
+    stop(b)
+    seen = steps(b.s)
+    ending = seen[seen.index("END_CHECK"):]
+    assert [x for x in ending if x != "SERVE"] == ["END_CHECK", "END_LOOKUP", "END_OPERATOR"] and not gone(b)
+    assert ending == ["END_CHECK", "SERVE", "END_LOOKUP", "SERVE", "END_OPERATOR"]     # each hands back to SERVE
+    said = {"resolution_id": "op-1", "disposition": "happened", "by": "operator"}
+    assert one(b, "a", 2, {"op": "record_resolution", "call_id": cid, "resolution": said}) == P.ok({"recorded": "op-1"})
+    after = steps(b.s)[len(seen):]
+    assert after[0] == "SERVE" and after[-2:] == ["ENDING", "ENDED"] and gone(b)

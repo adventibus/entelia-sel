@@ -116,7 +116,7 @@
   "effect": "nonrepeatable",
   "ends": "bound",
   "fixed_tools": null,
-  "format": 5,
+  "format": 6,
   "limits": {},
   "manage": null,
   "narrowed": [],

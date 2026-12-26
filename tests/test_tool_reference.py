@@ -17,7 +17,7 @@ from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
 from entelia_std.tool import UNRESOLVED, NotSent, Rejected, ToolService, ToolState, Unknown
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 
 N = itertools.count()       # a ledger for each run of a scenario
 RAN: list = []              # what the Tools below did outside, in order: it outlives any Worker
@@ -603,3 +603,87 @@ def test_values_that_change_an_answers_meaning_come_from_the_state():
 
 def test_an_uncertain_answer_keeps_its_calls_name_when_cut():
     assert bounds.fit(P.uncertain("c" * 64), 10, ran=True) == P.uncertain("c" * 64)
+
+
+# ---- the control states SERVE, RECOVER, ADOPT and the shared bookkeeping K (II.5) ----------------------------------
+
+
+def calls_sent_by_it(b: Bench) -> list:
+    from entelia.wire import Write
+    return [m for name, _, ss in b.s.journal if name == "it" for s in ss if isinstance(s, Write)
+            for m in s.value if isinstance(P.Call.from_bytes(m), P.Call)]
+
+
+def test_an_intent_found_at_serves_start_enters_recover_before_any_call_is_served(effect_ledger):
+    def left(own):  # by a Worker that died right after the intent and its reservation
+        job = Job(own.a, 1, do())
+        call = effects.Call(Once(), ToolState(), job, "nonrepeatable", [1, 0])
+        call.reserve()
+        return ToolState(record=[Kept(job, St.INTENT, call_id=call.call_id, made=[1, 0])])
+    b = bench(make=left)
+    cid = b.state.record[0].call_id
+    b.send("a", (2, do("y")))
+    b.s.run()
+    assert [(m.key, m.out) for m in b.me.read(P.Reply)] == [(1, P.uncertain(cid)), (2, P.ok({"n": 1, "text": "y"}))]
+    assert steps(b.s) == [tool.SERVE, tool.RECOVER, tool.SERVE] and RAN == [2]       # the intent closed, never invoked
+    judged(b.s)
+
+
+def test_recover_closes_each_intent_in_a_commit_of_its_own(effect_ledger):
+    def left(own):
+        kept = []
+        for key in (1, 2):
+            job = Job(own.a, key, do(str(key)))
+            kept.append(Kept(job, St.INTENT, call_id=effects.Call(Once(), ToolState(), job, "nonrepeatable", [1, 0]).call_id,
+                             made=[1, 0]))
+        return ToolState(record=kept)
+    b = bench(make=left)
+    b.s.run()
+    assert b.kept() == [(1, "uncertain"), (2, "uncertain")] and RAN == []
+    recovering = [ss for ss in b.commits if any(type(s).__name__ == "Write" for s in ss)]
+    assert len(recovering) == 2             # one reply in each
+
+
+def test_an_orphan_is_adopted_after_the_operators_ledger_write_never_sooner_than_adopt_next(effect_ledger, ledger, monkeypatch):
+    clock = {"now": 1_000_000}
+    monkeypatch.setattr(tool, "now_ms", lambda: clock["now"])
+    b = bench()
+    cid = unsure(b, 1)
+    b.give_back("a")                        # nobody can settle it through the protocol any more
+    assert b.kept() == [(1, "uncertain")] and b.state.adopt_next == 1_000_000 + tool.ADOPT_WAIT_MS
+    assert tool.ADOPT in steps(b.s) and b.own["a"] in b.s.incoming                  # looked up once; the channel stays
+    ledger.resolve(cid, {"resolution_id": "op-1", "call_id": cid, "disposition": "happened", "by": "operator",
+                         "at": 1, "basis": "statement", "retry": "none"})
+    clock["now"] += tool.ADOPT_WAIT_MS - 1
+    assert one(b, "b", 1, {"op": "describe"})["ok"] and [k.call_id for k in b.state.record if k.st is St.UNCERTAIN] == [cid]
+    # not before ``adopt_next``
+    clock["now"] += 1
+    assert one(b, "b", 2, {"op": "describe"})["ok"]                                # the first activation after it
+    assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.own["a"] not in b.s.incoming   # adopted; K closed it
+    judged(b.s)
+
+
+def test_the_shared_bookkeeping_starts_no_request(effect_ledger):
+    b = bench(Reconciling)
+    cid = unsure(b, 1)
+    r = resolver(b, "a", 2, [cid])
+    b.ask(r, (1, check(cid, "happened")), (2, decision(cid, "happened")))
+    b.give_back("b")
+    assert calls_sent_by_it(b) == []        # over every commit of the scenario
+
+    class Calls(Once):
+        type = "t.calls"
+
+        def close_returned(self, ctx):
+            if ctx.state.next_key == 0:
+                self.call(ctx, next(iter(ctx.view.endpoints)), {"op": "x"}, "x")
+    c = bench(Calls)
+    c.send("a", (1, do()))
+    with pytest.raises(AssertionError, match="starts no request"):
+        c.s.run()
+
+
+def test_adopt_wait_ms_is_fixed_at_creation():
+    t = Once()
+    assert t.check(None, ToolState()) and not t.check(None, ToolState(adopt_wait_ms=0))
+    assert not t.check(ToolState(), ToolState(adopt_wait_ms=5)) and t.check(ToolState(adopt_wait_ms=5), ToolState(adopt_wait_ms=5))

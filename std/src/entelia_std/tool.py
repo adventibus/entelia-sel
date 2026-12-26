@@ -25,7 +25,13 @@ lists what is still open; ``reconcile`` lets the Tool find out by itself, where 
 says what the Tool promises of its effects (docs/spec/executors/tool.md, Part I §4.2, §4.3; Part II).
 
 A backend says how it failed (README §3): ``NotSent`` (nothing reached the other system), ``Rejected(kind)`` (it
-answered that it did nothing) or ``Unknown`` (sent, and no usable answer); any other exception counts as ``Unknown``."""
+answered that it did nothing) or ``Unknown`` (sent, and no usable answer); any other exception counts as ``Unknown``.
+
+Control states (``step``; tool.md §II.5), one responsibility each: ``SERVE`` serves each call read, once, with its
+per-call steps in Formal SEL4's order; ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` takes the
+operator's ledger resolutions for calls nobody can settle through the protocol any more, at most once per
+``adopt_wait_ms``. The shared bookkeeping ``upkeep`` (K) runs at the top of every state function and starts no
+request. An executor built on it adds the states of its own other responsibilities (``after_serving``)."""
 
 from __future__ import annotations
 
@@ -35,7 +41,7 @@ from typing import Any, ClassVar, TypeVar
 
 from entelia.errors import ActivationOver, Transient
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, state
+from entelia.standard import HandlerContext, RetryLater, StandardExecutor, State, TransitionContext, state
 
 from . import bounds, effects, runtime
 from . import protocol as P
@@ -51,6 +57,16 @@ EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver", "reconcile", "unsettled"})   
 SHARED = frozenset({"describe"})            # every Tool's, of every class
 PAGE = 64                                   # calls in one answer of ``unsettled``
 UNSETTLED_BYTES = bounds.SMALL + PAGE * 512 # its answer: a call's name, key (128 characters at most), operation and time each
+SERVE, RECOVER, ADOPT = "SERVE", "RECOVER", "ADOPT"     # the shared control states (tool.md §II.5)
+ADOPT_WAIT_MS = 60_000
+# While the ledger cannot be used, a call that needs it waits in ``work`` and is tried again this often. Not longer: the
+# executor is not offered before the time a release names, and calls that need no ledger (``READS``) wait for it too.
+LEDGER_AGAIN_MS = 2_000                      # between two lookups of the operator's resolutions: a policy default (README §8a)
+
+
+def now_ms() -> int:
+    """The Worker's clock, in ms: when ``ADOPT`` reads the ledger again (a backend fact, like the ledger's ``at``)."""
+    return int(time.time() * 1000)
 
 
 class NotSent(Exception):
@@ -90,10 +106,13 @@ class Resolver(State):                      # what the holder of the other end m
 
 
 class ToolState(RecordState):
-    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq")
+    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq", "step", "adopt_next", "adopt_wait_ms")
     resolvers: dict[Endpoint, Resolver] = {}    # by our end
     ledger_id: str = ""                     # the effect ledger it is bound to, from its first effect on (X2)
     ledger_seq: int = 0                     # the highest reservation committed: a ledger that ends below it is a stale copy
+    step: str = SERVE                       # the control state: SERVE, RECOVER, ADOPT, or the executor's own
+    adopt_next: int = 0                     # the earliest time (ms, Worker clock) ``ADOPT`` reads the ledger again
+    adopt_wait_ms: int = ADOPT_WAIT_MS      # fixed at creation
 
 
 T = TypeVar("T", bound=ToolState)
@@ -105,6 +124,7 @@ def stricter(*classes: str) -> str:
 
 class ToolService(Recorded[T], StandardExecutor[T]):
     effect: ClassVar[str] = "nonrepeatable"         # a Tool that does not say is taken as the most demanding
+    control_field = "step"
     LOCAL: frozenset[str] = frozenset()
     READS: frozenset[str] = frozenset()
     HISTORY: tuple[str, ...] = (*Recorded.HISTORY, "resolvers")
@@ -137,6 +157,10 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         cls.OPS, cls.LOCAL = cls.OPS | SHARED, cls.LOCAL | SHARED
         if cls.effect != "read":
             cls.OPS, cls.LOCAL = cls.OPS | EFFECT_OPS, cls.LOCAL | EFFECT_OPS
+
+    def check(self, before: Any, after: Any) -> bool:
+        return super().check(before, after) and (before is None or before.adopt_wait_ms == after.adopt_wait_ms) \
+            and after.adopt_wait_ms > 0
 
     def invoke(self, s: Any, job: Job) -> dict:
         """The external operation ``F_T``; its answer."""
@@ -224,28 +248,108 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return self.answer_later(ctx, job, P.refused(why))
         super().asked(ctx, job)
 
-    # ---- what it does -------------------------------------------------------------------------
-    @state
+    # ---- what it does: the control states (tool.md §II.5) ----------------------------------------------
+
+    @state(SERVE)
     def serve(self, ctx: TransitionContext[T]):
+        """Serve each call read, oldest first, once (§II.5.1).
+        Waits for: calls (H8), answers owed. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; the executor's own state (``after_serving``);
+        ``ADOPT`` when an orphan's resolution is due to be looked up; else stays (``RetryLater`` only for the
+        executor's own time, ``wake_in``)."""
         s = ctx.state
-        self.send_answers(ctx)
-        self.keep_what_came(ctx)
-        for k in [k for k in s.record if k.st is St.INTENT]:
-            self.recover(ctx, k)            # an earlier activation's: this one has made none yet
-            ctx.commit()
-        while s.work:
-            job = self.next_call(s)
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        before = s.to_value()
+        self.upkeep(ctx)                    # (b)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
             s.work.remove(job)
             self.serve_call(ctx, job)
             ctx.commit()
-        self.told_by_the_operator(ctx)
+        self.upkeep(ctx)
+        if (own := self.after_serving(ctx)) is not None:   # (d)
+            return ctx.enter(own)
+        if self.orphans(ctx) and s.adopt_next <= now_ms():     # (e)
+            return ctx.enter(ADOPT)
+        # Rest. No wake is asked for the next lookup: a release with a hint keeps the executor from being offered
+        # before it, whatever arrives meanwhile (scheduler.md §3), so the Tool would not answer its other callers. The
+        # lookup is made by the first activation after ``adopt_next``. An executor's own time (``wake_in``) is its own.
+        wake = self.wake_in(ctx)
+        if wake is not None and s.to_value() == before:
+            ctx.commit()
+            raise RetryLater(max(1, wake), "the executor's own time")
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[T]):
+        """Close every intent a lost activation left: each such call is answered ``uncertain`` once (§II.5.2).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per entry; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[T]):
+        """Take the operator's resolution, recorded in the ledger, for each orphan (§II.5.3).
+        Waits for: the ledger, at ``adopt_next``. Sends: nothing (nobody is there to be told). Next: ``SERVE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        with effects.reported():            # an unusable ledger: NotHere, nothing committed; another activation tries again
+            held = effects.ledger()
+            for k in self.orphans(ctx):
+                assert k.call_id is not None    # an orphan has a call in the ledger
+                row = held.row(k.call_id)
+                if row is not None and row["resolution"] is not None:
+                    self.adopt(s, k.call_id, row["resolution"])
+        s.adopt_next = now_ms() + s.adopt_wait_ms
+        ctx.enter(SERVE)
+
+    # ---- what the state functions read: pure lookups -----------------------------------------------------
+
+    def lost_intents(self, s) -> list[Kept]:
+        """The intents a lost activation left (``SERVE`` makes and settles each within one activation), oldest first."""
+        return [k for k in s.record if k.st is St.INTENT]
+
+    def orphans(self, ctx: TransitionContext[T]) -> list[Kept]:
+        """The unsettled calls nobody can settle through the protocol any more: their calling end and every resolver
+        of them gone."""
+        s = ctx.state
+        live = {c for e, r in s.resolvers.items() if self.there(ctx, e) for c in r.calls}
+        return [k for k in s.record if k.st is St.UNCERTAIN and k.call_id and k.call_id not in live
+                and not self.there(ctx, k.job.via)]
+
+    def after_serving(self, ctx: TransitionContext[T]) -> Any:
+        """``SERVE`` (d): the executor's own next state once nothing is left to serve, or None. A selector: it reads the
+        state and starts nothing."""
+        return None
+
+    def wake_in(self, ctx: TransitionContext[T]) -> int | None:
+        """``SERVE`` at rest: in how many ms the executor's own time (a retry) is due, or None. While it waits, nothing
+        that arrives is offered to it: only for a wait its callers wait for anyway."""
+        return None
+
+    # ---- the shared bookkeeping K (tool.md §II.5): in every state, starting no request -------------------
+
+    def upkeep(self, ctx: TransitionContext[T]):
+        """K1 answers owed, K2 what was read, K3 released results, K4 settled resolvers, K5 releases of our own keys,
+        K6 channels given back. It decides nothing new, and never starts a call or an outside effect."""
+        s = ctx.state
+        asked = s.next_key
+        self.send_answers(ctx)
+        self.keep_what_came(ctx)
         self.drop_released(s)
         self.end_resolvers(ctx)
         self.release_keys(ctx)
         self.close_returned(ctx)
+        assert s.next_key == asked, "the shared bookkeeping starts no request"
 
-    def next_call(self, s) -> Job:
+    def next_call(self, s) -> Job | None:
         """The oldest. Only while the ledger cannot be used do ``READS``, which do not need it, pass the calls that wait for it."""
+        if not s.work:
+            return None
         read = next((j for j in s.work if j.req["op"] in self.READS), None)
         if read is not None and read is not s.work[0]:
             try:
@@ -373,17 +477,6 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             if (v := self.declared(s, name)) is not None:
                 effects_[name] = v
         return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}}
-
-    def told_by_the_operator(self, ctx: TransitionContext[T]):
-        """An effect whose caller is gone can be settled only in the ledger, by an operator: it is looked up here."""
-        for k in [k for k in ctx.state.record if k.st is St.UNCERTAIN and k.call_id and not self.there(ctx, k.job.via)]:
-            assert k.call_id is not None    # kept by the filter above
-            try:
-                row = effects.ledger().row(k.call_id)
-            except effects.Unusable:
-                return
-            if row is not None and row["resolution"] is not None:
-                self.adopt(ctx.state, k.call_id, row["resolution"])
 
     # ---- who may say what happened to an effect -----------------------------------------------
     def beyond(self, r: Resolver, req) -> str | None:

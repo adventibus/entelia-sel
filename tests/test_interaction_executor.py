@@ -8,8 +8,8 @@ from __future__ import annotations
 import pytest
 from entelia.standard import StandardExecutor, State, handle, state
 from entelia.testing.system import System, crash_everywhere
-from entelia.wire import Dup, Endpoint, Init, View, Write
-from entelia_interaction import InteractionState, Phase, UserInteraction, described
+from entelia.wire import Dup, Endpoint, Init, Payload, View, Write
+from entelia_interaction import InteractionState, UserInteraction, described
 from entelia_std.protocol import Prompt, Show
 from entelia_std import bounds, jcs
 from entelia_std import protocol as P
@@ -17,7 +17,7 @@ from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 from translated import translate, typed
 
 
@@ -421,7 +421,7 @@ def test_h16_a_stop_from_another_end_is_counted_and_the_end_can_be_closed():
     b = bench()
     b.send("b", P.Stop())
     b.s.run()
-    assert b.state.strays == 1 and b.state.phase is Phase.OPEN
+    assert b.state.strays == 1 and not b.state.stopping
     b.give_back("b")
     assert b.own["b"] not in b.s.executors["it"].endpoints and b.out["b"] not in b.s.executors["it"].endpoints
 
@@ -450,7 +450,7 @@ def test_a_call_written_on_iota_is_no_question():
 def one_commit(s: InteractionState, unread: dict):
     """The first commit of the service on a view of ``s`` with ``unread`` messages by end: its steps and state."""
     p = UserInteraction()
-    view = View(typed(p, s), {e: sum((m.payload() for m in ms[1:]), ms[0].payload()) for e, ms in unread.items()})
+    view = View(typed(p, s), {e: sum((m.payload() for m in ms), Payload()) for e, ms in unread.items()})
     c = translate(p, view, x=1, n=0)
     return c.steps, c.states[-1]
 
@@ -464,14 +464,15 @@ PARENT, ASKER = Endpoint(Init(1), "+"), Endpoint(Init(2), "+")
 
 def test_h14_an_ask_read_and_not_shown_when_stop_is_read_is_refused_ending():
     s = InteractionState(parent=PARENT, work=[Job(ASKER, 8, ASK)])
-    steps, after = one_commit(s, {PARENT: [P.Stop()]})
-    assert after.phase is Phase.STOPPING and after.work == [] and [(a.job.key, a.out) for a in after.answers] == [(8, P.refused("ending"))]
+    steps, after = one_commit(s, {PARENT: [P.Stop()], ASKER: []})
+    assert after.stopping and after.work == [] and after.answers == []          # SERVE's K sends it in the same commit
+    assert [(m.key, m.out) for m in writes(steps, P.Reply)] == [(8, P.refused("ending"))]
     assert not [st for st in steps if isinstance(st, Dup)] and writes(steps, Prompt) == []
 
 
 def test_h1a_calls_read_while_stopping_are_refused_ending_and_a_resolved_key_keeps_its_answer():
     one = P.ok({"answer": "yes", "by": "alice"})
-    s = InteractionState(parent=PARENT, phase=Phase.STOPPING, record=[Kept(Job(ASKER, 1, ASK), St.DONE, one)])
+    s = InteractionState(parent=PARENT, stopping=True, record=[Kept(Job(ASKER, 1, ASK), St.DONE, one)])
     steps, _ = one_commit(s, {ASKER: [P.Call(1, ASK), P.Call(3, ASK), P.Call(4, {"op": "notify", "text": "n"}),
                                           P.Call(5, {"op": "describe"})]})
     assert {m.key: m.out for m in writes(steps, P.Reply)} == {1: one, 3: P.refused("ending"), 4: P.refused("ending"),
@@ -702,3 +703,26 @@ def test_part1_a_plan_steps_range_decides_which_calls_it_covers():
     assert not in_range({"op": "write", "path": "/etc/passwd", "text": "x"}, rng)
     assert not in_range({"op": "write", "path": "/src/a.py", "text": "x", "mode": "append"}, rng)  # a field not named
     assert not in_range({"op": "write", "path": "/srcx/a.py", "text": "x"}, rng)
+
+
+# ---- the control states (interaction.md Part II): SERVE, NOTIFY, WITHDRAW -------------------------------------------
+
+
+def test_a_response_is_answered_in_serve_and_its_notice_written_on_iota_by_notify():
+    b = bench()
+    b.ask("a", (1, ASK))
+    iota = iota_of(b, 1)
+    respond(b, iota, 5, "yes")
+    assert b.ask("a") == {1: P.ok({"answer": "yes", "by": "alice"})}
+    assert steps(b.s) == ["SERVE", "NOTIFY", "SERVE"] and told(b, iota) == [(5, "yes")]
+    judged(b.s)
+
+
+def test_a_withdraw_is_settled_in_withdraw_and_the_question_given_back_there():
+    b = bench()
+    b.ask("a", (1, ASK))
+    assert steps(b.s) == ["SERVE"]                           # a question is shown by SERVE itself
+    b.send("a", P.Withdraw(key=1))
+    b.s.run()
+    assert replies(b) == [(1, P.UNCERTAIN)] and steps(b.s) == ["SERVE", "WITHDRAW", "SERVE"]
+    judged(b.s)

@@ -80,3 +80,15 @@ def data(program, **params) -> list[dict]:
     """An executor's initial data, as the Engine's initial configuration gives it."""
     b = packages.initial_payload(program.type, params)
     return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]
+
+
+def steps(s: System, name: str = "it", first: str = "SERVE") -> list[str]:
+    """The control states an executor's committed states went through, a run of one state once (``first`` for a
+    state that does not write its default)."""
+    seen: list[str] = []
+    for h in s.history:
+        at = checks.Snapshot(h).states.get(name)
+        step = at[1].get("step", first) if at else None
+        if step and (not seen or seen[-1] != step):
+            seen.append(step)
+    return seen

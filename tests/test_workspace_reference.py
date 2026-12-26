@@ -19,11 +19,11 @@ from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_workspace import EffectClass, Limits, Phase, Scope, Workspace, WorkspaceState, attachment, parts, targets
+from entelia_workspace import EffectClass, Limits, Scope, Workspace, WorkspaceState, attachment, parts, targets
 from entelia_workspace.backend import Conflict, Done
 from entelia_workspace.storage import LocalStorage
 
-from inprocess import Bench, judged
+from inprocess import Bench, judged, steps
 
 A = "/u/a"
 N = itertools.count()
@@ -601,7 +601,7 @@ def test_after_close_repeats_and_settlement_are_served_and_new_calls_refused_end
     settled by its caller, anything else is ``ending``."""
     b = Bench(Workspace, two_ends, callers="abm")
     calls = [uncertain_write(b, k, monkeypatch) for k in range(64)] + [uncertain_write(b, 0, monkeypatch, who="b", path="/u/b/0")]
-    assert ok(one(b, "m", 1, {"op": "close"}))["more"] is True and b.state.phase is Phase.HANDING
+    assert ok(one(b, "m", 1, {"op": "close"}))["more"] is True and b.state.step == "HANDING"
     got = b.ask("a", (1, {"op": "write", "path": f"{A}/u1.txt", "text": "1"}), (103, {"op": "stat", "path": A}),
                 (104, {"op": "describe"}), (105, {"op": "close"}), (3, {"op": "stat", "path": A}))
     assert got[1] == P.uncertain(calls[1]) and got[103] == got[104] == P.refused("ending") and got[3] == P.refused("conflict")
@@ -624,7 +624,7 @@ def test_a_close_with_more_than_one_answer_holds_hands_the_rest_over_through_the
     assert one(b, "m", 1, {"op": "unsettled"}) == P.refused("not_permitted")
     closed = ok(one(b, "m", 2, {"op": "close"}))
     assert closed["more"] is True and len(closed["unknown"]) == 64 and closed["resolvers"][0]["calls"] == calls[:64]
-    assert b.state.phase is Phase.HANDING
+    assert b.state.step == "HANDING"
     rest = ok(one(b, "m", 3, {"op": "unsettled"}))
     assert [c["call_id"] for c in rest["calls"]] == calls[64:]
     page = ok(one(b, "m", 4, {"op": "unsettled", "limit": 2}))
@@ -632,7 +632,7 @@ def test_a_close_with_more_than_one_answer_holds_hands_the_rest_over_through_the
     assert one(b, "m", 5, {"op": "resolver", "calls": [calls[0]], "rights": ["check", "settle"]}) == P.refused("unknown_call")
     assert one(b, "b", 100, decision(calls[64])) == P.ok({"recorded": "r1"})       # a caller settles its own meanwhile
     assert one(b, "a", 100, {"op": "stat", "path": A}) == P.refused("ending")
-    assert b.state.phase is Phase.HANDING
+    assert b.state.step == "HANDING"
     assert P.ok_end(one(b, "m", 6, {"op": "resolver", "calls": calls[65:], "rights": ["check", "settle"]}))
     assert "it" not in b.s.executors                    # all handed over: every end given back, terminated
 
@@ -645,9 +645,9 @@ def test_handing_never_ends_while_an_entry_is_unhanded_also_after_the_management
         [uncertain_write(b, k, monkeypatch, who="b", path=f"/u/b/{k}") for k in range(30)]
     assert ok(one(b, "m", 1, {"op": "close"}))["more"] is True
     b.give_back("m")
-    assert b.state.phase is Phase.HANDING
+    assert b.state.step == "HANDING"
     for k, c in enumerate(calls[64:]):
-        assert b.state.phase is Phase.HANDING
+        assert b.state.step == "HANDING"
         assert one(b, "b", 200 + k, decision(c, id_=f"r{k}")) == P.ok({"recorded": f"r{k}"})
     assert "it" not in b.s.executors
 
@@ -680,7 +680,7 @@ def test_a_worker_lost_in_closing_and_ending(users, effect_ledger, monkeypatch):
         assert w is not None and "uncertain" in w
         unsure = {P.uncertain_call(o) for (k, who), o in s.got.items() if who == "a" and "uncertain" in o}
         assert P.uncertain_call(w) in unsure and {u["call_id"] for u in out["ok"]["unknown"]} == unsure
-        assert "it" not in s.executors or s.state("it").phase is Phase.ENDED
+        assert "it" not in s.executors or s.state("it").step == "ENDED"
         judged(s)
     assert crash_everywhere(build, drive, holds) >= 3
 
@@ -711,3 +711,15 @@ def test_write_then_read_through_a_scoped_end(users):
     got = b.ask("a", (2, {"op": "read", "path": "/u/a/x.txt"}))
     assert ok(got[2])["text"] == "hello" and ok(got[2])["version"]
     judged(b.s)
+
+
+def test_the_sweep_is_a_state_of_its_own_entered_once_nothing_is_left_to_serve(users, monkeypatch):
+    import entelia_workspace as ws
+    clock = [1_000_000]
+    monkeypatch.setattr(ws.time, "time", lambda: clock[0])
+    b = bench()
+    one(b, "a", 1, {"op": "stat", "path": A})
+    assert steps(b.s) == ["SERVE", "SWEEP", "SERVE"] and b.state.swept_at == clock[0]
+    clock[0] += 10
+    one(b, "a", 2, {"op": "stat", "path": A})
+    assert steps(b.s) == ["SERVE", "SWEEP", "SERVE"]        # not due again within the hour

@@ -25,7 +25,7 @@ PDFIUM = threading.Lock()  # one PDFium call at a time in this process
 
 
 class PdfState(ToolState):
-    format: int = 3
+    format: int = 4
 
 
 class Pdf(ToolService[PdfState]):

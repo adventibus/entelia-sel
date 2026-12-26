@@ -7,7 +7,7 @@ programs:
   - type: std.mcp
     entrypoint: "entelia_mcp:Mcp"
     init: init/std.mcp.json
-    state: {version: 5, accepts: [5, 5]}
+    state: {version: 6, accepts: [6, 6]}
     description: {kind: mcp, interface: mcp}  # its tools come from its own listing (SEL15)
 provides: [mcp/v1]
 requires: [auth/v1]
