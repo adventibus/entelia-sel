@@ -11,7 +11,7 @@ from typing import Any
 
 from entelia import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
-from entelia_std import bounds, jcs
+from entelia_std import bounds, decimals, jcs
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, Recorded, RecordState, St
@@ -56,9 +56,11 @@ def fits(choices: list[str] | None, answer: Any) -> bool:
 
 
 def digest(value: Any) -> str | None:
-    """README §6's ``input_digest`` of ``value``: ``sha256:`` and the hex of its JCS form; ``None`` if it has none."""
+    """README §6's ``input_digest`` of ``value``: ``sha256:`` and the hex of its JCS form; ``None`` if it has none. The
+    JCS form is of the JSON value: a number the codec carries (``decimals``) is written as the JSON number it is, as
+    every asker computes it (the Agent's ``harness.input_digest``), never as the object that carries it."""
     try:
-        return "sha256:" + jcs.sha256(value)
+        return "sha256:" + jcs.sha256(decimals.plain(value))
     except (TypeError, ValueError):
         return None
 

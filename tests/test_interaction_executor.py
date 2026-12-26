@@ -231,6 +231,19 @@ def test_an_approval_with_no_expires_is_one_use():
     assert [p.about for p in b.me.read(Prompt)] == [about]
 
 
+def test_an_approval_of_a_carried_number_is_digested_as_the_json_number_it_is():
+    """README §6: the JCS form of the request as JSON; a number the codec carries (``{"$number": "0.5"}``) is the
+    number 0.5 there, as the asker computes it (the Agent's ``harness.input_digest``), never the object that carries it."""
+    from entelia_std import decimals
+    inp = decimals.loads('{"factor": 0.5, "unit": 1.0}')
+    b = bench()
+    about = {**APPROVAL, "input": inp, "input_digest": "sha256:" + jcs.sha256({"factor": 0.5, "unit": 1.0})}
+    b.ask("a", (1, {**APPROVE, "about": about}))
+    assert [p.about for p in b.me.read(Prompt)] == [about]
+    carrier = {**APPROVAL, "input": inp, "input_digest": "sha256:" + jcs.sha256(inp)}   # the carrier object's JCS
+    assert bench().ask("a", (1, {**APPROVE, "about": carrier})) == {1: P.refused("bad_request")}
+
+
 def test_a_plan_shows_every_step_with_its_range():
     b = bench()
     about = {"plan": [STEP, {**STEP, "range": {"path": {"one_of": ["/src/a", "/src/b"]}, "text": {"is": "x"}}}],
