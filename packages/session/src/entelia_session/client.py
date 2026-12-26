@@ -193,6 +193,8 @@ class SessionClient:
         del self.sent[label]
         return out["result"]
 
+    UNSURE_TRIES = 8                        # how often ``upload`` goes on after an ``uncertain`` part or end
+
     def upload(self, path: str, data: bytes, upload: str | None = None, exclusive: bool = False, part: int | None = None) -> dict:
         """Writes ``data`` in parts; the file appears whole, at the end. Given the same ``upload`` id and
         data again (after a failure, also by another client), it continues where the storage stands.
@@ -200,10 +202,22 @@ class SessionClient:
         said: dict[str, Any] = {"upload": upload or secrets.token_hex(16), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
         at = self.file("write_status", path, **said)
         size = min(part or len(data), at["ok"]["part_bytes"]) if "ok" in at else 0
-        while "ok" in at and at["ok"]["next"] < len(data):
-            n = at["ok"]["next"]
-            at = self.file("write_part", path, **said, offset=n, data=base64.b64encode(data[n:n + size]).decode())
-        return self.file("write_end", path, **said, exclusive=exclusive) if "ok" in at else at
+        # A part or the end whose Worker was lost may be ``uncertain``. Each is repeat-safe (a part is immutable, the end
+        # answers from what is staged), so the client asks again, by a new request, where the storage stands.
+        for _ in range(self.UNSURE_TRIES):
+            while "ok" in at and at["ok"]["next"] < len(data):
+                n = at["ok"]["next"]
+                at = self.file("write_part", path, **said, offset=n, data=base64.b64encode(data[n:n + size]).decode())
+            if "uncertain" in at:
+                at = self.file("write_status", path, **said)
+                continue
+            if "ok" not in at:
+                return at
+            at = self.file("write_end", path, **said, exclusive=exclusive)
+            if "uncertain" not in at:
+                return at
+            at = self.file("write_status", path, **said)
+        return at
 
     def download(self, path: str) -> bytes | None:
         """A file, read in ranges that are all of one version of it (begun again when it changes); None
