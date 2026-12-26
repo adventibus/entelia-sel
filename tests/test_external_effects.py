@@ -89,11 +89,11 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
     sid = d.session(ALICE)
     opened(d, sid, "c1")
     out = lose_a_run(d, sid, "m1", "sh echo once > made.txt")
-    [u] = out["uncertain"]
+    [u] = out["unknown"]
     row = ledger(d).row(u["call_id"])
     assert row["class"] == "nonrepeatable" and row["identity"]["op"] == "run" and row["origin"] == sid
     [seen] = listed(d, sid)["unresolved"]
-    assert seen["call_id"] == u["call_id"] and seen["tool"] == "sandbox" and seen["resolvable"] is True
+    assert seen["call_id"] == u["call_id"] and seen["tool"] == "sandbox__run" and seen["resolvable"] is True
     assert listed(d, sid)["effects_abandoned"] == []
     assert d.call("GET", f"/v1/sessions/{sid}/effects", BOB)[0] == 404
     assert d.client(BOB, sid).resolve("b1", u["call_id"], "happened")[0] in (403, 404)
@@ -108,9 +108,10 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
     assert "ok" in post(d, sid, "d1", op="delegate", to="bob", scope=["resolve", "reserve"])
     assert d.call("GET", f"/v1/sessions/{sid}/effects", BOB)[1]["unresolved"] == [seen]
     assert d.client(BOB, sid).resolve("b2", u["call_id"], "not_happened", "made.txt is not there")[0] == 202
-    said = d.done(BOB, sid, "b2")["result"]["ok"]["resolution"]
+    # answered once the Tool recorded it (agent.md I.4.1: ok {resolved}); what was decided is the ledger's
+    assert d.done(BOB, sid, "b2")["result"] == {"ok": {"resolved": u["call_id"]}}
+    said = ledger(d).row(u["call_id"])["resolution"]
     assert (said["by"], said["under"], said["basis"]) == ("bob", "delegation", "inspected")  # fenced: the evidence decides
-    until(lambda: ledger(d).row(u["call_id"])["resolution"] == said, what="the ledger has it")
     assert resolve(d, sid, "r3", u["call_id"], "happened") in ({"refused": "already_resolved"}, {"refused": "unknown_effect"})
     assert listed(d, sid)["unresolved"] == []
     assert "ok" in post(d, sid, "m3", op="message", conversation="c1", text="sh echo once > made.txt")
@@ -134,34 +135,35 @@ def test_ca_a_lost_commands_files_can_still_reach_the_workspace(deployment):
     name, pool = tools_worker(d)
     d.kill_worker(name)
     d.start_worker(f"{pool}-2", pool)
-    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["uncertain"]
+    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["unknown"]
     assert not made.exists()
     for n in range(8):  # the process may be a moment in ending; the file stays
         assert resolve(d, sid, f"r{n}", u["call_id"], "not_happened", "late.txt is not there") == {"refused": "may_still_complete"}
         time.sleep(0.5)
     assert "ok" in post(d, sid, "m2", op="message", conversation="c1", text="sh true")
     assert made.read_text() == "once\n"
-    assert resolve(d, sid, "h1", u["call_id"], "happened")["ok"]["resolution"]["basis"] == "statement"
+    assert resolve(d, sid, "h1", u["call_id"], "happened") == {"ok": {"resolved": u["call_id"]}}
+    assert ledger(d).row(u["call_id"])["resolution"]["basis"] == "statement"
     assert listed(d, sid)["unresolved"] == []
 
 
 @CHAT
 def test_cc_the_decision_survives_every_worker_and_reaches_the_ledger_once(deployment):
-    """C-c: while the ledger takes no write (fenced) the decision is committed and answered; then every
-    Worker of the Agent and of the Tool is killed. Their replacements send it again: the ledger has
-    it once, and until then the call stays blocked."""
+    """C-c: while the ledger takes no write (fenced) the decision is committed (the ``resolve`` is answered once the
+    Tool recorded it, agent.md I.4.1); then every Worker of the Agent and of the Tool is killed. Their replacements
+    send it again: the ledger has it once, and until then the call stays blocked."""
     d = deployment
     sid = d.session(ALICE)
     opened(d, sid, "c1")
-    [u] = lose_a_run(d, sid, "m1", "sh echo once > made.txt")["uncertain"]
+    [u] = lose_a_run(d, sid, "m1", "sh echo once > made.txt")["unknown"]
     held = ledger(d)
     effects_admin.fence(held, "op", "test")
-    said = resolve(d, sid, "r1", u["call_id"], "not_happened", "looked")["ok"]["resolution"]
+    assert d.client(ALICE, sid).resolve("r1", u["call_id"], "not_happened", "looked")[0] == 202
 
     def outbox() -> str:
         [a] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-        [u] = a.get("uncertain") or [{}]
-        return "acked" if not u else "recording" if u.get("decision") and not u.get("unrecorded") else "?"
+        [u] = [x for x in a.get("unsettled") or [] if x.get("what", {}).get("op") == "run"] or [{}]
+        return "acked" if not u else "recording" if u.get("decision") else "?"
     until(lambda: outbox() == "recording", what="the outbox sent")
     for name in list(d.workers):
         d.kill_worker(name)
@@ -172,7 +174,9 @@ def test_cc_the_decision_survives_every_worker_and_reaches_the_ledger_once(deplo
     assert outbox() == "recording"
     effects_admin.unfence(held, "op")
     until(lambda: outbox() == "acked", what="acknowledged")
-    assert held.row(u["call_id"])["resolution"] == said
+    assert d.done(ALICE, sid, "r1")["result"] == {"ok": {"resolved": u["call_id"]}}
+    said = held.row(u["call_id"])["resolution"]
+    assert (said["disposition"], said["evidence"]) == ("not_happened", "looked")
     db = effects.connect(held.path)
     assert db.execute("SELECT count(*) FROM log WHERE kind = 'resolved'").fetchone() == (1,)
     assert len(runs(d)) == 1
@@ -194,12 +198,12 @@ def test_an_uncertain_call_with_a_fraction_is_shown_with_plain_numbers_and_resol
         d.kill_worker(name)
     (d.dir / "mcp-hold").unlink()
     d.start_pools(generation=2)
-    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["uncertain"]
+    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["unknown"]
     assert len(log.read_text().splitlines()) == 1
     for text in (d.gateway_text(ALICE, f"/v1/sessions/{sid}/effects"), command_text(d, "effects")):
         assert '"factor": 0.25' in text and "$number" not in text and u["call_id"] in text, text
-    said = resolve(d, sid, "r1", u["call_id"], "happened")["ok"]["resolution"]
-    until(lambda: ledger(d).row(u["call_id"])["resolution"] == said, what="the ledger has it")
+    assert resolve(d, sid, "r1", u["call_id"], "happened") == {"ok": {"resolved": u["call_id"]}}
+    assert ledger(d).row(u["call_id"])["resolution"]["disposition"] == "happened"
     assert listed(d, sid)["unresolved"] == []
     assert "ok" in post(d, sid, "m2", op="message", conversation="c1", text='scale {"factor": 0.25}')
     assert len(log.read_text().splitlines()) == 2
@@ -248,11 +252,12 @@ def test_a_restore_never_repeats_what_ran(deployment, point):
     assert len(runs(d)) == 1 and d.request(ALICE, sid, "m1")["status"] != "done"  # fenced: nothing starts
     command(d, "unfence", "--by", "op")
     out = d.done(ALICE, sid, "m1")["result"]["ok"]
-    assert [u["call_id"] for u in out["uncertain"]] == [call_id]
+    assert [u["call_id"] for u in out["unknown"] if u["what"].get("op") == "run"] == [call_id]
     assert len(runs(d)) == 1 and count.read_text() == "once\n"
     invoked_once(d)
     # the principal knows it happened: what the ledger kept goes with the statement
-    assert resolve(d, sid, "r1", call_id, "happened")["ok"]["resolution"]["basis"] == "statement"
+    assert resolve(d, sid, "r1", call_id, "happened") == {"ok": {"resolved": call_id}}
+    assert ledger(d).row(call_id)["resolution"]["basis"] == "statement"
 
 
 @CHAT
@@ -270,7 +275,7 @@ def test_ef11_a_remote_call_that_goes_on_after_its_worker_died(deployment):
     name, pool = tools_worker(d)
     d.kill_worker(name)
     d.start_worker(f"{pool}-2", pool)
-    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["uncertain"]
+    [u] = d.done(ALICE, sid, "m1")["result"]["ok"]["unknown"]
     assert not done.exists()
     assert resolve(d, sid, "r1", u["call_id"], "not_happened", "I saw nothing") == {"refused": "may_still_complete"}
     hold.unlink()
@@ -309,7 +314,10 @@ def test_ef06_without_its_ledger_a_worker_invokes_nothing_and_says_so(deployment
     assert len(runs(d)) == ran and d.request(ALICE, sid, "m3")["status"] != "done"
     path.unlink()
     away.rename(path)
-    assert d.done(ALICE, sid, "m3")["result"] == {"ok": {"text": "three"}}
+    three = d.done(ALICE, sid, "m3")["result"]["ok"]
+    # an archive write the Workspace could not settle while its ledger was away is named (agent.md H39), nothing else
+    assert (three["text"], three["status"]) == ("three", "completed") \
+        and all(e["what"]["tool"] == "archive" for e in three.get("unknown", [])), three
     until(lambda: health()["ok"], what="healthy again")
 
 
@@ -345,7 +353,10 @@ def test_cb_a_lost_ledger_is_recovered_from_its_backup(deployment):
     assert {(e["tool"], json.dumps(e["end"]), e["key"]) for e in lost} <= made
     d.start_worker(f"{pool}-2", pool)
     command(d, "unfence", "--by", "op")
-    assert post(d, sid, "m3", op="message", conversation="c1", text="sh echo three") == {"ok": {"text": "three"}}
+    three = post(d, sid, "m3", op="message", conversation="c1", text="sh echo three")["ok"]
+    # what was made in the gap is unknown: an archive write among it is named (agent.md H39), nothing else
+    assert (three["text"], three["status"]) == ("three", "completed") \
+        and all(e["what"]["tool"] == "archive" for e in three.get("unknown", [])), three
     assert len(runs(d)) == 3
 
 

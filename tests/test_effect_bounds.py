@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 from entelia import codec
 from entelia_agent import harness
-from entelia_agent.effects import SETTLED_KEPT, room
 from entelia_mcp import Mcp, McpState
 from entelia_model.protocol import result
 from entelia_std import bounds, effects, runtime
@@ -22,7 +21,7 @@ from entelia_std.record import Kept, St
 from entelia_session import lanes
 from entelia_session.state import SessionState
 from entelia_session.user import UserSession
-from test_agent import U, make, service
+from test_agent import SB, U, WS, make, service
 from test_commit_bounds import Bench, collect, measured, measured_bench
 from test_session_bounds import full, worker  # noqa: F401 — the User executor's configuration
 
@@ -214,31 +213,37 @@ def uncertain_agent(effects_: int, chars: int):
         return result(calls=[{"id": f"x{len(runs)}-{j}", "name": "sandbox__run",
                               "input": {"argv": ["rm", str(len(runs) + j), "a" * chars]}} for j in range(4)])
     script.before = -1
+    # every call in one turn: its rounds are not compacted (the current turn), so the context has room for them all
+    sim = make(script, ends={"workspace": WS, "sandbox": SB},
+               limits={"turn_tool_calls": 1_000_000, "context_chars": 1_000_000, "request_chars": 1_000_000})
+    world = sim.world  # type: ignore[attr-defined]
 
     def answers(req: dict):
         if req["op"] == "run":
             runs.append(req)
             return P.uncertain(f"{len(runs):064}")
+        if req["op"] == "resolver":
+            return P.ok({"ep": P.ref(sim.give("sandbox"))})
         if req["op"] == "check_effect":
             return P.ok({"allowed": True, "basis": "statement", "at": 1, "result": {"text": "r" * (8 << 10)}})
-        return P.ok({"recorded": req["resolution"]["resolution_id"]})
-    sim = make(script, limits={"uncertain": 1_000_000, "turn_tool_calls": 1_000_000})
+        if req["op"] == "record_resolution":
+            return P.ok({"recorded": req["resolution"]["resolution_id"]})
+        return world.sandbox(req)
     sim.answer["sandbox"] = service(answers)
     return sim, runs
 
 
 def test_an_answer_names_every_uncertain_effect_within_its_bound():
-    """As many uncertain effects as an Agent may have, with a long answer: the answer names each, the
-    request only where it fits, and the session's list of them fits beside it."""
+    """As many uncertain effects as an Agent may have, with a long answer: none starts beyond the room to keep it
+    (II.3.2), the answer names each within its bound, and the session's list of them fits beside it."""
     sim, runs = uncertain_agent(400, 2000)
-    sim.user(1, {"op": "message", "text": "go"})
+    sim.call(1, {"op": "message", "text": "go"})
     sim.settle(5000)
-    out = sim.replies[-1]["out"]
-    told = out["ok"]["uncertain"]
-    assert len(runs) >= 64 and len(sim.s.uncertain) == len(runs)
-    assert len(runs) * harness.REFERENCE <= room(), "none started beyond what an answer can name"
-    assert {u["call_id"] for u in told} == {u.call_id for u in sim.s.uncertain}
-    assert bounds.size(out) <= bounds.answer() and 0 < sum("req" in u for u in told) < len(told)
+    out = sim.out(1)
+    told = out["ok"]["unknown"]
+    assert 32 <= len(runs) <= harness.UNKNOWN_MAX and len(sim.s.unsettled) == len(runs), "none started beyond the room"
+    assert {u["call_id"] for u in told} == {u.call_id for u in sim.s.unsettled}
+    assert bounds.size(out) <= bounds.answer() and all("request" in u["what"] for u in told)
     measured(sim)
 
     most = lanes.reserved("message", True)
@@ -250,31 +255,40 @@ def test_an_answer_names_every_uncertain_effect_within_its_bound():
 
 def test_resolutions_do_not_fill_the_agent():
     """Every uncertain effect resolved at once, with the longest texts: each is decided, the commits
-    fit, and what stays of a settled one is small, for the last ``SETTLED_KEPT`` only."""
+    fit, and what stays of a settled one is its call id, for the last 64 only."""
     sim, runs = uncertain_agent(200, 10)
-    sim.user(1, {"op": "message", "text": "go"})
+    sim.call(1, {"op": "message", "text": "go"})
     sim.settle(5000)
-    known = [u.call_id for u in sim.s.uncertain]
+    known = [u.call_id for u in sim.s.unsettled]
     before = bounds.size(sim.s.to_value())
     for k, call_id in enumerate(known):
-        sim.user(10 + k, {"op": "resolve", "call_id": call_id, "disposition": "happened", "by": "alice", "under": "principal",
+        sim.call(10 + k, {"op": "resolve", "call_id": call_id, "disposition": "happened", "by": "alice", "under": "principal",
                           "evidence": WIDE, "note": WIDE})
-    sim.settle(5000)
-    outs = {r["key"]: r["out"] for r in sim.replies}
-    assert all(outs[10 + k]["ok"]["resolution"]["evidence"] == WIDE for k in range(len(known)))
-    assert sim.s.uncertain == [] and len(sim.s.settled) == min(len(known), SETTLED_KEPT) and set(sim.s.settled) <= set(known)
+    for _ in range(len(known)):     # the caller releases the keys answered, as a caller does (H21): records stay bounded
+        sim.settle(5000)
+        answered = [k for k in range(len(known)) if sim.out(10 + k) is not None]
+        below = 10 + next((k for k in range(len(known)) if k not in answered), len(known))
+        if len(answered) == len(known):
+            break
+        sim.deliver(U, P.Release(below))
+    assert all(sim.out(10 + k) == P.ok({"resolved": c}) for k, c in enumerate(known))
+    assert sim.s.unsettled == [] and len(sim.s.settled) == min(len(known), 64) and set(sim.s.settled) <= set(known)
     assert bounds.size(sim.s.to_value()) < before + (300 << 10)
     measured(sim)
 
 
 def test_a_session_lists_the_effects_of_an_answer_it_could_not_keep(worker):  # noqa: F811
     """``result_too_large`` at the session: the Agent's turn ran and may have changed anything. Its answer
-    is not kept; the uncertain effects it named are, so they can be resolved."""
+    is not kept; the unknown effects it named are, so they can be resolved, and the answer says so
+    (session.md §5: ``ok {result_too_large, unknown}``)."""
     w = full()
     n = w.send("message", conversation="c1", text="hi")
-    named = [{"tool": "sandbox", "req": {"op": "run", "argv": ["a" * 400]}, "call_id": f"{k:064}"} for k in range(60)]
-    w.finish(said=P.ok({"text": "z" * (200 << 10), "uncertain": named}))
-    assert w.told(n)["result"] == P.refused("result_too_large")
+    named = [{"call_id": f"{k:064}", "what": {"tool": "sandbox", "op": "run", "request": {"argv": ["a" * 400]}}}
+             for k in range(60)]
+    said = P.ok({"text": "z" * (200 << 10), "unknown": named})
+    w.finish(said=said)
+    assert w.told(n)["result"] == P.ok({"result_too_large": {"bytes": bounds.size(said)},
+                                        "unknown": [{"call_id": u["call_id"], "what": {"tool": "sandbox"}} for u in named]})
     assert [e.call_id for e in w.u.effects] == [u["call_id"] for u in named]
     assert w.violations() == []
 

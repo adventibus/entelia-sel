@@ -506,8 +506,8 @@ def test_an_admin_end_asked_for_goes_to_the_managing_party_and_an_unasked_one_ba
     n.settle()
     c, a = target(n)
     [(_, _, init)] = [k for k in n.kids if k[1] == "std.agent"]
-    assert "admin" not in init and not n.s.conversations[c].admin_asked     # today's Agent takes no ``admin``
-    n.s.conversations[c].admin_asked = True             # as for a target whose descriptor takes it
+    # the standard Agent's descriptor takes ``admin`` (agent.md I.4.7): it is asked for a separate one
+    assert init["admin"] == "separate" and n.s.conversations[c].admin_asked
     x, y = n.end(50, "std.agent#1", mine="me"), n.end(51, "std.agent#1", mine="me")
     n.put(a, AdminEnd(end=P.ref(x)))
     n.put(a, AdminEnd(end=P.ref(y)))                  # a second one was not asked for

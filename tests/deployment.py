@@ -638,19 +638,20 @@ def deployment(request, start_server, tmp_path: Path):
         definition = d / "definition.yaml"
         definition.write_text(yaml.safe_dump(doc))
         spec.update(marker.args[1] if len(marker.args) > 1 else {})
-    # the operator compiles the definition where every package it names is known, the third party's
-    # by its metadata (its manifest's description and operations go into the registered descriptions)
+    # the operator compiles the definition and makes the system where every package it names is known, the
+    # third party's by its metadata (its manifest's description and operations go into the registered descriptions;
+    # without a lock, Root approves every type known there: bootstrap.approved_types)
     known, os.environ["ENTELIA_CATALOG"] = os.environ.get("ENTELIA_CATALOG"), dep.catalogs()
     try:
         plan = load(definition, spec)
+        configure(server, dep.admin_token, plan,
+                  json.loads((d / "lock.json").read_text()) if dep.envs is not None else None,
+                  namespace=namespace)
     finally:
         if known is None:
             os.environ.pop("ENTELIA_CATALOG")
         else:
             os.environ["ENTELIA_CATALOG"] = known
-    configure(server, dep.admin_token, plan,
-              json.loads((d / "lock.json").read_text()) if dep.envs is not None else None,
-              namespace=namespace)
     if dep.envs is not None:
         dep.export_lock()
     # the Session Provider binds its alias at its first activation: until then no session can be asked for

@@ -22,7 +22,7 @@ from entelia_std import bounds, runtime
 from entelia_std import protocol as P
 from entelia_workspace import Scope, Workspace, WorkspaceState
 from inprocess import Bench
-from test_agent import SKILL, calling, make, workspace
+from test_agent import AUTH, MCP, SB, SKILL, WS, World, calling, make
 
 LIMIT = 16 << 20
 
@@ -197,10 +197,11 @@ def test_an_agent_that_is_given_too_much_keeps_its_commits_in_bounds(own, chars)
             return result("thinking " * 2000, calls=[{"id": f"x{n['i']}-{j}", "name": "sandbox__run",
                                                       "input": {"argv": ["cat", "v" * 20_000, str(j)]}} for j in range(5)])
         return result("e" * (200 << 10))
-    sim = make(script, **own)
-    sim.answer["sandbox"] = lambda req, force=False: P.ok({"stdout": big})
+    sim = make(script, ends={"workspace": WS, "sandbox": SB}, **own)
+    world = sim.world  # type: ignore[attr-defined]
+    sim.answer["sandbox"] = lambda req, force=False: P.ok({"stdout": big}) if req["op"] == "run" else world.sandbox(req)
     for k in range(12):
-        sim.user(k + 1, {"op": "message", "text": "m" * chars})
+        sim.call(k + 1, {"op": "message", "text": "m" * chars})
         if k % 3 == 2:
             sim.settle(3000)
     sim.settle(3000)
@@ -219,14 +220,16 @@ def test_an_agent_that_is_given_too_much_keeps_its_commits_in_bounds(own, chars)
 def test_large_skills_and_tools_do_not_fill_the_agent():
     store = {f"/u/skills/s{i}/SKILL.md": f"---\nname: s{i}\ndescription: {'d' * 60_000}\n---\n" for i in range(60)}
     store["/u/skills/review/SKILL.md"] = SKILL
-    sim = make(calling(), store=store)
-    sim.answer["workspace"] = lambda req, force=False, f=workspace(store): (
+    world = World(calling(), store=store)
+    sim = make(world.script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH})
+    sim.answer["workspace"] = lambda req, force=False: (
         P.ok({"text": store[req["path"]][:req["length"]], "size": 60_100, "next": req["length"]})
-        if req["op"] == "read" and req["path"] in store and "length" in req else f(req))
+        if req["op"] == "read" and req["path"] in store and "length" in req else world.workspace(req))
+    sim.answer["narrowed"] = sim.answer["workspace"]
     sim.answer["mcp"] = lambda req, force=False: P.ok({"tools": [
         {"name": f"t{i}", "description": "x" * 2000, "input_schema": {"type": "object"}} for i in range(120)]}) \
-        if req["op"] == "list" else P.ok()
-    sim.user(1, {"op": "message", "text": "hi"})
+        if req["op"] == "list" else world.mcp(req)
+    sim.call(1, {"op": "message", "text": "hi"})
     sim.settle(2000)
     assert [P.outcome(r["out"]) for r in sim.replies] == ["ok"], sim.replies
     measured(sim)
