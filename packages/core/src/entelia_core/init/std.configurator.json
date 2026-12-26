@@ -16,7 +16,7 @@
   "changes": [],
   "ends": {},
   "failed": null,
-  "format": 5,
+  "format": 6,
   "generation": 0,
   "lock": {},
   "manage": null,
@@ -30,6 +30,7 @@
    "withdrawn": []
   },
   "run": null,
+  "step": "idle",
   "steps": {},
   "uninstalled": {}
  },
