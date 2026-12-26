@@ -88,6 +88,20 @@ def test_close_goes_through_the_duty_states_and_handover_then_ends():
                for p in phases[phases.index(Phase.CLOSING):]), phases
 
 
+def test_a_tasks_answer_event_is_archived_after_the_last_answer_and_the_agent_ends():
+    """CLOSING row 6a: a ``task``'s answer event is told with its last answer (B3); ARCHIVE writes it, then the exit."""
+    world = World(calling())
+    sim = make(world.script, world)
+    sim.call(1, {"op": "task", "text": "go"})
+    log = traced(sim)
+    owner_ok(sim, log)
+    assert said(sim, 1)["status"] == "completed" and sim.s.phase is Phase.ENDED
+    last = next(i for i, (p, _, _) in enumerate(log) if p is Phase.HANDOVER)
+    assert Phase.ARCHIVE in [p for p, _, _ in log[last:]]                       # after the last answer
+    written = [r["path"] for _, r in sim.sent if r.get("op") == "write" and r.get("exclusive")]
+    assert len(written) == len(set(written)) == 2                               # the user event, the answer: each once
+
+
 # ---- wait policies (II.5.0) ---------------------------------------------------------------------------------------
 
 

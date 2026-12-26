@@ -92,7 +92,7 @@ def test_an_uncertain_run_is_listed_resolved_once_and_then_made_anew(deployment)
     [u] = out["unknown"]
     row = ledger(d).row(u["call_id"])
     # the Agent adds no ``origin`` to a tool call (agent.md I.6.3): the session's own report comes from its own ends
-    assert row["class"] == "nonrepeatable" and row["identity"]["op"] == "run" and "origin" not in row["identity"]["req"]
+    assert row["class"] == "nonrepeatable" and row["identity"]["op"] == "run" and row["origin"] is None
     [seen] = listed(d, sid)["unresolved"]
     assert seen["call_id"] == u["call_id"] and seen["tool"] == "sandbox__run" and seen["resolvable"] is True
     assert listed(d, sid)["effects_abandoned"] == []

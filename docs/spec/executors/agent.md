@@ -997,7 +997,7 @@ Purpose   = DESCRIBE | LOOKUP | PROV | LIST | REG_LIST | PROJECT | SKILL_LOCATE 
 | `last_input` | `InputReport \| None` | `None` | what the latest inference received | `INFER` (with the `infer` send) | replaced by the next | one section per part of I.1.3 |
 | `unsettled`, `settled` | `list[Unsettled]`, `list[str]` | `[]` | unknown effects; the last 64 settled ids | invoke, helper, Model and archive handlers; `resolve` handler; effect answers (all set `next`, `end_due`); binding change (`end_due`); H49 (`end_refused`); `SETTLE_EFFECTS` (`end_due` in closing, `end_next`, then `end_due`; clears what it sent) | II.5.10 | `len(unsettled) + reserved ≤ 64`: `reserved` (pure) counts pending calls that may answer `uncertain` with an effect (an `invoke` whose operation may have an effect or start something, a turn `infer` to a Model not of class `read`, an archive `write`) plus `started` entries (their stop may answer `uncertain`; an `invoke` answer that starts something moves its reservation to the `Started`, and an `uncertain` one starts nothing). `room = 64 − len(unsettled) − reserved`; such a call is sent only with `room > 0`, so H37, H39, H43 and H44 always have a place for an `uncertain`. **Inheriting from a helper** (H46, H47, `CLOSE_HELPERS`) takes at most `room` entries with their resolvers; the rest stays with the helper, as README §5's `more` allows: `unresolved_due` is set and the helper is not released until all are taken, so the bound holds without dropping any entry |
 | `heir`, `askers` | `Endpoint \| None`, `list[Job]` | `None`, `[]` | who holds the right to the rest; `unresolved` waiting | `HANDOVER`: the last answer's commit, or a hand-over's (the designated party `handover_ep`, with the `handover` notice sent in it); `unresolved` handler; `HANDOVER` (answered); `heir` cleared when its channel closes | – | ≤ 8 askers |
-| `last_sent` | `bool` | `False` | the last answer was sent (`HANDOVER` sends it in the commit that sets this) | the last answer's commit (`HANDOVER`) | – | true only in `CLOSING`, `SETTLE_EFFECTS`, `HANDOVER` and `ENDED` |
+| `last_sent` | `bool` | `False` | the last answer was sent (`HANDOVER` sends it in the commit that sets this) | the last answer's commit (`HANDOVER`) | – | true only in `CLOSING`, `SETTLE_EFFECTS`, `ARCHIVE`, `HANDOVER` and `ENDED` |
 | `closer` | `Closer \| None` | `None` | what ends the Agent, answered last | `close` (`job`), `Stop` (`stop`) and refused-`task` (H6) handlers; `ANSWER` (`task`, II.5.20) | – | set ⇒ phase `CLOSING` or about to enter it; each field set at most once |
 | `leftovers` | `list[{what, out, helper?}]` | `[]` | what could not be cleaned up; `helper` names a given-up helper whose end goes as `ep` | stop, dispose, helper `close` answers; `CLOSE_HELPERS`, `DISPOSE_SANDBOX` (given up); `ARCHIVE` (closing); H45, H46 (a late answer removes the given-up entry) | sent with the last answer (a given-up end's entry again in a later `handover`) | ≤ 32 (beyond: counted in one entry; a given-up helper or Sandbox is never counted, since its end must go) |
 | `joined`, `init_failed` | `bool`, `str \| None` | `False`, `None` | `member` sent; the Model cannot be had | `DISCOVER`; `lookup`/`prov` handler for `model` | – | – |
@@ -1135,7 +1135,7 @@ match. Each source is asked only by its owning state (II.5.2), and only when it 
 2. Closing is never left (checked on `phase` before and after each `enter`): from `CLOSING` the `enter` goes only
    to `TAKE_JOB`, a duty state or `HANDOVER`; from `TAKE_JOB` or a duty state with `closer` set and `turn`,
    `refresh` `None`, only to `CLOSING`; from `HANDOVER` only to `CLOSING` or `ENDED`; `ENDED` is never left.
-   `last_sent` ⇒ `phase` is `CLOSING`, `SETTLE_EFFECTS`, `HANDOVER` or `ENDED`.
+   `last_sent` ⇒ `phase` is `CLOSING`, `SETTLE_EFFECTS`, `ARCHIVE` (CLOSING row 6a), `HANDOVER` or `ENDED`.
 3. At most one `INFER` and one `SUMMARY` call are pending.
 4. `pending` and `calls` have the same keys. A work is `SENT` or `LATE` exactly when an `INVOKE` call names it.
 5. Every `pending[k].binding` is in `bindings`; a binding is `RELEASING`, `DISPOSE_DUE` or `DISPOSING` only if it is
@@ -1532,6 +1532,7 @@ table C1–C14, each row now naming the state that does it):
 | 4 | not `last_sent`; `holding(s, now)`: a pending entry that holds the last answer (all but: calls to a `GIVEN_UP` helper or Sandbox, `resolver` retries for `end_refused` entries, effect-free calls past their deadline) | rest | C2, C3, C11a |
 | 5 | not `last_sent` | `HANDOVER` (the last answer) | C12 |
 | 6 | `last_sent`; `has_settle_effects` | `SETTLE_EFFECTS` | C14 |
+| 6a | `last_sent`; `has_archive` (a `task`'s answer event, told with the last answer, B3) | `ARCHIVE` [found in implementation: without it the exit waits for an archive write nobody makes] | C10 |
 | 7 | `last_sent`; `has_handover` (askers; an entry with a resolver end and a live heir or designated party; a `GIVEN_UP` helper or Sandbox with one; or nothing left at all) | `HANDOVER` | C13, exit |
 | 8 | otherwise | rest; with no heir, no designated party and a duty left, for good, holding no Worker (B4) | – |
 
@@ -1771,11 +1772,12 @@ without a call, with `interaction` active and no `closer`; or a `RELAY` call pas
 services, cut?}` from what is held); with `turn`: `closer` or `turn.stopped` with no unsent work of the turn (→
 `stopped`), a required source failed (→ `failed`), or `turn.end` set by `INFER` (its status). 3. Guards: a `refresh`
 → its answer queued, `refresh = None`. A turn, in one commit: `inference = None`, `compaction = None` (late answers
-are dropped by H37/H38); the answer event appended; for a `message` turn, its `TurnResult` queued to `answers` with
-every unknown effect not told yet (each marked `told`); for a `task`, `closer.task = {job, result}` (a `closer` made if
+are dropped by H37/H38); the answer event appended; for a `message` turn, its `TurnResult` sent in this same commit
+(with its `records` entry) with every unknown effect not told yet (each marked `told`): Formal's A2 takes a reply to a
+turn's message only in the commit that ends that turn [found in implementation, 26 December]; for a `task`, `closer.task = {job, result}` (a `closer` made if
 none) and `HANDOVER` answers it last; `turn = None`. A text over half an answer is cut with `truncated`. 4. State:
-`turn`, `refresh`, `inference`, `compaction`, `events`, `answers`, `unsettled.told`, `closer`. 5. Channels: none (U1
-sends). 8. Next: `home(s)`: `CLOSING` if `closer` is set, else `IDLE`. `SENT` and `LATE` work of the turn stays and is
+`turn`, `refresh`, `inference`, `compaction`, `events`, `answers`, `records`, `unsettled.told`, `closer`. 5. Channels:
+the `message` reply (a refresh answer is queued, U1 sends it). 8. Next: `home(s)`: `CLOSING` if `closer` is set, else `IDLE`. `SENT` and `LATE` work of the turn stays and is
 answered later (I.8.3).
 
 ### II.5.21 `CANCEL_WORK`

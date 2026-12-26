@@ -107,7 +107,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             and purposes.count(P_.INFER) <= 1 \
             and set(s.pending) <= set(s.calls) \
             and (not before.last_sent or s.last_sent) \
-            and (not s.last_sent or s.phase in (Phase.CLOSING, Phase.SETTLE_EFFECTS, Phase.HANDOVER, Phase.ENDED)) \
+            and (not s.last_sent or s.phase in (Phase.CLOSING, Phase.SETTLE_EFFECTS, Phase.ARCHIVE, Phase.HANDOVER, Phase.ENDED)) \
             and self.closing_kept(before, s) \
             and all(u.end is None for u in s.unsettled if u.given) \
             and all(bid in s.held for bid in s.active_bindings.values()) \
@@ -839,6 +839,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             return self.go(ctx, now, Phase.HANDOVER)                                # row 5
         if self.has_settle_effects(ctx, now):                                       # row 6
             return self.go(ctx, now, Phase.SETTLE_EFFECTS)
+        if self.has_archive(ctx, now):                  # row 6a: a task's answer event, told with the last answer (B3)
+            return self.go(ctx, now, Phase.ARCHIVE)
         self.select(ctx, now, Phase.HANDOVER if self.has_handover(ctx, now) else None)   # rows 7, 8
 
     def holding(self, ctx: TransitionContext[AgentState], now: int) -> bool:
@@ -1692,8 +1694,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @state(Phase.ANSWER)
     def answer_job(self, ctx: TransitionContext[AgentState]) -> None:
-        """Answer the job served. Waits for: nothing. Sends: nothing (the answer is queued; a ``task``'s goes last, with
-        HANDOVER). A turn's sent and late calls stay and are answered later (I.8.3). Next: home (CLOSING with a closer,
+        """Answer the job served. Waits for: nothing. Sends: a ``message``'s reply, in the commit that ends the turn (A2);
+        a refresh answer is queued; a ``task``'s goes last, with HANDOVER. A turn's sent and late calls stay and are answered later (I.8.3). Next: home (CLOSING with a closer,
         else IDLE)."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
@@ -1730,7 +1732,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 u.told = True
             if untold:
                 said["unknown"] = [H.unknown_item(u) for u in untold][:64]
-            s.answers.append(Answer(t.job, bounds.fit(P.ok(said), bounds.answer(), ran=True)))
+            # sent here, in the commit that ends the turn and tells its answer event (Formal A2: the reply is to the
+            # message of the turn the commit ends), with its records entry
+            self.answer(ctx, t.job, bounds.fit(P.ok(said), bounds.answer(), ran=True))
             if s.once and s.closer is None:
                 s.closer = Closer()
         if t.stopped:                           # a stopped turn's runs are stopped with it; a turn that ends keeps them

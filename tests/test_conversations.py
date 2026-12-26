@@ -424,7 +424,7 @@ def test_closing_a_conversation_cancels_the_runs_its_agent_started(deployment):
     assert post(d, sid, "x1", op="close", conversation="c1") == {"ok": {}}
     until(lambda: _gone(pid), 30, "the run cancelled")
     until(lambda: not runtime.exists(), 30, "the Agent's Sandbox disposed")  # cancelled first: dispose waits for it
-    ops = [e["job"]["req"]["op"] for snap in d.history() for x in snap.of("std.sandbox").values() for e in x["record"]
+    ops = [e["req"]["op"] for snap in d.history() for x in snap.of("std.sandbox").values() for e in x["record"]
            if e["st"] == "done"]
     assert "cancel" in ops and ops.index("cancel") < (ops.index("dispose") if "dispose" in ops else len(ops)), ops
     opened(d, sid, "c2")  # the session goes on

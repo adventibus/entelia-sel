@@ -1040,7 +1040,7 @@ class Handlers(Service[AgentState]):
         if b is not None:                                                  # also after GIVEN_UP, before its end is handed over
             b.status, b.dispose = "RELEASING", None
             s.leftovers = [x for x in s.leftovers if x.get("sandbox") != p.binding]
-        if not (P.outcome(out) == "ok" and (out["ok"] or {}).get("disposed", True)):
+        if P.outcome(out) != "ok":                  # ``disposed: false``: there was no runtime to remove (sandbox.md §4)
             self.leftover(s, {"what": "sandbox", "out": out})
 
     # H46
