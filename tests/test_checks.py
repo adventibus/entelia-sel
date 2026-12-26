@@ -257,12 +257,12 @@ def test_registered_members():
 
 def test_dispatch_target_by_its_descriptor():
     """A dispatched executor is checked by its type's declared initialization parameters."""
-    a = {"env": {"endpoint": ref(1, "+")}, "tools": {"workspace": ref(2, "+")}, "model_source": "m"}
+    a = {"env": {"endpoint": ref(1, "+")}, "tools": {"workspace": ref(2, "+")}, "system": "m"}
     channels = {"alloc:1:0:1": chan("a", "r"), "alloc:2:0:1": chan("a", "w")}
     s = snap({"a": ("std.agent", a)}, channels)
-    target = {"type": "std.agent", "init": {"model_source": "m"}}
+    target = {"type": "std.agent", "init": {"system": "m"}}
     assert checks._declared_init(s, 1, "a", target) == []
-    assert any("not the target's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"model_source": "x"}}))
+    assert any("not the target's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"system": "x"}}))
     assert any("is not std.agent's" in v for v in checks._declared_init(s, 1, "a", {**target, "init": {"ctr": 3}}))
     stolen = {**channels, "alloc:2:0:1": chan("w", "a")}
     assert any("not its own end" in v for v in checks._declared_init(snap({"a": ("std.agent", a)}, stolen), 1, "a", target))

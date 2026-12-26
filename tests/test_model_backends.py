@@ -166,11 +166,12 @@ def test_the_provider_allows_only_the_policys_backend_and_model_pairs(deployment
         return d.admin(key, "models:end", {"op": "prov", "type": "std.model", "def": {
             "target": {"driver": "openai-compatible", "service": service}, "model": model}})
 
-    assert prov("p:bad-pair", "inference-b", "qwen") == {"refused": "not_allowed"}
-    assert prov("p:bad-host", "inference-a", "big") == {"refused": "not_allowed"}
+    # a def the policy's ``all`` refuses is ``bad_def`` naming it; ``not_allowed`` is only for the type (provider.md §6)
+    assert prov("p:bad-pair", "inference-b", "qwen") == {"refused": "bad_def: all"}
+    assert prov("p:bad-host", "inference-a", "big") == {"refused": "bad_def: all"}
     assert d.admin("p:secret", "models:end", {"op": "prov", "type": "std.model", "def": {
         "target": {"driver": "openai-compatible", "service": "inference-a", "secret": "x"}, "model": "qwen"}}) \
-        == {"refused": "not_allowed"}  # a field the type's own schema does not have
+        == {"refused": "bad_def: target"}  # a field the type's own schema does not have
     assert "ep" in prov("p:b", "inference-b", "big")["ok"]
     assert d.admin("infer:p", "p:b", REQ)["ok"]["text"] == "inference-b/big: hello"
 
@@ -179,17 +180,17 @@ def test_the_provider_allows_only_the_policys_backend_and_model_pairs(deployment
 
 
 def provisioned_models(doc: dict) -> None:
-    """The operator's definition: a Model provider granted to sessions, no shared Model; every
-    task's Agent provisions its own."""
+    """The operator's definition: a Model provider granted to sessions, no shared Model; each session provisions its
+    own Model, which its Agents look up as ``model`` (agent.md I.2.2: ``model`` comes at creation or by a named
+    ``lookup``; a session's ``provisioned`` service is an entry of its Registry, session.md §4.1)."""
     doc["services"]["models"] = {"type": "std.provider", "init": {"policies": {"std.model": {
         "init": {"target": {"driver": "scripted"}},
         "overrides": {"model": {"type": "string", "enum": ["echo"]}}}}}}
     sessions = doc["services"]["sessions"]["init"]
     sessions["grants"]["models"] = "$grant:models"
     sessions["services"] = [s for s in sessions["services"] if s["name"] != "model"]
-    sessions["services"].append({"name": "models", "kind": "shared", "grant": "models"})
-    sessions["target"] = {"type": "std.agent", "init": {"model_source": {
-        "mode": "provision", "provider": "models", "def": {"model": "echo"}}}}
+    sessions["services"].append({"name": "model", "kind": "provisioned", "grant": "models",
+                                 "call": {"op": "prov", "type": "std.model", "def": {"model": "echo"}}})
 
 
 @pytest.mark.definition(provisioned_models, {})
@@ -201,11 +202,9 @@ def test_an_agent_provisions_its_own_model(deployment):
     status, body = d.post(ALICE, sid, "t1",  # a turn: the Agent stays
                           {"op": "message", "conversation": "c1", "text": "say this back"})
     assert status == 202, body
+    # echoed: the provisioned scripted Model answered (Root's ``summarize`` would say "no file named")
     assert "say this back" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
-    used = [s for s in models(d).values() if s["record"]]
-    assert len(used) == 1 and used[0]["model"] == "echo"  # the provisioned Model, not Root's
-    [agent] = [x for _, t, x, _ in d.states() if t == "std.agent"]
-    assert agent["model_source"]["mode"] == "provision" and "model" in agent["tools"]
+    assert [s["model"] for s in models(d).values() if s["model"] == "echo"] == ["echo"]  # one, the session's own
 
 
 def test_streamed_tool_calls_repeated_or_sharing_an_index_are_assembled_or_refused():

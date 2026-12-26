@@ -29,7 +29,7 @@ from entelia.wire import Endpoint, Init
 from entelia_std.keyed import Job
 from entelia_std import bounds, decimals, runtime
 from entelia_std import protocol as P
-from test_agent import UI, approving, asks, calling, make, model, registry, service, workspace
+from test_agent import AUTH, MCP, SB, UI, WS, calling, make, service
 
 HERE = Path(__file__).resolve().parent
 ALICE = "tok-alice"
@@ -374,11 +374,18 @@ TOOL = {"name": "scale", "input_schema": decimals.loads(
     '"at": {"type": "object", "properties": {"x": {"type": "number", "default": 1.50}}}}}')}
 
 
-def scaling(script: Any, out: Any, **kw: Any) -> Any:
-    sim = make(script, skills="", **kw)
-    sim.answer["mcp"] = service(lambda r: P.ok({"tools": [TOOL]}) if r["op"] == "list" else out)
-    sim.settle()
-    sim.user(1, {"op": "message", "text": "go"})
+# what the Model calls with: within the tool's schema (the Agent checks types, I.4.3), numbers no float holds
+CALL_ARGS = f'{{"$number": "9", "at": {{"x": 1e400}}, "factor": {LONG}, "more": [1.0, 1e-7]}}'
+RUN_ARGS = f'{{"$number": "9", "argv": [1.0, 1e-7, 1e400], "factor": {LONG}}}'
+
+
+def scaling(script: Any, out: Any, op: str = "message", **kw: Any) -> Any:
+    """An Agent with the MCP service as a listing (and Auth for its credential); ``out`` answers every ``invoke``."""
+    sim = make(script, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, skills=[], **kw)
+    world = sim.world  # type: ignore[attr-defined]
+    sim.answer["mcp"] = service(lambda r: P.ok({"tools": [TOOL]}) if r["op"] == "list"
+                                else out if r["op"] == "invoke" else world.mcp(r))
+    sim.call(1, {"op": op, "text": "go"})
     sim.settle()
     return sim
 
@@ -389,16 +396,17 @@ def invoked(sim: Any) -> list[dict]:
 
 def test_a_call_reaches_the_tool_and_the_result_the_model_with_the_same_numbers():
     requests: list[dict] = []
-    once = calling(("mcp__scale", decimals.loads(ARGS)))
+    once = calling(("mcp__scale", decimals.loads(CALL_ARGS)))
     found = P.ok({"content": [], "structured": decimals.loads('{"scaled": 0.30}')})
     sim = scaling(lambda r: (requests.append(r), once(r))[1], found)
-    assert [exact(decimals.dumps(i)) for i in invoked(sim)] == [exact(ARGS)]
+    assert [exact(decimals.dumps(i)) for i in invoked(sim)] == [exact(CALL_ARGS)]
     said, told = requests[-1]["messages"][-2:]
-    assert exact(decimals.dumps(said["calls"][0]["input"])) == exact(ARGS) and told["content"] == found
-    assert requests[-1]["tools"][0]["input_schema"] == TOOL["input_schema"]
+    assert exact(decimals.dumps(said["calls"][0]["input"])) == exact(CALL_ARGS) and exact(decimals.dumps(told["content"])) == exact(decimals.dumps(found))
+    [tool] = [t for t in requests[-1]["tools"] if t["name"] == "mcp__scale"]
+    assert tool["input_schema"] == TOOL["input_schema"]
     # the archived transcript is JSON a person can read, and reads back exactly
-    files = {r["path"]: r["text"] for n, r in sim.sent if n == "workspace" and r["op"] == "write"}
-    assert any(ARGS in t for t in files.values())
+    files = {r["path"]: r["text"] for n, r in sim.sent if n in ("workspace", "narrowed") and r["op"] == "write"}
+    assert any(CALL_ARGS in t for t in files.values())
     assert [e.get("calls") for e in harness.transcript(files) if e["kind"] == "assistant"] == [said["calls"]]
 
 
@@ -412,59 +420,64 @@ def test_one_effect_has_one_digest_however_its_numbers_are_written(again):
     def script(req: dict) -> dict:
         nxt = next(calls, None)
         return result(calls=[{"id": "x", "name": "mcp__scale", "input": decimals.loads(nxt)}]) if nxt else result("gave up")
-    sim = scaling(script, P.UNCERTAIN)
+    sim = scaling(script, P.uncertain("call-1"), op="task")
     assert [exact(decimals.dumps(i)) for i in invoked(sim)] == [exact(first), {"factor": "0.51"}]
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"][1] == P.refused("uncertain_not_repeated")
-    shown = sim.replies[0]["out"]["ok"]["uncertain"][0]["req"]["input"]
+    shown = sim.out(1)["ok"]["unknown"][0]["what"]["request"]["input"]
     assert exact(decimals.dumps(shown)) == exact(first)
 
 
 def test_a_digest_without_such_numbers_is_what_it_was():
-    req = {"op": "run", "argv": ["wc", "1"], "n": 3}
-    assert harness.effect_digest("sandbox", req) == harness.digest(json.dumps(["sandbox", req], sort_keys=True))
+    entry = {"operation": "run", "input_schema": {"type": "object"}}
+    req = {"argv": ["wc", "1"], "n": 3}
+    assert harness.effect_digest("sandbox", entry, req) == \
+        harness.digest(json.dumps(["sandbox", "run", {}, req], sort_keys=True))
     assert U.digest({"op": "open", "seq": 4}) == U.digest({"seq": 4, "op": "open", "key": "k"})
 
 
-@pytest.mark.parametrize("out, said", [
-    (P.ok({"tools": [TOOL], "left_out": {"deep": "nested more than 64 levels", "a\nb": "not representable"}}),
-     "- mcp: a tool (not representable), deep (nested more than 64 levels)"),
-    (P.refused("server_error"), "- mcp: server_error"), (P.UNCERTAIN, "- mcp: uncertain"),
-    (P.ok({"truncated": "[", "bytes": 9}), "- mcp: too large"), (P.ok({"tools": [TOOL]}), None)])
-def test_tools_that_could_not_be_listed_are_said_to_the_model(out, said):
+@pytest.mark.parametrize("out, failed", [
+    (P.ok({"tools": [TOOL], "left_out": {"deep": "nested more than 64 levels", "a\nb": "not representable"}}), None),
+    (P.refused("server_error"), "server_error"), (P.uncertain("call-9"), "uncertain"),
+    (P.ok({"truncated": "[", "bytes": 9}), "ok"), (P.ok({"tools": [TOOL]}), None)])
+def test_tools_that_could_not_be_listed_reach_no_model_and_inspect_names_why(out, failed):
+    """A listing that failed contributes no tool, and the source names why (agent.md H31, row 9); what was listed
+    reaches the model with its numbers as they were."""
     requests: list[dict] = []
-    sim = make(lambda r: (requests.append(r), result("ok"))[1], skills="")
-    sim.answer["mcp"] = service(lambda r: out)
+    sim = make(lambda r: (requests.append(r), result("ok"))[1], ends={"mcp": MCP, "auth": AUTH}, skills=[])
+    world = sim.world  # type: ignore[attr-defined]
+    sim.answer["mcp"] = service(lambda r: out if r["op"] == "list" else world.mcp(r))
+    sim.call(1, {"op": "message", "text": "go"})
     sim.settle()
-    sim.user(1, {"op": "message", "text": "go"})
-    sim.settle()
-    told = requests[-1]["system"].partition("Tools that could not be had (say so if the task needs one):\n")[2]
-    assert told == (said or "")
+    tools = [t for t in requests[-1]["tools"] if t["name"].startswith("mcp__")]
+    [source] = [x for n, x in sim.s.sources.items() if n.startswith("list:")]
+    assert source.failed == failed
+    assert tools == ([] if failed else [{**tools[0], "input_schema": TOOL["input_schema"]}])
+    assert failed or exact(decimals.dumps(tools[0]["input_schema"])) == exact(decimals.dumps(TOOL["input_schema"]))
 
 
 def test_an_approval_shows_the_plain_number():
-    sim = approving(calling(("sandbox__run", decimals.loads(ARGS))), ["no"], approve=["sandbox__run"])
+    asked: list[dict] = []
+    sim = make(calling(("sandbox__run", decimals.loads(RUN_ARGS))), ends={"workspace": WS, "sandbox": SB, "interaction": UI},
+               approval=["sandbox__run"])
+    sim.answer["interaction"] = service(lambda r: asked.append(r) or P.ok({"answer": {"choice": "deny"}, "by": "alice"}))
+    sim.call(1, {"op": "message", "text": "go"})
     sim.settle()
-    sim.user(1, {"op": "message", "text": "go"})
-    sim.settle()
-    [ask] = asks(sim)
-    assert ask["question"] == f"Allow sandbox__run with {ARGS}? Answer yes or no."
-    assert exact(decimals.dumps(ask["about"]["input"])) == exact(ARGS) and "cut" not in ask["about"]
-    long = harness.readable(decimals.loads(f'{{"n": {LONG}, "text": "{"x" * 20000}"}}'))
-    assert long["n"] == {"$number": LONG} and long["text"].endswith("more characters)")
+    [ask] = asked
+    assert ask["question"] == f"Allow sandbox__run with {RUN_ARGS}? Answer approve or deny."
+    assert exact(decimals.dumps(ask["about"]["input"])) == {"op": "run", **exact(RUN_ARGS)} and "cut" not in ask["about"]
+    assert "run" not in sim.ops("sandbox")
+    # a question carries the whole request or none (I.6.2): a number is never cut to make it fit
+    assert harness.fits_question(decimals.loads(f'{{"n": {LONG}}}'))
+    assert not harness.fits_question(decimals.loads(f'{{"n": {LONG}, "text": "{"x" * 20000}"}}'))
 
 
 def test_a_number_answered_to_a_question_is_told_as_one():
-    ref: list = []
-    from test_agent import Sim, agent
-    sim = Sim(agent(skills=""), {"registry": registry(ref, {"ui": UI}), "workspace": workspace({}),
-                                 "model": model(calling(("ui__ask", {"question": "how much?"}))),
-                                 "ui": service(lambda r: P.ok({"answer": decimals.loads("0.10")})), "mcp": service(lambda r: P.ok({"tools": []}))})
-    ref.append(sim)
-    sim.settle()
-    sim.user(1, {"op": "message", "text": "go"})
+    sim = make(calling(("interaction__ask", {"question": "how much?"})), ends={"workspace": WS, "interaction": UI}, skills=[])
+    sim.answer["interaction"] = service(lambda r: P.ok({"answer": decimals.loads("0.10"), "by": "alice"}))
+    sim.call(1, {"op": "message", "text": "go"})
     sim.settle()
     [told] = [e["content"] for e in sim.s.events if e["kind"] == "result"]
-    assert decimals.dumps(told) == '{"ok": {"answer": 0.10}}'
+    assert exact(decimals.dumps(told)) == {"ok": {"answer": "0.10", "by": "alice"}}
 
 
 # ---- settings, definitions, the User API -------------------------------------------------------------------
@@ -532,7 +545,7 @@ def test_the_user_api_takes_and_shows_plain_numbers():
 # ---- one deployment -------------------------------------------------------------------------------------
 
 def approve_scaling(doc: dict) -> None:
-    doc["services"]["sessions"]["init"]["target"]["init"]["approve"] = ["mcp__scale"]
+    doc["services"]["sessions"]["init"]["target"]["init"]["approval"] = ["mcp__scale"]
 
 
 @pytest.mark.mcp("numbers")
@@ -547,8 +560,9 @@ def test_fractions_through_a_deployment_and_a_worker_killed_during_the_call(depl
     def approved(n: int, shown: str) -> None:
         raw = until(lambda: (r := d.gateway_text(ALICE, f"/v1/sessions/{sid}/prompts")).count('"pending"') == 1 and r, what=f"approval {n}")
         [p] = [p for p in exact(raw)["prompts"] if p["status"] == "pending"]
-        assert (p["tool"], p["input"]) == ("mcp__scale", exact(shown)), raw
-        assert d.respond(ALICE, sid, p["prompt"], f"a{n}", "yes")[0] == 202
+        # the whole request the call sends (README §6): the tool's input under ``input``, its numbers as written
+        assert (p["tool"], p["input"]["op"], p["input"]["input"]) == ("mcp__scale", "invoke", exact(shown)), raw
+        assert d.respond(ALICE, sid, p["prompt"], f"a{n}", {"choice": "approve"})[0] == 202
 
     sent = '{"factor": 0.30000000000000004, "unit": 1.0}'
     d.post(ALICE, sid, "t1", {"text": f"scale {sent}"})
@@ -574,6 +588,7 @@ def test_fractions_through_a_deployment_and_a_worker_killed_during_the_call(depl
 
 @pytest.mark.mcp("numbers")
 @pytest.mark.definition(lambda doc: None, {"model": "scaling"})
+@pytest.mark.oracle_history_mb(256)  # 14 turns; every step records the Agent's whole state (~20-30 KB): ~140 MB
 def test_values_nested_too_deep_through_a_deployment(deployment):
     """A tool's input from the model, an answer and a schema from the MCP server, at each depth around
     the codec's limit: the turn ends saying so, or the call is told cut, and the conversation goes on.
@@ -601,8 +616,7 @@ def test_values_nested_too_deep_through_a_deployment(deployment):
 
     (d.dir / "mcp-schema").write_text(" ".join(str(n) for n in (bounds.DEPTH - 4, *DEEP)))  # in one listing
     sid = d.session(ALICE)
-    names, told = json.loads(say(sid, "tools"))
+    names, _system = json.loads(say(sid, "tools"))
+    # the tools the MCP executor left out as too deep never reach the model (its listing names them in ``left_out``)
     assert [n for n in names if n.startswith("mcp__")] == [f"mcp__deep-{bounds.DEPTH - 4}", "mcp__scale"]
-    for n in DEEP:
-        assert f"deep-{n} (nested more than {bounds.DEPTH} levels)" in told
     assert '"scaled"' in say(sid, 'scale {"factor": 0.5}')

@@ -4,7 +4,8 @@ stands in for the API (no credential, nothing billed)."""
 
 import json
 
-from entelia_agent import AgentState, harness
+from entelia.wire import Endpoint, Init
+from entelia_agent import AgentState, flows, harness
 from entelia_model.claude import ClaudeBackend
 
 
@@ -17,18 +18,31 @@ class Fake:
         return json.dumps(self.response)
 
 
-OPS = {"read": {"description": "Read a file.", "input_schema": {"type": "object"}}}
-STATE = AgentState(descs={"workspace": {"kind": "workspace", "operations": OPS}}, events=[
-    {"seq": 0, "kind": "user", "text": "summarize /notes.txt", "arch": "none"},
-    {"seq": 1, "kind": "assistant", "text": "", "calls": [{"id": "c1_0", "name": "workspace__read",
-                                                         "input": {"path": "/notes.txt"}}], "arch": "none"},
-    {"seq": 2, "kind": "result", "cid": "c1_0", "content": {"ok": {"text": "a\nb\n"}}, "arch": "none"},
-])
+READ = {"name": "read", "description": "Read a file.", "operation": "read", "input_schema": {"type": "object"}}
+
+
+def state() -> AgentState:
+    """An Agent with a Workspace binding whose offer gives ``workspace__read``, and one round of the conversation."""
+    s = AgentState(events=[
+        {"seq": 0, "kind": "user", "text": "summarize /notes.txt", "arch": "none"},
+        {"seq": 1, "kind": "assistant", "text": "", "calls": [{"id": "c1_0", "name": "workspace__read",
+                                                             "input": {"path": "/notes.txt"}}], "arch": "none"},
+        {"seq": 2, "kind": "result", "cid": "c1_0", "content": {"ok": {"text": "a\nb\n"}}, "arch": "none"},
+    ])
+    bid = flows.bind(s, "workspace", Endpoint(Init(1), "+"))
+    flows.register(s, bid, "workspace", [READ], "offer")
+    return s
+
+
+def request() -> dict:
+    req, _report, why = harness.build_input(state())
+    assert why is None
+    return req
 
 
 def test_the_harness_request_is_neutral_and_its_own():
-    r = harness.request(STATE)
-    assert r["system"] == harness.SYSTEM
+    r = request()
+    assert r["op"] == "infer" and r["system"] == harness.SYSTEM
     assert r["tools"] == [{"name": "workspace__read", "description": "Read a file.", "input_schema": {"type": "object"}}]
     assert r["messages"] == [
         {"role": "user", "text": "summarize /notes.txt"},
@@ -41,8 +55,7 @@ def test_the_backend_converts_only():
     fake = Fake({"stop_reason": "tool_use", "content": [
         {"type": "thinking", "thinking": ""},
         {"type": "tool_use", "id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}]})
-    out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in harness.request(STATE).items()
-                                                                  if k != "op"})
+    out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in request().items() if k != "op"})
     call = {"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}
     assert out == {"text": "", "calls": [call], "stop": "tool", "usage": None, "model": None}
     r = fake.requests[0]
@@ -59,11 +72,13 @@ def test_the_backend_converts_only():
 
 def test_the_harness_reads_answers():
     ok = lambda **r: {"ok": {"text": "", "calls": [], "stop": "end", **r}}  # noqa: E731
-    assert harness.answer(ok(text="2 lines")) == {"end": "2 lines"}
-    assert harness.answer(ok(stop="refusal")) == {"end": "the model declined"}
-    assert harness.answer(ok(text="")) == harness.answer(ok(text=" \n")) == {"end": "the model gave no answer"}
-    assert harness.answer(ok(calls=[{"id": "x", "name": "a", "input": 3}], stop="tool")) == {"end": "the model gave an invalid call"}
-    assert harness.answer({"refused": "bad_request"}) == {"end": "the model failed: refused (bad_request)"}
+    assert harness.answer(ok(text="2 lines")) == {"end": "2 lines", "final": True}
+    assert harness.answer(ok(stop="refusal")) == {"end": "the model declined", "status": "failed", "reason": "refusal"}
+    assert harness.answer(ok(text="")) == harness.answer(ok(text=" \n")) == {"end": "the model gave no answer", "final": True}
+    assert harness.answer(ok(calls=[{"id": "x", "name": "a", "input": 3}], stop="tool")) == \
+        {"end": "the model gave an invalid call", "status": "failed", "reason": "bad_call"}
+    assert harness.answer({"refused": "bad_request"}) == \
+        {"end": "the model failed: refused (bad_request)", "status": "failed", "reason": "refused"}
     call = {"id": "x", "name": "ui__ask", "input": {}}
     assert harness.answer(ok(calls=[call], stop="tool")) == {"calls": [call], "text": ""}
 
