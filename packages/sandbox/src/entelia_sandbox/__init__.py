@@ -121,13 +121,15 @@ class Return(State):
 
 
 class SandboxState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "attaching", "ends", "returns", "commands", "binding", "retry_at")
+    omit_defaults = (*ToolState.omit_defaults, "attaching", "ends", "returns", "commands", "binding", "retry_at",
+                     "effect_deadline_ms")
     format: int = 6
     step: str = CHECK               # the control state: first the policy check
     mode: str = "rw"                # standalone | r | rw, fixed at creation
     connection: str | None = "copy"  # copy | direct; null iff standalone
     policy: Policy = Policy()
     driver: str = "bwrap"
+    effect_deadline_ms: int | None = None   # the creator's: after it the backend guarantees a call lands no more (§6)
     handover: Endpoint | None = None  # the management end: the creator's handover end
     spawn: Endpoint | None = None   # its own end of its spawn channel (the provider's template: {$ref: self})
     ws: Endpoint | None = None      # the Workspace end, set once (at creation, or by an accepted ``bind`` at its C5)
@@ -202,7 +204,10 @@ class Sandbox(ToolService[SandboxState]):
     effect = "nonrepeatable"
     LOCAL = frozenset({"bind", "status", "narrow"})
     OPS = COMMANDS | RUNS | LOCAL | {"suspend", "dispose"}
-    INIT = ("mode", "connection", "policy", "driver", "handover", "spawn", "ws")
+    INIT = ("mode", "connection", "policy", "driver", "handover", "spawn", "ws", "effect_deadline_ms")
+    # Part I §2, §5: what a provider's policy may let a requester (an Agent's ``prov``) choose; the rest is the creator's
+    PARAMS = {"mode": {"enum": ["standalone", "r", "rw"]}, "connection": {"enum": ["copy", "direct", None]}}
+    PARAM_SCHEMAS = {"effect_deadline_ms": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}}
     EFFECT_FREE = frozenset({"status", "bind", "narrow"})
     REPEAT_SAFE = frozenset({"status", "bind", "narrow", "cancel", "suspend", "dispose"})
     SUPERSEDABLE = frozenset({"poll", "cancel", "suspend", "dispose"})
@@ -214,27 +219,40 @@ class Sandbox(ToolService[SandboxState]):
     def client_wait_ms(s: SandboxState) -> int:
         return int(s.effective.get("command_s") or 30) * 1000
 
+    @staticmethod
+    def effect_deadline_ms(s: SandboxState) -> int | None:
+        return s.effect_deadline_ms
+
     def target(self, s: SandboxState, job: Job) -> dict:
         """The same resource (README §5): the same run (``poll``, ``cancel``), else the same runtime."""
         return {"runtime": s.runtime.id, **({"run": job.req.get("run")} if job.req["op"] in RUNS else {})}
 
     def gone(self, s: SandboxState, row: dict) -> bool | None:
-        """``process_gone`` (§6): a ``cancel`` once the backend proves the run ended; a ``dispose`` once the runtime is
-        disposed. Never for a command: ``run``, ``start`` and ``poll`` are not fenced by the Sandbox."""
+        """``process_gone`` (§6): a command (``run``, ``start``) once the backend proves every process of the call
+        ended, by the identity its processes carry (``ENTELIA_CALL``), and nothing it changed is left unwritten in the
+        copy; a ``cancel`` once the backend proves the run ended; a ``dispose`` once the runtime is disposed. Never
+        ``poll``. Only on the host the call ran on; a driver that cannot tell proves nothing."""
         op = row["identity"]["op"]
         if op == "dispose":
             return True if s.runtime.status == "disposed" else None
-        if op != "cancel":
+        if op not in ("cancel", *COMMANDS):
             return None
         if s.runtime.status == "disposed":
-            return True                         # disposal ends every process of the runtime
+            return True                         # disposal ends every process of the runtime, and its copy
         if any((a["owner"] or {}).get("host") != process.host_id() for a in row["attempts"]):
             return None                         # its processes are, or were, on another host
         k = next((k for k in s.record if k.call_id == row["call_id"]), None)
-        if k is None or s.runtime.backend_id is None:
+        if k is None:
             return None
+        rt = resolve(s.driver)
         try:
-            return resolve(s.driver).run_ended(s.runtime.backend_id, k.job.req["run"]) is True or None
+            if op == "cancel":
+                return s.runtime.backend_id is not None and rt.run_ended(s.runtime.backend_id, k.job.req["run"]) is True or None
+            # a Worker lost before the result commit left no backend ID: the runtime is looked up by its creation ID
+            bid = s.runtime.backend_id or rt.lookup(s.runtime.id)
+            if getattr(rt, "ended", None) is None or rt.ended(bid or "", row["call_id"]) is not True:
+                return None
+            return bid is None or not rt.unwritten(bid, (k.given or {}).get("attachment")) or None
         except (Gone, UnknownRun):
             return None
 
@@ -425,7 +443,8 @@ class Sandbox(ToolService[SandboxState]):
     # ---- what it does: the control states (§5) -------------------------------------------------------------------
 
     def check(self, before: SandboxState | None, after: SandboxState) -> bool:
-        return super().check(before, after) and (before is None or before.step != ENDED_ or after.step == ENDED_)
+        return super().check(before, after) and (before is None or (before.step != ENDED_ or after.step == ENDED_)
+                                                 and before.effect_deadline_ms == after.effect_deadline_ms)
 
     @state(CHECK)
     def checking(self, ctx: TransitionContext[SandboxState]) -> None:

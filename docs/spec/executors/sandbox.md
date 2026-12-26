@@ -195,10 +195,14 @@ by itself. A command is never run twice, also not after a Worker failure or with
 | Operation | Outside effect | `repeat_safe` | Fenced when (fence) |
 |---|---|---|---|
 | `describe`, `status`, `bind`, `narrow` | none (`effect_free`, closed with `no_effect`) | yes | — |
-| `run`, `start` | a command | **no** | never by the Sandbox |
+| `run`, `start` | a command | **no** | every process of the call proven ended by its identity (`ENTELIA_CALL`, on the host it ran on; a driver that `proves_ended`) and nothing it changed left unwritten in the copy (`process_gone`); where `effect_deadline_ms` is declared (`deadline`) |
 | `poll` | the first write-back of an ended run | yes, once tested (below) | a later poll finished the write-back (`version`), only where versions never recur: not on `filesystem/v1` or `s3/v1` |
 | `cancel` | stops a run | yes | the run has ended, proven by the backend (`process_gone`) |
 | `suspend` | stops processes | yes (the backend's exclusion, §7) | where `effect_deadline_ms` is declared (`deadline`) |
+
+A fence is never evidence by itself (`tool.md` §4.2): a fenced command still needs `not_happened` with the caller's
+`evidence` (`inspected`), and without one it is refused `evidence_required`; unfenced, `may_still_complete`.
+`effect_deadline_ms` is the creator's (null: none), fixed at creation, and recorded with each call in the ledger.
 | `dispose` | removes the runtime | yes (idempotent by the runtime's ID) | the runtime is disposed (`process_gone`) |
 
 - **`poll` is repeat-safe on two conditions**, to be shown by tests before `describe.effects`
@@ -238,8 +242,9 @@ by itself. A command is never run twice, also not after a Worker failure or with
 | the Sandbox executor | from creation to its end | its ends, its mode and binding, the runtime's identity and generation, the command record |
 | the runtime | from the first command to `dispose`, or until lost | files of the copy, installed packages, temporary files, processes |
 
-- **Creation:** mode, connection, policy and driver are fixed by the creator (its Provider policy; Formal: "runtime
-  configuration in its initial data"). **Default [new]: one Sandbox per Agent,** made by `prov` through a Provider in
+- **Creation:** mode, connection, policy, driver and `effect_deadline_ms` are fixed by the creator (its Provider
+  policy; Formal: "runtime configuration in its initial data"). `mode` and `connection` are the type's public
+  parameters (`PARAMS`): a provider's policy may let a requester choose them (an Agent's `prov {def: {mode}}`). **Default [new]: one Sandbox per Agent,** made by `prov` through a Provider in
   the managed tree when first needed ([`provider.md`](provider.md) §8); the Agent holds the management end. A User
   Session hands out execution ends only. [now: one per session, made by the Session Provider and bound once.]
 - **The runtime starts at the first command** [now] and is reused by later ones; never one
@@ -383,6 +388,8 @@ last_lost}`, `attaching`, `spawn`, `ended`, and the Tool state. [new] format 5 (
 | `connection` | `"copy" \| "direct" \| null`, creator's | the attachment's connection | — | creation | null iff standalone | — |
 | `policy` | `Policy` (Part I §9), creator's | the committed limits | — | creation | never changes | ~1 KB |
 | `driver` | str, creator's | the backend | — | creation | [now, `:70`] | 64 B |
+| `effect_deadline_ms` | int \| null, creator's, null | after it the backend guarantees a call can land no more (§6 `deadline`) | — | creation | never changes | — |
+| `retry_at` | int, 0 | a failed backend `cancel` or `dispose` is tried again from then on (ms) | SF `CANCEL`, `DISPOSE` | a backend failure | 0 after a success | — |
 | `setup` | `"unchecked" \| "ok" \| str`, `"unchecked"` | whether the driver's published abilities can enforce the policy | SF `CHECK` | first activation | once not `unchecked`, never changes | 64 B |
 | `ends` | dict[Endpoint, `"manage" \| "execute"`], `{handover: manage}` | each caller end's role | SF (`narrow` adds; a closed channel removes) | creation, `narrow` / channel closed | an end only while its channel is open | state bound |
 | `ws` | Endpoint \| null, creator's | the Workspace end | only SF `SERVE`, in the result commit (C5) of an accepted `bind`: `ws = binding` | creation or `bind` | set at most once; null iff standalone or unbound; never passed on | — |

@@ -13,6 +13,17 @@
   "driver": {
    "type": "string"
   },
+  "effect_deadline_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "handover": {
    "anyOf": [
     {
@@ -184,7 +195,22 @@
    ]
   }
  },
- "public": {},
+ "public": {
+  "connection": {
+   "enum": [
+    "copy",
+    "direct",
+    null
+   ]
+  },
+  "mode": {
+   "enum": [
+    "standalone",
+    "r",
+    "rw"
+   ]
+  }
+ },
  "state": {
   "abilities": {},
   "connection": "copy",
