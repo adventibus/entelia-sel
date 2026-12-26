@@ -332,7 +332,7 @@
   "disabled_skills": [],
   "env": null,
   "features": {},
-  "format": 5,
+  "format": 6,
   "handover": "none",
   "home": "",
   "limits": {},
@@ -343,7 +343,18 @@
   "skills": [],
   "stream": "",
   "system": "",
-  "timing": {},
+  "timing": {
+   "call_wait_ms": 600000,
+   "close_waits_ms": [
+    10000,
+    30000,
+    60000
+   ],
+   "helper_wait_ms": 3600000,
+   "question_wait_ms": 600000,
+   "resolver_first_ms": 60000,
+   "resolver_max_ms": 3600000
+  },
   "tools": {},
   "user_instructions": "",
   "working_dir": ""

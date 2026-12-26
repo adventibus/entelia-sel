@@ -54,12 +54,12 @@ def role_of(s: AgentState, name: str) -> str:
     kind = (s.descs.get(name) or {}).get("kind") if isinstance(s.descs.get(name), dict) else None
     if name == "ui" or kind == "interaction":
         return "interaction"
+    if kind in ("agents", "provider"):                  # before the basic names: ``sandbox`` may be a Sandbox provider
+        return f"provider:{name}"
     if name in BASIC:
         return name
     if kind == "mcp" or name == "mcp":
         return f"listing:{name}"
-    if kind in ("agents", "provider"):
-        return f"provider:{name}"
     return name if ":" in name else f"listing:{name}"
 
 
@@ -81,7 +81,7 @@ def bind(s: AgentState, role: str, end: Endpoint | None, status: str = "ACTIVE",
 def made(s: AgentState, bid: int) -> None:
     """A binding's end is held: its sources made anew."""
     b = s.held[bid]
-    if b.role in ("model", "workspace", "sandbox", "auth") or b.role.startswith("listing:"):
+    if b.role in ("model", "workspace", "sandbox", "auth") or b.role.startswith(("listing:", "service:")):
         invalidate(s, f"describe:{bid}", bid, required=b.role == "model")
     if b.role.startswith("listing:"):
         invalidate(s, f"list:{bid}", bid)
@@ -220,7 +220,7 @@ def result(s: AgentState, name: str, out: dict, error: bool = False) -> None:
     w = s.work.pop(name)
     if P.is_answer(out) and P.outcome(out) == "uncertain":
         out = {"uncertain": H.UNCERTAIN_NOTE}
-    late = s.turn is None or s.turn.seq != w.turn or s.turn.end is not None
+    late = s.turn is None or s.turn.seq != w.turn or s.turn.end is not None or w.status == "LATE"
     tell(s, "result", cid=w.cid, content=out, **({"error": True} if error else {}), **({"late": True} if late else {}))
     if s.plan is not None and s.plan.work == name:
         s.plan = None
@@ -232,7 +232,7 @@ def unsettle(s: AgentState, bid: int, what: dict, digest: str, input_digest: str
     b = s.held.get(bid)
     if call_id and H.effects_of(s, bid).get("reconcile") is True:
         u.next = "RECONCILE"
-    if b is None or b.status != "ACTIVE" or s.phase is Phase.CLOSING:
+    if b is None or b.status != "ACTIVE" or s.closer is not None:
         u.end_due = call_id is not None and b is not None and b.end is not None
     s.unsettled.append(u)
     return u
@@ -252,9 +252,8 @@ def what_of(tool: str, req: dict) -> dict:
 
 
 def stop_rules(s: AgentState) -> bool:
-    """Records what a ``stop`` (or a ``close`` or ``Stop``) does in the current state. Whether a turn or refresh was
-    running."""
-    if s.phase in (Phase.CLOSING, Phase.ENDED):
+    """Records what a ``stop`` does (II.5.29): the states named act on it. Whether a turn or refresh was running."""
+    if s.closer is not None or s.phase is Phase.ENDED:
         return False
     if s.refresh is not None and s.turn is None:
         s.refresh.stopped = True
@@ -265,17 +264,19 @@ def stop_rules(s: AgentState) -> bool:
     t.stopped = True
     if s.inference is not None:
         s.inference.obsolete = True
-    if s.phase is Phase.ACT:
+    if any(w.turn == t.seq for w in s.work.values()):                 # a turn with open work: ACT and its states
         stop_work(s, t.seq)
     return True
 
 
 def stop_work(s: AgentState, seq: int) -> None:
+    """Unsent work refused ``stopped``, its questions to ``withdrawals``; started commands of the turn due; helpers
+    working for it ``stop_due``. Sent and late calls stay and are answered later (I.8.3)."""
     for name, w in list(s.work.items()):
         if w.turn != seq:
             continue
         mine = [k for k, p in s.pending.items() if p.work == name]
-        if w.status != "SENT" and not (w.status == "OWN" and any(s.pending[k].purpose == "helper" for k in mine)):
+        if w.status not in ("SENT", "LATE") and not (w.status == "OWN" and any(s.pending[k].purpose == "helper" for k in mine)):
             for k in mine:
                 if s.pending[k].purpose in ("approve", "plan", "authorize") and k not in s.withdrawals:
                     s.withdrawals.append(k)

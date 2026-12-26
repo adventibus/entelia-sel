@@ -107,14 +107,18 @@ class Sim:
         if self.s.phase is Phase.ENDED and n is None and not self.incoming:
             return SimpleNamespace(kind="rest")
         view = View(typed(self.p, self.s), {e: Payload(dict(c)) for e, c in self.incoming.items()})
+        wall, read = agent_module.now_ms(), agent_module.now_ms
+        agent_module.now_ms = lambda: wall          # the wall clock is an input of the activation (II.5.0, Time)
         try:
             c = translate(self.p, view, x=7, n=self.n if n is None else n)
+            if self.twice:                          # the Worker died before the commit was applied: the next one builds it
+                again = translate(Agent(), view, x=7, n=self.n if n is None else n)   # again, from the same inputs
+                assert list(again.steps) == list(c.steps) and again.states == c.states
         except RetryLater as r:
             self.rests.append(r)
             return SimpleNamespace(kind="later", after=r)
-        if self.twice:                              # the Worker died before the commit was applied: the next one builds it again
-            again = translate(Agent(), view, x=7, n=self.n if n is None else n)
-            assert list(again.steps) == list(c.steps) and again.states == c.states
+        finally:
+            agent_module.now_ms = read
         if c.kind != "step":
             return c
         after = check(view, self.n if n is None else n, c.steps)

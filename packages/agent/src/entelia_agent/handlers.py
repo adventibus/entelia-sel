@@ -14,7 +14,12 @@ from entelia_std.keyed import Answer, Job, Service
 
 from . import flows as F
 from . import harness as H
-from .state import P_, USE, AgentState, Approval, Child, Closer, Narrow, Offer, Phase, Relay, Return, Skill, Started
+from .state import P_, QUESTIONS, USE, AgentState, Approval, Child, Closer, Narrow, Offer, Phase, Relay, Return, Skill, Started
+
+# Answers to these purposes, once their call is past its deadline (``abandoned``), are not current: dropped, their ends
+# given back (II.4). The others take an abandoned answer as their rows say (a late tool result, a late end released,
+# a relayed answer passed on, an ``uncertain`` with an effect kept).
+NOT_CURRENT = (P_.DESCRIBE, P_.LIST, P_.REG_LIST, P_.PROJECT, P_.SKILL_LOCATE, P_.SKILL_INDEX, P_.SKILL_BODY, P_.CREDENTIAL)
 
 OPS = frozenset({"task", "message", "steer", "stop", "configure", "instruct", "inspect", "offer_tool", "withdraw_tool",
                  "refresh", "resolve", "unresolved", "narrow", "close", "ask"})
@@ -91,6 +96,7 @@ class Handlers(Service[AgentState]):
         s.handover_ep = creators[0] if s.handover == "creator" and creators else None
         s.admin_due, s.handover_due = mode == "separate", s.handover == "separate"
         s.instr_rev = [1, 1]
+        s.timing = H.timing(s)                                          # the policy defaults, committed (README §8a)
         for role, e in sorted(s.bindings.items()):
             if ctx.owns(e):
                 F.bind(s, role, e)
@@ -456,6 +462,8 @@ class Handlers(Service[AgentState]):
         s = ctx.state
         if s.heir is None or s.heir != job.via:
             return self.refuse(ctx, job, "not_yours")
+        if s.phase is Phase.ENDED:                                      # nothing is left (invariant 24)
+            return self.queue(s, job, P.ok({"unknown": [], "more": False}))
         if len(s.askers) >= 8:
             return ctx.defer()
         s.askers.append(job)
@@ -483,19 +491,30 @@ class Handlers(Service[AgentState]):
         s.closer.job = job
         self.closing_rules(s)
 
-    @staticmethod
-    def closing_rules(s: AgentState) -> None:
+    def closing_rules(self, s: AgentState) -> None:
+        """H19, H22: the running turn stopped; every started command due; every helper ``close_due``; every open question
+        (the Model's own ``ask``s through ``interaction`` included, C6) and relayed ``ask`` to ``withdrawals``; a relayed
+        ``ask`` not yet passed on refused ``withdrawn`` (C7)."""
         if s.turn is not None and s.turn.end is None:
             s.turn.stopped = True
             if s.inference is not None:
                 s.inference.obsolete = True
-            if s.phase is Phase.ACT:
+            if any(w.turn == s.turn.seq for w in s.work.values()):
                 F.stop_work(s, s.turn.seq)
         for x in s.started:
             x.due = True
         for c in s.helpers.values():
             if c.status not in ("ENDED", "GIVEN_UP") and c.close is None:
                 c.close_due = True
+        for k, p in s.pending.items():
+            mine = p.purpose == P_.INVOKE and p.binding is not None and p.binding in s.held \
+                and s.held[p.binding].role == "interaction"
+            if (p.purpose in QUESTIONS or mine) and k not in s.withdrawals:
+                s.withdrawals.append(k)
+        for k, r in list(s.relayed.items()):
+            if r.call is None:
+                del s.relayed[k]
+                self.queue(s, r.job, P.refused("withdrawn"))
 
     # H20
     def op_ask(self, ctx: HandlerContext[AgentState], job: Job) -> None:
@@ -606,7 +625,9 @@ class Handlers(Service[AgentState]):
         p = s.pending.pop(key, None)
         if key in s.withdrawals:
             s.withdrawals.remove(key)
-        if p is None:
+        if key in s.sent_withdrawals:
+            s.sent_withdrawals.remove(key)
+        if p is None or p.abandoned and p.purpose in NOT_CURRENT:
             return self.unkept(ctx, call.to, out)
         getattr(self, f"on_{p.purpose}")(ctx, p, call, out)
 
@@ -644,7 +665,11 @@ class Handlers(Service[AgentState]):
             b.rule = {**rule, **(b.rule or {})}
             F.invalidate(s, f"list:{p.binding}", p.binding)
         offer = d.get("offer")
-        if b.role in ("workspace", "sandbox") and isinstance(offer, dict) and isinstance(offer.get("tools"), list):
+        if b.role.startswith("service:"):                  # a Registry candidate: its published offer, else its description's
+            ops = (s.services.get(b.role.removeprefix("service:")) or {}).get("operations") or {}
+            tools = offer["tools"] if isinstance(offer, dict) and isinstance(offer.get("tools"), list) else H.described_offer(ops, d)
+            F.register(s, p.binding, b.role.removeprefix("service:"), tools, f"binding:{b.role}")
+        elif b.role in ("workspace", "sandbox") and isinstance(offer, dict) and isinstance(offer.get("tools"), list):
             F.register(s, p.binding, b.role, offer["tools"], f"binding:{b.role}")
         elif b.role in ("workspace", "sandbox"):
             desc = s.descs.get(b.role) if isinstance(s.descs.get(b.role), dict) else {}
@@ -655,15 +680,17 @@ class Handlers(Service[AgentState]):
     def on_lookup(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
         s, end = ctx.state, self.end_of(ctx, out)
         b = s.held.get(p.binding)
-        if b is None or b.status != "ASKED":
+        late = b is not None and b.status == "FAILED" and b.why == "no_answer" and b.end is None
+        if b is None or b.status != "ASKED" and not late:
             return self.unkept(ctx, call.to, out)
         if end is None:
-            b.status, b.why = "FAILED", str(out.get("refused", P.outcome(out)))[:200]
-            if b.role == "model":
-                s.init_failed = f"no model: {b.why}"
+            if not late:
+                b.status, b.why = "FAILED", str(out.get("refused", P.outcome(out)))[:200]
+                if b.role == "model":
+                    s.init_failed = f"no model: {b.why}"
             return
         b.end = end
-        if s.phase is Phase.CLOSING or s.closer is not None or s.active_bindings.get(b.role) != p.binding:
+        if late or s.closer is not None or s.active_bindings.get(b.role) != p.binding:
             if s.active_bindings.get(b.role) == p.binding:
                 del s.active_bindings[b.role]
             b.status = "DISPOSE_DUE" if b.owned else "RELEASING"
@@ -713,6 +740,9 @@ class Handlers(Service[AgentState]):
         for e in r["entries"]:
             if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and isinstance(e[1], dict):
                 s.services[e[0]] = {k: v for k, v in e[1].items() if k in ("kind", "type", "interface", "listing")}
+                ops = H.described_ops(e[0], e[1])
+                if ops and H.features(s)["tools"]:                  # a Registry candidate: its operations kept
+                    s.services[e[0]]["operations"] = ops
         if isinstance(r.get("next"), str):
             x.cursor = r["next"]
             return
@@ -786,6 +816,9 @@ class Handlers(Service[AgentState]):
         if k is None or not isinstance(r, dict) or not isinstance(r.get("text"), str):
             if w is not None:
                 F.result(s, p.work, out if P.outcome(out) != "ok" else P.refused("unknown_skill"))
+            if k is not None and k.state in ("LOADING", "STALE"):         # a body that cannot be read again is dropped
+                k.state, k.body, k.body_version = "LISTED", None, None
+                s.skill_notes.append(f"{name} (unloaded)")
             return
         k.body, k.body_version, k.state = H.skill_body(r["text"])[:H.limits(s)["skill_chars"]], r.get("version"), "LOADED"
         if isinstance(r.get("version"), str) and r["version"] != k.version:
@@ -964,12 +997,17 @@ class Handlers(Service[AgentState]):
         if b is None:
             return self.unkept(ctx, call.to, out)
         if b.role == "archive":                                            # the archive's own end, narrowed to home
+            late = b.status == "FAILED" and b.why == "no_answer"
             if end is None:
-                b.status, b.why = "FAILED", str(out.get("refused", P.outcome(out)))[:200]
+                if not late:
+                    b.status, b.why = "FAILED", str(out.get("refused", P.outcome(out)))[:200]
                 return
-            b.end, b.status = end, "ACTIVE" if s.active_bindings.get("archive") == p.binding and s.closer is None else "RELEASING"
+            current = s.active_bindings.get("archive") == p.binding and s.closer is None and not late
+            if late and s.active_bindings.get("archive") == p.binding:
+                del s.active_bindings["archive"]
+            b.end, b.status = end, "ACTIVE" if current else "RELEASING"
             return
-        if b.sandbox is None or b.status != "ACTIVE":
+        if b.sandbox is None or b.status != "ACTIVE" or b.sandbox.attach != "NARROWING":
             return self.unkept(ctx, call.to, out)
         if end is None:
             b.sandbox.attach = "FAILED"
@@ -982,7 +1020,7 @@ class Handlers(Service[AgentState]):
         for e in ends_in(out):                                             # a refused bind returns the Workspace end
             if ctx.owns(e):
                 s.returns.append(Return(e, e))
-        if b is None or b.sandbox is None:
+        if b is None or b.sandbox is None or b.sandbox.attach != "BINDING":
             return
         b.sandbox.attach = "BOUND" if P.outcome(out) == "ok" else "FAILED"
         if P.outcome(out) == "ok":
@@ -991,8 +1029,9 @@ class Handlers(Service[AgentState]):
     def on_dispose(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
         s = ctx.state
         b = s.held.get(p.binding)
-        if b is not None:
-            b.status = "RELEASING"
+        if b is not None:                                                  # also after GIVEN_UP, before its end is handed over
+            b.status, b.dispose = "RELEASING", None
+            s.leftovers = [x for x in s.leftovers if x.get("sandbox") != p.binding]
         if not (P.outcome(out) == "ok" and (out["ok"] or {}).get("disposed", True)):
             self.leftover(s, {"what": "sandbox", "out": out})
 
@@ -1102,6 +1141,9 @@ class Handlers(Service[AgentState]):
         c = s.helpers.get(name)
         if c is not None and c.status == "ENDED" and not c.unresolved_due and not any(p.helper == name for p in s.pending.values()):
             c.release_due = True
+
+    on_helper_stop = on_helper                                          # CANCEL_WORK's ``stop``
+    on_helper_close = on_helper                                         # CLOSE_HELPERS' ``close`` and ``unresolved``
 
     # H48
     def on_relay(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
