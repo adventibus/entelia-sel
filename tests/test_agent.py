@@ -642,6 +642,26 @@ def test_close_answers_last_gives_every_end_back_and_terminates():
     assert sim.incoming == {} or all(not c for c in sim.incoming.values())
 
 
+def test_a_stop_leaves_the_models_question_open_and_close_withdraws_it():
+    """agent.md I.8.3: a sent ``interaction__ask`` stays open after ``stop``; CLOSING C6 withdraws every question to
+    ``interaction``, the Model's own included, so a close never waits for a user; the withdrawn ask's ``uncertain`` (no
+    call_id: nothing to settle) lets the Agent end."""
+    sim = coding(calling(("interaction__ask", {"question": "which?"})))
+    sim.answer["interaction"] = lambda req, force=False: P.UNCERTAIN if force else None
+    sim.call(1, {"op": "message", "text": "go"})
+    sim.settle()
+    [(key, _)] = [(c.key, c.req) for _, c in sim.held]
+    sim.call(2, {"op": "stop"})
+    sim.settle()
+    assert said(sim, 1)["status"] == "stopped" and sim.s.withdrawals == [] and sim.s.phase is not Phase.ENDED
+    sim.call(3, {"op": "close"})
+    sim.settle()
+    assert sim.s.sent_withdrawals == [key] and sim.out(3) is None          # withdrawn; the close waits for its answer
+    sim.release()
+    sim.settle()
+    assert said(sim, 3) == {} and sim.s.phase is Phase.ENDED and sim.s.unsettled == []
+
+
 def test_a_refused_one_shot_task_ends_the_agent():
     sim = make(lambda req: result("x"), ends={})
     sim.call(1, {"op": "task"})

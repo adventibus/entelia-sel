@@ -1108,8 +1108,10 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         for c in s.helpers.values():                                    # C5
             if c.status not in ("ENDED", "GIVEN_UP") and c.close is None:
                 c.close_due = True
-        for k, p in s.pending.items():                                  # C6
-            if p.purpose in QUESTIONS and k not in s.withdrawals:
+        for k, p in s.pending.items():                                  # C6: every question to interaction, the Model's own
+            mine = p.purpose == P_.INVOKE and p.binding is not None and p.binding in s.held \
+                and s.held[p.binding].role == "interaction"             # (an ``interaction__ask``) included
+            if (p.purpose in QUESTIONS or mine) and k not in s.withdrawals:
                 s.withdrawals.append(k)
         for k, r in list(s.relayed.items()):                            # C7
             if r.call is None:
