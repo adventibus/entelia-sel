@@ -121,7 +121,7 @@ class Return(State):
 
 
 class SandboxState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "attaching", "ends", "returns", "commands", "binding")
+    omit_defaults = (*ToolState.omit_defaults, "attaching", "ends", "returns", "commands", "binding", "retry_at")
     format: int = 6
     step: str = CHECK               # the control state: first the policy check
     mode: str = "rw"                # standalone | r | rw, fixed at creation
@@ -140,6 +140,7 @@ class SandboxState(ToolState):
     runtime: Runtime = Runtime()
     commands: dict[str, Command] = {}
     attaching: list[Attaching] = []
+    retry_at: int = 0               # a backend ``cancel`` or ``dispose`` that failed is tried again from then on (ms)
 
 
 RUN_ID = re.compile(r"^run-[0-9a-f]{16}$")
@@ -152,6 +153,7 @@ ANY_POLICY = frozenset({"describe", "status", "dispose"})   # served whatever th
 ENDED = ("exited", "cancelled", "lost")
 ENDS_MAX = 64                       # execution ends at once
 KEPT_ENDED = 256                    # ended background runs kept
+RETRY_MS = 60_000                   # between two attempts of a backend ``cancel`` or ``dispose`` that failed
 FIELDS = {"run": {"argv", "cwd", "timeout_s", "env"}, "start": {"argv", "cwd", "timeout_s", "env"}, "poll": {"run"},
           "cancel": {"run"}, "bind": {"ws"}}
 
@@ -437,11 +439,21 @@ class Sandbox(ToolService[SandboxState]):
         """``SERVE`` (d), in order: ``ATTACH``, ``CANCEL``, ``DISPOSE``, ``ENDING``. Reads the state and the view only."""
         if self.attach_due(ctx):
             return ATTACH
-        if self.cancel_due(ctx):
+        backoff = ctx.state.retry_at > now_ms()     # a failed backend operation waits for its time (``dues``)
+        if self.cancel_due(ctx) and not backoff:
             return CANCEL
-        if self.dispose_due(ctx):
+        if self.dispose_due(ctx) and not backoff:
             return DISPOSE
         return ENDING if self.unreachable(ctx) else None
+
+    def clock_ms(self) -> int:
+        return now_ms()
+
+    def dues(self, ctx: TransitionContext[SandboxState]) -> list[int]:
+        """With the shared ones, the next attempt of a failed backend ``cancel`` or ``dispose`` (README §8a)."""
+        s = ctx.state
+        again = s.retry_at > 0 and (bool(self.cancel_due(ctx)) or self.dispose_due(ctx))
+        return super().dues(ctx) + ([s.retry_at] if again else [])
 
     @state(ATTACH)
     def attaching_(self, ctx: TransitionContext[SandboxState]) -> None:
@@ -469,6 +481,8 @@ class Sandbox(ToolService[SandboxState]):
         """§5.1a ``CANCEL``: the running commands of a returned execution end, once its last open call is answered (C6).
         Waits for: such an end. Sends: backend ``cancel`` per run, idempotent by its ID. Next: ``SERVE``."""
         s, r = ctx.state, ctx.state.runtime
+        if s.retry_at > now_ms():                   # a failed attempt waits for its time: ``SERVE`` rests until then
+            return ctx.enter(SERVE)
         self.upkeep(ctx)
         runs = self.cancel_due(ctx)
         rt = resolve(s.driver) if runs else None
@@ -476,26 +490,28 @@ class Sandbox(ToolService[SandboxState]):
             if rt is not None and r.backend_id is not None and r.status not in ("disposing", "disposed"):
                 self.attempt(ctx, lambda: rt.cancel(r.backend_id, run))
             s.commands[run].status = "cancelled"
+        s.retry_at = 0
         ctx.enter(SERVE)                            # C6
 
     @state(DISPOSE)
     def disposing(self, ctx: TransitionContext[SandboxState]) -> None:
         """§5.1a ``DISPOSE``: the runtime disposed of once no owner is left (C6a, C6b), or again where it was left
-        ``disposing``. Waits for: no background run still running (``RetryLater`` here until then). Sends: backend
-        ``dispose``. Next: ``SERVE``."""
+        ``disposing``. Waits for: no background run still running: it waits here, with ``RetryLater(min(wait, tick))``
+        (README §8a), and anything read meanwhile is ``SERVE``'s first. Sends: backend ``dispose``. Next: ``SERVE``."""
         s, r = ctx.state, ctx.state.runtime
-        if not self.dispose_due(ctx):               # something was read meanwhile: ``SERVE``'s first
+        if not self.dispose_due(ctx) or s.retry_at > now_ms():     # something read meanwhile, or a failed attempt's wait
             return ctx.enter(SERVE)
         self.upkeep(ctx)
         if r.status != "disposing":
             if wait := self.still_running(s):
                 ctx.commit()
-                raise RetryLater(wait, "a background run still runs")
+                raise RetryLater(min(wait, s.tick_ms), "a background run still runs")
             r.status = "disposing"
             ctx.commit()                            # C6a
         rt = resolve(s.driver)
         self.attempt(ctx, lambda: rt.dispose(r.id))
         self.disposed(s)
+        s.retry_at = 0
         ctx.enter(SERVE)                            # C6b
 
     @state(ENDING)
@@ -837,9 +853,10 @@ class Sandbox(ToolService[SandboxState]):
             return f()
         except runtime.NotHere:
             raise
-        except Exception as e:  # noqa: BLE001 — done again by a later activation, from the committed state
+        except Exception as e:  # noqa: BLE001 — done again from ``retry_at`` on, from the committed state
+            ctx.state.retry_at = now_ms() + RETRY_MS
             ctx.commit()
-            raise RetryLater(60_000, f"sandbox runtime: {type(e).__name__}: {e}"[:300]) from None
+            raise RetryLater(min(RETRY_MS, ctx.state.tick_ms), f"sandbox runtime: {type(e).__name__}: {e}"[:300]) from None
 
     # ---- clean-up (§7) --------------------------------------------------------------------------------------------
 

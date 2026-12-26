@@ -356,8 +356,9 @@ shared states `SERVE`, `RECOVER`, `ADOPT` of `tool.md` §II.5, and Model's own, 
       keeping only `{op}` (`shown`, `__init__.py:100-101`) and no result body (`retain_results = False`).
    `describe` [new]: local; reads `model`, `limits`, `options`, `retry_s`, `fallback`, `effect`; **commit** with the reply.
 8. **Next control state.** `RECOVER`, `ADOPT`, `RETRY`, `ENDING`, or `SERVE`.
-9. **Rest or release.** Rest as `tool.md`; with a `Retry` whose `next` is later, `RetryLater(min(next) − now)`, whose
-   wake runs `SERVE`, which then enters `RETRY`. `Unresolvable` (no such driver, service, secret or allowed
+9. **Rest or release.** Rest as `tool.md`; with a `Retry` whose `next` is later, `RetryLater(min(min(next) − now,
+   tick_ms))` (README §8a: a call arriving meanwhile waits at most a tick), whose wake runs `SERVE`, which enters
+   `RETRY` once a `next` has come. `Unresolvable` (no such driver, service, secret or allowed
    endpoint): the activation ends with nothing committed; another Worker serves. [now] `Transient` ends the activation
    with nothing committed and no bound.
 10. **Recovery, Worker lost:**

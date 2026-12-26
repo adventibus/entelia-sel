@@ -370,6 +370,12 @@ executors and has Part I only, plus what each side must hold.
   named constant field) and, where the specification allows, changed only by a committed operation; it is never read
   from the Worker's configuration. A Worker's own resource rule that changes no outcome (how long it keeps a process
   or connection open) may stay in the Worker's configuration.
+- **Timed duties rest a tick at most** [owner decision of 26 December]. A release with a retry hint holds the executor
+  back until the hint passes, whatever arrives (scheduler.md §3), and a release without one never wakes an executor
+  that is not exposed and has no message. So a state with a pending timed duty (a deadline, a retry, a repeat, a
+  lookup, a sweep) rests with `RetryLater(min(time until the earliest due, tick))`, `tick` a committed policy default
+  of 5 000 ms in the executor's settings (`std.timed`), so new input waits at most one tick; with none pending it
+  rests without a hint. A duty is never left to "the next activation".
 - **Shared code** (typed messages and results, keyed request bookkeeping, pure endpoint checks, invariant checks,
   effect-recovery helpers, test and trace tools) is factored out only after it actually repeats, and never makes a
   public contract into a class to inherit. Reusing shared code does not excuse a specification from stating its own

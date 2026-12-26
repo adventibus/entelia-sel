@@ -33,6 +33,68 @@ def judged(s: System, played: tuple[str, ...] = ()) -> None:
             assert s.state(name).answers == []
 
 
+class Timed(System):
+    """``System``, whose ``run`` also ends where every executor left only waits for a time it asked for and its last
+    wake by that time found nothing to do (README §8a: a rest with a timed duty pending wakes at least every tick). The
+    test moves ``time`` (and the executors' clocks) on; ``run`` then wakes such an executor once its time has come, and
+    at once for anything new, as before."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.waited: dict[str, object] = {}     # an executor that rested with a hint: the context it saw then
+        self.idle: dict[str, object] = {}       # one whose wake by its time changed nothing: that context
+        self.rested_at: dict[str, int] = {}     # when it last rested with a hint
+        self.at: list[int] = []                 # the time of each entry of ``journal``
+
+    def activate(self, name: str) -> None:
+        e, seen, commits = self.executors[name], self.context(name), len(self.journal)
+        woken = self.waited.get(name) == seen and not self.inputs.get(name)
+        super().activate(name)
+        self.at += [self.time] * (len(self.journal) - len(self.at))
+        later = e.not_before > self.time and e.rested is None
+        self.waited.pop(name, None)
+        self.idle.pop(name, None)
+        if later:
+            self.waited[name], self.rested_at[name] = self.context(name), self.time
+            if woken and len(self.journal) == commits:
+                self.idle[name] = self.waited[name]
+
+    def resting(self, name: str) -> bool:
+        e = self.executors[name]
+        return self.idle.get(name, self) == self.context(name) and not self.inputs.get(name) and e.not_before > self.time
+
+    def run(self, limit: int = 10_000) -> None:
+        turn = 0
+        for _ in range(limit):
+            for n, e in self.executors.items():
+                if e.rested is not None and (e.rested != self.context(n) or self.inputs.get(n)):
+                    e.not_before, e.rested = 0, None
+            names = [n for n in self.executable() if not self._waits_for_input(n) and not self.resting(n)]
+            if not names:
+                return
+            now = [n for n in names if self.executors[n].not_before <= self.time]
+            if not now:
+                self.time = min(self.executors[n].not_before for n in names)
+                continue
+            turn += 1
+            self.time += 1
+            self.activate(now[turn % len(now)])
+        raise AssertionError(f"still executable after {limit} activations: {self.executable()}")
+
+
+def taken_within_a_tick(b: "Bench", who, call: tuple, tick: int) -> dict:
+    """README §8a: a call that arrives while the service rests with a timed duty pending is taken at most one tick
+    after that rest (its hint), never at the duty's own time. Its answer."""
+    s = b.s
+    assert "it" in s.waited, "it rests with a timed duty pending"
+    rested, n = s.rested_at["it"], len(s.journal)
+    key = call[0]
+    out = b.ask(who, call)[key]
+    first = next(i for i in range(n, len(s.journal)) if s.journal[i][0] == "it")
+    assert s.at[first] - rested <= tick + 1, (rested, s.at[first])
+    return out
+
+
 class Bench:
     """One service and its callers, whom the test plays: caller ``a`` has ``b.out["a"]``, the service the other end."""
 
@@ -40,7 +102,7 @@ class Bench:
         """``make``: the service's state, from its ends by name. ``others``: programs it calls, or spawns."""
         for p in (program, *others):
             p.budget = Budget(bytes=bounds.commit_bytes())  # as ``runtime.worker`` gives it: ``bounds`` counts on it
-        self.s = System([program, *others])
+        self.s = Timed([program, *others])
         self.s.keep = True
         pairs = {n: self.s.channel() for n in callers}
         self.out = {n: p[0] for n, p in pairs.items()}

@@ -11,13 +11,13 @@ import pytest
 from entelia import errors
 from entelia.testing.system import Crash, crash_everywhere
 from entelia.wire import Payload
-from entelia_std import bounds, effects, effects_admin, runtime, tool
+from entelia_std import bounds, effects, effects_admin, runtime, timed, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
 from entelia_std.tool import UNRESOLVED, NotSent, Rejected, ToolService, ToolState, Unknown
-from inprocess import Bench, judged, steps
+from inprocess import Bench, judged, steps, taken_within_a_tick
 
 N = itertools.count()       # a ledger for each run of a scenario
 RAN: list = []              # what the Tools below did outside, in order: it outlives any Worker
@@ -660,6 +660,24 @@ def test_an_orphan_is_adopted_after_the_operators_ledger_write_never_sooner_than
     clock["now"] += 1
     assert one(b, "b", 2, {"op": "describe"})["ok"]                                # the first activation after it
     assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.own["a"] not in b.s.incoming   # adopted; K closed it
+    judged(b.s)
+
+
+def test_a_pending_lookup_wakes_by_itself_and_new_input_waits_a_tick_at_most(effect_ledger, ledger, monkeypatch):
+    """README §8a: with an orphan, ``SERVE`` rests with ``RetryLater(min(adopt_next − now, tick))``: the lookup is made at
+    ``adopt_next`` with no other traffic, and a call that arrives meanwhile is answered within a tick."""
+    b = bench()
+    monkeypatch.setattr(tool, "now_ms", lambda: 1_000_000 + b.s.time)
+    cid = unsure(b, 1)
+    b.give_back("a")
+    assert b.state.adopt_next > 1_000_000 + b.s.time + timed.TICK_MS
+    assert b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
+    assert taken_within_a_tick(b, "b", (1, {"op": "describe"}), timed.TICK_MS)["ok"]
+    ledger.resolve(cid, {"resolution_id": "op-1", "call_id": cid, "disposition": "happened", "by": "operator",
+                         "at": 1, "basis": "statement", "retry": "none"})
+    b.s.time = b.state.adopt_next - 1_000_000           # nothing arrives: woken by its own time
+    b.s.run()
+    assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.own["a"] not in b.s.incoming
     judged(b.s)
 
 

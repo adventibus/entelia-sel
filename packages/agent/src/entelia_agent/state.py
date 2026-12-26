@@ -58,7 +58,7 @@ DUTIES = (Phase.CANCEL_WORK, Phase.WITHDRAW_QUESTIONS, Phase.RELAY, Phase.SETTLE
 
 # The policy defaults of I.9 and II.5.0 (README §8a): committed at creation in ``timing``, never changed by ``configure``.
 TIMING = {"close_waits_ms": [10_000, 30_000, 60_000], "resolver_first_ms": 60_000, "resolver_max_ms": 3_600_000,
-          "call_wait_ms": 600_000, "question_wait_ms": 600_000, "helper_wait_ms": 3_600_000}
+          "call_wait_ms": 600_000, "question_wait_ms": 600_000, "helper_wait_ms": 3_600_000, "tick_ms": 5_000}
 
 USE = ("converse", "configure", "observe", "offer", "settle", "manage")     # the creation end's rights (I.3.1)
 RIGHTS = (*USE, "admin", "relay", "handover")

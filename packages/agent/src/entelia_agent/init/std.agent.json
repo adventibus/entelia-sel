@@ -353,7 +353,8 @@
    "helper_wait_ms": 3600000,
    "question_wait_ms": 600000,
    "resolver_first_ms": 60000,
-   "resolver_max_ms": 3600000
+   "resolver_max_ms": 3600000,
+   "tick_ms": 5000
   },
   "tools": {},
   "user_instructions": "",

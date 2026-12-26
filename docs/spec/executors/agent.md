@@ -49,6 +49,14 @@ is bound**; `inspect` shows both (`features: {name: {on, effective}}`).
 | `archive` | `archive` | The full transcript kept outside the Agent |
 | `compaction` | `model` | Old conversation replaced by a summary |
 
+**Registry candidates** (`tools`). A service the Registry lists whose description declares its operations
+(`operations: {op: {description?, input_schema?}}`, non-empty) and that is none of the Agent's own roles, a provider, a
+listing or an MCP server is a candidate: the Agent binds it under the role `service:<name>` (looked up like any other
+binding, `DISCOVER`), asks its `describe`, and offers each declared operation that `describe` lists with a `revision`
+(at most 32, names of the tool-name form; the description cut to 1 024 characters; no schema → `{"type": "object"}`).
+An operation `describe` does not list is not offered. This is how third-party tools reach the Model without a
+listing source.
+
 Only the Model is required. Each feature may be turned on or off while the Agent runs (I.7). What may differ by binding
 (the Model's limits, the tools a listing gives, whether the Workspace reports versions) is read, never assumed.
 
@@ -809,8 +817,9 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
   forgotten by a timeout: the Agent does not end while it is open. These numbers, like every limit above, are
   reference-implementation policy defaults, not protocol constants (README §8a): they are the creation parameter
   `timing` (`{close_waits_ms: [10 000, 30 000, 60 000], resolver_first_ms: 60 000, resolver_max_ms: 3 600 000,
-  call_wait_ms: 600 000, question_wait_ms: 600 000, helper_wait_ms: 3 600 000}`), kept in `settings` and never
-  changed by `configure`. All use committed time and `RetryLater`; none is ever taken as evidence that an effect did
+  call_wait_ms: 600 000, question_wait_ms: 600 000, helper_wait_ms: 3 600 000, tick_ms: 5 000}`), kept in `settings`
+  and never changed by `configure`. All use committed time and `RetryLater`, a rest waking a tick at most (`tick_ms`,
+  README §8a); none is ever taken as evidence that an effect did
   or did not happen.
 - **Budgets are in the Model's units** [new]: the input is filled up to the Model's `describe` `context_tokens` less
   `output_tokens` (`model.md` §4.2), estimated per text; `limits.request_chars` is used only when `describe` gives
@@ -909,7 +918,7 @@ responsibility per state function, joined by explicit transitions (II.5.0); noth
 | R13 | `ended` notice | a helper end (after the parent's `Stop`) |
 | R14 | any other well-formed standard message (`member`, `leave`, `offer`, `consent`, `moved`, `prompt`, `respond`, `resolved`, `not_admitted`, a `stale` or `admin_end` not expected) | any |
 | R15 | an end transferred with a request (`task`, `configure`, `offer_tool`) or in an answer | the request's or answer's channel |
-| R16 | no message: an activation woken by the Agent's own `RetryLater` (a committed repeat or retry deadline of II.5.2 due: a helper's `close`, a `dispose`, a `resolver` retry; progress and question deadlines are acted on by the next activation, II.5.0 Time) | – |
+| R16 | no message: an activation woken by the Agent's own `RetryLater` (a committed deadline of II.5.0 or II.5.2 due, or a tick passed: a progress, question or helper-work deadline, a helper's `close`, a `dispose`, a `resolver` retry; II.5.0 Time) | – |
 
 **Sent.** Replies to every taken call; `release` to every service (shared bookkeeping); `call`s of II.1; the
 `withdraw` message (to `interaction`, for a question nobody waits for; for a relayed ask the helper withdrew); `Stop`
@@ -1363,12 +1372,12 @@ outstanding item is asked (or waits on a committed deadline) and nothing is read
 
 **Time.** A state function reads `now = max(wall clock, clock)` once; any commit it makes sets `clock = now`, so the
 committed time never goes back and a deadline a selector saw as passed is passed for the state it enters. Handlers read
-no time. Every deadline is a committed field (`Ms`). A selector that rests with a repeat or retry deadline set (a
-helper's `close`, a `dispose`, a refused `resolver`) raises `RetryLater(min(those) − now)` (SDK §4.3), and the wake
-(R16) runs the selector again. A progress, question or helper-work deadline is never such a hint: the Engine keeps a
-release's `retry_after_ms` as `not_before` even against new input (scheduler.md §4), so the hint would hold back the
-very answer waited for [found in implementation, 26 December]. Such a deadline is acted on by the first activation
-after it (an answer, a request, or another wake).
+no time. Every deadline is a committed field (`Ms`). A selector that rests with any deadline ahead (a progress,
+question or helper-work deadline, a helper's `close`, a `dispose`, a refused `resolver`) commits what it did and raises
+`RetryLater(min(min(those) − now, tick_ms))` (SDK §4.3; README §8a), and the wake (R16) runs the selector again. The
+Engine keeps a release's `retry_after_ms` as `not_before` even against new input (scheduler.md §3), so the hint is
+never longer than a tick: an answer or a request waits at most one tick, and a deadline is met with no other traffic
+[26 December]. With no deadline ahead it rests without a hint.
 
 **Waits are bounded or are duties** [new]. Every pending record has one class (II.5.2 gives each record its class):
 
@@ -1464,8 +1473,8 @@ The four selectors share items 4 to 7, 9 and 10:
 4. **State:** read anything; change only `phase` and `clock` (and U's records).
 5. **Channels:** U only. 6. **Backend:** none.
 7. **Commits:** U's; then one commit holding only the `enter` (and `clock`).
-9. **Rest:** no row holds and U sent nothing: return unchanged (SDK §4.3 rest), with `RetryLater(min(deadlines) −
-   now)` when any deadline of II.5.2 is set.
+9. **Rest:** no row holds and U sent nothing: return unchanged (SDK §4.3 rest), with `RetryLater(min(min(deadlines)
+   − now, tick_ms))` when any deadline of II.5.0 or II.5.2 is ahead (README §8a).
 10. **Recovery:** lost before the `enter` commit: nothing was sent, the same row holds again from the same state; lost
     after: the selected state runs and re-checks its start condition.
 
@@ -2046,7 +2055,7 @@ answers arrive in either order; results shown in call order.
 
 **T12, a helper never answers `close` (A4).** `close` from the owner (H19) with long-lived helper h1 `READY`:
 `close_due`. `CLOSING` → `CLOSE_HELPERS`: `close` (key k), `close = {k, sent: 1, next: t+10 s}` → `CLOSING` rests,
-`RetryLater(10 s)`. Wake (R16): `CLOSING` → `CLOSE_HELPERS`: k again, `sent: 2`, next +30 s; wake: `sent: 3`, next
+`RetryLater(5 s)` (a tick; the next wake rests until `next`). Wake (R16) at `next`: `CLOSING` → `CLOSE_HELPERS`: k again, `sent: 2`, next +30 s; wake: `sent: 3`, next
 +60 s; wake: h1 `GIVEN_UP`, leftover `{what: "helper h1", out: {no_close_answer: 3}}`, its narrowed Workspace end
 returned. `CLOSING` → `HANDOVER`: last answer `ok {unknown, resolvers, leftovers: [{…, ep}]}` with h1's end
 transferred to the live requester; → exit → `ENDED`. h1's `close` answer later reaches the owner.
@@ -2081,7 +2090,7 @@ sent by `INVOKE_TOOLS` with no question; a sixth, or one to `docs/`, goes to `AP
 `LOADED`. H10: body dropped, note queued. The inference keeps what it showed; its `skill__load {name: "deploy"}` is
 answered `skill_disabled` by `INFER`; the next input lists no `deploy` and tells the Model it was disabled.
 
-**T17, an approval nobody answers.** `APPROVE` asks with `due = t + 600 s`; `ACT` rests with `RetryLater`. Wake:
+**T17, an approval nobody answers.** `APPROVE` asks with `due = t + 600 s`; `ACT` rests with `RetryLater` (a tick at a time). Wake past `due`:
 `ACT` → `APPROVE`: the call to `withdrawals`, the work `not_approved: no answer` → `ACT` → `WITHDRAW_QUESTIONS` →
 `ACT` → `PREPARE` (no open work) → `INFER` tells the Model. Interaction's `refused(withdrawn)` later is dropped.
 

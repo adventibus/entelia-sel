@@ -391,6 +391,7 @@ Columns: type and initial value; the fact; changed by; created and removed; inva
 | `step` [new] | `SERVE \| RECOVER \| ADOPT \| <the executor's own>`, `SERVE` | the control state (§II.5) | `ctx.enter` in state functions; an executor's own handler rows where its Part II says so | creation | `RECOVER` only while an `INTENT` entry exists |
 | `adopt_next` [new] | `int` (ms, Worker clock), 0 | earliest time `ADOPT` reads the ledger again for orphans | `ADOPT` | — | — |
 | `adopt_wait_ms` [new] | `int`, 60 000 | the adoption interval, a policy default committed at creation (README §8a) | creator only | creation | constant |
+| `tick_ms` [new] | `int`, 5 000 | the longest rest with a timed duty pending, a policy default committed at creation (README §8a) | creator only | creation | constant, > 0 |
 
 **Invariants across fields.**
 - `st is DONE` ⇔ `out` is not `uncertain`, and `out` is the answer sent (`record.py:110-113`, `tool.py:218-222`).
@@ -500,8 +501,10 @@ commit, or its final one.
    Then (d), then (e). The rest is committed when the function returns.
 8. **Next control state.** `RECOVER` (a); an executor's own state (d); `ADOPT` (e); else `SERVE`.
 9. **Rest or release.** Returning with nothing changed is Rest (no `work`, no `answers`, nothing K does, no guard of
-   (d)); with an orphan whose `adopt_next` is later, the activation ends with `RetryLater(adopt_next − now)` (the one
-   time read of `SERVE`, read once per activation). `NotHere` (an unreachable backend or an unusable ledger) and
+   (d)); with a timed duty pending (an orphan whose `adopt_next` is later; an executor's own, `dues`), what is done is
+   committed and the activation ends with `RetryLater(min(earliest due − now, tick_ms))` (README §8a; `tick_ms`
+   committed at creation, default 5 000; the one time read of `SERVE`, read once per activation), so a call arriving
+   meanwhile waits at most a tick. `NotHere` (an unreachable backend or an unusable ledger) and
    `Transient` end the activation with nothing committed past the last commit; the Worker retries later or another
    Worker serves (README §3).
 10. **Recovery, Worker lost:**
@@ -686,7 +689,8 @@ refusal of late requests makes `deadline` real.
   recovered entry, the adoption), for each class; never invoked twice for `nonrepeatable`; every outcome the same or
   `uncertain`; an `INTENT` found at `SERVE`'s start enters `RECOVER` before any call is served; an orphan is adopted
   only after the operator's ledger write, never sooner than `adopt_next`, and `SERVE` rests with `RetryLater` until
-  then; K never sends a `call` (a check over every commit of the suite); a Worker lost between the ledger write of `record_resolution`
+  then, a tick at most: the lookup is made at `adopt_next` with no other traffic, and a call meanwhile is answered
+  within a tick; K never sends a `call` (a check over every commit of the suite); a Worker lost between the ledger write of `record_resolution`
   or `reconcile` and its commit, and between `reconcile`'s hook and its ledger write: one resolution, the same answer;
 - the ledger unusable: no intent, no answer, `READS` still served.
 

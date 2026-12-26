@@ -9,14 +9,13 @@ import time
 
 import entelia_auth
 import pytest
-from entelia.errors import RetryLater
 from entelia.testing.system import Crash
 from entelia_auth import ADMINS, MADE, Auth, AuthState, Bound, Grant
 from entelia_auth.store import AuthStore, Fenced, Unknown
-from entelia_std import credentials, effects, effects_admin, oauth, runtime
+from entelia_std import credentials, effects, effects_admin, oauth, runtime, timed, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
-from inprocess import Bench, steps
+from inprocess import Bench, steps, taken_within_a_tick
 
 SECRETS = {"mcp": "s3cret-mcp", "github": "s3cret-gh"}
 POLICY = {"alice": ["credential:mcp", "credential:github:repo:read", "credential:notion"], "bob": ["credential:mcp"]}
@@ -431,19 +430,23 @@ def test_an_unavailable_store_is_tried_five_rounds_with_four_waits_and_never_rea
     b = auth()
     alice = session(b)
     c1, c2 = unsure_issue(b, alice, 1, monkeypatch), unsure_issue(b, alice, 2, monkeypatch)
-    asked, waits = [], []
+    asked, at, waits = [], [], []
+    base = 1_000_000
+    monkeypatch.setattr(tool, "now_ms", lambda: base + b.s.time)     # the Worker's clock: the system's time
 
     def down(self, call_id):
         asked.append(call_id)
+        at.append(tool.now_ms())
         raise credentials.StoreUnavailable("down")
-
-    class Wait(RetryLater):
-        def __init__(self, after_ms, reason=""):
-            waits.append(after_ms)
-            super().__init__(after_ms, reason)
     monkeypatch.setattr(AuthStore, "lookup", down)
-    monkeypatch.setattr(entelia_auth, "RetryLater", Wait)
     stop(b)
+    assert taken_within_a_tick(b, "a", (30, {"op": "describe"}), timed.TICK_MS)     # served within a tick, not at ``next``
+    while b.state.ending_check.todo:        # each wait committed (``next``); it rests a tick at most (README §8a)
+        check = b.state.ending_check
+        waits.append(check.next - at[-1])
+        assert 0 < b.s.executors["it"].not_before - b.s.time <= timed.TICK_MS
+        b.s.time = check.next - base        # nothing else arrives: woken by its own time
+        b.s.run()
     assert waits == [30_000, 60_000, 120_000, 240_000] and asked == [c1, c2] * 5
     assert b.state.ending_check.operator == [c1, c2] and b.state.ending_check.tries == 5
     assert ledger().row(c1)["resolution"] is None and ledger().row(c2)["resolution"] is None

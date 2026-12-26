@@ -464,12 +464,13 @@ only repeats and settlement calls are served. (8) `SERVE`. (9) Never rests. (10)
    move to `operator`; `StoreUnavailable` → keep in `todo`. An unavailable store is never read as `none`.
 7. **Commits.** One per round: the changed entries and `ending_check`; if every lookup of the round found the store
    unavailable, `tries += 1` in it; at `tries = end_lookups` (5) every `call_id` left in `todo` moves to `operator` in
-   the same commit. The commit holds `ctx.enter(SERVE)` unless a lookup is still due.
+   the same commit, else `next = now + end_wait_s · 2^(tries−1)`. The commit holds `ctx.enter(SERVE)` unless a lookup
+   is still due.
 8. **Next.** `SERVE`; or, with lookups still due, `END_LOOKUP` again: at once after a round that reached the store, or
-   after `RetryLater(end_wait_s · 2^(tries−1))` after a round that found it unavailable (with the defaults exactly 5
-   attempts and 4 waits of 30, 60, 120 and 240 s, 7.5 minutes in all). A message arriving sooner runs `END_LOOKUP`,
-   whose guard (0) serves it first.
-9. **Rest.** Only with the `RetryLater` wake.
+   at `next` after a round that found it unavailable (with the defaults exactly 5 attempts and 4 waits of 30, 60, 120
+   and 240 s, 7.5 minutes in all). Until `next` it rests with `RetryLater(min(next − now, tick_ms))` (README §8a), so a
+   message arriving sooner runs `END_LOOKUP` within a tick, whose guard (0) serves it first.
+9. **Rest.** Only with that wake.
 10. **Recovery.** After a `lookup`, before the ledger write: `lookup` again answers the same (`none` stays fenced,
     `done` stays `done`, the grant already ended). After the ledger write, before the commit: the ledger already
     resolved; the entry is settled from it, `lookup` not called.

@@ -119,6 +119,7 @@
   "resource": "",
   "scopes": [],
   "stage": "open",
+  "staged": false,
   "swept_at": 0
  },
  "type": "std.workspace"

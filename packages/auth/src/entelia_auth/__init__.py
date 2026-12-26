@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 
 from entelia import Endpoint
-from entelia.errors import RetryLater
 from entelia.standard import HandlerContext, State, TransitionContext, handle, state
 from entelia_std import authz, credentials, effects, oauth, resolution, runtime
 from entelia_std import protocol as P
@@ -63,8 +62,10 @@ class PendingAuth(State):                   # a consent asked, not resolved
 
 
 class EndCheck(State):                      # the unsettled calls at the end (B1)
+    omit_defaults = ("next",)
     todo: list[str] = []                    # still to be looked up in the store
     tries: int = 0                          # rounds that found the store unavailable
+    next: int = 0                           # after such a round, the earliest time of the next (ms, Worker clock)
     operator: list[str] = []                # the store could not say: settled only by someone with the right
 
 
@@ -438,6 +439,12 @@ class Auth(ToolService[AuthState]):
         check = s.ending_check
         return END_CHECK if check is None else END_LOOKUP if check.todo else END_OPERATOR if check.operator else ENDING
 
+    def dues(self, ctx: TransitionContext[AuthState]) -> list[int]:
+        """With the shared ones, the next round of ``END_LOOKUP`` after one that found the store unavailable (README
+        §8a)."""
+        check = ctx.state.ending_check
+        return super().dues(ctx) + ([check.next] if check is not None and check.todo and check.next else [])
+
     @staticmethod
     def left_to_serve(s: AuthState, ctx: TransitionContext[AuthState]) -> bool:
         """Guard (0) of every ending state: something read is still to be served (``SERVE``'s)."""
@@ -456,14 +463,17 @@ class Auth(ToolService[AuthState]):
     @state(END_LOOKUP)
     def end_lookup(self, ctx: TransitionContext[AuthState]):
         """One round: each listed call the ledger has not settled meanwhile is looked up in the store, as ``reconcile``
-        does; a store that cannot be asked is never read as ``none``. Waits for: the store; ``RetryLater`` after a round
-        that found it unavailable. Sends: store ``lookup``, the ledger's resolution. Next: ``SERVE``, or stays."""
+        does; a store that cannot be asked is never read as ``none``. Waits for: the store; after a round that found it
+        unavailable, ``next`` (it rests until then, woken by that time or a tick: README §8a). Sends: store ``lookup``,
+        the ledger's resolution. Next: ``SERVE``, or stays."""
         s = ctx.state
         if self.left_to_serve(s, ctx):
             return ctx.enter(SERVE)
         self.upkeep(ctx)
         check, held, store = s.ending_check, effects.ledger(), self.store(s)
         assert check is not None            # entered only with a list
+        if check.next > self.clock_ms():    # the wait after an unavailable round
+            return self.rest_timed(ctx)
         asked = reached = 0
         for cid in check.todo[:LOOKUPS_PER_ROUND]:
             with effects.reported():
@@ -490,16 +500,19 @@ class Auth(ToolService[AuthState]):
                                           "retry": resolution.RETRY[said]})
             self.adopt(s, cid, kept)
         unavailable = asked > 0 and reached == 0
+        check.next = 0
         if unavailable:
             check.tries += 1
             if check.tries >= s.end_lookups:
                 check.operator += check.todo
                 check.todo = []
+            elif wait := s.end_wait_s * 1000 * 2 ** (check.tries - 1):
+                check.next = self.clock_ms() + wait
         if not check.todo:
             return ctx.enter(SERVE)
-        ctx.commit()                        # a lookup is still due: at once, or after the wait
-        if unavailable:
-            raise RetryLater(s.end_wait_s * 1000 * 2 ** (check.tries - 1), "the credential store did not answer")
+        ctx.commit()                        # a lookup is still due: at once, or at ``next``
+        if check.next:
+            self.rest_timed(ctx)
 
     @state(END_OPERATOR)
     def end_operator(self, ctx: TransitionContext[AuthState]):

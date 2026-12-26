@@ -480,8 +480,9 @@ never a request.
      runtime status, `backend_id`, `generation`, `commands`, the reply.
    - **C7**, by the SDK at return: K's tidying and the `ctx.enter` of (d) or (e).
 8. **Next control state.** `RECOVER`, `ATTACH`, `CANCEL`, `DISPOSE`, `ENDING`, `ADOPT`, or `SERVE`.
-9. **Rest or release.** Rest when no guard holds; `RetryLater` while a `DISPOSE` waits for a running background run's
-   end or timeout, and while the ledger cannot be used. `NotHere` before an intent: nothing committed, another Worker
+9. **Rest or release.** Rest when no guard holds; with a timed duty pending (the orphans' lookup, the next attempt of a
+   failed backend `cancel` or `dispose` at `retry_at`), `RetryLater(min(earliest due − now, tick_ms))` (README §8a);
+   while the ledger cannot be used, the Worker's retry. `NotHere` before an intent: nothing committed, another Worker
    serves. `Unresolvable` driver [now, `sb/__init__.py:26-37`] is a `NotHere`.
 10. **Recovery if the Worker is lost** (by commit position; C0, C2, C6 are the other states'):
 
@@ -521,15 +522,20 @@ the commit: nothing sent; asked again. After: each `attach` out once.
 
 **`CANCEL`.** (1) Cancel the background runs of a returned execution end. (2) Such an end with `running` commands and
 no open call. (3) K; then each such run. (4) `commands`. (5) K's. (6) `cancel(backend_id, run)` per run, idempotent
-by its ID. (7) **C6**: each cancelled run's status `cancelled`, with `ctx.enter(SERVE)`. (8) `SERVE`. (9) Never rests.
-(10) Lost before C6: cancelled again (idempotent).
+by its ID. (7) **C6**: each cancelled run's status `cancelled`, `retry_at = 0`, with `ctx.enter(SERVE)`. A backend
+failure: `retry_at = now + 60 s` committed, the activation ends with `RetryLater(min(60 s, tick_ms))`; until
+`retry_at` the state enters `SERVE` at once and `SERVE` (d) selects neither `CANCEL` nor `DISPOSE`. (8) `SERVE`. (9)
+Never rests. (10) Lost before C6: cancelled again (idempotent).
 
-**`DISPOSE`.** (1) Runtime lifecycle: dispose of the runtime when no owner is left. (2) As `SERVE` (d) says. (3) K;
-a background run still running and not past its `timeout_s` → `ctx.enter(SERVE)` (it rests with `RetryLater`);
-else act. (4) `runtime`, `commands`. (5) K's. (6) `dispose(creation_id)`. (7) **C6a** `runtime.status = DISPOSING`
-(unless already), then `dispose`, then **C6b** `DISPOSED`, every `commands` entry still `running` set `cancelled`, and
-`ctx.enter(SERVE)`. `dispose` → `Unknown`: stays `DISPOSING`, `ctx.enter(SERVE)` with `RetryLater`. (8) `SERVE`.
-(9) Never rests. (10) As the table above.
+**`DISPOSE`.** (1) Runtime lifecycle: dispose of the runtime when no owner is left. (2) As `SERVE` (d) says; guard:
+something read meanwhile, or `retry_at` ahead → `ctx.enter(SERVE)`. (3) K; a background run still running and not past
+its `timeout_s` → it **waits in `DISPOSE`**: what is done is committed and the activation ends with
+`RetryLater(min(wait, tick_ms))` (README §8a), so anything read meanwhile is `SERVE`'s first (the guard); else act.
+(4) `runtime`, `commands`. (5) K's. (6) `dispose(creation_id)`. (7) **C6a** `runtime.status = DISPOSING` (unless
+already), then `dispose`, then **C6b** `DISPOSED`, every `commands` entry still `running` set `cancelled`, `retry_at =
+0`, and `ctx.enter(SERVE)`. `dispose` fails (`Unknown` or another error): stays `DISPOSING`, `retry_at = now + 60 s`
+committed, `RetryLater(min(60 s, tick_ms))`; the next attempt is made at `retry_at`. (8) `SERVE`. (9) Rests only
+while it waits for a background run, as (3). (10) As the table above.
 
 **`ENDING`.** (1) Give every end back once nobody can reach the Sandbox (Part I §8). (2) Unreachable; nothing owed.
 (3) K; a job, answer or `INTENT` → `SERVE`; else act. (4)–(5) The spawn end and the Workspace end, and every other end

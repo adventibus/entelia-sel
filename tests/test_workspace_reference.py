@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from entelia.testing.system import Crash, crash_everywhere
-from entelia_std import bounds, effects, effects_admin, runtime
+from entelia_std import bounds, effects, effects_admin, runtime, timed
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -23,7 +23,7 @@ from entelia_workspace import EffectClass, Limits, Scope, Workspace, WorkspaceSt
 from entelia_workspace.backend import Conflict, Done
 from entelia_workspace.storage import LocalStorage
 
-from inprocess import Bench, judged, steps
+from inprocess import Bench, judged, steps, taken_within_a_tick
 
 A = "/u/a"
 N = itertools.count()
@@ -522,9 +522,9 @@ def test_a_credential_reference_names_no_holder_and_is_checked_at_every_redempti
 # ---- uploads, the sweep, and the management end ------------------------------------------------------------------
 
 
-def staged_upload(b: Bench, who="a", path=f"{A}/big.bin", upload="u1") -> None:
+def staged_upload(b: Bench, who="a", path=f"{A}/big.bin", upload="u1", key=900) -> None:
     data = b"0123456789"
-    assert "ok" in one(b, who, 900, {"op": "write_part", "path": path, "upload": upload, "size": 20,
+    assert "ok" in one(b, who, key, {"op": "write_part", "path": path, "upload": upload, "size": 20,
                                      "sha256": hashlib.sha256(data * 2).hexdigest(), "offset": 0,
                                      "data": base64.b64encode(data).decode()})
 
@@ -549,9 +549,10 @@ def test_abandoned_uploads_are_swept_by_a_guarded_step_with_swept_at_committed(u
     clock = [1_000_000]
     monkeypatch.setattr(ws.time, "time", lambda: clock[0])
     b = bench(limits=Limits(upload_ttl_s=100))
-    assert b.state.swept_at == 0
+    one(b, "a", 0, {"op": "stat", "path": A})
+    assert b.state.swept_at == 0 and not b.state.staged      # nothing staged: no sweep is pending (README §8a)
     staged_upload(b)
-    assert b.state.swept_at == clock[0]                      # swept on the first activation (nothing staged then)
+    assert b.state.swept_at == clock[0] and b.state.staged   # swept after the first ``write_part``; it is not old yet
     old = time.time() - 1000
     for f in (tmp_path / "users" / ".entelia" / "uploads").rglob("*"):
         os.utime(f, (old, old))
@@ -561,10 +562,15 @@ def test_abandoned_uploads_are_swept_by_a_guarded_step_with_swept_at_committed(u
     clock[0] += 3600
     one(b, "a", 2, {"op": "stat", "path": A})
     assert b.state.swept_at == clock[0] and ok(one(b, "m", 2, {"op": "uploads"})) == {"uploads": []}
-    monkeypatch.setattr(parts, "sweep", lambda *a: (_ for _ in ()).throw(OSError("away")))
+    assert not b.state.staged                                # nothing left staged: no sweep pending any more
     clock[0] += 3600
     one(b, "a", 3, {"op": "stat", "path": A})
-    assert b.state.swept_at == clock[0]                      # a failed sweep is committed all the same
+    assert b.state.swept_at == clock[0] - 3600
+    staged_upload(b, upload="u2", key=901)
+    monkeypatch.setattr(parts, "sweep", lambda *a: (_ for _ in ()).throw(OSError("away")))
+    clock[0] += 3600
+    one(b, "a", 4, {"op": "stat", "path": A})
+    assert b.state.swept_at == clock[0] and b.state.staged   # a failed sweep is committed all the same
 
 
 # ---- ending: CLOSING, HANDING, ENDED --------------------------------------------------------------------------
@@ -713,12 +719,28 @@ def test_write_then_read_through_a_scoped_end(users):
     judged(b.s)
 
 
+def test_a_pending_sweep_wakes_by_itself_and_new_input_waits_a_tick_at_most(users, monkeypatch):
+    """README §8a: while an upload may be staged, ``SERVE`` rests with ``RetryLater(min(next sweep − now, tick))``: the
+    sweep is made at its time with no other traffic, and a call meanwhile is answered within a tick."""
+    import entelia_workspace as ws
+    b = bench()
+    monkeypatch.setattr(ws.time, "time", lambda: 1_000_000 + b.s.time / 1000)
+    staged_upload(b)
+    swept = b.state.swept_at
+    assert b.state.staged and swept > 0 and b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
+    assert taken_within_a_tick(b, "a", (1, {"op": "stat", "path": A}), timed.TICK_MS)      # answered (not_found)
+    assert b.state.swept_at == swept
+    b.s.time = (swept + ws.SWEEP_S - 1_000_000) * 1000      # nothing arrives: woken by its own time
+    b.s.run()
+    assert b.state.swept_at >= swept + ws.SWEEP_S and b.state.staged      # swept; the upload is not old yet
+
+
 def test_the_sweep_is_a_state_of_its_own_entered_once_nothing_is_left_to_serve(users, monkeypatch):
     import entelia_workspace as ws
     clock = [1_000_000]
     monkeypatch.setattr(ws.time, "time", lambda: clock[0])
     b = bench()
-    one(b, "a", 1, {"op": "stat", "path": A})
+    staged_upload(b)
     assert steps(b.s) == ["SERVE", "SWEEP", "SERVE"] and b.state.swept_at == clock[0]
     clock[0] += 10
     one(b, "a", 2, {"op": "stat", "path": A})

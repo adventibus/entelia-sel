@@ -445,6 +445,7 @@ a handler (§4).
 | `ledger_id`, `ledger_seq` | str "", int 0 | the effect ledger bound and its highest reservation | SF (first effect; each reservation) | first effect | `ledger_seq` only grows | — |
 | `calls`, `links`, `next_key` | {}, {}, 0 | the Workspace's own calls | never | — | always empty / 0 | — |
 | `swept_at` [new] | int, 0 | the Worker clock (s) when abandoned uploads were last swept | SF `SWEEP` | first sweep | only grows | — |
+| `staged` [new] | bool, false | an upload may be staged: the sweep is a pending timed duty | SF `SERVE` (a `write_part`'s commit), SF `SWEEP` (C5s: whether any is left) | first `write_part` | — | — |
 | `strays` | int, 0 | messages that name nothing it holds | H R3, R11–R14 | — | only grows | — |
 
 **Not in state:** file contents, parts, versions (parts are staged in the storage [now, `ws/parts.py:13-16`]).
@@ -504,8 +505,8 @@ activation's work; `ctx.enter` takes effect after its commit.
    §II.5: owed answers, released entries, settled resolvers, returned channels); (c) `work` not empty → serve the
    oldest call (in an `idempotent` Workspace a read may pass a change while the ledger cannot be used [now,
    `std/tool.py:175-183`]); (d) the Workspace's own, with nothing left in `work`: `stage = closing` → enter `CLOSING`;
-   `stage = handing` → enter `HANDING`; `stage = open`, the backend stages parts (`place`) and the Worker clock is at
-   least `swept_at + 3600` → enter `SWEEP`; (e) an orphan due for adoption → enter `ADOPT` (`tool.md`). None holds →
+   `stage = handing` → enter `HANDING`; `stage = open`, the backend stages parts (`place`), an upload may be staged
+   (`staged`) and the Worker clock is at least `swept_at + 3600` → enter `SWEEP`; (e) an orphan due for adoption → enter `ADOPT` (`tool.md`). None holds →
    return unchanged (Rest).
 4. **Private state.** Reads all of §3. Changes `answers`, `work`, `record`, `scopes`, `resolvers`, `ledger_*`,
    `closer`, `stage`.
@@ -533,8 +534,11 @@ activation's work; `ctx.enter` takes effect after its commit.
 8. **Next control state.** `RECOVER`, `ADOPT`, `SWEEP`, `CLOSING`, `HANDING`, or `SERVE`. Serving an accepted
    `close` sets `closer` and `stage = closing` in its commit (C2); `SERVE` goes on serving what is left, then (d)
    enters `CLOSING`.
-9. **Rest or release.** Rest when no guard holds (with `RetryLater` until `adopt_next` or `swept_at + 3600`, whichever
-   is due first, when one is pending). `NotHere` (this Worker cannot reach the backend:
+9. **Rest or release.** Rest when no guard holds. With a timed duty pending (an orphan's lookup at `adopt_next`; the
+   sweep at `swept_at + 3600` while `staged`), what is done is committed and the activation ends with
+   `RetryLater(min(earliest due − now, tick_ms))` (README §8a), so a call arriving meanwhile waits at most a tick and
+   the duty is done with no other traffic; with none pending (nothing staged, no orphan), a plain rest: no Workspace
+   wakes every tick for a sweep with nothing to sweep. `NotHere` (this Worker cannot reach the backend:
    `targets.resolve` fails) before an intent: nothing committed for that call, another Worker serves it. A ledger
    that cannot be used: no intent, the call stays in `work`, `RetryLater`.
 10. **Recovery if the Worker is lost.** Before C0/C2: the messages are unread again and handled anew. `idempotent`,
@@ -549,10 +553,11 @@ activation's work; `ctx.enter` takes effect after its commit.
 ### 5.1a `SWEEP` [new as a state; now a background thread, §9 row 16]
 
 1. **Meaning.** Remove uploads abandoned for 24 h. 2. **Precondition.** `stage = open`; the backend has `place`;
-`swept_at + 3600 ≤ now`. 3. **Guards.** K; then act. 4. **State.** `swept_at`. 5. **Channels.** K's; no call, no reply.
+`staged` (set in the commit of a `write_part`); `swept_at + 3600 ≤ now`. 3. **Guards.** K; then act. 4. **State.** `swept_at`. 5. **Channels.** K's; no call, no reply.
 6. **Backend.** `tree` of the staging place, then `remove` of each upload with no part newer than 24 h
-(`parts.sweep`). 7. **Commits.** **C5s**: `swept_at = now` with `ctx.enter(SERVE)`; a `tree` or `remove` that fails
-(`NotSent`, `Unknown`) stops the sweep there and `swept_at` is committed all the same; the next sweep is due an hour
+(`parts.sweep`). 7. **Commits.** **C5s**: `swept_at = now`, `staged` = whether any upload is left staged, with `ctx.enter(SERVE)`; a
+`tree` or `remove` that fails (`NotSent`, `Unknown`) stops the sweep there and `swept_at` is committed all the same
+(`staged` unchanged); the next sweep is due an hour
 later. 8. **Next.** `SERVE`. 9. **Rest.** Never. 10. **Recovery.** Lost before C5s: `SERVE` enters `SWEEP` again and it
 sweeps again; removing an upload already removed finds nothing. A part written by another Worker into an upload the
 sweep is removing (possible only after 24 h without a part) leaves a gap: `write_end` is refused `missing_part`, and
@@ -617,8 +622,9 @@ C3–C4); only the rows marked "none" are local.
 7. **Commit positions.** **C9**: `ctx.enter(ENDED)` alone, at (a); or the `ctx.enter` of (0) or (b).
 8. **Next control state.** `SERVE`, `ADOPT`, `ENDED`, or `HANDING`.
 9. **Rest or release.** Rest while entries remain unhanded and nothing is owed: it holds no Worker and waits for the
-   management holder, a caller's settlement or the operator's decision (adopted by `ADOPT`; its `RetryLater` wake
-   only looks at the ledger again and is never a time limit: a wait proves nothing about an effect). If `manage`'s
+   management holder, a caller's settlement or the operator's decision (adopted by `ADOPT`; with an orphan it rests with
+   `RetryLater(min(adopt_next − now, tick_ms))`, README §8a, whose wake only looks at the ledger again and is never a
+   time limit: a wait proves nothing about an effect). If `manage`'s
    channel has closed, H2a can no longer arrive; the Workspace still waits, as Part I §8 says.
 10. **Recovery.** Before a C2 (in `SERVE`): the call is read again and served (a resolver duplicated again; the earlier
     duplicate was never committed). Before C9: (a) is checked again. After C9: `ENDED`.

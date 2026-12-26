@@ -233,9 +233,14 @@ class Model(ToolService[ModelState]):
             return ENDING
         return None
 
-    def wake_in(self, ctx: TransitionContext[ModelState]) -> int | None:
+    def clock_ms(self) -> int:
+        return now_ms()
+
+    def dues(self, ctx: TransitionContext[ModelState]) -> list[int]:
+        """With the shared ones, each ``Retry.next`` (README §8a): ``SERVE`` rests until the earliest, or a tick. After
+        ``Stop`` the waiting calls are ``ENDING``'s, which waits for none."""
         s = ctx.state
-        return min(r.next for r in s.retrying) - now_ms() if s.retrying and not s.stopping else None
+        return super().dues(ctx) + ([r.next for r in s.retrying] if not s.stopping else [])
 
     @state(RETRY)
     def retrying_(self, ctx: TransitionContext[ModelState]) -> None:

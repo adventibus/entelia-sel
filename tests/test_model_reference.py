@@ -9,12 +9,12 @@ import pytest
 from entelia.testing.system import crash_everywhere
 from entelia_model import Model, ModelState, Retry, targets
 from entelia_model.protocol import result
-from entelia_std import effects, runtime
+from entelia_std import effects, runtime, timed
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from inprocess import Bench, judged, steps
+from inprocess import Bench, judged, steps, taken_within_a_tick
 
 SENT: list = []                 # what reached a fake backend, in order: (text, call_id); it outlives any Worker
 PLAN: dict = {}                 # text → the outcomes of its next attempts, in order; then ``ok``
@@ -273,6 +273,23 @@ def test_wait_s_shortens_the_bound_for_its_request_and_is_part_of_its_identity()
     assert one(b, "a", 1, infer("down", wait_s=2)) == P.refused("unavailable")
     assert b.s.time < 10_000
     assert one(b, "a", 1, infer("down", wait_s=3)) == P.refused("conflict")
+
+
+def test_a_retry_wakes_by_itself_and_new_input_waits_a_tick_at_most():
+    """README §8a: ``SERVE`` rests with ``RetryLater(min(next − now, tick))``: each attempt is made at its ``next`` with no
+    other traffic, and a call that arrives while a later attempt waits is answered within a tick."""
+    b = bench(retry_s=600)
+    PLAN["down"] = ["lost"] * 100
+    b.send("a", (1, infer("down")))
+    b.s.run()                               # attempts within a tick are made by their wakes; then it rests a tick at most
+    [r] = b.state.retrying
+    assert r.next > b.s.time and b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
+    assert P.outcome(taken_within_a_tick(b, "b", (2, infer("hi")), timed.TICK_MS)) == "ok"
+    [r2] = b.state.retrying
+    sent = len(SENT)
+    b.s.time = r2.next                      # nothing arrives: woken by its own time
+    b.s.run()
+    assert len(SENT) > sent and b.state.retrying[0].since == r.since
 
 
 def test_the_bound_counts_from_the_committed_since_on_every_worker():

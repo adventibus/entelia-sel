@@ -16,11 +16,11 @@ from entelia_sandbox import Policy, Sandbox, SandboxState
 from entelia_sandbox.attachment import NotAttachable
 from entelia_sandbox.backend import Gone, UnknownRun, Unsupported
 from entelia_sandbox.runtimes import BwrapRuntime
-from entelia_std import runtime
+from entelia_std import runtime, timed
 from entelia_std import protocol as P
 from entelia_std.tool import Unknown
 from fixtures.issuer import Grant, Issuer, IssuerState
-from inprocess import Bench, judged, steps
+from inprocess import Bench, judged, steps, taken_within_a_tick
 
 OUT = {"text": "", "cut": False, "bytes": 0}
 CHANGES = {"written": [], "deleted": [], "not_deleted": [], "conflicts": [], "pulled": [], "complete": True}
@@ -581,6 +581,24 @@ def test_a_running_background_run_holds_the_disposal_until_it_ends_or_its_time_p
     host.runs[rid] = "running"
     s.commands[rid].started_ms -= 200_000             # past its time
     assert Sandbox().still_running(s) == 0
+
+
+def test_a_failed_disposal_is_tried_again_at_its_time_alone_and_new_input_waits_a_tick_at_most(host, monkeypatch):
+    """README §8a: a backend ``dispose`` that failed is tried again from ``retry_at``, woken by that time with no other
+    traffic; a call that arrives meanwhile is answered within a tick."""
+    b = sandbox(mode="standalone")
+    monkeypatch.setattr(entelia_sandbox, "now_ms", lambda: 1_000_000 + b.s.time)
+    e = narrow(b)
+    b.ask(e, (1, run()))
+    host.fails["dispose"] = OSError("the backend is away")
+    b.give_back("a")
+    assert host.disposed == [] and b.state.runtime.status == "disposing"
+    assert b.state.retry_at - b.s.rested_at["it"] > timed.TICK_MS >= b.s.executors["it"].not_before - b.s.rested_at["it"]
+    assert "ok" in taken_within_a_tick(b, e, (2, {"op": "describe"}), timed.TICK_MS)
+    del host.fails["dispose"]
+    b.s.time = b.state.retry_at - 1_000_000                 # nothing arrives: woken by its own time
+    b.s.run()
+    assert host.disposed == [b.state.runtime.id] and b.state.runtime.status == "disposed" and b.state.retry_at == 0
 
 
 # ---- settlement (§5.3) and superseding (§6) -----------------------------------------------------------------------

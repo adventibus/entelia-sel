@@ -31,7 +31,11 @@ Control states (``step``; tool.md §II.5), one responsibility each: ``SERVE`` se
 per-call steps in Formal SEL4's order; ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` takes the
 operator's ledger resolutions for calls nobody can settle through the protocol any more, at most once per
 ``adopt_wait_ms``. The shared bookkeeping ``upkeep`` (K) runs at the top of every state function and starts no
-request. An executor built on it adds the states of its own other responsibilities (``after_serving``)."""
+request. An executor built on it adds the states of its own other responsibilities (``after_serving``).
+
+A state that rests with a timed duty pending (``dues``: here the orphans' lookup at ``adopt_next``; an executor adds
+its own) rests with ``RetryLater(min(time until the earliest due, tick_ms))`` (``rest_timed``; README §8a), so the
+duty is done with no other traffic and new input waits at most one tick; with none pending it rests without a hint."""
 
 from __future__ import annotations
 
@@ -43,7 +47,7 @@ from entelia.errors import ActivationOver, Transient
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, RetryLater, StandardExecutor, State, TransitionContext, state
 
-from . import bounds, effects, runtime
+from . import bounds, effects, runtime, timed
 from . import protocol as P
 from .jcs import sha256
 from .keyed import Job
@@ -106,13 +110,15 @@ class Resolver(State):                      # what the holder of the other end m
 
 
 class ToolState(RecordState):
-    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq", "step", "adopt_next", "adopt_wait_ms")
+    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq", "step", "adopt_next", "adopt_wait_ms",
+                     "tick_ms")
     resolvers: dict[Endpoint, Resolver] = {}    # by our end
     ledger_id: str = ""                     # the effect ledger it is bound to, from its first effect on (X2)
     ledger_seq: int = 0                     # the highest reservation committed: a ledger that ends below it is a stale copy
     step: str = SERVE                       # the control state: SERVE, RECOVER, ADOPT, or the executor's own
     adopt_next: int = 0                     # the earliest time (ms, Worker clock) ``ADOPT`` reads the ledger again
     adopt_wait_ms: int = ADOPT_WAIT_MS      # fixed at creation
+    tick_ms: int = timed.TICK_MS            # the longest rest with a timed duty pending (README §8a); fixed at creation
 
 
 T = TypeVar("T", bound=ToolState)
@@ -159,8 +165,8 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             cls.OPS, cls.LOCAL = cls.OPS | EFFECT_OPS, cls.LOCAL | EFFECT_OPS
 
     def check(self, before: Any, after: Any) -> bool:
-        return super().check(before, after) and (before is None or before.adopt_wait_ms == after.adopt_wait_ms) \
-            and after.adopt_wait_ms > 0
+        return super().check(before, after) and after.adopt_wait_ms > 0 and after.tick_ms > 0 \
+            and (before is None or (before.adopt_wait_ms, before.tick_ms) == (after.adopt_wait_ms, after.tick_ms))
 
     def invoke(self, s: Any, job: Job) -> dict:
         """The external operation ``F_T``; its answer."""
@@ -255,12 +261,10 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         """Serve each call read, oldest first, once (§II.5.1).
         Waits for: calls (H8), answers owed. Sends: each call's reply; a resolver end with its ``ok``.
         Next: ``RECOVER`` when a lost activation left an intent; the executor's own state (``after_serving``);
-        ``ADOPT`` when an orphan's resolution is due to be looked up; else stays (``RetryLater`` only for the
-        executor's own time, ``wake_in``)."""
+        ``ADOPT`` when an orphan's resolution is due to be looked up; else stays (``rest_timed``)."""
         s = ctx.state
         if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
             return ctx.enter(RECOVER)
-        before = s.to_value()
         self.upkeep(ctx)                    # (b)
         while (job := self.next_call(s)) is not None:      # (c) one commit per call
             s.work.remove(job)
@@ -271,13 +275,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return ctx.enter(own)
         if self.orphans(ctx) and s.adopt_next <= now_ms():     # (e)
             return ctx.enter(ADOPT)
-        # Rest. No wake is asked for the next lookup: a release with a hint keeps the executor from being offered
-        # before it, whatever arrives meanwhile (scheduler.md §3), so the Tool would not answer its other callers. The
-        # lookup is made by the first activation after ``adopt_next``. An executor's own time (``wake_in``) is its own.
-        wake = self.wake_in(ctx)
-        if wake is not None and s.to_value() == before:
-            ctx.commit()
-            raise RetryLater(max(1, wake), "the executor's own time")
+        self.rest_timed(ctx)                # (f) rest; with a timed duty pending, woken by its time or a tick
 
     @state(RECOVER)
     def recovering(self, ctx: TransitionContext[T]):
@@ -326,10 +324,24 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         state and starts nothing."""
         return None
 
-    def wake_in(self, ctx: TransitionContext[T]) -> int | None:
-        """``SERVE`` at rest: in how many ms the executor's own time (a retry) is due, or None. While it waits, nothing
-        that arrives is offered to it: only for a wait its callers wait for anyway."""
-        return None
+    def dues(self, ctx: TransitionContext[T]) -> list[int]:
+        """The times (ms, Worker clock) of the timed duties pending (README §8a): the lookup of the orphans'
+        resolutions at ``adopt_next``. An executor adds its own (a retry, a sweep). A pure lookup."""
+        return [ctx.state.adopt_next] if self.orphans(ctx) else []
+
+    def clock_ms(self) -> int:
+        """The clock its ``dues`` are in: the Worker's (an executor with a clock of its own says so)."""
+        return now_ms()
+
+    def rest_timed(self, ctx: TransitionContext[T]) -> None:
+        """The rest of a state function (README §8a, timed duties): with a duty pending, what is done is committed and
+        the activation ends with ``RetryLater(min(time until the earliest due, tick_ms))``: a release with a hint keeps
+        the executor from being offered before it, whatever arrives (scheduler.md §3), so the hint never exceeds a
+        tick; with none, a plain rest (no hint: only a message wakes it)."""
+        wake = timed.wake_ms(self.dues(ctx), self.clock_ms(), ctx.state.tick_ms)
+        if wake is not None:
+            ctx.commit()
+            raise RetryLater(wake, "a timed duty is pending")
 
     # ---- the shared bookkeeping K (tool.md §II.5): in every state, starting no request -------------------
 

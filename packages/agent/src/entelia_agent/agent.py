@@ -16,7 +16,8 @@ entry of each purpose is ``state.OWNER``; ``check`` enforces it at every commit 
 ``harness`` is pure (the Model's input, tool entries, digests, ``inspect``); ``flows`` changes the state for steps shared
 by handlers and state functions. Nothing is kept in a Worker's memory: every decision reads committed state, and
 real-time waits are ``RetryLater`` with their deadlines committed (``clock``, ``PendingCall.due``, ``Child.close``,
-``Binding.dispose``, ``Unsettled.end_next``)."""
+``Binding.dispose``, ``Unsettled.end_next``): a rest with one pending is woken by the earliest or after
+``timing.tick_ms``, whichever is first (README §8a, timed duties), so new input waits at most one tick."""
 
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from typing import Any
 
 from entelia.raw import Endpoint
 from entelia.standard import RetryLater, StandardExecutor, TransitionContext, state
-from entelia_std import bounds, decimals, stream
+from entelia_std import bounds, decimals, stream, timed
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, mentioned
 
@@ -215,21 +216,24 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @staticmethod
     def deadlines(s: AgentState, now: int) -> list[int]:
-        """The committed deadlines still ahead that a rest asks to be woken at: a helper's ``close`` and a ``dispose``
-        repeated, a refused ``resolver`` asked again. A progress, question or helper-work deadline is not among them:
-        the Engine holds a ``RetryLater`` hint even against new input (scheduler.md §4, ``not_before``), so resting with
-        it would delay the very answer waited for. Such a deadline is acted on by the first activation after it (any
-        answer, request or wake-up), never before."""
-        times = [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
+        """The committed deadlines still ahead, the Agent's timed duties (README §8a): a progress, question or
+        helper-work deadline (``PendingCall.due``), a helper's ``close`` and a ``dispose`` repeated, a refused
+        ``resolver`` asked again. One already past is acted on by the state its selector enters, never by a rest."""
+        times = [p.due for p in s.pending.values() if p.due is not None and not p.abandoned]
+        times += [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
         times += [b.dispose["next"] for b in s.held.values() if b.dispose is not None and b.status == "DISPOSING"]
         times += [u.end_next for u in s.unsettled if u.end_refused and u.end_next is not None]
         return [t for t in times if t > now]
 
     def rest(self, ctx: TransitionContext[AgentState], now: int) -> None:
-        """Nothing to do on this view (SDK §4.3); with ``RetryLater`` when a committed deadline is ahead."""
-        ahead = self.deadlines(ctx.state, now)
-        if ahead:
-            raise RetryLater(max(1, min(ahead) - now), "a committed deadline is ahead")
+        """Nothing to do on this view (SDK §4.3). With a deadline ahead: what is done is committed, and the activation
+        ends with ``RetryLater(min(earliest − now, tick_ms))``. A release with a hint keeps the Agent from being offered
+        before it, whatever arrives (scheduler.md §3), so the hint never exceeds a tick: the deadline is met with no
+        other traffic, and an answer or a request waits at most one tick. With none, a plain rest."""
+        wake = timed.wake_ms(self.deadlines(ctx.state, now), now, H.timing(ctx.state)["tick_ms"])
+        if wake is not None:
+            ctx.commit()
+            raise RetryLater(wake, "a committed deadline is ahead")
 
     def select(self, ctx: TransitionContext[AgentState], now: int, nxt: Phase | None) -> None:
         if nxt is None:

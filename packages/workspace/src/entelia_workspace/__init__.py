@@ -11,7 +11,7 @@ else) carries nothing: every call through it is ``refused(no_scope)``.
 that no two writers share a path; ``nonrepeatable`` otherwise, and always where conditional changes are offered.
 
 **Control states** (``step``; Part II §5), one responsibility each: the shared ``SERVE``, ``RECOVER``, ``ADOPT``;
-``SWEEP`` (abandoned uploads removed, hourly); ``CLOSING`` (the accepted ``close`` answered, handing the unsettled
+``SWEEP`` (abandoned uploads removed, hourly while one may be staged); ``CLOSING`` (the accepted ``close`` answered, handing the unsettled
 entries over); ``HANDING`` (when that answer said ``more``: the rest kept until handed over or settled); ``ENDED``
 (every end given back, then the executor ends). ``stage`` (``open → closing → handing``) says how far ending has gone,
 so that serving, one state, runs in every stage. Handlers digest into state only; each state function acts."""
@@ -88,6 +88,7 @@ class WorkspaceState(ToolState):
     closer: Job | None = None           # the accepted ``close``, answered when the work before it is done
     scopes: list[Scope] = []
     swept_at: int = 0                   # the Worker clock (s) when abandoned uploads were last swept
+    staged: bool = False                # an upload may be staged: set by a ``write_part``, cleared by a sweep that left none
 
 
 def limited(limits: Limits) -> int:
@@ -346,6 +347,8 @@ class Workspace(ToolService[WorkspaceState]):
         """An accepted ``close`` sets ``closer`` and ``stage = closing`` in its commit (C2), its entry an intent answered
         at C6; ``SERVE`` goes on serving what is left. Every other call, as the shared Tool's."""
         s = ctx.state
+        if job.req["op"] == "write_part":
+            s.staged = True                 # the sweep is a timed duty from now on (README §8a), in the call's commit
         if job.req["op"] == "close" and self.entry(s, job) is None:
             s.closer, s.stage = job, "closing"
             s.record.append(Kept(job, made=list(runtime.current_commit())))
@@ -357,9 +360,14 @@ class Workspace(ToolService[WorkspaceState]):
         return [k for k in super().lost_intents(s) if s.closer is None or k.job != s.closer]
 
     def sweeps(self, s: WorkspaceState) -> bool:
-        """Whether its backend stages parts, so that abandoned uploads can be left (§5.1a)."""
+        """Whether abandoned uploads may be left to sweep (§5.1a): its backend stages parts and one may be staged."""
         facts = targets.facts(s.driver)
-        return s.stage == "open" and facts is not None and hasattr(facts, "place")
+        return s.stage == "open" and s.staged and facts is not None and hasattr(facts, "place")
+
+    def dues(self, ctx: TransitionContext[WorkspaceState]) -> list[int]:
+        """With the shared ones, the next sweep while one is pending (README §8a)."""
+        s = ctx.state
+        return super().dues(ctx) + ([(s.swept_at + SWEEP_S) * 1000] if self.sweeps(s) else [])
 
     def after_serving(self, ctx: TransitionContext[WorkspaceState]) -> str | None:
         """``SERVE`` (d): ``CLOSING`` or ``HANDING`` by ``stage``; ``SWEEP`` when one is due."""
@@ -372,15 +380,17 @@ class Workspace(ToolService[WorkspaceState]):
 
     @state(SWEEP)
     def sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """§5.1a: remove the uploads with no new part for ``upload_ttl_s``. Waits for: ``swept_at + 3600``. Sends: no call,
-        no reply; storage ``tree`` and ``remove``. Next: ``SERVE``. A failure stops the sweep, and ``swept_at`` is
-        committed all the same; a Worker that cannot reach the storage leaves it to another."""
+        """§5.1a: remove the uploads with no new part for ``upload_ttl_s``. Waits for: ``swept_at + 3600``, while an upload
+        may be staged. Sends: no call, no reply; storage ``tree`` and ``remove``. Next: ``SERVE``. A failure stops the
+        sweep, and ``swept_at`` is committed all the same; a sweep that leaves nothing staged clears ``staged``; a
+        Worker that cannot reach the storage leaves it to another."""
         s = ctx.state
         self.upkeep(ctx)
         store = targets.resolve(s.driver, s.resource, runtime.config())     # NotHere: another Worker sweeps
         try:
             if n := parts.sweep(store, s.resource, s.limits.upload_ttl_s):
                 log.info("%d abandoned uploads removed from %s", n, s.resource)
+            s.staged = bool(parts.staged(store, s.resource))
         except Exception as e:  # noqa: BLE001 — NotSent, Unknown or another failure: the next sweep, an hour later
             log.warning("uploads of %s not swept: %s", s.resource, type(e).__name__)
         s.swept_at = int(time.time())
@@ -413,8 +423,9 @@ class Workspace(ToolService[WorkspaceState]):
         self.upkeep(ctx)
         if not self.rest(s):                                            # (a) C9
             return ctx.enter(ENDED)
-        if self.orphans(ctx) and s.adopt_next <= now_ms():             # (b) at the first activation after ``adopt_next``
+        if self.orphans(ctx) and s.adopt_next <= now_ms():             # (b) at ``adopt_next``
             return ctx.enter(ADOPT)
+        self.rest_timed(ctx)                                            # (c) rest; woken for ``adopt_next`` or a tick
 
     @state(ENDED)
     def ended(self, ctx: TransitionContext[WorkspaceState]) -> None:

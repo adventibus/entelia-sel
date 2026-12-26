@@ -20,6 +20,7 @@ from entelia.wire import Endpoint, Init, Payload, View
 from entelia_agent import Agent, AgentState, Phase, harness
 from entelia_agent import agent as agent_module
 from entelia_agent.handlers import Ended
+from entelia_agent.state import TIMING
 from entelia_model.protocol import result
 from entelia_std import protocol as P
 from translated import translate, typed
@@ -702,7 +703,9 @@ def test_a_helper_that_never_answers_close_is_given_up_after_three_waits(monkeyp
     sim.call(2, {"op": "close"})
     sim.settle()
     closes = lambda: sum(1 for n, r in sim.sent if n == "child" and r["op"] == "close")  # noqa: E731
-    assert closes() == 1 and sim.rests[-1].after_ms == 10_000
+    [child] = sim.s.helpers.values()
+    assert closes() == 1 and child.close["next"] == clock[0] + 10_000      # committed; the rest wakes a tick at most
+    assert sim.rests[-1].after_ms == TIMING["tick_ms"]
     for wait in (10_000, 30_000):
         clock[0] += wait
         sim.settle()
@@ -776,10 +779,12 @@ def test_a_refused_resolver_is_asked_again_on_the_policy_and_the_entry_holds_the
     sim.settle()
     out = said(sim, 1)                      # named, without a resolver: the entry stays the Agent's own (C8, B4)
     assert out["unknown"][0]["call_id"] == "call-1" and "resolvers" not in out
-    assert sim.s.phase is Phase.CLOSING and sim.rests[-1].after_ms == 60_000
+    [u] = sim.s.unsettled
+    assert sim.s.phase is Phase.CLOSING and u.end_next == clock[0] + 60_000 and sim.rests[-1].after_ms == TIMING["tick_ms"]
     clock[0] += 60_000
     sim.settle()
-    assert refusals[0] == 2 and sim.rests[-1].after_ms == 120_000       # doubled
+    [u] = sim.s.unsettled
+    assert refusals[0] == 2 and u.end_next == clock[0] + 120_000       # doubled
     clock[0] += 120_000
     sim.settle()
     assert refusals[0] == 3 and sim.s.phase is Phase.CLOSING            # held now, for the heir to take
