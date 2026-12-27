@@ -555,3 +555,48 @@ def test_a_prompt_that_comes_after_the_session_stopped_is_withdrawn_and_given_ba
     n.put(iota, P.Prompt("late?"))
     n.settle()
     assert n.own[iota] == "UI" and n.s is None          # given back, and it ended
+
+
+# ---- the races of §7 ---------------------------------------------------------------------------------------------
+
+
+def test_inputs_taken_before_join_wait_in_the_record_like_any_other():
+    """§7 creation race: the gateway may send inputs from the commit that made ``U``; ``U`` takes them before it has
+    joined ``R``, ``member`` goes once, and the task is carried out."""
+    n = Net(UserSession(), None)
+    r = n.end(1, "R")
+    n.s = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc-0", r=r)
+    assert n.s.step is Step.JOIN
+    n.inputs = [req("reserve", lane=LANE, at=0)]
+    c = n.step()
+    assert len(c.inputs) == 1 and LANE in n.s.lanes and len(n.at_peer(r, P.Member)) == 1
+    n.inputs = [numbered("task", 0, text="go")]
+    n.settle()
+    assert n.at_peer(r, P.Member) == [] and n.kid("std.agent") and n.s.requests["0"].status is Stage.DISPATCHED
+
+
+def test_a_start_accepted_with_end_is_made_and_then_closed_with_the_others():
+    """§7 ending race: a ``task`` accepted in the commit of ``end`` is carried out: its target is made, then sent
+    ``close`` like every open conversation."""
+    n = session()
+    n.inputs = [numbered("task", 0, text="go"), numbered("end", 1024, CTRL)]
+    n.settle()
+    c, a = target(n)
+    assert n.s.phase is Phase.ENDING and {m.req["op"] for m in n.at_peer(a)} == {"task", "close"}
+
+
+def test_a_call_returned_unread_is_answered_closed_and_a_returned_close_confirms():
+    """§7 ending race: the target gives its end back with a relayed call unread: the request is answered own
+    ``closed``; a ``close`` returned so confirms the conversation."""
+    n = session()
+    n.inputs = [numbered("open", 0)]
+    n.settle()
+    c, a = target(n)
+    n.inputs = [numbered("message", 1, conversation=c, text="hi"), numbered("close", 1025, CTRL, conversation=c)]
+    n.settle()
+    assert n.s.conversations[c].status == "closing"
+    n.back(a)                                           # gone, both calls unread
+    n.settle()
+    assert done(n, 1) == P.refused("closed") and n.s.requests["1"].own
+    conv = n.s.conversations[c]
+    assert conv.status == "closed" and conv.end is None and conv.close_out is None

@@ -224,3 +224,175 @@ def test_check_refuses_a_call_started_outside_its_state():
     assert not p.check(s, asked)
     assert p.check(replace(s, step=Step.ASK_ENDS), replace(asked, step=Step.ASK_ENDS))
     assert not p.check(replace(s, step=Step.SPAWN), asked)
+
+
+# ---- session.md Part III changes 2, 3 and 5 ------------------------------------------------------------------------
+
+
+def lost(n: Net) -> None:
+    """An activation whose Worker is lost before its commit: run on the same view, nothing of it applied."""
+    from translated import translate
+    translate(n.p, n.view(), x=n.x + 1, n=0, inputs=list(enumerate(n.inputs)))
+
+
+def test_upkeep_makes_no_commit_and_starts_nothing(monkeypatch):
+    """README §8a: K sends only owed answers and releases and closes returned channels; it commits nothing of its own,
+    spawns, duplicates and transfers nothing, applies no revocation and touches no prompt or lane, whatever the intake."""
+    from entelia.standard import TransitionContext
+    t = traced(session())
+    t.inputs = [numbered("delegate", 0, to="bob", scope=["task"])]
+    t.settle()
+    seen: list[str] = []
+    calls: list[int] = []
+    real = UserSession.upkeep
+
+    def watched(self, ctx):
+        before = (list(ctx.state.fresh), [(d.to, list(d.scope)) for d in ctx.state.delegations],
+                  [p.status for p in ctx.state.prompts], {n: (ln.over, ln.low) for n, ln in ctx.state.lanes.items()})
+        kept = {name: getattr(TransitionContext, name) for name in ("commit", "spawn", "duplicate", "transfer", "enter")}
+        for name in kept:
+            setattr(TransitionContext, name, lambda *a, _n=name, **k: seen.append(_n))
+        try:
+            real(self, ctx)
+            calls.append(1)
+        finally:
+            for name, f in kept.items():
+                setattr(TransitionContext, name, f)
+        assert before == (list(ctx.state.fresh), [(d.to, list(d.scope)) for d in ctx.state.delegations],
+                          [p.status for p in ctx.state.prompts], {n: (ln.over, ln.low) for n, ln in ctx.state.lanes.items()})
+
+    monkeypatch.setattr(UserSession, "upkeep", watched)
+    t.put(t.s.r, P.Call(1, {"op": "whatever"}))         # an answer owed: K sends it
+    t.inputs = [numbered("frobnicate", k) for k in range(1, 200)] + [numbered("revoke", 200, to="bob")]
+    t.trace = []
+    t.settle()
+    assert len(calls) >= len(t.trace) and seen == [] and [m.out for m in t.at_peer(t.s.r, P.Reply)] == [P.refused("unknown_op")]
+    assert t.s.delegations == [] and t.s.fresh == []
+    selector_only_bookkeeping(t)
+
+
+def test_a_revocation_applies_from_the_next_request_after_intake():
+    """``INTAKE`` applies the revocation the intake recorded and clears ``fresh``, in its own commit; until then no input is
+    taken (none is judged against a mark of an earlier commit). The Worker lost before ``INTAKE``'s commit: applied from
+    the same marks; lost after it: the next activation judges with the revocation."""
+    n = session()
+    n.inputs = [numbered("delegate", 0, to="bob", scope=["task", "reserve"])]
+    n.settle()
+    n.inputs = [req("reserve", "bob", lane="b" * 32, at=2048)]
+    n.settle()
+    n.inputs = [numbered("revoke", 1, to="bob", scope=["task"]), numbered("task", 2048, "b" * 32, "bob", text="x")]
+    c = n.step()                                        # the intake: SELECT enters INTAKE
+    assert len(c.inputs) == 2 and n.s.step is Step.INTAKE and n.s.fresh
+    assert "2048" in n.s.requests and [(d.to, d.scope) for d in n.s.delegations] == [("bob", ["reserve", "task"])]
+    n.inputs = [numbered("task", 2049, "b" * 32, "bob", text="y")]
+    lost(n)                                             # lost before INTAKE's commit: nothing applied
+    assert n.s.step is Step.INTAKE and [(d.to, d.scope) for d in n.s.delegations] == [("bob", ["reserve", "task"])]
+    c = n.step()                                        # INTAKE's commit takes no input
+    assert c.inputs == () and n.s.fresh == [] and [(d.to, d.scope) for d in n.s.delegations] == [("bob", ["reserve"])]
+    assert n.s.step is Step.SELECT                      # lost after it: a new Worker goes on from here
+    refused = n.s.refused
+    n.settle()
+    assert "2049" not in n.s.requests and n.s.refused == refused + 1
+
+
+def test_a_prompt_whose_asker_left_is_withdrawn_by_its_own_state():
+    """R4: the asker gives ι back with a response dispatched on it; ``WITHDRAW`` alone settles the prompt ``withdrawn``,
+    and the response observes it."""
+    t = traced(session())
+    iota = t.end(7, "UI")
+    t.put(iota, P.Prompt("go on?", responders=["alice"]))
+    t.settle()
+    [p] = t.s.prompts
+    t.inputs = [numbered("respond", 1024, CTRL, prompt=user_.prompt_id(p.iota), answer="yes")]
+    t.settle()
+    assert t.s.prompts[0].sent == 1024 and t.s.requests["1024"].status.value == "dispatched"
+    t.back(iota)                                        # the asker is gone: ι is wholly U's
+    t.trace = []
+    t.settle()
+    first = next((b, c) for b, c, _ in t.trace if c.states[-1].prompts and c.states[-1].prompts[0].status == "withdrawn")
+    assert first[0] is Step.WITHDRAW
+    from entelia_session.state import observation
+    assert observation(t.s, t.s.requests["1024"]) == {"status": "withdrawn"}
+    selector_only_bookkeeping(t)
+
+
+def test_a_finished_lane_is_dropped_after_its_acknowledging_commit():
+    """R5: the release that finishes a lane is committed with the lane (its ``by`` and ``low`` the acknowledgement);
+    ``DROP_LANES`` marks it ``over`` in a later commit and removes it in the one after; lost between, the ``over`` lane
+    is removed at the next entry."""
+    t = traced(session())
+    t.inputs = [numbered("frobnicate", 0)]
+    t.settle()
+    t.inputs = [req("release", lane=LANE, below=1024)]
+    t.trace = []
+    t.settle()
+    lanes = [(b, c.states[-1].lanes.get(LANE)) for b, c, _ in t.trace]
+    released = next(i for i, (_, ln) in enumerate(lanes) if ln is not None and ln.low == ln.to)
+    assert lanes[released][0] is Step.SELECT and not lanes[released][1].over and lanes[released][1].by == "alice"
+    assert lanes[released + 1][0] is Step.DROP_LANES and lanes[released + 1][1].over
+    assert lanes[released + 2][0] is Step.DROP_LANES and lanes[released + 2][1] is None
+    assert LANE not in t.s.lanes and CTRL in t.s.lanes
+    selector_only_bookkeeping(t)
+
+
+def test_check_and_record_of_an_effect_are_sent_by_their_own_states():
+    """An effect whose target ended: ``SETTLE`` sends ``check_effect`` only; the answer is the decision, committed by
+    its handler; ``RECORD`` sends ``record_resolution`` in a later activation. The Worker lost before and after each
+    commit: each call goes out once."""
+    n = session()
+    tool = n.end(5, "TOOL")
+    n.s = replace(n.s, effects=[user_.Unresolved("x1", None, "sandbox", None, end=tool)])
+    t = traced(n)
+    t.inputs = [numbered("resolve", 1024, CTRL, call_id="x1", disposition="happened")]
+    t.step()                                            # the intake
+    while t.s.step is not Step.SETTLE:
+        t.step()
+    lost(t)                                             # lost before SETTLE's commit
+    assert t.at_peer(tool) == []
+    t.trace = []
+    c = t.step()
+    assert t.trace[0][0] is Step.SETTLE and sent(c) == ["call:check_effect"] and t.s.step is Step.SELECT
+    t.settle()                                          # lost after it: nothing is sent again
+    [check] = t.at_peer(tool)
+    assert check.req["op"] == "check_effect" and check.req["call_id"] == "x1"
+    t.put(tool, P.Reply(check.key, check.req, P.ok({"allowed": True, "basis": "ledger", "at": 1})))
+    t.trace = []
+    while t.s.step is not Step.RECORD:
+        c = t.step()
+        assert "call:record_resolution" not in sent(c)
+    reading = [c for _, c, _ in t.trace if any(isinstance(st, Read) for st in c.steps)]
+    assert reading and t.s.effects[0].decision is not None and P.outcome(t.s.requests["1024"].out) == "ok"
+    lost(t)                                             # lost before RECORD's commit
+    assert t.at_peer(tool) == []
+    t.trace = []
+    c = t.step()
+    assert t.trace[0][0] is Step.RECORD and sent(c) == ["call:record_resolution"]
+    t.settle()                                          # lost after it: told once
+    [record] = t.at_peer(tool)
+    assert record.req == {"op": "record_resolution", "call_id": "x1", "resolution": t.s.effects[0].decision}
+    t.put(tool, P.Reply(record.key, record.req, P.ok({})))
+    t.settle()
+    assert t.s.effects == []
+    p = UserSession()
+    s = replace(t.s, step=Step.SETTLE)
+    asked = replace(s, calls={99: Pending(tool, {"op": "record_resolution"}, user_.For.RECORD, "x1")}, next_key=100)
+    assert not p.check(s, asked) and p.check(replace(s, step=Step.RECORD), asked)
+
+
+def test_an_interaction_refused_by_its_descriptor_is_bad_target_and_nothing_is_spawned():
+    """session.md change 2: the Interaction's probe initialization (its ``parent``) is checked as the target's is; its
+    descriptor refusing it, the derived ends go back, nothing is spawned, and the start is answered ``bad_target``."""
+    n = Net(UserSession(), None)
+    r, files = n.end(1, "R"), n.end(2, "WS")
+    n.s = SessionState(principal="alice", session="cccccccc", alias="session.cccccccc-0", r=r, scoped={"files": files},
+                       target={"type": "std.agent", "interaction": "std.registry"})     # takes no ``parent``
+    n.inputs = [req("reserve", lane=LANE, at=0)]
+    n.settle()
+    n.inputs = [numbered("task", 0, text="go")]
+    n.settle()
+    [derive] = n.at_peer(files)
+    e = n.end(10, "WS")
+    n.put(files, P.Reply(derive.key, derive.req, P.ok({"ep": P.ref(e)})))
+    n.settle()
+    assert n.s.requests["0"].out == P.refused("bad_target") and n.s.requests["0"].own
+    assert n.kids == [] and n.s.conversations == {} and n.own[e] == "WS"
