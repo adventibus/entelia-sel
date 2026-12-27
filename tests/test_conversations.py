@@ -16,7 +16,11 @@ from entelia_std import timing
 from deployment import secret_leaks, until
 
 ALICE, BOB = "tok-alice", "tok-bob"
-WAIT_GONE_S = 30 + timing.SLICE_MS // 1000  # a channel closed by its peer, a Wait's after its next slice
+# A channel closed by its peer, a Wait's after its next slice. No ending waits for a Wait: the Agent gives every Wait's
+# end back in its exit and ends at once (timing.md B7; ``agents(d) == 0`` keeps its own bound). The Wait, which sleeps in
+# its activation and reacts to nothing meanwhile (timing.md A4), notices the given-back end only at its next slice and
+# then ends, closing the channel: these bounds observe that, so they allow one slice (60 s) more.
+WAIT_GONE_S = 30 + timing.SLICE_MS // 1000
 PLAN = "/users/alice/notes/plan.md"
 
 
