@@ -719,10 +719,10 @@ target needs only §4.4.
    `check_effect` only; `STARTS_CALLS` maps `RECORD` to `For.RECORD`; `next_step` adds `RECORD` after `SETTLE`. Test:
    `tests/test_session_steps.py::test_check_and_record_of_an_effect_are_sent_by_their_own_states` (with a crash before
    and after each commit).
-4. **The session gateway carries no service's internals.** At `d0172a4`, `gateway.oauth_callback` completes an OAuth
-   authorization for Auth (vault, tokens) and tells the user to answer `done` in free text. New: the route leaves the
-   session gateway; the callback is Auth's own (`auth.md`), and the user's confirmation is an Interaction choice. Test:
-   `tests/test_user_api.py::test_the_session_gateway_has_no_oauth_route`.
+4. **Withdrawn at implementation (28 December).** Moving the OAuth callback out of the session gateway needs a
+   replacement HTTP endpoint, and an executor runs no listener of its own; `auth.md` names none. The gateway keeps
+   `gateway.oauth_callback`, an HTTP adapter that forwards `resolveAuthorization` to Auth through the protocol. Open
+   for a later version: a separate OAuth callback adapter.
 
 5. **`upkeep` does only README §8a's five things.** At `d0172a4`, `upkeep` also applies revocations and clears
    `fresh` (with a commit when large), withdraws prompts whose asker is gone (settling responses), and drops finished
