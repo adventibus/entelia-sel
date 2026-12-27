@@ -455,6 +455,8 @@ def test_the_end_check_settles_by_the_store_and_hands_the_rest_to_the_operator(c
     c1 = unsure_issue(b, alice, 1, monkeypatch)
     cred = one(b, alice, 2, acquire("notion"))["ok"]["cred"]
     c2 = unsure_refresh(b, alice, 3, cred, monkeypatch)
+    # auth.md §2: the operator end lists the unsettled calls at any time, not only at the end (committed, queryable state)
+    assert [c["call_id"] for c in one(b, "o", 9, {"op": "unsettled"})["ok"]["calls"]] == [c1, c2]
     stop(b)
     assert not gone(b) and b.state.stopping
     made = next(x["executors"]["it"] for x in b.s.history if "it" in x["executors"]
