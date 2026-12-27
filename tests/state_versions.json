@@ -30,7 +30,7 @@
   "6": "2be4437065ca3e09c9a43ee1dabd6aff9478277a1a93e9a681baebd8cad8eca9"
  },
  "std.sandbox": {
-  "7": "457cbb6a038b875b818d0c18eb88dfd6707ca35cfffd5c39b47104c26470a6f3"
+  "8": "54b52c2d0a5ad7e88c7bdc46feb36fb8b612768fcac3dbcaa617bbe5e8ce5109"
  },
  "std.session": {
   "9": "9bde11b45d44d8bd45f6ced43c6d7d71b5817c14643bc529853ca2e2ce9d49ae"
@@ -45,6 +45,6 @@
   "1": "19e3c30a51d0346f90679057a41bca9417cc57f653139a7218926521a3f44ecd"
  },
  "std.workspace": {
-  "7": "8b63be28b17c3aca48332647a73d7d3dbfbd38f90c93a89027cedd527e95e12d"
+  "8": "3f1cc80ced3ad6f2678f83990f7cf7d9ce53593367d7685ebb6b60ca0a32d290"
  }
 }

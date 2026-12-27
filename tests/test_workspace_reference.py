@@ -14,16 +14,17 @@ from pathlib import Path
 
 import pytest
 from entelia.testing.system import Crash, crash_everywhere
-from entelia_std import bounds, effects, effects_admin, runtime
+from entelia_std import bounds, effects, effects_admin, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_workspace import EffectClass, Limits, Scope, Workspace, WorkspaceState, attachment, parts, targets
+from entelia_workspace import ISSUE, SWEEP, UPLOAD, EffectClass, Limits, Scope, Workspace, WorkspaceState, attachment, parts, targets
+from entelia_std.tool import SERVE
 from entelia_workspace.backend import Conflict, Done
 from entelia_workspace.storage import LocalStorage
 
-from inprocess import Bench, judged, steps, taken_within_a_tick
+from inprocess import Bench, judged, steps
 
 A = "/u/a"
 N = itertools.count()
@@ -341,7 +342,8 @@ def test_move_and_mkdir(users):
     assert "version" in ok(one(b, "a", 4, {"op": "move", "from": f"{A}/m1", "to": f"{A}/d/m3", "expected_version": v}))
     assert users.read("users", A, f"{A}/d/m3") == "m" and users.stat("users", A, f"{A}/m1") is None
     assert one(b, "a", 5, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m4"}) == P.refused("not_found")
-    assert ok(one(b, "a", 6, {"op": "move", "from": f"{A}/d/m3", "to": f"{A}/m2", "replace": True}))
+    taken = users.stat("users", A, f"{A}/m2")["version"]
+    assert ok(one(b, "a", 6, {"op": "move", "from": f"{A}/d/m3", "to": f"{A}/m2", "to_version": taken}))
     assert why(one(b, "a", 7, {"op": "move", "from": f"{A}/m2", "to": "/u/b/x"})) == "out_of_scope"
     assert ok(one(b, "a", 8, {"op": "mkdir", "path": f"{A}/e/f"})) == {"created": True}
     assert ok(one(b, "a", 9, {"op": "mkdir", "path": f"{A}/e/f"})) == {"created": False}
@@ -545,9 +547,8 @@ def test_uploads_are_listed_and_cancelled_through_the_management_end_only(users)
 
 
 def test_abandoned_uploads_are_swept_by_a_guarded_step_with_swept_at_committed(users, monkeypatch, tmp_path):
-    import entelia_workspace as ws
     clock = [1_000_000]
-    monkeypatch.setattr(ws.time, "time", lambda: clock[0])
+    monkeypatch.setattr(timing, "clock", lambda: clock[0] * 1000)
     b = bench(limits=Limits(upload_ttl_s=100))
     one(b, "a", 0, {"op": "stat", "path": A})
     assert b.state.swept_at == 0 and not b.state.staged      # nothing staged: no sweep is pending (README §8a)
@@ -592,6 +593,17 @@ def test_close_hands_the_unsettled_entries_over_and_ends(users, monkeypatch):
     assert {m.key: m.out for m in b.me.read(P.Reply, b.out["a"])}[4] in (P.refused("ending"), P.ok({"text": "fine", "version": ANY}))
     assert "it" not in b.s.executors
     assert users.read("users", A, f"{A}/ok") == "fine"                      # files are untouched
+
+
+def test_ended_skips_an_end_closed_with_its_other_end_just_before(users):
+    """``ENDED`` (b): a channel whose other end came back is closed at its ``+`` end, which closes both; the ``-`` end met
+    after it in the same pass is no longer owned and is skipped, never transferred (``endpoint_not_owned``)."""
+    b = Bench(Workspace, lambda own: WorkspaceState(resource="users", scopes=[Scope(own.a, A, "rw")], manage=own.m,
+                                                    step="ENDED", stage="closing"), callers="abm")
+    for who in "abm":                                 # every caller gives its end back before the Workspace runs
+        b.me.give(b.out[who], via=b.out[who])
+    b.s.run()
+    assert "it" not in b.s.executors and not any(b.out[w] in b.me.endpoints for w in "abm")
 
 
 class _Any:
@@ -719,29 +731,339 @@ def test_write_then_read_through_a_scoped_end(users):
     judged(b.s)
 
 
-def test_a_pending_sweep_wakes_by_itself_and_new_input_waits_a_tick_at_most(users, monkeypatch):
-    """README §8a: while an upload may be staged, ``SERVE`` rests with ``RetryLater(min(next sweep − now, tick))``: the
-    sweep is made at its time with no other traffic, and a call meanwhile is answered within a tick."""
-    import entelia_workspace as ws
-    b = bench()
-    monkeypatch.setattr(ws.time, "time", lambda: 1_000_000 + b.s.time / 1000)
+# ---- workspace.md Part II §9: the changes of v0.1 ------------------------------------------------------------------
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The Workers' clock (``timing.clock``): the system's time, from 10^10 ms (an hour's sweep is due at once); ``now``
+    overrides it."""
+    at = {"b": None, "now": None}
+
+    def clock() -> int:
+        if at["now"] is not None:
+            return at["now"]
+        return 10_000_000_000 + (at["b"].s.time if at["b"] is not None else 0)
+    monkeypatch.setattr(timing, "clock", clock)
+    return at
+
+
+def age_uploads(tmp_path, by_s: int = 100_000) -> None:
+    old = time.time() - by_s
+    for f in (tmp_path / "users" / ".entelia" / "uploads").rglob("*"):
+        os.utime(f, (old, old))
+
+
+def test_describe_repeats_the_sweep_setting(users):
+    """change 1: ``describe.timed`` repeats the committed setting beside ``adopt_ms``; it is fixed at creation."""
+    assert ok(one(bench(), "a", 1, {"op": "describe"}))["timed"] == {"adopt_ms": 60_000, "sweep_ms": 3_600_000}
+    assert ok(one(bench(sweep_ms=None), "a", 1, {"op": "describe"}))["timed"] == {"adopt_ms": 60_000, "sweep_ms": None}
+    w, s = Workspace(), WorkspaceState(resource="users")
+    assert w.check(None, s) and not w.check(None, WorkspaceState(resource="users", sweep_ms=0))
+    assert not w.check(s, WorkspaceState(resource="users", sweep_ms=5)) and "sweep_ms" in Workspace.INIT
+
+
+def test_a_null_sweep_never_sweeps(users, clock, tmp_path):
+    """change 1: ``sweep_ms: null`` is off: staged parts stay until ``write_cancel`` or ``cancel_upload``; no Wait."""
+    b = clock["b"] = bench(sweep_ms=None, limits=Limits(upload_ttl_s=1))
     staged_upload(b)
-    swept = b.state.swept_at
-    assert b.state.staged and swept > 0 and b.s.executors["it"].not_before - b.s.rested_at["it"] <= ws.TICK_MS
-    assert taken_within_a_tick(b, "a", (1, {"op": "stat", "path": A}), ws.TICK_MS)      # answered (not_found)
-    assert b.state.swept_at == swept
-    b.s.time = (swept + ws.SWEEP_S - 1_000_000) * 1000      # nothing arrives: woken by its own time
+    age_uploads(tmp_path)
+    b.s.time += 10 * 3_600_000
+    one(b, "a", 1, {"op": "stat", "path": A})
+    assert SWEEP not in steps(b.s) and b.state.swept_at == 0 and b.state.waits == [] and b.s.named("std.wait") == []
+    assert len(ok(one(b, "m", 1, {"op": "uploads"}))["uploads"]) == 1
+
+
+def test_a_staged_upload_is_swept_on_a_waits_woke_with_no_other_traffic(users, clock, tmp_path):
+    """change 2 (Pattern B): the first part's commit makes the sweep a duty; ``SWEEP`` sweeps when due and keeps a Wait
+    (``sweep:<n>``) for ``swept_at · 1000 + sweep_ms``; that Wait's ``woke`` alone wakes the Workspace, which sweeps
+    the abandoned upload, has no due left and so keeps no Wait. It never rests with a hint."""
+    b = clock["b"] = bench(limits=Limits(upload_ttl_s=100))
+    staged_upload(b)
+    [w] = b.state.waits
+    assert w.id == "sweep:1" and w.until_ms == b.state.swept_at * 1000 + 3_600_000 and len(b.s.named("std.wait")) == 1
+    assert len(ok(one(b, "m", 1, {"op": "uploads"}))["uploads"]) == 1      # swept at its first due: not old then
+    age_uploads(tmp_path)
+    b.s.time = w.until_ms - 10_000_000_000      # nothing arrives: the Wait's time comes
     b.s.run()
-    assert b.state.swept_at >= swept + ws.SWEEP_S and b.state.staged      # swept; the upload is not old yet
+    assert b.state.swept_at * 1000 >= w.until_ms and not b.state.staged
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and len(b.s.sent(P.Woke)) == 1
+    assert ok(one(b, "m", 2, {"op": "uploads"})) == {"uploads": []} and "it" not in b.s.rested_at
+    judged(b.s)
 
 
-def test_the_sweep_is_a_state_of_its_own_entered_once_nothing_is_left_to_serve(users, monkeypatch):
+def test_an_early_or_stale_woke_sweeps_nothing(users, clock, tmp_path, monkeypatch):
+    """change 2: a wake is never proof. A ``woke`` over an end that is no Wait's, or with an id no longer tracked, is a
+    stray; a Wait's ``woke`` read on a Worker whose clock is behind sweeps nothing, and the due gets a new Wait."""
     import entelia_workspace as ws
-    clock = [1_000_000]
-    monkeypatch.setattr(ws.time, "time", lambda: clock[0])
-    b = bench()
+    b = clock["b"] = bench(limits=Limits(upload_ttl_s=100))
     staged_upload(b)
-    assert steps(b.s) == ["SERVE", "SWEEP", "SERVE"] and b.state.swept_at == clock[0]
-    clock[0] += 10
-    one(b, "a", 2, {"op": "stat", "path": A})
-    assert steps(b.s) == ["SERVE", "SWEEP", "SERVE"]        # not due again within the hour
+    [w] = b.state.waits
+    swept = b.state.swept_at
+    age_uploads(tmp_path)
+    b.send("b", P.Woke(id=w.id))
+    b.send("b", P.Woke(id="sweep:99"))
+    b.s.run()
+    assert b.state.strays == 2 and b.state.waits == [w] and b.state.swept_at == swept
+
+    class Behind:                           # this Worker's clock, ten seconds behind the Wait's
+        def __getattr__(self, name):
+            return getattr(timing, name)
+
+        @staticmethod
+        def clock() -> int:
+            return timing.clock() - 10_000
+    monkeypatch.setattr(ws, "timing", Behind())
+    [first] = b.s.named("std.wait")
+    real = b.s.sleeping
+    b.s.sleeping = lambda n: n in b.s.named("std.wait") and n != first or real(n)     # only the first Wait wakes now
+    b.s.time = w.until_ms - 10_000_000_000
+    b.s.run()
+    assert b.state.swept_at == swept and b.state.staged and len(ok(one(b, "m", 1, {"op": "uploads"}))["uploads"]) == 1
+    [w2] = b.state.waits
+    assert w2.id == "sweep:2" and w2.until_ms == w.until_ms     # the same due, a new Wait: none was tracked any more
+    monkeypatch.setattr(ws, "timing", timing)                   # the clocks agree again: that Wait's woke sweeps
+    b.s.sleeping = real
+    b.s.run()
+    assert not b.state.staged and ok(one(b, "m", 2, {"op": "uploads"})) == {"uploads": []} and b.state.waits == []
+    judged(b.s)
+
+
+def test_close_drops_the_sweep_and_gives_back_its_wait(users, clock):
+    """change 2: at ``close`` the sweep has no due; ``ENDED`` gives back every tracked Wait, which ends with no
+    ``woke``; the staged parts are left as they are."""
+    b = clock["b"] = bench()
+    staged_upload(b)
+    assert len(b.state.waits) == 1
+    b.send("m", (1, {"op": "close"}))
+    b.s.run()
+    assert "it" not in b.s.executors and b.s.named("std.wait") == [] and b.s.sent(P.Woke) == []
+    assert parts.staged(users, "users")
+
+
+def test_sweep_killed_before_its_commit_sweeps_again_harmlessly(users, effect_ledger, clock, tmp_path):
+    """change 2: ``SWEEP`` killed before C5s: the next activation sweeps again (removing again finds nothing) and plans
+    its Wait again; never two live Waits for the one due."""
+    def build():
+        for f in sorted((tmp_path / "users" / ".entelia").rglob("*"), reverse=True) if (tmp_path / "users" / ".entelia").exists() else ():
+            f.unlink() if f.is_file() else f.rmdir()
+        path = Path(f"{effect_ledger['effect_ledger']}.{next(N)}")
+        effects_admin.create(path, effect_ledger["system_namespace"])
+        runtime.configure({**runtime.config(), "effect_ledger": str(path)})
+        b = clock["b"] = bench(limits=Limits(upload_ttl_s=100))
+        staged_upload(b)
+        age_uploads(tmp_path)
+        b.s.b = b
+        b.s.time = b.state.waits[0].until_ms - 10_000_000_000
+        return b.s
+
+    def drive(s):
+        s.run()
+
+    def holds(s):
+        b = s.b
+        assert not b.state.staged and parts.staged(users, "users") == {}
+        assert b.state.waits == [] and s.named("std.wait") == []
+        judged(s)
+    assert crash_everywhere(build, drive, holds) >= 2
+
+
+def test_upload_calls_are_served_by_upload_alone(users, clock):
+    """change 3: the upload calls and the management ``uploads``/``cancel_upload`` are served in ``UPLOAD``; ``SERVE``
+    serves none of them; the staged mark is set in the part's commit there."""
+    b = clock["b"] = bench()
+    seen = []
+    real = Workspace.serve_call
+
+    def watched(self, ctx, job):
+        seen.append((ctx.state.step, job.req["op"]))
+        return real(self, ctx, job)
+    Workspace.serve_call = watched
+    try:
+        staged_upload(b)
+        one(b, "a", 1, {"op": "stat", "path": A})
+        one(b, "m", 1, {"op": "uploads"})
+        b.ask("a", (2, {"op": "write_status", "path": f"{A}/big.bin", "upload": "u1", "size": 20, "sha256": "0" * 64}),
+              (3, {"op": "write", "path": f"{A}/w", "text": "w"}))
+    finally:
+        Workspace.serve_call = real
+    assert {op: step for step, op in seen} == {"write_part": UPLOAD, "stat": SERVE, "uploads": UPLOAD, "write_status": UPLOAD,
+                                               "write": SERVE}
+    assert steps(b.s)[:3] == [SERVE, UPLOAD, SERVE]
+    judged(b.s)
+
+
+def test_a_worker_lost_after_every_commit_of_uploading(users, effect_ledger, tmp_path):
+    """change 3: a part is immutable and a repeated ``write_end`` finds its ``ended`` answer; ``nonrepeatable``: an
+    intent found by a later activation is ``uncertain``, never invoked again; the file is whole or absent."""
+    data = b"0123456789" * 2
+    up = {"path": f"{A}/big.bin", "upload": "u1", "size": 20, "sha256": hashlib.sha256(data).hexdigest()}
+
+    def build():
+        for f in sorted((tmp_path / "users").rglob("*"), reverse=True):
+            if f.name != ".entelia-resource":
+                f.unlink() if f.is_file() else f.rmdir()
+        path = Path(f"{effect_ledger['effect_ledger']}.{next(N)}")
+        effects_admin.create(path, effect_ledger["system_namespace"])
+        runtime.configure({**runtime.config(), "effect_ledger": str(path)})
+        b = bench()
+        b.s.b, b.s.got = b, {}
+        b.send("a", (1, {"op": "write_part", **up, "offset": 0, "data": base64.b64encode(data[:10]).decode()}),
+               (2, {"op": "write_part", **up, "offset": 10, "data": base64.b64encode(data[10:]).decode()}),
+               (3, {"op": "write_end", **up}), (4, {"op": "stat", "path": A}))
+        return b.s
+
+    def drive(s):
+        s.run()
+        s.got |= {m.key: m.out for m in s.b.me.read(P.Reply)}
+
+    def holds(s):
+        assert {1, 2, 3, 4} <= set(s.got), s.got
+        assert all(P.outcome(o) in ("ok", "uncertain", "refused") for o in s.got.values())
+        now = users.read_bytes("users", A, f"{A}/big.bin")
+        assert now in (None, data)
+        if P.outcome(s.got[3]) == "ok":
+            assert now == data
+        judged(s)
+    assert crash_everywhere(build, drive, holds) >= 6
+
+
+def test_attach_is_issued_by_issue_alone_and_is_local(users, effect_ledger, clock):
+    """change 4: ``attach`` is served in ``ISSUE`` with no storage call and no ledger row; ``SERVE`` never issues."""
+    b = clock["b"] = bench()
+    seen = []
+    real = Workspace.serve_call
+
+    def watched(self, ctx, job):
+        seen.append((ctx.state.step, job.req["op"]))
+        return real(self, ctx, job)
+    Workspace.serve_call = watched
+    try:
+        got = b.ask("a", (1, {"op": "attach", "mode": "rw", "connection": "copy", "kinds": ["filesystem/v1"]}))
+        assert list(Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"]).rows()) == []   # no ledger row
+        got |= b.ask("a", (2, {"op": "stat", "path": A}))
+    finally:
+        Workspace.serve_call = real
+    assert ok(got[1])["attachment"]["scope"] == {"prefix": A, "mode": "rw"} and why(got[2]) == "not_found"
+    assert dict((op, step) for step, op in seen) == {"attach": ISSUE, "stat": SERVE}
+    assert ISSUE in steps(b.s)
+    judged(b.s)
+
+
+def test_a_worker_without_the_minting_key_commits_nothing(users, monkeypatch):
+    """change 4: a Worker whose configuration names a minting key it lacks leaves the ``attach`` to another Worker:
+    nothing is recorded or answered; a Worker with the key then issues it."""
+    monkeypatch.delenv("WS_MINT", raising=False)
+    runtime.configure({**runtime.config(), "attach_credentials": {"users": {"key_env": "WS_MINT", "lifetime_s": 60}}})
+    try:
+        b = bench()
+        b.send("a", (1, {"op": "attach", "mode": "r", "connection": "copy", "kinds": ["filesystem/v1"]}))
+        before = len(b.commits)
+        with pytest.raises(runtime.NotHere):
+            b.s.run()
+        assert b.state.record == [] and b.me.read(P.Reply) == []
+        assert all(not c for c in b.commits[before:]) or b.state.step in (SERVE, ISSUE)
+        monkeypatch.setenv("WS_MINT", "k3y")
+        b.s.run()
+        [out] = [m.out for m in b.me.read(P.Reply)]
+        assert ok(out)["attachment"]["credential"] is not None and "k3y" not in str(b.s.journal)
+    finally:
+        runtime.configure({k: v for k, v in runtime.config().items() if k != "attach_credentials"})
+
+
+def test_handing_rests_without_a_hint_and_adopts_on_a_waits_woke(users, effect_ledger, clock, monkeypatch):
+    """change 5: in ``HANDING`` with orphans left unhanded, the Workspace rests with no hint; ``ADOPT`` keeps a Wait for
+    ``adopt_next``, whose ``woke`` alone brings the adoption of the operator's resolutions; then it ends."""
+    b = clock["b"] = Bench(Workspace, two_ends, callers="abm")
+    calls = [uncertain_write(b, k, monkeypatch) for k in range(64)] + [uncertain_write(b, 0, monkeypatch, who="b", path="/u/b/0")]
+    assert ok(one(b, "m", 1, {"op": "close"}))["more"] is True and b.state.step == "HANDING"
+    b.give_back("b")                        # its one entry is now an orphan: nobody can settle it through the protocol
+    [w] = b.state.waits
+    assert w.id == "adopt:1" and b.state.step == "HANDING" and "it" not in b.s.rested_at
+    ledger = Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
+    ledger.resolve(calls[64], {"resolution_id": "op-1", "call_id": calls[64], "disposition": "happened", "by": "operator",
+                               "at": 1, "basis": "statement", "retry": "none"})
+    b.s.time = w.until_ms - 10_000_000_000  # nothing arrives: the Wait's time comes
+    b.s.run()
+    assert len(b.s.sent(P.Woke)) == 1 and "it" not in b.s.executors and "it" not in b.s.rested_at
+
+
+def test_move_onto_an_existing_target_without_to_version_is_exists(users):
+    """change 6: without ``to_version`` the target must be absent; ``replace`` is no field any more."""
+    b = bench(conditional=True)
+    ok(one(b, "a", 1, {"op": "write", "path": f"{A}/m1", "text": "m"}))
+    users.write("users", A, f"{A}/m2", "taken")
+    assert one(b, "a", 2, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m2"}) == P.refused("exists")
+    assert one(b, "a", 3, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m2", "replace": True}) == \
+        {"refused": {"why": "bad_request", "field": "replace"}}
+    assert users.read("users", A, f"{A}/m2") == "taken" and users.read("users", A, f"{A}/m1") == "m"
+
+
+def test_move_onto_a_changed_target_is_a_version_conflict_never_an_overwrite(users):
+    """change 6: with ``to_version`` the target must be at that version; another version (or none) is
+    ``version_conflict`` with the target's current version, and nothing moves."""
+    b = bench(conditional=True)
+    ok(one(b, "a", 1, {"op": "write", "path": f"{A}/m1", "text": "m"}))
+    seen = ok(one(b, "a", 2, {"op": "write", "path": f"{A}/m2", "text": "old"}))["version"]
+    users.write("users", A, f"{A}/m2", "changed by another writer")
+    now = users.stat("users", A, f"{A}/m2")["version"]
+    assert one(b, "a", 3, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m2", "to_version": seen}) == \
+        {"refused": {"why": "version_conflict", "version": now}}
+    assert one(b, "a", 4, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m3", "to_version": seen}) == \
+        {"refused": {"why": "version_conflict", "version": None}}
+    assert users.read("users", A, f"{A}/m2") == "changed by another writer" and users.read("users", A, f"{A}/m1") == "m"
+    assert "version" in ok(one(b, "a", 5, {"op": "move", "from": f"{A}/m1", "to": f"{A}/m2", "to_version": now}))
+    assert users.read("users", A, f"{A}/m2") == "m" and users.stat("users", A, f"{A}/m1") is None
+    judged(b.s)
+
+
+def test_workspace_states_are_its_own():
+    """change 8: every ``step`` is a state function of ``Workspace`` itself; none is inherited from the library."""
+    import entelia_workspace as ws
+    mine = {k[1]: f for k, f in Workspace._table.items() if k[0] == "state"}
+    assert sorted(mine) == sorted([SERVE, ws.RECOVER, ws.ADOPT, UPLOAD, ISSUE, SWEEP, ws.CLOSING, ws.HANDING, ws.ENDED])
+    for f in mine.values():
+        assert f in vars(Workspace), f      # defined by the Workspace, not inherited
+    assert Workspace.control_field == "step" and not hasattr(ws, "TICK_MS") and not hasattr(ws, "SWEEP_S")
+
+
+def test_a_worker_lost_after_every_commit_of_each_state(users, effect_ledger, clock, tmp_path, monkeypatch):
+    """change 8: a scenario through ``SERVE``, ``UPLOAD``, ``ISSUE``, ``SWEEP``, ``ADOPT``, ``CLOSING`` and ``ENDED``, a
+    Worker lost after each commit: every call answered once, never invoked twice, and the Workspace ends."""
+    from entelia_workspace.backend import Unknown
+
+    def build():
+        for f in sorted((tmp_path / "users").rglob("*"), reverse=True):
+            if f.name != ".entelia-resource":
+                f.unlink() if f.is_file() else f.rmdir()
+        path = Path(f"{effect_ledger['effect_ledger']}.{next(N)}")
+        effects_admin.create(path, effect_ledger["system_namespace"])
+        runtime.configure({**runtime.config(), "effect_ledger": str(path)})
+        b = clock["b"] = bench()
+        b.s.b, b.s.got = b, {}
+        data = b"0123456789"
+        b.send("a", (1, {"op": "write", "path": f"{A}/x", "text": "boom"}),
+               (2, {"op": "write_part", "path": f"{A}/big", "upload": "u", "size": 20,
+                    "sha256": hashlib.sha256(data * 2).hexdigest(), "offset": 0, "data": base64.b64encode(data).decode()}),
+               (3, {"op": "attach", "mode": "r", "connection": "copy", "kinds": ["filesystem/v1"]}),
+               (4, {"op": "stat", "path": A}))
+        b.send("m", (1, {"op": "close"}))
+        return b.s
+
+    def drive(s):
+        with monkeypatch.context() as m:
+            real = LocalStorage.write
+            m.setattr(runtime, "FAILURES", 1)
+            m.setattr(LocalStorage, "write", lambda self, *a: (real(self, *a), (_ for _ in ()).throw(Unknown("lost")))[1]
+                      if a[2] == f"{A}/x" else real(self, *a))
+            s.run()
+        s.got |= {(m.key, "m" if m.req["op"] == "close" else "a"): m.out for m in s.b.me.read(P.Reply)}
+
+    def holds(s):
+        assert {(1, "a"), (2, "a"), (3, "a"), (4, "a"), (1, "m")} <= set(s.got), s.got
+        assert "uncertain" in s.got[(1, "a")] and "ok" in s.got[(1, "m")]
+        assert P.outcome(s.got[(3, "a")]) in ("ok", "uncertain")
+        assert "it" not in s.executors or s.state("it").step == "ENDED"
+        assert s.named("std.wait") == [] or all(s.context(n).closed() for n in s.named("std.wait"))
+        judged(s)
+    assert crash_everywhere(build, drive, holds) >= 8

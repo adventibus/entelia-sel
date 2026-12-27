@@ -357,10 +357,12 @@ class LocalStorage:
             os.fsync(d)
             return Done(None)
 
-    def move_if(self, resource: str, prefix: str, src: str, dst: str, expected: str | None, replace: bool,
+    def move_if(self, resource: str, prefix: str, src: str, dst: str, expected: str | None, to_version: str | None,
                 tag: str) -> Done | Conflict | Exists:
         """One ``rename`` under the writers' lock of both directories (taken in path order, so that two moves never
-        wait for each other). ``expected``: the version ``src`` must have (None: any)."""
+        wait for each other). ``expected``: the version ``src`` must have (None: any). ``to_version``: the version
+        ``dst`` must have; None: ``dst`` must be absent (``Exists`` otherwise). So a move never replaces a file
+        silently (workspace.md §4.2 ``move``)."""
         (sc, sn), (dc, dn) = self._split(prefix, src), self._split(prefix, dst)
         if sn is None or dn is None:
             raise OutOfScope(src if sn is None else dst)
@@ -378,11 +380,11 @@ class LocalStorage:
                 raise Rejected("not_found")
             if expected is not None and now != expected:
                 return Conflict(now)
-            there = self._kind(dd, dn)
-            if there is not None and (not replace or not st.S_ISREG(there)):
-                if not st.S_ISREG(there):
-                    raise OutOfScope(f"a link, or no file: {dst!r}")
+            there = self._current(dd, dn, dst)        # a link or another kind there: out of scope
+            if to_version is None and there is not None:
                 return Exists()
+            if to_version is not None and there != to_version:
+                return Conflict(there)
             fd = os.open(sn, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=sd)
             try:
                 _tag(fd, tag)

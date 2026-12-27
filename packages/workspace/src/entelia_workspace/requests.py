@@ -21,9 +21,7 @@ EDITS = 64                                      # replacements in one ``edit``
 TEXT = 1024                                     # characters of a pattern or a query
 
 
-def refuse(why: str, **detail: Any) -> dict:
-    """A refusal: the reason's name, and a typed detail where there is one (workspace.md §5, §9 row 9)."""
-    return {"refused": {"why": why, **detail} if detail else why}
+refuse = parts.refuse     # a refusal: the reason's name, and a typed detail where there is one (workspace.md §5)
 
 
 def why(out: dict) -> str | None:
@@ -122,8 +120,10 @@ def fault(op: str, req: dict, limits: Any) -> str | None:
     elif op == "move":
         if "expected_version" in req and not (req["expected_version"] is None or isinstance(req["expected_version"], str)):
             return "expected_version"
-        if "replace" in req and not isinstance(req["replace"], bool):
+        if "replace" in req:                    # gone in v0.1: a move never replaces silently (``to_version``)
             return "replace"
+        if "to_version" in req and not isinstance(req["to_version"], str):
+            return "to_version"
     elif op == "edit":
         if not isinstance(req.get("expected_version"), str):
             return "expected_version"
@@ -185,6 +185,9 @@ SCHEMAS: dict[str, dict] = {
         "edits": {"type": "array", "minItems": 1, "maxItems": EDITS, "items": {
             "type": "object", "required": ["old", "new"], "properties": {"old": {"type": "string"}, "new": {"type": "string"}}}}}},
     "delete": {"type": "object", "required": ["path"], "properties": {"path": PATH, "expected_version": {"type": "string"}}},
+    "move": {"type": "object", "required": ["from", "to"], "properties": {
+        "from": PATH, "to": PATH, "expected_version": {"type": ["string", "null"]},
+        "to_version": {"type": "string", "description": "the version to must have; without it, to must be absent"}}},
 }
 DESCRIPTIONS = {
     "read": "Read a file of the workspace: its text, or with encoding base64 its bytes; a large file in parts (offset, "

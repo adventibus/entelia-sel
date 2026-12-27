@@ -1,10 +1,15 @@
-"""The Sandbox's runtime backends (sandbox.md II §6, version 2).
+"""The Sandbox's runtime backends (sandbox.md II §8, version 3).
 
 A runtime is a directory ``<sandbox_root>/<cid>`` on the Worker's host: ``token`` (this creation's mark, so the
 backend ID ``<cid>.<token>`` changes when the runtime is made again), ``generation``, ``ready`` (written last: a home
 without it is a creation that did not finish, and counts as absent), ``work/`` (the files: the attached scope's copy,
 or a standalone runtime's own), ``manifest.json`` (``copy``: each file as last agreed with the storage) and
-``runs/<run>`` (background runs).
+``runs/<run>`` (background runs). Data kept on release (standalone, ``policy.data: kept``) is moved to
+``<sandbox_root>/kept/<cid>-g<generation>``, where no later ``ensure`` removes it.
+
+Each operation is one step of the Sandbox: ``refresh`` pulls, ``exec`` and ``launch`` run, ``poll`` reads,
+``write_back`` writes back, ``dispose`` removes and reports what it can prove (``release``: Local the home only,
+bwrap each command's processes, a container its absence observed).
 
 Drivers:
 
@@ -36,8 +41,9 @@ from entelia_std.process import process_identity
 from entelia_std.tool import NotSent, Unknown
 
 from . import bounded
+from . import attachment as storage
 from .attachment import NotAttachable, materialize, refresh, unwritten, write_back
-from .backend import Gone, Unsupported, UnknownRun
+from .backend import Gone, NotWritten, Unsupported, UnknownRun
 
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 CALL = "ENTELIA_CALL"  # in the environment of everything an invocation starts: its call_id, to find it again
@@ -58,7 +64,7 @@ def _empty() -> dict:
 
 class LocalRuntime:
     ABILITIES = {"isolation": "none", "connections": ["copy"], "modes": ["standalone", "r", "rw"], "proves_ended": "never",
-                 "background": True, "suspend": False, "reclaim": False, "network": "open", "mount": None,
+                 "background": True, "suspend": False, "release": "home", "network": "open", "mount": None,
                  "enforces": WORKER_LIMITS, "defaults": {**DEFAULTS, "isolation": "none", "network": "open"}}
 
     def __init__(self, cfg: dict[str, Any]) -> None:
@@ -133,33 +139,37 @@ class LocalRuntime:
             raise NotAttachable(f"not a directory of the runtime: {rel!r}", "cwd")
         return rel
 
-    def exec(self, bid: str, argv: list[str], rel: str, env: dict, timeout_s: float, attachment: dict | None,
-             policy: dict, tag: str | None = None) -> dict:
-        """One command, with the storage's changes pulled in before it and its own written back after it (``rw``,
-        ``copy``). ``NotAttachable`` before running; ``Unknown`` if its outcome on the storage is not known."""
+    def refresh(self, bid: str, attachment: dict, policy: dict) -> dict:
+        """The storage's changes pulled into the copy (attachment.md §6): ``{pulled, conflicts, complete}``;
+        ``NotAttachable`` when the storage cannot be used (nothing ran)."""
+        home = self._reach(bid)
+        return refresh(self.cfg, attachment, str(home / "work"), str(home / "manifest.json"), int(policy["copy_bytes"]))
+
+    def exec(self, bid: str, argv: list[str], rel: str, env: dict, timeout_s: float, policy: dict) -> dict:
+        """One command, and nothing else: no pull before it, no write-back after it (the Sandbox's own steps).
+        ``NotAttachable`` before running; ``Unknown`` if its end is not known."""
         home, rel = self._reach(bid), self._rel(rel)
-        manifest = str(home / "manifest.json")
-        pulled = refresh(self.cfg, attachment, str(home / "work"), manifest, int(policy["copy_bytes"])) if attachment else None
         (home / "work" / rel).mkdir(parents=True, exist_ok=True)
         self.prepare(home / "work")
-        out = self.run_in(bid, argv, rel, command_env(env), timeout_s, policy)
-        # finding #3 (H_NR 3): a command can outlive its activation. Its changes then stay in the runtime and are
-        # not written by this Worker, which may already have been replaced: ActivationOver makes the call
-        # uncertain, never repeated.
-        activation.activation_live()
-        return {**out, "changes": self._changes(home, attachment, pulled, tag)}
+        return self.run_in(bid, argv, rel, command_env(env), timeout_s, policy)
 
-    def _changes(self, home: Path, attachment: dict | None, pulled: dict | None, tag: str | None) -> dict | None:
-        if attachment is None or attachment["scope"]["mode"] != "rw":
+    def write_back(self, bid: str, attachment: dict, tag: str | None) -> dict | None:
+        """The copy's changes since the manifest, written back conditionally (``rw``; else None). The storage is
+        reached first: a failure there has written nothing (``NotWritten``); a failure after it may have written
+        some (``Unknown``), and the next write-back finishes it (convergent)."""
+        if attachment["scope"]["mode"] != "rw":
             return None
+        home = self._reach(bid)
+        try:
+            storage.scope(self.cfg, attachment)
+        except Exception as e:  # noqa: BLE001 — not reached, nothing written
+            raise NotWritten(f"write-back: {type(e).__name__}: {e}"[:300]) from None
+        activation.activation_live()  # finding #3: an ended activation writes nothing back
         try:
             synced = write_back(self.cfg, attachment, str(home / "work"), str(home / "manifest.json"), tag)
-        except NotAttachable as e:  # the command ran; its effect on the storage is unknown
-            raise Unknown(f"write-back: {e}") from None
-        pulled = pulled or {"pulled": [], "conflicts": [], "complete": True}
-        return {"written": synced["written"], "deleted": synced["deleted"], "not_deleted": synced["not_deleted"],
-                "conflicts": sorted(set(pulled["conflicts"]) | set(synced["conflicts"])), "pulled": pulled["pulled"],
-                "complete": synced["complete"] and pulled["complete"]}
+        except Exception as e:  # noqa: BLE001 — a write may have landed
+            raise Unknown(f"write-back: {type(e).__name__}: {e}"[:300]) from None
+        return {k: synced[k] for k in ("written", "deleted", "not_deleted", "conflicts", "complete")}
 
     def run_in(self, bid: str, argv: list[str], rel: str, env: dict, timeout_s: float, policy: dict) -> dict:
         activation.activation_live()  # H_NR 3, again right before the process starts (finding #3)
@@ -198,8 +208,7 @@ class LocalRuntime:
         for d in done[:-self.RUNS_KEPT] if len(done) > self.RUNS_KEPT else []:
             shutil.rmtree(d, ignore_errors=True)
 
-    def launch(self, bid: str, run: str, argv: list[str], rel: str, env: dict, timeout_s: float,
-               attachment: dict | None, policy: dict) -> bool:
+    def launch(self, bid: str, run: str, argv: list[str], rel: str, env: dict, timeout_s: float, policy: dict) -> bool:
         home, rel = self._reach(bid), self._rel(rel)
         d = self._run_dir(bid, run)
         d.parent.mkdir(exist_ok=True)
@@ -208,8 +217,6 @@ class LocalRuntime:
             d.mkdir()
         except FileExistsError:
             return False
-        if attachment is not None:
-            refresh(self.cfg, attachment, str(home / "work"), str(home / "manifest.json"), int(policy["copy_bytes"]))
         (home / "work" / rel).mkdir(parents=True, exist_ok=True)
         self.prepare(home / "work")
         command, cwd, penv = self.launch_command(bid, run, argv, rel, command_env(env), timeout_s)
@@ -245,9 +252,9 @@ class LocalRuntime:
         d = self._run_dir(bid, run)
         return d.exists() and self._alive(d)
 
-    def poll(self, bid: str, run: str, attachment: dict | None, policy: dict, tag: str | None = None) -> dict:
-        """``{status: running}``; or the run's end, written back once (``rw``, ``copy``); ``{status: lost}`` when its
-        waiter is gone without an end (the host restarted): its effects are unknown."""
+    def poll(self, bid: str, run: str) -> dict:
+        """A read: ``{status: running}``; the run's end (``exited`` or ``cancelled``, with its output), or the result
+        kept for it; ``{status: lost}`` when its waiter is gone without an end (the host restarted)."""
         d = self._run_dir(bid, run)
         if not d.exists():
             raise UnknownRun(run)
@@ -262,13 +269,15 @@ class LocalRuntime:
             end = json.loads((d / "exit").read_text())
         except (OSError, ValueError):
             end = {"exit": -9, "timed_out": False, "stdout": _empty(), "stderr": _empty()}
-        activation.activation_live()  # as in exec: no write-back once the activation has ended
-        result = {"status": "cancelled" if cancelled else "exited", **end,
-                  "changes": self._changes(self._reach(bid), attachment, None, tag)}
-        tmp = d / "result.part"
-        tmp.write_text(json.dumps(result))
-        os.replace(tmp, d / "result.json")
-        return result
+        return {"status": "cancelled" if cancelled else "exited", **end}
+
+    def keep_result(self, bid: str, run: str, result: dict) -> None:
+        """The synced result, beside the run (it then counts as finished for ``RUNS_KEPT``)."""
+        d = self._run_dir(bid, run)
+        if d.exists():
+            tmp = d / "result.part"
+            tmp.write_text(json.dumps(result))
+            os.replace(tmp, d / "result.json")
 
     def cancel(self, bid: str, run: str) -> bool:
         d = self._run_dir(bid, run)
@@ -294,21 +303,40 @@ class LocalRuntime:
     def suspend(self, bid: str) -> None:
         raise Unsupported("this driver cannot suspend a runtime")
 
-    def dispose(self, cid: str) -> bool:
-        home = self._home(str(cid).partition(".")[0])
-        if not home.exists():
-            return False
-        runs = home / "runs"
-        for d in sorted(runs.iterdir()) if runs.is_dir() else []:  # started runs end with it
-            if self._waiter(d) is not None:
-                (d / "cancelled").write_text("")
-                self.kill_run("", d.name, d)
-        self.stop(home.name)
-        shutil.rmtree(home)
-        return True
+    def dispose(self, cid: str, keep_data: bool = False, call_ids: list[str] | tuple = ()) -> dict:
+        """Kills every known run's group, has the driver remove the runtime (``remove``: a container raises
+        ``Unknown`` unless observed absent, and the home is then untouched), moves the files aside (``keep_data``) and
+        removes the home, then checks it absent. Two facts: ``processes`` (``proven``) and ``home``."""
+        cid = str(cid).partition(".")[0]
+        home, data = self._home(cid), None
+        kept = sorted((self.root / "kept").glob(f"{cid}-g*")) if keep_data else []
+        if home.exists():
+            runs = home / "runs"
+            for d in sorted(runs.iterdir()) if runs.is_dir() else []:  # started runs end with it
+                if self._waiter(d) is not None:
+                    (d / "cancelled").write_text("")
+                    self.kill_run("", d.name, d)
+            self.remove(cid)
+            if keep_data and (home / "work").is_dir():
+                gen = (home / "generation").read_text().strip() if (home / "generation").exists() else "0"
+                to = self.root / "kept" / f"{cid}-g{gen}"
+                to.parent.mkdir(parents=True, exist_ok=True)
+                if not to.exists():
+                    os.replace(home / "work", to)
+                kept = [to]
+            shutil.rmtree(home, ignore_errors=True)
+        if kept:
+            data = str(kept[-1])
+        there = home.exists()
+        return {"processes": self.proven(cid, list(call_ids)),
+                "home": None if there else "kept" if data else "deleted", "data": data}
 
-    def stop(self, cid: str) -> None:
-        """The driver's removal of a runtime's processes."""
+    def remove(self, cid: str) -> None:
+        """The driver's removal of a runtime's processes, before its home goes."""
+
+    def proven(self, cid: str, call_ids: list[str]) -> str:
+        """Whether every process of the runtime is proven ended: here never (an escaped process leaves no trace)."""
+        return "unconfirmed"
 
     def unwritten(self, bid: str, attachment: dict | None) -> bool:
         """A lost command's changes stay in the runtime's copy, and the next write-back takes them along."""
@@ -328,7 +356,7 @@ class BwrapRuntime(LocalRuntime):
     files but those, the runtime's files at ``/work`` and a private ``/tmp``; the process dies with its parent."""
 
     ABILITIES = {**LocalRuntime.ABILITIES, "isolation": "namespaces", "proves_ended": "always", "network": "none",
-                 "mount": "/work", "defaults": {**DEFAULTS, "isolation": "namespaces", "network": "none"}}
+                 "release": "per_command", "mount": "/work", "defaults": {**DEFAULTS, "isolation": "namespaces", "network": "none"}}
 
     def installed(self) -> None:
         if shutil.which("bwrap") is None:
@@ -371,6 +399,10 @@ class BwrapRuntime(LocalRuntime):
                 continue  # it ended meanwhile
         return True
 
+    def proven(self, cid: str, call_ids: list[str]) -> str:
+        """Ended once no ``bwrap`` of any of the runtime's commands is left: each command's pid namespace is gone."""
+        return "ended" if all(self.ended("", c) is True for c in call_ids) else "unconfirmed"
+
 
 class ContainerRuntime(LocalRuntime):
     """A container through a Docker-compatible CLI, with no network, a read-only root, every capability dropped, no
@@ -378,16 +410,18 @@ class ContainerRuntime(LocalRuntime):
     a private ``/tmp``. A runtime is a named container ``entelia-sbx-<cid>-<token>`` kept running, and commands run in
     it with ``exec`` under a time limit enforced inside it; ``suspend`` stops it, and the next command starts it.
 
-    Configuration: ``sandbox_image`` (default ``alpine:3``), ``sandbox_container_cli`` (default ``docker``)."""
+    Configuration: ``sandbox_image`` (default ``alpine:3``), ``sandbox_container_cli`` (default ``docker``),
+    ``sandbox_cli_timeout_s`` (default 60)."""
 
     ABILITIES = {**LocalRuntime.ABILITIES, "isolation": "container", "proves_ended": "when_stopped", "suspend": True,
-                 "network": "none", "mount": "/work", "enforces": [*WORKER_LIMITS, "memory_mb", "processes", "cpu"],
+                 "release": "confirmed", "network": "none", "mount": "/work", "enforces": [*WORKER_LIMITS, "memory_mb", "processes", "cpu"],
                  "defaults": {**DEFAULTS, "isolation": "container", "network": "none", "memory_mb": 512, "processes": 128}}
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         super().__init__(cfg)
         self.image = str(cfg.get("sandbox_image", "alpine:3"))
         self.cli = str(cfg.get("sandbox_container_cli", "docker"))
+        self.cli_timeout_s = float(cfg.get("sandbox_cli_timeout_s", 60))  # a CLI that does not answer by then proves nothing
 
     def installed(self) -> None:
         if shutil.which(self.cli) is None:
@@ -419,7 +453,7 @@ class ContainerRuntime(LocalRuntime):
 
     def _cli(self, *args: str) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=60, check=False)
+            return subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=self.cli_timeout_s, check=False)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise NotAttachable(f"container runtime: {e}", "runtime") from None
 
@@ -490,8 +524,23 @@ class ContainerRuntime(LocalRuntime):
         if r.returncode != 0 or self._stopped(home.name) is not True:
             raise Unknown(f"container runtime: {r.stderr.strip()[:300]}")
 
-    def stop(self, cid: str) -> None:
-        self._cli("rm", "-f", self.name(cid))
+    def remove(self, cid: str) -> None:
+        """``rm -f``, then ``container inspect``: returns only once the CLI says "no such container". A daemon that
+        cannot be reached, a CLI that does not answer in time, or any other answer proves nothing: ``Unknown``."""
+        name = self.name(cid)
+        for args in (("rm", "-f", name), ("container", "inspect", name)):
+            try:
+                got = subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=self.cli_timeout_s,
+                                     check=False)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                raise Unknown(f"container runtime: {args[0]}: {e}"[:300]) from None
+        said = f"{got.stderr} {got.stdout}".lower()
+        if got.returncode != 0 and "no such container" in said:
+            return
+        raise Unknown(f"container {name} not observed absent: {said.strip()[:300]}")
+
+    def proven(self, cid: str, call_ids: list[str]) -> str:
+        return "ended"  # only reached after ``remove`` observed the container absent
 
 
 def _end_group(p: Any) -> None:

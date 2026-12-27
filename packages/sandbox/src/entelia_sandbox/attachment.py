@@ -14,7 +14,7 @@ the storage.
 
 - **Before a command** (``refresh``): files the storage changed since the manifest are pulled in, where the copy is
   unchanged; changed on both sides is a conflict (the copy is kept).
-- **After a command** (``write_back``, ``rw`` only): each file the command changed is replaced **conditionally** by
+- **After a command** (``write_back``, ``rw`` only; the Sandbox's own ``SYNC`` step, never part of running it): each file the command changed is replaced **conditionally** by
   the kind's method (items 5 and 6): only if the storage still holds what the manifest says, or already exactly the
   command's content. A writer in between makes it a conflict, never a lost update. A store that cannot delete
   conditionally leaves the file and reports it ``not_deleted``.
@@ -224,7 +224,11 @@ class S3Scope:
         self.client = boto3.client("s3", endpoint_url=t["endpoint"], region_name=t.get("region", "us-east-1"),
                                    aws_access_key_id=os.environ.get(t["access_key_env"]),
                                    aws_secret_access_key=os.environ.get(t["secret_key_env"]),
-                                   config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 2},
+                                   config=Config(s3={"addressing_style": "path"},
+                                                 # one attempt per request (attachment.md change 3): a conditional PUT
+                                                 # the client sent again after the first landed would answer 412, and
+                                                 # the holder's own write would be reported a conflict
+                                                 retries={"total_max_attempts": 1, "mode": "standard"},
                                                  connect_timeout=5, read_timeout=30))
 
     def identity(self) -> bytes | None:

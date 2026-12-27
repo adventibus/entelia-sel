@@ -218,6 +218,8 @@ TOOL = {**KEYED, "work": [], "record": [], "low": {}, "resolvers": {}, "ledger_i
 # And at the formats before tool.md's library (2026-12-28: std.model 5, std.mcp 6, std.auth 6, std.workspace 6, std.sandbox 6,
 # acme.echo 4): the shared control field ``step`` and the adoption's wait, left out at their defaults too.
 TOOL6 = {**TOOL, "step": "SERVE", "adopt_next": 0, "adopt_wait_ms": 60_000, "tick_ms": 5_000}
+# And at the formats of the library's first own states (2026-12-28: std.workspace 7, std.sandbox 7): the adoption's Waits.
+TOOL7 = {**TOOL, "step": "SERVE", "adopt_ms": 60_000, "adopt_next": 0, "waits": [], "wait_seq": 0, "last_spawn_ms": 0, "max_waits": 2}
 
 
 def older(form: Callable[[dict], dict], left_out: dict) -> Callable[[dict], dict]:
@@ -250,11 +252,15 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): older(auth_grants, TOOL6),
     ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants,
     ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): older(workspace5, TOOL),
-    ("std.workspace", 6): older(workspace6, TOOL6), ("std.workspace", 7): workspace6,
+    ("std.workspace", 6): older(workspace6, TOOL6), ("std.workspace", 7): older(workspace6, TOOL7),
+    ("std.workspace", 8): workspace6,
     ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}),
     ("std.sandbox", 5): older(sandbox, {**TOOL, "attaching": [], "ended": False}),
     ("std.sandbox", 6): older(sandbox6, {**TOOL6, "step": "CHECK", "attaching": [], "ends": {}, "returns": [], "commands": {},
-                                         "binding": None, "retry_at": 0, "effect_deadline_ms": None}), ("std.sandbox", 7): sandbox6,
+                                         "binding": None, "retry_at": 0, "effect_deadline_ms": None}),
+    ("std.sandbox", 7): older(sandbox6, {**TOOL7, "step": "CHECK", "attaching": [], "ends": {}, "returns": [], "commands": {},
+                                         "binding": None, "retry_at": 0, "effect_deadline_ms": None}),
+    ("std.sandbox", 8): sandbox6,
     ("std.ui", 3): older(interaction, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "phase": "open"}),
     ("std.ui", 4): older(interaction4, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "step": "SERVE",
                                         "stopping": False}),

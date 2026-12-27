@@ -6,8 +6,8 @@ T0–T3 are ``tools``'s), on every ``std.sandbox`` executor.
 - ``credential`` (H_K's committed side): what an invocation is attached with is the ok-answer to an
   ``attach`` the Sandbox asked for that very call through its Workspace end, and read there, in
   that commit or an earlier one of its own history;
-- ``attached``: in an attached Sandbox (mode ``r`` or ``rw``), a command's result (``run``, ``start``, and a
-  ``poll`` that writes back) only for a call whose intent has such a credential, and, when it names a
+- ``attached``: in an attached Sandbox (mode ``r`` or ``rw``), a command's result (``run``, ``start``, and, before
+  format 8, a ``poll`` that writes back) only for a call whose intent has such a credential, and, when it names a
   working directory (``cwd``), within the attachment's prefix. A standalone Sandbox never attaches."""
 
 from __future__ import annotations
@@ -59,7 +59,8 @@ class SandboxContract(Contract):
                                            "not an attach answer read for it through the Workspace end")
         entries = {(end(e["via"]), e["key"]): e for e in c.final.get("record") or []}
         mode = c.final.get("mode", "rw")
-        writes_back = mode == "rw" and c.final.get("connection", "copy") == "copy"
+        # until format 8 a ``poll`` wrote back; from format 8 it reads the record only (sandbox.md change 5)
+        writes_back = mode == "rw" and c.final.get("connection", "copy") == "copy" and (c.final.get("format") or 0) < 8
         old_format = c.final.get("format") == 4     # in a retained history: every command attached, its ``dir`` in ``prefix``
         for via, k, q, out in introduced(c):
             command = q["op"] in COMMANDS_4 if old_format else q["op"] in COMMANDS or q["op"] == "poll" and writes_back
