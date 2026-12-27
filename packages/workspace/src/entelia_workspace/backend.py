@@ -61,7 +61,7 @@ class Conflict:
 
 @dataclass(frozen=True)
 class Exists:
-    """A ``move`` without ``replace`` found something at its target; nothing was moved."""
+    """A ``move`` without ``to_version`` found something at its target; nothing was moved."""
 
 
 class StorageBackend(Protocol):
@@ -89,7 +89,7 @@ class StorageBackend(Protocol):
     # Optional conditional changes (workspace.md §6.3), each with the calling request's ``tag``.
     def replace_if(self, resource: str, prefix: str, path: str, expected: str | None, data: bytes, tag: str) -> Done | Conflict: ...
     def delete_if(self, resource: str, prefix: str, path: str, expected: str, tag: str) -> Done | Conflict: ...
-    def move_if(self, resource: str, prefix: str, src: str, dst: str, expected: str | None, replace: bool,
+    def move_if(self, resource: str, prefix: str, src: str, dst: str, expected: str | None, to_version: str | None,
                 tag: str) -> Done | Conflict | Exists: ...
     def tag_of(self, resource: str, prefix: str, path: str) -> str | None: ...
     def mkdir(self, resource: str, prefix: str, path: str) -> bool: ...

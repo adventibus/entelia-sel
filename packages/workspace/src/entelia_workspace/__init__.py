@@ -11,9 +11,10 @@ else) carries nothing: every call through it is ``refused(no_scope)``.
 that no two writers share a path; ``nonrepeatable`` otherwise, and always where conditional changes are offered.
 
 **Control states** (``step``; Part II §5), one responsibility each, its own on the library (``entelia_std.tool``):
-``SERVE``, ``RECOVER``, ``ADOPT``;
-``SWEEP`` (abandoned uploads removed, hourly while one may be staged); ``CLOSING`` (the accepted ``close`` answered, handing the unsettled
-entries over); ``HANDING`` (when that answer said ``more``: the rest kept until handed over or settled); ``ENDED``
+``SERVE`` (file, scope, management and settlement calls), ``RECOVER``, ``ADOPT``; ``UPLOAD`` (the multi-part upload
+calls); ``ISSUE`` (attachments); ``SWEEP`` (abandoned uploads removed at most every ``sweep_ms`` while one may be
+staged, woken by a ``std.wait`` it keeps: timing.md Pattern B); ``CLOSING`` (the accepted ``close`` answered, handing
+the unsettled entries over); ``HANDING`` (when that answer said ``more``: the rest kept until handed over or settled); ``ENDED``
 (every end given back, then the executor ends). ``stage`` (``open → closing → handing``) says how far ending has gone,
 so that serving, one state, runs in every stage. Handlers digest into state only; each state function acts."""
 
@@ -21,11 +22,10 @@ from __future__ import annotations
 
 import enum
 import logging
-import time
 from typing import Any
 
 from entelia import Endpoint
-from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, state
+from entelia.standard import HandlerContext, State, TransitionContext, state
 from entelia_std import bounds, effects, runtime, timing
 from entelia_std import protocol as P
 from entelia_std import scope as S
@@ -42,11 +42,12 @@ __all__ = ["Limits", "Scope", "Workspace", "WorkspaceState", "operate"]
 log = logging.getLogger("entelia_workspace")
 
 EXCLUDED = ("**/.entelia",)         # what no attachment gives, whatever the creator adds
-SWEEP_S = 3600                      # between two sweeps of abandoned uploads (Part II §5.1 (f))
-TICK_MS = 5_000                     # TODO(workspace.md change 2): the longest rest while a sweep is pending, until SWEEP keeps a Wait
+SWEEP_MS = 3_600_000                # the sweep setting's default: at most one sweep of abandoned uploads per hour (§8)
+SWEEPING = "sweep"                  # the duty a Wait of the sweep is for: its ``id`` is ``sweep:<n>``
 HANDED = 64                         # unsettled calls in one ``close`` answer, and in one hand-over ``resolver``
 SETTLEMENT = frozenset(EFFECT_OPS)  # check_effect, record_resolution, resolver, reconcile, unsettled
 READS = frozenset({"stat", "read", "list", "glob", "search", "write_status", "uploads"})
+UPLOADS = frozenset({*parts.OPS, "uploads", "cancel_upload"})   # the calls ``UPLOAD`` serves
 
 
 class EffectClass(str, enum.Enum):
@@ -55,7 +56,7 @@ class EffectClass(str, enum.Enum):
     IDEMPOTENT = "idempotent"
 
 
-SWEEP, CLOSING, HANDING, ENDED = "SWEEP", "CLOSING", "HANDING", "ENDED"     # its own control states (Part II §5)
+UPLOAD, ISSUE, SWEEP, CLOSING, HANDING, ENDED = "UPLOAD", "ISSUE", "SWEEP", "CLOSING", "HANDING", "ENDED"   # its own (Part II §5)
 STAGES = ["open", "closing", "handing"]     # how far ending has gone: only advances
 
 
@@ -79,8 +80,8 @@ class Limits(State):
 
 class WorkspaceState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step")
-    format: int = 7
-    step: str = SERVE                   # the control state: SERVE, RECOVER, ADOPT, SWEEP, CLOSING, HANDING, ENDED
+    format: int = 8
+    step: str = SERVE                   # the control state: SERVE, RECOVER, ADOPT, UPLOAD, ISSUE, SWEEP, CLOSING, HANDING, ENDED
     resource: str = ""                  # the storage's identity, the same for every Worker serving it (targets)
     driver: str = "filesystem"          # which backend: "filesystem", "s3", or a Worker's own (targets)
     effect_class: EffectClass = EffectClass.NONREPEATABLE   # fixed at creation
@@ -88,6 +89,7 @@ class WorkspaceState(ToolState):
     limits: Limits = Limits()
     attach_excluded: list[str] = list(EXCLUDED)     # paths no attachment gives; EXCLUDED is given never, listed or not
     manage: Endpoint | None = None      # the management end; cleared when its channel closes
+    sweep_ms: int | None = SWEEP_MS     # the sweep setting (README §8b): at most one sweep per sweep_ms; None: off. Fixed at creation
     stage: str = "open"                 # open, closing (a ``close`` accepted), handing (answered with ``more``)
     closer: Job | None = None           # the accepted ``close``, answered when the work before it is done
     scopes: list[Scope] = []
@@ -145,7 +147,7 @@ def operate(store: StorageBackend, resource: str, prefix: str, mode: str, path: 
         if getattr(store, "move", "none") != "atomic":
             return P.refused("unsupported")
         to = S.norm(req["to"])
-        return answered(store.move_if(resource, prefix, path, to, req.get("expected_version"), req.get("replace") is True, tag))
+        return answered(store.move_if(resource, prefix, path, to, req.get("expected_version"), req.get("to_version"), tag))
     if op == "edit":
         return edit(store, resource, prefix, path, req, shown, tag)
     data = req["text"].encode() if "text" in req else decoded(req.get("data"))
@@ -221,7 +223,7 @@ class Workspace(ToolService[WorkspaceState]):
     EFFECT_FREE = READS | SCOPED | {"holders", "close"}
     REPEAT_SAFE = READS | SCOPED | {"holders", "close", "mkdir", "cancel_upload", *parts.OPS}
     SUPERSEDABLE = frozenset({"write", "delete", "mkdir"})      # by the same request answered ok (Part I §6.4)
-    INIT = ("resource", "driver", "effect_class", "conditional", "limits", "attach_excluded", "manage", "scopes")
+    INIT = ("resource", "driver", "effect_class", "conditional", "limits", "attach_excluded", "manage", "scopes", "sweep_ms")
     HISTORY = (*ToolService.HISTORY, "scopes", "manage", "closer")  # a scope goes with its channel; manage is cleared then
     retain_results = False  # contents stay out of the ledger
 
@@ -240,11 +242,13 @@ class Workspace(ToolService[WorkspaceState]):
                 and all(isinstance(p, str) and 0 < len(p) <= 256 for p in after.attach_excluded) \
                 and len(set(ends)) == len(ends) and after.manage not in ends \
                 and all(S.norm(sc.prefix) == sc.prefix and sc.mode in ("r", "rw") for sc in after.scopes) \
-                and all(v > 0 for v in after.limits.to_value().values())
-        constant = ("resource", "driver", "effect_class", "conditional", "limits", "attach_excluded")
+                and all(v > 0 for v in after.limits.to_value().values()) \
+                and (after.sweep_ms is None or type(after.sweep_ms) is int and after.sweep_ms > 0)
+        constant = ("resource", "driver", "effect_class", "conditional", "limits", "attach_excluded", "sweep_ms")
         return all(getattr(before, f) == getattr(after, f) for f in constant) \
             and after.stage in STAGES and STAGES.index(after.stage) >= STAGES.index(before.stage) \
             and (after.closer is not None) == (after.stage != "open") and (before.step != ENDED or after.step == ENDED) \
+            and after.swept_at >= before.swept_at \
             and (after.step != CLOSING or after.stage == "closing") and (after.step != HANDING or after.stage == "handing")
 
     def class_of(self, s: WorkspaceState) -> str:
@@ -352,8 +356,6 @@ class Workspace(ToolService[WorkspaceState]):
         """An accepted ``close`` sets ``closer`` and ``stage = closing`` in its commit (C2), its entry an intent answered
         at C6; ``SERVE`` goes on serving what is left. Every other call, as the shared Tool's."""
         s = ctx.state
-        if job.req["op"] == "write_part":
-            s.staged = True                 # the sweep is a timed duty from now on (README §8a), in the call's commit
         if job.req["op"] == "close" and self.entry(s, job) is None:
             s.closer, s.stage = job, "closing"
             s.record.append(Kept(job, made=list(runtime.current_commit())))
@@ -365,53 +367,107 @@ class Workspace(ToolService[WorkspaceState]):
         return [k for k in super().lost_intents(s) if s.closer is None or k.job != s.closer]
 
     def sweeps(self, s: WorkspaceState) -> bool:
-        """Whether abandoned uploads may be left to sweep (§5.1a): its backend stages parts and one may be staged."""
+        """Whether abandoned uploads may be left to sweep (§8): the sweep is on, stage ``open``, its backend stages
+        parts and one may be staged."""
         facts = targets.facts(s.driver)
-        return s.stage == "open" and s.staged and facts is not None and hasattr(facts, "place")
+        return s.sweep_ms is not None and s.stage == "open" and s.staged and facts is not None and hasattr(facts, "place")
+
+    def sweep_due(self, s: WorkspaceState) -> int | None:
+        """The sweep's due (Part II §4, derived): ``swept_at · 1000 + sweep_ms`` while ``sweeps``; else none."""
+        return s.swept_at * 1000 + s.sweep_ms if self.sweeps(s) and s.sweep_ms is not None else None
+
+    def sweep_plan(self, ctx: TransitionContext[WorkspaceState], now: int) -> tuple[int | None, list]:
+        """The sweep's Wait to spawn and those to give back (``wait_plan`` over the sweep's due). Pure."""
+        return self.wait_plan(ctx, SWEEPING, [self.sweep_due(ctx.state)], now)
+
+    def sweep_wanted(self, ctx: TransitionContext[WorkspaceState]) -> bool:
+        """``SWEEP``'s entry condition (stage ``open`` only): the sweep is due by the Worker clock, or its Wait is to be
+        spawned or given back."""
+        if ctx.state.stage != "open":
+            return False
+        now, due = timing.clock(), self.sweep_due(ctx.state)
+        return due is not None and now >= due or self.sweep_plan(ctx, now) != (None, [])
+
+    def kind_of(self, job: Job) -> str:
+        """Which state serves the call: ``UPLOAD`` the upload calls, ``ISSUE`` an ``attach``, ``SERVE`` every other."""
+        op = job.req["op"]
+        return UPLOAD if op in UPLOADS else ISSUE if op == "attach" else SERVE
+
+    def next_call(self, s: WorkspaceState, kind: str = SERVE) -> Job | None:
+        """The library's order (``LOCAL`` calls first; ``READS`` pass the calls that wait for an unusable ledger), over
+        the calls of one state's kind only."""
+        mine = [j for j in s.work if self.kind_of(j) == kind]
+        if not mine:
+            return None
+        local = next((j for j in mine if j.req["op"] in self.LOCAL), None)
+        if local is not None:
+            return local
+        read = next((j for j in mine if j.req["op"] in self.READS), None)
+        if read is not None and read is not mine[0]:
+            try:
+                effects.ledger().usable(s.ledger_id, s.ledger_seq)
+            except effects.Unusable:
+                return read
+        return mine[0]
+
+    def keep_waits(self, ctx: TransitionContext[WorkspaceState], duty: str, until: int | None, back: list, now: int) -> None:
+        """Rules B2, B6: the Waits a plan gives back (their ends back; one already back with its ``woke`` is only
+        dropped), and the one it spawns, recorded in the same commit."""
+        s = ctx.state
+        for w in back:
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, duty)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
 
     # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
 
+    def serves(self, ctx: TransitionContext[WorkspaceState], kind: str) -> None:
+        """Each accepted call of one kind served once, one commit per call (tool.md §II.3.1)."""
+        s = ctx.state
+        while (job := self.next_call(s, kind)) is not None:
+            if kind == ISSUE and self.entry(s, job) is None:
+                attachment.mintable(s.resource)     # a Worker without the minting key: NotHere, nothing committed
+            s.work.remove(job)
+            if job.req["op"] == "write_part":
+                s.staged = True             # the sweep is a timed duty from now on, in the part's commit
+            self.serve_call(ctx, job)
+            ctx.commit()
+
     @state(SERVE)
     def serving(self, ctx: TransitionContext[WorkspaceState]):
-        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        """Serve each call of its kind in ``work``: file reads, searches, simple changes, ``narrow``, ``derive``,
+        ``describe``, ``holders``, ``close``, settlement; one commit per call.
         Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
-        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests with no hint."""
         s = ctx.state
         if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
             return ctx.enter(RECOVER)
         self.upkeep(ctx)                    # (b)
         self.keep_what_came(ctx)
-        while (job := self.next_call(s)) is not None:      # (c) one commit per call
-            s.work.remove(job)
-            self.serve_call(ctx, job)
-            ctx.commit()
+        self.serves(ctx, SERVE)             # (c)
         self.upkeep(ctx)                    # (d)
         if (then := self.select(ctx)) is not None:
             return ctx.enter(then)
-        self.rest_sweeping(ctx)               # TODO(workspace.md change 2)
 
     def select(self, ctx: TransitionContext[WorkspaceState]) -> str | None:
-        """``SERVE`` (d), a pure lookup: ``CLOSING`` or ``HANDING`` by ``stage``; ``SWEEP`` when one is due; the adoption
-        due → ``ADOPT``."""
+        """``SERVE`` (d), a pure lookup, in order: an upload call → ``UPLOAD``; an ``attach`` → ``ISSUE``; ``SWEEP``
+        under its entry condition; ``CLOSING`` or ``HANDING`` by ``stage``; ``ADOPT`` under its entry condition."""
         s = ctx.state
+        kinds = {self.kind_of(j) for j in s.work}
+        if UPLOAD in kinds:
+            return UPLOAD
+        if ISSUE in kinds:
+            return ISSUE
+        if self.sweep_wanted(ctx):
+            return SWEEP
         if s.stage == "closing":
             return CLOSING
         if s.stage == "handing":
             return HANDING
-        if self.sweeps(s) and int(time.time()) >= s.swept_at + SWEEP_S:
-            return SWEEP
         return ADOPT if self.adopt_wanted(ctx) else None
-
-    def rest_sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """TODO(workspace.md change 2): ``SWEEP`` is to keep a Wait for the next sweep (Pattern B). Until then, with a
-        sweep pending, the rest carries ``RetryLater(min(time until it, TICK_MS))`` as before (README §8a of d0172a4);
-        with none, it rests with no hint."""
-        s = ctx.state
-        if self.sweeps(s):
-            left = (s.swept_at + SWEEP_S) * 1000 - int(time.time() * 1000)
-            ctx.commit()
-            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a sweep is pending")
-
 
     @state(RECOVER)
     def recovering(self, ctx: TransitionContext[WorkspaceState]):
@@ -436,32 +492,56 @@ class Workspace(ToolService[WorkspaceState]):
         if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
             self.adopt_found(ctx)
             s.adopt_next = now + s.adopt_ms
-        until, back = self.adopt_plan(ctx, now)
-        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
-            if self.there(ctx, w.ep):
-                ctx.transfer(w.ep, via=w.ep)
-            self.untrack(s, w)
-        if until is not None:
-            wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        self.keep_waits(ctx, ADOPTION, *self.adopt_plan(ctx, now), now)
+        ctx.enter(SERVE)
+
+    @state(UPLOAD)
+    def uploading(self, ctx: TransitionContext[WorkspaceState]) -> None:
+        """Serve the multi-part upload calls (``write_part``, ``write_end``, ``write_status``, ``write_cancel``) and the
+        management ``uploads``, ``cancel_upload``, one commit per call as ``SERVE``; a ``write_part``'s commit also sets
+        ``staged``. Waits for: an upload call in ``work``. Sends: each call's reply. Next: ``RECOVER`` (a lost
+        activation's intent), else ``SERVE``."""
+        if self.lost_intents(ctx.state):
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        self.serves(ctx, UPLOAD)
+        ctx.enter(SERVE)
+
+    @state(ISSUE)
+    def issuing(self, ctx: TransitionContext[WorkspaceState]) -> None:
+        """Issue attachments (attachment.md §4.1), with no storage call: ``nonrepeatable`` an intent (no ledger row),
+        then ``DONE`` and the reply; ``idempotent`` one commit. A credential reference is sealed from this Worker's own
+        minting key: a Worker without it commits nothing (``NotHere``). Waits for: an ``attach`` in ``work``. Sends:
+        each call's reply. Next: ``RECOVER`` (a lost activation's intent: issued again), else ``SERVE``."""
+        if self.lost_intents(ctx.state):
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        self.serves(ctx, ISSUE)
         ctx.enter(SERVE)
 
     @state(SWEEP)
     def sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
-        """§5.1a: remove the uploads with no new part for ``upload_ttl_s``. Waits for: ``swept_at + 3600``, while an upload
-        may be staged. Sends: no call, no reply; storage ``tree`` and ``remove``. Next: ``SERVE``. A failure stops the
-        sweep, and ``swept_at`` is committed all the same; a sweep that leaves nothing staged clears ``staged``; a
-        Worker that cannot reach the storage leaves it to another."""
-        s = ctx.state
+        """§8: when due by the Worker clock (a wake is never proof), remove the uploads with no new part for
+        ``upload_ttl_s``; then keep the Wait for the next due (timing.md Pattern B). Waits for: ``swept_at · 1000 +
+        sweep_ms`` while an upload may be staged. Sends: no call, no reply; storage ``tree`` and ``remove``; spawns a
+        ``std.wait`` (``sweep:<n>``) or gives a tracked one's end back. Next: ``SERVE``. A failure stops the sweep and
+        ``swept_at`` is committed all the same; a sweep that leaves nothing staged clears ``staged``, and its due with
+        it; a Worker that cannot reach the storage leaves it to another (C5s)."""
+        s, now = ctx.state, timing.clock()
         self.upkeep(ctx)
-        store = targets.resolve(s.driver, s.resource, runtime.config())     # NotHere: another Worker sweeps
-        try:
-            if n := parts.sweep(store, s.resource, s.limits.upload_ttl_s):
-                log.info("%d abandoned uploads removed from %s", n, s.resource)
-            s.staged = bool(parts.staged(store, s.resource))
-        except Exception as e:  # noqa: BLE001 — NotSent, Unknown or another failure: the next sweep, an hour later
-            log.warning("uploads of %s not swept: %s", s.resource, type(e).__name__)
-        s.swept_at = int(time.time())
+        due = self.sweep_due(s)
+        if due is not None and now >= due:
+            store = targets.resolve(s.driver, s.resource, runtime.config())     # NotHere: another Worker sweeps
+            try:
+                if n := parts.sweep(store, s.resource, s.limits.upload_ttl_s):
+                    log.info("%d abandoned uploads removed from %s", n, s.resource)
+                s.staged = bool(parts.staged(store, s.resource))
+            except Exception as e:  # noqa: BLE001 — NotSent, Unknown or another failure: the next sweep, at its due
+                log.warning("uploads of %s not swept: %s", s.resource, type(e).__name__)
+            s.swept_at = max(s.swept_at, now // 1000)
+        self.keep_waits(ctx, SWEEPING, *self.sweep_plan(ctx, now), now)
         ctx.enter(SERVE)                                                # C5s
 
     def left_to_serve(self, s: WorkspaceState) -> bool:
@@ -502,7 +582,8 @@ class Workspace(ToolService[WorkspaceState]):
         executor, its first and only commit (the SDK's ``terminate`` is never after another commit)."""
         if not ctx.view.endpoints:                                      # (c)
             return ctx.terminate()
-        had = bool(ctx.state.answers)
+        had = bool(ctx.state.answers or ctx.state.waits)
+        ctx.state.waits = []                # every tracked Wait's end is given back below, which cancels it
         self.send_answers(ctx)                                          # (a)
         for e in list(ctx.view.endpoints):                              # (b)
             if ctx.view.unread(e) or ctx.owns(e.dual) and ctx.view.unread(e.dual):
@@ -585,8 +666,6 @@ class Workspace(ToolService[WorkspaceState]):
         by = self.scope(s, job.via)
         if by is None or not self.there(ctx, job.via):
             return P.refused("no_scope")
-        if op == "attach":
-            return attachment.issue(s, by.prefix, by.mode, req)
         prefix, mode = by.prefix, by.mode
         if op == "narrow":
             asked, mode = S.norm(req.get("prefix")), req.get("mode", by.mode)
@@ -596,6 +675,13 @@ class Workspace(ToolService[WorkspaceState]):
         mine = ctx.duplicate(job.via)
         s.scopes.append(Scope(mine, prefix, mode))
         return P.ok({"ep": P.ref(mine.dual)})
+
+    def issue(self, ctx: TransitionContext[WorkspaceState], job: Job) -> dict:
+        """``attach`` (``ISSUE``'s work): answered from the committed state alone (attachment.md, the issuer)."""
+        by = self.scope(ctx.state, job.via)
+        if by is None or not self.there(ctx, job.via):
+            return P.refused("no_scope")
+        return attachment.issue(ctx.state, by.prefix, by.mode, job.req)
 
     @staticmethod
     def holders(s: WorkspaceState, req: dict) -> dict:
@@ -621,6 +707,8 @@ class Workspace(ToolService[WorkspaceState]):
         handed = r is not None and s.manage is not None and r.of == s.manage
         if op == "describe":
             return P.ok(self.described_here(s, job.via))
+        if op == "attach":
+            return self.issue(ctx, job)
         if op == "unsettled" and (handed or job.via == s.manage):
             return self.list_rest(s, r if handed else None, job.req)
         if op == "resolver" and job.via == s.manage:
@@ -656,8 +744,9 @@ class Workspace(ToolService[WorkspaceState]):
         tools = [{"name": op, "description": DESCRIPTIONS[op], "operation": op, "input_schema": SCHEMAS[op], "answer": "result",
                   "paths": list(PATHS.get(op, ("path",))), "files": "changes" if op in CHANGES else "none",
                   "revision": self.revision(s, op)} for op in offered] if scope is not None else []
-        return {"scope": {"prefix": scope.prefix, "mode": scope.mode} if scope else None, **self.described(s),
-                "abilities": abilities, "limits": {**s.limits.to_value(), "read_bytes": limited(s.limits)},
+        shared = self.described(s)
+        return {"scope": {"prefix": scope.prefix, "mode": scope.mode} if scope else None, **shared,
+                "timed": {**shared["timed"], "sweep_ms": s.sweep_ms}, "abilities": abilities, "limits": {**s.limits.to_value(), "read_bytes": limited(s.limits)},
                 "offer": {"tools": tools}}
 
     # ---- what happened to a call ----------------------------------------------------------------------------

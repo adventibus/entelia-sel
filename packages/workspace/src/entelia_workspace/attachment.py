@@ -86,6 +86,14 @@ def seal(claims: dict, key: bytes) -> str:
     return f"v1.{body}.{_b64(hmac.new(key, body.encode(), hashlib.sha256).digest())}"
 
 
+def mintable(resource: str) -> None:
+    """Raises ``NotHere`` where the Worker's configuration names a minting key for the resource that this Worker does
+    not have: asked before ``ISSUE`` records anything, so that such a Worker commits nothing (workspace.md II §5)."""
+    said = (runtime.config().get("attach_credentials") or {}).get(resource)
+    if said and not os.environ.get(said["key_env"], ""):
+        raise runtime.NotHere(f"the minting key for {resource!r} is not in {said['key_env']}")
+
+
 def minted(resource: str, prefix: str, mode: str) -> dict | None:
     """A reference for the scope, where this Worker has a minting key for the resource; else None."""
     said = (runtime.config().get("attach_credentials") or {}).get(resource)

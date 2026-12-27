@@ -93,6 +93,16 @@
     "type": "object"
    },
    "type": "array"
+  },
+  "sweep_ms": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
   }
  },
  "public": {},
@@ -104,7 +114,7 @@
   "conditional": false,
   "driver": "filesystem",
   "effect_class": "nonrepeatable",
-  "format": 7,
+  "format": 8,
   "limits": {
    "glob_limit": 1000,
    "list_page": 1000,
@@ -120,6 +130,7 @@
   "scopes": [],
   "stage": "open",
   "staged": false,
+  "sweep_ms": 3600000,
   "swept_at": 0
  },
  "type": "std.workspace"

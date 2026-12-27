@@ -94,8 +94,8 @@ def test_a_vanished_clients_upload_is_continued_by_another_session_and_wrong_one
     part = base64.b64encode(data[:2000]).decode()
     assert first.file("write_part", PATH, **said, offset=0, data=part) == {"ok": {"next": 2000, "size": len(data)}}
     assert second.file("write_status", PATH, **said)["ok"]["next"] == 2000
-    assert second.file("write_end", PATH, **said) == {"refused": "missing_part: the next part starts at 2000"}
-    assert second.file("write_part", PATH, **{**said, "offset": 2500, "data": "eA=="}) == {"refused": "wrong_order: the next part starts at 2000"}
+    assert second.file("write_end", PATH, **said) == {"refused": {"why": "missing_part", "next": 2000}}
+    assert second.file("write_part", PATH, **{**said, "offset": 2500, "data": "eA=="}) == {"refused": {"why": "wrong_order", "next": 2000}}
     assert second.file("stat", PATH) == {"refused": "not_found"}
     assert second.upload(PATH, data, upload="up")["ok"]["size"] == len(data) and second.download(PATH) == data
     bob = d.client(BOB, d.session(BOB))

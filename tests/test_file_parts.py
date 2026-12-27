@@ -93,7 +93,7 @@ def test_every_part_may_be_sent_again(store):
     assert c.part(0, 1000) == c.part(0, 1000) == P.ok({"next": 1000, "size": 2500})
     c.part(1000, 1000)
     assert c.part(0, 1000) == P.ok({"next": 2000, "size": 2500})  # an earlier one, late
-    assert c.part(0, 1000, b"x" * 1000)["refused"].startswith("part_conflict")
+    assert c.part(0, 1000, b"x" * 1000) == {"refused": {"why": "part_conflict", "offset": 0}}
     c.part(2000, 500)
     assert "ok" in c.call("write_end") and c.now() == c.data
 
@@ -101,24 +101,43 @@ def test_every_part_may_be_sent_again(store):
 def test_wrong_parts_are_refused_and_the_old_file_stays(store):
     store.write("users", A, PATH, b"old")
     c = Client(store, content(2500))
-    assert c.part(1000, 1000) == P.refused("wrong_order: the next part starts at 0")
+    assert c.part(1000, 1000) == {"refused": {"why": "wrong_order", "next": 0}}
     c.part(0, 1000)
     for bad in (c.part(2000, 500), c.part(500, 1000), c.part(0, 400)):
-        assert bad == P.refused("wrong_order: the next part starts at 1000")
-    assert c.call("write_end") == P.refused("missing_part: the next part starts at 1000")
-    assert c.part(1000, 0, b"x" * 1501) == P.refused("beyond_size: the file has 2500 bytes")
+        assert bad == {"refused": {"why": "wrong_order", "next": 1000}}
+    assert c.call("write_end") == {"refused": {"why": "missing_part", "next": 1000}}
+    assert c.part(1000, 0, b"x" * 1501) == {"refused": {"why": "beyond_size", "size": 2500}}
     c.part(1000, 1000)
     c.part(2000, 0, b"y" * 500)  # right in number, and not the file announced
-    assert c.call("write_end")["refused"].startswith("wrong_sha256") and c.now() == b"old" and c.staged() == []
+    assert c.call("write_end") == P.refused("wrong_sha256") and c.now() == b"old" and c.staged() == []
     other = Client(store, c.data, size=2000)  # another total: another upload, with no part of the first one
-    assert other.call("write_end") == P.refused("missing_part: the next part starts at 0")
+    assert other.call("write_end") == {"refused": {"why": "missing_part", "next": 0}}
     for k, v in (("upload", ""), ("upload", "u" * 129), ("upload", None), ("size", -1), ("size", True), ("size", {"$number": "1.0"}),
                  ("sha256", "00"), ("sha256", None), ("sha256", "A" * 64)):
         for op in parts.OPS:
-            assert Client(store, c.data, **{k: v}).call(op, offset=0, data="eA==") == P.refused("bad_request"), (k, v)
+            assert Client(store, c.data, **{k: v}).call(op, offset=0, data="eA==") == {"refused": {"why": "bad_request", "field": k}}, (k, v)
     for k in ({"offset": -1}, {"offset": None}, {"offset": True}, {"data": "?"}, {"data": None}, {"data": ""}):
-        assert c.call("write_part", **{"offset": 0, "data": "eA==", **k}) == P.refused("bad_request"), k
+        assert c.call("write_part", **{"offset": 0, "data": "eA==", **k}) == {"refused": {"why": "bad_request", "field": next(iter(k))}}, k
     assert c.now() == b"old" and c.staged() == []
+
+
+def test_parts_refusals_are_names_with_typed_details(store):
+    """workspace.md change 7: every refusal of the parts is its name, then a typed detail where it has one; a storage
+    that takes no file in parts is ``unsupported`` (no free text after the name, no ``not_supported``)."""
+    c = Client(store, content(2500))
+    c.part(0, 1000)
+    got = [c.part(2000, 500), c.call("write_end"), c.part(1000, 0, b"x" * 1501), c.part(0, 1000, b"y" * 1000),
+           Client(store, content(3001), limits=Limits(max_file_bytes=3000)).part(0, 10)]
+    assert got == [{"refused": {"why": "wrong_order", "next": 1000}}, {"refused": {"why": "missing_part", "next": 1000}},
+                   {"refused": {"why": "beyond_size", "size": 2500}}, {"refused": {"why": "part_conflict", "offset": 0}},
+                   {"refused": {"why": "too_large", "size": 3001, "most": 3000}}]
+
+    class NoParts:                          # a backend without ``place``
+        pass
+    assert Workspace.operate(NoParts(), "users", A, "rw", PATH, {"op": "write_part", **c.said, "offset": 0, "data": "eA=="}) == \
+        {"refused": "unsupported"}
+    for out in got:
+        assert all(isinstance(v, int) for k, v in out["refused"].items() if k != "why"), out
 
 
 def test_an_empty_file_has_no_part(store):
@@ -148,29 +167,29 @@ def test_uploads_to_one_path_do_not_mix(store):
     for at in (0, 400, 800):
         for c in (one, two, same_id):
             c.part(at, 400)
-    assert root.call("write_end")["refused"].startswith("missing_part")
+    assert root.call("write_end") == {"refused": {"why": "missing_part", "next": 0}}
     for c in (two, one, same_id):
         assert "ok" in c.call("write_end") and c.now() == c.data
 
 
 def test_bounds_of_files_parts_and_what_is_staged(store):
     tight = Limits(max_file_bytes=3000, upload_bytes=2000)     # the executor's committed limits
-    assert Client(store, content(3001), limits=tight).part(0, 10) == P.refused("too_large: 3001 bytes, at most 3000 in one file")
+    assert Client(store, content(3001), limits=tight).part(0, 10) == {"refused": {"why": "too_large", "size": 3001, "most": 3000}}
     one, two = Client(store, content(3000), limits=tight), Client(store, content(1500), upload="b", limits=tight)
     bob = Client(store, content(1500), path="/u/bob/x", scope=B, limits=tight)
     one.part(0, 1000)
     two.part(0, 900)
-    assert two.part(900, 600) == P.refused("quota: 1900 bytes are staged, at most 2000")
+    assert two.part(900, 600) == {"refused": {"why": "quota", "staged": 1900, "most": 2000}}
     bob.parts(700)  # another scope's
     assert one.call("write_cancel") == one.call("write_cancel") == P.ok()
     two.part(900, 600)
     assert "ok" in two.call("write_end") and one.call("write_status")["ok"]["next"] == 0
     for i in range(parts.OPEN):
         assert "ok" in Client(store, content(20, i), upload=f"many-{i}").part(0, 10)
-    assert Client(store, content(20, 99), upload="one-more").part(0, 10)["refused"].startswith("too_many_uploads")
+    assert Client(store, content(20, 99), upload="one-more").part(0, 10) == {"refused": {"why": "too_many_uploads", "most": parts.OPEN}}
     assert "ok" in Client(store, content(20, 3), upload="many-3").part(10, 10)
     big = Client(store, content(parts.part_most() + 1))
-    assert big.part(0, parts.part_most() + 1)["refused"].startswith("too_large")
+    assert big.part(0, parts.part_most() + 1) == {"refused": {"why": "too_large", "size": parts.part_most() + 1, "most": parts.part_most()}}
 
 
 def test_answers_kept_are_bounded(store, monkeypatch):
@@ -331,7 +350,7 @@ def test_two_workers_end_one_upload_at_once(store):
     for t in ts:
         t.join()
     assert c.now() == c.data and any("ok" in o for o in outs)
-    assert all("ok" in o or o["refused"].startswith("missing_part") for o in outs), outs
+    assert all("ok" in o or o["refused"]["why"] == "missing_part" for o in outs), outs
     assert "ok" in c.call("write_end")
 
 
@@ -352,7 +371,7 @@ def test_uploads_nobody_continues_are_removed_by_the_sweep(store):
     assert removed == 1
     assert kept.call("write_status")["ok"]["next"] == at > 0
     assert all(s.split("/")[1] == kept_name(kept) for s in kept.staged())
-    assert gone.call("write_end")["refused"].startswith("missing_part") and gone.now() is None
+    assert gone.call("write_end")["refused"]["why"] == "missing_part" and gone.now() is None
     assert parts.sweep(store, "users", 2.0) == 0
 
 

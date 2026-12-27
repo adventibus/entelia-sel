@@ -14,7 +14,7 @@ within the file's ``size``, and what is said to come next is not before its end;
 be ended had, in the order of their offsets, parts that together are ``size`` bytes with that ``sha256``.
 The storage can have a part whose answer is in no history (its session ended first, or a restore took it
 back). Who continues such an upload learns where it stands from the storage, so that answer (``next``,
-or "the next part starts at") counts as evidence of the parts before it, and their digest is then not compared.
+or a refusal's typed ``next``) counts as evidence of the parts before it, and their digest is then not compared.
 
 A refusal is no result and needs no scope, except that a refusal that tells about the storage (a
 file's absence, say) for an operation outside the scope is reported under ``W2/told``: fail-closed
@@ -25,7 +25,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import posixpath
-import re
 from typing import Any
 
 from .commits import Commit, Contract, dual, end, ok, outcome
@@ -36,9 +35,16 @@ LOCAL = ("narrow", "derive", "attach", "describe", "holders", "close", "check_ef
          "reconcile", "unsettled")     # no file operation: W2 asks nothing of them
 MANAGEMENT = ("uploads", "cancel_upload")   # through the management end: staged parts only, no caller's path
 UPLOAD = ("write_part", "write_end", "write_status", "write_cancel")
-NEXT = re.compile(r"(?:wrong_order|missing_part): the next part starts at (\d+)")
+NEXT = ("wrong_order", "missing_part")     # refusals that say where the next part starts (workspace.md §5: typed ``next``)
 SCOPE_REFUSALS = ("no_scope", "out_of_scope", "beyond_scope", "bad_request", "program_error", "not_permitted", "ending",
                   "unsupported")  # tell nothing of the storage
+
+
+def next_part(out: Any) -> int | None:
+    """Where a parts refusal says the next part starts: ``{why: wrong_order | missing_part, next}``; else None."""
+    r = out.get("refused") if isinstance(out, dict) else None
+    n = r.get("next") if isinstance(r, dict) and r.get("why") in NEXT else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
 
 
 def segments(path: Any) -> list[str] | None:
@@ -189,8 +195,8 @@ class WorkspaceContract(Contract):
         digest, at = self.uploads.get(up, (hashlib.sha256(), 0))
         said = ok(out) if outcome(out) == "ok" else None
         if said is None or q["op"] == "write_status":  # what the storage says of it
-            told = NEXT.fullmatch(str(out.get("refused", ""))) if isinstance(out, dict) else None
-            stands = said["next"] if said else int(told[1]) if told else at
+            told = next_part(out)
+            stands = said["next"] if said else told if told is not None else at
             if stands > at:
                 self.met["upload continued"] += 1
                 self.uploads[up] = (None, stands)
