@@ -75,9 +75,12 @@ def model(driver: str = "read", **target) -> Bench:
     return Bench(Model, lambda own: ModelState(target={"driver": driver, **target}))
 
 
-def test_a_model_is_asked_in_the_commit_that_reads_the_request_and_answers_again_from_the_record(drivers):
+def test_a_model_counts_the_attempt_in_a_commit_before_asking_and_answers_again_from_the_record(drivers):
+    """model.md §II.5 step 5–6 (v0.1, change 6): (1) the ``Try`` with ``attempts = 1``, then the backend call, then (2)
+    the answer. A repeat is answered from the record, never asked again."""
     b = model()
-    assert b.ask("a", (1, INFER)) == {1: P.ok(result("said"))} and len(b.commits) == 1
+    assert b.ask("a", (1, INFER)) == {1: P.ok(result("said"))} and len(b.commits) == 2
+    assert Driver.sent == [None]
     assert b.ask("a", (1, INFER)) == {1: P.ok(result("said"))} and Driver.sent == [None]
     judged(b.s)
     assert b.ask("a", (1, {**INFER, "system": "other"})) == {1: P.refused("conflict")}
@@ -95,10 +98,13 @@ def test_the_drivers_word_decides_what_a_crash_means(drivers):
         Driver.sent.clear()
         b = model(driver)
         b.send("a", (1, {**INFER, "system": driver}))
-        real = b.s.apply
+        real, applied = b.s.apply, []
         if effect != "nonrepeatable":
-            def lost(act, steps, after, inputs):  # the Worker dies after the request, before its commit
-                b.s.apply = real
+            def lost(act, steps, after, inputs):  # the Worker dies after the request, before the answer's commit
+                if not applied:                   # (1) the attempt counted (model.md §II.5 step 5): kept
+                    applied.append(act)
+                    return real(act, steps, after, inputs)
+                b.s.apply = real                  # (2) the answer: lost with the Worker
                 raise Crash()
             b.s.apply = lost
         else:
