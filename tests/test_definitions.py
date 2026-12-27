@@ -43,3 +43,20 @@ def test_entelia_core_is_in_plan_while_a_system_runs():
         assert "ok" in lock_change(s, {"op": "withdraw", "package": "entelia/core"})
         lock_change(s, {"op": "acknowledged", "version": 1, "providers": []})
         assert lock_change(s, {"op": "uninstall", "package": "entelia/core", "disabled": []}) == {"refused": "in_plan"}
+
+
+def test_auth_gets_an_operator_settlement_end_not_an_admin_end():
+    """admin.md B.9 change 3: the pairing of a provider's admin end, for ``std.auth`` under ``settle:<name>``; its
+    ``admins`` as written; a definition cannot name the end itself."""
+    import pytest
+    p = plan()
+    ids = [st["id"] for st in p]
+    assert {"settle:auth", "register:auth.settle"} <= set(ids) and "admin:auth" not in ids
+    (create,) = [st for st in p if st["id"] == "create:auth"]
+    assert create["req"]["init"]["operator"] == "$grant:auth.settle" and create["req"]["init"]["admins"] == ["$self"]
+    assert "auth.settle" in create["req"]["move"] and "register:auth.settle" in create["after"]
+    assert ids.index("register:auth.settle") < ids.index("create:auth")
+    doc = {"apiVersion": "entelia.adventibus.com/v1", "kind": "SystemDefinition",
+           "services": {"auth": {"type": "std.auth", "init": {"operator": None}}}}
+    with pytest.raises(D.DefinitionError, match="operator end is made by the plan"):
+        D.compile_definition(doc)

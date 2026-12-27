@@ -29,6 +29,11 @@ that entry in ``move`` (the entry's own end moves to the provider and leaves the
 end stays with the configurator under ``admin:<name>`` and is given back with the run's ``left``
 ends: the Admin User keeps it as ``<run key>:admin:<name>`` (``bootstrap:run:admin:<name>``).
 
+**Auth's operator settlement end** (admin.md B.9 change 3). Each ``std.auth`` service gets, by the same
+pairing, an end ``operator`` for settlement only (``unsettled``, ``resolve``): steps ``settle:<name>`` and
+``register:<name>.settle``, ``init.operator = "$grant:<name>.settle"`` with that entry in ``move``. Its
+``admins`` are as written. The Admin User keeps the other end as ``bootstrap:run:settle:<name>``.
+
 ``diagnose(plan)`` reads the installed packages' manifests (never their code) for the program
 types the plan names — the services' types, every ``type`` in their inits (what they create:
 ``std.sandbox``, ``std.agent``, …) and the bootstrap's — and reports types not known here and
@@ -52,15 +57,16 @@ BOOTSTRAP_TYPES = ["std.admin", "std.registry", "std.configurator"]
 HOSTED = ["std.wait"]  # spawned by timed executors whatever the plan (timing.md B): hosted and in every plan
 CONFIGURATOR = "configurator"  # the configurator's Root entry (entelia_core.bootstrap)
 PROVIDER = "std.provider"
+PAIRED = {PROVIDER: ("admin", "admin"), "std.auth": ("settle", "operator")}  # type: (role, init field) of the end made
 
 
-def admin_steps(name: str, configurator: str = CONFIGURATOR) -> tuple[list[dict], str]:
-    """The steps that make provider ``name``'s administrative end, and the Root entry its create
-    moves into the provider (C3)."""
-    entry = f"{name}.admin"
-    return [{"id": f"admin:{name}", "to": "root", "req": {"op": "lookup", "name": configurator}, "pair": True},
+def admin_steps(name: str, configurator: str = CONFIGURATOR, role: str = "admin") -> tuple[list[dict], str]:
+    """The steps that make service ``name``'s end of ``role`` (a provider's administrative end, C3; Auth's
+    settlement end), and the Root entry its create moves into the service."""
+    entry = f"{name}.{role}"
+    return [{"id": f"{role}:{name}", "to": "root", "req": {"op": "lookup", "name": configurator}, "pair": True},
             {"id": f"register:{entry}", "to": "root", "req": {"op": "register", "name": entry},
-             "give": f"admin:{name}:peer", "after": [f"admin:{name}"]}], entry
+             "give": f"{role}:{name}:peer", "after": [f"{role}:{name}"]}], entry
 SCHEMAS = ("descriptions", "overrides", "operations")  # JSON Schemas and descriptions: their "type" is not a program's
 
 
@@ -175,14 +181,15 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None, approved: li
         if not set(move) <= set(needs):
             raise DefinitionError(f"service {name!r} moves what it is not granted: {move}")
         after = [f"create:{n}" for n in needs]
-        if svc["type"] == PROVIDER:  # its administrative end (C3)
-            if "admin" in init:
-                raise DefinitionError(f"service {name!r}: a provider's admin end is made by the plan")
-            steps, entry = admin_steps(name)
+        if svc["type"] in PAIRED:  # a provider's administrative end (C3); Auth's settlement end (B.9 change 3)
+            role, field = PAIRED[svc["type"]]
+            if field in init:
+                raise DefinitionError(f"service {name!r}: its {field} end is made by the plan")
+            steps, entry = admin_steps(name, role=role)
             if entry in services:
-                raise DefinitionError(f"service {entry!r}: the name of {name!r}'s administrative entry")
+                raise DefinitionError(f"service {entry!r}: the name of {name!r}'s {field} entry")
             plan += steps
-            init = {**init, "admin": f"$grant:{entry}"}
+            init = {**init, field: f"$grant:{entry}"}
             move = [*move, entry]
             after.append(steps[-1]["id"])
         req = {"op": "create", "name": name, "type": svc["type"], "init": init, "move": move}

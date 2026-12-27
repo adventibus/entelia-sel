@@ -88,6 +88,26 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
     assert p["changes"] == []     # no provider below lacks a change (P8)
 
 
+def _auth_takes_an_operator_end() -> bool:
+    from entelia_auth import Auth
+    return "operator" in Auth.INIT
+
+
+@pytest.mark.skipif(not _auth_takes_an_operator_end(), reason="std.auth of this tree takes no `operator` end (auth.md change 8)")
+def test_the_admin_user_holds_auths_settlement_end_and_it_only_settles(deployment):
+    """admin.md B.9 change 3: the bootstrap gives the Admin User ``bootstrap:run:settle:auth``, through which Auth's
+    ``unsettled`` and ``resolve`` answer and ``session``, ``revoke`` and ``grantAdmin`` are refused ``not_permitted``."""
+    d = deployment
+    ends = admin_state(d)[0]["ends"]
+    end = "bootstrap:run:settle:auth"
+    assert end in ends and f"{end}:peer" not in ends and "bootstrap:run:admin:auth" not in ends
+    assert "ok" in d.admin("st-u", end, {"op": "unsettled"})
+    resolved = d.admin("st-r", end, {"op": "resolve", "call_id": "none", "resolution": "not_happened"})
+    assert resolved.get("refused") != "not_permitted", resolved    # answered on its merits (no such call)
+    for k, req in enumerate([{"op": "session", "principal": "alice"}, {"op": "revoke", "principal": "alice"}, {"op": "grantAdmin"}]):
+        assert d.admin(f"st-x{k}", end, req) == {"refused": "not_permitted"}
+
+
 SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],
                  "agents": ["entelia/agent", "entelia/model", "entelia/interaction"],
                  "tools": ["entelia/workspace", "entelia/sandbox", "entelia/mcp", "entelia/auth"]}
