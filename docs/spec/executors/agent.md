@@ -1,8 +1,9 @@
 # The general Agent as a SEL executor
 
 **Status: v0.1 design (Phase 0).** It builds on the shared contract (`README.md`): the implementation standard (§8a),
-timed settings (§8b), late answers (§8c) and §8d. Deadlines use the pure helpers of `entelia_std.timing` and the
-`std.wait` executor. In Part II, **[now]** is the code at `d0172a4` (`packages/agent/src/entelia_agent/`: `agent.py`
+timed settings (§8b), late answers (§8c) and §8d. Deadlines use two optional implementation utilities
+(`timing.md`): the pure helpers of `entelia_std.timing` and the `std.wait` executor (`packages/core`), as Pattern B,
+kept to one duty state (`ARM_WAIT`); nothing else in the Agent is built around them. In Part II, **[now]** is the code at `d0172a4` (`packages/agent/src/entelia_agent/`: `agent.py`
 state functions, `handlers.py` handlers, `state.py` the committed state, `harness.py` pure functions, `flows.py` shared
 state changes); **[change n]** refers to the numbered list of II.9. Part I changes of this revision are marked
 **[v0.1]**. Formal, the Engine and the SDK are not changed.
@@ -22,8 +23,9 @@ Part I is enough to use the Agent, or to write a compatible one. It names no int
 - **Minimal configuration [v0.1].** With only a `model` bound, the Agent serves `task` and `message` and asks nothing
   of a Registry, Provider, Workspace, Interaction or Auth. A feature that is off, or whose binding is absent, sends
   nothing and makes nothing. **No resource executor is created.** The only executors it makes on its own are its
-  `std.wait` wake-ups (I.9, `timing.md`), and they exist only while a deadline is pending: at most `limits.waits`,
-  each ended by its `woke` or given back as soon as no deadline needs it.
+  `std.wait` wake-ups (I.9, `timing.md`), and they exist only while a deadline is pending: at most `limits.waits`
+  tracked (plus any given back within the last slice, which end at their next slice), each ended by its `woke` or
+  given back once no deadline needs it.
 - **What it does not do.**
   - It runs no command and touches no file itself. Every outside effect is a call to another executor's endpoint, under
     that executor's contract.
@@ -100,6 +102,12 @@ The Model's input is built from the Agent's state alone, in this order:
 Items 1, 2, 7 and 8 are never cut; if they do not fit the Model's limit, the turn ends `limit`. Items 3 to 5 are cut
 whole, last first, and the cut is named in the input and in `inspect`. Item 6 is compacted (I.9). **`inspect {parts:
 ["input"]}` shows the input the Model really received** for the latest inference (I.4.1, `inspect`).
+
+**Opaque parts** [v0.1]. A Model answer may carry opaque content parts (thinking or reasoning blocks, `model.md`).
+The Agent keeps them with the answer's event, uninterpreted, and passes them back unchanged in later inferences to the
+same Model binding that produced them; it never reads them, never shows them to the Model as text, and leaves them out
+after the `model` role changes binding or once their round is compacted. They count toward the input budget. It
+knows no provider format.
 
 **Project files and Skills never widen authority.** Their text is shown to the Model and nothing else: they cannot add
 or show a tool, change `approval`, a feature, a limit, a binding, a delegation or a right, and a Skill that names
@@ -796,7 +804,10 @@ turn is answered (after `stop`, or past its deadline) is answered later. **A dea
 (README §8c) [v0.1]: the late answer is digested (its result enters the transcript as `late`, an unknown effect it
 produced becomes an unsettled entry named in the next answer, in `inspect` and with the last answer's resolvers; ends
 it returns are taken back; a credential it brings is kept), but it is never used as the result of a turn that moved
-on. A `task`'s answer is the last one, so it comes only once every call is answered.
+on. **It is read against what was recorded when the call was sent** [v0.1]: the end and binding it went to, the tool
+revision, the principal, the authority (scope, approval) and what the call could do (its effect class, the entry's
+`stop`, `files` and `answer`), never against the binding, tool or Model active now. A credential is kept only for the
+principal and binding it was asked under; an unknown effect is named on the binding the call went through. A `task`'s answer is the last one, so it comes only once every call is answered.
 
 ### I.8.4 Sandbox lifetimes
 
@@ -830,8 +841,8 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
 - **Limits** (policy defaults, README §8a; each has a ceiling): tool calls per turn 32, inferences per turn 40, calls
   in parallel 4, inbox 8, unknown effects kept 64, helpers 2, helper depth 1, offers 16, tools 128, sources 64, Skills
   listed 64, Skills loaded 8, ends to the Agent 64, disabled Skill names 64, plan steps 20 (`interaction.md`'s limit)
-  with one plan candidate at a time, `resolver_max_ms` 3 600 000, [v0.1] live wake-ups (`waits`) 2. At a limit, the new
-  request is refused; nothing held is forgotten.
+  with one plan candidate at a time, `resolver_max_ms` 3 600 000, [v0.1] tracked wake-ups (`waits`) 2. At a limit, the
+  new request is refused; nothing held is forgotten.
 - **Timed settings** [v0.1] are the only waits the Agent measures. Each is a field of the creation parameter `timing`,
   a reference-implementation default (README §8a), on by default, `null` to turn it off (that wait then has no bound),
   set at creation and never changed by `configure`:
@@ -845,10 +856,13 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
   | `resolver_wait_ms` | 60 000 | a refused `resolver` asked again, the wait doubling up to `resolver_max_ms` (I.8.2) |
 
   - **How a deadline wakes the Agent.** The Agent keeps each deadline in its committed state and, for the earliest
-    one, makes its own `std.wait` executor that ends the Agent's rest at that time (Part II). It needs no binding and
-    no other service, so every configuration, the Model-only one included, has its deadlines met with no other
-    traffic. A deadline is met not before its time; how late depends only on the scheduling of the wake-up and the
-    recovery of a lost Worker.
+    one, makes its own `std.wait` executor (`timing.md`) that ends the Agent's rest after that time (Part II). It
+    needs no binding and no other service, so every configuration, the Model-only one included, acts on its deadlines
+    with no other traffic. A deadline is never acted on before its time. **No latency bound is promised**: the Wait
+    notifies once after the time when it is given a chance to run, and scheduler fairness is not a deadline; lateness
+    is an operational metric. While a Wait is tracked the Agent makes at most one new Wait per slice (60 s,
+    `timing.md`): a due that appears earlier than that Wait within the slice is acted on at the next message of any
+    kind, that Wait's `woke` included.
   - **Never evidence.** A call that may have an effect is never forgotten by a deadline: the Agent does not end while
     it is open. A wake-up is never proof that something did or did not happen.
 - **Budgets are in the Model's units**: the input is filled up to the Model's `describe` `context_tokens` less
@@ -986,8 +1000,10 @@ A refusal gives every end the request carried back to its sender (`refuse`).
 
 **Every correlated reply** goes through `answered`: its `pending` entry is removed (and any withdrawal of it); an
 answer to an abandoned call of a not-current purpose (`NOT_CURRENT`: `describe`, listing pages, Registry list, project
-and Skill reads) is dropped with its ends returned (`unkept`); every other answer goes to `on_<purpose>`. No answer or
-notice is ever answered. Handlers never call `ctx.enter` and read no time.
+and Skill reads) is dropped with its ends returned (`unkept`); every other answer goes to `on_<purpose>`. **A reply is
+read against its call's recorded meaning** (`PendingCall.sent`, `calls[key].to`, `binding`; README §8c) [change 13]:
+no handler of a reply reads the active binding, the current tool table or a current `describe` to decide what the
+reply means. No answer or notice is ever answered. Handlers never call `ctx.enter` and read no time.
 
 | H | Message (from) | Checks | State change | Code function | |
 |---|---|---|---|---|---|
@@ -1024,22 +1040,22 @@ notice is ever answered. Handlers never call `ctx.enter` and read no time.
 | H34 | Skill locate | gen current | `located`; all in: `held`, names gone dropped and noted, new names due | `on_skill_locate` | [now] |
 | H35 | Skill front matter | gen current | `Skill` listed, or excluded; a changed version makes a loaded body `STALE` | `on_skill_index` | [now] |
 | H36 | Skill body | Skill exists | body `LOADED` (oldest unloaded beyond the limit); the `skill__load` result | `on_skill_body` | [now] |
-| H37 | turn `infer` | `inference.id == gen` | digested in this commit (`take_answer`: events, works, `turn.end`); obsolete dropped; not current: an `uncertain` from a non-`read` Model → unsettled entry | `on_infer`, `take_answer` | [now] |
+| H37 | turn `infer` | `inference.id == gen` | digested in this commit (`take_answer`: events, works, `turn.end`; opaque parts kept with the assistant event and its `binding`, `harness.answer`); obsolete dropped; not current: an `uncertain` with `sent.may_effect` (the Model's class recorded at the send) → unsettled entry on `p.binding` | `on_infer`, `take_answer`, `harness.answer` | [change 13, 14] |
 | H38 | summary `infer` | `compaction.id == gen` | applied in this commit | `on_summary`, `apply_summary` | [now] |
 | H39 | archive `write` | event exists | `ok`/`exists` → acked; `uncertain` → unsettled entry, event new again; other → failed | `on_archive` | [now] |
 | H40 | approval `ask` | work `ASKING` | `answer.choice == "approve"` and the digest asked → `Approval`, `APPROVED`; `refused(expired)` → result `expired`; anything else → `not_approved` | `on_approve` | [change 6] |
 | H40a | plan `ask` | `plan.work` is this work | `choice == "approve"` → one `Approval` per step; result `{approved, steps}` (`expired: true` on an expiry); `plan = None` | `on_plan` | [change 6] |
 | H41 | consent `ask` | work `CONSENTING` | `choice == "done"` → `AUTHORIZED`; an expiry → `expired`; else `not_authorized` | `on_authorize` | [change 6] |
-| H42 | `acquireCredential`, `resolveAuthorization` (also late) | – | `ok {cred}` → `credentials[key]` kept even with the work gone or the call abandoned; a work `CREDENTIAL`: back to `APPROVED`/`CHECKED`, or `CONSENT` on `ok {authorize}`, else `no_credential`; `uncertain {call_id}` of an operation outside Auth's `describe.effects.effect_free` → unsettled entry on the `auth` binding (its resolver asked as for tools), the work `no_credential: uncertain` | `on_credential` | [change 7] |
-| H43 | a tool call (also late) | work exists | result event (`late` if its turn is over or the work `LATE`); `uncertain` → unsettled entry; `stop` field → `Started`; `files: "changes"` → sources invalidated; `bad_credential` once → asked again; a source's `tool_changed` → listing invalidated | `on_invoke` | [now] |
+| H42 | `acquireCredential`, `resolveAuthorization` (also late) | – | `ok {cred}` → `credentials[key] = {ref, principal: sent.principal, binding: p.binding}` (the principal and binding recorded at the send, never the active `auth` binding's), kept even with the work gone or the call abandoned, and used by a work only while that binding is the active `auth` binding; a work `CREDENTIAL`: back to `APPROVED`/`CHECKED`, or `CONSENT` on `ok {authorize}`, else `no_credential`; `uncertain {call_id}` with `sent.may_effect` (Auth's `describe.effects` recorded at the send) → unsettled entry on `p.binding` (its resolver asked as for tools), the work `no_credential: uncertain` | `on_credential` | [change 7, 13] |
+| H43 | a tool call (also late) | work exists | result event (`late` if its turn is over or the work `LATE`); `uncertain` → unsettled entry on `p.binding` with the work's digest and scope; the recorded `sent.entry` decides: its `stop` field → `Started` on `p.binding`; `files: "changes"` → sources invalidated; `answer: content` → error flag; `bad_credential` once → asked again (current turn only); a source's `tool_changed` → listing invalidated | `on_invoke` | [change 13] |
 | H44 | stop operation | `Started` named | entry gone; refused → leftover; `uncertain` → unsettled and leftover | `on_stop_started` | [now] |
 | H45 | Workspace `narrow`; Sandbox `bind`; `dispose` | binding exists | `narrow` → `ws_end`, `NARROWED` (archive: `ACTIVE`); `bind` → `BOUND` or `FAILED`, a returned Workspace end back over itself; `dispose`: `ok` → `RELEASING`, a given-up leftover removed; `refused` → `RELEASING` and leftover; `uncertain` → `GIVEN_UP` with a leftover naming it (end kept for the heir) | `on_ws_narrow`, `on_bind`, `on_dispose` | [change 9] |
 | H46 | helper operations (also late) | helper exists | `prov` → end (no work: `close_due`); `narrow`/`derive` → `ends`; `task`/`message` → result, inherit; `configure` → `READY`; `close` → `ENDED`, inherit, given-up leftover removed; `unresolved` → inherit; `inspect` → progress; ended with nothing pending → `release_due` | `on_helper` (= `on_helper_stop`, `on_helper_close`), `inherit`, `maybe_release` | [now] |
 | H47 | `ended` (helper end) | helper exists | `ENDED`; inherit; `release_due` when nothing is pending | `on_ended` | [now] |
 | H48 | relayed `ask` | `relayed` entry | the answer queued to the helper unchanged | `on_relay` | [now] |
 | H49 | `resolver`, `reconcile`, `check_effect`, `record_resolution` | entry exists | as `tool.md` §4.2: end kept, or `end_refused` with `end_wait` doubled (capped at `resolver_max_ms`); settled; `fenced`; decision, `RECORD`; `resolve` answered | `on_resolver`, `on_reconcile`, `on_check`, `on_record` | [now] |
-| H50 | `woke {id}` (a Wait) | `waits[id]` exists and came on that channel (else ignored: stale or late) | `waits[id]` removed; its channel to `returns` to close. Nothing else: the activation that follows reads the time and every owner re-checks its own deadline | `on_woke` | [change 1] |
-| H51 | a Wait's end given back with no `woke` (not expected of `std.wait`; an independent Wait that ended early) | `waits[id]` exists | removed; `ARM_WAIT` makes a new one if a deadline still needs it | `on_wait_gone` | [change 1] |
+| H50 | `woke {id}` (a Wait) | a `WaitRec` with that `id` and channel is tracked (else ignored: stale or late) | that `WaitRec` dropped; its channel to `returns` to close. Nothing else: the activation that follows reads the time and every owner re-checks its own deadline | `on_woke` | [change 1] |
+| H51 | a Wait's end given back with no `woke` (not expected of `std.wait`; an independent Wait that ended early) | its `WaitRec` is tracked | dropped; `ARM_WAIT` plans again (slice rule included) | `on_wait_gone` | [change 1] |
 
 **Creation** (not a handler): before the first message is taken, `started_up` gives the creation end its rights,
 commits `timing` (the defaults, or the creator's values; `harness.timing`), binds the creation `bindings` and `tools`,
@@ -1048,7 +1064,7 @@ and marks `lookups` roles `WANTED` (`wanted_at_start`) [now; `timing` shape chan
 ## II.4 Private state
 
 `AgentState` (`state.py`) extends `ServiceState` (`next_key`, `calls`, `links`, `answers`, `strays`, shared meaning).
-**Format 7** [change 1; was 6]. Only the fields that are new or changed are marked.
+**Format 7** [change 1, 13, 14; was 6; one bump for all three]. Only the fields that are new or changed are marked.
 
 ```
 # creation parameters, committed (I.8.1); never read from a Worker's configuration
@@ -1069,20 +1085,21 @@ active_bindings: {Role: BindingId}          next_binding: int
 sources: {name: Source}  describes: {BindingId: dict}  services: {name: dict}  project: [{path, text, version}]
 offers: {id: Offer}  next_offer  tool_table: {name: ToolRec}  excluded: {name: why}
 skill_index: {name: Skill}  skill_notes: [str]  located: {name: location}  files_read: {path: dict}
-approvals: [Approval] (≤ 64)   plan: Plan | None   credentials: {"<resource> <scope>": {ref, principal, binding}} (≤ 32)
+approvals: [Approval] (≤ 64)   plan: Plan | None   credentials: {"<resource> <scope>": {ref, principal, binding}} (≤ 32)   # principal, binding: as recorded at the send [change 13]
 
 # the conversation and the work
 inbox: [Job]   refresh: Refresh | None   turn: Turn | None   inference: Inference | None   next_inference
 compaction: Compaction | None   work: {cid: Work}   next_work   pending: {CallId: PendingCall}
 started: [Started]  next_started   helpers: {name: Child}  next_helper   relayed: {key: Relay}  relay_ends: {Endpoint: name}
 withdrawals, sent_withdrawals: [CallId]   notices: [Notice]   returns: [Return]   narrows: [Narrow]
-events: [dict]  next_seq  summary  summary_through  archived_through  archive_head  last_input: dict | None
+events: [dict]  # an assistant event may hold opaque parts with the Model binding that made them [change 14]
+next_seq  summary  summary_through  archived_through  archive_head  last_input: dict | None
 unsettled: [Unsettled]   settled: [call_id] (last 64)   heir: Endpoint | None   askers: [Job] (≤ 8)
 last_sent: bool   closer: Closer | None   leftovers: [dict] (≤ 32)   joined: bool   init_failed: str | None
-waits: {id: Wake} (≤ limits.waits, 2)   next_wait: int                                  # [change 1]
+waits: [WaitRec] (≤ limits.waits, 2)   next_wait: int   last_spawn_ms: Ms | None          # [change 1]
 turns: int   clock: Ms (never decreases)   phase: Phase
 
-Wake       = {end: Endpoint, until_ms: Ms}           # [change 1] a live std.wait this Agent spawned; its spawn channel
+WaitRec    = entelia_std.timing.WaitRec {id, ep, until_ms}   # [change 1] a tracked std.wait; ep its spawn channel
 Role       = "model" | "workspace" | "archive" | "registry" | "interaction" | "auth" | "sandbox"
              | "provider:<n>" | "listing:<n>" | "offer:<id>" | "service:<n>"
 Binding    = {role, status: WANTED | ASKED | ACTIVE | RELEASING | DISPOSE_DUE | DISPOSING | GIVEN_UP | FAILED,
@@ -1102,7 +1119,15 @@ Work       = {cid, turn, tool, status: CHECKED | ASKING | APPROVED | CREDENTIAL 
 PendingCall = {purpose, binding?, gen, work?, helper?, effect?, source?, started?,
                due?: Ms,                    # its deadline (an entelia_std.timing Deadline), set at the send by its
                                             # wait class (II.5.2); None: no bound
-               abandoned: bool}             # its deadline was acted on; kept so a late answer correlates (§8c)
+               abandoned: bool,             # its deadline was acted on; kept so a late answer correlates (§8c)
+               sent: Sent}                  # [change 13] what the call meant when sent; never changed after
+Sent       = {rev?: str,                    # the tool revision shown (invoke), or the source's gen (reads)
+              principal?: str,              # credential calls: the auth binding's principal at the send; invoke:
+                                            #   the principal of the credential used
+              scope?, approval?: int,       # the authority it was sent under (README §6 scope; the approval used)
+              may_effect: bool,             # harness.may_effect at the send (a Model's class, Auth's effect_free)
+              entry?: {stop?, files?, answer?}}   # invoke: the entry's fields a result is read with
+                                            # (the end is calls[key].to, the binding is PendingCall.binding)
 Unsettled  = {binding, what, digest, input_digest, call_id?, scope, end?, asked_end, told, given, fenced, resolving?,
               decision?, reconciled, next?: RECONCILE | CHECK | RECORD, candidate?, end_due, end_refused,
               end_wait, end_next?: Ms}
@@ -1173,9 +1198,12 @@ no answer for the old binding can match.
 26. **Every wait has a class** (II.5.2) [change 5]. A call of the progress, question, helper-work or repeat class has
     `due` set at its send when its setting is on, and `None` when it is off; `abandoned` only once its deadline was
     acted on; `end_next` is a committed deadline. No other wait exists.
-27. **Wake-ups cover the next due** [change 1]. `len(waits) ≤ limits.waits`. Whenever a commit ends in a resting
-    state with `next_due(s)` set, some live Wait has `until_ms ≤ next_due(s)`, or `ARM_WAIT`'s start condition holds
-    (it runs before the rest). With no `next_due`, no Wait is kept.
+27. **Wake-ups cover the next due** [change 1]. `len(waits) ≤ limits.waits`; while a Wait is tracked, a Wait is
+    spawned or given back only when `last_spawn_ms` is a slice (60 s) old; `last_spawn_ms` is set in the commit of a
+    spawn. Whenever a commit ends in a resting state with `next_due(s)` set, a Wait is tracked (covering it, or kept
+    by the slice gate), or `ARM_WAIT`'s start condition holds (it runs before the rest).
+28. **Recorded meaning** [change 13]. Every `PendingCall` has `sent`, set in the commit of its send and never changed;
+    reply handlers read it, and `effect_free` reads `sent.may_effect`, never the binding active now.
 
 ## II.5 State functions
 
@@ -1199,7 +1227,8 @@ no answer for the old binding can match.
   with its transition (`go`). A deadline has passed when `expired(due, now)` (`past`). **A selector with nothing to do
   rests with no hint** (`rest`): a Wait's `woke`, or any other message, wakes the Agent. No `RetryLater`, no tick.
 - **Commits.** U's; then one commit holding the step's sends, every `PendingCall` they make (with `due` by its wait
-  class, `wait_of`), the records they move, `clock` and the `enter`.
+  class, `wait_of`, and its recorded meaning `sent`, `harness.sent_of` [change 13]), the records they move, `clock`
+  and the `enter`.
 - **Recovery (common).** Lost before the step's commit: nothing was sent, the start condition holds again from the same
   committed state, and the same step is made once. Lost after it: the records say what was asked and the answers come
   to the handlers. A send is never repeated from a recovered state, because the record that it was sent is in the
@@ -1241,7 +1270,7 @@ Recovery is the common rule unless the row says otherwise. "Deadline" means `pas
 | 24 | `ARCHIVE` | archive writes | `has_archive` | archive `write` | events `sent` | home | common | `archive` | [now] |
 | 25 | `CLOSE_HELPERS` | end helpers: `close` with its repeats and giving up; `unresolved`; release | `has_close_helpers` | helper `close` (the same key again), `unresolved` | `close`, the call's new `due`, `GIVEN_UP` and leftover, helper removed (`release_due`) | home | common; one repeat per deadline (the new `due` is in the repeat's commit) | `close_helpers`, `give_up` | [change 3] |
 | 26 | `DISPOSE_SANDBOX` | release a Sandbox the Agent made: `dispose` with its repeats and giving up | `has_dispose_sandbox` | Sandbox `dispose` (the same key again) | `DISPOSE_DUE`, `DISPOSING`, the call's new `due`, `GIVEN_UP` and leftover | home | common; as `CLOSE_HELPERS` | `dispose_sandbox` | [change 3] |
-| 27 | `ARM_WAIT` | keep a live wake-up for the next due, and none that is not needed | `has_arm_wait` | spawn `std.wait {until_ms, id}`; give back a Wait's end | `waits` (the new `Wake`, or one removed) | home | common; a Wait is spawned once (its `Wake` is in the commit of the spawn) | `arm_wait`, `next_due`, `wait_needed`, `waits_unneeded` | [change 1] |
+| 27 | `ARM_WAIT` | keep a tracked wake-up for the next due, and none that is not needed | `has_arm_wait` | spawn `std.wait {until_ms, id}`; give back a Wait's end | `waits` (the new `WaitRec`, or one dropped), `last_spawn_ms` | home | common; a Wait is spawned once (its `WaitRec` is in the commit of the spawn) | `arm_wait`, `has_arm_wait`, `next_due`, `entelia_std.timing.wait_plan` | [change 1] |
 | 28 | `HANDOVER` | the last answer, `unresolved` answers, the `handover` notice, the exit give-back | `has_handover` (or `CLOSING` row 5) | none but answers, `ended`, `handover`, `leave`, transfers | each step one commit (II.5.4) | `CLOSING`, or `ENDED` | II.5.4 | `handover`, `last_answer`, `hand_over`, `hand`, `given_up_ends`, `exit`, `exit_ready` | [change 1] |
 | 29 | `ENDED` | terminate once no peer holds an end | – | replies (`closed`), closes | U1's | none | idempotent | `ended` | [now] |
 
@@ -1269,29 +1298,32 @@ Question: `approve`, `plan`, `authorize`, a relayed `ask`: `question_wait_ms`. H
 a helper's `stop` and `unresolved`. A setting that is off gives `due = None`. At ending an **effect-free** call past
 its deadline does not hold the last answer, and `HANDOVER` closes the end of a binding whose only pending calls are
 such; effect-free means `describe`, `lookup`, Registry `list`, listing pages, Workspace reads, `narrow`, `derive`, a
-withdrawn question, `inspect` to a helper, `infer` to a Model of class `read`, and [change 7] an Auth call only when
-Auth's `describe.effects` says the operation has no effect (`harness.may_effect`).
+withdrawn question, `inspect` to a helper, and [change 7, 13] an `infer` or Auth call whose `sent.may_effect` is false
+(`harness.may_effect` at the send: a Model of class `read`; an operation in Auth's `describe.effects.effect_free`).
 
 ### II.5.3 `ARM_WAIT` [change 1]
 
-One responsibility: **a live wake-up for the next due, and no wake-up that is not needed.** The Agent keeps each
-deadline in its committed records (II.4); a Wait only ends its rest.
+One responsibility: **a tracked wake-up for the next due, and none that is not needed.** The Agent keeps each
+deadline in its committed records (II.4); a Wait only ends its rest. It follows `timing.md` Pattern B (III.2) and adds nothing
+to it but the slice gate's two points below (no give-back within the slice; a due with no tracked Wait always gets
+one), without which a Wait given back at the end of one call could leave the next call's due with no wake-up.
 
-- `wait_needed(s)`: `next_due(s)` is set and no live Wait has `until_ms ≤ next_due(s)`. (A Wait for a later time stays
-  useful for the later due; a Wait that wakes early is harmless: the owners find nothing past and `ARM_WAIT` arms
-  again.)
-- `waits_unneeded(s)`: every Wait when `next_due(s)` is not set; when `wait_needed(s)` holds and `waits` is full, the
-  Wait with the latest `until_ms`.
-- Entry (`has_arm_wait`): `wait_needed(s)` or `waits_unneeded(s)` is non-empty.
-- One step, one commit: give back the end of each unneeded Wait and remove its `Wake` (giving it back is the cancel: the
-  Wait notices at its next slice and ends; a `woke` already on its way is ignored by H50); then, if `wait_needed(s)`
-  holds and there is room, spawn `std.wait {until_ms: next_due(s), id: next_wait}`, keep its spawn channel, add `Wake
-  {end, until_ms}`, `next_wait += 1`; then `home(s)`.
-- The Wait sleeps until `until_ms`, sends `woke {id}` on its channel and ends (its own contract). H50 removes the
-  `Wake`; the activation that follows reads `now`, every owner whose deadline is `expired` acts on it (each owner
-  re-checks its own record: a `woke` is a wake, never proof), and `ARM_WAIT` arms for the next due.
-- At most `limits.waits` (2) live Waits: one for the earliest due, and a second only while an earlier due appeared
-  before the first was closed.
+- **Slice gate.** `timing.wait_plan(dues, waits, limits.waits, last_spawn_ms, now)` (`timing.md` III.1, rules B3,
+  B5), with `dues` the `next_due(s)` set, says what to spawn and give back. Within a slice (60 s) of `last_spawn_ms`, while a Wait is tracked, `ARM_WAIT` neither spawns nor
+  gives back: the tracked Wait stays, and an earlier due is acted on at the next message of any kind, that Wait's
+  `woke` included (I.9). With no Wait tracked (none yet, or the last one woke), a due always gets one, so no due is
+  left without a wake-up. An unneeded Wait kept by the gate is given back at the first activation after the slice, or
+  wakes and is dropped.
+- Entry (`has_arm_wait`): the plan, after the gate, has something to do.
+- One step, one commit: give back each end `wait_plan` names and drop its `WaitRec` (the cancel; the Wait notices at
+  its next slice; a `woke` already on its way is ignored by H50); then, if a spawn is asked and allowed, spawn
+  `std.wait {until_ms, id: next_wait}`, add its `WaitRec`, `next_wait += 1`, `last_spawn_ms = now`; then `home(s)`.
+- The Wait notifies `woke {id}` once after `until_ms` and ends (`timing.md` Part I). H50 drops the `WaitRec`; the
+  activation that follows reads `now`, every owner whose deadline is `expired` acts on it (a `woke` is a wake, never
+  proof), and `ARM_WAIT` plans again.
+- Bound: at most `limits.waits` (2) tracked Waits; a second only a slice after the first; give-backs only a slice
+  after a spawn, so live Waits ≤ 2 + those given back within the last slice (each ends at its next slice). A Wait that
+  woke has ended and counts for nothing.
 
 ### II.5.4 `HANDOVER`
 
@@ -1343,10 +1375,11 @@ Each arrow is one activation; "→ S" is its `enter`.
 
 **T1, normal turn.** `message` (H7) → `IDLE` → `TAKE_JOB`: turn, user event → `PREPARE` → `LOAD_TOOLS`: `describe` to
 model and `list` to `listing:files` together, each with `due = t + 600 s` → `PREPARE` → `ARM_WAIT`: one Wait until `t
-+ 600 s` → `PREPARE` rests → answers (H29, H31) → `PREPARE` → `ARM_WAIT`: no due left, the Wait closed → `PREPARE` →
-`INFER`: inference sent → `ARM_WAIT`: a Wait → … → answer (H37): one work → `ACT` → `INVOKE_TOOLS`: sent → … → `INFER`:
-final text, `turn.end` → `PREPARE` → `ANSWER`: `ok {text, status: completed}` sent → `IDLE` → `ARM_WAIT` closes the
-last Wait → `IDLE` rests.
++ 600 s` → `PREPARE` rests → answers (H29, H31) → `PREPARE`: no due left, but the Wait is kept (slice gate) →
+`INFER`: inference sent, `due = t + 602 s`, covered by the kept Wait → … → answer (H37): one work → `ACT` →
+`INVOKE_TOOLS`: sent → … → `INFER`: final text, `turn.end` → `PREPARE` → `ANSWER`: `ok {text, status: completed}`
+sent → `IDLE` → `ARM_WAIT` (a slice after the spawn) gives the Wait back → `IDLE` rests. (A Wait that wakes before a
+due is harmless: nothing is past, and `ARM_WAIT` plans again.)
 
 **T2, a silent Model** [change 1]. `INFER` sends with `due = t + 600 s`; `ARM_WAIT` spawns a Wait until `t + 600 s`;
 `PREPARE` rests holding no Worker. At `t + 600 s` the Wait sends `woke {id}` (H50) → `PREPARE` → `INFER` (deadline):
@@ -1363,7 +1396,7 @@ unknown: [{call_id: c9, …}]}`. The same digest is refused later; `resolve` (H1
 
 **T5, recovered.** Worker lost after `INFER`'s send commit: the next Worker finds `inference` asked and rests after
 `ARM_WAIT`. Lost before it: `INFER` builds the same request again (pure) and sends it once. Lost before `ARM_WAIT`'s
-commit: no Wait was spawned and `wait_needed` holds again; lost after it: the `Wake` is recorded and the Wait's `woke`
+commit: no Wait was spawned and `has_arm_wait` holds again; lost after it: the `WaitRec` is recorded and the Wait's `woke`
 comes to H50.
 
 **T6, Workspace switch.** `configure {bindings: {workspace: E2}}` in `ACT` with one open `read` on E1: E2 active, E1
@@ -1424,11 +1457,22 @@ recorded `late`, an unsettled entry, named in the next answer; never sent again.
 Auth later answers `uncertain {call_id: a3}` (an operation outside Auth's `describe.effects.effect_free`): an
 unsettled entry on the `auth` binding, named in the next answer; a later work for the same resource and scope is
 refused `uncertain_not_repeated`; at ending its `resolver` is asked and handed to the heir. Had it answered `ok
-{cred}`, the reference would be kept for the next work.
+{cred}`, the reference would be kept with the principal and `auth` binding recorded at the send, for the next work
+under that same principal and binding; if `auth` had been rebound meanwhile, the entry names the old binding and no
+work under the new one uses it.
 
-**T20, an earlier due while a Wait is live** [change 1]. A helper `task` is out with `due = t + 1 h` and a Wait until
-then. The Model's inference is sent with `due = t + 10 min`: `ARM_WAIT` spawns a second Wait (room 2). When the
-inference answers, `next_due` is again `t + 1 h`, which the first Wait covers: `ARM_WAIT` closes the second.
+**T21, a late answer after a rebinding** [change 13]. An `infer` to Model binding M1 (a class other than `read`, so
+`sent.may_effect` is true) is past its deadline; `configure` binds `model` to M2 (class `read`). M1 answers `uncertain
+{call_id: m4}`: H37 reads `sent.may_effect` and makes an unsettled entry on M1, never judging it by M2's class. A
+late tool result is read likewise with the `stop`, `files` and `answer` fields of the entry its inference showed,
+even if the tool was offered again with another entry.
+
+**T20, an earlier due while a Wait is tracked** [change 1]. A helper `task` is out with `due = t + 1 h` and a Wait
+until then, spawned at `t`. The Model's inference is sent at `t + 5 min` with `due = t + 15 min`: a slice has passed,
+so `ARM_WAIT` spawns a second Wait (room 2). When the inference answers, `next_due` is again `t + 1 h`, which the
+first Wait covers: `ARM_WAIT` gives the second back once a slice has passed since its spawn. Had the inference been
+sent at `t + 30 s`, no second Wait would be made in that slice: its deadline is acted on at the next message, at the
+latest the first Wait's `woke`.
 
 ## II.6 Ends
 
@@ -1461,31 +1505,34 @@ inference answers, `next_due` is again `t + 1 h`, which the first Wait covers: `
   (progress, question, helper work, and the repeated `close` and `dispose`, whose `due` moves with each send) and an
   `end_refused` entry's `end_next`. One Wait covers the earliest (`ARM_WAIT`, II.5.3), at most `limits.waits` live.
   A Wait is **cancelled** by giving its end back when no due needs it (every record answered, abandoned or settled) or
-  when it is the latest and room is needed for an earlier due. A `woke` that does not match a live `Wake` (stale,
+  when it is the latest and room is needed for an earlier due. A `woke` that does not match a tracked `WaitRec` (stale,
   late, from a cancelled Wait) is ignored. A wake is never proof: each owner compares its own due with `now`. `RetryLater`
   is never used [change 2].
-- **Late answers** (README §8c) [change 6, 7, 9]. A deadline ends the wait, never the call: the pending entry stays
-  (`abandoned`) so the answer still correlates, and its row digests it:
+- **Late answers** (README §8c) [change 6, 7, 9, 13]. A deadline ends the wait, never the call: the pending entry
+  stays (`abandoned`) so the answer still correlates, and its row digests it against the call's recorded meaning
+  (`sent`: end, binding, revision, principal, authority, effect class and entry fields), never against what is active
+  now:
 
   | Late answer to | Digested as | Never |
   |---|---|---|
   | a source read or listing | dropped (no effect); ends returned | used for a newer generation |
   | `lookup`, `prov` of a role | the end released (`DISPOSE_DUE` if owned) | made active |
-  | a Model `infer` | `uncertain` from a non-`read` Model → unsettled entry | used as the turn's answer |
-  | a tool call (`LATE`) | result event `late`; `uncertain` → unsettled entry; a started command stopped if its turn is over; files invalidated | the turn's result (which was `no_answer`) |
-  | a credential request | `ok {cred}` kept; `uncertain` → unsettled entry with its resolver duty | used by the work that timed out |
+  | a Model `infer` | `uncertain` with `sent.may_effect` → unsettled entry on the binding it went to | used as the turn's answer; judged by the Model bound now |
+  | a tool call (`LATE`) | result event `late`; `uncertain` → unsettled entry on the call's binding; by `sent.entry`: a started command stopped if its turn is over, files invalidated | the turn's result (which was `no_answer`); read with a newer tool entry |
+  | a credential request | `ok {cred}` kept for `sent.principal` and the call's binding; `uncertain` with `sent.may_effect` → unsettled entry with its resolver duty | used by the work that timed out; given to another principal or `auth` binding |
   | a question | dropped; the outcome was `expired` and the question withdrawn | an approval |
   | a helper's `task`/`message` | the helper `READY`/`ENDED`, its unknown effects and resolvers inherited | the work's result |
   | a helper's `close`, a `dispose` after a repeat | taken as usual; a given-up leftover removed if before the last answer, else the answer reaches the heir that holds `ep` | evidence that nothing happened |
   | a relayed `ask` | passed to the helper unchanged | – |
-  | a Wait's `woke` | ignored unless it matches a live `Wake` | evidence of anything |
+  | a Wait's `woke` | ignored unless it matches a tracked `WaitRec` | evidence of anything |
 
 ## II.8 Replaceability
 
 An independent implementation must honour Part I only: the ends and rights (I.2, I.3), every operation with its answers
 and refusals (I.4, I.5), the composite rule and the one-shot `task` (its answer last), the unknown-effect shape and the
 hand-over rules (I.6.3, I.8.2), the notices (I.4.6), the session-target mapping (I.4.7), the timed settings as `inspect`
-shows them and that each deadline is met with no other traffic (I.9), and the late-answer rule (I.8.3). It may use
+shows them and that each deadline is acted on, never before its time, with no other traffic (I.9), the late-answer
+rule with its recorded meaning (I.8.3), and opaque parts passed back unread (I.1.3). It may use
 other states, commits, fields, policies and means of waking; a caller can tell it apart only by the numbers of I.9,
 which are defaults. The services it calls are used through their own Part I only (`model.md`, `workspace.md`,
 `registry.md`, `interaction.md`, `auth.md`, `provider.md`, `sandbox.md`, `mcp.md`, `tool.md`); none is assumed to be
@@ -1495,12 +1542,14 @@ SEL's, and an MCP server, a Workspace or a Model written from its Part I alone w
 `unbound`; repeats and `release`; `steer` never lost; `stop`, `close` and `Stop` with `ended` and `leftovers`; a silent
 helper given up and its end received as `ep`; `handover_end` and `handover` to the designated party only, never to the
 admin end; the session-target mapping; a Tool and an MCP server written from their Part I used with no Agent change;
-I.10 with no Registry, Provider or Session; a Model-only Agent asks no other service; a silent Model's deadline met with
-no other traffic.
+I.10 with no Registry, Provider or Session; a Model-only Agent asks no other service; a silent Model's deadline acted
+on with no other traffic (never before it; no latency bound); a late answer after a rebinding read as of the old
+binding; a Model's opaque parts returned unchanged to that Model.
 
 **No SDK change.** Handlers use only `ctx.state`, `ctx.via`, `ctx.owns`, `ctx.view` and `ctx.defer` (each with its
 condition); state functions use `send`, `spawn`, `duplicate`, `transfer`, `close`, `commit`, `enter`, `terminate`;
-resting is SDK §4.3's empty commit, with no hint. `std.wait` and `entelia_std.timing` are ordinary SEL parts.
+resting is SDK §4.3's empty commit, with no hint. `std.wait` (`packages/core/src/entelia_core/wait.py`) and
+`entelia_std.timing` are optional SEL implementation utilities (`timing.md`), nothing in the SDK.
 
 ## II.9 Changes from d0172a4
 
@@ -1509,15 +1558,17 @@ handler, the selectors row by row, recovery before and after every commit, invar
 regression test, written first. New tests go to `tests/test_agent_wait.py` unless named otherwise.
 
 1. **Deadlines wake the Agent (P0).** Today `PendingCall.due` wakes nothing: a silent peer stalls the Agent until some
-   other message arrives. Add `Phase.ARM_WAIT` in `DUTIES`; `AgentState.waits`, `next_wait`, the `Wake` record and
-   `limits.waits` (2); `Agent.has_arm_wait`, `Agent.arm_wait`, `Agent.next_due`, `Agent.wait_needed`,
-   `Agent.waits_unneeded` (new); `Agent.duty` (first); `Agent.past` on `entelia_std.timing.expired`;
+   other message arrives. Add `Phase.ARM_WAIT` in `DUTIES`; `AgentState.waits` (`[timing.WaitRec]`), `next_wait`,
+   `last_spawn_ms` and `limits.waits` (2); `Agent.has_arm_wait`, `Agent.arm_wait` (on `timing.wait_plan`, with the
+   slice gate of II.5.3), `Agent.next_due` (new); `Agent.duty` (first); `Agent.past` on `entelia_std.timing.expired`;
    `Agent.not_holding` (a Wait never holds); `Agent.closing` (row 6b); `Agent.check` (invariants 2, 24, 25, 27);
    `Agent.exit` (Waits closed); `Handlers.on_woke`, `Handlers.on_wait_gone` (new); `harness.inspect` (`timing.waits`,
    `next_wake_ms`). `AgentState.format` 6 → 7, `tests/state_versions.json`, `docs/operations/formats.md` (format 6 is
    refused, not converted). Tests: `test_a_silent_model_fails_the_turn_on_its_wait_with_no_other_message` (T2);
    `test_an_answer_before_its_deadline_closes_the_unneeded_wait`; `test_an_earlier_due_gets_a_second_wait_and_never_more_than_two`
-   (T20); `test_a_stale_or_late_woke_is_ignored`; `test_recovery_before_and_after_the_arm_wait_commit`;
+   (T20); `test_at_most_one_new_wait_per_slice_and_no_give_back_within_it` (T1, T20: a call sent just after another
+   was answered is covered by the kept Wait); `test_a_due_with_no_tracked_wait_always_gets_one`;
+   `test_a_stale_or_late_woke_is_ignored`; `test_recovery_before_and_after_the_arm_wait_commit`;
    `test_the_exit_closes_every_wait`.
 2. **No `RetryLater` rests.** Remove `Agent.deadlines`, the hint in `Agent.rest`, `timed` from `agent.py`'s imports,
    and `tick_ms` from `state.TIMING` and `harness.timing`. Tests: `test_no_rest_of_the_agent_carries_a_hint` (every
@@ -1569,6 +1620,25 @@ regression test, written first. New tests go to `tests/test_agent_wait.py` unles
 12. **Helpers get listing ends only by delegation.** `Agent.make_helper` passes a listing end per its binding's
     `delegation` (`none`: nothing; `{narrow}`: `narrow {tools}`; `same`: a duplicate) and no longer reads the source's
     `describe.ends` to decide. Test: `test_a_helper_gets_a_listing_end_only_as_its_delegation_allows`.
+
+13. **Late answers read against the recorded meaning (P0).** Today H42 takes the credential's principal from the
+    `auth` binding active at the answer (`handlers.py` `on_credential`), H37 and `Agent.effect_free` judge a Model's
+    class by the Model bound now (`harness.model_class`), and H43 reads `stop`, `files` and `answer` from the current
+    `tool_table` entry. Add `PendingCall.sent` (`Sent`, II.4) set by `Agent.ask` from the new pure
+    `harness.sent_of(s, purpose, binding, req, work)` in the commit of the send; `Handlers.on_credential` stores
+    `sent.principal` and `p.binding`; `Handlers.on_infer` and `Agent.effect_free` read `sent.may_effect`;
+    `Handlers.on_invoke` reads `sent.entry`; a kept credential serves a work only while its `binding` is the active
+    `auth` binding (today `flows` clears `credentials` at an `auth` rebinding, but a late answer then adds one back
+    under the old binding and the new works use it): `Agent.credentials_wanted`, `Agent.has_authorize` and
+    `Agent.invoke_tools` look it up through `Agent.cred_key` with the binding; `Agent.check` invariant 28. Tests
+    (`tests/test_agent_effects.py`): `test_a_late_credential_keeps_the_principal_and_binding_it_was_asked_under`;
+    `test_a_late_uncertain_infer_is_judged_by_the_model_it_went_to` (T21);
+    `test_a_late_tool_result_is_read_with_the_entry_its_inference_showed`.
+14. **Opaque parts passed back.** `harness.answer` keeps the Model answer's opaque parts (`model.md`) in the assistant
+    event with the `model` binding; `harness.messages` returns them unchanged in later inferences while that binding
+    is active and their round is not compacted, and counts them in `harness.budget`; `harness.transcript_text` (the
+    summary request) leaves them out. Tests: `test_opaque_parts_go_back_unchanged_to_the_same_model`;
+    `test_opaque_parts_are_dropped_after_a_model_rebinding`; `test_the_agent_never_reads_opaque_parts`.
 
 ## Open questions
 

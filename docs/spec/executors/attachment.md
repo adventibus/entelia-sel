@@ -138,7 +138,8 @@ The holder syncs at three points, each its own step with its own recovery ([`san
 1. **Pull, before a command** (`copy`): a file the storage changed since the manifest, where the copy is unchanged,
    is pulled in; changed on both sides is a **conflict**: the copy is kept, the storage's version not pulled. The
    manifest is saved only at the end of a pull.
-2. **Write-back, after a command** (`rw`, `copy`), **a step of its own after the command finished [v0.1]**: each file
+2. **Write-back, after a command** (`rw`, `copy`), **a step of its own after the command finished [v0.1]**, taken
+   when the holder itself has noticed the end, never because a caller asked (a `poll` only reads): each file
    the command changed is replaced **conditionally** by the kind's method (rules 5, 6), allowed only if the storage
    still holds what the manifest says, or already exactly the command's content (convergent). The manifest is saved
    only at the end. A file changed meanwhile by any writer is a conflict, never a lost update. Changes of an earlier
@@ -146,7 +147,8 @@ The holder syncs at three points, each its own step with its own recovery ([`san
 3. **Write-back before release** **[v0.1]**: an attached runtime's copy is written back before the runtime is
    released, and **the copy is deleted only after a write-back that left nothing unwritten and no conflict**, or by
    the holder's owner's explicit discard (`dispose {discard: true}`). Otherwise the copy is kept: the release is
-   refused (`unsynced`) or its duty handed over ([`sandbox.md`](sandbox.md) §8).
+   refused (`unsynced`) or its duty handed over ([`sandbox.md`](sandbox.md) §8). This write-back is its own phase,
+   never in the same activation as waiting for commands or removing the runtime.
 
 **Results, as the holder's caller sees them** ([`sandbox.md`](sandbox.md) §5):
 
@@ -191,8 +193,9 @@ The holder syncs at three points, each its own step with its own recovery ([`san
 
 ## 8. Lifecycle
 
-- **When the holder asks:** before each command or start that touches the files, before a `poll` that writes back,
-  before a release write-back, and once at `bind` to check it. So an end whose channel closed, or an issuer that now
+- **When the holder asks:** before each command or start that touches the files, before a release write-back, and
+  once at `bind` to check it **[v0.1: no longer before a `poll`]**. A command's own write-back uses the attachment
+  committed with that command. So an end whose channel closed, or an issuer that now
   refuses, stops new commands; nothing else revokes.
 - **Clean-up:** the issuer keeps nothing per attachment (the answer goes when its key is released). The holder's copy
   and manifest live with its runtime and are deleted only as §5 item 3 says. A credential and its reference end at
@@ -232,7 +235,7 @@ whenever it offers conditional changes; plain writes are last-writer-wins, state
 | its mode and connection, fixed | §3 | `mode`, `connection` ([`sandbox.md`](sandbox.md) II §4) |
 | its one Workspace end, set once, never passed on | §2 | `ws` |
 | per call waiting for its attachment: the call and its `attach` key | to match the answer | `attaching` |
-| the attachment a command runs with, committed with that command's intent; the release's, with the release | a recovering Worker writes back with what was attached | `Kept.given`, `release.attachment` |
+| the attachment a command runs with, committed with that command's intent; the release's, with the release | the command's own write-back, and a recovering Worker's, use what was attached | `Kept.given`, `release.attachment` |
 | outside any commit: its copy and manifest | §4.3 `copy` | in the runtime's home |
 
 - It checks each `ok` before use: the kind one it asked, the mode its own, the connection the one it asked; else
@@ -255,10 +258,12 @@ whenever it offers conditional changes; plain writes are last-writer-wins, state
 
 1. **The write-back is a step of its own; `ok` with `changes.pending` only when nothing was written back, an unknown
    outcome `uncertain` with the duty kept [v0.1].** Holder: the write-back
-   leaves `LocalRuntime.exec` and `LocalRuntime.poll` for the Sandbox's `SYNC` state ([`sandbox.md`](sandbox.md) II §9
-   items 4–6); `sb/attachment.py` `write_back` itself is unchanged. Test:
+   leaves `LocalRuntime.exec` and `LocalRuntime.poll` for the Sandbox's `SYNC` state, entered after `OBSERVE` noticed
+   the end, never from a `poll`, with the attachment committed with the command ([`sandbox.md`](sandbox.md) II §9
+   items 4–6); `Sandbox.attaches` no longer attaches for `poll`; `sb/attachment.py` `write_back` itself is unchanged. Test:
    `test_a_write_back_refused_before_any_write_answers_ok_with_changes_pending_and_the_next_sync_finishes`;
-   `test_a_write_back_cut_short_with_an_unknown_outcome_answers_uncertain_and_keeps_the_duty`.
+   `test_a_write_back_cut_short_with_an_unknown_outcome_answers_uncertain_and_keeps_the_duty`;
+   `test_a_background_end_is_noticed_and_synced_with_no_poll_at_its_own_wait`.
 2. **Write-back before release; the copy deleted only after it [v0.1].** Holder: `Sandbox.releasing`, `Sandbox.syncing`
    ([`sandbox.md`](sandbox.md) II §9 item 9). Test:
    `test_an_attached_release_writes_back_first_and_conflicts_refuse_unsynced`.

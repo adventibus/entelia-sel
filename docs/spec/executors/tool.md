@@ -7,10 +7,12 @@ n of §II.9). Formal, the Engine and the SDK are not changed.
 
 "Tool" here is not a class. It is any executor whose operations reach something outside Entelia: a file store, a
 model API, an MCP server, a container runtime, a credential store. Part I says what such an executor's answers mean
-and how an unknown outcome is settled. Any implementation may meet it. Part II describes the shared code in
-`entelia_std` (`ToolService` on `Recorded` on `Service`, and the effect ledger) as **one** implementation that meets
-it. Nobody is required to use that code, and nobody needs Part II to call a Tool. An executor that reuses the code
-still states its own handler rows and state functions in its own specification (README §8a).
+and how an unknown outcome is settled. Any implementation may meet it. Part II describes **(a)** the shared library in
+`entelia_std` (functions for keyed calls, answer correlation, effect-ledger access, end checks, result forms and pure
+checks; no state machine), and **(b)** the reference Tool executor `Tool`, built from it, with its own states. Nobody
+is required to use that code, and nobody needs Part II to call a Tool. An executor that reuses library functions
+still states its own handlers and state functions in its own specification and names the functions it uses (README
+§8a).
 
 ---
 
@@ -61,6 +63,9 @@ still states its own handler rows and state functions in its own specification (
   settlement operations is `not_permitted`, and any call not named is `unknown_call`.
 - **The operator** can settle an effect in the ledger, outside Entelia. The Tool adopts that decision for a call whose
   calling end is gone. This is not an end and grants nothing inside Entelia.
+- **[v0.1] A resolver over every call.** An executor's own specification may give its creator, at creation, a resolver
+  end whose calls are all its unsettled calls, of any end, now and later (Auth's operator end, `auth.md` §2). It
+  carries the resolver rights of this section and nothing else, and it never goes back by itself.
 
 ## 4. Operations
 
@@ -179,7 +184,7 @@ and get below the bound.
 | `refused(why)` | Nothing happened outside. It may change the request, or send again under a **new** key |
 | `uncertain {call_id}` | It **owns the duty** to settle the call, until it hands it over (§6). It keeps `call_id` in its state |
 | `uncertain` with no `call_id` | Only from a Tool of class `read` or from an executor that keeps no record of outside calls (Interaction). Nothing can be settled: treat as unknown and decide alone |
-| no answer yet | Wait. A Tool never answers because of a timeout of the caller. **[v0.1]** A caller's deadline ends its wait, not the call: the call may still complete, and its late answer is digested as README §8c says |
+| no answer yet | Wait. A Tool never answers because of a timeout of the caller. **[v0.1]** A caller's deadline ends its wait, not the call: the call may still complete, and its late answer is digested as README §8c says, against what the caller recorded when it sent the call (the end, the request, the revision and the authority it was sent under), never against what the caller holds now |
 
 ## 6. Effects
 
@@ -317,292 +322,308 @@ lists it with `unsettled`-like output of its own, and refuses new effectful requ
 
 ---
 
-# Part II: reference implementation (`entelia_std`: `ToolService`, `Recorded`, `Service`, the effect ledger)
+# Part II: the shared library, and the reference Tool executor
 
-## II.1 What it provides
+Part II has two halves. **§II.1–§II.3: the library.** Functions and records in `std/src/entelia_std/*.py` that any
+executor with outside effects may call: keyed calls, answer correlation, effect-ledger access, end checks, result
+forms, pure checks. The library has **no control state**: no `@state`, no `step` field, no selector, no rest, no retry
+loop, no ending. **§II.4–§II.12: the reference Tool executor** (`Tool`), one small executor built from the library,
+with its own states. Model, MCP, Workspace, Auth and Sandbox do **not** inherit `Tool`'s states: each owns its state
+functions, their order, its retries, its ending and its backend calls, and its own specification names the library
+functions it uses (README §8a, "Shared code").
 
-`ToolService` (`std/src/entelia_std/tool.py`) on `Recorded` (`record.py`) on `Service` (`keyed.py`), with the effect
-ledger (`effects.py`). It gives any executor with outside effects: the record of each call (a repeat gets the
-recorded answer), the per-call path of its effect class (an intent before a `nonrepeatable` invocation), the ledger
-reservation, the settlement contract, resolvers, `describe.effects`, recovery of lost intents, and adoption of the
-operator's resolutions. A subclass with `OPS` and `invoke` is a working Tool, usable by any caller with an end.
-Model, MCP, Workspace, Auth and Sandbox are built on it; Interaction uses `Recorded` only. Another implementation may
-keep entirely different state, provided Part I holds.
+## II.1 What the library is, and what it never does
 
-**Required:** no executor by call. It spawns `std.wait` (`timing.md` Part I) for its timed duties **[change 3]**. Outside Entelia: the effect ledger (a SQLite file per Tool pool) for every class but
-`read`, and the subclass's backend through the hooks of §II.5.5.
+- **Functions over a state record.** `ToolService` (`tool.py`) on `Recorded` (`record.py`) on `Service` (`keyed.py`)
+  is a class only so that its functions share the subclass's declarations (`OPS`, `LOCAL`, the class, the backend
+  hooks of §II.3.2). **[change 1]** It carries no `@state` and no `control_field`; each executor declares its own.
+- **Its records** (`ServiceState`, `RecordState`, `ToolState`, §II.2.7) are data the functions read and write. An
+  executor holds them in its own state and adds its own `step`.
+- **It never** enters a control state, chooses the next one, rests, raises `RetryLater`, spawns, or calls another
+  executor. It sends, transfers or closes only where a row below says so (owed replies, a resolver end with its `ok`,
+  settled resolvers, returned channels), always called by name from a state function.
+- **Commits.** Three functions commit, each visible where it is called: `keep_what_came` (what was read, when it might
+  not fit with the first answer), `send_answers` (between batches of replies, for size only), and `serve_call` (a
+  call's intent, before its outside invocation: Formal SEL4 T2). Every other commit is the calling state's.
+- **Handlers.** `Service` and `Recorded` register the envelope handlers (§II.2.1). They change state only (README §8a
+  rule 2). An executor uses them as they are and adds its own checks in its `asked`.
 
-## II.2 Message inventory
+## II.2 The library, function by function
 
-| Message | Direction, end | Keyed | Answer forms |
-|---|---|---|---|
-| `call {key, req}`, op in `OPS` | in, calling end or resolver end | yes | `reply` with `ok`, `refused(why)`, `uncertain {call_id}` (§5) |
-| `call`, op not in `OPS`, malformed, too large, released key, while full, a repeat | in, any end | yes | as H1–H8 below |
-| `release {below}` | in, calling end | no (notice) | none |
-| `reply {key, req, out}` to an own call | in, from a subclass's callee | answers our key | — |
-| `woke {id}` | in, from a Wait it spawned **[change 3]** | no (notice) | none |
-| `reply` uncorrelated or late | in, any end | — | none (counted) |
-| notices with no row (`withdraw`, `Stop`, `env`, `member`, …; `protocol.py`) | in, any end | no | none |
-| uninterpretable bytes | in, any end | — | none |
-| any message on an end whose dual the Tool also holds | in | — | none |
-| `reply {key, req, out}` | out, on the end of the call | — | — |
-| a resolver end | out, transferred with the `ok` of `resolver`; given back over itself once settled | — | — |
-| `close` | out, a channel given back | — | — |
-| spawn of a `std.wait {until_ms, id}`; its end given back to cancel it | out, by `WAKE` and ending states **[change 3]** | — | `woke {id}` once, unless cancelled (`timing.md` Part I) |
-| `release {below}` | out, to a callee | no | — |
+Every row is **[now]** (the function exists at `d0172a4` and does this) or **[change n]** (§II.12).
 
-## II.3 Handlers
+### II.2.1 Keyed calls (the envelope: §4.1, the envelope refusals of §5, the repeat rule of §7)
 
-No handler sends, transfers, closes, calls a backend or commits. "Answer later" means `answers += Answer(job, out)`;
-upkeep (1) of the next state function sends it (§II.5.1). Every row is taken in every control state. A subclass adds
-rows of its own only for messages these rows do not name, or adds checks in `asked` before H7.
+Handlers, taken in every control state of an executor that uses them:
 
-| Handler | Message | Checks | State change | Code function |
+| Row | Message | Checks | State change | Function (module) |
 |---|---|---|---|---|
-| H1 [now] | `call`, not a well-formed call | form | `strays += 1` | `Service.on_call` |
-| H2 [now] | `call` on an end whose dual it holds | its own unread call? | if so, that call settled `refused(returned)` | `Service.on_call` → `settled` |
-| H3 [now] | `call` whose request and answer room exceed `min(message, LIMIT·2/3)` | size | answer later `refused(too_large)` | `Service.on_call` |
+| H1 [now] | `call`, not a well-formed call | form | `strays += 1` | `Service.on_call` (`keyed.py`) |
+| H2 [now] | `call` on an end whose dual it holds | its own unread call? | that call settled `refused(returned)` | `Service.on_call` → `settled` |
+| H3 [now] | `call` whose request and answer room exceed `min(message, LIMIT·2/3)` | size (`room`) | answer later `refused(too_large)` | `Service.on_call` |
 | H4 [now] | `call`, `op ∉ OPS` | op | answer later `refused(unknown_op)` | `Service.on_call` |
-| H5 [now] | `call` | `full` (32 waiting, or the state bound); the same `(via, key)` in `work`; its entry still `INTENT` (`undecided`); `out_of_turn` | none: **defer**, taken when, in order, room is made, the first copy left `work` or got its answer, the earlier key was read | `Service.on_call`, `Recorded.full`, `Recorded.undecided`, `Service.out_of_turn` |
-| H6 [now] | `call` through a resolver end | the resolver's `rights` and `calls` | answer later `refused(not_permitted \| unknown_call)` | `ToolService.asked` → `beyond` |
-| H7 [now] | `call`, integer key below `low[via]` | key | answer later `refused(released)` | `Recorded.asked` |
-| H8 [now] | `call`, every check passed | — | `work += Job` | `Recorded.asked` |
+| H5 [now] | `call` | `full` (32 waiting, or the state bound); the same `(via, key)` in `work`; its record still `INTENT`; an earlier key unread | none: **defer**, taken when room is made, the first copy left `work` or got its answer, the earlier key was read | `Service.on_call`, `Recorded.full`, `Recorded.undecided`, `Service.out_of_turn` |
+| H6 [now] | `call` through a resolver end | `beyond` (§II.2.4) | answer later `refused(not_permitted \| unknown_call)` | `ToolService.asked` (`tool.py`) |
+| H7 [now] | `call`, integer key below `low[via]` | key | answer later `refused(released)` | `Recorded.asked` (`record.py`) |
+| H8 [now] | `call`, every check passed | — | `work += Job {via, key, req}` | `Recorded.asked` |
 | H9 [now] | `release`, malformed | form | `strays += 1` | `Recorded.on_release` |
-| H10 [now] | `release {below}` with a `Job` of this end below it still waiting | — | none: **defer**, taken once those jobs are served | `Recorded.on_release` |
-| H11 [now] | `release {below}` | — | `low[via] = max(below, low[via])`; released told records dropped | `Recorded.on_release` → `drop_released` |
-| H12 [now] | `reply` matching `calls[key]` (end, request) | correlation | pop `calls[key]`; `links.owed +=`; `answered` | `Service.on_reply` → `settled` |
-| H13 [now] | `reply` uncorrelated or late | correlation fails | `strays += 1` unless both ends are its own | `Service.on_reply` |
+| H10 [now] | `release {below}`, a `Job` of this end below it still waiting | — | none: **defer** until those are served | `Recorded.on_release` |
+| H11 [now] | `release {below}` | — | `low[via] = max(below, low[via])`; told records below dropped | `Recorded.on_release` → `drop_released` |
 | H14 [now] | a well-formed notice no row names | — | `strays += 1` | `Service.on_other` |
 | H15 [now] | uninterpretable bytes | — | `strays += 1` | `Service.on_other` |
-| H16 [change 3] | `woke {id}` | a `WaitRec` in `waits` with this end and `id` | that `WaitRec` removed; nothing marked done (the duty's own state re-checks its due time, `timing.md` rule B4). No match (stale, or crossing a cancel): `strays += 1` | `ToolService.woke` |
+| H16 [change 3] | `woke {id}` | a `WaitRec` in `waits` with this end and `id` | that `WaitRec` removed; nothing marked done (the owning state re-checks its due, `timing.md` rule B4); no match: `strays += 1` | `ToolService.woke` |
 
-A subclass that makes calls of its own overrides `answered` (H12's hook) for its replies.
+An executor adds its own checks by overriding `asked` and calling the library's `asked` last. It adds rows only for
+messages these rows do not name (`Stop`, `close`).
 
-## II.4 Private state
+Functions a state calls:
 
-**Format.** Each type sets its own `format`. **[change 3]** `ToolState` changes, so every type built on `ToolService`
-bumps its format by one (Model 5 → 6, MCP 6 → 7; Workspace, Auth, Sandbox in their own specifications). No state of
-the old format is read; there is no converter (unreleased formats).
+| Function | What it does | Sends / outside | Mark |
+|---|---|---|---|
+| `Recorded.keep_what_came(ctx)` | commits what was read when it might not fit with the first answer; the first step of every state that answers calls | commits | [now] |
+| `Recorded.repeated(ctx, job)` | a recorded `(via, key)`: replies the recorded answer, or `refused(conflict)` for another request | the reply | [now] |
+| `Recorded.entry(s, job)`, `untold(s, k)` | the record of a call; whether its answer is still owed | pure | [now] |
+| `ToolService.settle(ctx, k, out)` → `Recorded.settle` | records the answer as the answer sent (`DONE`, or `UNCERTAIN` with its `call_id`), fitted to its room (`bounds.fit`) | the reply | [now] |
+| `Recorded.drop_released(s)` | drops told `DONE` records below `low` | — | [now] |
+| `Service.reply(ctx, job, out)`, `answer_later(ctx, job, out)` | sends one reply on the call's end if it is still there; records an answer decided by a handler | the reply; — | [now] |
+| `Service.send_answers(ctx)` | sends owed answers, committing between batches only for size | replies | [now] |
+| `Service.close_returned(ctx)`, `closed(s, ends)` | closes channels given back with nothing unread and not in `needs`, and drops their records (a record that is not `DONE` stays; `ToolService.closed` drops their resolvers) | `close` | [now] |
+| `Service.needs(s)` (and `Recorded`, `ToolService` overrides) | the ends that must stay open: a waiting job's end, an `INTENT`, an untold or `UNCERTAIN` record | pure | [now] |
+| `ToolService.upkeep(ctx)` | README §8a's five jobs and no others: `send_answers`, `release_keys`, `end_resolvers`, `close_returned`, `drop_released`. It never starts a request and never reads a backend or the ledger | replies, transfers, closes | [now]; loses `keep_what_came` [change 1] |
+| `ToolService.next_call(s)` | which job of `work` to take: `LOCAL` calls first, then the oldest; a `READS` call passes older ones only while the ledger is unusable. An executor may narrow it | pure (reads the ledger's usability) | [now]; local first [change 4] |
+| `ToolService.serve_call(ctx, job)` | serves **one** call by its class path (§II.3.1): repeat, bound, intent, invocation, answer. The calling state commits the result | the backend (`invoke`), the ledger; commits the intent | [now] |
+| `ToolService.lost_intents(s)` | the `INTENT` records a lost activation left | pure | [now] |
+| `ToolService.recover(ctx, k)` | closes one lost intent: the ledger row unsettled (or `never_started` with no reservation), the answer `uncertain {call_id}`; a local operation is done now | the ledger; the reply | [now] |
 
-**`ServiceState`** (`keyed.py`) [now]
+### II.2.2 Answer correlation (an executor's own calls to others)
 
-| Field | Type, initial | Fact | Changed by | Invariant, max |
+| Function | What it does | Sends / outside | Mark |
+|---|---|---|---|
+| `Service.call(ctx, to, req, purpose, about)` | sends `call {key, req}` under the next own key and records `Pending {to, req, purpose, about}` | the call | [now] |
+| `Service.on_reply` → `settled` (H12, H13) | a `reply` matching `calls[key]` by end and request: popped, the key marked answered (`links`), the executor's `answered(ctx, key, call, out)` called; anything else `strays += 1` | — | [now] |
+| `answered(ctx, key, call, out)` | the executor's own handler of its replies (a hook) | — | [now] |
+| `Service.release_keys(ctx)` | `release {below}` to a callee for keys whose answers were taken | the release | [now] |
+
+An answer is interpreted against its `Pending` record, written when the call was sent (the end, the request, the
+purpose, what it is about), never against what the executor holds now (README §8c) [now].
+
+### II.2.3 Effect-ledger access (§4.2, §6; `effects.py`)
+
+| Function | What it does | Outside | Mark |
+|---|---|---|---|
+| `effects.ledger(cfg)`, `effects.reported()` | the Worker's ledger; a context that reports an unusable ledger in the Worker's health and raises `Unusable` (`NotHere`) | the ledger file | [now] |
+| `effects.identity(...)`, `effects.Call(tool, s, job, class, commit)` | the call's identity (`ns`, tool, end, key, op, target, the request as identified), `call_id = sha256(JCS(identity))`; a handle on its row | pure | [now] |
+| `Call.unfenced`, `reserve`, `run`, `told`, `unsettled` | the row's life: not fenced; reserved in one durable transaction before the invocation; run and its outcome written; told; unsettled after a lost Worker | the ledger | [now] |
+| `Ledger.usable`, `row`, `resolve`, `rows` | binding and freshness (`ledger_id`, `ledger_seq`); one row; the first resolution kept, in one transaction; rows for the operator | the ledger | [now] |
+| `ToolService.ledger_call(s, k)`, `reserve(s, call)` | the `Call` of a record; the reservation, with `ledger_seq` and `ledger_id` | the ledger | [now] |
+| `ToolService.invoke_once(ctx, k)` | a `nonrepeatable` invocation: reserve, `activation_live`, run once; `NotSent` → `refused(unavailable)`, `Rejected` → `refused(kind)`, anything else → `uncertain` | the backend, the ledger | [now] |
+| `ToolService.invoke_again(ctx, k)` | a repeatable class: reserve (not for `read` or `READS`), run, up to `runtime.FAILURES` tries in this activation; `NotSent` → `Transient` | the backend, the ledger | [now] |
+| `effects.serve(tool, s, job)` | `check_effect`, `record_resolution`, `reconcile`, `unsettled` against the ledger, with the `reconcile` and `gone` hooks; any ledger write comes before the calling state's commit | the ledger; the `reconcile` hook | [now] |
+| `ToolService.act_local(ctx, job)` | a local operation: `describe`, the settlement operations (`effects.serve`, `make_resolver`, `list_unsettled`), else the executor's `local` | the ledger for settlement | [now] |
+| `ToolService.adopt(s, call_id, resolution)`, `resolved(k, resolution)` | a ledger resolution taken into state: the record `DONE` with its resolved answer, the `call_id` out of every resolver | — | [now] |
+| `ToolService.orphans(ctx)` | `UNCERTAIN` records whose calling end and every resolver of them are gone | pure | [now] |
+| `ToolService.adopt_found(s)` | reads the ledger row of each orphan and adopts each resolved one | the ledger (read) | [change 1]: the body of today's `adopting` |
+| `ToolService.adopt_due(ctx)` | orphans exist, `adopt_ms` is set, `now ≥ adopt_next` | pure | [change 3] |
+| `effects.Ledger.reserve`, `run` with an own identity | a call an executor makes for its own effect (Sandbox `release`), under a `call_id` no caller made, reported like any other | the ledger | [change 5] |
+
+### II.2.4 End checks
+
+| Function | What it does | Mark |
+|---|---|---|
+| `ToolService.beyond(r, req)` | why a resolver's holder may not ask this: an operation outside its `rights` (`not_permitted`), a call it does not name (`unknown_call`) | [now]; over every call [change 6] |
+| `ToolService.make_resolver(ctx, job)` | checks `calls` and `rights` (within the asker's; `already_given`; 256 live), duplicates the asking end, records `Resolver {of, by, calls, rights}`; its `ok {ep}` goes in the calling state's commit | [now]; [change 6] |
+| `ToolService.end_resolvers(ctx)` | gives back a resolver whose calls are all settled, over itself (upkeep job 3) | [now]; [change 6] |
+| `ToolService.affects(s, job)`, `over_bound(s, job)`, `tool.unresolved(s, via)` | whether a call may have an effect; whether its end is at 64 unsettled calls | [now] |
+| `Service.there(ctx, e)` | whether an end is still in the view | [now] |
+
+### II.2.5 Result forms
+
+| Function | What it does | Mark |
+|---|---|---|
+| `protocol.ok`, `refused`, `uncertain`, `uncertain_call`, `outcome`, `is_answer`, `ok_end` | the three answers and their reading | [now] |
+| `bounds.fit(out, limit, ran)`, `Service.bounded`, `effects.bounded` | an answer cut to its room: `refused(result_too_large)` when nothing ran, `ok {truncated, bytes}` when it ran | [now] |
+| `ToolService.described(s)`, `revision(s, op)`, `fences(s)` | `describe.effects`, `ops[op].revision`, the fences it can establish (§4.3) | [now]; `timed.adopt_ms` [change 3] |
+| `ToolService.list_unsettled(s, of, r, req)`, `tool.is_page(req)` | an `unsettled` page (§5), oldest first, with `next`; a well-formed page request | [now]; [change 6] |
+
+### II.2.6 Pure checks (§5, §6; `effects.py`, `tool.py`)
+
+| Function | What it decides | Mark |
+|---|---|---|
+| `effects.check(tool, s, row, disposition, evidence, by)` | `check_effect`: allowed with which `basis`, or `why` not | [now] |
+| `effects.fence(tool, s, row)`, `passed_deadline`, `workers_done` | which permanent fence holds | [now] |
+| `effects.superseding(tool, s, row, by)` | every condition of "Closings" (§6) | [now] |
+| `effects.checkable(req)`, `is_resolution`, `uncertain(row)`, `repeatable(row, now)` | the form of settlement requests; whether a row is unsettled; whether a `deduplicated` call may still be made again | [now] |
+| `tool.stricter(*classes)` | the stricter class | [now] |
+
+Timing helpers (`Deadline`, `expired`, `wait_plan`, `WaitRec`) are `timing.md`'s (§III.1), not this library's.
+
+### II.2.7 Records
+
+**Format.** Each executor sets its own `format`. **[change 1, 3]** `ToolState` changes, so every type that holds it
+bumps its format by one (each specification says so). No state of the old format is read; no converter.
+
+`ServiceState` (`keyed.py`) [now]: `format`; `next_key` (own calls, only grows); `calls: dict[int, Pending]` (own calls
+not answered); `links: dict[Endpoint, Link {low, next, owed}]` (per callee end); `answers: list[Answer]` (decided by a
+handler, not sent; with `work`, < 32 before a new call is read); `strays` (a counter).
+
+`RecordState` (`record.py`) [now]: `work: list[Job]` (read, not served); `record: list[Kept]` (one per `(via, key)`
+served and kept, within `bounds.state()`); `low: dict[Endpoint, int]` (released keys, only grows). **`Kept`**: `job`;
+`st` (`INTENT` → `UNCERTAIN` → `DONE`, or `INTENT` → `DONE`); `out` (the answer sent); `call_id`; `made` (`[right,
+commit]` of its intent); `given` (what `prepare` put aside).
+
+`ToolState` (`tool.py`):
+
+| Field | Type, initial | Fact | Invariant | Mark |
 |---|---|---|---|---|
-| `format` | `int`, the type's | layout of this state | never | constant |
-| `next_key` | `int`, 0 | next key of its own calls | `call` | only grows |
-| `calls` | `dict[int, Pending]`, `{}` | own calls not yet answered: `Pending {to, req, purpose, about}` | `call` adds; H12 removes | — |
-| `links` | `dict[Endpoint, Link]`, `{}` | per callee end, `Link {low, next, owed}`, for releases | `call`, `settled`, `release_keys`, `closed` | one per callee end |
-| `answers` | `list[Answer]`, `[]` | answers decided by a handler, not yet sent | handlers add; upkeep (1) empties | counts in `waiting`: with `work`, < 32 before a new call is read |
-| `strays` | `int`, 0 | messages read and dropped | handlers | counter |
+| `resolvers` | `dict[Endpoint, Resolver {of, by, calls, rights}]`, `{}` | resolver ends, by the executor's own end | ≤ 256; `calls` ⊆ unsettled `call_id`s of `of`, or `null` for one over every call; rights never wider than the asker's | [now]; `null` [change 6] |
+| `ledger_id`, `ledger_seq` | `str` `""`; `int` 0 | the ledger it is bound to; the highest reservation committed | set once; only grows | [now] |
+| `adopt_ms` | `int \| null`, 60 000 | the adoption setting (README §8b); `null`: off | constant; > 0 when set | [change 3]: replaces `adopt_wait_ms` |
+| `adopt_next` | `int`, 0 | the earliest Worker-clock time the ledger is read again for orphans | — | [now] |
+| `waits`, `wait_seq`, `last_spawn_ms` | `list[WaitRec]` `[]`; `int` 0; `int` 0 | the tracked Waits the executor spawned (`WaitRec.id` names the duty); the last id; the time of the last spawn (`timing.md` rule B3) | `len(waits) ≤ max_waits` | [change 3] |
+| `max_waits` | `int`, 2 | the bound of tracked Waits (rule B5) | constant, ≥ 1 | [change 3] |
+| `step`, `tick_ms`, `adopt_wait_ms` | removed: `step` is each executor's own | — | — | [change 1, 3] |
 
-**`RecordState`** (`record.py`) [now]
+**Invariants** [now]: `st is DONE` ⇔ `out` is not `uncertain`, and `out` is the answer sent; a record that is not `DONE`
+is never removed by a release or a closed channel; `count(st is not DONE and via = e) ≤ 64` for new effects through
+`e`; an `INTENT` exists only between its intent commit and its result commit in one activation, or until a later
+activation recovers it.
 
-| Field | Type, initial | Fact | Changed by | Invariant, max |
-|---|---|---|---|---|
-| `work` | `list[Job]`, `[]` | calls read and not served: `Job {via, key, req}` | H8 adds; `SERVE` removes | `len(answers) + len(work) < 32` before a new call is read |
-| `record` | `list[Kept]`, `[]` | every served call still kept | `SERVE`, `RECOVER`, `ADOPT`, resolutions, upkeep (4), (5) | one per `(via, key)`; within `bounds.state()` with owed room |
-| `low` | `dict[Endpoint, int]`, `{}` | per calling end, keys below it are released | H11, `closed` | only grows per end |
+**Waits of several duties.** An executor with several timed duties keeps one `waits` list. The state that owns a duty
+plans the Waits for that duty's due (`timing.wait_plan` over its own due and the `WaitRec`s whose `id` names its
+duty); all of them count against `max_waits`. A state never spawns or gives back a Wait of another duty, except an
+ending state, which gives back every one (rule B7).
 
-**`Kept`**: `job`; `st` (`INTENT` → `UNCERTAIN` → `DONE`, or `INTENT` → `DONE`); `out` (the answer sent); `call_id`
-(its ledger name); `made` (`[right, commit number]` of its intent); `given` (what `prepare` put aside). Formal's
-`intent(q)` is `INTENT` or `UNCERTAIN`; `UNCERTAIN` only adds that the caller was told.
+## II.3 What `serve_call` does, and the hooks it calls
 
-**Due times and Waits** [change 3]. A timed duty keeps its due time in committed state (`adopt_next` here; a
-service's own `*_ms` fields or `Deadline` records, `timing.md` §III.1). The live Waits are `WaitRec {id, ep,
-until_ms}` records in `waits`. There is no per-duty wake record: one Wait covers the earliest due of all duties.
+### II.3.1 The steps of one call
 
-**`ToolState`** (`tool.py`)
-
-| Field | Type, initial | Fact | Changed by | Invariant, max |
-|---|---|---|---|---|
-| `resolvers` [now] | `dict[Endpoint, Resolver]`, `{}` | by the Tool's own end: `Resolver {of, by, calls, rights}` | `make_resolver` adds; a resolution removes from `calls`; upkeep (3) gives back; `closed` drops | ≤ 256; `calls` ⊆ unsettled `call_id`s of `of`; rights never wider than the asker's |
-| `ledger_id` [now] | `str`, `""` | the ledger it is bound to | first reservation | set once |
-| `ledger_seq` [now] | `int`, 0 | highest reservation committed | each reservation | only grows; a ledger ending below it is stale |
-| `step` [now] | `SERVE \| RECOVER \| ADOPT \| <the service's own>`, `SERVE` | the control state | `ctx.enter` in state functions | `RECOVER` only while an `INTENT` entry exists |
-| `adopt_ms` [change 3] | `int \| null`, `60 000` | the adoption setting (README §8b); replaces `adopt_wait_ms`; `null`: off | creator only | constant; `> 0` when set |
-| `adopt_next` [now] | `int`, 0 | the earliest Worker-clock time `ADOPT` reads the ledger again | `ADOPT` | — |
-| `waits` [change 3] | `list[WaitRec]`, `[]` | the live Waits it spawned | `WAKE` and ending states add and give back; H16 removes | `len ≤ max_waits` |
-| `wait_seq` [change 3] | `int`, 0 | the last Wait `id` | `WAKE` | only grows |
-| `max_waits` [change 3] | `int`, 2 | the bound of live Waits (`timing.md` rule B5), a policy default | creator only | constant; ≥ 1 |
-| `tick_ms` | removed **[change 2]** | — | — | — |
-
-**Invariants across fields** [now].
-- `st is DONE` ⇔ `out` is not `uncertain`, and `out` is the answer sent (`Recorded.settle`, `ToolService.settle`).
-- A `Kept` with `st is not DONE` is never removed by a release or a closed channel (`drop_released`, `closed`).
-- `count(st is not DONE and via = e) ≤ 64` for new effects through `e` (`over_bound`).
-- An `INTENT` entry exists only between its intent commit and its result commit in one activation, or until the next
-  activation recovers it.
-
-## II.5 State functions
-
-### II.5.1 Upkeep and the selector
-
-**Upkeep** (`ToolService.upkeep`) runs at the top of every state function, shared states and the service's own. It
-does README §8a's five things and no others **[change 1]**: (1) send owed replies (`send_answers`, a commit between
-batches only for size); (2) release answered keys of its own calls (`release_keys`); (3) give back settled resolvers
-(`end_resolvers`); (4) close channels given back with nothing unread, with their records (`close_returned`,
-`closed`); (5) drop strays: told records below `low` (`drop_released`). It never starts a request and never reads a
-backend or the ledger.
-
-`keep_what_came` (commit what was read when it might not fit with the first answer) is not upkeep. It is the first
-step of every state that answers calls (`SERVE`, `RECOVER`, and a service's own answering states) **[change 1]**.
-
-**The selector** `select(ctx)` **[change 1]** is a pure function. It reads state, the view and the Worker clock, and
-starts nothing. It names the state that must act after `SERVE`'s batch, in this order: the service's own state
-(`select_own(ctx)`, §II.5.4), then `ADOPT` when `adopt_due(ctx)`, then `WAKE` when `wait_plan(due_times(ctx), waits,
-max_waits)` asks for a spawn or a give-back, else `None`. `None` means a plain rest with **no hint**; a message wakes
-the executor (a Wait's `woke` included). No state releases with `RetryLater` for a timed
-duty **[change 2]**. `NotHere` and `Transient` still end an activation with nothing committed past the last commit,
-and the Worker retries or another Worker serves (README §3).
-
-`adopt_due(ctx)` **[change 3]**: `adopt_ms` is not `null`, orphans exist, and `now ≥ adopt_next`. `due_times(ctx)`
-**[change 3]** is the list of due times of every pending timed duty: `adopt_next` while orphans exist and `adopt_ms` is
-set, plus what the service's own `due_times` hook adds (§II.5.4). An *orphan* is an `UNCERTAIN` entry whose calling end and every
-resolver of it are gone.
-
-### II.5.2 The shared states
-
-| State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery, Worker lost before / after each commit | Code function |
-|---|---|---|---|---|---|---|---|
-| `SERVE` [change 1] | serve each call in `work`, local calls first, one commit per call | creation; entered by every other state when done; a message | the backend through `invoke`; the ledger (`reserve`, `run`, `told`, `row`, `resolve`); `reconcile` and `gone` hooks for settlement calls | per call: one, or two for a `nonrepeatable` call or an `uncertain` (intent, then result and reply) | `RECOVER` (guard a); `select(ctx)`; else rest | §II.5.3 table | `ToolService.serve` |
-| `RECOVER` [now] | answer `uncertain` once for each intent a lost activation left | an `INTENT` entry at `SERVE`'s start | the ledger: mark the row `unsettled`, or `never_started` if no reservation | one per entry, its new status and its reply; the last holds `enter(SERVE)` | `SERVE` | before an entry's commit: still `INTENT`, the ledger mark is idempotent, the reply goes once with the commit; after: `UNCERTAIN`, reply out | `ToolService.recovering` → `recover` |
-| `ADOPT` [change 3] | take the operator's ledger resolution for each orphan, and fix the next look | `adopt_due(ctx)` | the ledger: `row` per orphan (no write) | one: the adopted entries, `adopt_next = now + adopt_ms`, `enter(SERVE)` | `SERVE` | before: nothing changed, the ledger read again; after: entries `DONE`, upkeep (4) closes their channels | `ToolService.adopting` |
-| `WAKE` [change 3] | keep the Waits: spawn one for the earliest uncovered due, give back those no longer needed (`timing.md` rules B3, B5, B6) | `wait_plan(due_times(ctx), waits, max_waits)` is not `(None, [])` | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | one: the spawn, the transfers, `waits`, `wait_seq`, `enter(SERVE)` | `SERVE` | before: nothing spawned, `WAKE` runs again; after: the Waits are as recorded | `ToolService.waking` |
-
-**`SERVE` in order** (`ToolService.serve`):
-- (a) An `INTENT` entry in `record` (`lost_intents`) → enter `RECOVER`, nothing served. No activation of `SERVE`
-  leaves one committed, so a lost Worker left it.
-- (b) Upkeep; then `keep_what_came`.
-- (c) While `next_call(s)` gives a job: remove it from `work`, `serve_call`, **commit**. `next_call` takes local calls
-  (`LOCAL`: `describe`, the settlement operations, a service's own local operations) before calls that invoke the
-  backend **[change 4]**. So a settlement call never waits behind an invocation whose backend this Worker cannot
-  reach. Among the rest it takes the oldest; a `READS` call passes older ones only while the ledger is unusable [now].
-- (d) Upkeep; then `select(ctx)`: enter the state it names, or rest.
-
-`RECOVER`, `ADOPT` and `WAKE` never rest; an unusable ledger ends the activation with `NotHere` and nothing committed.
-
-### II.5.3 `SERVE`: the steps of one call
-
-`serve_call(ctx, job)` [now], in order:
+`ToolService.serve_call(ctx, job)` [now], in order:
 1. `repeated` → the recorded answer, or `refused(conflict)`. Ends.
 2. **`nonrepeatable`** (`serve_once`): for an invocation, `unfit` → the 64 bound (`over_bound`) → `reachable` →
    `activation_live` → `commits_left(2)` → the ledger identity (`ledger_call`, `unfenced`). Then append `Kept`
-   (`INTENT`, `call_id`, `given = prepare`), **commit** the intent, `invoke_once` (`reserve`, `activation_live`, run
-   once) or `act_local`, `settle`. The per-call commit holds the result and the reply. Formal SEL4's order: the
-   result of a `nonrepeatable` call is committed only over its intent committed before (T2), and `uncertain` is
-   answered only for such an intent (T3).
-3. **`read`, `idempotent`, `deduplicated`**: the bound; append `Kept`; `act_local`, or `invoke_again` (`reachable`;
-   reserve in the ledger except for `read` and `READS`; run; up to `runtime.FAILURES` attempts). If the outcome is
-   `uncertain`, or the ledger says "never again": **commit** the intent first, then `settle`. Else `settle` (the
-   per-call commit holds the result and the reply).
+   (`INTENT`, `call_id`, `given = prepare`), **commit** the intent, `invoke_once` or `act_local`, `settle`. The calling
+   state's next commit holds the result and the reply. Formal SEL4: the result of a `nonrepeatable` call is committed
+   only over its intent committed before (T2), and `uncertain` is answered only for such an intent (T3).
+3. **`read`, `idempotent`, `deduplicated`**: the bound; append `Kept`; `act_local`, or `invoke_again`. If the outcome is
+   `uncertain`, or the ledger says "never again": **commit** the intent first, then `settle`. Else `settle`.
 4. **Settlement operations** (`act_local` → `effects.serve`): local, never reserved; the ledger must be usable, else
-   `NotHere` and nothing committed.
-   - `check_effect`, `unsettled` (`list_unsettled`): read the ledger row (for `check_effect`, also the `reconcile` and
-     `gone` hooks); no ledger write.
-   - `record_resolution`: the `check_effect` test of the same disposition (`refused(disallowed: <why>)` if it fails,
-     nothing written); then the ledger write `resolve` (one durable transaction that keeps the first resolution); then
-     in state the `UNCERTAIN` entry becomes `DONE` with the resolved answer and its `call_id` leaves every resolver
-     (`adopt`, `resolved`); `ok {recorded}` or `already_resolved` from what the ledger kept.
-   - `reconcile`: a resolution already in the ledger answers, the backend not asked. Otherwise the `reconcile` hook,
-     once. On `happened` or `not_happened`: the ledger write `resolve` with `{resolution_id: "reconcile:" + call_id,
-     by: <this Tool>, basis: "reconciled", retry: "new_call_allowed" | "none"}`, then the state change as for
-     `record_resolution`. On `unknown`: nothing written.
-   - `resolver` (`make_resolver`): a duplicate of the asking end, its `Resolver` record and the `ok` in one commit.
-   - Any ledger write comes **before** the per-call commit, which holds the state change and the reply together.
+   `NotHere` and nothing committed. `check_effect` and `unsettled` only read. `record_resolution` tests the same
+   disposition first (`refused(disallowed: <why>)`), then `resolve` in the ledger, then `adopt`. `reconcile`: a
+   resolution already in the ledger answers; else the `reconcile` hook once; a definite answer is written with
+   `{resolution_id: "reconcile:" + call_id, by: <this Tool>, basis: "reconciled"}` and adopted; `unknown` writes
+   nothing. `resolver`: `make_resolver`. Any ledger write comes before the calling state's commit.
+
+**Interpreted against what was recorded.** The class a call is served under and its identity (end, key, the request
+as identified, target, and so the principal and scope a credential reference stands for) are fixed in its record and
+its ledger row at its first serving. A late or recovered outcome is recorded under them, never under the executor's
+current values (README §8c) [now: `Kept`, `effects.identity`].
 
 **Recovery, Worker lost** [now]:
 
 | Lost after | State found | Next activation | Outside |
 |---|---|---|---|
 | a handler's read, before any commit | message unread again | read again | nothing |
-| an upkeep or `keep_what_came` commit | answers sent or `work` kept | continues | nothing |
-| the intent commit (`nonrepeatable`), before the reservation | `INTENT` | `RECOVER`: row `never_started`, answer `uncertain`; `check_effect(not_happened)` allowed by `never_started` | nothing sent |
-| the reservation, during or after the call | `INTENT` | `RECOVER`: row unsettled, answer `uncertain`; never invoked again | may have happened |
-| the per-call result commit | `DONE`, reply sent | nothing to do | as answered |
-| before the result commit, `read`/`idempotent`/`deduplicated` | call in `work` (or unread) | made again; for `deduplicated` only within `dedup_ttl_ms`, then intent committed and `uncertain` | harmless by class |
-| `record_resolution`'s ledger write, before its commit | ledger resolved; entry `UNCERTAIN`; call in `work` or unread | served again: `resolve` returns the kept resolution, the same `resolution_id` is `ok {recorded}`; if the calling end is gone meanwhile, `ADOPT` takes it | nothing |
-| `reconcile`'s hook, before its ledger write | entry `UNCERTAIN` | served again: the hook is asked again and gives the same definite answer (§II.5.5) | only what the hook does, once per `call_id` |
-| `reconcile`'s ledger write, before its commit | ledger resolved; entry `UNCERTAIN` | answered from the ledger, the hook not asked | nothing |
+| the intent commit (`nonrepeatable`), before the reservation | `INTENT` | `recover`: row `never_started`, `uncertain`; `check_effect(not_happened)` allowed by `never_started` | nothing sent |
+| the reservation, during or after the call | `INTENT` | `recover`: row unsettled, `uncertain`; never invoked again | may have happened |
+| the result commit | `DONE`, reply sent | nothing | as answered |
+| before the result commit, `read`/`idempotent`/`deduplicated` | call in `work` (or unread) | made again; `deduplicated` only within `dedup_ttl_ms`, then intent and `uncertain` | harmless by class |
+| `record_resolution`'s ledger write, before the commit | ledger resolved; record `UNCERTAIN` | served again: the same `resolution_id` is `ok {recorded}`; an orphan meanwhile is adopted | nothing |
+| `reconcile`'s hook, before its ledger write | record `UNCERTAIN` | served again: the hook gives the same definite answer (§II.3.2) | only what the hook does, once per `call_id` |
+| `reconcile`'s ledger write, before the commit | ledger resolved | answered from the ledger, the hook not asked | nothing |
 
 **The window that remains** [now, documented]: between the Engine revoking the activation's right and the first byte
-of the call, `activation_live` narrows but does not close the window. Only the other system could refuse such a late
-call.
+of the call, `activation_live` narrows but does not close the window. Only the other system could refuse a late call.
 
-### II.5.4 What a service adds: its own states and hooks
-
-A service built on `ToolService` adds the states of its other responsibilities (retry scheduling, sweeps, lifecycle,
-ending), each one responsibility, in its own Part II. The shared code gives these hooks, and only these:
-
-| Hook | What it may do | What it may not do |
-|---|---|---|
-| `select_own(ctx) -> state \| None` [change 1, renamed from `after_serving`] | a pure lookup: name the service's own state that has work, in its stated order | start anything; read a backend |
-| an own `@state` | its one responsibility. It begins with guard (0) "something read is `SERVE`'s → enter `SERVE`" unless it answers calls itself, then upkeep. It ends by entering `SERVE` or a state of its own. It rests with no hint. It may call the service's own ledger for its own effect (Sandbox `release`, under a `call_id` no caller made, with the class it declares) | serve calls of `SERVE`'s kind; release with `RetryLater` for a timed duty; spawn or give back Waits (`WAKE` does) |
-| `due_times(ctx) -> list[int]` [change 3] | a pure lookup: add the due times of the service's own pending timed duties | start anything |
-| `next_call(s)` | narrow which jobs `SERVE` takes (Model: not those waiting for a retry) | start anything |
-| `serve_call`, `serve_once`, `act_local`, `local`, `invoke`, `prepare`, `unfit`, `reachable`, `recover` | add steps of serving **that call**: validation, the class it is recorded under, its outcome, the due time of a pending duty for it | change the executor's lifecycle stage; schedule a sweep; spawn a Wait or call another executor; give back ends other than the call's own |
-| `lost_intents(s)` | leave out an intent the service answers itself (Workspace's accepted `close`) | — |
-| `answered(ctx, key, call, out)` | the handler of replies to the service's own calls | send, call, commit |
-| `upkeep` extension | only README §8a's five things (dropping settled records of its own, giving back ends it owes) | decide, read a backend, start a request |
-
-**Timed duties [change 3]** (Pattern B, `timing.md` §III.2). A service's duty with a time (a retry, a sweep, a
-lookup) keeps its due time in its state and lists it through `due_times`. The state that owns the duty fixes the time in
-its commit (`SERVE` may fix it for a call in that call's commit). The shared `WAKE` keeps a Wait for the earliest due;
-H16 digests `woke`; the owning state, chosen by `select_own` when `now ≥` its due, re-checks its own condition. A duty
-settled first simply leaves `due_times`; `WAKE` gives back a Wait no due needs. **Ending:** a service's ending state gives
-back every live Wait (rule B7) before its own ends.
-
-**Where settlement is served.** Settlement stays in `SERVE` when it is local bookkeeping (the ledger row and the
-record). A service whose settlement writes or reads its backend (Auth's `reconcile` writes its store) serves it in a
-state of its own (Auth `SETTLE`), routed by `next_call` and `select_own`; that state calls `serve_call` per call, so the
-per-call path stays the shared one.
-
-### II.5.5 Backend interface
-
-What a subclass gives (`tool.py`) [now]:
+### II.3.2 Hooks a subclass gives (`tool.py`) [now]
 
 | Hook | Meaning |
 |---|---|
-| `effect` / `class_of(s)` | the class of the type, or of the executor fixed in its state |
-| `invoke(s, job) -> answer` | the outside operation. Returns `ok`, `refused` or `uncertain`, or raises |
-| `reachable(s, job)` | raises `NotHere` if this Worker cannot reach the backend: nothing recorded, another Worker serves |
+| `effect` / `class_of(s)` | the class of the type, or of the executor, fixed in its state |
+| `invoke(s, job) -> answer` | the outside operation: returns `ok`, `refused` or `uncertain`, or raises `NotSent`, `Rejected(kind)`, `Unknown` (any other exception counts as `Unknown`, README §3) |
+| `reachable(s, job)` | raises `NotHere` if this Worker cannot reach the backend: nothing recorded |
 | `unfit(s, job)` | a refusal decided before any intent |
 | `prepare(s, job)` | what goes into the intent's commit besides the request |
-| `local(ctx, job)` | a `LOCAL` operation: state changes only |
-| `target`, `identified`, `shown` | the call identity's target (never a secret), the request as identified (credential references left out), what the ledger shows |
+| `local(ctx, job)` | a `LOCAL` operation of its own: state changes only |
+| `target`, `identified`, `shown` | the identity's target (never a secret); the request as identified (credential references left out); what the ledger shows |
 | `client_wait_ms`, `effect_deadline_ms`, `dedup_ttl_ms`, `retain_results` | declared limits; `None` means no guarantee |
-| `reconcile(s, call_id, row)` | `happened` / `not_happened` / `unknown`, if the backend can tell. Called by `reconcile` and by `check_effect`, possibly again after a lost Worker, so it must be repeatable per `call_id`: asked again it gives the same definite answer, and any backend write it makes is done under `call_id` and leaves the same state when repeated |
-| `gone(s, row)`, `outdated(s, row)` | whether every local process of the call is proven ended; whether its version condition no longer holds at a backend whose versions never recur |
-| `achieved(s, wanted, req, result)` | whether a later call's recorded result shows the effect of a `SUPERSEDABLE` operation achieved |
+| `reconcile(s, call_id, row)` | `happened` / `not_happened` / `unknown`, if the backend can tell; repeatable per `call_id` (the same definite answer; any backend write under `call_id`, the same when repeated) |
+| `gone(s, row)`, `outdated(s, row)` | every local process of the call proven ended; its version condition no longer holds at a backend whose versions never recur |
+| `achieved(s, wanted, req, result)` | a later call's recorded result shows the effect of a `SUPERSEDABLE` operation achieved |
 | `op_schema(op)` | the input schema, for `revision` |
-
-**What `invoke` raising means** [now]. `NotSent` (nothing reached the other system), `Rejected(kind)` (it did
-nothing) or `Unknown` (sent, no usable answer); any other exception counts as `Unknown` (README §3).
-- In `invoke_once`: `NotSent` → `refused(unavailable)`; `Rejected` → `refused(kind)`; anything else → `uncertain`.
-- In `invoke_again`: `NotSent` and a transient failure → `Transient` (nothing recorded, later); `Rejected` →
-  `refused(kind)`; anything else is tried `runtime.FAILURES` times, then `refused(unavailable)` for a read and
-  `uncertain` for a call that may have landed.
 
 **What a backend never decides:** the control state, any message to another executor, any widening of an end's
 authority, the answer to a call already recorded, or when Entelia commits.
 
 **The effect ledger** (`effects.py`, `docs/spec/programs.md` §5.1): a SQLite file per Tool pool, outside the Engine's
-store, never restored with it. A call of class other than `read` is **reserved** in one durable transaction before it
-starts (`Ledger.reserve`). `call_id = sha256(JCS(identity))`. A ledger that is missing, foreign, damaged, stale or
-fenced raises `Unusable`: nothing invoked, nothing answered.
+store, never restored with it. A call of class other than `read` is reserved in one durable transaction before it
+starts. A ledger that is missing, foreign, damaged, stale or fenced raises `Unusable`: nothing invoked, nothing
+answered.
 
-## II.6 Ends
+---
 
-- **Obtained:** the Tool holds its own channel's ends from creation; the parent end of each Wait it spawns
-  (`WAKE`) [change 3].
-- **Passed:** a resolver end, a duplicate of the asking end, transferred with the `ok` of `resolver`
-  (`make_resolver`) [now].
-- **Given back:** a settled resolver goes back over itself (`end_resolvers`) [now]; a channel given back is closed
-  when nothing is unread and `needs` does not name it (`close_returned`) [now], a woken Wait's channel included; a
-  live Wait's end by `WAKE` or the ending state, to cancel it [change 3].
-- **Narrowed:** a resolver is never wider than its asker (`make_resolver`) [now]; a service narrows its own ends in
-  its own specification.
+## II.4 The reference Tool executor: what it provides
 
-## II.7 Lifecycle, timed behaviour, late answers
+`Tool` (`tool.py`) **[change 2]** is `ToolService` with three states of its own. A subclass with `OPS` and `invoke` is a
+working Tool, usable by any caller with an end: `examples/acme-pdf` (`Pdf`) and the test Tools of
+`tests/test_tool_reference.py` are built on it. It has no lifecycle beyond the protocol (§8) and no timed duty but
+adoption.
+
+**Required:** no executor by call. It spawns `std.wait` (`timing.md` Pattern B) for adoption only. Outside Entelia: the
+effect ledger for every class but `read`, and the subclass's backend through the hooks of §II.3.2.
+
+## II.5 Message inventory
+
+| Message | Direction, end | Keyed | Answer forms |
+|---|---|---|---|
+| `call {key, req}`, op in `OPS` | in, calling or resolver end | yes | `reply` with `ok`, `refused(why)`, `uncertain {call_id}` (§5) |
+| `call` malformed, too large, unknown op, released key, while full, a repeat | in, any end | yes | H1–H8 |
+| `release {below}` | in, calling end | no | none |
+| `woke {id}` | in, from a Wait it spawned | no | none (H16) |
+| `reply`, other notices (`withdraw`, `Stop`, …), bytes | in, any end | — | none (counted) |
+| `reply {key, req, out}` | out, on the end of the call | — | — |
+| a resolver end | out, with the `ok` of `resolver`; given back over itself once settled | — | — |
+| `close` of a channel given back | out | — | — |
+| spawn of a `std.wait {until_ms, id}`; its end given back to cancel it | out, by `ADOPT` **[change 3]** | — | `woke {id}` once, unless cancelled |
+
+## II.6 Handlers
+
+H1–H11 and H14–H16 of §II.2.1, as they are. `Tool` adds none. It makes no calls of its own, so H12–H13 only count
+strays.
+
+## II.7 Private state
+
+`ToolState` (§II.2.7) plus `step: SERVE | RECOVER | ADOPT`, initial `SERVE` **[change 2]**. A subclass sets the
+format. Invariant: `step = RECOVER` only while an `INTENT` exists.
+
+## II.8 State functions
+
+| State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery, Worker lost before / after each commit | Code function |
+|---|---|---|---|---|---|---|---|
+| `SERVE` [change 2] | serve each call in `work`, one commit per call | creation; entered by the other states; a message | the backend through `serve_call`; the ledger | `keep_what_came`; per call one, or two (intent, then result and reply) | `RECOVER` (guard a); what `Tool.select` names; else rest, no hint | §II.3.1 | `Tool.serving` → `upkeep`, `keep_what_came`, `next_call`, `serve_call` |
+| `RECOVER` [change 2] | answer `uncertain` once for each intent a lost activation left | an `INTENT` at `SERVE`'s start | the ledger: the row unsettled, or `never_started` | one per intent, with its reply; the last holds `enter(SERVE)` | `SERVE` | before a commit: still `INTENT`, the ledger mark is idempotent, the reply goes once with the commit; after: `UNCERTAIN`, reply out | `Tool.recovering` → `lost_intents`, `recover` |
+| `ADOPT` [change 2, 3] | adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look | `Tool.select`: `adopt_due`, or `wait_plan` for the adoption due asks for a spawn or a give-back | the ledger (`row`, no write) when due; spawn of a `std.wait`, or the transfer of a Wait's end to give it back | one: adopted records, `adopt_next = now + adopt_ms` when it looked, the Waits and `last_spawn_ms`, `enter(SERVE)` | `SERVE` | before: nothing changed; the ledger read again and the Wait planned again; after: records `DONE`, upkeep closes their channels; the Waits as recorded | `Tool.adopting` → `orphans`, `adopt_due`, `adopt_found`, `timing.wait_plan` |
+
+**`SERVE` in order** (`Tool.serving`): (a) an `INTENT` (`lost_intents`) → enter `RECOVER`, nothing served; (b) upkeep,
+then `keep_what_came`; (c) while `next_call` gives a job: remove it from `work`, `serve_call`, **commit**; (d) upkeep,
+then `Tool.select`: enter what it names, or rest with no hint. A message wakes it, a Wait's `woke` included.
+
+**`Tool.select(ctx)`** [change 2], a pure lookup: `ADOPT` under its entry condition, else `None`. The adoption due is
+`adopt_next` while orphans exist and `adopt_ms` is set, else none.
+
+**`ADOPT` in order** (`Tool.adopting`): upkeep; if `adopt_due`: `adopt_found`, then `adopt_next = now + adopt_ms`; then
+`wait_plan` over the adoption due (none once no orphan is left): give back each Wait it names, spawn the one it names;
+one commit with `enter(SERVE)`. An unusable ledger ends the activation with `NotHere` and nothing committed.
+
+## II.9 Ends
+
+- **Obtained:** its own channel's ends from creation; the parent end of each Wait `ADOPT` spawns.
+- **Passed:** a resolver end, a duplicate of the asking end, with the `ok` of `resolver` (`make_resolver`) [now].
+- **Given back:** a settled resolver over itself (`end_resolvers`) [now]; a channel given back, when nothing is unread
+  and `needs` does not name it (`close_returned`) [now], a woken Wait's channel included; a tracked Wait's end, by
+  `ADOPT`, once no orphan needs it [change 3].
+- **Narrowed:** a resolver is never wider than its asker (`make_resolver`) [now].
+
+## II.10 Lifecycle, timed behaviour, late answers
 
 **Lifetime and clean-up** [now]:
 
@@ -615,24 +636,26 @@ fenced raises `Unusable`: nothing invoked, nothing answered.
 | a calling channel | given back, nothing unread, and `needs` no longer names it |
 | a ledger row | the operator's `prune`, once settled and no backup can execute it again |
 
-**Timed behaviour** [change 3]. The shared code has one timed setting, `adopt_ms` (default 60 s; `null`: orphans are
-never adopted, and their channels stay open until a resolution comes through the protocol). While orphans exist,
-`adopt_next` is in `due_times`, so `WAKE` keeps a Wait for it and `ADOPT` runs when it comes, with no other traffic. Pattern
-B; precision as `timing.md` Part I §8.
+`Tool` has no ending word (§8): it ends with its creator's lifecycle.
+
+**Timed behaviour** [change 3]. One timed setting, `adopt_ms` (default 60 s; `null`: orphans are never adopted, and their
+channels stay open until a resolution comes through the protocol). Pattern B (`timing.md` §III.2): `ADOPT` keeps the
+Wait for `adopt_next` itself while orphans exist and gives it back when none is left. It re-checks `adopt_due` against
+the clock: a `woke` is a wake, never proof.
 
 **Late answers.** A Tool has no deadline on its callers; a caller's deadline is the caller's (README §8c). A backend
-answer that comes after the Worker stopped waiting is not seen at all: the attempt counts as `Unknown`. A `woke`
-for a Wait no longer recorded is digested and dropped (H16).
+answer that comes after the Worker stopped waiting is not seen: the attempt counts as `Unknown`. A `woke` for a Wait
+no longer tracked is dropped (H16).
 
 **Trust boundary.** The record, the 64 bound and the fences are kept by the Worker's own code; only the backend's own
 refusal of late requests makes `deadline` real.
 
-## II.8 Replaceability
+## II.11 Replaceability
 
 An independent implementation honours Part I only: the envelope and repeat rules (§4.1, §7), the three answers and
 their promises (§5, §6), the settlement operations and resolvers where the class is not `read`, `describe.effects`
-and `timed`, the limits (§9). It may keep any state, any number of control states, any ledger, any way of waiting.
-These checks apply to it from outside:
+and `timed`, the limits (§9). It may keep any state, any control states, any ledger, any way of waiting, and use none
+of the library. These checks apply to it from outside:
 - every class: the backend fails before sending, is rejected, and is lost after sending; the answer is `refused`,
   `refused(kind)`, and `uncertain` (or a retry for `read`), never `refused` after a possible effect;
 - repeat with the same key and request; the same key with another request → `conflict`; a released key → `released`;
@@ -644,7 +667,7 @@ These checks apply to it from outside:
   resolver where the first decision wins, a duplicate of the calling end that gets `unknown_call`;
 - release and closing never drop an unsettled call; a notice the Tool does not accept never blocks giving its end back.
 
-The same suite passes against `ToolService` with its record in another layout, and against an independently written
+The same suite passes against `Tool`, against each resource executor of SEL, and against an independently written
 Tool (no `entelia_std.tool`), with `examples/compositions/word_count.py` unchanged; no Registry, Provider or Agent is
 needed; a Tool restart is seen only through the three answers.
 
@@ -657,39 +680,46 @@ needed; a Tool restart is seen only through the three answers.
    `check_effect(c5, not_happened)` → `{allowed: false, why: may_still_complete}`; `check_effect(c5, happened)` →
    `{allowed: true, basis: statement}`; commits its decision; `record_resolution(c5, …)` → `ok {recorded: r}`;
    `call(5)` again → `ok {resolved: happened}`.
-4. **Stopped:** the caller gives its end back with `c5` unsettled. The end stays open at the Tool. The operator
-   resolves `c5` in the ledger. At `adopt_next` the Wait spawned by `WAKE` sends `woke`; `SERVE` selects
-   `ADOPT`, which makes the entry `DONE`; upkeep closes the channel.
+4. **Stopped:** the caller gives its end back with `c5` unsettled. The end stays open at the Tool. `SERVE` selects
+   `ADOPT`, which spawns a Wait until `adopt_next`. The operator resolves `c5` in the ledger. `woke` → `SERVE` selects
+   `ADOPT`, due: the record becomes `DONE`, no orphan is left, so no Wait is planned; upkeep closes the channel.
 5. **Recovered:** Worker lost after the reservation of `c6`. Next activation: `SERVE` finds the `INTENT` → `RECOVER`
    → `reply(6, uncertain{c6})` → `SERVE`. The caller asks `resolver {calls: [c6], rights: [check, settle]}` →
    `ok {ep}`, and passes `ep` up in its own `ok`.
 
-## II.9 Changes from d0172a4
+## II.12 Changes from d0172a4
 
-1. **`SERVE` serves; the choice of the next state is one pure selector; upkeep has three jobs.** `ToolService.serve`
-   keeps guard (a) and the per-call loop, and calls `select` after its batch. New `ToolService.select` (own state,
-   then `ADOPT`, then `WAKE`). `after_serving` is renamed `select_own` in every service. `upkeep` loses `keep_what_came`, which
-   `serve`, `recovering` and each service's answering states call first. Regression tests
-   (`tests/test_tool_reference.py`): `test_serve_calls_the_selector_only_after_its_batch`;
-   `test_upkeep_never_commits_what_was_read_and_never_starts_a_request` (a check over every commit of the suite:
-   `next_key` unchanged across upkeep); `test_keep_what_came_precedes_the_first_answer_of_each_answering_state`.
-2. **No rest with a hint for a timed duty.** Remove `ToolService.rest_timed`, `dues`, `clock_ms`, the `tick_ms`
-   field, `LEDGER_AGAIN_MS` and the module `std/src/entelia_std/timed.py`. `ToolService.check` drops `tick_ms`.
-   Regression: `test_a_quiet_tool_releases_with_no_hint` (no `RetryLater` raised by any shared state, in every
-   trace of the suite).
-3. **Adoption and every timed duty through Waits (Pattern B).** New `ToolService.woke` (H16), `ToolService.waking`
-   (`WAKE`), the hook `due_times` and the selector's `WAKE` branch (`wait_plan`, `timing.md` §III.1); fields `adopt_ms`
-   (replaces `adopt_wait_ms`), `waits`, `wait_seq`, `max_waits`; `ToolService.adopting` sets `adopt_next` only;
-   `described` adds `timed.adopt_ms`; the ending path gives back live Waits. Format bump for every `ToolService` type.
-   Regression tests: `test_adoption_is_woken_by_a_wait_with_no_other_traffic`;
-   `test_wake_keeps_at_most_two_waits_and_cancels_the_latest_for_an_earlier_due`;
-   `test_a_stale_woke_is_digested_and_dropped`; `test_wake_gives_back_its_waits_when_no_due_is_left`;
-   `test_ending_gives_back_every_live_wait`; `tests/test_state_formats.py` updated.
-4. **Local calls before invocations.** `ToolService.next_call` takes `LOCAL` calls first. Regression:
+1. **A library, not a base with states.** `ToolService`, `Recorded` and `Service` lose every `@state` and
+   `control_field`: `ToolService.serve`, `recovering`, `adopting`, `after_serving`, `dues`, `clock_ms`, `rest_timed`
+   are removed; the field `ToolState.step` leaves (each executor declares its own); `tick_ms`, `LEDGER_AGAIN_MS` and
+   `std/src/entelia_std/timed.py` are removed; `ToolService.check` drops `tick_ms`. `upkeep` loses `keep_what_came`,
+   which each answering state calls first. New `ToolService.adopt_found` (the ledger reading of today's `adopting`).
+   Regression tests (`tests/test_tool_reference.py`): `test_the_library_declares_no_state` (no `@state` and no
+   `control_field` in `keyed`, `record`, `tool.ToolService`);
+   `test_upkeep_never_commits_what_was_read_and_never_starts_a_request` (`next_key` unchanged across upkeep, over every
+   commit of the suite); `test_a_quiet_tool_releases_with_no_hint` (no `RetryLater` in any trace of the suite).
+2. **The reference Tool executor `Tool`.** New class in `tool.py`: `Tool.serving` (`SERVE`), `Tool.recovering`
+   (`RECOVER`), `Tool.adopting` (`ADOPT`), `Tool.select`, its `step`. `examples/acme-pdf` `Pdf` and the Tools of
+   `tests/test_tool_reference.py` and `tests/test_tool_construction.py` subclass it. Regression: the existing suite
+   passes against `Tool`; `test_serve_selects_only_after_its_batch`;
+   `test_keep_what_came_precedes_the_first_answer_of_each_answering_state`.
+3. **Waits in the library's records; `ADOPT` keeps its own.** `ToolService.woke` (H16, `P.Woke`); fields `adopt_ms`
+   (replaces `adopt_wait_ms`), `waits`, `wait_seq`, `last_spawn_ms`, `max_waits`; `ToolService.adopt_due`; `described`
+   adds `timed.adopt_ms`; `Tool.adopting` plans its Wait with `timing.wait_plan`. Format bump for every type that holds
+   `ToolState`. Regression: `test_adoption_is_woken_by_a_wait_with_no_other_traffic`;
+   `test_a_stale_woke_is_digested_and_dropped`; `test_adopt_gives_back_its_wait_when_no_orphan_is_left`;
+   `tests/test_state_formats.py` updated.
+4. **Local calls before invocations.** `ToolService.next_call` takes `LOCAL` calls first, so a settlement call never
+   waits behind an invocation whose backend this Worker cannot reach. Regression:
    `test_a_check_effect_behind_an_invoke_whose_backend_is_unreachable_is_answered`.
-5. **A service's own state may call its own ledger.** `effects.Ledger.reserve` and `run` accept a call identity made
-   by the service itself (no calling end), recorded and reported to the operator like any other. Regression:
+5. **An executor's own ledger calls.** `effects.Ledger.reserve` and `run` accept a call identity made by the executor
+   itself (no calling end), recorded and reported to the operator like any other. Regression:
    `test_an_own_ledger_call_appears_in_the_operator_report`.
+6. **A resolver over every call** (Auth's operator end, `auth.md` §2). `Resolver.calls` may be `null`: every unsettled
+   call of the executor, of any end, now and later. `beyond` passes the `call_id` of any record that is not `DONE`;
+   `list_unsettled` lists every end's; `make_resolver` through it names any of them; `end_resolvers` never gives it
+   back; `adopt` leaves it as it is. Only the executor's creator gives one, at creation. Regression:
+   `test_a_resolver_over_every_call_settles_any_end_and_is_never_given_back`.
 
 **Gaps found in the code** (beyond the changes): none open in the shared code. Every earlier gap of this file (the
 deferred notices, `record_resolution` without a check, the fences allowing `not_happened`, the unchecked

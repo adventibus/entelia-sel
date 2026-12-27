@@ -27,7 +27,7 @@ Part II:
 | keep scope limits real | checked on every issue and refresh (§6) | `ISSUE`, `REFRESH`, the store |
 | renew | `refreshCredential` | `REFRESH` |
 | revoke | `revoke` | `REVOKE` |
-| settle unsettled outside effects | `reconcile`, `check_effect`; at the end, the store lookups and the operator's decisions | `SETTLE`, `END_OPERATOR` |
+| settle unsettled outside effects | `reconcile`, `check_effect`; at the end, the store lookups; at any time, the operator's decisions through its settlement-only end | `SETTLE`, `END_OPERATOR`, `SERVE` |
 
 Making ends (`session`, `derive`, `grantAdmin`) and `describe` are local.
 
@@ -52,8 +52,13 @@ domain. It is a bearer name: whoever holds it can have the using service use the
 | **bound end** | the `ok` of `session` or `derive`, lent with the answer | carries the same principal and grants to whoever receives it; to give less, `derive` first | by its holder; the binding and its pending authorizations go with the channel |
 | **plain end** | a duplicate made by a holder (a Registry `lookup` included) | — | — |
 | **resolver end** | the `ok` of `resolver` ([`tool.md`](tool.md) §2) | as there | by itself once its calls are settled |
+| **operator end** [v0.1] | given at creation as `init.operator`, or none (`admin.md` gives it to the operator as `bootstrap:run:settle:<name>`) | as a resolver end: the right moves with it | by its holder only; never by itself |
 
-No end is passed in any other answer. [v0.1] After `Stop`, Auth may hold the parent end of a `std.wait` it spawned
+**The operator end [v0.1]** (owner decision of 28 December) is a **settlement-only** end: the resolver contract of
+[`tool.md`](tool.md) §3 over **every** call of this Auth, of any end, now and later (a resolver over every call,
+`tool.md` §3), with both rights `check` and `settle`, plus `resolve {call_id}` and `describe`. It is served at any
+time, before and after `Stop`. It never makes a session, issues, refreshes, revokes, grants an admin end or stops Auth:
+those are `refused(not_permitted)`. Only Auth's creator gives it. No end is passed in any other answer. [v0.1] After `Stop`, Auth may hold the parent end of a `std.wait` it spawned
 ([`timing.md`](timing.md)); it is never passed and carries nothing for others.
 
 ## 3. Authority
@@ -62,7 +67,8 @@ Authority comes from the end (README §1):
 
 | End | What it may do | A duplicate made by its holder carries |
 |---|---|---|
-| **admin end** | `session(principal)`; `revoke` of any principal's references; `grantAdmin`; `describe`; [v0.1] `resolve`; the `Stop` notice | **nothing**: admin ends are known by identity |
+| **admin end** | `session(principal)`; `revoke` of any principal's references; `grantAdmin`; `describe`; the settlement operations for its own calls; the `Stop` notice | **nothing**: admin ends are known by identity |
+| **operator end** [v0.1] | `check_effect`, `record_resolution`, `reconcile`, `unsettled` for every call of Auth; `resolver` (a resolver end for some of them, rights within its own); `resolve`; `describe` | **nothing**: known by identity; to delegate, ask `resolver` |
 | **bound end** | one principal and its `grants`: `acquireCredential`, `resolveAuthorization`, `refreshCredential`, `revoke` of its principal's references, `derive`, `describe` | **nothing**: the binding is to the end |
 | **plain end** | `describe` only; every other operation is `refused(unbound)` | nothing |
 
@@ -91,13 +97,13 @@ the epoch: from then on the reference resolves to nothing. It is information, no
 | `revoke` | bound | `{op: "revoke", cred: str, outside?: bool}`: one reference of its own principal | `{revoked: int, outside: int}` |
 | `revoke` | admin | `{op: "revoke", principal: str, resource?: str, outside?: bool}`: every reference of that principal (for that resource) issued up to the call's generation (§6) | `{revoked: int, outside: int}` |
 | `grantAdmin` | admin | `{op: "grantAdmin"}` | `{ep}`: a new admin end, transferred with the answer |
-| `resolve` [v0.1] | admin | `{op: "resolve", call_id: str}`: a call handed to the operator at the end (§8) | `{call_id, disposition}`: the operator's decision, found in the effect ledger and now adopted |
+| `resolve` [v0.1] | operator | `{op: "resolve", call_id: str}`: any unsettled call of this Auth | `{call_id, disposition}`: the operator's decision, written in the effect ledger outside Auth, found there and now adopted |
 | `describe` | any | `{op: "describe"}` | below |
 
 `outside` defaults to `false`. `revoked` counts the references that now resolve to nothing, `outside` the outside
 tokens revoked at the authorization server (`0` unless `outside: true`).
 
-**`describe`** → `ok {bound: bool, principal: str | null, grants: [Grant] | null, admin: bool, credential_ttl_s: int,
+**`describe`** → `ok {bound: bool, principal: str | null, grants: [Grant] | null, admin: bool, operator: bool, credential_ttl_s: int,
 scopes: [{resource: str, scopes: [str], default: str}], revokes_outside: bool, effects: Effects, timed: {end_retry_ms:
 int | null, operator_recheck_ms: int | null}, ops: {<op>: {revision: str}}}`.
 - `scopes`: **scope discovery, within the end's authority.** For a bound end, the resources its grants cover and, for
@@ -111,7 +117,8 @@ int | null, operator_recheck_ms: int | null}, ops: {<op>: {revision: str}}}`.
 - `ops` names what this end may call. It reveals only what the end itself carries.
 
 **Settlement operations.** Auth answers `check_effect`, `record_resolution`, `resolver`, `reconcile` and `unsettled` for
-its own calls ([`tool.md`](tool.md) §4.2).
+its own calls ([`tool.md`](tool.md) §4.2): through the end that made a call, a resolver of it, or [v0.1] the operator
+end, which reaches every call.
 
 **Formal's request kinds:** `acquireCredential`, `resolveAuthorization` and `refreshCredential` are offered with Formal's
 result relations (an `ok` holds only for the same `(u, r, σ)`). `authenticate`, `authorize` and `validateDelegation` are
@@ -148,7 +155,8 @@ before the give-back. Through an end that lacks the operation: `not_permitted` (
 | `refreshCredential` | `unknown_credential`: not issued in this domain to this end's principal, or no longer known. `revoked`. `not_allowed` (re-checked now). `authorization_unavailable`, `store_unavailable` |
 | `revoke` | `unknown_credential` (bound end); `outside_unsupported`: `outside: true` and the store cannot revoke a named token; nothing revoked; `store_unavailable` |
 | `grantAdmin` | `not_permitted`; `too_many_ends`: 8 admin ends live |
-| `resolve` [v0.1] | `unknown_call`: not a call handed to the operator (before `Stop`, or already left the list); `unresolved`: the ledger holds no decision for it yet, nothing changed; ask again under a new key once one is written |
+| `resolve` [v0.1] | `not_permitted`: not through the operator end; `unknown_call`: not an unsettled call of this Auth; `unresolved`: the ledger holds no decision for it yet, nothing changed; ask again under a new key once one is written |
+| any operation but settlement, `resolve` and `describe`, through the operator end [v0.1] | `not_permitted` |
 | `describe` | the envelope refusals only |
 
 **Why `refused` keeps its promise.** Every refusal is given before anything was written, or after a grant was written
@@ -231,15 +239,16 @@ most once, and an unknown one is settled by `reconcile` or by `happened`.
 
 ## 8. Lifecycle
 
-- **Creation:** with `domain`, `admins`, optional initial `bound` ends, `credential_ttl_s`, the class, `end_lookups`,
-  and [v0.1] the two timed settings, all fixed then. **Timed settings** [v0.1], in milliseconds or `null` (README §8b):
+- **Creation:** with `domain`, `admins`, optional initial `bound` ends, [v0.1] `operator` (the settlement-only end, or
+  none), `credential_ttl_s`, the class, `end_lookups`, and [v0.1] the two timed settings, all fixed then. **Timed settings** [v0.1], in milliseconds or `null` (README §8b):
 
   | Setting | Default | Meaning | `null` (off) |
   |---|---|---|---|
   | `end_retry_ms` | `30000`, with `end_lookups` 5 | after a lookup round at the end that found the store unavailable, the wait before the next, doubling each round | one round; what the store cannot answer goes to the operator at once |
   | `operator_recheck_ms` | `60000` | while calls wait for the operator at the end, when the ledger is read again with no message: doubling, at most 1 h | the ledger is read only when Auth runs for a message |
 
-  Deadlines are "not before; late by at most `timing.md` Part I §8". `describe.timed` repeats the settings.
+  A due is never acted on before its time; no latency is promised (`timing.md` Part I). `describe.timed` repeats the
+  settings.
 - **Hand-over.** When the party that manages Auth is replaced, the old admin asks `grantAdmin`, passes the new end to
   its successor, then gives its own end back; it stops being an admin end when its channel closes. Bound ends and
   pending authorizations are unaffected. A holder never gives back the last admin end before handing over: an Auth with
@@ -251,11 +260,13 @@ most once, and an unknown one is settled by `reconcile` or by `happened`.
   unsettled call is looked up by its `call_id`, as `reconcile` does (§5), and the store's answer is recorded as its
   resolution (basis `reconciled`). A call the store answers `unknown`, or that it cannot be asked about within the
   `end_retry_ms` rounds, is **handed to the operator**; nothing closes it by guess. Such a call stays unsettled in Auth's
-  committed state and in the effect ledger, never only in a log, and Auth does not end while one is left. Through its
-  admin ends Auth lists them (`unsettled`) and takes a decision for each: `record_resolution` (the decision written
-  through Auth), or [v0.1] `resolve {call_id}` after the operator wrote the decision in the ledger directly (Auth reads
-  it and adopts it at once). [v0.1] A decision written in the ledger with no message is adopted at the next
-  re-check (`operator_recheck_ms`). Callers' and resolvers' settlement calls stay served. Once none is left, Auth gives every end back
+  committed state and in the effect ledger, never only in a log, and Auth does not end while one is left. [v0.1]
+  Through the operator end (at any time, not only at the end) the operator lists them (`unsettled`) and takes a
+  decision for each: `record_resolution` (the decision written through Auth), or `resolve {call_id}` after it wrote the
+  decision in the ledger directly (Auth reads it and adopts it at once). [v0.1] A decision written in the ledger with
+  no message is adopted at the next re-check (`operator_recheck_ms`). An Auth with no operator end is settled at the
+  end only by those re-checks; with `operator_recheck_ms: null` as well, a handed call waits for Auth to run for
+  another message. Callers' and resolvers' settlement calls stay served. Once none is left, Auth gives every end back
   and ends; a call reaching an end after that comes back to its sender unread (`returned`). Accepting `Stop`, ending and
   the outside clean-up are separate facts: references it issued stay valid until they expire; a creator that wants them
   gone revokes by principal first. `Stop` revokes nothing at the authorization server. No `stop`, `close` or `dispose`.
@@ -276,6 +287,11 @@ As README §8c: a deadline ends a wait, not the call.
   the store gives after Auth answered (a grant written after a lost connection) is found by `reconcile` under its
   `call_id` and ended, since nobody holds it; a refresh whose outcome stays unknown goes to the operator.
 - **A Wait's `woke`** is a wake, never a decision: a late one, for a wait no longer needed, changes nothing.
+- **Against what was recorded.** Each call is decided, and each store result interpreted, against what was recorded
+  when the call was read and reserved: the binding of the end it came through (principal, grants), and the ledger
+  identity (principal, resource, scope; for a whole-principal revoke, `upto`). Never against a binding or a policy
+  active later, and never as another end's (README §8c). The end's binding stays while the call waits, since the end
+  cannot be closed before (`needs`).
 
 ## 9. Limits
 
@@ -311,9 +327,15 @@ No Registry, Provider or Agent is involved: an end and Auth's contract are enoug
 
 # Part II: reference implementation (`packages/auth/src/entelia_auth/`)
 
-`Auth` (`__init__.py`) is a [`tool.md`](tool.md) Part II `ToolService`; `AuthStore` (`store.py`) stands over the
-credential store the Worker binds for the trust domain (`std/src/entelia_std/credentials.py`). Shared rows and states
-(keyed bookkeeping, `SERVE`, `RECOVER`, `ADOPT`, the upkeep K) are tool.md's and are not repeated; below are Auth's own.
+`Auth` (`__init__.py`) is built from the [`tool.md`](tool.md) library (Part II §II.2); `AuthStore` (`store.py`) stands
+over the credential store the Worker binds for the trust domain (`std/src/entelia_std/credentials.py`). Every state
+below is Auth's own **[change 7]**.
+
+**Library functions it uses** (`tool.md` §II.2): the envelope handlers H1–H11, H14–H16 (Auth's checks in `asked`,
+`refusal`); `keep_what_came`, `repeated`, `settle`, `upkeep` (K), `next_call` (narrowed by `Auth.next_call`),
+`serve_call`, `lost_intents`, `recover`; the ledger path; `orphans`, `adopt_due`, `adopt_found`, `adopt`; `act_local`
+with `effects.serve`, `make_resolver`, `list_unsettled`, `beyond` (a resolver over every call for the operator end,
+`tool.md` change 6); `described`, `revision`, `bounds.fit`; `timing.wait_plan`.
 
 ## 1. What it provides
 
@@ -326,10 +348,11 @@ two timed duties [change 3].
 
 | # | Message | Through | Keyed | Answer forms |
 |---|---|---|---|---|
-| M1 | `call session`, `grantAdmin`, `revoke {principal}`, [change 4] `resolve` | admin end | yes | `ok`, `refused`; `revoke` also `uncertain {call_id}` |
+| M1 | `call session`, `grantAdmin`, `revoke {principal}` | admin end | yes | `ok`, `refused`; `revoke` also `uncertain {call_id}` |
+| M1b | [change 4, 8] `call resolve`, settlement, `describe` | operator end | yes | `ok`, `refused`; never `uncertain` |
 | M2 | `call derive`, `acquireCredential`, `resolveAuthorization`, `refreshCredential`, `revoke {cred}` | bound end | yes | `ok`, `refused`; the outside ones also `uncertain {call_id}` (§4.1) |
 | M3 | `call describe` | any end | yes | `ok` |
-| M4 | `call` settlement (`check_effect`, `record_resolution`, `reconcile`, `unsettled`, `resolver`) | bound, admin, resolver end | yes | as [`tool.md`](tool.md) §4.2 |
+| M4 | `call` settlement (`check_effect`, `record_resolution`, `reconcile`, `unsettled`, `resolver`) | bound, admin, resolver, operator end | yes | as [`tool.md`](tool.md) §4.2 |
 | M5 | `call` of an operation the end does not carry, malformed, after `Stop` (new), too large, unknown op, released key, repeat | any | yes | `refused(not_permitted \| unbound \| bad_request \| ending \| …)`, or the recorded answer |
 | M6 | `Stop` | admin end; any other end | no | none |
 | M7 | `release {below}` | calling end | no | none |
@@ -337,12 +360,12 @@ two timed duties [change 3].
 | M9 | `reply` not to one of Auth's calls; `withdraw` and other notices; bytes | any | — | none (counted) |
 | S1 | `reply {key, req, out}` | the calling end | — | — |
 | S2 | a new end lent with the `ok` of `session`, `derive`, `grantAdmin`; a resolver end | the calling end | — | — |
-| S3 | [change 3] spawn of a `std.wait {until_ms, id}`; its end given back to cancel it (tool.md `WAKE`, `ENDING`) | — | — | M8 |
+| S3 | [change 3] spawn of a `std.wait {until_ms, id}`; its end given back to cancel it (by `ADOPT`, `SETTLE`, `END_OPERATOR`; all by `ENDING`) | — | — | M8 |
 | S4 | `close` of a given-back channel; in `ENDING`, every end given back over itself | — | — | — |
 
 ## 3. Handlers
 
-tool.md's shared handlers come first (envelope, repeat, release, deferral when full). Each row only changes state;
+The library's handlers come first (`tool.md` §II.2.1: envelope, repeat, release, deferral when full). Each row only changes state;
 replies are queued in `answers` or come with the state function's commit.
 
 | # | Message | Checks | State change | Code function | Mark |
@@ -353,22 +376,25 @@ replies are queued in `answers` or come with the state function's commit.
 | A4 | M2 outside operations | bound end; not `stopping`; field types | `work += job` | `asked` → `refusal`, `well_formed` | [now] |
 | A5 | M1 `revoke {principal}` | admin end; not `stopping`; field types | `work += job` | `asked` → `refusal`, `well_formed` | [now] |
 | A6 | M3 `describe` | not `stopping` | `work += job` | `asked` | [now] |
-| A7 | M4 settlement | the shared resolver check (tool.md) | `work += job` | `asked` → `ToolService.asked` | [now] |
+| A7 | M4 settlement | the library's resolver check (`beyond`); through the operator end, any unsettled call of Auth | `work += job` | `asked` → `ToolService.asked` | [now]; operator end [change 8] |
 | A8 | M5 an operation the end does not carry, or malformed fields | end kind, then fields | `answers += refused(not_permitted \| unbound \| bad_request)`; nothing in `work` | `asked` → `refusal` | [now] |
 | A9 | M5 after `Stop`: a repeat of a kept call, a settlement call, or `resolve` | as A7 / A16 | `work += job` (a repeat answered from `record`) | `asked` | [now]; `resolve` [change 4] |
 | A9b | M5 any other call after `Stop` | well-formed | `answers += refused(ending)`; consumed, never left unread | `asked` | [now] |
 | A10 | M6 `Stop` through an admin end, not `stopping` | — | `stopping = true` | `on_stop` | [now] |
 | A11 | M6 `Stop` otherwise | — | `strays += 1` | `on_stop` | [now] |
 | A12 | M7 `release` | shared | as tool.md | `Recorded.on_release` | [now] |
-| A13 | M8 `woke {id}` | tool.md's shared H16 | the matching `WaitRec` dropped; nothing marked done (`SETTLE` and `END_OPERATOR` compare their due times with the clock); no match: `strays += 1` | tool.md `ToolService.woke` | [change 3] |
+| A13 | M8 `woke {id}` | the library's H16 | the matching `WaitRec` dropped; nothing marked done (`ADOPT`, `SETTLE`, `END_OPERATOR` compare their due times with the clock); no match: `strays += 1` | `ToolService.woke` | [change 3] |
 | A14 | M9 | — | `strays += 1` | `Service.on_reply`, `Service.on_other` | [now] |
-| A16 | M1 `resolve {call_id}` | admin end; `call_id` text; `stopping`, `ending_check` set and `call_id` ∈ `ending_check.operator`, else `answers += refused(unknown_call)` | `work += job` | `asked` → `refusal` | [change 4] |
+| A16 | M1b `resolve {call_id}` | the operator end, else `refused(not_permitted)`; `call_id` text; at any time, before or after `Stop` | `work += job` (`unknown_call` and `unresolved` are decided when served) | `asked` → `refusal` | [change 4, 8] |
+| A17 | M1b any operation but settlement, `resolve` and `describe`, through the operator end | — | `answers += refused(not_permitted)` | `asked` → `refusal` | [change 8] |
 
 ## 4. Private state
 
-`AuthState` (`__init__.py`) is `ToolState` (tool.md, with its `waits`) plus the fields below.
-**Format 6 → 7** [change 6]: `end_retry_ms` (for `end_wait_s`), `operator_recheck_ms`; `EndCheck` loses `next` and
-gains `wait_ms`, `recheck_ms`, `rechecks`; with tool.md's own change to `ToolState`.
+`AuthState` (`__init__.py`) is the library's `ToolState` (`tool.md` §II.2.7, with its `waits`) plus the fields below.
+**Format 6 → 7** [change 6]: `end_retry_ms` (for `end_wait_s`), `operator_recheck_ms`, its own `step`; `EndCheck` loses
+`next` and gains `wait_ms`, `recheck_ms`, `rechecks`; with the library's own change to `ToolState`. **The operator end**
+[change 8] is held in the library's `resolvers` as `Resolver {of: null, by: null, calls: null, rights: [check,
+settle]}`, made from `init.operator` at creation; it is never given back by upkeep.
 
 | Field | Type, initial | Fact | Changed by | Invariant | Mark |
 |---|---|---|---|---|---|
@@ -378,7 +404,7 @@ gains `wait_ms`, `recheck_ms`, `rechecks`; with tool.md's own change to `ToolSta
 | `admins` | `[Endpoint]` | admin ends | creator; `SERVE` adds at `grantAdmin`; `closed` removes | ≤ 8; each live | [now] |
 | `bound` | `[Bound {end, principal, grants, made}]` | bound ends | `SERVE` adds at `session`/`derive`; `closed` removes | one per end; a derived entry's grants ⊆ its parent's; `made ≤ 64` | [now] |
 | `pending` | `[PendingAuth {id, end, principal, resource, scope, url}]` | a consent asked and not resolved: the authorization flow's record | `ISSUE` and `REFRESH` add with an `ok {authorize, pending}`; `ISSUE` removes at `resolveAuthorization` (`ok`, `authorization_denied`, `authorization_expired`, `scope_mismatch`) and when an acquire succeeds; `closed` removes | `end` in `bound`; one per `(end, resource, scope)` | [now] |
-| `step` | `SERVE \| RECOVER \| ADOPT \| ISSUE \| REFRESH \| REVOKE \| SETTLE \| END_CHECK \| END_OPERATOR \| ENDING \| ENDED` | the control state | `ctx.enter` | `END_*`, `ENDING`, `ENDED` only with `stopping` | [change 1, 2]: was `…, END_CHECK, END_LOOKUP, END_OPERATOR, …` |
+| `step` | `SERVE \| RECOVER \| ADOPT \| ISSUE \| REFRESH \| REVOKE \| SETTLE \| END_CHECK \| END_OPERATOR \| ENDING \| ENDED` | the control state, Auth's own | `ctx.enter` | `END_*`, `ENDING`, `ENDED` only with `stopping` | [change 1, 2, 7]: was the library's field, `…, END_CHECK, END_LOOKUP, END_OPERATOR, …` |
 | `stopping` | `bool`, false | `Stop` came through an admin end | A10 | false → true only | [now] |
 | `end_retry_ms` | `int \| null`, 30000 | the wait after an unavailable round at the end (doubling) | creator | constant; > 0 when set | [change 3]: was `end_wait_s` |
 | `end_lookups` | `int`, 5 | the most rounds at the end | creator | constant, ≥ 1 | [now] |
@@ -387,7 +413,8 @@ gains `wait_ms`, `recheck_ms`, `rechecks`; with tool.md's own change to `ToolSta
 
 `EndCheck {todo: [call_id], tries: int, operator: [call_id], wait_ms: int | null, recheck_ms: int | null, rechecks:
 int}`: `wait_ms` is the due time of the next round, `recheck_ms` of the next ledger re-check (Worker clock, ms since
-the epoch). Auth's `due_times` hook (tool.md §II.5.4) returns them, so tool.md's `WAKE` keeps a Wait for the earlier.
+the epoch). `SETTLE` keeps the Wait for `wait_ms` (named `round`) and `END_OPERATOR` the one for `recheck_ms` (named
+`recheck`), each with `timing.wait_plan` (`tool.md` §II.2.7, "Waits of several duties").
 Invariants: `todo`, `operator` ⊆ the `call_id`s of `UNCERTAIN` entries of `record` when `END_CHECK` ran, disjoint;
 `tries ≤ end_lookups`; `wait_ms` only with `todo` non-empty; `recheck_ms` only with `operator` non-empty; `operator`
 leaves only entry by entry, as each is settled; ≤ 64 per end, so within the state bound.
@@ -399,26 +426,26 @@ ledger keeps only digests of results (`retain_results = False`).
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next | Recovery (Worker lost) | Code function | Mark |
 |---|---|---|---|---|---|---|---|---|
-| `SERVE` | serve the local calls (`session`, `derive`, `grantAdmin`, `describe`), repeats, and the ledger-only settlement calls (`record_resolution`, `unsettled`); route every other call to its state | default | none but the ledger (settlement) and the store's configuration (`describe`: `capabilities`, `resources`, `scopes`, no write) | one per call: the new end, its record and the `ok` together | `ISSUE`, `REFRESH`, `REVOKE`, `SETTLE`, `END_OPERATOR` by the kind of the oldest call it does not serve; with `stopping` and nothing left, the first ending state; tool.md's `RECOVER`, `ADOPT`, `WAKE` | before a call's commit: done again (a new end is made only in the commit that records it); after: answered | tool.md `serve` with Auth's `next_call`, `select_own`, `act_local`, `local`, `describe`, `for_the_operator` | [now]; routing [change 1] |
+| `SERVE` | serve the local calls (`session`, `derive`, `grantAdmin`, `describe`), repeats, and the ledger-only settlement calls (`record_resolution`, `unsettled`, `resolver`, and `resolve` through the operator end); route every other call to its state | default | none but the ledger (settlement, `resolve`: `row`, no write) and the store's configuration (`describe`: `capabilities`, `resources`, `scopes`, no write) | `keep_what_came`; one per call: the new end, its record and the `ok` together; a `resolve`: the adopted record (and its leaving `ending_check.operator`) with the answer | `RECOVER` (guard a); what `Auth.select` names (`ISSUE`, `REFRESH`, `REVOKE`, `SETTLE` by the oldest call it does not serve; `ADOPT`; with `stopping` and nothing left, the first ending state); else rest, no hint | before a call's commit: done again (a new end is made only in the commit that records it); after: answered | `Auth.serving` → `upkeep`, `keep_what_came`, `Auth.next_call`, `serve_call`, `act_local`, `local`, `describe`, `Auth.resolve` | [now]; routing [change 1]; own state [change 7]; `resolve` [change 4] |
+| `RECOVER` | answer `uncertain` once for each intent a lost activation left | an `INTENT` at `SERVE`'s start | the ledger | one per intent, with its reply; the last holds `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Auth.recovering` → `lost_intents`, `recover` | [change 7] |
+| `ADOPT` | adopt the operator's ledger resolutions for orphans; keep the adoption Wait | `Auth.select`: `adopt_due`, or `wait_plan` for the adoption due asks for a change | the ledger (read); a Wait spawned or given back | one, with `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Auth.adopting` → `orphans`, `adopt_due`, `adopt_found`, `timing.wait_plan` | [change 7] |
 | `ISSUE` | make references: `acquireCredential` (policy and grant check; reuse a still-waiting `pending`; else `store.issue`, or start the flow) and `resolveAuthorization` (read the flow; on completion `store.issue` without consent) | an `acquireCredential` or `resolveAuthorization` is the oldest call `SERVE` routes | store `flow`, `issue`; policy `allow`; the ledger | per call, by class (tool.md): `idempotent`: the reservation, the store write under `call_id`, then one commit with the result, the `pending` change and the reply; `nonrepeatable`: the intent committed first | `SERVE` | before the reservation: served again; after it, by the ledger: served again (the store returns the same grant for the `call_id`) or `uncertain {call_id}`; after `issue` answered `{authorize}`: served again, the same `pending` while the store keeps it | `issuing` → `serve_call` → `invoke` → `acquire`, `consent`, `resolve_authorization` | [change 1]; steps [now] |
 | `REFRESH` | renew a reference for the same `(u, r, σ)`, re-checked now | a `refreshCredential` is the oldest routed call | store `held`, `refresh` (for OAuth, the token refresh at the authorization server, kept `started` before it); policy; the ledger | as `ISSUE` | `SERVE` | as `ISSUE`; lost after the outside request was sent: the store raises `Unknown`, nothing is sent again: `uncertain {call_id}`, `reconcile` answers `unknown` | `refreshing` → `serve_call` → `invoke` → `refresh`, `consent` | [change 1]; steps [now] |
 | `REVOKE` | end references: one of the end's principal, or every one of a principal up to `upto` | a `revoke` is the oldest routed call | store `revoke` or `revoke_principal`; the ledger | as `ISSUE` | `SERVE` | after the reservation: served again, acting only on what the first execution recorded under `call_id` (`upto`, token ids); a store failure part way: `uncertain`, finished by `lookup` | `revoking` → `serve_call` → `invoke` → `revoke` (new method, from `invoke`'s branches) | [change 1] |
-| `SETTLE` | settle unsettled calls by the store's evidence: callers' `reconcile` and `check_effect`; after `Stop`, the calls of `ending_check.todo` | a `reconcile` or `check_effect` is the oldest routed call; or `stopping`, `todo` non-empty and `wait_ms` null or past (see below) | store `lookup` (which fences a `none` and ends the grant of a `done` issue or refresh); the ledger `row`, `resolve` | per caller call: the ledger write before one commit with the state change and the reply (tool.md); per ending round: one commit with the settled entries, `todo`, `operator`, `tries` and the next `wait_ms` | `SERVE` (whose `WAKE` keeps a Wait for `wait_ms`) | after `lookup`, before the ledger write: `lookup` answers the same and changes nothing more; after the ledger write, before the commit: settled from the ledger, `lookup` not called; after the commit: the round is done, `wait_ms` set | `settling` (replaces `end_lookup`); caller calls via `serve_call` → `act_local` → tool.md's settlement with Auth's `reconcile` hook | [change 2, 3] |
-| `END_CHECK` | list the unsettled calls the end must settle | `stopping`; `ending_check` null; nothing `SERVE` serves | none (ledger read) | one: `ending_check = {todo: every UNCERTAIN call_id not resolved in the ledger}` with `ctx.enter(SERVE)` | `SERVE` | before the commit: the same `todo` from the same `record` | `end_check` | [now] |
-| `END_OPERATOR` | adopt the operator's decisions for the calls handed over; answer `resolve` | `stopping`; `todo` empty; `operator` non-empty and (`recheck_ms` null or past), or a `resolve` job waits | the ledger `row` | one if anything changed: adopted entries leave `operator` (their `record` entry settled), each `resolve` answered, the next `recheck_ms` (null once `operator` is empty) | `SERVE` (whose `WAKE` keeps a Wait for `recheck_ms`, or gives it back) | before the commit: the ledger is read again at the next activation; after: as committed | `end_operator` | [now]; `resolve`, recheck [change 4] |
-| `ENDING` | give every end back | `stopping`; `todo`, `operator` empty; nothing to serve | none | one: every live Wait given back (tool.md rule B7), every end given back, `ctx.enter(ENDED)` | `ENDED` | before the commit: `ENDING` again, or `SERVE` if something was read | `ending` | [now]; Waits [change 3] |
+| `SETTLE` | settle unsettled calls by the store's evidence: callers' `reconcile` and `check_effect`; after `Stop`, the calls of `ending_check.todo` | a `reconcile` or `check_effect` is the oldest routed call; or `stopping`, `todo` non-empty and `wait_ms` null or past (see below) | store `lookup` (which fences a `none` and ends the grant of a `done` issue or refresh); the ledger `row`, `resolve` | per caller call: the ledger write before one commit with the state change and the reply (tool.md); per ending round: one commit with the settled entries, `todo`, `operator`, `tries`, the next `wait_ms` and its `round` Wait (spawned, or given back once `todo` is empty) | `SERVE` | after `lookup`, before the ledger write: `lookup` answers the same and changes nothing more; after the ledger write, before the commit: settled from the ledger, `lookup` not called; after the commit: the round is done, `wait_ms` set | `settling` (replaces `end_lookup`), `timing.wait_plan`; caller calls via `serve_call` → `act_local` → the library's settlement with Auth's `reconcile` hook | [change 2, 3] |
+| `END_CHECK` | list the unsettled calls the end must settle | `stopping`; `ending_check` null; nothing `SERVE` serves | the ledger (read) | one: `ending_check = {todo: every UNCERTAIN call_id not resolved in the ledger}` with `ctx.enter(SERVE)` | `SERVE` | before the commit: the same `todo` from the same `record` | `end_check` | [now] |
+| `END_OPERATOR` | re-check the ledger for the operator's decisions on the calls handed over; keep the re-check Wait | `stopping`; `todo` empty; `operator` non-empty and (`recheck_ms` null or past), or `wait_plan` for `recheck_ms` asks for a change | the ledger `row`; a Wait spawned or given back | one: adopted entries leave `operator` (their `record` entry settled), the next `recheck_ms` (null once `operator` is empty), the `recheck` Wait | `SERVE` | before the commit: the ledger is read again at the next activation; after: as committed | `end_operator`, `timing.wait_plan` | [now]; recheck [change 4] |
+| `ENDING` | give every end back | `stopping`; `todo`, `operator` empty; nothing to serve | none | one: every tracked Wait given back (`timing.md` rule B7), every end given back (the operator end included), `ctx.enter(ENDED)` | `ENDED` | before the commit: `ENDING` again, or `SERVE` if something was read | `ending` | [now]; Waits [change 3] |
 | `ENDED` | terminate | every end given back | none | `ctx.terminate()` in the first commit of an activation with no end in view | — | repeated | `ended` | [now] |
 
-tool.md's `RECOVER`, `ADOPT` and `WAKE` are used as they are.
-
-**Routing (`SERVE`).** Auth's `next_call` returns the oldest call `SERVE` serves itself; its `select_own` returns the
-state of the oldest call it leaves (`acquireCredential`, `resolveAuthorization` → `ISSUE`; `refreshCredential` →
-`REFRESH`; `revoke` → `REVOKE`; `reconcile`, `check_effect` → `SETTLE`; `resolve` → `END_OPERATOR`), so no kind waits
-behind another for ever. Each routed state serves every waiting call of its kind, oldest first, one commit per call,
+**Routing (`SERVE`).** Auth's `next_call` returns the oldest call `SERVE` serves itself; `Auth.select` (a pure lookup,
+replacing `after_serving`) returns the state of the oldest call it leaves (`acquireCredential`, `resolveAuthorization`
+→ `ISSUE`; `refreshCredential` → `REFRESH`; `revoke` → `REVOKE`; `reconcile`, `check_effect` → `SETTLE`), so no kind
+waits behind another for ever; then `ADOPT` under its entry condition. Each routed state serves every waiting call of its kind, oldest first, one commit per call,
 then enters `SERVE`. A call that reaches no store or ledger is never routed. `reconcile` and `check_effect` go to
-`SETTLE` because Auth's `reconcile` hook writes its store (tool.md §II.5.4, "Where settlement is served"). With `stopping` and nothing left,
-`select_own` chooses: `ending_check` null → `END_CHECK`; `todo` non-empty and `wait_ms` null or past → `SETTLE`; `operator` non-empty and `recheck_ms` null
-or past → `END_OPERATOR`; `todo` or `operator` non-empty otherwise → `None` (rest with no hint); else `ENDING`. Every ending state first checks guard (0): a call `SERVE` serves, or an owed answer →
+`SETTLE` because Auth's `reconcile` hook writes its store. With `stopping` and nothing left, `Auth.select` chooses: `ending_check` null → `END_CHECK`; `todo` non-empty and `wait_ms` null or past → `SETTLE`; `operator` non-empty and `recheck_ms` null
+or past, or its Wait to plan → `END_OPERATOR`; `todo` or `operator` non-empty otherwise → `None` (rest with no hint);
+else `ENDING`. Every ending state first checks guard (0): a call `SERVE` serves, or an owed answer →
 enter `SERVE`.
 
 **Proposed states not kept.** `SELECT` is `SERVE`'s routing guard: `SERVE` has its own work (local calls), and a
@@ -434,18 +461,22 @@ resolution (`happened`/`not_happened`, basis `reconciled`), the entry settled, d
 `operator`; `StoreUnavailable` → kept in `todo`, never read as `none`. If every lookup of the round found the store
 unavailable, `tries += 1`; at `tries = end_lookups` every `call_id` left moves to `operator`; else the next round is due at
 `wait_ms = now + end_retry_ms · 2^(tries−1)` (defaults: 5 rounds, waits 30, 60, 120, 240 s), committed with the round,
-and Auth rests with no hint; tool.md's `WAKE` spawns a Wait for it, and the `woke` (or any other message) runs
+and the same commit spawns the `round` Wait for it; Auth rests with no hint, and the `woke` (or any other message) runs
 `SETTLE` again once `now ≥ wait_ms`. `end_retry_ms: null`: one round only. A round that reached the store runs the next
 at once. Callers' calls are served meanwhile. `wait_ms` is never cleared early: the next round needs it.
 
+**`resolve` (in `SERVE`, at any time)** [change 4, 8] (`Auth.resolve`): through the operator end only. A `call_id`
+that is not an unsettled call of Auth → `refused(unknown_call)`. Its ledger row resolved → `adopt` (the `record` entry
+settled, the `call_id` out of every resolver and of `ending_check.operator`), `ok {call_id, disposition}`; a call
+already adopted answers the same. No resolution yet → `refused(unresolved)`, nothing changed. One commit per call, as
+every `SERVE` call.
+
 **`END_OPERATOR`.** Each activation reads the ledger row of every `call_id` in `operator`; a resolved one is adopted
-(the `record` entry settled) and leaves `operator`. Each waiting `resolve {call_id}` is answered in the same commit:
-`ok {call_id, disposition}` if that call was adopted now or before, else `refused(unresolved)`. While `operator` is not
-empty and `operator_recheck_ms` is set, it sets the next re-check, `recheck_ms = now + min(operator_recheck_ms ·
-2^rechecks, 3600 s)`, when none is set or the set one is past, and `rechecks += 1`. tool.md's `WAKE` keeps a Wait for
-it; an admin `resolve {call_id}` runs `END_OPERATOR` at once, with no Wait. Once `operator` is empty, `recheck_ms` is
-cleared in its last commit and `WAKE` gives the Wait back. A Worker log line may name the waiting calls, never in
-place of the committed list.
+(the `record` entry settled) and leaves `operator`. While `operator` is not empty and `operator_recheck_ms` is set, it
+sets the next re-check, `recheck_ms = now + min(operator_recheck_ms · 2^rechecks, 3600 s)`, when none is set or the
+set one is past, and `rechecks += 1`, and keeps the `recheck` Wait for it in the same commit. Once `operator` is empty,
+`recheck_ms` is cleared and the Wait given back in its last commit. A Worker log line may name the waiting calls, never
+in place of the committed list.
 
 ### 5.1 Store and policy operations the states call
 
@@ -475,34 +506,41 @@ commits.
 
 ## 6. Ends
 
-- **Obtained:** admin ends at creation; the parent end of each Wait (tool.md `WAKE`) [change 3]; ends of Auth's own channels to callers
+- **Obtained:** admin ends and the operator end at creation [change 8]; the parent end of each Wait `ADOPT`, `SETTLE` or
+  `END_OPERATOR` spawns [change 3]; ends of Auth's own channels to callers
   through `session`, `derive`, `grantAdmin` (`ctx.duplicate` of the asking end, in `local`).
 - **Passed:** the far end of each new end, lent with its `ok` in the same commit as its record (`local`); resolver ends
   (tool.md). Nothing else, and never a Wait's end.
-- **Given back:** by holders (their channels closed by K, `closed` drops `bound`, `pending`, `admins`); in `ENDING`
-  every end Auth holds, live Waits' ends included (a cancel).
+- **Given back:** by holders (their channels closed by K, `closed` drops `bound`, `pending`, `admins`, the operator
+  end's `Resolver`); a Wait no due needs, by the state that owns its duty; in `ENDING` every end Auth holds, tracked
+  Waits' ends included (a cancel).
 - **Narrowed:** only by `derive` (`narrowed`): asked ∩ own, never wider.
 
 ## 7. Lifecycle, timed behaviour, late answers
 
 - **Lifecycle:** Part I §8. Control states after `Stop`: `SERVE` (what was read) → `END_CHECK` → `SETTLE` (rounds) →
   `END_OPERATOR` (if any call was handed over) → `ENDING` → `ENDED`.
-- **Timed behaviour** [change 3, 4] (Pattern B, `timing.md` §III.4): two due times, both after `Stop`: `wait_ms`
-  (set by `SETTLE` after an unavailable round) and `recheck_ms` (set by `END_OPERATOR`, cleared once `operator` is
-  empty). tool.md's `WAKE` keeps at most `max_waits` Waits, for the earlier first; `ENDING` gives back any left. Before
-  `Stop` Auth has no timed duty of its own (tool.md's adoption aside). No state rests with a retry hint.
-- **Late answers:** Part I §8.1. In the code: a stale `woke` is consumed by tool.md's `woke` with no effect; a store's
-  late write is found by `lookup`.
+- **Timed behaviour** [change 3, 4] (Pattern B, `timing.md` §III.2). B, not A, because Auth must still read the
+  operator's `resolve` and settlement calls while it waits. Three duties, each kept by its own state: adoption
+  (`ADOPT`, `adopt_ms`, as `tool.md` §II.10), and after `Stop` `wait_ms` (`SETTLE`, after an unavailable round) and
+  `recheck_ms` (`END_OPERATOR`, cleared once `operator` is empty). All count against `max_waits`; `ENDING` gives back
+  any left. No state rests with a retry hint.
+- **Late answers:** Part I §8.1. In the code: a stale `woke` is consumed by the library's `woke` with no effect; a
+  store's late write is found by `lookup`; a call is decided against the binding of its end, which stays while the call
+  is in `work` or unsettled (`Recorded.needs`, `ToolService.needs`), and its ledger identity (`effects.identity`) [now].
 - **Traces.** *Normal:* Session Provider → `session {principal: "alice"}`: `ok {ep: e1}`; U → `derive {}` through `e1`:
   `ok {ep: e2}`; Agent → `acquireCredential {resource: "github", scope: "repo:read"}` through `e2`: `SERVE` routes it,
   `ISSUE` answers `ok {cred, resource, scope, expires_at}`. *Consent:* `acquireCredential {resource: "notion", scope:
   "read"}`: `ISSUE` adds `pending p1`, `ok {authorize, pending: "p1"}`; the user consents; `resolveAuthorization {pending:
   "p1"}`: `ISSUE` reads the flow `gone`, issues, drops `p1`. *Stopped, store down:* `END_CHECK` commits `todo = [c1,
-  c2]`; `SETTLE` round 1 finds the store unavailable: `tries = 1`, `wait_ms = now + 30 s`; `WAKE` spawns a Wait; `woke`;
-  rounds 2–4 likewise (60, 120, 240 s); round 5: both to `operator`; `END_OPERATOR` sets `recheck_ms = now + 60 s`; the operator writes `c1`'s
-  decision in the ledger and sends `resolve {call_id: c1}`: answered `ok {call_id: c1, disposition: happened}`; nobody
-  tells about `c2`; its decision written directly is adopted at the recheck after it; `recheck_ms` cleared, the
-  Wait given back by `WAKE`; `ENDING`; `ENDED`.
+  c2]`; `SETTLE` round 1 finds the store unavailable: `tries = 1`, `wait_ms = now + 30 s`, and spawns its `round` Wait; `woke`;
+  rounds 2–4 likewise (60, 120, 240 s); round 5: both to `operator`; `END_OPERATOR` sets `recheck_ms = now + 60 s` and
+  spawns the `recheck` Wait; the operator writes `c1`'s decision in the ledger and sends `resolve {call_id: c1}` through
+  its operator end: `SERVE` answers `ok {call_id: c1, disposition: happened}`; nobody tells about `c2`; its decision
+  written directly is adopted at the re-check after it; `recheck_ms` cleared, the Wait given back by `END_OPERATOR`;
+  `ENDING`; `ENDED`. *Operator before `Stop`:* a caller's `revoke` is `uncertain {c3}` and the caller gives its end
+  back; the operator sends `unsettled` through its operator end, finds `c3`, `reconcile {call_id: c3}` → `SETTLE`
+  answers from the store.
 
 ## 8. Replaceability
 
@@ -530,30 +568,29 @@ regression tests of §9.
 
 1. **Outside operations each in their own state.** `SERVE` keeps local calls, repeats and ledger-only settlement;
    `ISSUE` (`acquireCredential`, `resolveAuthorization`), `REFRESH`, `REVOKE` serve theirs. Code: `Auth.next_call`
-   (new override: leaves routed calls), `Auth.select_own` (tool.md's rename of `after_serving`;
-   routes by the oldest routed call), new `@state` functions
+   (new override: leaves routed calls), `Auth.select` (replaces `after_serving`; routes by the oldest routed call), new `@state` functions
    `issuing`, `refreshing`, `revoking` (each `serve_call` per call of its kind, then `ctx.enter(SERVE)`), `invoke`'s
    revoke branches moved to a new `revoke` method; `left_to_serve` uses `next_call`. Regression test: a `revoke`, an
    `acquireCredential` and a `refreshCredential` read in one activation are served in `REVOKE`, `ISSUE`, `REFRESH`, each
    with one commit per call; the Worker lost before and after each commit gives one answer each
    (`test_each_outside_operation_is_served_in_its_own_state`).
 2. **`SETTLE` replaces `END_LOOKUP` and takes callers' `reconcile` and `check_effect` out of `SERVE`.** Code: `end_lookup`
-   becomes `settling`; `next_call`, `select_own` route `reconcile`, `check_effect` to it; `END_LOOKUP` leaves
+   becomes `settling`; `next_call`, `Auth.select` route `reconcile`, `check_effect` to it; `END_LOOKUP` leaves
    `ENDING_STATES`. Regression tests: `test_reconcile_is_served_in_settle_and_fences_by_the_store` (from
    `test_reconcile_of_a_call_that_wrote_nothing_fences_it`, asserting the state); the end-check tests renamed to
    `SETTLE`.
 3. **The end's back-off through a Wait (Pattern B).** Fields `end_retry_ms` (for `end_wait_s`), `EndCheck.wait_ms`
-   (for `next`); `settling` sets `wait_ms` in its round's commit; a new hook `Auth.due_times` returns `wait_ms` and
-   `recheck_ms` to tool.md's `WAKE`; the `dues` override and the `rest_timed` calls removed; `ending` gives back live
-   Waits; `describe` adds `timed`. Regression tests:
+   (for `next`); `settling` sets `wait_ms` and plans its `round` Wait (`timing.wait_plan`) in its round's commit; the
+   `dues` override and the `rest_timed` calls removed; `ending` gives back every tracked Wait; `describe` adds `timed`. Regression tests:
    `test_an_unavailable_store_is_tried_five_rounds_woken_by_waits_and_never_read_as_none` (Waits spawned for now + 30,
    60, 120, 240 s, no retry hint, the fifth round hands both calls over), the same with `end_retry_ms: null` (one
    round), and a stale `woke` after the round ran changes nothing.
-4. **`END_OPERATOR` woken by `resolve` and by a re-check Wait.** Handler A16 in `asked`/`refusal` (`ADMIN_OPS` gains
-   `resolve`, `SERVED_ENDING` gains it); `end_operator` answers waiting `resolve` calls, sets and clears the re-check
-   (`EndCheck.recheck_ms`, `rechecks`, field `operator_recheck_ms`). Regression tests:
-   `test_resolve_adopts_a_decision_written_in_the_ledger` (`ok {disposition}`; `refused(unresolved)` before the
-   decision; `refused(unknown_call)` before `Stop`),
+4. **`resolve` at any time; `END_OPERATOR` woken by a re-check Wait.** Handler A16 (`OPERATOR_OPS` = the settlement
+   operations, `resolve`, `describe`; `SERVED_ENDING` gains `resolve`); new `Auth.resolve`, served in `SERVE`;
+   `end_operator` sets and clears the re-check and plans its `recheck` Wait (`EndCheck.recheck_ms`, `rechecks`, field
+   `operator_recheck_ms`). Regression tests: `test_resolve_adopts_a_decision_written_in_the_ledger` (`ok
+   {disposition}`; `refused(unresolved)` before the decision; `refused(unknown_call)` for a call that is not
+   unsettled; served before and after `Stop`),
    `test_a_decision_written_in_the_ledger_with_no_message_is_adopted_at_the_recheck` (today never adopted with no
    message), `test_ending_gives_back_the_recheck_wait`.
 5. **`describe.effects.effect_free` lists the operations that are never `uncertain`.** Code: `Auth.EFFECT_FREE =
@@ -562,3 +599,13 @@ regression tests of §9.
 6. **Format 7.** `AuthState.format = 7`; `check` keeps `end_retry_ms`, `operator_recheck_ms` constant;
    `tests/state_versions.json` and the conformance layout updated (`test_state_formats.py`). No reader of format 6 is
    kept (unreleased).
+7. **Its own states on the library** ([`tool.md`](tool.md) §II.12 items 1–3). New `Auth.serving` (`SERVE`),
+   `Auth.recovering` (`RECOVER`), `Auth.adopting` (`ADOPT`), its own `step`. Regression: `test_auth_states_are_its_own`;
+   the Worker lost before and after each commit of each state gives one answer per call.
+8. **The operator end [v0.1].** Creation field `operator` (from `init.operator`, `admin.md`), held as a resolver over
+   every call (`tool.md` change 6); `Auth.refusal` refuses through it everything but settlement, `resolve` and
+   `describe` (A17); `Auth.for_the_operator` removed (the admin end no longer lists or settles other ends' calls after
+   `Stop`; the operator end does, at any time); `Auth.describe` adds `operator`; `Auth.check` refuses a second
+   operator end. Regression: `test_the_operator_end_settles_any_call_at_any_time_and_can_do_nothing_else` (before and
+   after `Stop`; `session`, `revoke`, `grantAdmin`, `Stop` through it → `not_permitted` or no effect);
+   `test_an_admin_end_cannot_resolve`.

@@ -44,9 +44,11 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
 - **No scope and no principal.** A Model binds no authority to an end.
 - **No narrower end.** One management end (§2), for `describe` and the `Stop` notice only: `infer` and the settlement
   operations through it are `refused(not_permitted)`. Ending a Model is its creator's business, through that end.
-- **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model keeps no budget and binds
-  none to an end (decision C8 of 27 December): limiting spend is the Provider's policy (at creation) or the backend
-  account's. An Agent manages its own task budget from the `usage` it is answered.
+- **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model binds no budget to an end
+  (decision C8 of 27 December). **[v0.1]** Two limits are the executor's, fixed at creation: `max_attempts`, the most
+  backend attempts of one call (§6), and an optional `budget` for the whole executor (tokens, or cost at stated
+  prices); once it is spent, `infer` is `refused(budget_exhausted)`. Beyond them, limiting spend is the Provider's
+  policy (at creation) or the backend account's. An Agent manages its own task budget from the `usage` it is answered.
 
 ## 4. Operations
 
@@ -66,7 +68,7 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
 `Message` is one of:
 - `{role: "user", text: str}` or `{role: "user", parts: [Part]}`;
 - `{role: "assistant", text?: str, calls?: [Call]}`, or **[v0.1]** `{role: "assistant", parts: [OutPart]}`: the
-  answer's own `parts` sent back as they came, so text and calls keep their order;
+  answer's own `parts` sent back as they came, so text, calls and opaque parts keep their order;
 - `{role: "tool", id: str, content: any, error?: bool}`, the result of the call with that `id`; `error` is set when
   the tool reported a failure (for example an MCP `ok {error: true}`).
 
@@ -74,7 +76,14 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
 `input_schema` defaults to `{"type": "object"}`. `Part` is `{type: "text", text: str}`; `image` and `document` are
 named so that a request carrying one is refused by name, never dropped: `refused("unsupported: image")`. A backend
 that accepts one lists it in `describe.input_parts` (image input waits, by decision of 25 December). `OutPart` is
-`{type: "text", text} | {type: "call", id, name, input}`.
+`{type: "text", text} | {type: "call", id, name, input} | {type: "opaque", data: object}` **[v0.1]**.
+
+**Opaque parts [v0.1]** (owner decision of 28 December). A block the backend gives that the caller needs only to send
+back (a thinking or reasoning block, with whatever signature it carries) is an opaque part: kept in order in `parts`,
+never interpreted by the Model's caller, and sent back unchanged in a later request's assistant `parts`. `data` is the
+driver's own form; the caller never reads it, so no provider format reaches the caller. A driver sends back an opaque
+part it made; one it cannot take (made by another driver) it leaves out and counts in the answer's `opaque_dropped`.
+An opaque part is not text: it never appears in `text`.
 
 **Result `ok`.**
 
@@ -85,8 +94,9 @@ that accepts one lists it in `describe.input_parts` (image input waits, by decis
 | `stop` | `"end" \| "tool" \| "refusal" \| "max_tokens"` | why it stopped |
 | `usage` | `{input_tokens: int, output_tokens: int, cache_read_tokens?: int, cache_write_tokens?: int} \| null` | what the backend counted; `null` if it said nothing |
 | `model` | `str \| null` | the model that answered, as the backend names it; it may differ from the executor's when the backend served a fallback |
-| `parts` | `[OutPart]`, optional | text and calls in the order the model gave them; `text` and `calls` are made from it. Written only when that order says more than `text` followed by `calls`, so an answer does not carry its text twice |
-| `omitted` | `[{index: int, type: str}]`, optional **[v0.1]** | output blocks the backend gave that the contract has no form for (for example a reasoning block), named, never silently dropped |
+| `parts` | `[OutPart]`, optional | text, calls and opaque parts in the order the model gave them; `text` and `calls` are made from it. Written when that order says more than `text` followed by `calls`, and always when the answer has an opaque part |
+| `omitted` | `[{index: int, type: str}]`, optional **[v0.1]** | output blocks the backend gave that are neither text, a call nor a block the driver keeps as opaque, named, never silently dropped |
+| `opaque_dropped` | `int`, optional **[v0.1]** | opaque parts of the request this backend could not take and left out |
 
 **Carried without loss [v0.1].** Every message, part, call and tool result of a request reaches the backend in order,
 or the request is refused by name (`unsupported: <what>`), with nothing sent. A tool result's `error` reaches the
@@ -98,10 +108,13 @@ it is never replaced by `{}`.
 
 - **Request:** `{op: "describe"}`.
 - **Result:** `ok {model: str, context_tokens: int | null, output_tokens: int | null, input_parts: [str], tools: bool,
-  streaming: bool, options: {maxTokens?: int, temperature?: number}, retry_s: int | null, fallback: bool, effects: Effects,
+  streaming: bool, options: {maxTokens?: int, temperature?: number}, retry_s: int | null, max_attempts: int,
+  budget: Budget | null, spent: {tokens: int, cost: str} | null, fallback: bool, effects: Effects,
   ops: {infer: {revision: str}}, timed: {retry_s: int | null, adopt_ms: int | null}}`.
-  - Every value is fixed when the executor is made (decision F1), never taken from a Worker's configuration, so every
-    Worker answers the same.
+  - Every value but `spent` is fixed when the executor is made (decision F1), never taken from a Worker's
+    configuration, so every Worker answers the same. `spent` is what the committed answers' `usage` has counted so far.
+  - **[v0.1]** `Budget` is `{tokens?: int, cost?: str, price?: {input: str, output: str}}`: a token total, and/or a cost
+    (a decimal string) with the price per million input and output tokens it is counted at; `cost` needs `price`.
   - `context_tokens`, `output_tokens`: the backend's limits as the creator gave them; `null` if unknown.
   - `input_parts`: always contains `"text"`. `options`: what this executor sends with every request.
   - `effects`: as [`tool.md`](tool.md) §4.3. `repeat_safe` is `["infer"]` for class `read` (a second charge
@@ -133,6 +146,7 @@ answer is `ok` with `stop: "refusal"`, not a refusal of the call.
 | `unknown_model` | the backend does not know the model |
 | `rejected: <status>` | any other answer of the backend that it did nothing |
 | `bad_response` | class `read` only: the backend answered something that cannot be read as a result |
+| `budget_exhausted` **[v0.1]** | the executor's `budget` is spent; nothing was sent |
 | `unavailable` | class `read` only: the backend could not be reached or did not answer, past the retry bound |
 
 Plus the envelope refusals of [`tool.md`](tool.md) §5, `not_permitted` (an operation through the management end other
@@ -151,6 +165,7 @@ only where the class is not `read`: the request was sent and no usable answer ca
 | `refused(too_long)` | shorten the conversation, then send under a new key |
 | `refused(rate_limited / unavailable)` | try later under a new key, or use another Model executor |
 | `refused(unauthorized / unknown_model / rejected)` | an operator's matter; another Model executor may serve |
+| `refused(budget_exhausted)` | nothing was sent; this executor will spend no more. Use another Model executor or stop |
 | `refused(ending)` | nothing was sent; this Model takes no new call. Use another Model executor |
 | `uncertain {call_id}` (non-read classes only) | the backend may have acted. A new call under a new key accepts a second charge and is no evidence about the first. Close the first call `happened` (basis `statement`), the usual close for a Model, or settle it as [`tool.md`](tool.md) §6 says |
 
@@ -164,11 +179,16 @@ only where the class is not `read`: the request was sent and no usable answer ca
   A backend that keeps state per request (a stored response, an assistant thread, an upload) is not `read`, and its
   driver must say a stricter class.
 - **The cost of a repeated inference [v0.1].** Each attempt that reaches the backend may be charged, whether or not
-  its answer arrives. Attempts are made: once on the first serving; again for each passing failure within the retry
-  bound (§9), at most 16 attempts in all for the default 600 s, because the pause doubles from 1 s to at most 60 s;
-  and again for each lost Worker of a `read` call, with no bound (rare; nothing is committed before a `read`
-  attempt). A non-read class is never attempted again after a possible landing: it answers `uncertain`. A new key
+  its answer arrives. **Attempts are bounded in committed state:** before each backend call the Model commits the
+  call's attempt count, so attempts after a lost Worker count too. A call gets at most `max_attempts` attempts
+  (default 16), whatever made them: passing failures within the retry bound (§9) and lost Workers alike. At the bound
+  it is answered as a passed retry bound: `refused(rate_limited)` after a 429, else `refused(unavailable)` for `read`
+  and `uncertain` for other classes. An attempt counted with no result committed (a lost Worker) is taken as possibly
+  landed. A non-read class is never attempted again after a possible landing unless its class allows it. A new key
   from the caller is always a new, paid inference.
+- **The budget [v0.1].** `spent` grows by each committed answer's `usage`. Before each attempt, a spent budget is
+  `refused(budget_exhausted)`. An attempt whose usage is unknown (lost, cut, not reported) adds nothing, so the budget
+  bounds counted use, not the bill; `max_attempts` bounds the uncounted attempts.
 - **Settlement specifics.** `infer` is not `supersedable`. `inspected` needs a fence and evidence from the backend
   that decides what the request did.
 - **No fallback inside Entelia:** a Worker that cannot serve the executor's target leaves the call unanswered for
@@ -190,7 +210,7 @@ only where the class is not `read`: the request was sent and no usable answer ca
 ## 8. Lifecycle
 
 - **Creation:** by a Provider or any creator, with `target`, `model`, `options`, the class, `limits`, `retry_s`,
-  `fallback` and the management end (or none), all fixed then.
+  **[v0.1]** `max_attempts` and `budget`, `fallback` and the management end (or none), all fixed then.
 - **Ending words (README §6)** (decision A1 of 28 December): only the `Stop` notice, and only through the management
   end. A `Stop` through any other end, a second `Stop`, and every other notice are read and have no effect (`tool.md`
   §8). A Model created with no management end accepts no `Stop`. After `Stop` the Model takes no new call: each is
@@ -203,7 +223,9 @@ only where the class is not `read`: the request was sent and no usable answer ca
   answer.
 - **Late answers [v0.1]** (README §8c). A caller's deadline ends its wait, not the inference: the Model still answers
   and records the answer under the key. A backend answer that arrives after the driver stopped waiting is never read;
-  that attempt counts as lost (§9).
+  that attempt counts as lost (§9). Every attempt and its answer are interpreted against what the call recorded when it
+  was first served (its class, `wait_s`, its attempt count, its first failure time), never against the executor's
+  values now.
 - **Lifetime and clean-up:** an answer leaves when its key is released or its end given back. Nothing else outlasts a
   call (no conversation, no stream). Unsettled calls (non-read classes only) never leave by clean-up.
 
@@ -216,8 +238,9 @@ only where the class is not `read`: the request was sent and no usable answer ca
   attempt may have landed. Every Worker applies the same bound to the call. While one request waits between
   attempts, other requests are served.
 - **[v0.1] Retry with no other traffic** (README §8b). The next attempt is made at its time even if no message
-  arrives, late by at most `timing.md` Part I §8. `retry_s: null` turns retrying off: a passing failure is answered at
+  arrives (`timing.md` Pattern B), never before it. `retry_s: null` turns retrying off: a passing failure is answered at
   once, as if the bound had passed.
+- **[v0.1] Attempts:** at most `max_attempts` (1..64, default 16) per call, lost Workers included (§6).
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger one is
   `refused(result_too_large: …)` for `read` and cut to `ok {truncated, bytes}` for other classes.
 - **What may differ by backend**, said in `describe`: context and output limits, accepted input parts, whether tools
@@ -253,16 +276,20 @@ The same code serves any backend.
 
 ## II.1 What it provides
 
-`Model` (`__init__.py`) is a [`tool.md`](tool.md) Part II `ToolService`. It answers `infer` against one backend
-(`targets.resolve`: a driver and a service or endpoint from the Worker's configuration), retries passing failures
-within a committed bound, and serves `describe` and, for non-read classes, settlement. Users: the Agent, compositions,
-any executor; operators read `describe`. It reuses the shared handlers H1–H16 and the shared states `SERVE`,
-`RECOVER`, `ADOPT`, `WAKE`. Its own are `RETRY`, `ENDING` and `ENDED`.
+`Model` (`__init__.py`) answers `infer` against one backend (`targets.resolve`: a driver and a service or endpoint from
+the Worker's configuration), counts and bounds its attempts in committed state, retries passing failures within a
+committed bound, keeps its budget, and serves `describe` and, for non-read classes, settlement. Users: the Agent,
+compositions, any executor; operators read `describe`. It is built from the [`tool.md`](tool.md) library (Part II
+§II.2) and owns its states: `SERVE`, `RECOVER`, `ADOPT`, `RETRY`, `ENDING`, `ENDED` **[change 1]**.
 
-**Required:** no executor by call; it spawns `std.wait` for its retries (`timing.md`, through the shared `WAKE`)
-**[change 2]**. Outside Entelia: the
-driver's backend; the effect ledger for a non-read class; for streaming, the gateway's stream endpoint (`stream_url`,
-`stream_key`), outside any commit.
+**Library functions it uses** (`tool.md` §II.2): the envelope handlers H1–H11, H14–H16; `keep_what_came`, `repeated`,
+`settle`, `upkeep`, `next_call`, `serve_call` (for `nonrepeatable` and local calls), `lost_intents`, `recover`;
+`ledger_call`, `reserve`, `Call.run`, `told`; `orphans`, `adopt_due`, `adopt_found`; `described`, `revision`,
+`bounds.fit`; `effects.serve` through `act_local`; `timing.wait_plan`.
+
+**Required:** no executor by call; it spawns `std.wait` (`timing.md` Pattern B) for its retries and for adoption.
+Outside Entelia: the driver's backend; the effect ledger for a non-read class; for streaming, the gateway's stream
+endpoint (`stream_url`, `stream_key`), outside any commit.
 
 ## II.2 Message inventory
 
@@ -275,18 +302,18 @@ driver's backend; the effect ledger for a non-read class; for streaming, the gat
 | `call` through `manage`, not `describe` | in | yes | `refused(not_permitted)` |
 | any new `call` after `Stop` | in | yes | `refused(ending)` |
 | `Stop` | in, `manage` (accepted once) or any other end (no effect) | no | none |
-| `withdraw`, other notices, `release`, uninterpretable | in | — | as `tool.md` §II.2 |
-| `woke {id}` from a Wait **[change 2]** | in | no (notice) | digested by H16 |
+| `withdraw`, other notices, `release`, uninterpretable | in | — | as `tool.md` §II.2.1 |
+| `woke {id}` from a Wait | in | no | H16 |
 | `reply`, other | in | — | uncorrelated: counted (H13) |
 | `reply` | out | — | — |
 | resolver ends | out (non-read) | — | — |
-| spawn of a `std.wait`; a Wait's end given back **[change 2]** | out, by `WAKE` and `ENDING` | — | `timing.md` Part I |
+| spawn of a `std.wait`; a Wait's end given back | out, by `RETRY`, `ADOPT`, `ENDING` | — | `woke {id}` |
 | every end given back over itself | out, in `ENDING` | — | — |
 
 ## II.3 Handlers
 
-The envelope rows H1–H16 of `tool.md` §II.3 come first. M1–M5 are taken while `stopping` is false; M12–M13 replace
-them once it is true; M11 comes before both.
+The library's H1–H11 and H14–H16 come first (`tool.md` §II.2.1). M1–M5 are taken while `stopping` is false; M12–M13
+replace them once it is true; M11 comes before both.
 
 | Handler | Message | Checks | State change | Code function |
 |---|---|---|---|---|
@@ -303,32 +330,36 @@ them once it is true; M11 comes before both.
 | M12 [now] | after `Stop`: a repeat of a kept call, or (non-read) `check_effect`, `record_resolution`, `unsettled` | `stopping` | `work += Job` | `Model.asked` |
 | M13 [now] | after `Stop`: any other well-formed `call` | `stopping` | answer later `refused(ending)` | `Model.asked` |
 
-A Wait's `woke` is H16 of `tool.md`; it marks no `Retry` done: `select_own` reads `next` against the clock
-**[change 2]**.
+A Wait's `woke` (H16) marks no `Try` done: `Model.select` reads `next` against the clock.
 
 ## II.4 Private state
 
-`ModelState` is `ToolState` (`tool.md` §II.4) plus these fields. **Format 5 → 6** [change 1, change 2].
+`ModelState` is the library's `ToolState` (`tool.md` §II.2.7) plus these fields. **Format 5 → 6** [change 1, 2, 6].
 
 | Field | Type, initial | Fact | Changed by | Invariant, max |
 |---|---|---|---|---|
+| `step` [change 1] | `SERVE \| RECOVER \| ADOPT \| RETRY \| ENDING \| ENDED`, `SERVE` | the control state | `ctx.enter` | `RECOVER` only while an `INTENT` exists |
 | `target` [now] | `dict`, `{"driver": "scripted"}` | which backend: `{driver, service}`, `{driver, endpoint}` or `{driver}` | creator only | no secret or URL credential |
 | `model` [now] | `str`, `"echo"` | the backend's name for the model | creator only | ≤ 64 characters |
 | `options` [now] | `dict`, `{}` | `maxTokens` (1..200000), `temperature` | creator only | constant |
 | `effect` [now] | `str`, `"read"` | the executor's class | creator; `SERVE` makes it stricter at a call's first serving | only gets stricter |
 | `limits` [now] | `dict`, `{}` | `context_tokens`, `output_tokens`, `input_parts`, `tools`, `streaming` | creator only | constant |
 | `retry_s` [change 2] | `int \| null`, 600 | the retry bound; `null`: retrying off (README §8b) | creator only | 1..86 400 or `null`, constant |
+| `max_attempts` [change 6] | `int`, 16 | the most attempts of one call | creator only | 1..64, constant |
+| `budget` [change 6] | `Budget \| null`, `null` | the executor's spending limit (§4.2) | creator only | constant; `cost` only with `price` |
+| `spent` [change 6] | `{tokens: int, cost: str}`, zero | what committed answers' `usage` counted | each answer's commit | only grows |
 | `fallback` [now] | `bool`, `false` | whether the provider's own fallback may be asked for | creator only | constant |
 | `manage` [now] | `Endpoint \| None`, `None` | the management end | creator; cleared when its channel closes | never a calling end |
-| `dedup_ttl_ms`, `effect_deadline_ms` [now] | `int \| None` | what the backend guarantees (`deduplicated`, `deadline` fence) | creator; `dedup_ttl_ms` also from the driver's promise at a first serving | once set, constant |
+| `dedup_ttl_ms`, `effect_deadline_ms` [now] | `int \| None` | what the backend guarantees | creator; `dedup_ttl_ms` also from the driver's promise at a first serving | once set, constant |
 | `stopping` [now] | `bool`, `false` | `Stop` came through `manage` | M8a | only false → true |
-| `retrying` [now] | `list[Retry]`, `[]` | one per job in `work` waiting out a passing failure | `SERVE` adds; `RETRY`, `ENDING`, `closed` remove | ≤ 32; each names a job in `work` |
+| `trying` [change 6] | `list[Try]`, `[]` | one per `infer` job in `work` with an attempt counted; replaces `retrying` | `SERVE`, `RETRY` add and change; answers, `ENDING`, `closed` remove | ≤ 32; each names a job in `work` |
 
-`Retry {via, key, since, next, last, landed}` [now]. `since`: the first passing
-failure (ms, Worker clock); the bound counts from it on every Worker, and it never changes. `next`: the earliest time
-of the next attempt. `last`: what a passed bound answers (`rate_limited` after a 429, else `unavailable`). `landed`:
-an attempt may have taken effect (non-read class), so giving up is `uncertain`. `next` is the retry's due time:
-`due_times` lists it, so the shared `WAKE` keeps a Wait for the earliest (`tool.md` §II.5.4) [change 2].
+`Try {via, key, attempts, since, next, last, landed}` [change 6] (was `Retry`). `attempts`: attempts counted so far,
+committed before each backend call. `since`: the first attempt (ms, Worker clock); the retry bound counts from it on
+every Worker and it never changes. `next`: the earliest time of the next attempt, or `null` while an attempt is under
+way. `last`: what a passed bound answers (`rate_limited` after a 429, else `unavailable`). `landed`: an attempt may
+have taken effect (non-read class), so giving up is `uncertain`. A `Try` found with `next: null` at an activation's
+start is an attempt a lost Worker left: it counts, and is taken as possibly landed.
 
 No conversation, secret or stream position is ever in the state.
 
@@ -336,47 +367,49 @@ No conversation, secret or stream position is ever in the state.
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery, Worker lost before / after each commit | Code function |
 |---|---|---|---|---|---|---|---|
-| `SERVE` [now] | serve each new call once: `infer` attempted once, `describe`, settlement | as `tool.md` | the backend (`targets.resolve`, `infer` or `infer_stream`); the stream poster (outside commits); the ledger for non-read classes | per call, as `tool.md` §II.5.3; a passing failure: one, the job back in `work` with its `Retry` | `RECOVER`; `select` (`RETRY`, `ENDING`, `ADOPT`, `WAKE`); else rest | before a `read` call's commit: the call is read again and inferred again (paid again, one answer); after a `Retry` commit: the job waits for `RETRY`, `since` kept; non-read: `tool.md` | `ToolService.serve` → `Model.serve_call`, `try_once`, `attempt`, `invoke` |
-| `RETRY` [change 2] | retry: attempt each due job again, or give it up at its bound | `select_own`: not `stopping`, and a `Retry` has `now ≥ next`, or its caller is gone | the backend, once per attempted job | one per job: answered, given up, or a later `next`; the last holds `enter(SERVE)` | `SERVE` | before a job's commit: its `Retry` unchanged, attempted again (`read`: paid again); after: answered, given up, or the new `next` committed | `Model.retrying_`, `give_up`, `try_once` |
-| `ENDING` [change 3] | ending: answer the jobs waiting between attempts, give back live Waits, then give every end back | `select_own`: `stopping` and `work` holds only waiting jobs | transfer of each live Wait's end (cancel) | (b) one: the answers, the Waits given back, `retrying` and the jobs removed; (c) one: the give-back with `enter(ENDED)` | `SERVE` (guard a), `ENDING`, `ENDED` | before (b): the same jobs answered again, once; before (c): read again, (a) or (c) holds again; after: `ENDED` | `Model.ending` |
-| `WAKE` [change 2] | as `tool.md` §II.5.2 | | | | | | `ToolService.waking` |
+| `SERVE` [change 1, 6] | serve each new call once: a first `infer` attempt, `describe`, settlement | creation; entered by the other states; a message | the backend (`targets.resolve`, `infer` or `infer_stream`); the stream poster (outside commits); the ledger for non-read classes | per call: for `infer`, (1) the `Try` with `attempts = 1`, then (2) the answer (the `Try` removed, `spent`) or `next` set; others as `serve_call` | `RECOVER` (guard a); what `Model.select` names; else rest, no hint | before (1): read again, nothing sent; after (1), before (2): the `Try` has `next: null`, so `RETRY` counts that attempt and goes on; after (2): answered, or waiting for `RETRY` | `Model.serving` → `upkeep`, `keep_what_came`, `next_call`, `Model.serve_call`, `try_once`, `attempt`, `invoke` |
+| `RECOVER` [change 1] | answer `uncertain` once for each intent a lost activation left (non-read classes) | an `INTENT` at `SERVE`'s start | the ledger | one per intent, with its reply; the last holds `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Model.recovering` → `lost_intents`, `recover` |
+| `ADOPT` [change 1] | adopt the operator's resolutions for orphans; keep the adoption Wait | `Model.select`: `adopt_due`, or `wait_plan` for the adoption due asks for a change | the ledger (read); a Wait spawned or given back | one, with `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Model.adopting` → `orphans`, `adopt_due`, `adopt_found`, `timing.wait_plan` |
+| `RETRY` [change 2, 6] | retry: attempt each due `Try` again, or give it up at its bound; keep the retry Wait | `Model.select`: not `stopping`, and a `Try` is due (`next` null or past), or its caller is gone, or `wait_plan` for the retry dues asks for a change | the backend, once per attempted job; a Wait spawned or given back | per job: (1) `attempts += 1`, `next = null`; (2) answered, given up, or a later `next`; then one for the Waits with `enter(SERVE)` | `SERVE` | before (1): unchanged, attempted again; after (1): that attempt counts (possibly landed); after (2): as committed; before the Wait commit: planned again | `Model.retrying_` → `try_once`, `give_up`, `timing.wait_plan` |
+| `ENDING` [change 3] | ending: answer the jobs waiting between attempts, give back every Wait, then give every end back | `Model.select`: `stopping` and `work` holds only jobs with a `Try` | transfer of each Wait's end (cancel) | (b) one: the answers, the Waits given back, `trying` and the jobs removed; (c) one: the give-back with `enter(ENDED)` | `SERVE` (guard a), `ENDING`, `ENDED` | before (b): the same jobs answered again, once; before (c): read again, (a) or (c) holds again; after: `ENDED` | `Model.ending` |
 | `ENDED` [now] | terminate | entered by `ENDING` | — | the first commit of an activation with no end in view | — | checked again | `Model.ended` |
-| `RECOVER`, `ADOPT` [now] | as `tool.md` §II.5.2 | | | | | | `ToolService.recovering`, `adopting` |
 
-**`due_times`** (`Model.due_times` [change 2]): `next` of every `Retry`, while not `stopping`.
-
-**`select_own`** (renamed from `Model.after_serving`, [change 1]): `RETRY` when not `stopping` and a `Retry` has
-`now ≥ next`, or its caller is gone; else `ENDING` when
-`stopping` and `len(work) == len(retrying)`; else `None`.
+**`Model.select`** [change 1] (replaces `after_serving`), a pure lookup, in order: `RETRY` under its entry condition;
+`ENDING` when `stopping` and `len(work) == len(trying)`; `ADOPT` under its entry condition; else `None`. The retry dues
+are the `next` of every `Try`, while not `stopping`.
 
 **`SERVE`, the steps of one `infer`** (`Model.serve_call`):
 1. `repeated` → the recorded answer. Ends.
 2. The class this call is recorded under: `effect = stricter(effect, driver promise)` (`targets.promise`), and
-   `dedup_ttl_ms` from the promise for `deduplicated`. This is a step of serving this call, committed with it, so
-   the class a call was recorded under holds on every Worker. It is not a second job.
-3. `nonrepeatable` → the shared path (`tool.md` §II.5.3 step 2). The ledger keeps only `{op}` (`shown`) and no result
-   body (`retain_results = False`).
-4. Otherwise the bound (`over_bound`), then one attempt (`try_once` → `attempt`): `reachable`, then for `read` the
-   backend directly; for other classes, reserved in the ledger first.
-5. The answer is settled in the per-call commit. A passing failure (`(last, landed)` from `attempt`) depends on the
-   setting. With `retry_s` set, the job goes back to `work` with `Retry {since: now, next: now + 1 000}`. With
-   `retry_s: null` it is answered at once, as a passed bound would be [change 2]. No second attempt and no spawn
-   happen here.
+   `dedup_ttl_ms` from the promise for `deduplicated`, committed with this call, so it holds on every Worker.
+3. `budget` spent → `refused(budget_exhausted)`, nothing sent [change 6].
+4. `nonrepeatable` → the library's `serve_call` path (intent first). The ledger keeps only `{op}` (`shown`) and no
+   result body (`retain_results = False`).
+5. Otherwise the bound (`over_bound`); **commit** `Try {attempts: 1, since: now, next: null}` [change 6]; then one
+   attempt (`try_once` → `attempt`): `reachable`, then for `read` the backend directly; for other classes, reserved in
+   the ledger first.
+6. The answer is settled in the call's commit, the `Try` removed and `spent` grown by its `usage`. A passing failure
+   (`(last, landed)` from `attempt`) depends on the setting: with `retry_s` set, `next = now + 1 000`; with
+   `retry_s: null`, or at `max_attempts`, it is answered at once as a passed bound would be [change 2]. No second
+   attempt and no spawn happen here.
 
-`describe` is local: `model`, the limits, `options`, `retry_s`, `fallback`, `effects`, `ops`, `timed`.
+`describe` is local: `model`, the limits, `options`, `retry_s`, `max_attempts`, `budget`, `spent`, `fallback`,
+`effects`, `ops`, `timed`.
 
-**`RETRY` in order** (`Model.retrying_`): upkeep; `keep_what_came`; then for each `Retry`, oldest `since` first:
+**`RETRY` in order** (`Model.retrying_`): upkeep; `keep_what_came`; then for each due `Try`, oldest `since` first:
 - (a) `stopping` → stop: the rest is `ENDING`'s.
-- (b) its caller is gone, or `now − since ≥ min(retry_s, wait_s)` → `give_up`: `refused(last)`, or `uncertain` with
-  its call's name after an intent committed when `landed`.
-- (c) due → `try_once`. An answer removes the job and its `Retry`. A passing failure again sets
-  `next = now + min(max(now − since, 1 000), 60 000)`, `last`, `landed`.
-- **Commit** per job. The last commit holds `enter(SERVE)`.
+- (b) its caller is gone, `now − since ≥ min(retry_s, wait_s)`, or `attempts ≥ max_attempts` → `give_up`:
+  `refused(last)`, or `uncertain` with its call's name after an intent committed when `landed`.
+- (c) `budget` spent → `refused(budget_exhausted)` when nothing may have landed, else `give_up` as (b).
+- (d) due → **commit** `attempts += 1`, `next = null`; `try_once`. An answer removes the job and its `Try`. A passing
+  failure again sets `next = now + min(max(now − since, 1 000), 60 000)`, `last`, `landed`. **Commit.**
+- Then the retry Wait: `wait_plan` over the remaining `next`s and the Waits named `retry`; give back, spawn; one commit
+  with `enter(SERVE)`.
 
 **`ENDING` in order** (`Model.ending`):
-- (a) A job without a `Retry`, an owed answer, or an `INTENT` → enter `SERVE`.
-- (b) Jobs with a `Retry`: `give_up(…, "ending")` each (`refused(ending)`, or `uncertain` when `landed`). Send
-  back every live Wait's end (`timing.md` rule B7) [change 3]. One commit.
+- (a) A job without a `Try`, an owed answer, or an `INTENT` → enter `SERVE`.
+- (b) Jobs with a `Try`: `give_up(…, "ending")` each (`refused(ending)`, or `uncertain` when `landed`). Give back every
+  tracked Wait (`timing.md` rule B7). One commit.
 - (c) Give every end back (calling, resolver, `manage`), close each channel given back, `enter(ENDED)`.
 
 ### II.5.1 Backend interface
@@ -402,7 +435,7 @@ creator copies into `limits`). It raises `Unresolvable` (no such driver, service
 | Driver | Class | Notes |
 |---|---|---|
 | `scripted` | `read` | scripts from `model_scripts`; `echo` built in |
-| `anthropic` | `read` | its SDK's retries off; `temperature` → `Rejected(unsupported: temperature)`; fallback only with `fallback: true`; adaptive thinking on |
+| `anthropic` | `read` | its SDK's retries off; `temperature` → `Rejected(unsupported: temperature)`; fallback only with `fallback: true`; adaptive thinking on; thinking and redacted-thinking blocks become opaque parts and are sent back as they came [change 4] |
 | `openai-compatible` | `read` | `model_timeout_s` (default 120) is the Worker's wait; an error inside a stream after status 200 is `Unreadable`; a stream that ends early is `Lost` |
 
 **A backend never decides** the class a call is recorded under after its first serving, the answer to a recorded call,
@@ -410,23 +443,27 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
 
 ## II.6 Ends
 
-- **Obtained:** its channel from creation; `manage` from its creator; the parent end of each Wait `WAKE` spawns.
+- **Obtained:** its channel from creation; `manage` from its creator; the parent end of each Wait `RETRY` or `ADOPT`
+  spawns.
 - **Passed:** resolver ends with the `ok` of `resolver` (non-read classes), as `tool.md`.
-- **Given back:** settled resolvers by upkeep; live Waits by `WAKE` or `ENDING`; every end in `ENDING`.
+- **Given back:** settled resolvers by upkeep; a Wait no due needs by the state that owns its duty (`RETRY`, `ADOPT`);
+  every Wait and every end in `ENDING`.
 - **Narrowed:** none; every calling end is equal (§3).
 
 ## II.7 Lifecycle, timed behaviour, late answers
 
-- **Lifetime and clean-up:** `Kept` entries as `tool.md` §II.7; a `Retry` leaves with its call or its channel. `manage`
-  leaves when its channel closes; after that the Model can no longer be stopped. For class `read`, nothing is reserved
-  in the effect ledger, and the Worker needs none.
-- **Timed behaviour** [change 2]. Pattern B (`timing.md` §III.4). One timed setting of its own, `retry_s`. Each
-  `Retry.next` is in `due_times`; the shared `WAKE` keeps a Wait for the earliest, and a new one only for an earlier
-  `next`. A Wait whose `Retry` was answered meanwhile is given back by `WAKE` when no due needs it, or wakes and its
-  `woke` is dropped (H16). `ENDING` gives back every live Wait. The shared adoption setting is `tool.md` §II.7.
-- **Late answers.** A backend answer after the driver's own wait is never read; the attempt is `Lost`. A stale `woke`
-  is digested and dropped. A caller that stopped waiting still gets the recorded answer (README §8c).
-- **Trust boundary:** spend is limited only by the Provider's policy and the backend account (§3).
+- **Lifetime and clean-up:** records as `tool.md` §II.10; a `Try` leaves with its call or its channel. `manage` leaves
+  when its channel closes; after that the Model can no longer be stopped. For class `read`, nothing is reserved in the
+  effect ledger, and the Worker needs none.
+- **Timed behaviour** [change 2]. Pattern B (`timing.md` §III.2), two duties, each kept by its own state: the retries
+  (`retry_s`; `RETRY` keeps the Wait for the earliest `Try.next`, named `retry`) and adoption (`adopt_ms`; `ADOPT`, as
+  `tool.md` §II.10). A Wait whose `Try` was answered meanwhile is given back by `RETRY` when no due needs it, or wakes
+  and its `woke` is dropped (H16). `ENDING` gives back every tracked Wait.
+- **Late answers.** A backend answer after the driver's own wait is never read; the attempt is `Lost` and was already
+  counted. Each attempt is interpreted against the call's own `Try` and recorded class (§8). A stale `woke` is
+  digested and dropped. A caller that stopped waiting still gets the recorded answer (README §8c).
+- **Trust boundary:** spend is limited by `max_attempts`, the `budget` (counted use only) and, beyond them, the
+  Provider's policy and the backend account (§3).
 
 ## II.8 Replaceability
 
@@ -446,57 +483,65 @@ use any backend, retry scheduler or state. Conformance from Part I alone:
 **Traces.**
 1. **Normal:** `call(0, infer)` → `SERVE`: invoke → `ok {text, calls: [], stop: end}` → commit `DONE`, `reply`.
 2. **Refused:** `call(1, infer {messages: []})` → M2 records `refused(bad_request)`; upkeep sends it; nothing sent.
-3. **Passing failure, no other traffic:** `call(2, infer)` → 503 → `SERVE` commits `Retry {since, next}` →
-   `select` → `WAKE` spawns a Wait until `next` (commit) → `SERVE` rests, no hint → `woke` (H16) → `SERVE` selects
-   `RETRY` → attempt → `ok` (commit) → `SERVE`. Past `retry_s`: `RETRY` answers `refused(unavailable)`.
+3. **Passing failure, no other traffic:** `call(2, infer)` → `SERVE` commits `Try {attempts: 1}` → 503 → commits
+   `next` → `Model.select` → `RETRY`: not due, spawns a Wait until `next` (commit) → `SERVE` rests, no hint → `woke`
+   (H16) → `SERVE` selects `RETRY` → commits `attempts: 2` → attempt → `ok` (commit). Past `retry_s` or at
+   `max_attempts`: `RETRY` answers `refused(unavailable)`.
 4. **Stopped:** `Stop` through `manage` (M8a). A new `infer` → `refused(ending)` (M13). `SERVE` selects `ENDING`, which
-   answers a waiting job `refused(ending)` and gives back its live Wait (commit), then gives every end back (commit,
+   answers a waiting job `refused(ending)` and gives back its Wait (commit), then gives every end back (commit,
    `ENDED`).
-5. **Recovered:** Worker lost after the inference and before the commit → the next Worker reads `call(3)` again →
-   infers again → `ok` (perhaps another text). The caller sees one answer.
+5. **Recovered:** Worker lost after `Try {attempts: 1}` was committed and before the answer → the next activation
+   finds the `Try` with `next: null` → `RETRY` counts the attempt, commits `attempts: 2`, infers again → `ok` (perhaps
+   another text). The caller sees one answer; at most `max_attempts` attempts were made.
 
 ## II.9 Changes from d0172a4
 
-1. **Shared changes of `tool.md` §II.9 (1, 2).** `Model.after_serving` → `select_own`; remove `Model.dues` and
-   `Model.clock_ms`; format 5 → 6. Regression: `tests/test_model_reference.py::test_a_retry_wakes_by_itself_and_new_
-   input_waits_a_tick_at_most` is replaced by item 2's tests; `tests/test_state_formats.py`.
-2. **Retry woken by a Wait (Pattern B).** `retry_s` may be `null`; new hook `Model.due_times` (each `Retry.next`);
-   `Model.serve_call` answers at once with `retry_s: null`; `Model.retrying_` only attempts and sets `next`;
-   `select_own` reads `next` against the clock; `Model.described` adds `timed.retry_s`. Regression tests:
-   `test_a_retry_is_woken_by_a_wait_with_no_other_traffic`; `test_serve_never_spawns_a_wait`;
-   `test_retry_off_answers_a_passing_failure_at_once`; `test_a_woke_for_an_answered_retry_is_dropped`;
-   `test_an_earlier_retry_gets_a_new_wait_within_the_bound_of_two`.
-3. **Ending gives back live Waits.** `Model.ending` gives back each live Wait's end in (b) and no longer waits for
-   own calls. Regression: `test_ending_gives_back_every_live_wait_then_every_end`.
-4. **Content carried without loss.** (a) `protocol.message_error` accepts `{role: assistant, parts}`;
-   `ClaudeBackend.messages` and `ChatCompletions.messages` keep their order. (b) `ClaudeBackend.infer`: a `tool_use`
-   whose `input` is not an object raises `Unreadable` (today it becomes `{}`). (c) `ClaudeBackend.infer` names
-   response blocks other than `text` and `tool_use` in `omitted`; `protocol.result` and `protocol.readable` carry
-   `omitted`. (d) `ChatCompletions.messages` sends user `parts` as a content array, not joined text, and a tool result
-   with `error` as `{"error": true, "content": …}`; `ChatCompletions._infer` reads `message.refusal` as
-   `stop: "refusal"` with its text. Regression tests (`tests/test_model_backends.py`):
-   `test_assistant_parts_reach_each_backend_in_order`; `test_a_non_object_tool_input_is_unreadable`;
-   `test_unknown_response_blocks_are_named_in_omitted`; `test_a_tool_error_reaches_a_backend_without_an_error_flag`;
-   `test_user_parts_keep_their_boundaries`; `test_a_chat_completions_refusal_is_stop_refusal`.
+1. **Its own states on the library** (`tool.md` §II.12 items 1–3). New `Model.serving` (`SERVE`), `Model.recovering`
+   (`RECOVER`), `Model.adopting` (`ADOPT`), `Model.select` (replaces `after_serving`), the `step` field; `Model.dues`
+   and `Model.clock_ms` removed; format 5 → 6. Regression: `tests/test_model_reference.py::test_a_retry_wakes_by_itself_
+   and_new_input_waits_a_tick_at_most` is replaced by item 2's tests; `test_model_states_are_its_own` (every state of
+   `ModelState.step` is a `Model` function); `tests/test_state_formats.py`.
+2. **Retry woken by a Wait `RETRY` keeps (Pattern B).** `retry_s` may be `null`; `Model.serve_call` answers at once
+   with `retry_s: null`; `Model.retrying_` attempts, sets `next` and plans the `retry` Wait (`timing.wait_plan`);
+   `Model.described` adds `timed.retry_s`. Regression: `test_a_retry_is_woken_by_a_wait_with_no_other_traffic`;
+   `test_serve_never_spawns_a_wait`; `test_retry_off_answers_a_passing_failure_at_once`;
+   `test_a_woke_for_an_answered_retry_is_dropped`; `test_an_earlier_retry_gets_a_new_wait_within_max_waits`.
+3. **Ending gives back every Wait.** `Model.ending` gives back each tracked Wait in (b) and no longer waits for own
+   calls. Regression: `test_ending_gives_back_every_live_wait_then_every_end`.
+4. **Content carried without loss.** (a) `protocol.message_error` accepts `{role: assistant, parts}` with `opaque`
+   parts; `ClaudeBackend.messages` and `ChatCompletions.messages` keep their order. (b) `ClaudeBackend.infer`: a
+   `tool_use` whose `input` is not an object raises `Unreadable` (today it becomes `{}`). (c) `ClaudeBackend.infer`
+   keeps `thinking` and `redacted_thinking` blocks as `{type: "opaque", data}` parts and sends them back from a later
+   request's assistant `parts`; other unknown blocks are named in `omitted`; a driver leaves out an opaque part it did
+   not make and counts it in `opaque_dropped`; `protocol.result` and `protocol.readable` carry `parts`, `omitted`,
+   `opaque_dropped`. (d) `ChatCompletions.messages` sends user `parts` as a content array, and a tool result with
+   `error` as `{"error": true, "content": …}`; `ChatCompletions._infer` reads `message.refusal` as `stop: "refusal"`.
+   Regression (`tests/test_model_backends.py`): `test_assistant_parts_reach_each_backend_in_order`;
+   `test_a_non_object_tool_input_is_unreadable`; `test_thinking_blocks_come_back_as_opaque_parts_and_are_sent_back`;
+   `test_an_opaque_part_of_another_driver_is_dropped_and_counted`; `test_unknown_response_blocks_are_named_in_omitted`;
+   `test_a_tool_error_reaches_a_backend_without_an_error_flag`; `test_user_parts_keep_their_boundaries`;
+   `test_a_chat_completions_refusal_is_stop_refusal`.
 5. **Stream attempts.** `poster` takes an `attempt` mark (the Worker-clock ms at which the attempt starts; no new
    state); `Poster.delta` and `Poster.end` carry it; `Model.invoke` ends a failed attempt's stream with
    `abandoned: true`. Regression: `test_a_retried_inference_streams_each_attempt_apart`.
+6. **Attempts and budget in committed state [v0.1].** `Retry` becomes `Try` (`attempts`, `next` nullable), the field
+   `retrying` becomes `trying`; new fields `max_attempts`, `budget`, `spent`; `Model.serve_call` and
+   `Model.retrying_` commit `attempts` before each backend call and give up at `max_attempts`; a `Try` found with
+   `next: null` counts as a lost, possibly landed attempt; `budget_exhausted` checked before each attempt; `spent`
+   grown in each answer's commit; `Model.check` keeps `max_attempts` and `budget` constant and `spent` growing;
+   `Model.described` adds them. Regression: `test_a_read_call_lost_with_its_worker_is_attempted_at_most_max_attempts_
+   times`; `test_each_attempt_is_counted_in_a_commit_before_the_backend_call`;
+   `test_a_spent_budget_refuses_before_sending`; `test_spent_grows_by_each_answers_usage`.
 
 **Gaps found in the code** (not changed here):
-- A `read` call lost with its Worker is attempted again with no bound and no record. That is accepted and stated
-  (§6), because counting it would cost a commit before every attempt.
 - `openai-compatible` streams ask for `usage` only through `stream_options`; a server that ignores it answers
-  `usage: null`.
+  `usage: null`, which the budget cannot count.
 
 ---
 
 ## Open questions
 
-Settled 26 to 28 December and written in above: F1, F2, what class `read` covers, C8, F4, A1.
+Settled 26 to 28 December and written in above: F1, F2, what class `read` covers, C8, F4, A1; reasoning blocks are
+opaque parts (owner decision of 28 December); attempts bounded in committed state, with an optional budget.
 
-For the owner:
-1. **Reasoning blocks.** The `anthropic` driver enables adaptive thinking and drops the thinking blocks of an answer
-   (after change 4 they are named in `omitted`). A tool-use loop with thinking may need those blocks sent back in the
-   next request. Two options: (a) the contract carries an opaque `OutPart` `{type: "carry", data}` that the caller
-   returns unchanged and never reads; (b) the driver turns thinking off when the request has tools. A real-model test
-   decides whether the backend needs them; until then (b) is the safe reading of "no provider detail exposed".
+None open in this file.

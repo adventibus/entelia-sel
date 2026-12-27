@@ -41,6 +41,9 @@ changes. Part II rows of every specification are marked **[now]** (the code at `
   there when a caller needs discovery, creation or credentials, not on every path.
 - **The owner of a capability carries its complexity,** as explicit state and transitions of its own, never as logic
   hidden in the SDK.
+- **Layers [v0.1].** *Application executors:* Agent. *Resource executors:* Model, Workspace, Sandbox, Tool, MCP, Auth,
+  Interaction, Registry, Provider. *System composition:* Session, Admin, Configurator. *Optional implementation
+  utilities* (not architecture): timing and `std.wait`, keyed calls, effect recovery, codec.
 
 ## 1. Request and answer
 
@@ -407,20 +410,22 @@ specification names its own) meets it with the pieces of [`timing.md`](timing.md
 - **Two patterns** (`timing.md` §III.2). **A, synchronous:** a waiting state holds the executor's right until the
   time (`wait_until`, then `RetryLater(0)` with no commit between slices) and reacts to nothing meanwhile. **B,
   asynchronous:** a named state of the executor spawns a `std.wait` with `until_ms`; the Wait sends `woke {id}` once
-  and ends; the executor's handler matches the `woke` against its committed record of live Waits and ignores a stale
-  one. Each specification says which pattern it uses (`timing.md` §III.4).
+  and ends; the executor's handler matches the `woke` against its committed record of tracked Waits and ignores a
+  stale one. Each specification that has a timed duty says which pattern it uses.
 - **No tick.** A waiting state in Pattern B rests **with no hint**; it is woken by a message, a `woke` or anything
   else. No state releases with `RetryLater` to schedule a duty or poll the clock.
 - **A wake is not proof.** `woke` never comes early, but it is never evidence that something did not happen: the
   state that owns the duty re-checks it against its committed due time (`expired`).
-- **Bounded, cancellable.** At most `max_waits` live Waits per executor (default 2: one for the earliest due, a new one
-  only for an earlier due). Cancel is giving the Wait's end back. An ending executor gives back every live Wait.
+- **Bounded, cancellable.** At most `max_waits` tracked Waits per executor (default 2), at most one new Wait per
+  60 s slice; live Waits ≤ `max_waits` + those cancelled within the last slice (`timing.md` rule B5). Cancel is giving
+  the Wait's end back. An ending executor gives back every tracked Wait.
 - **Settings.** Each timed setting is a duration (milliseconds, or seconds where an existing public name ends in `_s`,
   as Model's `retry_s`) or `null` (off), fixed at creation, and `describe` (or
   `inspect`, for an executor with no `describe`) repeats it under `timed`. No setting needs a binding: a creation is
   never refused for want of a timer.
-- **Precision.** "Not before; late by at most the time to start a Wait, one lease if a Worker is lost, and clock skew"
-  (`timing.md` Part I §8). The deployment hosts `std.wait` (`timing.md` §III.5).
+- **Precision.** Never before the time; once after it, when the Wait is given a chance to run. No latency bound is
+  promised; lateness is an operational metric (`timing.md` Part I). The deployment hosts `std.wait` (`timing.md`
+  §III.3).
 
 ## 8c. Late answers [v0.1]
 
@@ -432,6 +437,11 @@ on:
 - an unsettled effect it names is closed, or kept with its resolver (§5);
 - ends it returns are taken back or given back;
 - credentials it carries are kept or revoked, as the executor's specification says.
+
+**Interpreted as sent.** A late answer is read against what was **recorded when the request was sent**: the end it
+went through, the binding, the revision, the principal, the authority and what its effect means. Never against the
+binding, revision or principal active now. So the call record keeps those at send time (a credential goes to the
+recorded principal and binding; an effect is closed in the recorded meaning).
 
 Applies to every executor that waits for another with a deadline (Agent, Model, Tool, Sandbox, Auth, MCP). A late
 answer is never dropped as a stray while its call record exists.

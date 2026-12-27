@@ -279,8 +279,8 @@ Files a program's state depends on are written once with `exclusive: true` under
 - **Use:** the Workspace holds no Worker while idle and may live as long as the system.
 - **Timed behaviour [v0.1]: the sweep of abandoned uploads** (README §8b). An upload with no new part for
   `upload_ttl_s` (default 24 h) is removed by a sweep at most every `sweep_ms` (default 3,600,000; `null` is off: staged
-  parts stay until `write_cancel` or `cancel_upload`). A due sweep runs with no other traffic, not before its time and
-  late by at most `timing.md` Part I §8's bound. `describe.timed.sweep_ms` repeats the setting. A wake is never taken
+  parts stay until `write_cancel` or `cancel_upload`). A due sweep runs with no other traffic, never before its time
+  (`timing.md` Pattern B). `describe.timed.sweep_ms` repeats the setting. A wake is never taken
   as proof: the sweep looks at the parts' age itself. [`d0172a4`: a rest with a 5 s hint while a sweep is pending.]
 - **Ending:** `close {}` through the management end. New calls are refused `ending`, except that until the hand-over
   is complete a repeat of a recorded key still gets its answer, and the settlement operations through scoped and
@@ -339,10 +339,17 @@ self.call(ctx, s.files, {"op": "edit", "path": "/users/a/notes.md", "expected_ve
 
 ## 1. What it provides
 
-SEL's Workspace is a `ToolService` (`std/tool.py`; the shared base, [`tool.md`](tool.md) Part II) over one
-`StorageBackend` (`ws/backend.py`). It serves scoped file calls, multi-part uploads and attachment issuing, each in a
-state of its own; it sweeps abandoned uploads, woken by a Wait it spawns (`timing.md` Pattern B); it ends by `close`
-with a hand-over of unsettled entries. It calls no other executor.
+SEL's Workspace (`Workspace`, `__init__.py`) works over one `StorageBackend` (`backend.py`). It serves scoped file
+calls, multi-part uploads and attachment issuing, each in a state of its own; it sweeps abandoned uploads, woken by a
+Wait its `SWEEP` state keeps (`timing.md` Pattern B); it ends by `close` with a hand-over of unsettled entries. It
+calls no other executor. It is built from the [`tool.md`](tool.md) library (Part II §II.2) and owns every state below
+**[change 8]**.
+
+**Library functions it uses** (`tool.md` §II.2): the envelope handlers H1–H11, H14–H16 (with its own checks in
+`Workspace.asked`, `managed`); `keep_what_came`, `repeated`, `settle`, `upkeep`, `next_call` (narrowed by
+`Workspace.next_call`), `serve_call` (extended by `Workspace.serve_call`), `lost_intents` (narrowed by
+`Workspace.lost_intents`), `recover`; the ledger path; `orphans`, `adopt_due`, `adopt_found`; `act_local` with
+`effects.serve`, `make_resolver`, `list_unsettled`; `described`, `revision`, `bounds.fit`; `timing.wait_plan`.
 
 ## 2. Message inventory
 
@@ -352,12 +359,12 @@ with a hand-over of unsettled entries. It calls no other executor.
 | R2 | `call`, a management op | manage | yes | as R1 |
 | R3 | `call` malformed, unknown op, too large, released key, repeat, out of turn | any | — | refusal, recorded answer, or deferral |
 | R4 | `release {below}` | any | — | none |
-| R5 | `woke {id}` **[change 2]** | a Wait it spawned | no | none (the shared H16, [`tool.md`](tool.md)) |
+| R5 | `woke {id}` **[change 2]** | a Wait it spawned | no | none (the library's H16, [`tool.md`](tool.md) §II.2.1) |
 | R6 | any other `reply`, notice (`withdraw`, `stop`, `env`, …), or bytes | any | — | none (strays) |
 | R7 | a returned end (view change: the holder transferred its end back) | scoped, resolver, manage | — | — |
 | S1 | `reply {key, req, out}` | the caller's end | — | — |
 | S2 | a new scoped end with the `narrow`/`derive` reply; a resolver end with `resolver`, the `close` reply or a hand-over `resolver` | caller's end; manage | — | — |
-| S3 | spawn of a `std.wait`; its end given back to cancel it **[change 2]** | by the shared `WAKE`, `ENDED` | — | `woke {id}` (R5) |
+| S3 | spawn of a `std.wait`; its end given back to cancel it **[change 2]** | by `SWEEP`, `ADOPT`; given back also by `ENDED` | — | `woke {id}` (R5) |
 | S4 | a settled resolver given back; a returned channel closed; at the end every end given back | itself | — | — |
 
 ## 3. Handlers
@@ -384,9 +391,10 @@ R7 is no message: the shared upkeep finds it in the view (S4).
 
 ## 4. Private state
 
-`WorkspaceState` extends `ToolState` ([`tool.md`](tool.md) Part II: `step`, `work`, `answers`, `record`, `low`,
-`resolvers`, `ledger_id`, `ledger_seq`, `calls`, `links`, `next_key`, `strays`). **Format 7 [change 1]** (`d0172a4`:
-6): adds `sweep_ms`; the shared `ToolState` changes too (`adopt_ms`, `waits`, `wait_seq`, `max_waits`).
+`WorkspaceState` extends the library's `ToolState` ([`tool.md`](tool.md) §II.2.7: `work`, `answers`, `record`, `low`,
+`resolvers`, `ledger_id`, `ledger_seq`, `calls`, `links`, `next_key`, `strays`, `adopt_ms`, `adopt_next`, `waits`,
+`wait_seq`, `last_spawn_ms`, `max_waits`). **Format 7 [change 1]** (`d0172a4`: 6): adds `sweep_ms` and its own `step`;
+the library's `ToolState` changes too.
 
 | Field | Type, initial | Fact | Invariant |
 |---|---|---|---|
@@ -402,33 +410,35 @@ R7 is no message: the shared upkeep finds it in the view (S4).
 | `scopes` | list[`Scope {end, prefix, mode}`], creator's | who may use which files | each `end` once; `prefix` normalized; entry only while its channel is open; a narrowed entry within its parent's when made |
 | `swept_at` | int (s), 0 | when the last sweep ran | only grows |
 | `staged` | bool, false | an upload may be staged | set in a `write_part`'s commit; cleared by a sweep that left none |
-| `step` | `SERVE \| RECOVER \| ADOPT \| WAKE \| UPLOAD \| ISSUE \| SWEEP \| CLOSING \| HANDING \| ENDED` | the control state | `CLOSING` only in stage `closing`, `HANDING` only in `handing`; `ENDED` never left |
+| `step` [change 8] | `SERVE \| RECOVER \| ADOPT \| UPLOAD \| ISSUE \| SWEEP \| CLOSING \| HANDING \| ENDED` | the control state (its own, no longer the library's) | `CLOSING` only in stage `closing`, `HANDING` only in `handing`; `ENDED` never left |
 
 **Derived, not stored:** the sweep is *due* when `sweep_ms` is set, stage `open`, `staged`, and the Worker clock ≥
-`swept_at · 1000 + sweep_ms`; while `staged` in stage `open`, that time is in `due_times` [change 2]. **Not in state:** file
+`swept_at · 1000 + sweep_ms`; while `staged` in stage `open`, that time is the sweep's due, for which `SWEEP` keeps a
+Wait [change 2]. **Not in state:** file
 contents, parts, versions (parts are staged in the storage). **Rest:** `work`, `answers` empty, no `INTENT`, nothing
 to give back. Checked by `Workspace.check` [now; change 1 for the new fields].
 
 ## 5. State functions
 
-Every state function begins with the shared upkeep (send owed replies, give back settled resolvers, drop strays;
-[`tool.md`](tool.md)) and, where it serves calls, with guard (a): an `INTENT` left by a lost activation → `RECOVER`.
+Every state function begins with the library's `upkeep` ([`tool.md`](tool.md) §II.2.1) and, where it serves calls,
+with guard (a): an `INTENT` left by a lost activation → `RECOVER`, then `keep_what_came`.
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery if the Worker dies | Code function |
 |---|---|---|---|---|---|---|---|
-| `SERVE` [now; change 3, 4] | serve each accepted call of its kind once: file reads, searches, simple changes (`write`, `delete`, `mkdir`, `move`, `edit`), `narrow`, `derive`, `describe`, `holders`, `close`, settlement | a call of its kind in `work`, or an owed answer | the storage op of each call (table below); the effect ledger | per call, by class ([`tool.md`](tool.md)): local or `idempotent` **C2** (entry `DONE` + reply; after `Unknown` **C2a** entry, **C2b** `uncertain`); `nonrepeatable` **C3** intent with `call_id`, then reservation, one invoke, **C4** `DONE`/`UNCERTAIN` + reply; a repeat **C2** the recorded answer | `RECOVER`; then by guard (d): `UPLOAD`, `ISSUE`, `SWEEP`, `CLOSING`, `HANDING`, `ADOPT`, `WAKE`; else rest, no hint | before C2/C3: the call is read again and served anew; `idempotent` between invoke and C2: invoked again (correct only under the one-writer statement); `nonrepeatable` after C3: `RECOVER` answers `uncertain`, never invoked again; after C2/C4: the recorded answer | `ToolService.serve`, `Workspace.next_call` [change 3], `Workspace.serve_call`, `Workspace.invoke`, `operate`, `Workspace.local`, `Workspace.act_local`, `Workspace.after_serving` [change 2, 3, 4] |
-| `RECOVER`, `ADOPT`, `WAKE` [now; change 2 for `WAKE`] | as [`tool.md`](tool.md) Part II | | | | `SERVE` | | `ToolService.recovering`, `ToolService.adopting`, `ToolService.waking` |
+| `SERVE` [now; change 3, 4, 8] | serve each accepted call of its kind once: file reads, searches, simple changes (`write`, `delete`, `mkdir`, `move`, `edit`), `narrow`, `derive`, `describe`, `holders`, `close`, settlement | a call of its kind in `work`, or an owed answer | the storage op of each call (table below); the effect ledger | per call, by class ([`tool.md`](tool.md)): local or `idempotent` **C2** (entry `DONE` + reply; after `Unknown` **C2a** entry, **C2b** `uncertain`); `nonrepeatable` **C3** intent with `call_id`, then reservation, one invoke, **C4** `DONE`/`UNCERTAIN` + reply; a repeat **C2** the recorded answer | `RECOVER`; then what `Workspace.select` names (d); else rest, no hint | before C2/C3: the call is read again and served anew; `idempotent` between invoke and C2: invoked again (correct only under the one-writer statement); `nonrepeatable` after C3: `RECOVER` answers `uncertain`, never invoked again; after C2/C4: the recorded answer | `Workspace.serving` [change 8], `Workspace.next_call` [change 3], `Workspace.serve_call`, `Workspace.invoke`, `operate`, `Workspace.local`, `Workspace.act_local`, `Workspace.select` [change 2, 3, 4, 8] |
+| `RECOVER` [change 8] | answer `uncertain` once for each intent a lost activation left (an accepted `close` excepted: `Workspace.lost_intents`) | an `INTENT` at `SERVE`'s start | the ledger | one per intent, with its reply; the last holds `enter(SERVE)` | `SERVE` | as [`tool.md`](tool.md) §II.8 | `Workspace.recovering` → `lost_intents`, `recover` |
+| `ADOPT` [change 8] | adopt the operator's resolutions for orphans; keep the adoption Wait | `Workspace.select`: `adopt_due`, or `wait_plan` for the adoption due asks for a change | the ledger (read); a Wait spawned or given back | one, with `enter(SERVE)` | `SERVE` | as [`tool.md`](tool.md) §II.8 | `Workspace.adopting` → `orphans`, `adopt_due`, `adopt_found`, `timing.wait_plan` |
 | `UPLOAD` [change 3] | serve the multi-part upload calls: `write_part`, `write_end`, `write_status`, `write_cancel`, and the management `uploads`, `cancel_upload` | an upload call in `work` | staging storage: `tree`; a part: `create` of one immutable part; the end: read parts, `place`, write the `ended` answer, remove the parts; cancel: `remove` | per call as `SERVE`; a `write_part` commit also sets `staged` | `SERVE` | as `SERVE`; a part is immutable and a repeated `write_end` finds the `ended` answer; between `place` and `ended` a repeat publishes the same bytes again | `Workspace.uploading` [change 3], `parts.operate`, `Workspace.uploads`, `Workspace.serve_call` |
 | `ISSUE` [change 4] | issue attachments | an `attach` call in `work` | none; a credential reference is sealed from the Worker's own key (`NotHere` if this Worker lacks it: nothing committed) | **C3** intent (no ledger row), **C4** `DONE` + reply (`nonrepeatable`), or **C2** (`idempotent`) | `SERVE` | after C3: `RECOVER` issues again (local); the reference first made was never committed | `Workspace.issuing` [change 4], `attachment.issue`, `attachment.minted` |
-| `SWEEP` [now; change 2] | the abandoned-upload sweep | the sweep due (§4) | storage `tree`, `remove` of each upload untouched for `upload_ttl_s` | **C5s**: `swept_at`, `staged`, `ctx.enter(SERVE)`; a failed `tree`/`remove` stops the sweep, `swept_at` committed all the same | `SERVE` | before C5s: swept again (removing again finds nothing) | `Workspace.sweeping` [change 2], `parts.sweep`, `parts.staged` |
+| `SWEEP` [now; change 2] | the abandoned-upload sweep, and the Wait for its next due | `Workspace.select`: the sweep due (§4), or `wait_plan` for the sweep's due asks for a change | when due: storage `tree`, `remove` of each upload untouched for `upload_ttl_s`; a Wait (named `sweep`) spawned or given back | **C5s**: `swept_at`, `staged`, the Waits and `last_spawn_ms`, `ctx.enter(SERVE)`; a failed `tree`/`remove` stops the sweep, `swept_at` committed all the same | `SERVE` | before C5s: swept again (removing again finds nothing), the Wait planned again | `Workspace.sweeping` [change 2], `parts.sweep`, `parts.staged`, `timing.wait_plan` |
 | `CLOSING` [now] | answer `close`, handing unsettled entries over | stage `closing`, nothing left in `work`/`answers`, no lost intent (else `SERVE`) | the ledger `unsettled` (read) | **C6** resolvers + `close` reply + `ctx.enter(ENDED)`, or `stage = handing` + `ctx.enter(HANDING)` with `more` | `SERVE`, `HANDING`, `ENDED` | before C6: run again (the resolvers are duplicated again; the first duplicates were never committed) | `Workspace.closing`, `Workspace.answer_closer` |
-| `HANDING` [now; change 5] | keep the rest until handed over or settled | stage `handing` | none | **C9** `ctx.enter(ENDED)` once no entry is unhanded | `SERVE` (work), `ADOPT`, `ENDED`; else rest, no hint | before C9: checked again | `Workspace.handing` |
+| `HANDING` [now; change 5] | keep the rest until handed over or settled | stage `handing` | none | **C9** `ctx.enter(ENDED)` once no entry is unhanded | `SERVE` (work or `Workspace.select`), `ENDED`; else rest, no hint | before C9: checked again | `Workspace.handing` |
 | `ENDED` [now] | answer what is owed, give every end back, terminate | step `ENDED` | none | **C8** replies and give-backs; `terminate` in the first commit of a later activation with no end left | — | before C8: repeated from committed state | `Workspace.ended` |
 
-**SERVE (d), in order** [change 2, 3, 4] (`Workspace.after_serving`): an upload call → `UPLOAD`; an `attach` → `ISSUE`;
-the sweep due → `SWEEP`; stage `closing` → `CLOSING`; `handing` → `HANDING`; then the shared order: an orphan due →
-`ADOPT`; a Wait to spawn or give back → `WAKE` ([`tool.md`](tool.md) §II.5.1). Nothing rests with a hint: a pending
-sweep and an orphan's lookup are woken by a Wait's `woke`, an unusable ledger as [`tool.md`](tool.md) says.
+**SERVE (d), in order** [change 2, 3, 4, 8] (`Workspace.select`, a pure lookup, replacing `after_serving`): an upload
+call → `UPLOAD`; an `attach` → `ISSUE`; `SWEEP` under its entry condition (stage `open` only); stage `closing` →
+`CLOSING`; `handing` → `HANDING`; `ADOPT` under its entry condition. Nothing rests with a hint: a pending sweep and an
+orphan's lookup are woken by a Wait's `woke`; an unusable ledger ends the activation with `NotHere`.
 
 **Per operation** (the work of `SERVE` and `UPLOAD`, after the handler's checks):
 
@@ -450,24 +460,24 @@ conditional change on a backend with `proof`); else `unknown`. A read closes `no
 
 ## 6. Ends
 
-- **Obtained:** scoped ends and `manage` from the creator; the parent end of each Wait it spawns (shared `WAKE`).
+- **Obtained:** scoped ends and `manage` from the creator; the parent end of each Wait `SWEEP` or `ADOPT` spawns.
 - **Made and lent:** a scoped end per `narrow`/`derive` (`ctx.duplicate(via)`, in the reply's commit); a resolver end
   per `resolver`, per `close` answer, per hand-over `resolver` (`Workspace.local`, `ToolService.make_resolver`,
   `Workspace.answer_closer`, `Workspace.hand_over`).
 - **Narrowed:** a `narrow` end's prefix is within, and mode no wider than, its parent's when made.
 - **Given back:** a settled resolver end (upkeep); a returned channel closed, removing its scope and settled entries
-  (`Workspace.closed`); a live Wait's end, to cancel it (`WAKE`, `ENDED`); in `ENDED`, every end.
+  (`Workspace.closed`); a Wait's end, to cancel it (`SWEEP` or `ADOPT` when no due needs it; `ENDED`); in `ENDED`,
+every end.
 - **Never passed on:** `manage`; the Workspace transfers no end it was given.
 
 ## 7. Lifecycle and ending; timed behaviour; late answers
 
 - **Lifecycle:** created in `SERVE`, stage `open`; `close` → `closing` → (`handing`) → `ENDED` → terminate (§5).
-- **Timed behaviour (README §8b, Pattern B):** one timed duty of its own, the sweep. While an upload may be staged in
-  stage `open`, `swept_at · 1000 + sweep_ms` is in `due_times`; the shared `WAKE` keeps a Wait for the earliest due, and its
-  `woke` wakes the Workspace; `SWEEP` runs if due by the Worker clock (a wake is never proof: an early or stale wake
-  sweeps nothing). A sweep that leaves nothing staged removes its due, and `WAKE` gives back a Wait no due needs. At
-  `close` the sweep's due leaves `due_times`; `ENDED` gives back every live Wait. The shared duty (orphan lookup) is
-  [`tool.md`](tool.md)'s.
+- **Timed behaviour (README §8b, Pattern B):** two duties, each kept by its own state. The sweep: while an upload may
+  be staged in stage `open`, `SWEEP` keeps a Wait for `swept_at · 1000 + sweep_ms`; its `woke` wakes the Workspace,
+  and `SWEEP` sweeps only if due by the Worker clock (a wake is never proof: an early or stale wake sweeps nothing). A
+  sweep that leaves nothing staged has no due left, and `SWEEP` gives its Wait back. At `close` the sweep has no due;
+  `ENDED` gives back every tracked Wait. Adoption (`adopt_ms`): `ADOPT`, as [`tool.md`](tool.md) §II.10.
 - **Late answers (README §8c):** the Workspace sets no deadline on any call it serves: each runs to its storage
   answer. It makes no calls of its own; a `woke` that arrives after `close` is digested and sweeps nothing.
 
@@ -486,10 +496,10 @@ in-memory Workspace swapped under `examples/compositions/analyst.py` show it (pl
    `Workspace.described_here` (`timed.sweep_ms`); `SWEEP_S` becomes the committed `sweep_ms`. Tests:
    `test_describe_repeats_the_sweep_setting`; `test_a_null_sweep_never_sweeps`; `state_versions.json` and
    `formats.md` entries.
-2. **The sweep woken by a Wait, no tick (Pattern B).** `Workspace.due_times` (new hook: the sweep's due while
-   `staged`); `Workspace.dues` and the `RetryLater` rest (`ToolService.rest_timed`) removed; `Workspace.after_serving`
-   (renamed `select_own`) selects `SWEEP` by §4's due condition; the shared `WAKE`, H16 and the ending give-back are
-   [`tool.md`](tool.md) change 3. Tests: `test_a_pending_sweep_wakes_by_itself_and_new_input_waits_a_tick_at_most`
+2. **The sweep woken by a Wait `SWEEP` keeps, no tick (Pattern B).** `Workspace.dues` and the `RetryLater` rest
+   (`ToolService.rest_timed`) removed; `Workspace.sweeping` sweeps when due and plans its `sweep` Wait
+   (`timing.wait_plan`); `Workspace.select` selects `SWEEP` by its entry condition; H16 is the library's
+   ([`tool.md`](tool.md) change 3); `Workspace.ended` gives back every tracked Wait. Tests: `test_a_pending_sweep_wakes_by_itself_and_new_input_waits_a_tick_at_most`
    replaced by `test_a_staged_upload_is_swept_on_a_waits_woke_with_no_other_traffic`;
    `test_an_early_or_stale_woke_sweeps_nothing`; `test_close_drops_the_sweep_and_gives_back_its_wait`;
    `SWEEP` killed before C5s sweeps again harmlessly.
@@ -500,8 +510,8 @@ in-memory Workspace swapped under `examples/compositions/analyst.py` show it (pl
 4. **Attachment issuing in its own state `ISSUE`.** `Workspace.issuing` (new, `@state(ISSUE)`); `attach` leaves
    `Workspace.local`. Tests: `test_attach_is_issued_by_issue_alone_and_is_local` (extends
    `test_attach_is_local_and_gives_exactly_the_asked_scope`); a Worker without the minting key commits nothing.
-5. **`HANDING` rests with no hint.** `Workspace.handing` drops `rest_timed`; the orphan lookup is the shared base's
-   duty, woken by a Wait ([`tool.md`](tool.md)). Test: `test_handing_rests_without_a_hint_and_adopts_on_a_waits_woke`.
+5. **`HANDING` rests with no hint.** `Workspace.handing` drops `rest_timed`; the orphan lookup is `ADOPT`'s duty,
+   woken by the Wait `ADOPT` keeps. Test: `test_handing_rests_without_a_hint_and_adopts_on_a_waits_woke`.
 6. **`move` never replaces silently [v0.1].** `requests.fault`, `requests.SCHEMAS` (`to_version` replaces
    `replace`), `operate`, `LocalStorage.move_if` (a version condition on `dst`). Tests:
    `test_move_onto_an_existing_target_without_to_version_is_exists`,
@@ -509,6 +519,10 @@ in-memory Workspace swapped under `examples/compositions/analyst.py` show it (pl
 7. **Parts refusals named with typed details [v0.1].** `parts.operate`, `parts.part`, `parts.end` return
    `refuse(name, **detail)`; `not_supported` becomes `unsupported`. Test:
    `test_parts_refusals_are_names_with_typed_details` in `tests/test_file_parts.py`.
+
+8. **Its own states on the library** ([`tool.md`](tool.md) §II.12 items 1–3). New `Workspace.serving` (`SERVE`),
+   `Workspace.recovering` (`RECOVER`), `Workspace.adopting` (`ADOPT`), `Workspace.select` (replaces `after_serving`),
+   its own `step`. Tests: `test_workspace_states_are_its_own`; `test_a_worker_lost_after_every_commit_of_each_state`.
 
 Kept as stated, not changed: plain `delete` on S3 is a `stat` then a `delete_object` (`S3Storage.delete`): a file
 replaced between the two is deleted, which is last-writer-wins as §7 says.

@@ -226,95 +226,8 @@ The "owner to confirm" list under the 28 December decisions above is settled by 
 
 # Open questions still open
 
-Collected from the "Open questions" and "Gaps found in the code" sections of all 13 specifications after the last fix
-rounds, deduplicated and grouped by topic, plus two questions raised in review reports. Each names the files that
-raise it and the interim design the specification states. Nothing here is decided until the owner says so. `tool.md`
-has no open question left.
-
-## A. Ending and stopping
-
-1. **`Stop` to a Model or an MCP executor** (model, mcp). Part I: no ending word; README §6 makes `Stop` the generic
-   request to end, and a session's `U` waits for each child it stopped. Interim: read and ignored (M8, X10), so it no
-   longer blocks the channel but does not end the executor. Accept `Stop` from the creator?
-2. **A call sent to Auth after `Stop`** (auth). Interim: read and answered `refused(ending)` ([new] in Auth's Part I,
-   the name Workspace and the Configurator use); repeats and settlement still served until the give-back. Confirm the
-   name `ending`, and that settlement stays served until the give-back.
-3. **An `ask` read after `stop`** (interaction). Interim (Part I §8, §5.2 (d)): shown and withdrawn at once, asker gets
-   `uncertain`. Keep, or refuse it unshown, which needs a new Part I refusal (`withdrawn` means the asker withdrew)?
-4. **A helper that never answers `close`** (agent). Interim: the parent waits for ever (holding no Worker, shown in
-   `inspect`). Or give the helper's end back and end, reporting it in `leftovers`?
-5. **Changes while the Configurator ends** (admin). Interim (§8, B.4): after `Stop`, `advance` of a switch in
-   `fencing` or `activating` and `acknowledged` are still taken; every other change is `ending`. The contract, or
-   should `Stop` be refused until no switch is fenced?
-6. **Stopping an idle Configurator** (admin). Before `run` there is no run end, so no `Stop` is accepted. No interim:
-   stop through any end then, or never end before a run?
-7. **A failed session creation's end calls** (session). Interim: an `end` call answered `uncertain` or never answered
-   keeps the failed record (and the end) for ever, shown in the published record. Is that enough, or does such a
-   record count against a bound that refuses new sessions?
-8. **`ended` without a conversation** (session). `U` knows the conversation by the channel; `end` was already answered
-   `stopping`. No interim: a stopped target's `leftovers` in a later `end`'s `cleanup_required`, or only in the
-   published conversation record?
-
-## B. Unsettled effects at the end of work
-
-1. **Unsettled calls at Auth's `Stop`** (auth). Interim: `stopping` gives every end back; `UNCERTAIN` calls stay in
-   the ledger for the operator and callers lose `reconcile` through Auth. Reconcile each by the store's `lookup` first
-   and report those still `unknown` (README §6)?
-2. **`close` with more unsettled entries than one answer holds** (workspace). README §5's `more: true` leaves the rest
-   with the answerer, but the Workspace then ends. No interim: refuse `close` (`unresolved_effects`) until the rest
-   fits, or several `close` answers before ending?
-3. **The `once` task's answer** (agent). Interim: only when every effect is settled or handed over (as [now]). Or the
-   text at the turn's end and the resolvers later by `unresolved`?
-4. **The heir goes away before taking the rest** (agent). Interim: after `more: true` the Agent waits in `CLOSING`;
-   if the heir's channel closes first, every resolver end still held goes back to its Tool (ledgers keep the entries)
-   and the Agent ends. Or should the rest go elsewhere (the owner end, an `ended` notice)?
-5. **`close` or `Stop` while a `task` runs** (agent). Interim: resolvers go with the `task`'s answer; the `close`
-   answer and `ended` name the same `unknown` without resolvers, `heir` is the `task`'s end. Or should the `close`
-   (the owner) get them?
-6. **The Workspace end sent with a refused `bind`** (sandbox; refused before any `attach`: `not_bindable`,
-   `not_permitted`, `standalone`, §4.2). Interim: given back over itself (the caller's end) at once, as for
-   `not_attachable`, so no end is left in no field. Confirm, or choose another disposal.
-
-## C. Bounds and sizes
-
-1. **An Admin input with no room** (admin). Interim (A.3, A.4): at most 256 keys held; an order beyond is not taken,
-   nothing recorded, counted in `refused`; `forget` and `end` always taken. Is the count enough, or record a refusal
-   (a new name, `no_room`)?
-2. **`status` and `lock` sizes** (admin). Neither is bounded or paged (README §7). No interim: page them, cut them with
-   a stated mark, or state a maximum plan and lock size?
-
-## D. Authority, discovery and committed state
-
-1. **`describe` through a plain end of a `bound` MCP executor** (mcp). Interim: `unbound` (X1), following Part I.
-   Should `describe` answer through it, so a holder from a Registry learns the executor is `bound`?
-2. **A type judged by the Worker's package set** (registry II.7, provider II.6). Interim: the serving Worker's
-   packages decide "type known here", so two Workers may judge differently. Take it from committed state (for example
-   the Configurator's lock), or accept the package set as a trust boundary?
-3. **A Provider below that refuses a change** (provider, P9). Interim: recorded in `refused_by`, not resent until the
-   next applied change, the admin's answer waits (a lagging `subs` version in `policy`), `passing` bounded at 32; a
-   `Stop` also waits. Or answer the admin naming the refusing Provider (a new refusal or field), and may `Stop` end a
-   Provider whose changes are refused below?
-4. **Whether a credential reference must name its holder** (attachment §4.2). Interim: the issuer mints it alone,
-   sealed with its key; the credential service redeems it for any Worker identity the deployment admits as a holder's
-   host, for exactly its scope and until `expires`.
-
-## E. Agent configuration, behaviour and names
-
-1. **Disabling one Skill** (agent). Interim: Skills excluded only by the `skills` feature. A per-Skill list in the
-   settings (a new `configure` field)?
-2. **When the logical Sandbox is made** (agent). Interim: when `sandbox` is first effective, so its tools can be
-   shown; the runtime still starts at the first command. Or only at the Model's first command call?
-3. **When a plan approval is asked** (agent). Interim: never; `ask {kind: plan}` is not sent, so a request too large
-   for one question is `refused(not_approved: too_long)`. Which trigger (the Model through a tool, the owner, size)?
-4. **Names to confirm** (agent): `inspect` part `input` and its fields, `skills` and `helpers` in `inspect`, the Model
-   tools `agent__task`, `agent__start`, `agent__message`, `agent__steer`, `agent__inspect`, `agent__stop`,
-   `agent__close`, and the limits `Skills listed`, `Skills loaded` and `ends to the Agent`.
-
-## F. Part I field shapes
-
-1. **`uploads` of a scope nobody holds any more** (workspace). Staging directories are named by a hash of the prefix
-   (`ws/parts.py:68-69`). Interim: `prefix: null` for such an upload. Allow `null` in Part I, or stage under a
-   readable name?
+None. The questions A–F collected here earlier were answered by the owner decisions of 28 December (A1–F above) and
+are removed; the Phase 0 questions are answered below.
 
 ## Code gaps found by the rewrite
 
@@ -473,15 +386,16 @@ may have an effect is never ended by time); a question unanswered after 10 min i
 helper's task or message has 1 h; an unanswered Sandbox `dispose` follows the helper `close` give-up (3 sends, then
 handed over).
 
-## Phase 0 (v0.1 design, 28 December): questions for the owner
+## Owner decisions on Phase 0 (28 December, review of `e5942aa`)
 
-1. Auth gets a standing operator admin end (`bootstrap:run:admin:auth`), so the operator can settle Auth's
-   uncertain calls at any time, not only while Auth ends (`admin.md`, `auth.md`).
-2. Provider hands a `manage` child's management end to the caller (`ok {ep, manage}`): `complete`, `detach` and
-   clean-up never read it. A Part I change (`provider.md`).
-3. Local and bwrap `dispose` answer `ok {confirmed: false}`: these backends cannot prove that every process ended,
-   and `describe` says so (`sandbox.md`).
-4. Model thinking blocks with tools: carried as an opaque part, or thinking off when a request has tools. To be
-   decided on the real-model run (`model.md`).
-5. Where `std.wait` lives: `packages/core` (proposed) or `std` (`timing.md`).
-6. The same key with another request is the shared `refused(conflict)` everywhere, not a new `key_conflict`.
+1. The same key with another request is the shared `refused(conflict)` everywhere; no `key_conflict`.
+2. `std.wait` lives in `packages/core` (`entelia_core/wait.py`); its helpers in `entelia_std/timing.py`; nothing in
+   the SDK. Timing is an optional implementation utility, not architecture (`timing.md`, README §0).
+3. Model thinking and reasoning blocks are opaque content parts, uninterpreted, passed back in later inference; the
+   Agent never knows provider formats (`model.md`).
+4. Auth's operator holds a settlement-only end (the resolver contract plus `resolve`), never an admin end
+   (`admin.md` §4.6, `auth.md`).
+5. Provider gives a child's management end to the caller only when the type's policy grants `manage`; a silent
+   Provider below is reported (`complete: false`, `"silent"`), detached only under `on_silence: "detach"`
+   (`provider.md` §2, §4.5).
+6. Sandbox `dispose` answers `ok` only on confirmed absence, otherwise `uncertain` with the duty kept (`sandbox.md`).

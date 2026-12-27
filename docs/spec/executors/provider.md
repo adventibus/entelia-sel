@@ -23,7 +23,7 @@ II.9); everything else is what the code does.
 - **What it does not do.**
   - It does not manage what it made. It sends nothing to a child, never stops one, and keeps no record of the children
     it made. **[v0.1]** It keeps a child's spawn end only when the operator's template names it (`{"$ref": "self"}`, as a
-    `std.provider` child's `parent` does); the management end a type takes goes to the caller (§2, owner question);
+    `std.provider` child's `parent` does), or keeps a management end the policy does not give the caller (§2);
     every other spawn end goes to the child at once. The caller who received the
     end owns the relation and ends it (by the child's own contract, for example a Sandbox's `dispose`).
   - It never relays a call to what it made. The caller talks to the child through `g` directly.
@@ -39,20 +39,21 @@ II.9); everything else is what the code does.
 
 ## 2. Endpoint
 
-- **Creation fields** (the type's descriptor): `grants` (name → end), `policies` (type → `{init, overrides, all?}`),
-  `parent`, `admin`, `withdrawn`, `policy_version`; **[v0.1]** `below_wait_ms`
-  (a timed setting, README §8b: how long a Provider below may leave a change unanswered; `int | null`, default
-  600 000; `null`: off).
+- **Creation fields** (the type's descriptor): `grants` (name → end), `policies` (type → `{init, overrides, all?,
+  manage?}`), `parent`, `admin`, `withdrawn`, `policy_version`; **[v0.1]** `below_wait_ms` (a timed setting, README
+  §8b: how long a Provider below may leave a change unanswered; `int | null`, default 600 000; `null`: off) and
+  `on_silence: "report" | "detach"` (default `"report"`, §4.5).
 - **Obtaining a use end:** a Registry `lookup` of the Provider's entry, a creator's grant, or any end to it.
 - **Duplicating:** any end may be duplicated; a duplicate is a use end (§3).
 - **Lending:** each `prov` gives the caller one new end, `g`, toward the child, transferred with the `ok`. The child gets
   new duplicates of the grants its template names. A refused `prov` transfers nothing.
 - **Template tokens** (never the caller's): `{"$ref": "self"}` the child's end toward this Provider,
   `{"$ref": "grant:<name>"}` a new end to a grant, `{"$ref": "handover"}` the dual of `g`. A child whose type takes a
-  management end (`manage`: a Model, an MCP executor, a Configurator) and whose template names none gets `self`, and
-  **[v0.1, owner question]** the other end of that channel, the **management end** `m`, goes to the caller with `g`
-  (§4.1). The Provider keeps nothing of it: `complete`, `detach` and clean-up never use it. `g` stays an ordinary
-  calling end; whoever the caller lends `g` to cannot stop the child; the caller can, with `m`.
+  management end (`manage`: a Model, an MCP executor, a Configurator) and whose template names none gets `self`.
+  **[v0.1]** The other end of that channel, the **management end** `m`, goes to the caller with `g` **only when the
+  type's policy grants it** (`manage: true`, the operator's explicit permission); then the Provider keeps nothing of
+  it. Otherwise the Provider keeps `m` until it ends, and a plain `prov` never gets it. `g` stays an ordinary calling
+  end; whoever the caller lends `g` to cannot stop the child.
 - **Giving back** (README §6): the caller gives `g` back to the child (it is the child's channel) when done. A caller
   that gives its own end to the Provider back has that channel closed and its records forgotten.
 
@@ -85,8 +86,8 @@ Every request has a schema: a missing, ill-typed or unknown field is `refused(ba
   Worker alike. A type with a policy is served: a Worker that lacks the type's descriptor does not judge the request (it
   answers nothing, and a Worker that has the descriptor serves it).
 - **Answer:** `ok {ep: EndRef, manage?: EndRef}`: the **handover end** `g`, a new end toward the child, transferred to
-  the caller with the answer; and **[v0.1, owner question]** `manage`, the child's management end `m`, when its type
-  takes one and the template names none (§2). The caller holds `m` as the child's manager and gives it back to end the
+  the caller with the answer; and **[v0.1]** `manage`, the child's management end `m`, only when the type's policy
+  grants it (`manage: true`, §2). The caller holds `m` as the child's manager and gives it back to end the
   child.
   - If the child's type takes an environment (`env`), it starts waiting for one on the dual of `g` (E3). The caller
     delivers it with `env {ep}` on `g`, or the child does nothing.
@@ -114,8 +115,8 @@ Every request has a schema: a missing, ill-typed or unknown field is `refused(ba
   - `complete: true`: every Provider below that is still held applied it, wholly. A Provider below that refused, is
     silent or is detaching keeps it `false`.
   - `complete: false`: applied here, and by every Provider below not named; `not_applied` names each Provider in the
-    tree that did not apply it, with the version it has and why: its refusal, `"detaching"`, or a deeper Provider's
-    reason passed up with its path prefixed. Cut at 64 entries (`more: true`).
+    tree that did not apply it, with the version it has and why: its refusal, `"silent"` **[v0.1]** (no answer within
+    `below_wait_ms`), `"detaching"`, or a deeper Provider's reason passed up with its path prefixed. Cut at 64 entries (`more: true`).
   - **Never `refused` once something was applied.**
 - **A withdrawal is complete only when** every Provider below has applied it or has been lawfully cut off (detached and
   ended, §4.5). It is never complete on a timeout.
@@ -138,11 +139,16 @@ Every request has a schema: a missing, ill-typed or unknown field is `refused(ba
   only by its own contract; executors it made keep running, and ends it was given keep working until their holders give
   them back. **Accepting `detach` or sending `Stop` is not revocation.**
 - **Answer:** `ok {detached: id}` once `Stop` is sent.
-- **A silent Provider below [v0.1].** When a Provider below has not answered a change (or a `retry`) passed to it within
-  `below_wait_ms`, this Provider detaches it as if the admin had asked, and `policy` shows it `silent: true`. The wait is
-  measured by the Provider itself (README §8b) and is a wake, not proof: the change is detached only if the call is
-  still unanswered when the wait has run out. A late answer from it is still read (§6) but
-  does not undo the detach. With `below_wait_ms` off, only the admin detaches.
+- **A silent Provider below [v0.1].** Four events are kept apart:
+  - **response timeout:** a change (or `retry`) passed down is unanswered after `below_wait_ms` (re-checked against
+    the call, never inferred from the wake alone). The change's answer comes with `complete: false` and that Provider
+    in `not_applied` as `"silent"`; `policy` shows it `silent: true`. Nothing else happens to it;
+  - **policy application failure:** it answered with a refusal or `complete: false` (§4.3);
+  - **logical detach:** this Provider sends it `Stop` and passes it nothing more (`detaching`), on the admin's
+    `detach`, or on a response timeout only when the operator chose `on_silence: "detach"`;
+  - **executor termination:** its end came back; it is cut off.
+  A late answer from a silent Provider is still read (§6): it clears `silent`, and the version it applied is recorded.
+  With `below_wait_ms` off, no timeout is reported and only the admin detaches.
 
 ### 4.6 `policy` (admin end)
 
@@ -179,12 +185,12 @@ A Provider **never answers `uncertain`** (§6), so every `refused` means that no
 
 | Answer | What to do |
 |---|---|
-| `ok {ep, manage?}` | you own the relation to a new child. Deliver its `env` if it takes one. End it by its own contract when done (or give `m` back), then give the end back |
+| `ok {ep, manage?}` | you own the relation to a new child. Deliver its `env` if it takes one. End it by its own contract when done (or give `m` back, if granted), then give the end back |
 | `refused(withdrawn)` | the operator stopped this type. Nothing was made |
 | `refused(not_allowed)`, `bad_def` | change the request; nothing was made |
 | `refused(not_granted)`, `bad_policy`, `bad_init` | the operator's configuration is wrong; report it. Nothing was made |
 | `refused(version_gap)` (admin) | read `policy`, then send the missing versions in order |
-| `ok {complete: false, not_applied}` (admin) | applied here and in the rest of the tree; fix the named Providers' cause and `retry`, or `detach` them |
+| `ok {complete: false, not_applied}` (admin) | applied here and in the rest of the tree; fix the named Providers' cause (a `"silent"` one may still answer) and `retry`, or `detach` them |
 | `refused(lagging_below {ids})` (admin) | nothing applied; `retry` or `detach` those Providers, then send the change again |
 
 ## 6. Effects
@@ -195,8 +201,9 @@ A Provider **never answers `uncertain`** (§6), so every `refused` means that no
   recorded answer, with no second child. A policy change repeated with its version (or an older one) is acknowledged
   unchanged, with the tree's current state for that version. `retry` is repeat-safe; `detach` repeated is
   `no_such_provider` once the first was taken.
-- **Late answers from below** (README §8c): an answer that comes after a Provider below was detached is still read:
-  the version it applied is recorded and shown in `policy`; it stays detaching.
+- **Late answers from below** (README §8c): an answer that comes after its wait ran out, or after the Provider below
+  was detached, is still read: the version it applied is recorded and shown in `policy`; a detaching one stays
+  detaching.
 - **A lost Provider Worker never loses an answer and never makes a second child.**
 
 ## 7. Concurrency
@@ -218,7 +225,7 @@ A Provider **never answers `uncertain`** (§6), so every `refused` means that no
   (`docs/spec/proposals/package-switch.md` C3).
 - **Ending words** (README §6): only the `Stop` notice from the `parent` or `admin` end, or either end given back. It
   ends the Provider once no policy change is still passing, never what it made. A change stops passing once every
-  Provider below has answered it or is detaching; a silent one is detached by `below_wait_ms` or by the admin.
+  Provider below has answered it, is silent (§4.5) or is detaching.
 - **On ending:** every end goes back to the owner of its other end; children keep running (a child whose management
   end this Provider kept, a `std.provider` child by its `parent`, sees it come back, by its own contract).
 
@@ -231,8 +238,8 @@ A Provider **never answers `uncertain`** (§6), so every `refused` means that no
 - **Versions ahead:** at most 32 versions ahead of any Provider below (`lagging_below`).
 - **Lifetime and clean-up.** Policies and grants for the Provider's life; recorded `prov` answers until released or the
   caller's end is given back; a Provider below until its end comes back; a policy change until every Provider below
-  not detaching has it. A child's kept spawn end (only when the template names `self`, §1) until the child gives its end back
-  or the Provider ends.
+  not detaching has it. A child's kept spawn end (only when the template names `self`, or `manage` is not granted, §2) until
+  the child gives its end back or the Provider ends.
 - **Runtimes per user are limited by the backend.** A Provider counts no children; the backend that hosts the runtimes
   ([`sandbox.md`](sandbox.md)) refuses a creation beyond its limit, and that refusal reaches the caller through the
   child's own answer, never through `prov`.
@@ -280,7 +287,7 @@ others: a Provider below answers §4.3 `withdraw`/`allow`, §4.4 `retry` and tak
 | in | (no message) the dual of `parent` or `admin` comes back; a Provider below's end comes back | — | — | — |
 | in | any other well-formed message, or bytes that are no message | any | — | counted (`keyed.on_other`) |
 | out | `reply`; with an `ok` of `prov`, `g` transferred | the caller's end | yes | — |
-| out | a child's spawn; its granted ends transferred; its spawn end kept if the template names `self`, sent to the caller as `m` if filled into `manage`, else given to the child [change 1, 3] | new channels | — | — |
+| out | a child's spawn; its granted ends transferred; its spawn end kept if the template names `self` or fills `manage` without the policy's grant, sent to the caller as `m` if the policy grants `manage`, else given to the child [change 1, 3] | new channels | — | — |
 | out | `call withdraw / allow {types, version}`, `call retry {version}`; `Stop` (detach); `release` | an end in `below` | yes / no | — |
 | out | spawn of a `std.wait {until_ms, id}`; a Wait's end given back to cancel it [change 2] | new channels | — | `woke {id}` once, unless cancelled |
 | out | every end over itself, at the end | each end | — | — |
@@ -303,7 +310,7 @@ closes or commits.
 | H9 [now] | `call retry {version}` | `version ≤ policy_version` | each `b` not detaching: `refused` at or below it cleared; `partial` at or below it → `retry_due`; `passing += Passing` | `retry` |
 | H10 [now] | `call withdraw / allow` | `version` vs `policy_version + 1`; `lagging_below` | gap → `version_gap`; too far ahead → `lagging_below {ids}`; next → `withdrawn`, `policy_version`, `changes += Change`, every `b.refused` cleared, trim, `passing += Passing`; old or equal → `passing += Passing` | `change_policy` |
 | H11 [now] | `reply` from below | keyed match | `ok {version}` → `b.version` raised, `refused` cleared, `partial` set or cleared, trim; otherwise `b.refused = {version, reason}`; returned or `b` forgotten → nothing | `answered` |
-| H12 [change 2] | `woke {id}` | a `WaitRec` in `waits` with this end and `id` | that `WaitRec` removed; nothing detached here (`DETACH` re-checks `due_ms`, `timing.md` rule B4). No match: `strays += 1` | `on_woke` (new) |
+| H12 [change 2] | `woke {id}` | a `WaitRec` in `waits` with this end and `id` | that `WaitRec` removed; nothing decided here (`ANSWER` and `DETACH` re-check `due_ms`, `timing.md` rule B4). No match: `strays += 1` | `on_woke` (new) |
 | H14 [now] | `reply` matching no call | — | `strays += 1` | `keyed.on_reply` |
 | H15 [now] | `release {below}` | — | `record` of that end below `below` removed | `on_release` |
 | H16 [now] | `Stop` | `via ∈ {parent, admin}` | `stopping = true`; otherwise `strays += 1` | `on_stop` |
@@ -311,9 +318,9 @@ closes or commits.
 
 ## II.4 Private state
 
-`ProviderState` over `ServiceState`; at most `bounds.service()`. **Format 6** [changes 1, 2] (5 at `d0172a4`: `made`
-removed; `below_wait_ms`, `waits`, `wait_seq`, `max_waits`, `Below.silent`, `Below.due_ms`, `Phase.WAKE` added; a format-5 state is
-refused, not converted).
+`ProviderState` over `ServiceState`; at most `bounds.service()`. **Format 6** [changes 1, 2, 3] (5 at `d0172a4`:
+`made` removed; `below_wait_ms`, `on_silence`, `waits`, `wait_seq`, `last_spawn_ms`, `max_waits`, `Below.due_ms`,
+`Phase.WAKE`, the policy's `manage` added; a format-5 state is refused, not converted).
 
 | Field | Type | Meaning | Invariant |
 |---|---|---|---|
@@ -321,9 +328,9 @@ refused, not converted).
 | `stopping` | bool | the management right asked to end | never back |
 | `grants`, `policies` | creation | what templates may name; what can be made | fixed |
 | `parent`, `admin` | Endpoint \| None | the ends `Stop` and policy operations are accepted from | set to None once given back (K) |
-| `below_wait_ms` [change 2] | `int \| null`, 600 000 | the wait for a Provider below (README §8b) | fixed; `> 0` when set |
-| `waits` [change 2] | list `WaitRec {id, ep, until_ms}` | the live Waits (`timing.md` §III.1) | `len ≤ max_waits` |
-| `wait_seq`, `max_waits` [change 2] | int; int (2) | the last Wait id; the bound of live Waits | only grows; fixed |
+| `below_wait_ms`, `on_silence` [change 2] | `int \| null`, 600 000; `"report" \| "detach"`, `"report"` | the wait for a Provider below (README §8b); what a timeout does (§4.5) | fixed; `> 0` when set |
+| `waits` [change 2] | list `WaitRec {id, ep, until_ms}` | the tracked Waits (`timing.md` §III.1) | `len ≤ max_waits` |
+| `wait_seq`, `last_spawn_ms`, `max_waits` [change 2] | int; int; int (2) | the last Wait id; when the last Wait was spawned; the bound of tracked Waits | only grow; fixed |
 | `withdrawn`, `policy_version` | sorted list; int | the withdrawal policy and its version | `policy_version` grows by 1 per applied change |
 | `changes` | list `Change{version, op, types}` | the changes some Provider below, not detaching, still lacks | versions consecutive, ending at `policy_version`; ≤ 32 |
 | `below` | Endpoint → `Below` | each Provider made here and still held | ids unique; each `version ≤ policy_version` |
@@ -336,43 +343,46 @@ refused, not converted).
 **`Below`:** `id`; `version` (the highest it applied); `refused: {version, reason} | None`; `partial: {version,
 not_applied, more} | None`; `retry_due: int` (0: none); `detaching: None | "due" | "sent"`; `detach_job: Job | None`;
 [change 2] `due_ms: int | None` (when the wait for its call below runs out; set in the commit that sends the call,
-cleared by H11), `silent: bool` (detached by `below_wait_ms`).
+cleared by H11). **Silent** is derived, not stored: a call out and `now ≥ due_ms`.
 
 What the Provider keeps of what it made is only this: `below` (for `complete`, `detach` and the tree's answers),
-`record` (repeats), and a child's spawn end where the operator's template names `self` (a `std.provider` child's `parent`: the tree
-ends with its root). It keeps no count and
-no list of children [change 1].
+`record` (repeats), and a child's spawn end where the operator's template names `self` (a `std.provider` child's
+`parent`: the tree ends with its root) or a management end the policy does not grant to the caller. It keeps no count
+and no list of children [change 1].
 
 ## II.5 State functions
 
 Each state shows what it waits for, what it sends and where it goes. **K** is `upkeep`: the parent or admin end given
 back → `stopping` (an observation); a Provider below whose end is gone with no call out forgotten; send owed answers,
 `release`, close returned channels. K starts no request. The next state is the pure lookup `next_phase` [change 2], in
-this order: `DETACH` (a `b` with `detaching = "due"`, or [change 2] a `b` not detaching whose call is out and `now ≥
-due_ms`), `PASS_ON` (a `b` with something `due`), `WAKE` (`wait_plan(dues, waits, max_waits)` is not `(None, [])`,
-where `dues` are the `due_ms` of calls out, none when `stopping`), `ANSWER` (`passing` and `tree_settled`), `ENDING` (`stopping`, `passing` empty, `quiet`), else `SERVE`.
+this order: `DETACH` (a `b` with `detaching = "due"`, or [change 2] with `on_silence = "detach"` a silent `b` not
+detaching), `PASS_ON` (a `b` with something `due`), `WAKE` (`wait_plan` asks for a spawn or a give-back, `timing.md`
+§III.1; `dues` are the `due_ms` of calls out not yet past, none when `stopping`), `ANSWER` (`passing` and
+`tree_settled`, which counts a silent `b` as settled), `ENDING` (`stopping`, `passing` empty, `quiet`), else `SERVE`.
 Every state other than `SERVE` ends in `SERVE`.
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next | Recovery (Worker lost) | Code function |
 |---|---|---|---|---|---|---|---|
-| `SERVE` [change 1] | make each allowed child | `provs` (H5), or a change of view | spawn; grants and `g` (and `m`) transferred; the spawn end given to the child unless named; `reply ok {ep: g, manage?: m}` | K; one commit per job (child, transfers, record, reply) | `next_phase`; rests when `SERVE` | before a job's commit: the job is in committed `provs` (or unread), judged again; after: one child and its answer, never two. `NotHere` before a job's commit = lost before it | `serve`, `provide`, `refusal` |
-| `DETACH` [now; change 2] | send `Stop` to each Provider below marked `due` or past its `due_ms` (then `silent = true`), with its `detach` answer if an admin asked | a `b` with `detaching = "due"`, or past its `due_ms` | `Stop`; `ok {detached}` | K; one commit | `SERVE` | `due` and `detach_job` are cleared only in the commit that sends: each sent once | `detach_below` |
+| `SERVE` [change 1, 3] | make each allowed child | `provs` (H5), or a change of view | spawn; grants and `g` (and `m` if granted) transferred; the spawn end given to the child unless kept; `reply ok {ep: g, manage?: m}` | K; one commit per job (child, transfers, record, reply) | `next_phase`; rests when `SERVE` | before a job's commit: the job is in committed `provs` (or unread), judged again; after: one child and its answer, never two. `NotHere` before a job's commit = lost before it | `serve`, `provide`, `refusal` |
+| `DETACH` [now; change 2] | send `Stop` to each Provider below marked `due`, or silent under `on_silence = "detach"`, with its `detach` answer if an admin asked | a `b` with `detaching = "due"`, or silent with `on_silence = "detach"` | `Stop`; `ok {detached}` | K; one commit | `SERVE` | `due` and `detach_job` are cleared only in the commit that sends: each sent once | `detach_below` |
 | `PASS_ON` [now; change 2] | send each Provider below the change or `retry` it lacks, all together, and fix its `due_ms = now + below_wait_ms` | a `b` with something `due` | `withdraw` / `allow` / `retry` calls | K; one commit | `SERVE` | before the commit: nothing sent; sent again; after: each call out once | `pass_on`, `due` |
-| `WAKE` [change 2] | keep the Waits: one for the earliest `due_ms`, give back those no longer needed (`timing.md` rules B3, B5, B6) | `wait_plan` asks for a spawn or a give-back | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | K; one commit: spawn, transfers, `waits`, `wait_seq` | `SERVE` | before the commit: nothing spawned, `WAKE` again; after: the Waits as recorded | `wake_below` (new) |
-| `ANSWER` [now] | answer each `Passing` the tree has settled; trim `changes` | `passing` and `tree_settled` | the `Passing`s' replies | K; one commit | `SERVE` | before the commit: answered again from the same state | `answer`, `outcome`, `trim` |
-| `ENDING` [now] | give every end back | `stopping`, nothing passing, `quiet` (no call out, no live Wait) | every end over itself | K; one commit | `ENDED`; `SERVE` if work appeared | before the commit: `ENDING` again | `ending`, `give_back` |
+| `WAKE` [change 2] | keep the Waits: one for the earliest `due_ms`, give back those no longer needed (`timing.md` §III.2, Pattern B) | `wait_plan` asks for a spawn or a give-back | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | K; one commit: spawn, transfers, `waits`, `wait_seq`, `last_spawn_ms` | `SERVE` | before the commit: nothing spawned, `WAKE` again; after: the Waits as recorded | `wake_below` (new) |
+| `ANSWER` [now; change 2] | answer each `Passing` the tree has settled (a silent `b` in `not_applied` as `"silent"`); trim `changes` | `passing` and `tree_settled` | the `Passing`s' replies | K; one commit | `SERVE` | before the commit: answered again from the same state | `answer`, `outcome`, `trim` |
+| `ENDING` [now] | give every end back | `stopping`, nothing passing, `quiet` (no call out that is not silent, no live Wait) | every end over itself | K; one commit | `ENDED`; `SERVE` if work appeared | before the commit: `ENDING` again | `ending`, `give_back` |
 | `ENDED` [now] | terminate | no end in view | none | the terminating commit | — | checks again | `ended` |
 
 **`SERVE`.** Per job (popped first; a job whose caller is gone is dropped): `provide` judges again by `refusal` (a
 Worker without the descriptor raises `NotHere`); checks every template token known and every named grant held
 (`not_granted`); checks the filled initial state with probes (`bad_init`); duplicates each named grant; spawns the
 child; duplicates the spawn end as `g`; for a `std.provider` child duplicates again as its admin channel, enters it in
-`below` with `id = next_id`, and passes it `withdrawn`, `policy_version` and `below_wait_ms` [change 2]; transfers the grants to the child and `g` to the caller; [change 1, 3] keeps the spawn end when the template names `self`;
-transfers it to the caller as `m` when it filled `manage`; otherwise gives it to the child over itself.
+`below` with `id = next_id`, and passes it `withdrawn`, `policy_version`, `below_wait_ms` and `on_silence` [change
+2]; transfers the grants to the child and `g` to the caller; [change 1, 3] transfers the spawn end to the caller as
+`m` when it filled `manage` and the policy grants it; keeps it when the template names `self` or `manage` is not
+granted; otherwise gives it to the child over itself.
 
 **`WAKE`.** One kind of outside work: spawning and giving back Waits (Pattern B, `timing.md` §III.2). It never sends to
-a Provider below; the detach is `DETACH`'s, decided from `due_ms` against the clock. A `woke` after the call was
-answered changes nothing (H11 cleared `due_ms`).
+a Provider below; reporting a timeout is `ANSWER`'s and a detach `DETACH`'s, both decided from `due_ms` against the
+clock. A `woke` after the call was answered changes nothing (H11 cleared `due_ms`).
 
 ## II.6 Ends
 
@@ -387,17 +397,18 @@ answered changes nothing (H11 cleared `due_ms`).
 
 - **Lifecycle:** Part I §8.
 - **Timed behaviour** (Pattern B): one timed setting, `below_wait_ms`. `null`: no wait; only the admin detaches.
-  Otherwise each call below gets `due_ms` in the commit that sends it; `WAKE` keeps a Wait for the earliest; `DETACH`
-  detaches a `b` whose call is still out at `due_ms` (not before; late as `timing.md` Part I §8). A `woke` is a wake:
-  `DETACH` re-checks. Stopping, `WAKE` gives back every Wait before `ENDING`.
+  Otherwise each call below gets `due_ms` in the commit that sends it; `WAKE` keeps a Wait for the earliest; a `b`
+  whose call is still out at `due_ms` is silent (never before; `timing.md` Part I): `ANSWER` reports it, and `DETACH`
+  detaches it only under `on_silence = "detach"`. A `woke` is a wake: both re-check. Stopping, `WAKE` gives back every
+  Wait before `ENDING`.
 - **Late answers** (README §8c): an answer from a Provider below after its wait ran out is digested by H11 (version,
-  refusal or partial recorded); the `b` stays detaching; the `Passing` already answered `complete: false` is not
-  answered again. An answer to a forgotten `b` is read and changes nothing.
+  refusal or partial recorded; silent cleared); a detaching `b` stays detaching; the `Passing` already answered
+  `complete: false` is not answered again. An answer to a forgotten `b` is read and changes nothing.
 
 ## II.8 Replaceability
 
 An independent Provider needs only Part I: `prov` and its refusals, `describe`, the policy operations and their tree
-answers, the `Stop` rule, the silent-Provider rule. How it splits states, and how it measures the wait, is its own; a Provider below of another implementation must answer `withdraw`/`allow` with `ok {version}`
+answers, the `Stop` rule, the four events of §4.5. How it splits states, and how it measures the wait, is its own; a Provider below of another implementation must answer `withdraw`/`allow` with `ok {version}`
 (with `complete` when it has Providers below of its own) for the tree's answer to be complete.
 
 ## II.9 Changes from `d0172a4`
@@ -407,22 +418,25 @@ answers, the `Stop` rule, the silent-Provider rule. How it splits states, and ho
    `provide` gives the spawn end to the child over itself unless the child's initial state names it; `made` removed.
    Tests (`tests/test_provider_reference.py`): `test_a_child_not_naming_self_gets_its_spawn_end_and_the_provider_keeps_none`;
    `test_a_child_that_takes_a_management_end_gets_its_creators_end` (existing) still passes.
-2. **A silent Provider below is detached after `below_wait_ms` (Pattern B).** New creation field `below_wait_ms`
-   (`int | null`), fields `waits`, `wait_seq`, `max_waits`, `Below.due_ms`, `Below.silent`; `Phase.WAKE` with state
-   function `wake_below`; handler `on_woke` (H12); `pass_on` sets `due_ms`; `answered` (H11) clears it; `next_phase`
-   and `detach_below` take a `b` past its `due_ms`; `provide` passes `below_wait_ms` to a `std.provider` child;
-   `policy_page` shows `silent`; `describe` shows `timed.below_wait_ms`. Tests:
-   `test_a_provider_below_silent_for_below_wait_is_detached_with_no_other_traffic` (with the Worker lost before and
-   after `WAKE`'s commit); `test_a_woke_after_the_answer_changes_nothing`; `test_below_wait_null_never_detaches`;
-   `test_at_most_two_waits_live_for_many_calls_below`; `test_a_stopping_provider_gives_back_its_waits_and_ends`.
+2. **A silent Provider below is reported after `below_wait_ms` (Pattern B), detached only by policy.** New creation
+   fields `below_wait_ms` (`int | null`), `on_silence`; fields `waits`, `wait_seq`, `last_spawn_ms`, `max_waits`,
+   `Below.due_ms`; `Phase.WAKE` with state function `wake_below`; handler `on_woke` (H12); `pass_on` sets `due_ms`;
+   `answered` (H11) clears it; `tree_settled` and `outcome` count a silent `b` as settled, `"silent"`; `next_phase`
+   and `detach_below` take a silent `b` only under `on_silence = "detach"`; `provide` passes both settings to a
+   `std.provider` child; `policy_page` shows `silent`; `describe` shows `timed.below_wait_ms`. Tests:
+   `test_a_silent_provider_below_is_reported_not_applied_and_not_detached` (with the Worker lost before and after
+   `WAKE`'s commit); `test_on_silence_detach_detaches_a_silent_provider_below`;
+   `test_a_late_answer_clears_silent_and_records_the_version`; `test_a_woke_after_the_answer_changes_nothing`;
+   `test_below_wait_null_never_reports_silent`; `test_at_most_two_waits_tracked_for_many_calls_below`;
+   `test_a_stopping_provider_gives_back_its_waits_and_ends`.
 
-3. **The management end of a `manage` child goes to the caller** [owner question: changes Part I §2, §4.1, §5]. At
-   `d0172a4`, `provide` fills `manage` with `self` and keeps the spawn end; nothing in `complete`, `detach` or clean-up
-   reads it, so it is a record of what was made. New: `provide` transfers that end to the caller with the answer,
-   `ok {ep: g, manage: m}`; the template's explicit `self` (a `std.provider` child's `parent`) is still kept. Tests:
-   `test_a_child_that_takes_a_management_end_gets_its_creators_end` (changed: the caller holds `m` and stopping it
-   ends the child); `test_a_caller_lent_g_cannot_stop_a_managed_child`;
-   `test_a_provider_keeps_no_end_of_a_managed_child`.
+3. **The management end of a `manage` child goes to the caller only when the policy grants it** (changes Part I §2,
+   §4.1). At `d0172a4`, `provide` fills `manage` with `self` and keeps the spawn end. New: a policy may carry
+   `manage: true` (`Q.well_formed` of policies accepts it); then `provide` transfers that end to the caller,
+   `ok {ep: g, manage: m}`; without it the end is kept as at `d0172a4`. Tests:
+   `test_a_child_that_takes_a_management_end_gets_its_creators_end` (unchanged: no grant, the Provider keeps it);
+   `test_a_policy_granting_manage_gives_the_caller_m_and_keeps_nothing`; `test_a_plain_prov_never_gets_m`;
+   `test_a_caller_lent_g_cannot_stop_a_managed_child`.
 
 ## II.10 Tests
 
@@ -434,8 +448,3 @@ answers, the `Stop` rule, the silent-Provider rule. How it splits states, and ho
   refusal of §5; `describe` across pages; an admin reads `ok {complete, not_applied}`, retries and detaches; an
   independently written Provider with the same messages passes the same tests.
 - **Isolation:** every executor example of the other specifications runs with no `std.provider`.
-
-## Open questions
-
-- Change 3 changes Part I (`prov`'s answer carries `manage`): owner to confirm. If refused, the Provider keeps that
-  end as at `d0172a4`, and §1 must name it as the one kept record that no Provider rule needs.

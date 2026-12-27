@@ -2,7 +2,7 @@
 
 **Status: Phase 0 final design (base `d0172a4`), for the owner's review before any code changes.** Builds on the
 shared contract ([`README.md`](README.md): §8a the standard, §8b timed duties, §8c late
-answers, §8d backend capabilities) and on the shared service base ([`tool.md`](tool.md)). Part I is binding on every
+answers, §8d backend capabilities) and on the shared library ([`tool.md`](tool.md)). Part I is binding on every
 compatible implementation; a Part I change against `d0172a4` is marked **[v0.1]**. Part II is SEL's design: each
 table row is **[now]** (the code at `d0172a4` does this, in the named function) or **[change n]** (Part II §9, item
 n). How a Sandbox uses a Workspace scope is [`attachment.md`](attachment.md); this file never uses the Workspace's
@@ -85,11 +85,11 @@ the attached prefix.
 | `bind` | management | `{ws: endpoint}`, transferred with the call | `{}` |
 | `run` | execution | `{argv, cwd?, timeout_s?, env?}` | `RunResult` |
 | `start` | execution | as `run` | `{run: RunId, runtime: Found}` |
-| `poll` | own run, or management | `{run}` | `{status: "running"}`, `{status: "exited" \| "cancelled", …RunResult}`, or `{status: "lost"}` |
+| `poll` | own run, or management | `{run}` | `{status: "running"}`, `{status: "exited" \| "cancelled", …RunResult}`, or `{status: "lost"}`: the committed record **[v0.1]** |
 | `cancel` | as `poll` | `{run}` | `{cancelled: bool}` |
 | `status` | any role | `{}` | `{mode, runtime: {status, generation, backend_id?, release?}, commands: [{run, status, end?}]}` **[v0.1: lifecycle names, §8]** |
 | `suspend` | management | `{}` | `{status: "suspended"}` **[v0.1: was `dormant`]** |
-| `dispose` | management | `{discard?: bool}` **[v0.1]** | `{disposed: bool, confirmed: bool, data: "deleted" \| "kept" \| null, discarded?: [str]}` **[v0.1]** |
+| `dispose` | management | `{discard?: bool}` **[v0.1]** | `{disposed: bool, processes: "ended" \| null, home: "deleted" \| "kept" \| null, discarded?: [str]}` **[v0.1]** |
 | `narrow` | management | `{}` | `{ep}` |
 | `check_effect`, `record_resolution`, `resolver`, `reconcile`, `unsettled` | [`tool.md`](tool.md) Part I | | as there |
 
@@ -113,19 +113,25 @@ the attached prefix.
   failed command is `ok` with its exit code; a command killed by its time limit is `exit: null, timed_out: true`.
 - `start`: launches in the background and answers once the backend has launched it; `timeout_s` at most
   `policy.background_s`.
-- `poll` **[v0.1: effect-free]**: reads the run. A run found ended is written back first (`rw`, `copy`), then
-  answered; that answer is kept, and every later `poll` gets it. The write-back is the started command's effect,
-  tagged with its `call_id`, not the poll's. `lost`: the run's waiter is gone with no exit (its host restarted); its
-  effects are unknown.
+- `poll` **[v0.1: effect-free in fact]**: reads only the run's committed record; it never calls the backend and
+  never writes back. The run stays `running` until the Sandbox itself has noticed its end and synced its changes
+  (§8, command lifecycle); then `poll` gets the recorded result, the same every time. Noticing the end and writing
+  back are the started command's own lifecycle, tagged with its `call_id`, never a result of a `poll`. `lost`: the
+  run's waiter is gone with no exit (its host restarted); its effects are unknown. A run whose write-back had an
+  unknown outcome is `exited` with `changes.complete: false`, and its `start`'s `call_id` stays unsettled (§5).
 - `cancel`: `true` if it was running and is stopped now; a cancelled run may have had effects: poll it.
 - `suspend`: stops the runtime's processes, its files kept where the backend keeps them; only where
   `capabilities.suspend`. The next command resumes it (`found: resumed`).
-- `dispose` **[v0.1]**: cancels every started run and releases the runtime (§8). `ok` only after the backend observed
-  the runtime absent; `confirmed` says whether that observation covers every process (the backend's `release`
-  capability: Docker can, Local and bwrap cannot, §4.3). Attached, the runtime's copy is first written back; if that
-  leaves conflicts, `refused(unsynced {paths, complete})` and the runtime is untouched, unless `discard: true` (then
-  the unsynced paths are named in `discarded`). Standalone, `data` is `kept` unless the creator's `policy.data` is
-  `disposable`. `disposed: false`: no runtime was ever made (the Sandbox is disposed all the same).
+- `dispose` **[v0.1]**: cancels every started run and releases the runtime (§8). **`ok` only when absence is
+  confirmed:** every process of the runtime proven ended (`processes: "ended"`) and its home dealt with. Otherwise
+  the answer is `uncertain {call_id}` and the duty is kept (§8). Two facts are kept apart, in the answer and in
+  `status.runtime.release`: `processes` (proven ended, or not) and `home` (`deleted`; `kept`: moved aside, standalone
+  data that is not `disposable`). A backend claims only what it can prove (`capabilities.release`, §4.3): Docker can
+  prove the container absent; bwrap can prove each command's pid namespace gone; Local can prove nothing, so its
+  `dispose` answers `uncertain` (its home may be deleted all the same, and says so). Attached, the runtime's copy is
+  first written back; if that leaves conflicts, `refused(unsynced {paths, complete})` and the runtime is untouched,
+  unless `discard: true` (then the unsynced paths are named in `discarded`). `disposed: false` (with `processes` and
+  `home` null): no runtime was ever made (the Sandbox is disposed all the same).
 
 ### 4.3 What each backend supports (said once)
 
@@ -139,7 +145,7 @@ lifecycle decision are the Sandbox's, timed by its own Waits (§8), never a back
 | `memory_mb`, `cpu`, `processes` | no | no | yes (`--memory`, `--cpus`, `--pids-limit`) | per its API, once tested |
 | `disk_mb` | no | no | no (the copy is a bind mount; quotas depend on the daemon's storage driver) | per its API, once tested |
 | `suspend` | no | no | yes (`stop`, then checked stopped) | pause and resume |
-| `release` (dispose) | `unconfirmed`: the home is removed and seen absent; an escaped child cannot be proven gone | `unconfirmed`, as Local | `confirmed`: `container inspect` answers "no such container", then the home is removed | delete, then a lookup that shows absence, once tested |
+| `release` (dispose): what it can prove | `home` only: known runs' groups killed, the home removed and seen absent; an escaped process can never be proven gone, so `dispose` is always `uncertain` | `per_command`: processes proven ended once no `bwrap` of any of the runtime's commands is left (`ended` per `call_id`); the home removed after the known runs are killed | `confirmed`: `container inspect` answers "no such container"; only then the home is removed | delete, then a lookup that shows absence, once tested |
 | proves a command ended | `never` | `always` (its pid namespace) | `when_stopped` | to be shown |
 | background runs | yes, on the same host | yes | yes | yes, with status and logs |
 | connections | `copy` | `copy` | `copy` | `copy`; `direct` by read-only volume |
@@ -174,8 +180,10 @@ enforce the policy, §9).
   that failed with nothing written back is **not** `uncertain`: the command's outcome is known, so the answer is `ok`
   with `changes.pending`.
 - `cancel`, `suspend`: the Worker was lost during it, or the backend gave no usable answer.
-- `dispose`: the backend did not observe the runtime absent at the first attempt; the Sandbox goes on trying (§8). The
-  `call_id` names the release; `reconcile` answers `happened` once absence is observed.
+- `dispose`: absence was not confirmed at the first attempt (Local: never; bwrap: a command's `bwrap` still seen;
+  Docker: the container not observed absent). The duty is kept: the Sandbox tries again where proof can still come
+  (§8), else hands it over at once. The `call_id` names the release; `reconcile` answers `happened` once absence is
+  confirmed.
 
 | Answer | Meaning | What to do |
 |---|---|---|
@@ -189,7 +197,7 @@ enforce the policy, §9).
 | `refused(unsynced)` | the copy holds changes the Workspace has changed too | run a command to inspect or keep them, or `dispose {discard: true}` |
 | `uncertain` after `run`/`start` | it may have run and changed files | do not repeat blindly; read the files or poll; settle the `call_id` (README §5) |
 | `uncertain` after `cancel`, `suspend` | not known whether it took effect | send again under a new key; the later `ok` supersedes as §6 says |
-| `uncertain` after `dispose` | the release goes on; the runtime's data is kept until absence is observed | `check_effect` later; it settles by itself if absence is observed, else the duty is handed over (§8) |
+| `uncertain` after `dispose` | absence not confirmed; `status.runtime.release` says whether the home is deleted and whether processes are proven ended | `check_effect` later; it settles by itself if absence is confirmed, else the duty is handed over (§8) |
 
 **Files after an `rw` command:** the caller marks files it read before as stale, unless `changes.complete` (then only
 the listed ones); a background command keeps them stale until its `poll` answered `exited` or `cancelled`
@@ -207,7 +215,7 @@ is run again by itself.
 | `run`, `start` | a command, and its write-back | **no** | every process of the call proven ended by its identity (on the host it ran on; a driver that proves ends) and nothing it changed left unwritten in the copy (`process_gone`); `effect_deadline_ms` (`deadline`) |
 | `cancel` | stops a run | yes | the run proven ended (`process_gone`) |
 | `suspend` | stops processes | yes | `effect_deadline_ms` (`deadline`) |
-| `dispose` | releases the runtime | yes (idempotent by the runtime's creation ID) | the runtime observed absent (`process_gone`) |
+| `dispose` | releases the runtime | yes (idempotent by the runtime's creation ID) | every process of the runtime proven ended (`process_gone`) |
 
 A fence is never evidence by itself ([`tool.md`](tool.md)): a fenced command still needs `not_happened` with the
 caller's evidence. `effect_deadline_ms` is the creator's (null: none), fixed at creation.
@@ -215,7 +223,7 @@ caller's evidence. `effect_deadline_ms` is the creator's (null: none), fixed at 
 - **The write-back** of a command is conditional per file and convergent ([`attachment.md`](attachment.md) §5): a
   repeated write-back finishes what an interrupted one left and never overwrites another writer.
 - **Settling:** [`tool.md`](tool.md). A command's own outcome is never reconciled by the Sandbox; `reconcile` answers
-  only for `dispose` **[v0.1]** (`happened` once the release observed absence).
+  only for `dispose` **[v0.1]** (`happened` once the release confirmed absence).
 - **Superseding:** only under README §5, where "the same resource" is the same run (`cancel`) or runtime (`suspend`,
   `dispose`): `cancel` by a later `ok`; `suspend` by a later `suspended`; `dispose` by a later `disposed: true`.
   Never for `run` or `start`.
@@ -243,14 +251,18 @@ caller's evidence. `effect_deadline_ms` is the creator's (null: none), fixed at 
 
 **Runtime lifecycle** (the `runtime.status` of `status`): `unallocated → allocating → ready ⇄ suspended → disposed`.
 `allocating` lasts while the backend makes or resumes it; a release in progress is shown as `runtime.release`
-(`{reason, phase, attempts}`), the status staying `ready` or `suspended` until absence is observed. A lifetime
+(`{reason, phase, attempts, processes, home}`), the status staying `ready` or `suspended` until absence is confirmed. A lifetime
 release of an attached runtime returns to `unallocated` (the next command makes generation + 1, `found:
 recreated`); `disposed` is final.
 
 **Command lifecycle** (per command in `status`): `accepted → started → running → finished → synced`. A `run` passes
 from `started` to `finished` inside one backend call; a `start` is answered at `running`; `finished` holds the end
 (`exited`, `cancelled`, `lost`, or `unknown` after a lost Worker); `synced` means the write-back is done (or there was
-none) and the answer is recorded.
+none, or its outcome is unknown and the changes stay in the copy for the next write-back) and the answer is
+recorded. **[v0.1]** The Sandbox notices a background command's end by itself, when the command can have finished:
+at any activation, and at the command's own due (its time limit plus 5 s, when its waiter has ended it), brought by
+a Wait spawned for that due. It reads the backend at no other time: no observation polling. Once noticed, the end
+is written back (`finished` → `synced`) in a later step; a `poll` only reads the record.
 
 - **Creation:** mode, connection, policy, driver, `effect_deadline_ms` and the timed settings are the
   creator's. `mode` and `connection` are the type's public parameters a provider's policy may let a requester choose.
@@ -263,7 +275,8 @@ none) and the answer is recorded.
   command is refused `runtime_unknown`; **a second runtime is never made**.
 - **Timed behaviour [v0.1]** (README §8b; executor decisions, never backend features). Three settings, each in
   milliseconds or `null` (off); `describe.timed` repeats them. A wake is never proof: the Sandbox checks each due
-  itself. A due is acted on not before its time, late by at most `timing.md` Part I §8's bound.
+  itself. A due is acted on not before its time; no latency is promised (`timing.md`: a Wait notifies once after
+  its time when it is given a chance to run).
   - `idle_ms` (default `null`): a `ready` runtime with no command in flight for `idle_ms` is suspended (needs
     `capabilities.suspend`, else `unsupported_policy {name: "idle_ms"}`). [`d0172a4`: `policy.idle_s`, kept by the
     backend's `reclaim`.]
@@ -271,19 +284,27 @@ none) and the answer is recorded.
     released at the first moment no command is in flight: attached, written back then released (`unallocated`);
     standalone `disposable`, released (`disposed`); standalone `kept`, only suspended (needs `suspend`, else
     `unsupported_policy {name: "lifetime_ms"}`). [`d0172a4`: `policy.lifetime_s`.]
-  - `release_retry_ms` (default 60,000): after a release attempt that did not observe absence, the next waits
+  - `release_retry_ms` (default 60,000): after a release attempt that did not confirm absence, the next waits
     `release_retry_ms`, then 5, 15 and 60 times it; after the fifth failed attempt the Sandbox **gives up and hands the
-    duty over** (below). `null`: the first such attempt gives up.
-- **Release** (by `dispose`, by the last management end given back, by `lifetime`): every started run is cancelled
-  (the owner gone: runs still within their `timeout_s` are first waited for, since an execution end may still poll
-  them); attached, the copy is written back first and the runtime is released only after that write-back left
-  nothing unwritten (conflicts: `dispose` is refused `unsynced`, unless `discard`; the owner gone: the duty is handed
-  over with the copy kept; `lifetime`: skipped, reported in `status`, tried again after the next command); then the
-  backend removes the runtime. **The data is kept until the backend observed the runtime absent**: Docker "no such
-  container" is absence; a daemon that cannot be reached, or any other failure, is not, and the attempt is tried
-  again at its due. **Giving up never counts as success:** the release is recorded as an unsettled effect of the
-  Sandbox in the effect ledger, with the runtime's identity and where its data is, for the operator ([`tool.md`](tool.md),
-  operator resolution); the Sandbox keeps nothing more of it.
+    duty over** (below). `null`: the first such attempt gives up. A backend that can never prove absence (Local)
+    gives up at its first attempt: retrying could not change the answer.
+- **Release** (by `dispose`, by the last management end given back, by `lifetime`) has three phases, each its own
+  step with its own commit, **each in its own activation [v0.1]**: never waiting, writing back and removing in one
+  activation.
+  1. **Wait** (the owner gone only): runs still within their `timeout_s` are waited for, since an execution end may
+     still poll them; their due brings the next activation.
+  2. **Write back** (attached `rw`): the copy is written back; the runtime is released only after that write-back
+     left nothing unwritten. Conflicts: `dispose` is refused `unsynced`, unless `discard`; the owner gone: the duty is
+     handed over with the copy kept; `lifetime`: skipped, reported in `status`, tried again after the next command.
+  3. **Remove**: every started run is cancelled and the backend removes the runtime. Two facts are recorded apart:
+     whether the home is deleted (or, standalone `kept`, moved aside) and whether every process is proven ended.
+     Docker removes the home only after "no such container"; a daemon that cannot be reached, or any other failure,
+     proves nothing and leaves the home. Local and bwrap delete the home once the known runs are killed, and prove
+     processes ended only as §4.3 says. The release succeeds only when processes are proven ended; otherwise it is
+     tried again at its due where proof can still come.
+  **Giving up never counts as success:** the release is recorded as an unsettled effect of the Sandbox in the
+  effect ledger, with the runtime's identity, both facts and where its data is, for the operator
+  ([`tool.md`](tool.md), operator resolution); the Sandbox keeps nothing more of it.
 - **Who ends it:** the holder of the management end disposes of it; a caller lent an execution end gives it back.
 - **The executor ends by itself** once no end is left but its spawn and Workspace ends, its runtime is
   `unallocated`, `disposed`, or its release handed over, nothing is in flight and no effect is unsettled; it gives
@@ -313,7 +334,8 @@ none) and the answer is recorded.
   its per-user count refuses the command `limit {name: "runtimes"}`.
 - **No network means no package install and no Git fetch.**
 - **Output:** the last `output_bytes` of each stream; a command is never blocked on a full pipe.
-- **Finished background runs:** the last 256 are kept on the runtime's host; an older one polls as `unknown_run`.
+- **Finished background runs:** the last 256 ended commands are kept in the Sandbox's record; an older one polls as
+  `unknown_run`.
 - **Waiting calls:** at most 32 accepted and unanswered; past that a request is left unread until there is room.
 - **Trust boundaries:** the backend enforces the runtime's isolation and its capabilities; `process` enforces
   nothing. The Sandbox Worker keeps, as trusted-Worker limits never reported as isolation: in `copy`, the scope, the
@@ -337,12 +359,20 @@ of SEL.
 
 ## 1. What it provides
 
-SEL's Sandbox is a `ToolService` of class `nonrepeatable` (`std/tool.py`; [`tool.md`](tool.md) Part II) over one
-`SandboxBackend` (`sb/backend.py`, drivers in `sb/runtimes.py`) and the holder side of an attachment
-(`sb/attachment.py`). `SERVE` only accepts and records; every backend operation kind has exactly one state that
-performs it, so making the runtime, running a command and writing its changes back are separate steps with separate
-recovery points. Its timed duties are woken by Waits it spawns (`timing.md` Pattern B, the shared `WAKE` of
-[`tool.md`](tool.md)).
+SEL's Sandbox is a service of class `nonrepeatable` over one `SandboxBackend` (`sb/backend.py`, drivers in
+`sb/runtimes.py`) and the holder side of an attachment (`sb/attachment.py`). `SERVE` only accepts and records; every
+backend operation kind has exactly one state that performs it, so making the runtime, running a command, noticing
+its end, writing its changes back and removing the runtime are separate steps with separate recovery points.
+
+**It owns its states [change 14].** Every state below, its order, its retries and its ending are the Sandbox's own
+code. From the shared library ([`tool.md`](tool.md) Part II) it reuses only these functions, by name: keyed-call
+handling and stray counting (`Service.on_call`, `Service.on_reply`, `Service.on_other`, `Recorded.on_release`),
+effect-ledger access (`ToolService.reserve`, `ToolService.ledger_call`, `ToolService.invoke_once`,
+`ToolService.recover`), settlement and resolvers (`ToolService.asked` for resolver calls, `ToolService.settle`,
+`ToolService.adopt`, `ToolService.list_unsettled`, `ToolService.make_resolver`, `ToolService.end_resolvers`), end
+checks and give-back (`Service.give_back`, `ToolService.closed`), result forms (`P.ok`, `P.refused`, `P.uncertain`)
+and, for its Waits, `timing.wait_plan` (`timing.md` Part III). The names are those of `d0172a4`; if
+[`tool.md`](tool.md) renames a library function, the Sandbox uses the new name and nothing else changes.
 
 ## 2. Message inventory
 
@@ -354,12 +384,12 @@ recovery points. Its timed duties are woken by Waits it spawns (`timing.md` Patt
 | R4 | `call` settlement | the call's own end, resolver | yes | [`tool.md`](tool.md) |
 | R5 | `call` malformed, unknown, too large, released, repeat, out of turn | any | — | refusal, recorded answer, deferral |
 | R6 | `reply` to our `attach` | ws, or `binding` | ours | digested (H10, H11) |
-| R7 | `woke {id}` **[change 11]** | a Wait it spawned | no | none (the shared H16, [`tool.md`](tool.md)) |
+| R7 | `woke {id}` **[change 11]** | a Wait it spawned | no | none (H14) |
 | R8 | any other `reply`, `release`, notice, bytes | any | — | none |
 | R9 | a returned end (view change) | manage, execute, resolver | — | — |
 | S1 | `reply {key, req, out}` | the caller's end | — | — |
 | S2 | `call attach {mode, connection, kinds}` | ws, or `binding` | yes | `ok {attachment} \| refused` |
-| S3 | spawn of a `std.wait`; its end given back to cancel it **[change 11]** | by the shared `WAKE`, `ENDING` | — | `woke {id}` (R7) |
+| S3 | spawn of a `std.wait`; its end given back to cancel it **[change 11]** | by `WAKE`, `ENDING` | — | `woke {id}` (R7) |
 | S4 | a new execution end with `narrow`; a resolver end with `resolver` | the caller's end | — | — |
 | S5 | the Workspace end of a refused `bind`, back to its requester over the `bind`'s end; over itself if that came back | the `bind`'s end; itself | — | — |
 | S6 | a settled resolver given back; a returned channel closed; at the end every end given back | itself | — | — |
@@ -371,7 +401,7 @@ Every handler only changes state; re-checks happen again in the state that acts.
 | Handler | Message | Checks | State change | Code function |
 |---|---|---|---|---|
 | H1 [now; change 9] | R1 `run`/`start` | role; typed fields; `timeout_s`, `env` within policy; `setup` not failed; attached: `ws` set; no dispose or owner-gone release under way, runtime not `disposed`; standalone runtime not lost | attached: `attaching += Attaching(job)`; standalone: `work += job`; else `answers += refused(bad_request {field} \| limit \| unsupported_policy \| unbound \| disposed \| runtime_lost)` | `Sandbox.asked`, `Sandbox.form`, `Sandbox.command_form`, `Sandbox.attaches` |
-| H2 [now] | R1 `poll`/`cancel` | `run` a `RunId` in `commands`, own end or manage | `rw`+`copy` `poll`: `attaching += Attaching(job)`; else `work += job`; or `refused(unknown_run \| bad_request)` | `Sandbox.asked`, `Sandbox.form` |
+| H2 [change 5] | R1 `poll`/`cancel` | `run` a `RunId` in `commands`, own end or manage | `work += job` (a `poll` never attaches); or `refused(unknown_run \| bad_request)` | `Sandbox.asked`, `Sandbox.form` |
 | H3 [now] | R1/R2 `describe`, `status`, `suspend`, `dispose`, `narrow` | role; typed fields | `work += job` | `Sandbox.asked` |
 | H4 [now] | R2 `bind` | not standalone; `ws` and `binding` null; the named end transferred with the call | `binding =` that end; `attaching += Attaching(job)` | `Sandbox.asked`, `Sandbox.given_end` |
 | H5 [now] | R2 `bind` failing H4 | — | refusal; `returns += {end, via: job.via}` | `Sandbox.asked` |
@@ -383,13 +413,14 @@ Every handler only changes state; re-checks happen again in the state that acts.
 | H11 [now] | R6 `ok` failing the check, `refused`, `uncertain` | correlated | the `Attaching` removed; `run`/`start`/`poll`: `refused(attach_failed \| not_attachable {why})`; `bind`: `refused(not_attachable {why})`, `returns += {binding, via}`, `binding = null`; the release's attach: `release.attach_failed += 1` | `Sandbox.answered` |
 | H12 [now] | R8 uncorrelated `reply`; notice; bytes | — | `strays += 1` | `Service.on_reply`, `Service.on_other` |
 | H13 [now] | R8 `release {below}` | own keys | `low` raised; released `DONE` dropped; **defer** while a call below waits | `Recorded.on_release` |
+| H14 [change 11] | R7 `woke {id}` | `id` in `waits` | that Wait's record dropped (its end has come back with the answer); nothing else: the duty's state re-checks its due | `Sandbox.woke` |
 
-R7 is digested by the shared H16 ([`tool.md`](tool.md)); R9 is seen by the selectors of `SERVE` (d) and by the shared
-upkeep.
+R9 is seen by the selectors of `SERVE` (d) and by `Sandbox.upkeep`.
 
 ## 4. Private state
 
-`SandboxState` extends `ToolState` ([`tool.md`](tool.md) Part II). **Format 7 [change 1]** (`d0172a4`: 6).
+`SandboxState` extends `ToolState` (the library's record of calls, keys and ledger rows only; [`tool.md`](tool.md)
+Part II). **Format 7 [change 1]** (`d0172a4`: 6).
 
 | Field | Type, initial | Fact | Invariant |
 |---|---|---|---|
@@ -401,64 +432,74 @@ upkeep.
 | `ends` | dict[Endpoint, `"execute"`] | execution ends made by `narrow` | an end only while its channel is open; ≤ 64 |
 | `setup`, `capabilities` [change 12], `effective` | set in `CHECK` (C0) | whether the driver can meet the policy; its published capabilities; the policy in force | `setup` never changes once not `unchecked` |
 | `runtime` [change 1] | `{id, status, generation, backend_id, ready_ms, active_ms, cause, data, lost, last_lost}` | the one runtime | `id` fixed in C0, before any outside call; `status ∈ UNALLOCATED, ALLOCATING, READY, SUSPENDED, DISPOSED`; `DISPOSED` final; `cause ∈ disposed, lost, lifetime` iff `DISPOSED` |
-| `commands` [change 1] | dict[RunId, `Command {via, key, call_id, kind: run \| start, generation, status, end, result, syncing, reply_to: [Job], found, started_ms, timeout_s}`] | every command (`run` too) and its lifecycle | `status ∈ ACCEPTED, STARTED, RUNNING, FINISHED, SYNCED`; `result` only while `FINISHED`; `STARTED` never committed at the end of an activation that completed; running ≤ `parallel`; ended entries ≤ 256 |
-| `release` [change 1] | `Release {reason: dispose \| owner_gone \| lifetime, jobs: [Job], discard, phase: WAIT \| SYNC \| REMOVE \| GIVEN_UP, attempts, next_ms, call_id, attachment, attach_failed, unsynced}` \| null | the release under way | at most one; `GIVEN_UP` final; `call_id` the Sandbox's own ledger call |
+| `commands` [change 1, 5] | dict[RunId, `Command {via, key, call_id, kind: run \| start, generation, status, end, result, syncing, reply_to: Job \| null, found, started_ms, timeout_s, seen_ms}`] | every command (`run` too) and its lifecycle | `status ∈ ACCEPTED, STARTED, RUNNING, FINISHED, SYNCED`; `result` set from `FINISHED` on, and from `SYNCED` on it is the recorded answer a `poll` reads; `reply_to` only for a `run` (its call, answered at `SYNCED`); `seen_ms` the last time `OBSERVE` read a `RUNNING` command; `STARTED` never committed at the end of an activation that completed; running ≤ `parallel`; ended entries ≤ 256 |
+| `release` [change 1, 9] | `Release {reason: dispose \| owner_gone \| lifetime, jobs: [Job], discard, phase: WAIT \| SYNC \| REMOVE \| GIVEN_UP, attempts, next_ms, call_id, attachment, attach_failed, unsynced, home: deleted \| kept \| null, processes: ended \| unconfirmed \| null}` \| null | the release under way, and the two facts of its last removal attempt | at most one; `GIVEN_UP` final; `call_id` the Sandbox's own ledger call; `home` and `processes` set only by `REMOVE`, each on its own; done only with `processes = ended` |
 | `cancel_next_ms`, `cancel_attempts` [change 7] | int, 0 | the back-off of a failed cancel of a returned end's runs | 0 after a success |
-| `step` | `CHECK \| SERVE \| RECOVER \| ADOPT \| WAKE \| ATTACH \| ALLOCATE \| EXECUTE \| OBSERVE \| SYNC \| CANCEL \| SUSPEND \| RELEASE \| ENDING \| ENDED` | the control state | `ENDED` never left |
+| `waits`, `wait_seq` [change 11] | [`WaitRec`] (`timing.md`), 0 | the live Waits it spawned and the next Wait id | ≤ `max_waits`, as `timing.md` bounds it |
+| `step` | `CHECK \| SERVE \| RECOVER \| ADOPT \| WAKE \| ATTACH \| ALLOCATE \| EXECUTE \| OBSERVE \| SYNC \| CANCEL \| SUSPEND \| RELEASE \| REMOVE \| ENDING \| ENDED` | the control state | `ENDED` never left |
 
-**Derived, not stored:** the dues of the timed duties (§7), listed by `Sandbox.due_times` [change 11] for the shared
+**Derived, not stored:** the dues of the timed duties (§7), listed by `Sandbox.due_times` [change 11] for
 `WAKE`. **Removed [change 7, 11]:** `retry_at`. **Rest:** no `work`, `attaching`, `answers`, `returns`, no
 `INTENT` of a local operation, no `STARTED` command. Checked by `Sandbox.check` [now; change 1].
 
 ## 5. State functions
 
-Each begins with the shared upkeep ([`tool.md`](tool.md)) and the Sandbox's own tidying (`Sandbox.upkeep`: drop
-`Attaching` entries of refused calls, tidy ended commands, give back `returns`). Calls are **accepted** in `SERVE`
-(intent committed) and **answered** by the state that does their work.
+Every state is the Sandbox's own (§1). Each begins with `Sandbox.upkeep` (send owed replies, give back settled
+resolvers through `ToolService.end_resolvers` and `returns`, drop `Attaching` entries of refused calls, tidy ended
+commands). Calls are **accepted** in `SERVE` (intent committed) and **answered** by the state that does their work.
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery if the Worker dies | Code function |
 |---|---|---|---|---|---|---|---|
 | `CHECK` [now; change 12] | check once that the driver's published capabilities can meet the policy and the timed settings | first activation | backend `describe()`, `installed()` (`NotHere`: nothing committed) | **C0** `setup`, `capabilities`, `effective`, `runtime.id`, `ctx.enter(SERVE)` | `SERVE` | before C0: checked again | `Sandbox.checking`, `Sandbox.check_setup` |
-| `SERVE` [change 2] | accept and record each call once; answer local and settlement calls | a call in `work`, an owed answer | the effect ledger only (rows, settlement); **no backend call** | per call: a re-check refusal **C3** the reply; local (`describe`, `status`, `narrow`, `bind`) **C3** intent, **C4** `DONE` + reply; `run`/`start` **C3** intent with `call_id` and ledger row + `commands[run] = ACCEPTED`; `poll`, `cancel`, `suspend` **C3** intent (`cancel`, `suspend` with ledger row); `dispose` **C3** intent with the release's `call_id` + `release` set (or joined) | `RECOVER`; by guard (d) below; else rest, no hint | before C3: read again; after C3: the work is the named state's | `ToolService.serve`, `Sandbox.serve_call` [change 2], `Sandbox.serve_once`, `Sandbox.unfit`, `Sandbox.local`, `Sandbox.prepare`, `Sandbox.after_serving` |
-| `RECOVER` [now; change 2] | close what a lost activation left: a local operation's intent (done again); a `STARTED` command (`uncertain`) | such an entry at activation start | ledger `unsettled` | **C2** per entry: `uncertain {call_id}` reply, the command `FINISHED` with `end: unknown` (its changes stay in the copy, unwritten) | `SERVE` | before C2: again | `ToolService.recovering`, `Sandbox.lost_intents` [change 2], `Sandbox.recover` |
-| `ADOPT` [now] | as [`tool.md`](tool.md) | | | | `SERVE` | | `ToolService.adopting` |
-| `ATTACH` [now; change 9] | ask the Workspace for the attachments that calls or the release wait for; refuse what waits on a channel that came back | an `Attaching` not asked or whose channel came back; a release in `SYNC` with no attachment asked | `call attach` (S2), all together | **C5** the calls, the refusals, `ctx.enter(SERVE)` | `SERVE` | before C5: nothing sent; asked again | `Sandbox.attaching_` |
+| `SERVE` [change 2, 14] | accept and record each call once; answer local and settlement calls | a call in `work`, an owed answer | the effect ledger only (rows, settlement); **no backend call** | per call: a re-check refusal **C3** the reply; local (`describe`, `status`, `narrow`, `bind`, and `poll` from the committed record [change 5]) **C3** intent, **C4** `DONE` + reply; `run`/`start` **C3** intent with `call_id` and ledger row + `commands[run] = ACCEPTED`; `cancel`, `suspend` **C3** intent with ledger row; `dispose` **C3** intent with the release's `call_id` + `release` set (or joined) | `RECOVER`; by guard (d) below; else rest, no hint | before C3: read again; after C3: the work is the named state's | `Sandbox.serving` [change 14], `Sandbox.serve_call` [change 2], `Sandbox.serve_once`, `Sandbox.unfit`, `Sandbox.local`, `Sandbox.prepare`, `Sandbox.select_own` [change 11]; library: `ToolService.reserve`, `ToolService.settle`, `ToolService.list_unsettled`, `ToolService.make_resolver` |
+| `RECOVER` [now; change 2] | close what a lost activation left: a local operation's intent (done again); a `STARTED` command (`uncertain`) | such an entry at activation start | ledger `unsettled` | **C2** per entry: `uncertain {call_id}` reply, the command `FINISHED` with `end: unknown` (its changes stay in the copy, unwritten) | `SERVE` | before C2: again | `Sandbox.recovering` [change 14], `Sandbox.lost_intents` [change 2], `Sandbox.recover`; library: `ToolService.recover` |
+| `ADOPT` [change 14] | take the operator's ledger resolution for each orphaned entry, and fix the next look | the orphan due (`adopt_next`, [`tool.md`](tool.md) setting) passed | the ledger: one row read per orphan (no write) | **C1** the adopted entries, the next `adopt_next` | `SERVE` | before C1: nothing changed, read again; after: entries `DONE` | `Sandbox.adopting` [change 14]; library: `ToolService.adopt`, `ToolService.ledger_call` |
+| `WAKE` [change 11] | keep the Waits: spawn one for the earliest uncovered due, give back those no due needs | `timing.wait_plan(due_times, waits, max_waits)` is not `(None, [])` | spawn of a `std.wait {until_ms, id}`; give-back of each unneeded Wait's end | **C15** the spawn, the give-backs, `waits`, `wait_seq` | `SERVE`, or rest after a release phase (below) | before C15: nothing spawned, again; after: the Waits are as recorded | `Sandbox.waking` [change 11]; library: `timing.wait_plan` |
+| `ATTACH` [now; change 5, 9] | ask the Workspace for the attachments that calls or the release wait for; refuse what waits on a channel that came back | an `Attaching` (`run`, `start`, `bind`; never a `poll`) not asked or whose channel came back; a release in `SYNC` with no attachment asked | `call attach` (S2), all together | **C5** the calls, the refusals, `ctx.enter(SERVE)` | `SERVE` | before C5: nothing sent; asked again | `Sandbox.attaching_` |
 | `ALLOCATE` [change 3] | make, resume or find the runtime | an `ACCEPTED` command and the runtime not `READY` (none `DISPOSED`; no release but a finished lifetime one) | `lookup(id)` when `ALLOCATING` is found at activation start; else `ensure(id, generation, attachment, policy, create)` | **C6a** `status = ALLOCATING`; **C6b** `READY`, `backend_id`, `generation`, `found` on the waiting commands, `ready_ms = active_ms = now`; or the oldest waiting command refused (`not_attachable`, `runtime_unknown`, `runtime_lost`), status back or `DISPOSED (lost)` | `SERVE` | `ALLOCATING` at activation start: `lookup` decides (found: reuse; definitely absent: make, or standalone lost; unknown: `runtime_unknown`); never a second runtime | `Sandbox.allocating` [change 3] (from `Sandbox.reach`) |
 | `EXECUTE` [change 4] | start the oldest accepted command | an `ACCEPTED` command, runtime `READY` | attached: `refresh` (pull into the copy); `run`: `exec`; `start`: `launch` | **C7a** `STARTED`; then the ledger reservation; **C7b** `run`: `FINISHED` with `result` (and, with nothing to write back, `SYNCED` + reply); `start`: `RUNNING` + reply `{run, runtime}`; a refusal before running (`not_attachable`, `too_many_runs`) ends the command with its reply | `SERVE` | after C7a: `RECOVER` (`uncertain`); a reservation already made by the lost activation is never made again | `Sandbox.executing` [change 4], `ToolService.reserve` |
-| `OBSERVE` [change 5] | read background runs for `poll` calls | a `poll` intent | `poll(backend_id, run)`, a read; no write-back | per poll **C8**: `running` or `lost` → reply; ended → `FINISHED` with `result`, the poll added to `reply_to` (answered by `SYNC`); a `SYNCED` run → its kept result as reply | `SERVE` | before C8: read again | `Sandbox.observing` [change 5], `Sandbox.follow` |
-| `SYNC` [change 6] | write back the copy: for a finished command, or for the release | a `FINISHED` command with an end and `reply_to`; a release in `SYNC` with its attachment | `write_back(backend_id, attachment, tag)`; for a background run `keep_result` | **C9a** `syncing = true` (once); **C9b** `SYNCED`, `active_ms`, the replies to `reply_to` (`changes.pending` on a write-back that failed with nothing written back; `uncertain {call_id}` and the duty kept (`FINISHED`, changes still `unwritten`) on an unknown outcome; `complete: false` when C9a was found at activation start); release: `phase = REMOVE`, or `unsynced` and its outcome (§7) | `SERVE` | after C9a: written back again (convergent, conditional); the answer says `complete: false` | `Sandbox.syncing` [change 6] |
+| `OBSERVE` [change 5] | notice which background commands have ended | a `RUNNING` command whose `seen_ms` is before this activation's start (any activation, also the one its own due brings) | `poll(backend_id, run)` per such command, a read; no write-back, no reply | **C8** all together: `seen_ms = now`; ended → `FINISHED` with `end` and `result`; waiter gone with no exit → `FINISHED (lost)`, result `{status: lost}`, `SYNCED` | `SERVE` | before C8: read again (a read) | `Sandbox.observing` [change 5] (from the read part of `Sandbox.follow`) |
+| `SYNC` [change 6] | write back the copy: for a finished command, or for the release | the oldest `FINISHED` command; a release in `SYNC` with its attachment, its phase entered in an earlier activation | `write_back(backend_id, attachment, tag)` with the attachment committed with the command's intent (`Kept.given`) or the release's; for a background run `keep_result` | **C9a** `syncing = true` (once); **C9b** `SYNCED`, `result.changes`, `active_ms`, a `run`'s reply to `reply_to`: `changes.pending` on a write-back that failed with nothing written back; on an unknown outcome a `run` answers `uncertain {call_id}`, a `start`'s result gets `changes.complete: false` and its ledger row is left unsettled, and the changes stay in the copy (`unwritten`) for the next write-back; `complete: false` also when C9a was found at activation start; release: `phase = REMOVE`, or `unsynced` and its outcome (below) | `SERVE`; after a release phase, `WAKE` then rest | after C9a: written back again (convergent, conditional); the answer says `complete: false` | `Sandbox.syncing` [change 6] |
 | `CANCEL` [now; change 7] | stop background runs | a `cancel` intent; a returned execution end's running runs with `cancel_next_ms` passed | `cancel(backend_id, run)` per run, idempotent by its ID | **C10** per `cancel` intent (its ledger reservation, then the call): `ok {cancelled}` or `uncertain`; returned ends: runs `FINISHED (cancelled)`, or a failure: `cancel_next_ms` from the back-off, after 3 attempts left to their own `timeout_s` | `SERVE` | before C10: a `cancel` intent whose reservation the lost activation made is `uncertain`; a returned end's runs are cancelled again | `Sandbox.cancelling` [change 7], `ToolService.invoke_once` |
 | `SUSPEND` [change 8] | stop the runtime's processes, files kept | a `suspend` intent; the idle due; the lifetime due of a standalone `kept` runtime; and no command in flight | `suspend(backend_id)` (stop, then checked stopped) | **C11** `SUSPENDED` and the replies; `suspend` intents use their reservation; a failed idle suspend sets `active_ms = now` | `SERVE` | before C11: a `suspend` intent already reserved is `uncertain`; an own suspend is tried again | `Sandbox.suspending` [change 8], `Sandbox.suspend` |
-| `RELEASE` [change 9] | decide and carry out the runtime's release | a release to start (the owner gone, or the lifetime due, with no command in flight) or one in `WAIT` past its due or in `REMOVE` with `next_ms` passed | `alive` (reads, in `WAIT`); `dispose(id, keep_data)`; the ledger (its own `release` call) | **C12a** `release` recorded (phase `WAIT`, `SYNC` or `REMOVE`); **C12b** observed absent: `DISPOSED` (or `UNALLOCATED` for an attached lifetime release), running commands `FINISHED (cancelled)`, replies `ok`, ledger `done`; not observed: `attempts + 1`, `next_ms`, the first time replies `uncertain {call_id}`; waits used up: `GIVEN_UP`, ledger `uncertain` (the hand-over) | `SERVE` | before C12b: tried again (idempotent by the creation ID); data is never removed before absence is observed | `Sandbox.releasing` [change 9] (replaces `Sandbox.disposing`), `Sandbox.release_call` [change 9] |
+| `RELEASE` [change 9] | start a release, and decide its next phase while it waits | a release to start (the owner gone, or the lifetime due, with no command in flight; a `dispose` set by `SERVE`), or one in `WAIT` past its due | `alive(backend_id, run)` (reads, owner gone only) | **C12** `release` recorded with its phase: `WAIT` (with `next_ms` the latest alive run's end), `SYNC` (attached `rw` with `unwritten` changes, unless `discard`) or `REMOVE`; `next_ms = now` for `SYNC` or `REMOVE` | `WAKE`, then rest | before C12: decided again (reads only) | `Sandbox.releasing` [change 9] (replaces `Sandbox.disposing`, `Sandbox.still_running`) |
+| `REMOVE` [change 9, 10] | remove the runtime and record what is proven | a release in `REMOVE`, entered in an earlier activation, with `next_ms` passed | the ledger: its own `release` call, reserved once; `dispose(id, keep_data)` | **C13** `home`, `processes`; `processes = ended`: `DISPOSED` (or `UNALLOCATED` for an attached lifetime release), running commands `FINISHED (cancelled)`, replies `ok {disposed, processes, home}`, ledger `done`; else `attempts + 1`, `next_ms` from `release_retry_ms`, the first time replies `uncertain {call_id}`; attempts used up, or a backend that can never prove (Local): `GIVEN_UP`, ledger `uncertain` with both facts (the hand-over) | `WAKE`, then rest | before C13: tried again (idempotent by the creation ID); Docker's home is never removed before absence is observed | `Sandbox.removing` [change 9], `Sandbox.release_call` [change 9] |
 | `ENDING` [now; change 13] | give every end back once nobody can reach the Sandbox | Part I §8, *ends by itself* | none | **C14** give-backs, `ctx.enter(ENDED)` | `ENDED`, or `SERVE` | before C14: again | `Sandbox.ending`, `Sandbox.unreachable` |
 | `ENDED` [now] | terminate | no end left | none | `terminate` in the first commit of an activation | — | — | `Sandbox.ended` |
 
-**`SERVE` (d), in order** (`Sandbox.after_serving` [change 2]): `ATTACH`; `RELEASE`; `CANCEL`; `SUSPEND`; `OBSERVE`;
-`SYNC`; `ALLOCATE`; `EXECUTE`; `ENDING`; then the shared order: an orphan due → `ADOPT`; a Wait to spawn or give
-back → `WAKE` ([`tool.md`](tool.md) §II.5.1). Each duty is looked at in every activation; the Wait kept for the
-earliest due guarantees an activation at that due. Nothing rests with a hint. Finished work is synced before new work starts; a release refuses or holds new commands (H1, §7).
+**`SERVE` (d), in order** (`Sandbox.select_own` [change 2, 11]): `ATTACH`; `RELEASE`; `REMOVE`; `CANCEL`;
+`SUSPEND`; `OBSERVE`; `SYNC`; `ALLOCATE`; `EXECUTE`; `ENDING`; an orphan due → `ADOPT`; a Wait to spawn or give back
+→ `WAKE`. Each duty is looked at in every activation; the Wait kept for the earliest due guarantees an activation at
+that due. Nothing rests with a hint. Finished work is synced before new work starts; a release refuses or holds new
+commands (H1, §7). **One release phase per activation [v0.1]:** after a commit of `RELEASE`, `REMOVE`, or `SYNC` for
+the release, the activation goes only to `WAKE` (which keeps a Wait for the next phase's due, `next_ms`) and rests;
+the next phase runs in the activation that Wait or any message brings. So waiting, writing back and removing are
+never chained in one activation.
 
-**Why `run` is three steps.** `ensure` (the runtime), `exec` (the command) and `write_back` (its changes) were one
+**Why `run` is three steps, and `start` four.** `ensure` (the runtime), `exec` (the command) and `write_back` (its changes) were one
 backend call chain inside one invocation in `d0172a4` (`Sandbox.invoke` → `reach`, `LocalRuntime.exec` → `refresh`,
 run, `_changes`). Now each has its own commit: a Worker lost after `FINISHED` no longer makes a finished command
 `uncertain`; `SYNC` finishes its write-back and answers `ok`. Only a Worker lost between `STARTED` and `FINISHED` (the
-command may be running) gives `uncertain`, which nothing can avoid.
+command may be running) gives `uncertain`, which nothing can avoid. A `start` adds `OBSERVE`: its end is noticed by
+the Sandbox (at any activation, and at its own due: `started_ms + timeout_s + 5 s`, by its own Wait), never by a
+`poll`, which only reads what `OBSERVE` and `SYNC` committed.
 
-**`RELEASE` in detail.** Start: reason `dispose` (from `SERVE`), `owner_gone` (no management end, runtime not
-`UNALLOCATED`/`DISPOSED`), `lifetime` (attached or standalone `disposable`; the `kept` case is `SUSPEND`'s). Phase
-`WAIT` (owner gone only): while a background run is alive and within its `timeout_s` + 5 s, wait (the `release` duty's
-due is the latest such end). Phase `SYNC` (attached `rw` `copy` with `unwritten` changes, unless `discard`): `ATTACH`
-asks an attachment, `SYNC` writes back; nothing left → `REMOVE`; conflicts → `dispose`: jobs `refused(unsynced)`,
-release cleared; `owner_gone`: `GIVEN_UP` with the copy kept; `lifetime`: release cleared, `unsynced` in `status`; a
-failed write-back or attach: retried as a failed removal. Phase `REMOVE`: the own ledger call (class `idempotent`,
-identity: this executor, `op: release`, the runtime ID and generation) is reserved once; each attempt is
-`dispose(id, keep_data = standalone and policy.data == "kept")`.
+**The release in detail.** Start (`RELEASE`): reason `dispose` (from `SERVE`), `owner_gone` (no management end,
+runtime not `UNALLOCATED`/`DISPOSED`), `lifetime` (attached or standalone `disposable`; the `kept` case is
+`SUSPEND`'s). Phase `WAIT` (owner gone only, `RELEASE`): while a background run is alive and within its `timeout_s` +
+5 s, wait (the `release` due is the latest such end); past it, `RELEASE` decides the next phase. Phase `SYNC`
+(attached `rw` `copy` with `unwritten` changes, unless `discard`): `ATTACH` asks an attachment, `SYNC` writes back;
+nothing left → `REMOVE`; conflicts → `dispose`: jobs `refused(unsynced)`, release cleared; `owner_gone`: `GIVEN_UP`
+with the copy kept; `lifetime`: release cleared, `unsynced` in `status`; a failed write-back or attach: retried at
+`next_ms` as a failed removal. Phase `REMOVE` (`REMOVE`): the own ledger call (class `idempotent`, identity: this
+executor, `op: release`, the runtime ID and generation) is reserved once; each attempt is `dispose(id, keep_data =
+standalone and policy.data == "kept")`, which returns the two facts. A later attempt after the home is gone finds it
+gone (`home: deleted` again) and only checks the processes.
 
 ## 6. Ends
 
 - **Obtained:** `handover`, `spawn` and (attached) `ws` from the creator; the parent end of each Wait it spawns
-  (shared `WAKE`); `ws` alternatively by an accepted
-  `bind` (moved from `binding` in that call's C4).
+  (`WAKE`); `ws` alternatively by an accepted `bind` (moved from `binding` in that call's C4).
 - **Made and lent:** an execution end per `narrow` (`Sandbox.local`); a resolver end per `resolver`
   (`ToolService.make_resolver`).
 - **Narrowed:** execution ends carry fewer rights than the management end (§3); runs are visible only to their end.
@@ -470,29 +511,31 @@ identity: this executor, `op: release`, the runtime ID and generation) is reserv
 ## 7. Lifecycle and ending; timed behaviour; late answers
 
 - **Lifecycle:** `CHECK` → serving and its work states → (release) → `ENDING` → `ENDED` (Part I §8).
-- **Timed duties and their dues** (README §8b, Pattern B: each due is listed by `due_times` while it exists; the
-  shared `WAKE` keeps a Wait for the earliest and gives back a Wait no due needs; `woke` is only a wake):
+- **Timed duties and their dues** (`timing.md` Pattern B: each due is listed by `due_times` while it exists; `WAKE`
+  keeps a Wait for the earliest and gives back a Wait no due needs; `woke` is only a wake):
 
 | Duty | Due | Acted on by | Leaves `due_times` when |
 |---|---|---|---|
 | `idle_ms` | `active_ms + idle_ms` while `READY`, no command in flight, no release | `SUSPEND` | a command is accepted, or the runtime leaves `READY` |
 | `lifetime_ms` | `ready_ms + lifetime_ms` while `READY` or `SUSPENDED`, no release | `RELEASE` or `SUSPEND` (§5) | the release starts, or the runtime is released |
-| `release` | `next_ms` after a failed attempt; in `WAIT`, the latest alive run's end | `RELEASE` (`SYNC` for a failed release write-back) | the release ends or is given up |
+| a background command | `started_ms + timeout_s + 5 s` while `RUNNING` (its waiter has ended it by then) | `OBSERVE` | the command is `FINISHED` |
+| `release` | in `WAIT`, the latest alive run's end; after a phase change, now (the next phase in a later activation); after a failed attempt, `next_ms` | `RELEASE`, `SYNC`, `REMOVE` (by phase) | the release ends or is given up |
 | `cancel` | `cancel_next_ms` | `CANCEL` | the runs are cancelled or left to their `timeout_s` |
-| shared (orphans) | [`tool.md`](tool.md) | `ADOPT` | [`tool.md`](tool.md) |
+| orphans | `adopt_next` ([`tool.md`](tool.md) setting) | `ADOPT` | no orphan is left |
 
-  A due is acted on not before it, late by at most `timing.md` Part I §8's bound. `ENDING` gives back every live Wait.
+  A due is acted on not before it; no latency is promised (`timing.md`). `ENDING` gives back every live Wait.
 - **Late answers (README §8c).** As a callee, the Sandbox sets no deadline on a call: a command runs to its own
   `timeout_s`, and its answer is sent when it is synced, whatever the caller's deadline; the caller digests it late.
   As a caller, its `attach` has no deadline (it waits for the answer or for the channel to come back; a late answer
   to a call already refused is digested by H10/H11 and dropped); a `woke` from a Wait already given back is digested
-  and dropped by H16.
+  and dropped by H14.
 
 ## 8. Replaceability
 
 An independent Sandbox must honour Part I only: roles and `unknown_run`; the operations, answers and refusals; at
 most once per command and `uncertain` exactly as §5 says; the write-back's conditional, convergent rule and the
-attachment contract as holder; the five lifetimes, the two published lifecycles, release only after observed absence
+attachment contract as holder; the five lifetimes, the two published lifecycles, `poll` reading only the record,
+`dispose` `ok` only after confirmed absence (else `uncertain`, the duty kept), home and processes as separate facts
 and never deleting standalone data unless `disposable`; capabilities claimed only where enforced. It need not share
 SEL's states, records, backend interface, runtime layout or way of waiting. An in-memory Sandbox written from Part I
 replaces this one under `script_runner` with no caller change (plan Phase 3).
@@ -504,24 +547,26 @@ attachment, policy) → {pulled, conflicts, complete}`; `exec(backend_id, argv, 
 timed_out, stdout, stderr}` (no pull, no write-back); `launch(…) → bool` (idempotent by run ID); `poll(backend_id,
 run) → {status, …}` (a read; a kept result as kept); `write_back(backend_id, attachment, tag) → Changes`;
 `keep_result(backend_id, run, result)`; `alive`, `cancel`, `run_ended`, `ended(backend_id, call_id)`, `unwritten`;
-`suspend(backend_id)` (returns only once the stop is checked; else `Unknown`); `dispose(id, keep_data) → {confirmed:
-bool, data}`, returning only once the runtime is observed absent, the data removed or moved aside after that, never
-before; any failure to observe absence raises `Unknown` with the data untouched. Failures: `NotSent`,
+`suspend(backend_id)` (returns only once the stop is checked; else `Unknown`); `dispose(id, keep_data) → {processes:
+"ended" | "unconfirmed", home: "deleted" | "kept"}`, two facts found apart: `processes` is `ended` only when proven
+(container: `inspect` says "no such container"; bwrap: `ended` true for every command's `call_id`; Local: never);
+`home` is removed (or moved aside) only after the known runs are killed, and for a container only after absence is
+observed. A container whose absence cannot be observed raises `Unknown` with the home untouched. Failures: `NotSent`,
 `Rejected(kind)`/`NotAttachable` (nothing done), `Unknown` (README §3). A backend never decides the control state, a
 retry, any message or end, or when Entelia commits.
 
 ## 9. Changes from `d0172a4`
 
-1. **State format 7.** `SandboxState` (+`timed`, `release`, `cancel_next_ms`, `cancel_attempts`; −`retry_at`; the
+1. **State format 7.** `SandboxState` (+`timed`, `release`, `cancel_next_ms`, `cancel_attempts`, `waits`, `wait_seq`; −`retry_at`; the
    shared `ToolState` fields of [`tool.md`](tool.md) change 3), `Runtime` (five statuses; `ready_ms`, `active_ms`, `cause`, `data`), `Command`
-   (every command; lifecycle `status`, `end`, `result`, `syncing`, `reply_to`, `kind`, `found`), `Policy` (+`data`,
+   (every command; lifecycle `status`, `end`, `result`, `syncing`, `reply_to`, `kind`, `found`, `seen_ms`), `Policy` (+`data`,
    −`idle_s`, −`lifetime_s`, now `timed`), `Sandbox.INIT`, `Sandbox.check`, `Sandbox.local` (`status` answer). Tests:
    `test_status_shows_the_runtime_and_command_lifecycles`; `test_describe_repeats_the_timed_settings`;
    `state_versions.json`, `formats.md`.
-2. **`SERVE` accepts; states answer.** `Sandbox.serve_call` (new override: intents for `run`, `start`, `poll`,
-   `cancel`, `suspend`, `dispose` without invoking), `Sandbox.lost_intents` (new: local intents and `STARTED`
-   commands only), `Sandbox.recover` (a `STARTED` command ends `FINISHED (unknown)`), `Sandbox.after_serving` (the
-   order of §5). Tests: `test_serve_calls_no_backend_operation`;
+2. **`SERVE` accepts; states answer.** `Sandbox.serve_call` (new override: intents for `run`, `start`,
+   `cancel`, `suspend`, `dispose` without invoking; `poll` answered locally, change 5), `Sandbox.lost_intents` (new:
+   local intents and `STARTED` commands only), `Sandbox.recover` (a `STARTED` command ends `FINISHED (unknown)`),
+   `Sandbox.select_own` (the order of §5, with one release phase per activation). Tests: `test_serve_calls_no_backend_operation`;
    `test_an_attached_run_lost_after_any_commit_is_answered_once_and_never_run_twice` extended to C6–C9.
 3. **`ALLOCATE`.** `Sandbox.allocating` (new) from `Sandbox.reach`; an `ensure` failure refuses the command
    (`runtime_unknown`, nothing ran) instead of `uncertain`. Tests: the runtime-transition tests of
@@ -529,12 +574,20 @@ retry, any message or end, or when Entelia commits.
 4. **`EXECUTE`; `exec` without pull or write-back.** `Sandbox.executing` (new), `Sandbox.invoke` (commands leave it),
    `LocalRuntime.exec`, `LocalRuntime.refresh` (new), `ContainerRuntime.run_in`. Test:
    `test_a_run_whose_worker_is_lost_after_finished_is_synced_and_answered_ok`.
-5. **`OBSERVE`; `poll` effect-free, no write-back in the backend [v0.1].** `Sandbox.observing` (new),
-   `Sandbox.follow` (poll part), `LocalRuntime.poll`, `LocalRuntime.keep_result` (new), `Sandbox.EFFECT_FREE`. Tests:
-   `test_poll_is_effect_free_and_answered_after_the_write_back`;
-   `test_a_repeated_poll_finishes_a_lost_write_back_and_never_overwrites_another_writer` kept.
+5. **`poll` reads only the record; `OBSERVE` notices ends as the command's own lifecycle [v0.1].** `Sandbox.local`
+   (answers `poll` from `commands[run]`: `running` until `SYNCED`, then `result`), `Sandbox.observing` (new: reads
+   every `RUNNING` command once per activation, `seen_ms`; no reply, no write-back), `Sandbox.follow` (its poll part
+   goes to `observing`, its cancel part to `cancelling`), `Sandbox.attaches` (`poll` never attaches),
+   `Sandbox.due_times` (each `RUNNING` command's due), `LocalRuntime.poll` (a read; no attachment, no write-back),
+   `LocalRuntime.keep_result` (new), `Sandbox.EFFECT_FREE` (+`poll`). Tests:
+   `test_poll_calls_no_backend_and_answers_the_committed_record`;
+   `test_a_background_end_is_noticed_and_synced_with_no_poll_at_its_own_wait`;
+   `test_a_background_end_is_noticed_at_any_activation_before_its_due`;
+   `test_observe_reads_the_backend_at_most_once_per_activation`;
+   `test_a_repeated_poll_finishes_a_lost_write_back_and_never_overwrites_another_writer` becomes
+   `test_a_lost_sync_is_finished_by_the_next_activation_and_never_overwrites_another_writer`.
 6. **`SYNC`; `ok` with `changes.pending` only when nothing was written back; an unknown outcome `uncertain`, duty
-   kept [v0.1].** `Sandbox.syncing` (new),
+   kept in the copy [v0.1].** `Sandbox.syncing` (new; uses the attachment committed with the command, `Kept.given`),
    `LocalRuntime.write_back` (from `LocalRuntime._changes`). Tests:
    `test_a_write_back_that_fails_makes_the_command_unknown_never_refused` becomes
    `test_a_write_back_refused_before_any_write_answers_ok_with_changes_pending_and_the_next_sync_finishes`;
@@ -547,8 +600,9 @@ retry, any message or end, or when Entelia commits.
    `test_an_idle_container_is_suspended_on_a_waits_woke_with_no_other_traffic`;
    `test_a_command_accepted_before_the_idle_wake_keeps_the_runtime_ready`;
    `test_suspend_stops_the_runtime_and_the_next_command_resumes_it` kept.
-9. **`RELEASE`: observed absence, retry woken by a Wait, hand-over, data rules.** `Sandbox.releasing` (new; replaces
-   `Sandbox.disposing`, `Sandbox.dispose`, `Sandbox.disposed`, `Sandbox.still_running`), `Sandbox.release_call`
+9. **`RELEASE` and `REMOVE`: one phase per activation, confirmed absence, retry woken by a Wait, hand-over, data
+   rules.** `Sandbox.releasing` (new: start and `WAIT`; replaces `Sandbox.disposing`, `Sandbox.still_running`),
+   `Sandbox.removing` (new: `REMOVE`, the two facts; replaces `Sandbox.dispose`, `Sandbox.disposed`), `Sandbox.release_call`
    (new: the own ledger call, allowed by [`tool.md`](tool.md) §II.5.4 and change 5), `Sandbox.reconcile` (new: `dispose` → `happened` once absent), `Sandbox.form`
    (`disposed` while a release is under way), `Sandbox.answered` (the release's attach). Tests:
    `test_docker_refusing_rm_keeps_the_home_and_answers_uncertain`;
@@ -559,22 +613,29 @@ retry, any message or end, or when Entelia commits.
    `test_an_attached_release_writes_back_first_and_conflicts_refuse_unsynced`;
    `test_a_lifetime_release_of_an_attached_runtime_is_made_again_at_the_next_command`;
    `test_a_failed_disposal_is_tried_again_at_its_time_alone_and_new_input_waits_a_tick_at_most` replaced by
-   `test_a_failed_release_is_tried_again_on_a_waits_woke_with_no_other_traffic`.
+   `test_a_failed_release_is_tried_again_on_a_waits_woke_with_no_other_traffic`;
+   `test_wait_sync_and_remove_each_run_in_their_own_activation`;
+   `test_local_dispose_answers_uncertain_and_hands_over_at_once_with_the_home_deleted`;
+   `test_bwrap_dispose_is_ok_only_once_every_commands_namespace_is_gone`.
 10. **The backends' `dispose` checks absence.** `ContainerRuntime.stop` becomes `ContainerRuntime.remove`: `rm -f`,
     then `container inspect`; a non-zero exit whose message says "no such container" is absence; a daemon that cannot
     be reached, a CLI that times out, or any other answer raises `Unknown`; `ContainerRuntime._cli`'s `NotAttachable`
     is not used for it. `LocalRuntime.dispose(cid, keep_data)`: kills every known run's group, calls the driver's
     removal, then removes the home (or first moves `work/` to `<sandbox_root>/kept/<cid>-g<generation>`, so no later
-    `ensure` removes it) and checks it absent; returns `{confirmed: False}` (Local, bwrap) or `{confirmed: True}`
-    (container, only after `remove`); any failure raises `Unknown` and leaves the home. [`d0172a4`:
+    `ensure` removes it) and checks it absent; an absent home is `home: deleted` again. It returns the two facts:
+    `processes` `unconfirmed` (Local), `ended` when `BwrapRuntime.ended` is true for every command's `call_id`
+    (bwrap, which needs the runtime's call IDs passed in), `ended` only after `remove` (container); a container
+    failure raises `Unknown` and leaves the home. [`d0172a4`:
     `ContainerRuntime.stop()` ignores the `rm -f` result and `LocalRuntime.dispose()` then deletes the home and
     returns True, `sb/runtimes.py` 297–311, 493–494.] Tests in `tests/test_sandbox_runtime.py`:
     `test_container_dispose_returns_only_after_inspect_says_no_such_container`;
     `test_container_dispose_with_the_daemon_down_raises_unknown_and_keeps_the_home`;
-    `test_local_and_bwrap_dispose_never_claim_confirmed`; `test_kept_data_survives_a_later_ensure`.
-11. **Dues through the shared `WAKE`; no tick.** `Sandbox.due_times` (new hook: the dues of §7's table),
-    `Sandbox.after_serving` (renamed `select_own`, no `ARM`), `Sandbox.dues`, `Sandbox.tick_ms` and every `RetryLater`
-    in `sb/__init__.py` removed; `WAKE`, H16 and the ending give-back are [`tool.md`](tool.md) change 3. Tests:
+    `test_local_dispose_never_claims_processes_ended`; `test_bwrap_dispose_reports_processes_ended_only_when_proven`;
+    `test_home_and_processes_are_reported_apart`; `test_kept_data_survives_a_later_ensure`.
+11. **Dues through the Sandbox's own `WAKE`; no tick.** `Sandbox.due_times` (new: the dues of §7's table),
+    `Sandbox.waking` (new: `WAKE`, with `timing.wait_plan`), `Sandbox.woke` (new: H14), `Sandbox.after_serving`
+    (renamed `select_own`, no `ARM`), `Sandbox.ending` (gives back live Waits); `Sandbox.dues`, the `tick_ms` field
+    and every `RetryLater` in `sb/__init__.py` removed. Tests:
     `test_each_due_is_woken_by_one_wait_and_a_wait_no_due_needs_is_given_back`; `test_ending_gives_back_every_live_wait`;
     `grep RetryLater packages/sandbox` is empty.
 12. **Capabilities apart from executor decisions [v0.1].** `LocalRuntime.ABILITIES`, `BwrapRuntime.ABILITIES`,
@@ -585,3 +646,9 @@ retry, any message or end, or when Entelia commits.
     `test_each_driver_states_what_it_enforces_and_a_limit_it_cannot_is_named` updated.
 13. **Ending after a hand-over.** `Sandbox.unreachable` (a release `GIVEN_UP` counts; live Waits are given back).
     Test: `test_a_sandbox_whose_release_was_handed_over_ends`.
+14. **The Sandbox owns its states; the library is functions only.** `Sandbox.serving` (new: replaces the inherited
+    `ToolService.serve`), `Sandbox.recovering` (new: replaces `ToolService.recovering`), `Sandbox.adopting` (new:
+    replaces `ToolService.adopting`); each calls only the library functions named in §1. The class still inherits
+    `ToolService` for those functions; no inherited state function is entered. Tests:
+    `test_every_sandbox_step_is_a_sandbox_function` (each `step` maps to a `Sandbox` method);
+    the existing settlement and adoption tests of `tests/test_sandbox_calls.py` kept.

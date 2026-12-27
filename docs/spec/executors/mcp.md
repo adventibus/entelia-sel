@@ -306,12 +306,18 @@ elif "uncertain" in out:                        # keep P.uncertain_call(out), or
 
 ## II.1 What it provides
 
-`Mcp` (`__init__.py`) is a [`tool.md`](tool.md) Part II `ToolService`: one MCP server's tools as two operations,
-`list` and `invoke`, plus `describe`, `narrow`, `derive` and, for non-read classes, settlement. It reuses the shared
-handlers H1–H16 and the shared states `SERVE`, `RECOVER`, `ADOPT`, `WAKE`. Its own states are `ENDING` and `ENDED`.
+`Mcp` (`__init__.py`): one MCP server's tools as two operations, `list` and `invoke`, plus `describe`, `narrow`,
+`derive` and, for non-read classes, settlement. It is built from the [`tool.md`](tool.md) library (Part II §II.2) and
+owns its states: `SERVE`, `RECOVER`, `ADOPT`, `ENDING`, `ENDED` **[change 1]**.
+
+**Library functions it uses** (`tool.md` §II.2): the envelope handlers H1–H11, H14–H16; `keep_what_came`, `repeated`
+(extended by `Mcp.repeated`), `settle`, `upkeep`, `next_call`, `serve_call`, `lost_intents`, `recover`; the ledger
+path (`ledger_call`, `invoke_once`, `invoke_again`); `orphans`, `adopt_due`, `adopt_found`; `act_local` with
+`effects.serve`, `make_resolver`, `list_unsettled`; `described`, `revision`, `fences`, `bounds.fit`;
+`timing.wait_plan`.
 
 **Required:** no executor by call; a `cred` is a reference issued by Auth (`auth.md` §4), resolved in MCP's own Worker
-(`credentials.resolve`). It spawns `std.wait` for adoption only, through the shared `WAKE` (`timing.md`). Outside Entelia: the MCP server through an
+(`credentials.resolve`). It spawns `std.wait` (`timing.md` Pattern B) for adoption only. Outside Entelia: the MCP server through an
 `McpClient` (stdio or HTTP) as the Worker's `mcp_servers` configures it; the trust domain's credential store, read
 only; the effect ledger unless `read`.
 
@@ -328,14 +334,15 @@ only; the effect ledger unless `read`.
 | any `call` through an unbound plain end | in | yes | `refused(unbound)` |
 | any new `call` after `Stop` | in | yes | `refused(ending)` |
 | `Stop` | in, `manage` (accepted once) or any other end (no effect) | no | none |
-| `release`, `reply`, other notices, uninterpretable | in | — | as `tool.md` §II.2 |
+| `release`, `reply`, other notices, uninterpretable | in | — | as `tool.md` §II.2.1 |
+| `woke {id}` | in, from a Wait it spawned | no | H16 |
 | `reply`, a narrowed or derived end with its `ok`, resolver ends, `close` | out | — | — |
-| spawn of a `std.wait` (adoption); a Wait's end given back | out, by `WAKE`; given back by `WAKE` or `ENDING` **[change 2]** | — | `woke {id}` (`timing.md` Part I) |
+| spawn of a `std.wait` (adoption); a Wait's end given back | out, by `ADOPT`; given back by `ADOPT` or `ENDING` **[change 2]** | — | `woke {id}` (`timing.md` Part I) |
 | every end given back over itself | out, in `ENDING` | — | — |
 
 ## II.3 Handlers
 
-The envelope rows H1–H16 of `tool.md` §II.3 come first. X1–X7 are taken while `stopping` is false; X14–X15 replace
+The library's envelope rows H1–H11, H14–H16 (`tool.md` §II.2.1) come first. X1–X7 are taken while `stopping` is false; X14–X15 replace
 them once it is true; X13 comes before both.
 
 | Handler | Message | Checks | State change | Code function |
@@ -355,10 +362,11 @@ them once it is true; X13 comes before both.
 
 ## II.4 Private state
 
-`McpState` is `ToolState` (`tool.md` §II.4) plus these fields. **Format 6 → 7** [change 1].
+`McpState` is the library's `ToolState` (`tool.md` §II.2.7) plus these fields. **Format 6 → 7** [change 1].
 
 | Field | Type, initial | Fact | Changed by | Invariant, max |
 |---|---|---|---|---|
+| `step` [change 1] | `SERVE \| RECOVER \| ADOPT \| ENDING \| ENDED`, `SERVE` | the control state | `ctx.enter` | `RECOVER` only while an `INTENT` exists |
 | `server` [now] | `str`, `""` | the server's name in the Worker's `mcp_servers` | creator only | constant |
 | `resource` [now] | `str`, `"mcp"` | what a `cred` must be issued for | creator only | constant |
 | `effect` [now] | `str`, `"nonrepeatable"` | the class | creator only | constant |
@@ -376,18 +384,20 @@ No secret, URL credential or tool list for callers is ever in the state.
 
 | State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery, Worker lost before / after each commit | Code function |
 |---|---|---|---|---|---|---|---|
-| `SERVE` [now] | serve each call once: `list`, `invoke`, `describe`, `narrow`, `derive`, settlement | as `tool.md` | `connect` (configuration, the connection's own secret); `credentials.grant` and `credentials.resolve` (the store, read only); `client.session` (`initialize`, then `tools/list` and/or `tools/call`); the ledger unless `read` | per call, as `tool.md` §II.5.3 | `RECOVER`; `select` (`ENDING`, `ADOPT`, `WAKE`); else rest | `tool.md` §II.5.3; `nonrepeatable`: after the intent and before the reservation `never_started`, after it `uncertain`, never sent again. Sessions are the Worker's: a replacement Worker opens its own | `ToolService.serve` → `serve_call`, `Mcp.invoke`, `list_tools`, `call_tool`, `Mcp.local` |
-| `ENDING` [change 2] | give every end back once `Stop` came and nothing is owed | `select_own`: `stopping` | transfer of each live Wait's end (cancel) | (b) one: the Waits given back; (c) one: the give-back with `enter(ENDED)` | `SERVE` (guard a), `ENDED` | before (c): the messages are read again and (a) or (c) holds again; after: `ENDED` | `Mcp.ending` |
+| `SERVE` [change 1] | serve each call once: `list`, `invoke`, `describe`, `narrow`, `derive`, settlement | creation; entered by the other states; a message | `connect` (configuration, the connection's own secret); `credentials.grant` and `credentials.resolve` (the store, read only); `client.session` (`initialize`, then `tools/list` and/or `tools/call`); the ledger unless `read` | `keep_what_came`; per call, as `tool.md` §II.3.1 | `RECOVER` (guard a); what `Mcp.select` names; else rest, no hint | `tool.md` §II.3.1; `nonrepeatable`: after the intent and before the reservation `never_started`, after it `uncertain`, never sent again. Sessions are the Worker's: a replacement Worker opens its own | `Mcp.serving` → `upkeep`, `keep_what_came`, `next_call`, `serve_call`, `Mcp.invoke`, `list_tools`, `call_tool`, `Mcp.local` |
+| `RECOVER` [change 1] | answer `uncertain` once for each intent a lost activation left | an `INTENT` at `SERVE`'s start | the ledger | one per intent, with its reply; the last holds `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Mcp.recovering` → `lost_intents`, `recover` |
+| `ADOPT` [change 1] | adopt the operator's resolutions for orphans; keep the adoption Wait | `Mcp.select`: `adopt_due`, or `wait_plan` for the adoption due asks for a change | the ledger (read); a Wait spawned or given back | one, with `enter(SERVE)` | `SERVE` | as `tool.md` §II.8 | `Mcp.adopting` → `orphans`, `adopt_due`, `adopt_found`, `timing.wait_plan` |
+| `ENDING` [change 2] | give every end back once `Stop` came and nothing is owed | `Mcp.select`: `stopping` | transfer of each tracked Wait's end (cancel) | (b) one: the Waits given back; (c) one: the give-back with `enter(ENDED)` | `SERVE` (guard a), `ENDED` | before (c): the messages are read again and (a) or (c) holds again; after: `ENDED` | `Mcp.ending` |
 | `ENDED` [now] | terminate | entered by `ENDING` | — | the first commit of an activation with no end in view | — | checked again | `Mcp.ended` |
-| `RECOVER`, `ADOPT` [now]; `WAKE` [change 2] | as `tool.md` §II.5.2 | | | | | | `ToolService.recovering`, `adopting`, `waking` |
 
 **`LIST` and `INVOKE` are the two step sequences of `SERVE`, not states.** Each is one call to the same server,
 answered in one commit by the same class path, with nothing left pending. A state each would add an activation at
 every switch and no recovery point (README §8a: one serving state for independent calls).
 
-**`select_own`** (renamed from `Mcp.after_serving`, [change 1]): `ENDING` when `stopping`; else `None`.
+**`Mcp.select`** [change 1] (replaces `after_serving`), a pure lookup: `ENDING` when `stopping`; else `ADOPT` under its
+entry condition; else `None`.
 
-**`SERVE`, the steps of one call** (`serve_call`; the class path of `tool.md` §II.5.3). Guards per call: `repeated`
+**`SERVE`, the steps of one call** (`serve_call`; the class path of `tool.md` §II.3.1). Guards per call: `repeated`
 (`Mcp.repeated`: a renewed reference of the same principal and scope gets the recorded answer, `renewed`) → the bound
 → `unfit` (the principal and scope of `cred` read from the store into the identity, never the secret;
 `store_unavailable` on failure) → `reachable` (`connect`; `Unresolvable` leaves the call to another Worker) → the
@@ -418,7 +428,7 @@ ledger. A `nonrepeatable` executor records an intent for `list` too (`tool.md` �
 **`ENDING` in order** (`Mcp.ending`):
 - (a) `work`, `answers` or an `INTENT` entry (X14's repeats and settlement calls, read in this activation) → enter
   `SERVE`.
-- (b) A live Wait → give back its end (`timing.md` rule B7), commit [change 2].
+- (b) A tracked Wait → give back its end (`timing.md` rule B7), commit [change 2].
 - (c) Give every end back (bound, plain, resolver, `manage`), close each channel given back with nothing unread, and
   `enter(ENDED)`. `UNCERTAIN` entries stay in the ledger. No server session is closed.
 
@@ -447,21 +457,22 @@ Entelia commits. It never sees a reference, only the resolved secret, and never 
 
 ## II.6 Ends
 
-- **Obtained:** its channel from creation; `narrowed` ends and `manage` named by the creator; the parent end of each Wait `WAKE` spawns.
+- **Obtained:** its channel from creation; `narrowed` ends and `manage` named by the creator; the parent end of each
+  Wait `ADOPT` spawns.
 - **Passed:** a narrowed or derived end, a duplicate of the asking end, with its `ok` (`Mcp.local`); resolver ends
   (`tool.md`).
-- **Given back:** live Waits by `WAKE` or `ENDING`; every end in `ENDING`; a session's derived ends by the session when its target
+- **Given back:** a Wait no orphan needs by `ADOPT`; every Wait and every end in `ENDING`; a session's derived ends by the session when its target
   ends (`session.md` §4.4).
 - **Narrowed:** `narrow` gives the intersection of the asked tools and the asker's; `derive` the asker's tools; a plain
   duplicate of a bound end gets nothing (X1). Ends stay bound per session target as now.
 
 ## II.7 Lifecycle, timed behaviour, late answers
 
-- **Lifetime:** `Kept` entries and ledger rows as `tool.md` §II.7; a `narrowed` entry leaves when its channel closes;
+- **Lifetime:** `Kept` entries and ledger rows as `tool.md` §II.10; a `narrowed` entry leaves when its channel closes;
   `manage` when its channel closes (after that the executor can no longer be stopped). A server session is the
   Worker's and ends after `mcp_session_idle_s`, on failure or after `Uncertain`.
-- **Timed behaviour:** no timed setting of its own. `timeout_s` is a synchronous backend wait. Adoption is the shared
-  setting (`tool.md` §II.7), Pattern B; a live Wait is given back in `ENDING` [change 2].
+- **Timed behaviour:** no timed setting of its own. `timeout_s` is a synchronous backend wait. Adoption (`adopt_ms`)
+  is kept by `ADOPT`, as `tool.md` §II.10 (Pattern B); `ENDING` gives back a tracked Wait [change 2].
 - **Late answers:** a server response after `timeout_s` is never read; the stdio process is ended, or the HTTP session
   dropped (`StdioClient.session`, `HttpClient.session`). A stale `woke` is dropped (H16).
 - **Trust boundaries:** the tool list of an end is enforced only by this Worker's code (§3). The reference is resolved
@@ -498,15 +509,17 @@ alone:
 3. **Partly failed:** the tool answers `isError: true` → `ok {content: [{type: text, text: "quota exceeded"}],
    error: true}`.
 4. **Ended:** `Stop` through `manage` (X12). `SERVE` answers an `invoke` read before `Stop`; a new `invoke` is
-   `refused(ending)` (X15); a `check_effect` on `k` is served (X14); then `ENDING` gives back a live Wait, gives
+   `refused(ending)` (X15); a `check_effect` on `k` is served (X14); then `ENDING` gives back a tracked Wait, gives
    every end back, and `ENDED` terminates. `k` stays `UNCERTAIN` in the ledger.
 5. **Recovered:** Worker lost after the reservation of `k` → next Worker: `uncertain {call_id: k}`, never sent again.
 
 ## II.9 Changes from d0172a4
 
-1. **Shared changes of `tool.md` §II.9 (1, 2).** `Mcp.after_serving` → `select_own`; format 6 → 7. Regression:
-   `tests/test_state_formats.py`.
-2. **Ending gives back live Waits.** `Mcp.ending` gives back each live Wait's end in (b), then every end, without
+1. **Its own states on the library** (`tool.md` §II.12 items 1–3). New `Mcp.serving` (`SERVE`), `Mcp.recovering`
+   (`RECOVER`), `Mcp.adopting` (`ADOPT`), `Mcp.select` (replaces `after_serving`), the `step` field; format 6 → 7.
+   Regression: `test_mcp_states_are_its_own`; `test_adoption_wait_is_kept_by_adopt_and_given_back_when_no_orphan_is_
+   left`; `tests/test_state_formats.py`.
+2. **Ending gives back every Wait.** `Mcp.ending` gives back each live Wait's end in (b), then every end, without
    waiting for own calls. Regression (`tests/test_mcp_reference.py`):
    `test_ending_with_a_live_adoption_wait_gives_it_back_before_every_end`.
 3. **`timeout_s` within an activation.** `Mcp.check` refuses `timeout_s > 300`. Regression:

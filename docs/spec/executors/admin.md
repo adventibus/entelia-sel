@@ -78,7 +78,8 @@ Two executors and one file format serve one person, the operator:
   - `root`: Root's first admin end, given at creation;
   - `<key>`: the end an answer to the call with that key named under `ep`;
   - `<key>:<name>`: each end an answer named under `left` (the Configurator's run answer), for example
-    `bootstrap:run:admin:<service>`, a managed Provider's or [v0.1] Auth's operator admin end (§4.6);
+    `bootstrap:run:admin:<service>`, a managed Provider's operator admin end, or [v0.1]
+    `bootstrap:run:settle:<service>`, Auth's operator settlement end (§4.6);
   - `<key>:resolver:<i>`: each resolver end an answer named under `resolvers`.
 - **Passing and giving back:** it gives an end away only with `give` (transferred with a call) or a delivery (a new
   duplicate of a registry end); it gives an end back to its service with `give_back`, once no call of its own is open
@@ -222,19 +223,24 @@ Compile rules:
 - Each service becomes one step `create:<name>` on `root` (Registry `create`), after every service its `"$grant:"`
   placeholders name; otherwise in written order. Grants among services that cannot be ordered are refused.
 - `move` may name only granted services. `description` is laid over the type's own description from its manifest.
-- **Operator admin ends.** Every `std.provider` service, and [v0.1] every `std.auth` service, gets an admin end whose
+- **Operator admin ends.** Every `std.provider` service gets an admin end whose
   other end comes back to the operator: two more steps, `admin:<name>` (a `lookup` of the Configurator's own Root
   entry with `pair`, so it holds both ends of a new channel) and `register:<name>.admin` (the peer end registered in
-  Root); the service's `create` then names `"$grant:<name>.admin"` (a Provider as `init.admin`; Auth as one more entry
-  of `init.admins`) and moves that entry. The other end comes back in the run's `left` as `admin:<name>`, kept by the
-  Admin User as `bootstrap:run:admin:<name>`. A Provider definition that sets `admin` itself is refused.
+  Root); the service's `create` then names `"$grant:<name>.admin"` as `init.admin` and moves that entry. The other end
+  comes back in the run's `left` as `admin:<name>`, kept by the Admin User as `bootstrap:run:admin:<name>`. A Provider
+  definition that sets `admin` itself is refused.
+- **[v0.1] Operator settlement ends.** Every `std.auth` service gets, by the same two steps (`settle:<name>`,
+  `register:<name>.settle`), a **settlement-only** end named in its `init.operator`: the resolver contract
+  ([`tool.md`](tool.md) §2, §4.2: check and settle) over every call of that Auth, plus `resolve {call_id}`
+  ([`auth.md`](auth.md)). It cannot make a session, issue, revoke, grant an admin end or stop Auth. The other end
+  comes back in `left` as `settle:<name>`, kept as `bootstrap:run:settle:<name>`. An Auth definition that sets
+  `operator` itself is refused.
 - Every `std.registry` service whose `init` sets no `approved` gets the lock's types as `approved`, with the lock's
   `generation` as `approved_at` ([`registry.md`](registry.md) §2). Root itself gets them at bootstrap.
 - **[v0.1] `std.wait` in every plan.** Executors with timed duties spawn `std.wait` themselves
   ([`timing.md`](timing.md)); no step creates one and no definition names it. The plan's types always include
   `std.wait` (package `entelia/core`), so Root approves it, the lock holds its package and `uninstall` refuses that
-  package `in_plan`. Which Worker hosts `std.wait` (recommended: a Worker of its own, sized as `timing.md` §III.5) is
-  Worker configuration, never the definition.
+  package `in_plan`. Which Worker hosts `std.wait` (`timing.md` §III.3) is Worker configuration, never the definition.
 - A diagnostic pass reports types not known here and interfaces no type of the plan provides. It is a diagnostic,
   never a refusal.
 - Any rule broken: the compile fails with the rule named, and nothing is sent.
@@ -327,9 +333,9 @@ every change except `advance` of a switch in `fencing` or `activating` to its ne
 - **Settling effects through the Admin User [v0.1: stated, no protocol change].** The Admin User routes every
   settlement as an ordinary `call` order and reads none of it:
   - through a **resolver end** it holds (`<key>:resolver:<i>`): `check_effect`, `record_resolution` (`tool.md` §4);
-  - through **Auth's operator admin end** (`bootstrap:run:admin:auth`, §4.6): the settlement operations Auth's admin
-    end allows, and `resolve {call_id}`, which tells Auth to look at the ledger now for a call handed to the operator
-    ([`auth.md`](auth.md));
+  - through **Auth's operator settlement end** (`bootstrap:run:settle:auth`, §4.6), at any time, settlement only:
+    `unsettled`, `check_effect`, `record_resolution`, and `resolve {call_id}`, which tells Auth to look at the ledger
+    now for a call handed to the operator ([`auth.md`](auth.md));
   - **in the ledger**, outside Entelia, with the operator's ledger tool (`entelia-effects`,
     `std/src/entelia_std/effects_admin.py`: `effects`, `evidence`, the operator's decision); the Tool or Auth adopts
     it on its own (`tool.md` `ADOPT`, `auth.md` `END_OPERATOR`), and a `resolve {call_id}` through the Admin User
@@ -417,9 +423,9 @@ Settling a credential call that Auth handed to the operator ([v0.1]):
 
 ```
 entelia-effects evidence c42 --ledger ...                          (what is known; the operator decides)
-call k1 to bootstrap:run:admin:auth {op: record_resolution, call_id: c42, ...}   -> ok
+call k1 to bootstrap:run:settle:auth {op: record_resolution, call_id: c42, ...}   -> ok
   or, after writing the decision in the ledger:
-call k1 to bootstrap:run:admin:auth {op: resolve, call_id: c42}                  -> ok
+call k1 to bootstrap:run:settle:auth {op: resolve, call_id: c42}                  -> ok
 forget {keys: [k1]}
 ```
 
@@ -713,10 +719,12 @@ rules. The supervisor and `tests/test_package_lifecycle.py` use only these.
    `tests/test_core_states.py`: `upkeep` alone never changes `stopping` or `step`.
 2. **`std.wait` in every plan.** `definitions.types` always adds `std.wait`. Tests (`tests/test_definitions.py`):
    every compiled plan's types include `std.wait`; `uninstall` of `entelia/core` is `in_plan` while a system runs.
-3. **Auth gets an operator admin end.** `compile_definition` applies `admin_steps` to `std.auth` services too and
-   adds `"$grant:<name>.admin"` to `init.admins`. Tests: `test_definitions.py`: the standard plan has `admin:auth` and
-   `register:auth.admin`; a bootstrap test: the run's `left` has `admin:auth`, and the Admin User holds
-   `bootstrap:run:admin:auth`, through which Auth's `unsettled` answers.
+3. **Auth gets an operator settlement end, not an admin end.** `compile_definition` applies the pairing of
+   `admin_steps` to `std.auth` services under the names `settle:<name>`, `register:<name>.settle` and sets
+   `init.operator = "$grant:<name>.settle"`; `init.admins` is unchanged. Tests: `test_definitions.py`: the standard
+   plan has `settle:auth` and `register:auth.settle`, and no `admin:auth`; a bootstrap test: the Admin User holds
+   `bootstrap:run:settle:auth`, through which Auth's `unsettled` and `resolve` answer and `session`, `revoke` and
+   `grantAdmin` are refused `not_permitted`.
 4. **Missing regression test, no code change:** an `uncertain` step. New in `tests/test_configurator_reference.py`:
    `test_an_uncertain_step_hands_back_a_resolver` (a step calling a `nonrepeatable` test Tool answered `uncertain`:
    status `uncertain`, the run `failed`, the answer carries a resolver for its `call_id`; a Worker lost after the

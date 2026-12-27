@@ -257,7 +257,8 @@ asked ──shown (recorded, prompt on ι)──▶ shown ──first admitted r
 - **No Worker is held while waiting.**
 - **Creation:** with `parent` and [v0.1] the timed setting **`expiry_ms`** (README §8b: milliseconds or `null`;
   default 600 000, 10 minutes; a question's own `expiry_ms` overrides it; `null`: questions never expire unless they
-  say so). An expiry is "not before `expires_at`; late by at most `timing.md` Part I §8".
+  say so). An expiry is never acted on before `expires_at`; no latency bound is promised (`timing.md` Part I: how late is an
+  operational metric).
 - **Ending:** on `Stop` from the parent end, every pending question is withdrawn, every notice written, every end given
   back, and the service ends. Until then calls are still read: a call not yet shown when `Stop` is read, and every new
   call read after it, is answered `refused(ending)` and nothing is shown; a repeat of a recorded key still gets its
@@ -390,7 +391,7 @@ R12 (a returned end) is a view change, seen by the upkeep and by `SERVE`'s guard
 ## 4. Private state
 
 `InteractionState` (`ui/__init__.py`) extends `RecordState` (`std/record.py`) and `ServiceState` (`std/keyed.py`).
-**Format 4 → 5** [change 6]: `expiry_ms`, `waits`, `wait_seq`, `max_waits`; `Question` gains `expires_at`; the control
+**Format 4 → 5** [change 6]: `expiry_ms`, `waits`, `wait_seq`, `max_waits`, `last_spawn_ms`; `Question` gains `expires_at`; the control
 value `NOTIFY` becomes `RESOLVE` and `WAKE` is added.
 
 | Field | Type, initial | Fact | Changed by | Invariant | Mark |
@@ -404,7 +405,8 @@ value `NOTIFY` becomes `RESOLVE` and `WAKE` is added.
 | `record` | `[Kept {job, st, out}]` | each shown call: `INTENT` (pending), `DONE`, `UNCERTAIN` (withdrawn after shown), or [change 3] `DONE` with `refused(expired)` | `SERVE` appends; H11 settles; `WITHDRAW` settles; H10 drops | `call_id` always null; `INTENT` and `UNCERTAIN` entries never dropped; a refused `ask` is not recorded | [now] |
 | `work`, `answers` | `[Job]`, `[Answer]` | asked and not shown; replies owed | handlers; `SERVE`, upkeep | together ≤ 32 | [now] |
 | `low`, `strays` | shared | released keys; counted strays | handlers | only grow | [now] |
-| `waits`, `wait_seq`, `max_waits` | `[WaitRec]`, `[]`; `int`, 0; `int`, 2 | the live Waits it spawned (`timing.md` §III.1); the last Wait `id`; their bound | `WAKE`, `ENDING`; H17 | `len(waits) ≤ max_waits` | [change 3] |
+| `waits`, `wait_seq`, `max_waits` | `[WaitRec]`, `[]`; `int`, 0; `int`, 2 | the tracked Waits it spawned (`timing.md` III.1); the last Wait `id`; their bound | `WAKE`, `ENDING`; H17 | `len(waits) ≤ max_waits` | [change 3] |
+| `last_spawn_ms` | `int \| null`, null | when `WAKE` last spawned a Wait (rule B3: at most one new Wait per slice) | `WAKE` | set in the commit of a spawn | [change 3] |
 
 **Rest:** nothing in `work`, `answers` or `notices`; nothing to withdraw or close; `waits` as `wait_plan` wants them. **Termination:** `ENDED`
 with no end left.
@@ -420,7 +422,7 @@ The upkeep (`upkeep`, every state; README §8a): send owed replies (`send_answer
 | `SERVE` | serve each call in `work` once: **ask** (record, ι, prompt, `expires_at`), **notify** (`show`), `describe`, repeats | default | none (channel writes only) | one per call (C1): for `ask` the `INTENT` entry, ι, `questions[ι]` with `expires_at = now + expiry_ms`, and the prompt together; for `notify` the entry and `show`, then its `ok` | `RESOLVE`, `WITHDRAW`, `WAKE`, `ENDING` by its guard; else rests | before C1: the call is read again (or found in `work`) and shown once; after: shown and recorded, its Wait still to spawn (`WAKE`) | `serve` → `take`, `repeated`, `answer_known` | [now]; `expires_at` [change 3] |
 | `RESOLVE` | write each owed notice on its ι (**resolve**: the presenter learns the outcome of its response) | `notices` non-empty | none | as many as the notices need (C2); the last with `ctx.enter(SERVE)` | `SERVE` | after a resolution's handler commit, before C2: notices and reply still owed and written next | `resolving` (renamed from `notify`) | [now]; name [change 4] |
 | `WITHDRAW` | **withdraw** the questions nobody waits for: withdrawn by the asker, its end gone, `stopping`, or [change 3] expired; ι given back, the asker told | such an `INTENT` question, ι held, nothing unread on ι, no notice owed | none | one (C3): per question, [change 3] `expired {iota}` on ι if it expired, ι transferred over itself, the entry `UNCERTAIN` with reply `uncertain`, or [change 3] `DONE` with reply `refused(expired)`; `ctx.enter(SERVE)` | `SERVE` | before C3: nothing transferred, done again; after: ι with the presenter, the entry settled | `withdrawing`, `withdrawable` | [now]; expiry [change 3] |
-| `WAKE` | keep the Waits for the questions' expiries: spawn one for the earliest uncovered `expires_at`, give back those no longer needed (`timing.md` rules B3, B5, B6) | `wait_plan(expiries, waits, max_waits)` is not `(None, [])`, `expiries` = `expires_at` of each `INTENT` question not withdrawn | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | one: the spawn, the transfers, `waits`, `wait_seq`, `ctx.enter(SERVE)` | `SERVE` | before the commit: nothing spawned, done again; after: the Waits are as recorded | `waking` (new) | [change 3] |
+| `WAKE` | keep the Waits for the questions' expiries: spawn one for the earliest uncovered `expires_at`, give back those no longer needed (`timing.md` rules B3, B5, B6) | `wait_plan(expiries, waits, max_waits, last_spawn_ms, now)` is not `(None, [])`, `expiries` = `expires_at` of each `INTENT` question not withdrawn | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | one: the spawn, the transfers, `waits`, `wait_seq`, `last_spawn_ms`, `ctx.enter(SERVE)` | `SERVE` | before the commit: nothing spawned, done again; after: the Waits are as recorded | `waking` (new) | [change 3] |
 | `ENDING` | give every end back | `stopping`; `quiet`: nothing in `work`, `answers`, `notices`, nothing to withdraw | none | one (C4): every live Wait given back (`timing.md` rule B7), every end given back (`parent`, ask ends, ι still held), `ctx.enter(ENDED)` | `ENDED`, or `SERVE` | before C4: `ENDING` again, or `SERVE` if something was read | `ending` | [now]; Waits [change 5] |
 | `ENDED` | terminate | every end given back | none | `ctx.terminate()` in the first commit of an activation with no end in view | — | repeated | `ended` | [now] |
 
@@ -448,7 +450,7 @@ became owed, it enters `SERVE` first.
 
 - **Lifecycle:** Part I §8; states after `Stop`: `SERVE` (repeats) → `RESOLVE` → `WITHDRAW` → `ENDING` (gives back the Waits) →
   `ENDED`.
-- **Timed behaviour** [change 3] (Pattern B, `timing.md` §III.4): one due time per shown question with an expiry,
+- **Timed behaviour** [change 3] (Pattern B, `timing.md` III.2): one due time per shown question with an expiry,
   `expires_at`, fixed in the show's commit (so it never moves). `WAKE` keeps at most `max_waits` Waits, for the
   earliest; when it wakes, `WITHDRAW` expires every question past its time and `WAKE` covers the next. A question
   settled first leaves the expiries; a Wait no question needs is given back. No state rests with a retry hint.
@@ -496,7 +498,7 @@ passes the same tests; no Registry, Provider or Agent is needed.
 2. **Multiple choice.** `ask.select`; `is_ask` checks it (only `kind: question` with `choices`); `fits` takes `{choices:
    [...]}` under `"many"`; `P.Prompt` gains `select` (written only when set); `described` adds `select`. Regression
    test: `test_a_multiple_choice_question_takes_only_distinct_entries_of_its_choices`.
-3. **Expiry through Waits (Pattern B).** Fields `expiry_ms`, `waits`, `wait_seq`, `max_waits`, `Question.expires_at`;
+3. **Expiry through Waits (Pattern B).** Fields `expiry_ms`, `waits`, `wait_seq`, `max_waits`, `last_spawn_ms`, `Question.expires_at`;
    `ask.expiry_ms` in `is_ask`; `take` sets `expires_at`; new `@state` `waking` (`WAKE`, with `timing.wait_plan`); new
    handler `on_woke` (H17); `withdrawable` includes questions past `expires_at`; `withdrawing` writes `expired {iota}`
    (new `P.Expired`) and answers `refused(expired)` (entry `DONE`); `P.Prompt` gains `expires_at`; `described` adds
