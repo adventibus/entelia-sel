@@ -98,7 +98,7 @@
   "end_lookups": 5,
   "end_wait_s": 30,
   "ending_check": null,
-  "format": 6,
+  "format": 7,
   "pending": []
  },
  "type": "std.auth"

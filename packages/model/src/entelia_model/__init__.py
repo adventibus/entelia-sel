@@ -9,8 +9,8 @@ What changes what is sent or answered is committed state, fixed when the executo
 (``dedup_ttl_ms``, ``effect_deadline_ms``); never a Worker's configuration. A passing failure is retried within
 ``retry_s`` from the committed ``Retry.since``, and a call waiting for its next attempt never holds up the others.
 
-Control states (``step``; model.md §II.5), one responsibility each: the shared ``SERVE`` (each call attempted once),
-``RECOVER`` and ``ADOPT``; ``RETRY`` (each due ``Retry`` attempted again, or given up at its bound); ``ENDING``
+Control states (``step``; model.md §II.5), one responsibility each, its own on the library (``entelia_std.tool``):
+``SERVE`` (each call attempted once), ``RECOVER`` and ``ADOPT``; ``RETRY`` (each due ``Retry`` attempted again, or given up at its bound); ``ENDING``
 (after ``Stop`` through ``manage``: the waiting calls refused, then every end given back); ``ENDED``."""
 
 from __future__ import annotations
@@ -21,14 +21,14 @@ from typing import Any, Protocol
 
 from entelia.errors import ActivationOver
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, State, TransitionContext, handle, state
+from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, handle, state
 
-from entelia_std import decimals, runtime
+from entelia_std import decimals, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.jcs import sha256
 from entelia_std.keyed import Job
 from entelia_std.record import Kept
-from entelia_std.tool import CLASSES, SERVE, NotSent, Rejected, ToolService, ToolState, stricter
+from entelia_std.tool import ADOPT, ADOPTION, CLASSES, RECOVER, SERVE, NotSent, Rejected, ToolService, ToolState, stricter
 
 from . import targets
 from .protocol import PART_TYPES, input_parts, readable, request_error
@@ -38,6 +38,7 @@ log = logging.getLogger("entelia_model")
 SETTLING = frozenset({"check_effect", "record_resolution", "unsettled"})    # still served after ``Stop`` (non-read classes)
 PAUSE_MS = (1_000, 60_000)          # the pause before the next attempt grows with the time waited, within these
 RETRY, ENDING, ENDED = "RETRY", "ENDING", "ENDED"     # Model's own control states (model.md §II.5)
+TICK_MS = 5_000     # TODO(model.md change 2): the longest rest while a Retry waits, until RETRY keeps a Wait for it
 
 
 def now_ms() -> int:
@@ -91,8 +92,9 @@ MS_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
 
 
 class ModelState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "retrying", "stopping")
-    format: int = 5
+    omit_defaults = (*ToolState.omit_defaults, "step", "retrying", "stopping")
+    format: int = 6
+    step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, RETRY, ENDING, ENDED
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
     options: dict = {}  # maxTokens, temperature (a backend without one refuses it)
@@ -116,6 +118,7 @@ class Model(ToolService[ModelState]):
     So what was promised when a call was made holds for it, on every Worker and with every later driver."""
 
     type = "std.model"
+    control_field = "step"
     effect = "nonrepeatable"  # of the type: the most any driver may need; an executor's own is in its state
     OPS = frozenset({"infer"})
     INIT = ("target", "model", "options", "effect", "limits", "retry_s", "fallback", "manage", "dedup_ttl_ms",
@@ -223,24 +226,80 @@ class Model(ToolService[ModelState]):
         holds up nobody."""
         return next((j for j in s.work if self.retry_of(s, j) is None), None)
 
-    def after_serving(self, ctx: TransitionContext[ModelState]) -> str | None:
-        """``SERVE`` (d): a ``Retry`` due (or whose caller is gone) → ``RETRY``; ``stopping`` with only waiting calls
-        left → ``ENDING``."""
+    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
+
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[ModelState]):
+        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+        self.rest_retrying(ctx)               # TODO(model.md change 2)
+
+    def select(self, ctx: TransitionContext[ModelState]) -> str | None:
+        """``SERVE`` (d), a pure lookup: a ``Retry`` due (or whose caller is gone) → ``RETRY``; ``stopping`` with only
+        waiting calls left → ``ENDING``; the adoption due → ``ADOPT``."""
         s, now = ctx.state, now_ms()
         if any(r.next <= now or not self.there(ctx, r.via) for r in s.retrying) and not s.stopping:
             return RETRY
         if s.stopping and len(s.work) == len(s.retrying):
             return ENDING
-        return None
+        return ADOPT if self.adopt_wanted(ctx) else None
 
-    def clock_ms(self) -> int:
-        return now_ms()
-
-    def dues(self, ctx: TransitionContext[ModelState]) -> list[int]:
-        """With the shared ones, each ``Retry.next`` (README §8a): ``SERVE`` rests until the earliest, or a tick. After
-        ``Stop`` the waiting calls are ``ENDING``'s, which waits for none."""
+    def rest_retrying(self, ctx: TransitionContext[ModelState]) -> None:
+        """TODO(model.md change 2): ``RETRY`` is to keep a Wait for the earliest ``Retry.next`` (Pattern B). Until then,
+        with a ``Retry`` waiting, the rest carries ``RetryLater(min(time until it, TICK_MS))`` as before (README §8a of
+        d0172a4); with none, it rests with no hint."""
         s = ctx.state
-        return super().dues(ctx) + ([r.next for r in s.retrying] if not s.stopping else [])
+        if s.retrying and not s.stopping:
+            left = min(r.next for r in s.retrying) - now_ms()
+            ctx.commit()
+            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a Retry is pending")
+
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[ModelState]):
+        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[ModelState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)
 
     @state(RETRY)
     def retrying_(self, ctx: TransitionContext[ModelState]) -> None:
@@ -248,6 +307,7 @@ class Model(ToolService[ModelState]):
         Waits for: ``Retry.next``. Sends: the reply of each job answered or given up. Next: ``SERVE``."""
         s = ctx.state
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         now = now_ms()
         due = sorted((r for r in s.retrying if r.next <= now or not self.there(ctx, r.via)), key=lambda r: r.since)
         for retry in due:
@@ -274,6 +334,7 @@ class Model(ToolService[ModelState]):
         if s.answers or any(self.retry_of(s, j) is None for j in s.work) or self.lost_intents(s):
             return ctx.enter(SERVE)                                 # (a)
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         if s.retrying:                                              # (b) its last attempt changed nothing, or ``uncertain``
             for retry in list(s.retrying):
                 job = next(j for j in s.work if (j.via, j.key) == (retry.via, retry.key))

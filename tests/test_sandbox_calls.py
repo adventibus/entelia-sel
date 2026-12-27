@@ -16,7 +16,7 @@ from entelia_sandbox import Policy, Sandbox, SandboxState
 from entelia_sandbox.attachment import NotAttachable
 from entelia_sandbox.backend import Gone, UnknownRun, Unsupported
 from entelia_sandbox.runtimes import BwrapRuntime
-from entelia_std import runtime, timed
+from entelia_std import runtime
 from entelia_std import protocol as P
 from entelia_std.tool import Unknown
 from fixtures.issuer import Grant, Issuer, IssuerState
@@ -593,8 +593,8 @@ def test_a_failed_disposal_is_tried_again_at_its_time_alone_and_new_input_waits_
     host.fails["dispose"] = OSError("the backend is away")
     b.give_back("a")
     assert host.disposed == [] and b.state.runtime.status == "disposing"
-    assert b.state.retry_at - b.s.rested_at["it"] > timed.TICK_MS >= b.s.executors["it"].not_before - b.s.rested_at["it"]
-    assert "ok" in taken_within_a_tick(b, e, (2, {"op": "describe"}), timed.TICK_MS)
+    assert b.state.retry_at - b.s.rested_at["it"] > entelia_sandbox.TICK_MS >= b.s.executors["it"].not_before - b.s.rested_at["it"]
+    assert "ok" in taken_within_a_tick(b, e, (2, {"op": "describe"}), entelia_sandbox.TICK_MS)
     del host.fails["dispose"]
     b.s.time = b.state.retry_at - 1_000_000                 # nothing arrives: woken by its own time
     b.s.run()

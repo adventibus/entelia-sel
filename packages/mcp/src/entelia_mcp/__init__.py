@@ -13,8 +13,8 @@ tool. The management end (``manage``) carries ``describe`` and the ``Stop`` noti
 calls are ``refused(ending)``, settlement is still served; then ``ENDING`` gives every end back, and ``ENDED``
 terminates in the next activation.
 
-Handlers only digest into state (``asked``, ``on_stop``). Control states (``step``; mcp.md §II.5, §II.5a): the
-shared ``SERVE``, ``RECOVER``, ``ADOPT``, and its own ``ENDING`` and ``ENDED``.
+Handlers only digest into state (``asked``, ``on_stop``). Control states (``step``; mcp.md §II.5, §II.5a), its own on
+the library (``entelia_std.tool``): ``SERVE``, ``RECOVER``, ``ADOPT``, ``ENDING`` and ``ENDED``.
 Everything that changes what is sent or answered (the class, ``timeout_s``, ``limits``, ``fixed_tools``) is
 committed at creation, never read from a Worker's configuration."""
 
@@ -29,12 +29,12 @@ from urllib.parse import urlsplit
 from entelia.errors import Transient
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, State, TransitionContext, handle, state
-from entelia_std import bounds, credentials, decimals, effects, oauth
+from entelia_std import bounds, credentials, decimals, effects, oauth, timing
 from entelia_std import protocol as P
 from entelia_std import runtime
 from entelia_std.jcs import jcs, sha256
 from entelia_std.keyed import Job
-from entelia_std.tool import CLASSES, SERVE, UNRESOLVED, ToolService, ToolState, Unknown
+from entelia_std.tool import ADOPT, ADOPTION, CLASSES, RECOVER, SERVE, UNRESOLVED, ToolService, ToolState, Unknown
 
 from .backend import McpClient, NotSent, Uncertain, Unresolvable
 
@@ -224,8 +224,9 @@ class Limits(State):
 
 
 class McpState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "stopping")
-    format: int = 6
+    omit_defaults = (*ToolState.omit_defaults, "step", "stopping")
+    format: int = 7
+    step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, ENDING, ENDED
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"  # what Auth must grant for a ``cred``
     # The server's effect class (SEL4), fixed at initialization: nonrepeatable unless the definition
@@ -255,6 +256,7 @@ class Mcp(ToolService[McpState]):
     ``_meta.idempotencyKey`` for every class but ``read``, which has none."""
 
     type = "std.mcp"
+    control_field = "step"
     effect = "nonrepeatable"  # of the type: the most a server may need. An executor's is its server's, in its state
     LOCAL = frozenset({"narrow", "derive"})
     OPS = frozenset({"list", "invoke"}) | LOCAL
@@ -402,9 +404,65 @@ class Mcp(ToolService[McpState]):
 
     # ---- what it does -----------------------------------------------------------------------------------------
 
-    def after_serving(self, ctx: TransitionContext[McpState]) -> str | None:
-        """``SERVE`` (d): with ``stopping`` and nothing left to serve, ``ENDING``."""
-        return ENDING if ctx.state.stopping else None
+    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
+
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[McpState]):
+        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+
+    def select(self, ctx: TransitionContext[McpState]) -> str | None:
+        """``SERVE`` (d), a pure lookup: with ``stopping`` and nothing left to serve, ``ENDING``; the adoption due → ``ADOPT``."""
+        if ctx.state.stopping:
+            return ENDING
+        return ADOPT if self.adopt_wanted(ctx) else None
+
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[McpState]):
+        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[McpState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)
 
     @state(ENDING)
     def ending(self, ctx: TransitionContext[McpState]):
@@ -415,6 +473,7 @@ class Mcp(ToolService[McpState]):
         if s.answers or s.work or self.lost_intents(s):                     # (a)
             return ctx.enter(SERVE)
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         for e in list(ctx.view.endpoints):                                  # (b) bound, plain, resolver and ``manage``
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)

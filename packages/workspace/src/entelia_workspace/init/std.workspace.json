@@ -104,7 +104,7 @@
   "conditional": false,
   "driver": "filesystem",
   "effect_class": "nonrepeatable",
-  "format": 6,
+  "format": 7,
   "limits": {
    "glob_limit": 1000,
    "list_page": 1000,

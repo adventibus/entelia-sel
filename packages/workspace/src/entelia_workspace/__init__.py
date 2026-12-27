@@ -10,7 +10,8 @@ else) carries nothing: every call through it is ``refused(no_scope)``.
 **Effect class** (Part I §6.1): fixed at creation in ``effect_class``. ``idempotent`` only where the creator states
 that no two writers share a path; ``nonrepeatable`` otherwise, and always where conditional changes are offered.
 
-**Control states** (``step``; Part II §5), one responsibility each: the shared ``SERVE``, ``RECOVER``, ``ADOPT``;
+**Control states** (``step``; Part II §5), one responsibility each, its own on the library (``entelia_std.tool``):
+``SERVE``, ``RECOVER``, ``ADOPT``;
 ``SWEEP`` (abandoned uploads removed, hourly while one may be staged); ``CLOSING`` (the accepted ``close`` answered, handing the unsettled
 entries over); ``HANDING`` (when that answer said ``more``: the rest kept until handed over or settled); ``ENDED``
 (every end given back, then the executor ends). ``stage`` (``open → closing → handing``) says how far ending has gone,
@@ -24,13 +25,13 @@ import time
 from typing import Any
 
 from entelia import Endpoint
-from entelia.standard import HandlerContext, State, TransitionContext, state
-from entelia_std import bounds, effects, runtime
+from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, state
+from entelia_std import bounds, effects, runtime, timing
 from entelia_std import protocol as P
 from entelia_std import scope as S
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_std.tool import ADOPT, EFFECT_OPS, PAGE, RESOLVERS, RIGHTS, SERVE, Resolver, ToolService, ToolState, now_ms
+from entelia_std.tool import ADOPT, ADOPTION, EFFECT_OPS, PAGE, RECOVER, RESOLVERS, RIGHTS, SERVE, Resolver, ToolService, ToolState
 
 from . import attachment, files, parts, targets
 from .backend import Conflict, Done, Exists, NotSent, OutOfScope, Rejected, StorageBackend
@@ -42,6 +43,7 @@ log = logging.getLogger("entelia_workspace")
 
 EXCLUDED = ("**/.entelia",)         # what no attachment gives, whatever the creator adds
 SWEEP_S = 3600                      # between two sweeps of abandoned uploads (Part II §5.1 (f))
+TICK_MS = 5_000                     # TODO(workspace.md change 2): the longest rest while a sweep is pending, until SWEEP keeps a Wait
 HANDED = 64                         # unsettled calls in one ``close`` answer, and in one hand-over ``resolver``
 SETTLEMENT = frozenset(EFFECT_OPS)  # check_effect, record_resolution, resolver, reconcile, unsettled
 READS = frozenset({"stat", "read", "list", "glob", "search", "write_status", "uploads"})
@@ -76,7 +78,9 @@ class Limits(State):
 
 
 class WorkspaceState(ToolState):
-    format: int = 6
+    omit_defaults = (*ToolState.omit_defaults, "step")
+    format: int = 7
+    step: str = SERVE                   # the control state: SERVE, RECOVER, ADOPT, SWEEP, CLOSING, HANDING, ENDED
     resource: str = ""                  # the storage's identity, the same for every Worker serving it (targets)
     driver: str = "filesystem"          # which backend: "filesystem", "s3", or a Worker's own (targets)
     effect_class: EffectClass = EffectClass.NONREPEATABLE   # fixed at creation
@@ -209,6 +213,7 @@ class Workspace(ToolService[WorkspaceState]):
     nothing is done for it). New scoped ends are made only by the service itself (``narrow``, ``derive``)."""
 
     type = "std.workspace"
+    control_field = "step"
     effect = "idempotent"   # the type's least class; each executor's own is ``effect_class`` (``class_of``)
     READS = READS
     LOCAL = frozenset({"narrow", "derive", "attach", "holders", "close"})
@@ -288,7 +293,7 @@ class Workspace(ToolService[WorkspaceState]):
             return self.answer_later(ctx, job, P.refused("ending"))                                # H11a
         r = s.resolvers.get(via)
         if r is not None:                                                                          # H4
-            if why_ := self.beyond(r, job.req):
+            if why_ := self.beyond(s, r, job.req):
                 return self.answer_later(ctx, job, P.refused(why_))
             return s.work.append(job)
         if via == s.manage and s.manage is not None:
@@ -364,19 +369,82 @@ class Workspace(ToolService[WorkspaceState]):
         facts = targets.facts(s.driver)
         return s.stage == "open" and s.staged and facts is not None and hasattr(facts, "place")
 
-    def dues(self, ctx: TransitionContext[WorkspaceState]) -> list[int]:
-        """With the shared ones, the next sweep while one is pending (README §8a)."""
-        s = ctx.state
-        return super().dues(ctx) + ([(s.swept_at + SWEEP_S) * 1000] if self.sweeps(s) else [])
+    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
 
-    def after_serving(self, ctx: TransitionContext[WorkspaceState]) -> str | None:
-        """``SERVE`` (d): ``CLOSING`` or ``HANDING`` by ``stage``; ``SWEEP`` when one is due."""
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[WorkspaceState]):
+        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+        self.rest_sweeping(ctx)               # TODO(workspace.md change 2)
+
+    def select(self, ctx: TransitionContext[WorkspaceState]) -> str | None:
+        """``SERVE`` (d), a pure lookup: ``CLOSING`` or ``HANDING`` by ``stage``; ``SWEEP`` when one is due; the adoption
+        due → ``ADOPT``."""
         s = ctx.state
         if s.stage == "closing":
             return CLOSING
         if s.stage == "handing":
             return HANDING
-        return SWEEP if self.sweeps(s) and int(time.time()) >= s.swept_at + SWEEP_S else None
+        if self.sweeps(s) and int(time.time()) >= s.swept_at + SWEEP_S:
+            return SWEEP
+        return ADOPT if self.adopt_wanted(ctx) else None
+
+    def rest_sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
+        """TODO(workspace.md change 2): ``SWEEP`` is to keep a Wait for the next sweep (Pattern B). Until then, with a
+        sweep pending, the rest carries ``RetryLater(min(time until it, TICK_MS))`` as before (README §8a of d0172a4);
+        with none, it rests with no hint."""
+        s = ctx.state
+        if self.sweeps(s):
+            left = (s.swept_at + SWEEP_S) * 1000 - int(time.time() * 1000)
+            ctx.commit()
+            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a sweep is pending")
+
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[WorkspaceState]):
+        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[WorkspaceState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)
 
     @state(SWEEP)
     def sweeping(self, ctx: TransitionContext[WorkspaceState]) -> None:
@@ -408,6 +476,7 @@ class Workspace(ToolService[WorkspaceState]):
         if self.left_to_serve(s):                                                # (0)
             return ctx.enter(SERVE)
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         if self.answer_closer(ctx):                                     # C6
             s.stage = "handing"
             return ctx.enter(HANDING)
@@ -416,16 +485,16 @@ class Workspace(ToolService[WorkspaceState]):
     @state(HANDING)
     def handing(self, ctx: TransitionContext[WorkspaceState]) -> None:
         """§5.2a: keep the rest of the unsettled entries until each is settled or handed over; then end. Waits for:
-        settlement calls, H2a, the operator. Sends: nothing of its own. Next: ``SERVE``, ``ADOPT``, ``ENDED``, or rests."""
+        settlement calls, H2a, the operator, a Wait's ``woke``. Sends: nothing of its own. Next: ``SERVE``, ``ADOPT``,
+        ``ENDED``, or rests with no hint (the orphan lookup is ``ADOPT``'s, woken by the Wait it keeps)."""
         s = ctx.state
         if self.left_to_serve(s):                                                # (0)
             return ctx.enter(SERVE)
         self.upkeep(ctx)
         if not self.rest(s):                                            # (a) C9
             return ctx.enter(ENDED)
-        if self.orphans(ctx) and s.adopt_next <= now_ms():             # (b) at ``adopt_next``
+        if self.adopt_wanted(ctx):                                      # (b) ADOPT's entry condition
             return ctx.enter(ADOPT)
-        self.rest_timed(ctx)                                            # (c) rest; woken for ``adopt_next`` or a tick
 
     @state(ENDED)
     def ended(self, ctx: TransitionContext[WorkspaceState]) -> None:

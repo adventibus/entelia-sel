@@ -8,8 +8,8 @@ commands started through it: another end's run is ``unknown_run``, as one that n
 
 Handlers only digest into state; the state functions act (README §8a), one responsibility each (``step``; Part II
 §5): ``CHECK`` checks once that the driver's published abilities can enforce the committed policy (``setup``);
-``SERVE`` serves each accepted call once (the shared Tool's intent and ledger path; ``invoke`` keeps the runtime's
-status, generation and backend ID in the result commit); ``RECOVER`` and ``ADOPT`` are the shared Tool's; ``ATTACH``
+``SERVE`` serves each accepted call once (the library's intent and ledger path; ``invoke`` keeps the runtime's
+status, generation and backend ID in the result commit); ``RECOVER`` and ``ADOPT`` (its own, on the library); ``ATTACH``
 asks the Workspace for the attachments calls wait for; ``CANCEL`` cancels the runs of returned execution ends;
 ``DISPOSE`` disposes of the runtime once no management end is left; ``ENDING`` gives every end back once nobody can
 reach it; ``ENDED`` terminates. The bookkeeping ``upkeep`` (K) also gives back the Workspace end of a refused
@@ -26,12 +26,12 @@ from typing import Any
 
 from entelia import Endpoint
 from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, state
-from entelia_std import process, runtime
+from entelia_std import process, runtime, timing
 from entelia_std import protocol as P
 from entelia_std import scope as S
 from entelia_std.keyed import Job, Pending, mentioned
 from entelia_std.record import Kept, St
-from entelia_std.tool import EFFECT_OPS, SERVE, Rejected, ToolService, ToolState, Unknown
+from entelia_std.tool import ADOPT, ADOPTION, EFFECT_OPS, RECOVER, SERVE, Rejected, ToolService, ToolState, Unknown
 
 from .attachment import KINDS, NotAttachable
 from .backend import POLICY, Gone, SandboxBackend, UnknownRun, Unsupported, effective, unenforceable
@@ -121,9 +121,9 @@ class Return(State):
 
 
 class SandboxState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "attaching", "ends", "returns", "commands", "binding", "retry_at",
+    omit_defaults = (*ToolState.omit_defaults, "step", "attaching", "ends", "returns", "commands", "binding", "retry_at",
                      "effect_deadline_ms")
-    format: int = 6
+    format: int = 7
     step: str = CHECK               # the control state: first the policy check
     mode: str = "rw"                # standalone | r | rw, fixed at creation
     connection: str | None = "copy"  # copy | direct; null iff standalone
@@ -156,6 +156,7 @@ ENDED = ("exited", "cancelled", "lost")
 ENDS_MAX = 64                       # execution ends at once
 KEPT_ENDED = 256                    # ended background runs kept
 RETRY_MS = 60_000                   # between two attempts of a backend ``cancel`` or ``dispose`` that failed
+TICK_MS = 5_000                     # TODO(sandbox.md change 11): the longest rest with a retry or a run pending, until WAKE keeps Waits
 FIELDS = {"run": {"argv", "cwd", "timeout_s", "env"}, "start": {"argv", "cwd", "timeout_s", "env"}, "poll": {"run"},
           "cancel": {"run"}, "bind": {"ws"}}
 
@@ -201,6 +202,7 @@ class Sandbox(ToolService[SandboxState]):
     """Command execution in one runtime (SEL12), non-repeatable (H_NR); sandbox.md."""
 
     type = "std.sandbox"
+    control_field = "step"
     effect = "nonrepeatable"
     LOCAL = frozenset({"bind", "status", "narrow"})
     OPS = COMMANDS | RUNS | LOCAL | {"suspend", "dispose"}
@@ -454,25 +456,83 @@ class Sandbox(ToolService[SandboxState]):
         self.check_setup(ctx.state)
         ctx.enter(SERVE)                            # C0
 
-    def after_serving(self, ctx: TransitionContext[SandboxState]) -> str | None:
-        """``SERVE`` (d), in order: ``ATTACH``, ``CANCEL``, ``DISPOSE``, ``ENDING``. Reads the state and the view only."""
+    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
+
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[SandboxState]):
+        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+        self.rest_backoff(ctx)                # TODO(sandbox.md change 11)
+
+    def select(self, ctx: TransitionContext[SandboxState]) -> str | None:
+        """``SERVE`` (d), a pure lookup, in order: ``ATTACH``, ``CANCEL``, ``DISPOSE``, ``ENDING``, ``ADOPT``."""
         if self.attach_due(ctx):
             return ATTACH
-        backoff = ctx.state.retry_at > now_ms()     # a failed backend operation waits for its time (``dues``)
+        backoff = ctx.state.retry_at > now_ms()     # a failed backend operation waits for its time
         if self.cancel_due(ctx) and not backoff:
             return CANCEL
         if self.dispose_due(ctx) and not backoff:
             return DISPOSE
-        return ENDING if self.unreachable(ctx) else None
+        if self.unreachable(ctx):
+            return ENDING
+        return ADOPT if self.adopt_wanted(ctx) else None
 
-    def clock_ms(self) -> int:
-        return now_ms()
-
-    def dues(self, ctx: TransitionContext[SandboxState]) -> list[int]:
-        """With the shared ones, the next attempt of a failed backend ``cancel`` or ``dispose`` (README §8a)."""
+    def rest_backoff(self, ctx: TransitionContext[SandboxState]) -> None:
+        """TODO(sandbox.md change 11): the dues are to be woken by the Sandbox's own Waits (``WAKE``). Until then, with a
+        failed backend ``cancel`` or ``dispose`` waiting for its next attempt, the rest carries ``RetryLater(min(time
+        until it, TICK_MS))`` as before (README §8a of d0172a4); with none, it rests with no hint."""
         s = ctx.state
-        again = s.retry_at > 0 and (bool(self.cancel_due(ctx)) or self.dispose_due(ctx))
-        return super().dues(ctx) + ([s.retry_at] if again else [])
+        if s.retry_at > 0 and (bool(self.cancel_due(ctx)) or self.dispose_due(ctx)):
+            left = s.retry_at - now_ms()
+            ctx.commit()
+            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a backend retry is pending")
+
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[SandboxState]):
+        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[SandboxState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)
 
     @state(ATTACH)
     def attaching_(self, ctx: TransitionContext[SandboxState]) -> None:
@@ -481,6 +541,7 @@ class Sandbox(ToolService[SandboxState]):
         ``call attach``. Next: ``SERVE``."""
         s = ctx.state
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         for a in [a for a in s.attaching if self.came_back(ctx, a)]:
             a.refused = True                        # the call stays outstanding: it is never dropped unanswered
             if a.job.req["op"] == "bind":
@@ -524,7 +585,7 @@ class Sandbox(ToolService[SandboxState]):
         if r.status != "disposing":
             if wait := self.still_running(s):
                 ctx.commit()
-                raise RetryLater(min(wait, s.tick_ms), "a background run still runs")
+                raise RetryLater(min(wait, TICK_MS), "a background run still runs")      # TODO(sandbox.md change 9)
             r.status = "disposing"
             ctx.commit()                            # C6a
         rt = resolve(s.driver)
@@ -875,7 +936,7 @@ class Sandbox(ToolService[SandboxState]):
         except Exception as e:  # noqa: BLE001 — done again from ``retry_at`` on, from the committed state
             ctx.state.retry_at = now_ms() + RETRY_MS
             ctx.commit()
-            raise RetryLater(min(RETRY_MS, ctx.state.tick_ms), f"sandbox runtime: {type(e).__name__}: {e}"[:300]) from None
+            raise RetryLater(min(RETRY_MS, TICK_MS), f"sandbox runtime: {type(e).__name__}: {e}"[:300]) from None  # TODO(sandbox.md change 11)
 
     # ---- clean-up (§7) --------------------------------------------------------------------------------------------
 

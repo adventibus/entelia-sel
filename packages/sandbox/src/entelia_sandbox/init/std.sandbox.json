@@ -216,7 +216,7 @@
   "connection": "copy",
   "driver": "bwrap",
   "effective": {},
-  "format": 6,
+  "format": 7,
   "handover": null,
   "mode": "rw",
   "policy": {},

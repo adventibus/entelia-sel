@@ -1,10 +1,10 @@
 """Auth (SEL9; docs/spec/executors/auth.md): ends bound to a principal, and credential references for one resource and
 one scope under the trust domain's policy; never the secret (H_cred).
 
-Control states (``step``; auth.md §II.5), one responsibility each. ``SERVE`` is the shared Tool's, with Auth's local
-steps (``session``, ``derive``, ``grantAdmin``, ``describe``) and outside steps (``acquireCredential``,
-``resolveAuthorization``, ``refreshCredential``, ``revoke``) against the credential store (``store.py``); ``RECOVER``
-and ``ADOPT`` are the shared Tool's. After ``Stop`` through an admin end (``stopping``): ``END_CHECK`` lists the
+Control states (``step``; auth.md §II.5), one responsibility each, its own on the library (``entelia_std.tool``).
+``SERVE`` serves Auth's local steps (``session``, ``derive``, ``grantAdmin``, ``describe``) and outside steps
+(``acquireCredential``, ``resolveAuthorization``, ``refreshCredential``, ``revoke``) against the credential store
+(``store.py``); ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` adopts the operator's resolutions. After ``Stop`` through an admin end (``stopping``): ``END_CHECK`` lists the
 unsettled calls, ``END_LOOKUP`` settles them by the store's evidence with bounded retries, ``END_OPERATOR`` keeps those
 the store could not tell until each is settled, ``ENDING`` gives every end back, ``ENDED`` terminates. Handlers decide
 refusals and record; the state functions act."""
@@ -14,12 +14,12 @@ from __future__ import annotations
 import logging
 
 from entelia import Endpoint
-from entelia.standard import HandlerContext, State, TransitionContext, handle, state
-from entelia_std import authz, credentials, effects, oauth, resolution, runtime
+from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, handle, state
+from entelia_std import authz, credentials, effects, oauth, resolution, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
 from entelia_std.record import St
-from entelia_std.tool import PAGE, SERVE, ToolService, ToolState, is_page
+from entelia_std.tool import ADOPT, ADOPTION, PAGE, RECOVER, SERVE, ToolService, ToolState, is_page
 
 from .store import AuthStore, Fenced, OutsideUnsupported, ScopeMismatch, ScopeUnsupported, Unknown
 
@@ -38,6 +38,7 @@ BOUND_OPS = frozenset({"derive", "acquireCredential", "resolveAuthorization", "r
 
 END_CHECK, END_LOOKUP, END_OPERATOR, ENDING, ENDED = "END_CHECK", "END_LOOKUP", "END_OPERATOR", "ENDING", "ENDED"
 ENDING_STATES = (END_CHECK, END_LOOKUP, END_OPERATOR, ENDING, ENDED)     # only with ``stopping``
+TICK_MS = 5_000             # TODO(auth.md change 3): the longest rest before the next end round, until SETTLE keeps a Wait
 
 
 class Grant(State):
@@ -70,8 +71,9 @@ class EndCheck(State):                      # the unsettled calls at the end (B1
 
 
 class AuthState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "stopping")
-    format: int = 6
+    omit_defaults = (*ToolState.omit_defaults, "step", "stopping")
+    format: int = 7
+    step: str = SERVE                       # the control state: SERVE, RECOVER, ADOPT, or one of ENDING_STATES
     stopping: bool = False                  # ``Stop`` came through an admin end (A10)
     # The trust domain (M2-E): its issuer, policy and credential store, as the Worker's configuration names them
     # (``trust_domains``); "" is the Worker's own. Fixed at creation, like everything below that changes an answer.
@@ -151,6 +153,7 @@ class Auth(ToolService[AuthState]):
     never the secret (H_cred), under ``Allow``."""
 
     type = "std.auth"
+    control_field = "step"
     effect = "idempotent"                   # the type's; each executor's is ``AuthState.effect``
     OPS = frozenset({"session", "derive", "grantAdmin", "acquireCredential", "resolveAuthorization", "refreshCredential", "revoke"})
     LOCAL = frozenset({"session", "derive", "grantAdmin"})
@@ -431,19 +434,79 @@ class Auth(ToolService[AuthState]):
 
     # ---- what it does (auth.md §II.5) -----------------------------------------------------------------------------
 
-    def after_serving(self, ctx: TransitionContext[AuthState]) -> str | None:
-        """``SERVE`` (d): with ``stopping`` and nothing left to serve, the first ending state that applies."""
+    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
+
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[AuthState]):
+        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+        self.rest_round(ctx)                  # TODO(auth.md change 3)
+
+    def select(self, ctx: TransitionContext[AuthState]) -> str | None:
+        """``SERVE`` (d), a pure lookup: with ``stopping`` and nothing left to serve, the first ending state that applies;
+        else the adoption due → ``ADOPT``."""
         s = ctx.state
         if not s.stopping:
-            return None
+            return ADOPT if self.adopt_wanted(ctx) else None
         check = s.ending_check
         return END_CHECK if check is None else END_LOOKUP if check.todo else END_OPERATOR if check.operator else ENDING
 
-    def dues(self, ctx: TransitionContext[AuthState]) -> list[int]:
-        """With the shared ones, the next round of ``END_LOOKUP`` after one that found the store unavailable (README
-        §8a)."""
+    def rest_round(self, ctx: TransitionContext[AuthState]) -> None:
+        """TODO(auth.md change 3): the end's back-off is to be woken by a Wait (Pattern B). Until then, after a round
+        that found the store unavailable, the rest carries ``RetryLater(min(time until the next round, TICK_MS))`` as
+        before (README §8a of d0172a4); with none due, it rests with no hint."""
         check = ctx.state.ending_check
-        return super().dues(ctx) + ([check.next] if check is not None and check.todo and check.next else [])
+        if check is not None and check.todo and check.next:
+            left = check.next - timing.clock()
+            ctx.commit()
+            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "the next end round is pending")
+
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[AuthState]):
+        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[AuthState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)
 
     @staticmethod
     def left_to_serve(s: AuthState, ctx: TransitionContext[AuthState]) -> bool:
@@ -472,8 +535,8 @@ class Auth(ToolService[AuthState]):
         self.upkeep(ctx)
         check, held, store = s.ending_check, effects.ledger(), self.store(s)
         assert check is not None            # entered only with a list
-        if check.next > self.clock_ms():    # the wait after an unavailable round
-            return self.rest_timed(ctx)
+        if check.next > timing.clock():     # the wait after an unavailable round
+            return self.rest_round(ctx)     # TODO(auth.md change 3)
         asked = reached = 0
         for cid in check.todo[:LOOKUPS_PER_ROUND]:
             with effects.reported():
@@ -507,12 +570,11 @@ class Auth(ToolService[AuthState]):
                 check.operator += check.todo
                 check.todo = []
             elif wait := s.end_wait_s * 1000 * 2 ** (check.tries - 1):
-                check.next = self.clock_ms() + wait
+                check.next = timing.clock() + wait
         if not check.todo:
             return ctx.enter(SERVE)
         ctx.commit()                        # a lookup is still due: at once, or at ``next``
-        if check.next:
-            self.rest_timed(ctx)
+        self.rest_round(ctx)                # TODO(auth.md change 3)
 
     @state(END_OPERATOR)
     def end_operator(self, ctx: TransitionContext[AuthState]):
@@ -545,6 +607,7 @@ class Auth(ToolService[AuthState]):
         if self.left_to_serve(s, ctx):
             return ctx.enter(SERVE)
         self.upkeep(ctx)
+        self.keep_what_came(ctx)
         for e in list(ctx.view.endpoints):
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)

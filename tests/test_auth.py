@@ -12,7 +12,7 @@ import pytest
 from entelia.testing.system import Crash
 from entelia_auth import ADMINS, MADE, Auth, AuthState, Bound, Grant
 from entelia_auth.store import AuthStore, Fenced, Unknown
-from entelia_std import credentials, effects, effects_admin, oauth, runtime, timed, tool
+from entelia_std import credentials, effects, effects_admin, oauth, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from inprocess import Bench, steps, taken_within_a_tick
@@ -432,19 +432,19 @@ def test_an_unavailable_store_is_tried_five_rounds_with_four_waits_and_never_rea
     c1, c2 = unsure_issue(b, alice, 1, monkeypatch), unsure_issue(b, alice, 2, monkeypatch)
     asked, at, waits = [], [], []
     base = 1_000_000
-    monkeypatch.setattr(tool, "now_ms", lambda: base + b.s.time)     # the Worker's clock: the system's time
+    monkeypatch.setattr(timing, "clock", lambda: base + b.s.time)     # the Worker's clock: the system's time
 
     def down(self, call_id):
         asked.append(call_id)
-        at.append(tool.now_ms())
+        at.append(timing.clock())
         raise credentials.StoreUnavailable("down")
     monkeypatch.setattr(AuthStore, "lookup", down)
     stop(b)
-    assert taken_within_a_tick(b, "a", (30, {"op": "describe"}), timed.TICK_MS)     # served within a tick, not at ``next``
+    assert taken_within_a_tick(b, "a", (30, {"op": "describe"}), entelia_auth.TICK_MS)     # served within a tick, not at ``next``
     while b.state.ending_check.todo:        # each wait committed (``next``); it rests a tick at most (README §8a)
         check = b.state.ending_check
         waits.append(check.next - at[-1])
-        assert 0 < b.s.executors["it"].not_before - b.s.time <= timed.TICK_MS
+        assert 0 < b.s.executors["it"].not_before - b.s.time <= entelia_auth.TICK_MS
         b.s.time = check.next - base        # nothing else arrives: woken by its own time
         b.s.run()
     assert waits == [30_000, 60_000, 120_000, 240_000] and asked == [c1, c2] * 5

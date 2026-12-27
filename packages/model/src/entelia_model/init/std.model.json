@@ -251,7 +251,7 @@
   "effect": "read",
   "effect_deadline_ms": null,
   "fallback": false,
-  "format": 5,
+  "format": 6,
   "limits": {},
   "manage": null,
   "model": "echo",

@@ -6,10 +6,11 @@ retry bound, ``wait_s``, ``Stop`` through the management end). The backends are 
 from __future__ import annotations
 
 import pytest
+import entelia_model
 from entelia.testing.system import crash_everywhere
 from entelia_model import Model, ModelState, Retry, targets
 from entelia_model.protocol import result
-from entelia_std import effects, runtime, timed
+from entelia_std import effects, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -131,7 +132,8 @@ def test_m3_describe_says_what_was_fixed_at_creation_the_same_on_every_worker():
     out = one(b, "a", 1, {"op": "describe"})["ok"]
     assert {k: v for k, v in out.items() if k not in ("effects", "ops")} == {
         "model": "m", "context_tokens": 1000, "output_tokens": None, "input_parts": ["text"], "tools": False,
-        "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "fallback": False}
+        "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "fallback": False,
+        "timed": {"adopt_ms": 60_000}}      # tool.md change 3: the adoption setting, every Tool's
     assert out["effects"]["class"] == "read" and out["effects"]["repeat_safe"] == ["infer"] and out["effects"]["reconcile"] is False
     assert out["effects"]["supersedable"] == [] and list(out["ops"]) == ["infer"]
     runtime.configure({**runtime.config(), "model_timeout_s": 1, "claude_effort": "high"})      # another Worker
@@ -283,8 +285,8 @@ def test_a_retry_wakes_by_itself_and_new_input_waits_a_tick_at_most():
     b.send("a", (1, infer("down")))
     b.s.run()                               # attempts within a tick are made by their wakes; then it rests a tick at most
     [r] = b.state.retrying
-    assert r.next > b.s.time and b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
-    assert P.outcome(taken_within_a_tick(b, "b", (2, infer("hi")), timed.TICK_MS)) == "ok"
+    assert r.next > b.s.time and b.s.executors["it"].not_before - b.s.rested_at["it"] <= entelia_model.TICK_MS
+    assert P.outcome(taken_within_a_tick(b, "b", (2, infer("hi")), entelia_model.TICK_MS)) == "ok"
     [r2] = b.state.retrying
     sent = len(SENT)
     b.s.time = r2.next                      # nothing arrives: woken by its own time

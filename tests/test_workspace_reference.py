@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from entelia.testing.system import Crash, crash_everywhere
-from entelia_std import bounds, effects, effects_admin, runtime, timed
+from entelia_std import bounds, effects, effects_admin, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -727,8 +727,8 @@ def test_a_pending_sweep_wakes_by_itself_and_new_input_waits_a_tick_at_most(user
     monkeypatch.setattr(ws.time, "time", lambda: 1_000_000 + b.s.time / 1000)
     staged_upload(b)
     swept = b.state.swept_at
-    assert b.state.staged and swept > 0 and b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
-    assert taken_within_a_tick(b, "a", (1, {"op": "stat", "path": A}), timed.TICK_MS)      # answered (not_found)
+    assert b.state.staged and swept > 0 and b.s.executors["it"].not_before - b.s.rested_at["it"] <= ws.TICK_MS
+    assert taken_within_a_tick(b, "a", (1, {"op": "stat", "path": A}), ws.TICK_MS)      # answered (not_found)
     assert b.state.swept_at == swept
     b.s.time = (swept + ws.SWEEP_S - 1_000_000) * 1000      # nothing arrives: woken by its own time
     b.s.run()
