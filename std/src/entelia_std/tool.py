@@ -571,7 +571,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def invoke_once(self, ctx: TransitionContext[T], k):
         s, now = ctx.state, list(runtime.current_commit())
         call = self.ledger_call(s, k)
-        call.generation = runtime.committed_generation(*k.made)     # none, if a restore took the intent back
+        call.generation = runtime.committed_generation(*runtime.own_commit(k.made))     # a restore since: ActivationOver
         runtime.activation_live()           # asked before the reservation too: without one, the ledger can say it never started
         if not self.reserve(s, call):       # the next activation was here first and has closed it
             call.unsettled(now)

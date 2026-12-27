@@ -32,7 +32,7 @@ from typing import Any, Sequence
 from entelia.budget import Budget
 from entelia.client import ExposureClient
 from entelia.codec import decode_typed
-from entelia.errors import EnteliaError, ProgramError, StopWorker, Transient
+from entelia.errors import EnteliaError, StopWorker, Transient
 from entelia.worker import ActivationOver, Backoff, BudgetSpent, Worker, current
 
 from . import bounds, lock
@@ -60,18 +60,33 @@ def current_commit() -> tuple[int | None, int | None]:
     return (ctx.right, getattr(ctx, "n", None)) if ctx is not None else (None, None)
 
 
+def own_commit(made: Sequence | None) -> tuple[int | None, int | None]:
+    """The commit of this activation's own right to read an invocation's generation from (the Engine answers only for
+    those): ``made``, the intent's commit, when this activation made it; else this activation's last commit, made after
+    the intent (a state that invokes what an earlier activation intended, as the Sandbox's ``EXECUTE`` after its C7a):
+    a restore that removed the intent removed that commit too. ``(None, None)`` when this activation has committed
+    nothing yet: a restore then ends it (``activation_live``), and the effect tools take the generation from the
+    ledger's intents (``effects_admin.reconcile``)."""
+    x, n = current_commit()
+    if x is None or n is None:
+        return None, None
+    if made and made[0] == x:
+        return made[0], made[1]
+    return (x, n - 1) if n > 0 else (None, None)
+
+
 def committed_generation(x: int | None, n: int | None) -> int | None:
-    """The generation the applied commit ``(x, n)`` was made in. A restore that removed it has ended
-    this activation (``ActivationOver``). None if the Engine does not say now."""
+    """The generation the applied commit ``(x, n)`` of this activation's own right was made in (``own_commit``). A
+    restore that removed it has ended this activation (``ActivationOver``). None if the Engine does not say now."""
     ctx = current()
     if ctx is None or x is None or n is None:
         return None
     try:
         o = ctx.outcome(x, n)
-    except (EnteliaError, ProgramError):    # ProgramError: a commit of an earlier activation's right (a state that
-        return None                         # invokes what ``SERVE`` intended), which only that right may ask about
+    except EnteliaError:
+        return None
     if o.status == "rolled_back":
-        raise ActivationOver("a restore removed the commit this invocation was intended by")
+        raise ActivationOver("a restore removed the commit this invocation was intended by, or one made after it")
     return o.generation
 
 
