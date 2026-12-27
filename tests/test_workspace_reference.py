@@ -595,6 +595,17 @@ def test_close_hands_the_unsettled_entries_over_and_ends(users, monkeypatch):
     assert users.read("users", A, f"{A}/ok") == "fine"                      # files are untouched
 
 
+def test_ended_skips_an_end_closed_with_its_other_end_just_before(users):
+    """``ENDED`` (b): a channel whose other end came back is closed at its ``+`` end, which closes both; the ``-`` end met
+    after it in the same pass is no longer owned and is skipped, never transferred (``endpoint_not_owned``)."""
+    b = Bench(Workspace, lambda own: WorkspaceState(resource="users", scopes=[Scope(own.a, A, "rw")], manage=own.m,
+                                                    step="ENDED", stage="closing"), callers="abm")
+    for who in "abm":                                 # every caller gives its end back before the Workspace runs
+        b.me.give(b.out[who], via=b.out[who])
+    b.s.run()
+    assert "it" not in b.s.executors and not any(b.out[w] in b.me.endpoints for w in "abm")
+
+
 class _Any:
     def __eq__(self, other):
         return True

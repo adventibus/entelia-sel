@@ -586,6 +586,8 @@ class Workspace(ToolService[WorkspaceState]):
         ctx.state.waits = []                # every tracked Wait's end is given back below, which cancels it
         self.send_answers(ctx)                                          # (a)
         for e in list(ctx.view.endpoints):                              # (b)
+            if not ctx.owns(e):             # closed with its other end just before
+                continue
             if ctx.view.unread(e) or ctx.owns(e.dual) and ctx.view.unread(e.dual):
                 continue                    # a call waits on it: given back once it is read and answered
             if ctx.owns(e.dual):
