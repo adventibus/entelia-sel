@@ -83,9 +83,37 @@
    "minimum": 1,
    "type": "integer"
   },
-  "end_wait_s": {
-   "minimum": 0,
-   "type": "integer"
+  "end_retry_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "operator": {
+   "anyOf": [
+    {
+     "type": "endpoint"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "operator_recheck_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
   }
  },
  "public": {},
@@ -96,9 +124,10 @@
   "domain": "",
   "effect": "idempotent",
   "end_lookups": 5,
-  "end_wait_s": 30,
+  "end_retry_ms": 30000,
   "ending_check": null,
-  "format": 7,
+  "format": 8,
+  "operator_recheck_ms": 60000,
   "pending": []
  },
  "type": "std.auth"

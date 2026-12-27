@@ -9,17 +9,20 @@ import time
 
 import entelia_auth
 import pytest
+from entelia.standard import RetryLater
 from entelia.testing.system import Crash
 from entelia_auth import ADMINS, MADE, Auth, AuthState, Bound, Grant
 from entelia_auth.store import AuthStore, Fenced, Unknown
-from entelia_std import credentials, effects, effects_admin, oauth, runtime, timing
+from entelia_std import credentials, effects, effects_admin, oauth, runtime, timing, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
-from inprocess import Bench, steps, taken_within_a_tick
+from entelia_std.record import St
+from inprocess import Bench, steps
 
 SECRETS = {"mcp": "s3cret-mcp", "github": "s3cret-gh"}
 POLICY = {"alice": ["credential:mcp", "credential:github:repo:read", "credential:notion"], "bob": ["credential:mcp"]}
 FLOW = "https://as.example/authorize?state="
+BASE = 1_000_000            # the Workers' clock (``timing.clock``) at the system's time 0
 HELD: list[dict] = []       # runtime.backend keeps a store per configuration by its id: none may be reused for another
 
 
@@ -59,8 +62,34 @@ def consent(monkeypatch):
     return tokens, begun
 
 
-def auth(**kw) -> Bench:
-    return Bench(Auth, lambda own: AuthState(admins=[own.a], **kw))
+@pytest.fixture
+def clock(monkeypatch):
+    """The Workers' clock: the system's time, from ``BASE``."""
+    at = {"b": None}
+    monkeypatch.setattr(timing, "clock", lambda: BASE + (at["b"].s.time if at["b"] is not None else 0))
+    return at
+
+
+@pytest.fixture(autouse=True)
+def no_hints(monkeypatch):
+    """No activation of Auth ends with a retry hint (auth.md §II.7: no state rests with one)."""
+    real, hints = Auth._run, []
+
+    def run(self, act):
+        try:
+            return real(self, act)
+        except RetryLater as r:
+            hints.append(r.after_ms)
+            raise
+    monkeypatch.setattr(Auth, "_run", run)
+    yield
+    assert hints == [], "Auth rested with a hint"
+
+
+def auth(operator: bool = False, **kw) -> Bench:
+    """An Auth with the admin end ``a`` and, with ``operator``, the operator end ``o`` (``init.operator``)."""
+    return Bench(Auth, lambda own: AuthState(admins=[own.a], **({"operator": own.o} if operator else {}), **kw),
+                 callers="abo" if operator else "ab")
 
 
 def one(b: Bench, who, key, req) -> dict:
@@ -275,14 +304,24 @@ def test_a6_describe_reveals_only_what_the_end_carries(cfg):
     assert d["credential_ttl_s"] == 3600 and d["revokes_outside"] is False
     assert d["effects"]["class"] == "idempotent" and d["effects"]["reconcile"] is True and d["effects"]["fences"] == []
     assert d["effects"]["repeat_safe"] == ["acquireCredential", "resolveAuthorization", "revoke"] and d["effects"]["supersedable"] == []
+    # auth.md §4.1, change 5: the operations never ``uncertain``; every other one of Auth's own may be
+    assert d["effects"]["effect_free"] == ["derive", "grantAdmin", "resolve", "session"]
+    assert d["timed"] == {"adopt_ms": tool.ADOPT_MS, "end_retry_ms": 30_000, "operator_recheck_ms": 60_000}
+    assert d["operator"] is False
     assert "session" not in d["ops"] and {"acquireCredential", "refreshCredential", "derive"} <= set(d["ops"])
     top = one(b, alice, 2, {"op": "describe"})["ok"]
     assert {s["resource"] for s in top["scopes"]} == {"github", "notion"}
     admin = one(b, "a", 2, {"op": "describe"})["ok"]
     assert (admin["admin"], admin["bound"], admin["scopes"]) == (True, False, []) and "revoke" not in admin["effects"]["repeat_safe"]
+    assert admin["effects"]["repeat_safe"] == ["acquireCredential", "resolveAuthorization"]    # a revoke by principal: no
+    assert admin["effects"]["effect_free"] == d["effects"]["effect_free"]
     assert set(admin["ops"]) == {"session", "revoke", "grantAdmin"}
     plain = one(b, "b", 1, {"op": "describe"})["ok"]
     assert (plain["bound"], plain["admin"], plain["scopes"], plain["ops"]) == (False, False, [], {})
+    o = auth(operator=True, end_retry_ms=None, operator_recheck_ms=5_000)
+    op = one(o, "o", 1, {"op": "describe"})["ok"]
+    assert (op["operator"], op["admin"], op["bound"], set(op["ops"])) == (True, False, False, {"resolve"})
+    assert op["timed"] == {"adopt_ms": tool.ADOPT_MS, "end_retry_ms": None, "operator_recheck_ms": 5_000}
 
 
 def test_a12_a13_a14_release_replies_and_notices_are_read(cfg):
@@ -313,12 +352,18 @@ def test_an_uncertain_acquire_is_settled_by_the_stores_evidence(cfg, monkeypatch
     assert "cred" in one(b, alice, 3, acquire())["ok"]                         # a new key acquires again
 
 
-def test_reconcile_of_a_call_that_wrote_nothing_fences_it(cfg, monkeypatch):
+def test_reconcile_is_served_in_settle_and_fences_by_the_store(cfg, monkeypatch):
+    """change 2: a caller's ``reconcile`` is served in ``SETTLE`` (Auth's hook writes its store), never in ``SERVE``."""
     b = auth()
     alice = session(b)
     monkeypatch.setattr(AuthStore, "issue", lambda self, *a, **k: (_ for _ in ()).throw(Unknown("sent nothing, said nothing")))
     cid = P.uncertain_call(one(b, alice, 1, acquire()))
+    real, seen = AuthStore.lookup, []
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: seen.append(b.s.state("it").step) or real(self, c))
+    start = len(steps(b.s))
     assert one(b, alice, 2, {"op": "reconcile", "call_id": cid}) == P.ok({"disposition": "not_happened"})
+    assert seen == ["SETTLE"]               # the control state of the activation that asked the store
+    assert steps(b.s)[start:] == ["SETTLE", "SERVE"]
     monkeypatch.undo()
     with pytest.raises(Fenced):                                                # a late issue under it never lands
         AuthStore(cfg).issue(cid, "mcp", "alice", "use", 60)
@@ -405,7 +450,7 @@ def test_stopping_answers_what_was_read_gives_every_end_back_and_terminates(cfg)
 def test_the_end_check_settles_by_the_store_and_hands_the_rest_to_the_operator(cfg, consent, monkeypatch):
     tokens, _ = consent
     tokens["alice"] = "tok-a"
-    b = auth()
+    b = auth(operator=True)
     alice = session(b)
     c1 = unsure_issue(b, alice, 1, monkeypatch)
     cred = one(b, alice, 2, acquire("notion"))["ok"]["cred"]
@@ -418,43 +463,223 @@ def test_the_end_check_settles_by_the_store_and_hands_the_rest_to_the_operator(c
     r1 = ledger().row(c1)["resolution"]
     assert (r1["disposition"], r1["basis"]) == ("happened", "reconciled") and ledger().row(c2)["resolution"] is None
     assert b.state.ending_check.operator == [c2] and b.state.ending_check.todo == []
-    listed = one(b, "a", 10, {"op": "unsettled"})["ok"]["calls"]
+    assert one(b, "a", 10, {"op": "unsettled"})["ok"]["calls"] == []    # change 8: an admin end lists only its own calls
+    listed = one(b, "o", 10, {"op": "unsettled"})["ok"]["calls"]       # the operator end: every call of Auth
     assert [c["call_id"] for c in listed] == [c2]
     assert not gone(b)                                                         # never ends with one left
     said = {"resolution_id": "op-1", "disposition": "happened", "by": "operator", "note": "checked at the server"}
-    assert one(b, "a", 11, {"op": "record_resolution", "call_id": c2, "resolution": said}) == P.ok({"recorded": "op-1"})
+    assert one(b, "a", 11, {"op": "record_resolution", "call_id": c2, "resolution": said}) == P.refused("unknown_call")
+    assert one(b, "o", 11, {"op": "record_resolution", "call_id": c2, "resolution": said}) == P.ok({"recorded": "op-1"})
     assert gone(b) and ledger().row(c2)["resolution"]["resolution_id"] == "op-1"
 
 
-def test_an_unavailable_store_is_tried_five_rounds_with_four_waits_and_never_read_as_none(cfg, monkeypatch):
-    b = auth()
-    alice = session(b)
-    c1, c2 = unsure_issue(b, alice, 1, monkeypatch), unsure_issue(b, alice, 2, monkeypatch)
-    asked, at, waits = [], [], []
-    base = 1_000_000
-    monkeypatch.setattr(timing, "clock", lambda: base + b.s.time)     # the Worker's clock: the system's time
-
+def down_store(monkeypatch, asked: list, at: list) -> None:
     def down(self, call_id):
         asked.append(call_id)
         at.append(timing.clock())
         raise credentials.StoreUnavailable("down")
     monkeypatch.setattr(AuthStore, "lookup", down)
+
+
+def of(b: Bench, duty: str) -> list:
+    return [w for w in b.state.waits if w.id.startswith(duty + ":")]
+
+
+def test_an_unavailable_store_is_tried_five_rounds_woken_by_waits_and_never_read_as_none(cfg, monkeypatch, clock):
+    """change 3: after each round that found the store unavailable, ``SETTLE`` commits ``wait_ms`` and spawns its
+    ``round`` Wait for it (now + 30, 60, 120, 240 s); the Wait's ``woke`` alone wakes Auth; no retry hint; the fifth
+    round hands both calls to the operator. Callers' calls are served at once meanwhile."""
+    b = clock["b"] = auth(operator=True)
+    alice = session(b)
+    c1, c2 = unsure_issue(b, alice, 1, monkeypatch), unsure_issue(b, alice, 2, monkeypatch)
+    asked, at, waits = [], [], []
+    down_store(monkeypatch, asked, at)
     stop(b)
-    assert taken_within_a_tick(b, "a", (30, {"op": "describe"}), entelia_auth.TICK_MS)     # served within a tick, not at ``next``
-    while b.state.ending_check.todo:        # each wait committed (``next``); it rests a tick at most (README §8a)
+    first = b.state.ending_check.wait_ms
+    listed = one(b, "o", 30, {"op": "unsettled"})["ok"]["calls"]          # served at once, not at wait_ms
+    assert [c["call_id"] for c in listed] == [c1, c2] and b.state.ending_check.wait_ms == first and len(asked) == 2
+    while b.state.ending_check.todo:
         check = b.state.ending_check
-        waits.append(check.next - at[-1])
-        assert 0 < b.s.executors["it"].not_before - b.s.time <= entelia_auth.TICK_MS
-        b.s.time = check.next - base        # nothing else arrives: woken by its own time
+        [w] = of(b, "round")
+        assert w.until_ms == check.wait_ms and len(b.s.named("std.wait")) == 1
+        waits.append(check.wait_ms - at[-1])
+        assert "it" not in b.s.waited       # it rests with no hint
+        b.s.time = w.until_ms - BASE        # nothing else arrives: the Wait's time comes
         b.s.run()
     assert waits == [30_000, 60_000, 120_000, 240_000] and asked == [c1, c2] * 5
     assert b.state.ending_check.operator == [c1, c2] and b.state.ending_check.tries == 5
+    assert b.state.ending_check.wait_ms is None and of(b, "round") == []
     assert ledger().row(c1)["resolution"] is None and ledger().row(c2)["resolution"] is None
-    assert not gone(b)
+    assert len(b.s.sent(P.Woke)) == 4 and not gone(b)
     for k, c in ((20, c1), (21, c2)):
         said = {"resolution_id": f"op-{k}", "disposition": "happened", "by": "operator"}
-        assert one(b, "a", k, {"op": "record_resolution", "call_id": c, "resolution": said}) == P.ok({"recorded": f"op-{k}"})
+        assert one(b, "o", k, {"op": "record_resolution", "call_id": c, "resolution": said}) == P.ok({"recorded": f"op-{k}"})
+    assert gone(b) and b.s.named("std.wait") == []
+
+
+def test_with_end_retry_off_the_store_is_tried_one_round(cfg, monkeypatch, clock):
+    """change 3, ``end_retry_ms: null``: one round; what the store cannot answer goes to the operator at once, and no
+    ``round`` Wait is spawned."""
+    b = clock["b"] = auth(operator=True, end_retry_ms=None)
+    alice = session(b)
+    c1 = unsure_issue(b, alice, 1, monkeypatch)
+    asked = []
+    down_store(monkeypatch, asked, [])
+    stop(b)
+    assert asked == [c1] and b.state.ending_check.operator == [c1] and b.state.ending_check.tries == 1
+    assert of(b, "round") == [] and [w.id for w in b.state.waits] == ["recheck:1"]
+
+
+def test_a_stale_round_woke_after_the_round_ran_changes_nothing(cfg, monkeypatch, clock):
+    """A13: the round's Wait wakes after a message already ran the round it was for: its ``woke`` drops the record and
+    runs no round; the next round's Wait is planned for the next ``wait_ms``."""
+    b = clock["b"] = auth(operator=True)
+    alice = session(b)
+    unsure_issue(b, alice, 1, monkeypatch)
+    asked = []
+    down_store(monkeypatch, asked, [])
+    stop(b)
+    [w] = of(b, "round")
+    b.send("b", P.Woke(id=w.id))            # its id, over an end that is no Wait's: a stray
+    b.s.run()
+    assert b.state.strays == 1 and of(b, "round") == [w] and len(asked) == 1
+    sleeping = b.s.sleeping
+    b.s.sleeping = lambda n: n in b.s.named("std.wait") and not b.s.context(n).closed()    # a slow Worker
+    b.s.time = w.until_ms - BASE
+    assert "ok" in one(b, "o", 1, {"op": "unsettled"})      # this activation runs round 2
+    assert len(asked) == 2 and b.state.ending_check.tries == 2 and of(b, "round") == [w]    # covered by the tracked Wait
+    b.s.sleeping = sleeping
+    b.s.run()                               # the old Wait's ``woke`` comes now
+    assert len(asked) == 2 and b.state.ending_check.tries == 2     # no round run by it
+    [w2] = of(b, "round")
+    assert w2.id != w.id and w2.until_ms == b.state.ending_check.wait_ms
+
+
+def operator_says(cid: str, disposition: str = "happened") -> None:
+    """The operator's decision written in the effect ledger directly, outside Auth (admin.md §4.6)."""
+    ledger().resolve(cid, {"resolution_id": "op-" + cid[:8], "call_id": cid, "disposition": disposition, "by": "operator",
+                           "at": 1, "basis": "statement", "retry": "none"})
+
+
+def test_resolve_adopts_a_decision_written_in_the_ledger(cfg, monkeypatch):
+    """change 4: ``resolve {call_id}`` through the operator end adopts the ledger's decision (``ok {call_id,
+    disposition}``); ``unresolved`` before one is written, ``unknown_call`` for a call that is not unsettled; served
+    before and after ``Stop``."""
+    b = auth(operator=True)
+    alice = session(b)
+    done = one(b, alice, 1, acquire())
+    settled = next(k.call_id for k in b.state.record if k.job.key == 1 and k.job.via == alice.dual)
+    cid = unsure_issue(b, alice, 2, monkeypatch)
+    assert one(b, "o", 1, {"op": "resolve", "call_id": cid}) == P.refused("unresolved")
+    assert [k.st for k in b.state.record if k.call_id == cid] == [St.UNCERTAIN]          # nothing changed
+    assert one(b, "o", 2, {"op": "resolve", "call_id": "c-none"}) == P.refused("unknown_call")
+    assert one(b, "o", 3, {"op": "resolve", "call_id": settled}) == P.refused("unknown_call")   # answered ok, never unsettled
+    assert one(b, "o", 4, {"op": "resolve"}) == P.refused("bad_request")
+    operator_says(cid)
+    assert one(b, "o", 5, {"op": "resolve", "call_id": cid}) == P.ok({"call_id": cid, "disposition": "happened"})
+    assert one(b, alice, 2, acquire()) == P.ok({"resolved": "happened"}) and "cred" in done["ok"]
+    assert one(b, "o", 6, {"op": "resolve", "call_id": cid}) == P.ok({"call_id": cid, "disposition": "happened"})  # the same
+    late = unsure_issue(b, alice, 3, monkeypatch)
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
+    stop(b)
+    assert b.state.ending_check.operator == [late]
+    assert one(b, "o", 7, {"op": "resolve", "call_id": late}) == P.refused("unresolved")
+    operator_says(late, "not_happened")
+    assert one(b, "o", 8, {"op": "resolve", "call_id": late}) == P.ok({"call_id": late, "disposition": "not_happened"})
     assert gone(b)
+
+
+def test_an_admin_end_cannot_resolve(cfg, monkeypatch):
+    b = auth(operator=True)
+    alice = session(b)
+    cid = unsure_issue(b, alice, 1, monkeypatch)
+    operator_says(cid)
+    assert one(b, "a", 1, {"op": "resolve", "call_id": cid}) == P.refused("not_permitted")
+    assert one(b, alice, 2, {"op": "resolve", "call_id": cid}) == P.refused("not_permitted")
+    assert one(b, "b", 1, {"op": "resolve", "call_id": cid}) == P.refused("unbound")
+    assert [k.st for k in b.state.record if k.call_id == cid] == [St.UNCERTAIN]
+
+
+def test_the_operator_end_settles_any_call_at_any_time_and_can_do_nothing_else(cfg, monkeypatch):
+    """change 8: the operator end checks, settles and lists every call of Auth, of any end, before and after ``Stop``;
+    ``session``, ``revoke``, ``grantAdmin``, an outside operation through it are ``not_permitted``; its ``Stop`` is read
+    and has no effect; it is never given back by Auth before the end."""
+    b = auth(operator=True)
+    alice = session(b)
+    c1 = unsure_issue(b, alice, 1, monkeypatch)
+    for k, req in enumerate([{"op": "session", "principal": "x"}, {"op": "revoke", "principal": "alice"}, {"op": "grantAdmin"},
+                             acquire(), {"op": "derive"}], 1):
+        assert one(b, "o", k, req) == P.refused("not_permitted"), req
+    b.send("o", P.Stop())
+    b.s.run()
+    assert not b.state.stopping and b.state.strays == 1
+    assert [c["call_id"] for c in one(b, "o", 10, {"op": "unsettled"})["ok"]["calls"]] == [c1]
+    assert one(b, "o", 11, {"op": "check_effect", "call_id": c1, "disposition": "happened"})["ok"]["allowed"] is True
+    said = {"resolution_id": "op-1", "disposition": "happened", "by": "operator"}
+    assert one(b, "o", 12, {"op": "record_resolution", "call_id": c1, "resolution": said}) == P.ok({"recorded": "op-1"})
+    assert b.own["o"] in b.state.resolvers and b.own["o"] in b.s.incoming      # no call left: still held
+    c2 = unsure_issue(b, alice, 2, monkeypatch)                               # a call made later
+    b.give_back(alice)                                                         # its caller gone
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")       # the end hands it to the operator
+    stop(b)
+    for k, req in enumerate([{"op": "session", "principal": "x"}, {"op": "grantAdmin"}], 20):
+        assert one(b, "o", k, req) == P.refused("not_permitted"), req
+    assert [c["call_id"] for c in one(b, "o", 30, {"op": "unsettled"})["ok"]["calls"]] == [c2]
+    assert one(b, "o", 31, {"op": "reconcile", "call_id": c2}) == P.ok({"disposition": "unknown"})
+    assert one(b, "o", 32, {"op": "record_resolution", "call_id": c2, "resolution": {**said, "resolution_id": "op-2"}}) \
+        == P.ok({"recorded": "op-2"})
+    assert gone(b)
+
+
+def test_a_decision_written_in_the_ledger_with_no_message_is_adopted_at_the_recheck(cfg, monkeypatch, clock):
+    """change 4: ``END_OPERATOR`` keeps a ``recheck`` Wait (60 s, then doubling); a decision the operator wrote in the
+    ledger with no message is adopted when it wakes, and Auth ends."""
+    b = clock["b"] = auth()
+    alice = session(b)
+    cid = unsure_issue(b, alice, 1, monkeypatch)
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
+    stop(b)
+    check = b.state.ending_check
+    [w] = of(b, "recheck")
+    assert check.operator == [cid] and w.until_ms == check.recheck_ms and check.rechecks == 1
+    assert BASE + b.s.time - 60_000 < w.until_ms - 60_000 <= BASE + b.s.time
+    b.s.time = w.until_ms - BASE            # the first re-check: nothing decided yet
+    b.s.run()
+    [w2] = of(b, "recheck")
+    assert b.state.ending_check.rechecks == 2 and w2.until_ms == b.state.ending_check.recheck_ms
+    assert w2.until_ms - w.until_ms >= 120_000 and not gone(b)
+    operator_says(cid)                      # no message to Auth
+    b.s.time = w2.until_ms - BASE
+    b.s.run()
+    assert gone(b) and len(b.s.sent(P.Woke)) == 2
+    assert [m.out for m in b.me.read(P.Reply, alice)] == []                   # nothing owed to the caller
+
+
+def test_with_the_recheck_off_a_handed_call_waits_for_a_message(cfg, monkeypatch, clock):
+    b = clock["b"] = auth(operator_recheck_ms=None)
+    alice = session(b)
+    cid = unsure_issue(b, alice, 1, monkeypatch)
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
+    stop(b)
+    assert b.state.waits == [] and b.state.ending_check.recheck_ms is None and not gone(b)
+    operator_says(cid)
+    b.s.time += 10 * tool.ADOPT_MS
+    b.s.run()
+    assert not gone(b)                      # nothing wakes it
+    assert one(b, alice, 9, {"op": "describe"}) == P.refused("ending") and gone(b)
+
+
+def test_ending_gives_back_the_recheck_wait(cfg, monkeypatch, clock):
+    b = clock["b"] = auth(operator=True)
+    alice = session(b)
+    cid = unsure_issue(b, alice, 1, monkeypatch)
+    monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
+    stop(b)
+    [w] = of(b, "recheck")
+    assert len(b.s.named("std.wait")) == 1
+    said = {"resolution_id": "op-1", "disposition": "happened", "by": "operator"}
+    assert one(b, "o", 1, {"op": "record_resolution", "call_id": cid, "resolution": said}) == P.ok({"recorded": "op-1"})
+    assert gone(b) and b.s.named("std.wait") == [] and b.s.sent(P.Woke) == []      # given back before its time: no woke
 
 
 def test_a_decision_made_before_the_lookup_wins_and_the_store_is_not_asked(cfg, monkeypatch):
@@ -589,18 +814,85 @@ def test_no_secret_in_any_state_answer_or_ledger(cfg, consent):
 
 
 def test_the_end_goes_through_its_control_states_in_order(cfg, consent, monkeypatch):
-    """auth.md Part II: SERVE → END_CHECK (commits what to look up) → END_LOOKUP (asks the store) → END_OPERATOR (waits
-    for a decision) → ENDING → ENDED; each of the first two hands back to SERVE, which picks the next."""
-    b = auth()
+    """auth.md Part II: SERVE → END_CHECK (commits what to look up) → SETTLE (asks the store) → END_OPERATOR (keeps the
+    re-check) → ENDING → ENDED; each hands back to SERVE, which picks the next (change 2: SETTLE replaces END_LOOKUP)."""
+    b = auth(operator=True)
     alice = session(b)
     cid = unsure_issue(b, alice, 1, monkeypatch)
     monkeypatch.setattr(AuthStore, "lookup", lambda self, c: "unknown")
     stop(b)
     seen = steps(b.s)
     ending = seen[seen.index("END_CHECK"):]
-    assert [x for x in ending if x != "SERVE"] == ["END_CHECK", "END_LOOKUP", "END_OPERATOR"] and not gone(b)
-    assert ending == ["END_CHECK", "SERVE", "END_LOOKUP", "SERVE", "END_OPERATOR"]     # each hands back to SERVE
+    assert [x for x in ending if x != "SERVE"] == ["END_CHECK", "SETTLE", "END_OPERATOR"] and not gone(b)
+    assert ending == ["END_CHECK", "SERVE", "SETTLE", "SERVE", "END_OPERATOR", "SERVE"]     # each hands back to SERVE
     said = {"resolution_id": "op-1", "disposition": "happened", "by": "operator"}
-    assert one(b, "a", 2, {"op": "record_resolution", "call_id": cid, "resolution": said}) == P.ok({"recorded": "op-1"})
+    assert one(b, "o", 2, {"op": "record_resolution", "call_id": cid, "resolution": said}) == P.ok({"recorded": "op-1"})
     after = steps(b.s)[len(seen):]
-    assert after[0] == "SERVE" and after[-2:] == ["ENDING", "ENDED"] and gone(b)
+    assert after == ["ENDING", "ENDED"] and gone(b)
+
+
+# ---- its own states (changes 1, 7) -----------------------------------------------------------------------------------
+
+
+def test_auth_states_are_its_own():
+    """change 7: Auth declares its control field and every state of auth.md §II.5 itself, on the library (which has
+    none), and is not the reference Tool."""
+    import entelia_auth
+    names = sorted(k[1] for k in Auth._table if k[0] == "state")
+    assert names == sorted(["SERVE", "RECOVER", "ADOPT", "ISSUE", "REFRESH", "REVOKE", "SETTLE", "END_CHECK", "END_OPERATOR",
+                            "ENDING", "ENDED"])
+    assert Auth.control_field == "step" and AuthState().step == "SERVE" and not issubclass(Auth, tool.Tool)
+    for gone_ in ("END_LOOKUP", "TICK_MS"):
+        assert not hasattr(entelia_auth, gone_), gone_
+    for gone_ in ("for_the_operator", "end_lookup", "rest_round", "after_serving"):
+        assert not hasattr(Auth, gone_), gone_
+    assert "end_wait_s" not in AuthState.field_schemas() and "next" not in entelia_auth.EndCheck.field_schemas()
+
+
+def test_each_outside_operation_is_served_in_its_own_state(tmp_path):
+    """change 1: the three outside operations read in one activation are served in ``REVOKE``, ``ISSUE``, ``REFRESH``
+    (the oldest routed call first), one commit per call; the Worker lost before and after each commit gives one answer
+    to each."""
+    def scenario(i: int, crash_after: int | None):
+        cfg = world(tmp_path, f"w{i}")
+        b = auth()
+        alice = session(b)
+        one_, two = (one(b, alice, k, acquire())["ok"]["cred"] for k in (1, 2))
+        start, before, first = len(b.s.journal), len(steps(b.s)), len(b.s.history)
+        if crash_after is not None:
+            b.s.crash_at = start + crash_after
+        b.send(alice, (3, {"op": "revoke", "cred": one_}), (4, acquire("github")), (5, {"op": "refreshCredential", "cred": two}))
+        try:
+            b.s.run()
+        except Crash:
+            b.s.run()
+        said = [(m.key, m.out) for m in b.me.read(P.Reply, alice)]
+        assert sorted(k for k, _ in said if k >= 3) == [3, 4, 5], said
+        out = dict(said)
+        assert out[3] == P.ok({"revoked": 1, "outside": 0}) and out[4]["ok"]["resource"] == "github"
+        assert out[5]["ok"]["resource"] == "mcp" and credentials.resolve(one_, "mcp", cfg) is None
+        if crash_after is None:
+            assert [x for x in steps(b.s)[before:] if x != "SERVE"] == ["REVOKE", "ISSUE", "REFRESH"]
+            done = [len([k for k in P.state_of(h["executors"]["it"]["data"])[1]["record"] if k["st"] == "done"])
+                    for h in b.s.history[first:] if "it" in h["executors"]]
+            assert all(b_ - a_ <= 1 for a_, b_ in zip(done, done[1:]))          # one call per commit
+        return len(b.s.journal) - start
+    try:
+        total = scenario(0, None)
+        for at in range(1, total + 1):
+            scenario(at, at)
+    finally:
+        runtime.configure({})
+
+
+def test_ending_skips_an_end_closed_with_its_other_end_just_before(cfg, monkeypatch):
+    """``ENDING`` closes a channel whose two ends it holds; iterating the view it saw before, it must not then give back
+    the end it has just closed with it (``endpoint_not_owned``). Channels given back that the upkeep left open (as when
+    a field still names them) reach ``ENDING``."""
+    b = auth(operator=True)
+    alice, bob = session(b), session(b, "bob", 2)
+    monkeypatch.setattr(Auth, "close_returned", lambda self, ctx: None)
+    for e in (alice, bob, "b"):
+        b.give_back(e)
+    stop(b)
+    assert gone(b)
