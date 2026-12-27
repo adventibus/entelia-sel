@@ -348,6 +348,8 @@ def test_describe_says_the_services_constants():
     d = described()
     assert d["kinds"] == ["question", "approve", "plan", "authorize"] and d["max_question_bytes"] == bounds.prompt()
     assert d["choices"] is d["notify"] is True and set(d["ops"]) == {"ask", "notify", "describe"}
+    # change 7: v0.1 changed what ask takes and does and what describe says, so their revisions are new; notify's is not
+    assert {op: x["revision"] for op, x in d["ops"].items()} == {"ask": "2", "notify": "1", "describe": "2"}
 
 
 # ---- withdraw (H6–H9) -----------------------------------------------------------------------------------------------

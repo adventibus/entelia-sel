@@ -33,7 +33,9 @@ ASK_FIELDS = frozenset({"op", "question", "kind", "about", "responders", "observ
 NOTIFY_FIELDS = frozenset({"op", "text", "observers", "conversation"})
 APPROVE_FIELDS = frozenset({"tool", "binding", "operation", "revision", "input", "input_digest", "scope"})
 STEP_FIELDS = frozenset({"tool", "reason", "binding", "operation", "revision", "scope", "range"})
-REVISION = "1"  # of each operation (README §6): this file's contract
+# of each operation (README §6): this file's contract. v0.1 changed what ``ask`` takes and does (``select``, ``expiry_ms``,
+# ``refused(expired)``) and what ``describe`` says (``select``, ``expiry``); ``notify`` is as it was (interaction.md change 7)
+REVISIONS = {"ask": "2", "notify": "1", "describe": "2"}
 MAX_CHOICES, MAX_CHOICE_BYTES, MAX_NOTE_BYTES, MAX_STEPS, MAX_ONE_OF = 8, 64, 1024, 20, 16
 SELECT = ("one", "many")
 EXPIRY_MS = 600_000                 # a shown question's default expiry (README §8b): a policy default, fixed at creation
@@ -165,7 +167,7 @@ def described(expiry_ms: int | None = EXPIRY_MS) -> dict:
     """``describe`` (Part I §4.4): the service's own constants, and its expiry setting as fixed at creation."""
     return {"kinds": list(KINDS), "max_question_bytes": bounds.prompt(), "choices": True, "notify": True,
             "select": list(SELECT), "expiry": {"default_ms": expiry_ms, "max_ms": MAX_EXPIRY_MS},
-            "ops": {op: {"revision": REVISION} for op in ("ask", "notify", "describe")}}
+            "ops": {op: {"revision": r} for op, r in REVISIONS.items()}}
 
 
 # ---- the state (Part II §3) ------------------------------------------------------------------------------

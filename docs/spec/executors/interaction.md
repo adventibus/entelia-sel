@@ -513,3 +513,7 @@ passes the same tests; no Registry, Provider or Agent is needed.
    `test_stop_withdraws_every_question_and_gives_back_every_wait`.
 6. **Format 5.** `InteractionState.format = 5`; `tests/state_versions.json` and the conformance layout updated
    (`test_state_formats.py`). No reader of format 4 is kept (unreleased).
+7. **New revisions (README §6).** A revision changes exactly when what an operation takes or does changes. `ask` takes
+   `select` and `expiry_ms` and may answer `refused(expired)`; `describe` says `select` and `expiry`: their revisions
+   are `"2"`; `notify`'s stays `"1"`. Code: `REVISIONS` in place of the one `REVISION`. Regression test:
+   `test_describe_says_the_services_constants`.
