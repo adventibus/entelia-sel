@@ -26,7 +26,7 @@ from typing import Any
 
 from entelia.raw import Endpoint
 from entelia.standard import RetryLater, StandardExecutor, TransitionContext, state
-from entelia_std import bounds, decimals, stream, timed
+from entelia_std import bounds, decimals, stream
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, mentioned
 
@@ -36,6 +36,17 @@ from .handlers import Ended, Handlers, jobs, keyof
 from .harness import LIMITS
 from .state import (DUTIES, EFFECT_STEPS, OWNER, P_, QUESTIONS, SELECTORS, AgentState, Child, Closer, Compaction,
                     Inference, Notice, PendingCall, Phase, Plan, Refresh, Turn, Work)
+
+
+def wake_ms(dues: list[int], now: int, tick: int) -> int | None:
+    """The hint of a rest: ``min(earliest due − now, tick)``, at least 1; None with no due pending.
+    TODO(agent.md change 2): the Agent's rests carry no hint once its deadlines are woken by Waits (change 1); this
+    copy of the deleted ``entelia_std.timed.wake_ms`` (timing.md change 2) goes with ``Agent.deadlines``."""
+    times = [d for d in dues if d is not None]
+    if not times:
+        return None
+    left = min(times) - now
+    return tick if left <= 0 else max(1, min(left, tick))
 
 
 def now_ms() -> int:
@@ -231,7 +242,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         ends with ``RetryLater(min(earliest − now, tick_ms))``. A release with a hint keeps the Agent from being offered
         before it, whatever arrives (scheduler.md §3), so the hint never exceeds a tick: the deadline is met with no
         other traffic, and an answer or a request waits at most one tick. With none, a plain rest."""
-        wake = timed.wake_ms(self.deadlines(ctx.state, now), now, H.timing(ctx.state)["tick_ms"])
+        wake = wake_ms(self.deadlines(ctx.state, now), now, H.timing(ctx.state)["tick_ms"])
         if wake is not None:
             ctx.commit()
             raise RetryLater(wake, "a committed deadline is ahead")

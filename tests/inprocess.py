@@ -11,7 +11,8 @@ from entelia.budget import Budget
 from entelia.testing.system import System
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
-from entelia_std import bounds
+from entelia_core.wait import SLEEP, Wait
+from entelia_std import bounds, timing
 from entelia_std import protocol as P
 
 
@@ -37,14 +38,27 @@ class Timed(System):
     """``System``, whose ``run`` also ends where every executor left only waits for a time it asked for and its last
     wake by that time found nothing to do (README §8a: a rest with a timed duty pending wakes at least every tick). The
     test moves ``time`` (and the executors' clocks) on; ``run`` then wakes such an executor once its time has come, and
-    at once for anything new, as before."""
+    at once for anything new, as before.
 
-    def __init__(self, *a, **kw) -> None:
-        super().__init__(*a, **kw)
+    A ``std.wait`` (timing.md) sleeping before its ``until_ms`` by ``timing.clock`` is not activated: it rests, as a
+    Worker's sleeping activation commits nothing, until the test moves the clock past its time or its channel closes.
+    It is always among the programs."""
+
+    def __init__(self, programs, *a, **kw) -> None:
+        programs = list(programs)
+        super().__init__([*programs, *([] if Wait in programs else [Wait])], *a, **kw)
         self.waited: dict[str, object] = {}     # an executor that rested with a hint: the context it saw then
         self.idle: dict[str, object] = {}       # one whose wake by its time changed nothing: that context
         self.rested_at: dict[str, int] = {}     # when it last rested with a hint
         self.at: list[int] = []                 # the time of each entry of ``journal``
+
+    def sleeping(self, name: str) -> bool:
+        """A ``std.wait`` in ``SLEEP`` before its time, with its channel open: its activation would only sleep."""
+        found = codec.decode_typed(self.executors[name].data)
+        if found is None or found[0] != Wait.type:
+            return False
+        w = self.state(name)
+        return w.step == SLEEP and w.until_ms > timing.clock() and not self.context(name).closed()
 
     def activate(self, name: str) -> None:
         e, seen, commits = self.executors[name], self.context(name), len(self.journal)
@@ -61,7 +75,8 @@ class Timed(System):
 
     def resting(self, name: str) -> bool:
         e = self.executors[name]
-        return self.idle.get(name, self) == self.context(name) and not self.inputs.get(name) and e.not_before > self.time
+        return self.sleeping(name) or self.idle.get(name, self) == self.context(name) and not self.inputs.get(name) \
+            and e.not_before > self.time
 
     def run(self, limit: int = 10_000) -> None:
         turn = 0

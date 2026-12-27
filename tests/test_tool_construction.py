@@ -15,12 +15,12 @@ import pytest
 from entelia import errors
 from entelia.testing.system import Crash, crash_everywhere
 from entelia_interaction import InteractionState, UserInteraction
-from entelia_std import effects, effects_admin, jcs, runtime, tool
+from entelia_std import effects, effects_admin, jcs, runtime, timing, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_std.tool import UNRESOLVED, ToolService, ToolState
+from entelia_std.tool import UNRESOLVED, Tool, ToolSteps
 from entelia_workspace import Scope, Workspace, WorkspaceState
 from inprocess import Bench, judged
 
@@ -28,7 +28,7 @@ N = itertools.count()  # a ledger for each run of a scenario
 RAN: list = []  # what the Tools below did outside, in order: it outlives any Worker
 
 
-class Once(ToolService[ToolState]):
+class Once(Tool[ToolSteps]):
     type = "t.once"
     effect = "nonrepeatable"
     OPS = frozenset({"do", "note"})
@@ -111,14 +111,14 @@ def test_a_worker_that_dies_after_any_commit(program, effect_ledger):
 def test_refusals_that_record_nothing(effect_ledger):
     """An operation it has not, and more unknown effects than it keeps room for."""
     unknown = [Kept(Job(None, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(100, 100 + UNRESOLVED)]  # not the keys asked
-    b = Bench(Once, lambda own: ToolState(record=[Kept(Job(own.a, k.job.key, do()), k.st, k.out, k.call_id) for k in unknown]))  # all a's
+    b = Bench(Once, lambda own: ToolSteps(record=[Kept(Job(own.a, k.job.key, do()), k.st, k.out, k.call_id) for k in unknown]))  # all a's
     assert b.ask("a", (1, {"op": "other"}), (2, do())) == {1: P.refused("unknown_op"), 2: P.refused("unresolved_effects")}
     assert RAN == [] and len(b.state.record) == UNRESOLVED
 
 
 def test_unknown_effects_of_one_caller_stop_only_that_caller(effect_ledger):
     """``UNRESOLVED`` counts per calling end: a session full of unknown outcomes does not stop the others."""
-    b = Bench(Once, lambda own: ToolState(record=[Kept(Job(own.a, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(100, 100 + UNRESOLVED)]))
+    b = Bench(Once, lambda own: ToolSteps(record=[Kept(Job(own.a, k, do()), St.UNCERTAIN, P.UNCERTAIN, f"c{k}") for k in range(100, 100 + UNRESOLVED)]))
     assert b.ask("a", (1, do())) == {1: P.refused("unresolved_effects")} and RAN == []
     assert b.ask("b", (1, do())) == {1: P.ok({"n": 1})} and RAN == [1]
 
@@ -189,7 +189,7 @@ def test_a_deduplicated_call_that_keeps_failing_is_uncertain(monkeypatch, effect
     def invoke(self, s, job):
         tried.append(job.key)
         raise RuntimeError("sent, and no answer came")
-    b = bench(types.new_class("T", (ToolService[ToolState],), {}, lambda ns: ns.update(
+    b = bench(types.new_class("T", (Tool[ToolSteps],), {}, lambda ns: ns.update(
         {"type": "t.t", "OPS": frozenset({"do"}), "effect": "deduplicated", "dedup_ttl_ms": 60_000, "invoke": invoke})))
     [out] = b.ask("a", (1, do("pay"))).values()
     assert P.uncertain_call(out) and b.kept() == [(1, "uncertain")] and len(tried) == runtime.FAILURES
@@ -216,7 +216,7 @@ def test_a_request_that_fails_is_answered_after_some_attempts_and_the_next_is_se
         if what == "busy" and (e := next(limited, None)) is not None:
             raise e
         return P.ok({"text": what})
-    b = bench(types.new_class("T", (ToolService[ToolState],), {}, lambda ns: ns.update(
+    b = bench(types.new_class("T", (Tool[ToolSteps],), {}, lambda ns: ns.update(
         {"type": "t.t", "OPS": frozenset({"do"}), "effect": effect, "invoke": invoke})))
     got = b.ask("a", (1, do("bad")), (2, do("good")))
     # README §2: a read that cannot be done changed nothing; an attempt of an effect may have landed (tool.md II.9 #1)
@@ -266,7 +266,7 @@ def test_a_release_drops_the_results_below_it_and_waits_for_a_call_it_covers(eff
 def test_a_returned_channel_takes_its_results_and_leaves_what_is_unsettled(effect_ledger, monkeypatch):
     """T0″. An unknown effect keeps its channel, whose holder may say what happened, until an operator has."""
     b = bench()
-    monkeypatch.setattr(tool, "now_ms", lambda: 1_000_000 + b.s.time)
+    monkeypatch.setattr(timing, "clock", lambda: 1_000_000 + b.s.time)
     b.ask("a", (1, do()), (2, do("cannot tell")))
     b.ask("b", (1, do()))
     b.give_back("b")
@@ -275,7 +275,7 @@ def test_a_returned_channel_takes_its_results_and_leaves_what_is_unsettled(effec
     assert b.own["a"] in b.s.incoming and sorted(b.kept()) == [(1, "done"), (2, "uncertain")]
     ledger = Ledger(effect_ledger["effect_ledger"], effect_ledger["system_namespace"])
     ledger.resolve(next(k.call_id for k in b.state.record if k.st is St.UNCERTAIN), {"resolution_id": "r", "disposition": "happened", "by": "operator", "at": 1})
-    b.s.time = b.state.adopt_next - 1_000_000  # nothing arrives: it looks again by its own time (README §8a)
+    b.s.time = b.state.adopt_next - 1_000_000  # nothing arrives: its Wait wakes it at that time (timing.md)
     b.s.run()
     assert b.state.record == [] and b.state.low == {} and b.own["a"] not in b.s.incoming
 

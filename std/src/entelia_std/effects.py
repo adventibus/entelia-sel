@@ -627,13 +627,21 @@ class Call:
         self.ledger_id = self.ledger.usable(s.ledger_id, s.ledger_seq, fenced=False)
         self.x, self.n = commit  # the commit that intends it
         self.generation = generation
-        self.identity = identity(ns=self.ledger.ns, tool=runtime.executor() or "local", end=P.ref(job.via), key=job.key,
+        end = P.ref(job.via) if job.via is not None else None     # None: the executor's own call (``own``)
+        self.identity = identity(ns=self.ledger.ns, tool=runtime.executor() or "local", end=end, key=job.key,
                                  op=req["op"], target=tool.target(s, job), req=tool.identified(req))
         self.call_id = call_id or sha256(self.identity)
         self.class_ = class_
         self.retain = declared("retain_results") is not False
         self.limits = {k: v for k in LIMITS if (v := declared(k)) is not None}
         self.shown = tool.shown(req)
+
+    @classmethod
+    def own(cls, tool: Any, s: Any, key: str, req: dict, class_: str, commit: list) -> "Call":
+        """A call the executor makes for its own effect (Sandbox ``release``; tool.md change 5): no calling end, so its
+        identity names none and no caller can make it; reserved, run and reported to the operator like any other. ``key``
+        names it among the executor's own calls."""
+        return cls(tool, s, Job(None, key, req), class_, commit)  # type: ignore[arg-type]  # an end no caller has
 
     def new_row(self) -> dict:
         kept = bounded(self.shown)

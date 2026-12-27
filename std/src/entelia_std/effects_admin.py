@@ -487,6 +487,8 @@ def executable(snapshot: dict, tools: dict[str, dict], row: dict) -> bool:
     i = row["identity"]
     if i["tool"] not in snapshot["executors"]:
         return False
+    if i["end"] is None:                    # the Tool's own call (effects.Call.own): it can make it while it is there
+        return True
     ch = channel(snapshot, i["end"])
     if ch is None or ch[i["end"]["sign"]]["owner"] != i["tool"]:
         return False

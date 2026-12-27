@@ -27,15 +27,13 @@ says what the Tool promises of its effects (docs/spec/executors/tool.md, Part I 
 A backend says how it failed (README §3): ``NotSent`` (nothing reached the other system), ``Rejected(kind)`` (it
 answered that it did nothing) or ``Unknown`` (sent, and no usable answer); any other exception counts as ``Unknown``.
 
-Control states (``step``; tool.md §II.5), one responsibility each: ``SERVE`` serves each call read, once, with its
-per-call steps in Formal SEL4's order; ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` takes the
-operator's ledger resolutions for calls nobody can settle through the protocol any more, at most once per
-``adopt_wait_ms``. The shared bookkeeping ``upkeep`` (K) runs at the top of every state function and starts no
-request. An executor built on it adds the states of its own other responsibilities (``after_serving``).
-
-A state that rests with a timed duty pending (``dues``: here the orphans' lookup at ``adopt_next``; an executor adds
-its own) rests with ``RetryLater(min(time until the earliest due, tick_ms))`` (``rest_timed``; README §8a), so the
-duty is done with no other traffic and new input waits at most one tick; with none pending it rests without a hint."""
+The library has **no control state** (tool.md §II.1): ``ToolService`` gives functions a state calls by name (keyed
+calls, correlation, the effect ledger, end checks, result forms, pure checks) and the envelope handlers, and no
+``@state``, no selector, no rest, no retry loop, no ending. Each executor built on it owns its states. ``Tool`` is the
+reference Tool executor (§II.4–§II.12): ``SERVE`` serves each call read, once, with its per-call steps in Formal SEL4's
+order; ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` takes the operator's ledger resolutions for
+calls nobody can settle through the protocol any more, and keeps the ``std.wait`` that wakes it for the next look
+(timing.md Pattern B). A waiting state rests with no hint."""
 
 from __future__ import annotations
 
@@ -45,13 +43,14 @@ from typing import Any, ClassVar, TypeVar
 
 from entelia.errors import ActivationOver, Transient
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, RetryLater, StandardExecutor, State, TransitionContext, state
+from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
 
-from . import bounds, effects, runtime, timed
+from . import bounds, effects, runtime, timing
 from . import protocol as P
 from .jcs import sha256
 from .keyed import Job
 from .record import Kept, Recorded, RecordState, St
+from .timing import WaitRec
 
 CLASSES = ("read", "idempotent", "deduplicated", "nonrepeatable")       # least to most demanding
 UNRESOLVED = 64                             # per calling end
@@ -61,16 +60,10 @@ EFFECT_OPS = frozenset({*P.EFFECT_OPS, "resolver", "reconcile", "unsettled"})   
 SHARED = frozenset({"describe"})            # every Tool's, of every class
 PAGE = 64                                   # calls in one answer of ``unsettled``
 UNSETTLED_BYTES = bounds.SMALL + PAGE * 512 # its answer: a call's name, key (128 characters at most), operation and time each
-SERVE, RECOVER, ADOPT = "SERVE", "RECOVER", "ADOPT"     # the shared control states (tool.md §II.5)
-ADOPT_WAIT_MS = 60_000
-# While the ledger cannot be used, a call that needs it waits in ``work`` and is tried again this often. Not longer: the
-# executor is not offered before the time a release names, and calls that need no ledger (``READS``) wait for it too.
-LEDGER_AGAIN_MS = 2_000                      # between two lookups of the operator's resolutions: a policy default (README §8a)
-
-
-def now_ms() -> int:
-    """The Worker's clock, in ms: when ``ADOPT`` reads the ledger again (a backend fact, like the ledger's ``at``)."""
-    return int(time.time() * 1000)
+SERVE, RECOVER, ADOPT = "SERVE", "RECOVER", "ADOPT"     # the reference Tool's control states (tool.md §II.7)
+ADOPT_MS = 60_000                           # between two lookups of the operator's resolutions: a policy default (README §8b)
+MAX_WAITS = 2                               # tracked Waits (timing.md rule B5): a policy default
+ADOPTION = "adopt"                          # the duty a Wait of adoption is for: its ``id`` is ``adopt:<n>``
 
 
 class NotSent(Exception):
@@ -105,20 +98,22 @@ def is_page(req: dict) -> bool:
 class Resolver(State):                      # what the holder of the other end may do: this, and nothing else
     of: Endpoint                            # the channel the calls were made through
     by: Endpoint                            # and the one this was asked for through
-    calls: list[str]                        # not settled yet
+    calls: list[str] | None                 # not settled yet; None: every unsettled call of any end, now and later (tool.md change 6)
     rights: list[str]
 
 
 class ToolState(RecordState):
-    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq", "step", "adopt_next", "adopt_wait_ms",
-                     "tick_ms")
+    omit_defaults = (*RecordState.omit_defaults, "resolvers", "ledger_id", "ledger_seq", "adopt_ms", "adopt_next", "waits",
+                     "wait_seq", "last_spawn_ms", "max_waits")
     resolvers: dict[Endpoint, Resolver] = {}    # by our end
     ledger_id: str = ""                     # the effect ledger it is bound to, from its first effect on (X2)
     ledger_seq: int = 0                     # the highest reservation committed: a ledger that ends below it is a stale copy
-    step: str = SERVE                       # the control state: SERVE, RECOVER, ADOPT, or the executor's own
-    adopt_next: int = 0                     # the earliest time (ms, Worker clock) ``ADOPT`` reads the ledger again
-    adopt_wait_ms: int = ADOPT_WAIT_MS      # fixed at creation
-    tick_ms: int = timed.TICK_MS            # the longest rest with a timed duty pending (README §8a); fixed at creation
+    adopt_ms: int | None = ADOPT_MS         # between two lookups of the operator's resolutions; None: never adopted. Fixed at creation
+    adopt_next: int = 0                     # the earliest time (ms, Worker clock) the ledger is read again for orphans
+    waits: list[WaitRec] = []               # the tracked Waits it spawned; ``id`` names the duty (``<duty>:<n>``)
+    wait_seq: int = 0                       # the last Wait's number
+    last_spawn_ms: int = 0                  # when the last Wait was spawned (timing.md rule B3)
+    max_waits: int = MAX_WAITS              # the bound of tracked Waits (rule B5); fixed at creation
 
 
 T = TypeVar("T", bound=ToolState)
@@ -129,8 +124,8 @@ def stricter(*classes: str) -> str:
 
 
 class ToolService(Recorded[T], StandardExecutor[T]):
+    """The library (tool.md §II.1–§II.3): functions over a ``ToolState`` and the envelope handlers; no control state."""
     effect: ClassVar[str] = "nonrepeatable"         # a Tool that does not say is taken as the most demanding
-    control_field = "step"
     LOCAL: frozenset[str] = frozenset()
     READS: frozenset[str] = frozenset()
     HISTORY: tuple[str, ...] = (*Recorded.HISTORY, "resolvers")
@@ -154,6 +149,8 @@ class ToolService(Recorded[T], StandardExecutor[T]):
 
     def __init_subclass__(cls, **kw: Any) -> None:
         super().__init_subclass__(**kw)
+        if cls.__dict__.get("BASE"):        # a base with states of its own (``Tool``): its subclasses declare the operations
+            return
         if cls.effect not in CLASSES or not cls.LOCAL | cls.READS <= cls.OPS or cls.LOCAL & cls.READS:
             raise TypeError(f"{cls.__name__}: effect is one of {CLASSES}; LOCAL and READS are parts of OPS, with nothing in common")
         if cls.effect == "nonrepeatable" and cls.READS:
@@ -165,8 +162,9 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             cls.OPS, cls.LOCAL = cls.OPS | EFFECT_OPS, cls.LOCAL | EFFECT_OPS
 
     def check(self, before: Any, after: Any) -> bool:
-        return super().check(before, after) and after.adopt_wait_ms > 0 and after.tick_ms > 0 \
-            and (before is None or (before.adopt_wait_ms, before.tick_ms) == (after.adopt_wait_ms, after.tick_ms))
+        return super().check(before, after) and (after.adopt_ms is None or type(after.adopt_ms) is int and after.adopt_ms > 0) \
+            and type(after.max_waits) is int and after.max_waits >= 1 \
+            and (before is None or (before.adopt_ms, before.max_waits) == (after.adopt_ms, after.max_waits))
 
     def invoke(self, s: Any, job: Job) -> dict:
         """The external operation ``F_T``; its answer."""
@@ -250,118 +248,129 @@ class ToolService(Recorded[T], StandardExecutor[T]):
 
     def asked(self, ctx: HandlerContext[T], job):
         r = ctx.state.resolvers.get(job.via)
-        if r is not None and (why := self.beyond(r, job.req)):
+        if r is not None and (why := self.beyond(ctx.state, r, job.req)):
             return self.answer_later(ctx, job, P.refused(why))
         super().asked(ctx, job)
 
-    # ---- what it does: the control states (tool.md §II.5) ----------------------------------------------
-
-    @state(SERVE)
-    def serve(self, ctx: TransitionContext[T]):
-        """Serve each call read, oldest first, once (§II.5.1).
-        Waits for: calls (H8), answers owed. Sends: each call's reply; a resolver end with its ``ok``.
-        Next: ``RECOVER`` when a lost activation left an intent; the executor's own state (``after_serving``);
-        ``ADOPT`` when an orphan's resolution is due to be looked up; else stays (``rest_timed``)."""
+    @handle(P.Woke)
+    def woke(self, ctx: HandlerContext[T], m):
+        """H16: a tracked Wait's ``woke`` drops its ``WaitRec`` and marks nothing done: the state that owns the duty
+        re-checks its due (timing.md rule B4). One that matches no tracked Wait is a stray."""
         s = ctx.state
-        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
-            return ctx.enter(RECOVER)
-        self.upkeep(ctx)                    # (b)
-        while (job := self.next_call(s)) is not None:      # (c) one commit per call
-            s.work.remove(job)
-            self.serve_call(ctx, job)
-            ctx.commit()
-        self.upkeep(ctx)
-        if (own := self.after_serving(ctx)) is not None:   # (d)
-            return ctx.enter(own)
-        if self.orphans(ctx) and s.adopt_next <= now_ms():     # (e)
-            return ctx.enter(ADOPT)
-        self.rest_timed(ctx)                # (f) rest; with a timed duty pending, woken by its time or a tick
+        w = next((w for w in s.waits if w.ep == ctx.via and w.id == m.id), None) if P.is_woke(m) else None
+        if w is None:
+            s.strays += 1
+            return
+        s.waits.remove(w)
 
-    @state(RECOVER)
-    def recovering(self, ctx: TransitionContext[T]):
-        """Close every intent a lost activation left: each such call is answered ``uncertain`` once (§II.5.2).
-        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
-        self.upkeep(ctx)
-        lost = self.lost_intents(ctx.state)
-        for k in lost:                      # one commit per entry; the last holds the step
-            self.recover(ctx, k)
-            if k is not lost[-1]:
-                ctx.commit()
-        ctx.enter(SERVE)
+    # ---- what a state reads: pure lookups ------------------------------------------------------------------
 
-    @state(ADOPT)
-    def adopting(self, ctx: TransitionContext[T]):
-        """Take the operator's resolution, recorded in the ledger, for each orphan (§II.5.3).
-        Waits for: the ledger, at ``adopt_next``. Sends: nothing (nobody is there to be told). Next: ``SERVE``."""
+    def lost_intents(self, s) -> list[Kept]:
+        """The intents a lost activation left (a state makes and settles each within one activation), oldest first."""
+        return [k for k in s.record if k.st is St.INTENT]
+
+    def live_calls(self, ctx: TransitionContext[T]) -> set[str] | None:
+        """The calls a live resolver names; None: one names every call."""
+        s, live = ctx.state, set()
+        for e, r in s.resolvers.items():
+            if self.there(ctx, e):
+                if r.calls is None:
+                    return None
+                live |= set(r.calls)
+        return live
+
+    def orphans(self, ctx: TransitionContext[T]) -> list[Kept]:
+        """The unsettled calls nobody can settle through the protocol any more: their calling end and every resolver
+        of them gone."""
+        s, live = ctx.state, self.live_calls(ctx)
+        if live is None:
+            return []
+        return [k for k in s.record if k.st is St.UNCERTAIN and k.call_id and k.call_id not in live
+                and not self.there(ctx, k.job.via)]
+
+    def adoption_due(self, ctx: TransitionContext[T]) -> int | None:
+        """When the ledger is to be read for orphans: ``adopt_next`` while orphans exist and ``adopt_ms`` is set."""
         s = ctx.state
-        self.upkeep(ctx)
-        with effects.reported():            # an unusable ledger: NotHere, nothing committed; another activation tries again
+        return s.adopt_next if s.adopt_ms is not None and self.orphans(ctx) else None
+
+    def adopt_due(self, ctx: TransitionContext[T], now: int) -> bool:
+        """Orphans exist, ``adopt_ms`` is set, and ``now ≥ adopt_next``."""
+        due = self.adoption_due(ctx)
+        return due is not None and now >= due
+
+    def adopt_wanted(self, ctx: TransitionContext[T]) -> bool:
+        """An ``ADOPT`` state's entry condition (tool.md §II.8): the ledger is due to be read for orphans, or the
+        adoption's Wait is to be spawned or given back."""
+        now = timing.clock()
+        return self.adopt_due(ctx, now) or self.adopt_plan(ctx, now) != (None, [])
+
+    def waits_of(self, s, duty: str) -> list[WaitRec]:
+        """The tracked Waits of one duty."""
+        return [w for w in s.waits if isinstance(w.id, str) and w.id.startswith(duty + ":")]
+
+    def wait_plan(self, ctx: TransitionContext[T], duty: str, dues: list[int | None], now: int) -> tuple[int | None, list[WaitRec]]:
+        """``timing.wait_plan`` for one duty: its dues against its own tracked Waits, every tracked Wait counted against
+        ``max_waits`` (tool.md §II.2.7, "Waits of several duties"). Pure."""
+        s, mine = ctx.state, self.waits_of(ctx.state, duty)
+        return timing.wait_plan(dues, mine, max(1, s.max_waits - (len(s.waits) - len(mine))), s.last_spawn_ms, now)
+
+    def adopt_plan(self, ctx: TransitionContext[T], now: int) -> tuple[int | None, list[WaitRec]]:
+        """The Wait of adoption to spawn and those to give back (``wait_plan`` over the adoption due; none once no orphan
+        is left). Pure."""
+        return self.wait_plan(ctx, ADOPTION, [self.adoption_due(ctx)], now)
+
+    # ---- the records of Waits: state changes only (the calling state spawns and gives back) -----------------------
+
+    def next_wait_id(self, s, duty: str) -> str:
+        s.wait_seq += 1
+        return f"{duty}:{s.wait_seq}"
+
+    def track(self, s, id_: str, ep: Endpoint, until_ms: int, now: int) -> None:
+        """The Wait just spawned, in the commit that spawns it (timing.md rule B2)."""
+        s.waits.append(WaitRec(id_, ep, until_ms))
+        s.last_spawn_ms = now
+
+    def untrack(self, s, w: WaitRec) -> None:
+        """The Wait whose end the calling state has given back (or that came back with its ``woke``)."""
+        s.waits = [x for x in s.waits if x != w]
+
+    # ---- reading the ledger --------------------------------------------------------------------------------
+
+    def adopt_found(self, ctx: TransitionContext[T]) -> None:
+        """Reads the ledger row of each orphan and adopts each one resolved (no ledger write). ``NotHere`` when the
+        ledger cannot be used: nothing changed."""
+        s = ctx.state
+        with effects.reported():
             held = effects.ledger()
             for k in self.orphans(ctx):
                 assert k.call_id is not None    # an orphan has a call in the ledger
                 row = held.row(k.call_id)
                 if row is not None and row["resolution"] is not None:
                     self.adopt(s, k.call_id, row["resolution"])
-        s.adopt_next = now_ms() + s.adopt_wait_ms
-        ctx.enter(SERVE)
 
-    # ---- what the state functions read: pure lookups -----------------------------------------------------
-
-    def lost_intents(self, s) -> list[Kept]:
-        """The intents a lost activation left (``SERVE`` makes and settles each within one activation), oldest first."""
-        return [k for k in s.record if k.st is St.INTENT]
-
-    def orphans(self, ctx: TransitionContext[T]) -> list[Kept]:
-        """The unsettled calls nobody can settle through the protocol any more: their calling end and every resolver
-        of them gone."""
-        s = ctx.state
-        live = {c for e, r in s.resolvers.items() if self.there(ctx, e) for c in r.calls}
-        return [k for k in s.record if k.st is St.UNCERTAIN and k.call_id and k.call_id not in live
-                and not self.there(ctx, k.job.via)]
-
-    def after_serving(self, ctx: TransitionContext[T]) -> Any:
-        """``SERVE`` (d): the executor's own next state once nothing is left to serve, or None. A selector: it reads the
-        state and starts nothing."""
-        return None
-
-    def dues(self, ctx: TransitionContext[T]) -> list[int]:
-        """The times (ms, Worker clock) of the timed duties pending (README §8a): the lookup of the orphans'
-        resolutions at ``adopt_next``. An executor adds its own (a retry, a sweep). A pure lookup."""
-        return [ctx.state.adopt_next] if self.orphans(ctx) else []
-
-    def clock_ms(self) -> int:
-        """The clock its ``dues`` are in: the Worker's (an executor with a clock of its own says so)."""
-        return now_ms()
-
-    def rest_timed(self, ctx: TransitionContext[T]) -> None:
-        """The rest of a state function (README §8a, timed duties): with a duty pending, what is done is committed and
-        the activation ends with ``RetryLater(min(time until the earliest due, tick_ms))``: a release with a hint keeps
-        the executor from being offered before it, whatever arrives (scheduler.md §3), so the hint never exceeds a
-        tick; with none, a plain rest (no hint: only a message wakes it)."""
-        wake = timed.wake_ms(self.dues(ctx), self.clock_ms(), ctx.state.tick_ms)
-        if wake is not None:
-            ctx.commit()
-            raise RetryLater(wake, "a timed duty is pending")
-
-    # ---- the shared bookkeeping K (tool.md §II.5): in every state, starting no request -------------------
+    # ---- upkeep (README §8a): in every state, starting no request ---------------------------------------------
 
     def upkeep(self, ctx: TransitionContext[T]):
-        """K1 answers owed, K2 what was read, K3 released results, K4 settled resolvers, K5 releases of our own keys,
-        K6 channels given back. It decides nothing new, and never starts a call or an outside effect."""
+        """README §8a's five jobs and no others: answers owed, released keys, settled resolvers, channels given back,
+        released records. It decides nothing new, never starts a call, and never reads a backend or the ledger."""
         s = ctx.state
         asked = s.next_key
         self.send_answers(ctx)
-        self.keep_what_came(ctx)
-        self.drop_released(s)
-        self.end_resolvers(ctx)
         self.release_keys(ctx)
+        self.end_resolvers(ctx)
         self.close_returned(ctx)
+        self.drop_released(s)
         assert s.next_key == asked, "the shared bookkeeping starts no request"
 
     def next_call(self, s) -> Job | None:
-        """The oldest. Only while the ledger cannot be used do ``READS``, which do not need it, pass the calls that wait for it."""
+        """``LOCAL`` calls first (a settlement call never waits behind an invocation whose backend this Worker cannot
+        reach), then the oldest. Only while the ledger cannot be used do ``READS``, which do not need it, pass the calls
+        that wait for it."""
         if not s.work:
             return None
+        local = next((j for j in s.work if j.req["op"] in self.LOCAL), None)
+        if local is not None:
+            return local
         read = next((j for j in s.work if j.req["op"] in self.READS), None)
         if read is not None and read is not s.work[0]:
             try:
@@ -420,21 +429,30 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         if op == "resolver":
             return self.make_resolver(ctx, job)
         r = s.resolvers.get(job.via)
-        of = r.of if r else job.via         # the ledger knows the channel of the call; ``asked`` has checked this one
         if op == "unsettled":
-            return self.list_unsettled(s, of, r, job.req)
+            return self.list_unsettled(s, r.of if r else job.via, r, job.req)
         if op in EFFECT_OPS:
-            with effects.reported():
-                out, kept = effects.serve(self, s, Job(of, job.key, job.req))
+            with effects.reported():            # the ledger knows the channel of the call; ``asked`` has checked this one
+                out, kept = effects.serve(self, s, Job(self.made_through(s, r, job), job.key, job.req))
             if kept is not None:            # written to the ledger before this commit, which holds the state and the answer
                 self.adopt(s, job.req["call_id"], kept)
             return out
         return self.local(ctx, job)
 
+    def made_through(self, s, r: Resolver | None, job: Job) -> Endpoint:
+        """The end the call a settlement request names was made through: the asking end, or, through a resolver, that
+        call's own (a resolver over every call names calls of any end)."""
+        if r is None:
+            return job.via
+        k = next((k for k in s.record if k.call_id and k.call_id == job.req.get("call_id")), None)
+        return k.job.via if k is not None else r.of
+
     def adopt(self, s, call_id: str, resolution: dict):
-        """The ledger's resolution of ``call_id``: the call is settled, and named by no resolver any more."""
+        """The ledger's resolution of ``call_id``: the call is settled, and named by no resolver any more (one over every
+        call is left as it is)."""
         for r in s.resolvers.values():
-            r.calls = [c for c in r.calls if c != call_id]
+            if r.calls is not None:
+                r.calls = [c for c in r.calls if c != call_id]
         for k in s.record:
             if k.call_id == call_id and k.st is St.UNCERTAIN:
                 self.resolved(k, resolution)
@@ -447,9 +465,10 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             P.ok({"resolved": "superseded", "by": resolution.get("superseded_by")}) if said == "superseded" else P.refused("resolved: " + said)
 
     def list_unsettled(self, s, of: Endpoint, r: Resolver | None, req: dict) -> dict:
-        """The unsettled calls of the end ``of`` (through a resolver: those it names), oldest first by their reservation in
-        the ledger, from after ``cursor``; ``next`` if and only if more are left. A cursor is a reservation's number:
-        valid as long as the ledger is, and a call settled meanwhile is simply not listed again."""
+        """The unsettled calls of the end ``of`` (through a resolver: those it names; through one over every call, every
+        end's), oldest first by their reservation in the ledger, from after ``cursor``; ``next`` if and only if more are
+        left. A cursor is a reservation's number: valid as long as the ledger is, and a call settled meanwhile is simply
+        not listed again."""
         if not is_page(req):
             return P.refused("bad_request")
         limit, after = req.get("limit", PAGE), int(req.get("cursor") or 0)
@@ -458,7 +477,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             held.usable(s.ledger_id, s.ledger_seq, fenced=False)
             found = []
             for k in s.record:
-                if k.job.via == of and k.st is not St.DONE and k.call_id and (r is None or k.call_id in r.calls):
+                if k.st is not St.DONE and k.call_id and (k.job.via == of if r is None else r.calls is None or k.call_id in r.calls):
                     row = held.row(k.call_id)
                     if row is not None and row["seq"] > after:
                         found.append((row["seq"], row["reserved_at"], k))
@@ -488,16 +507,18 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         for name in ("dedup_ttl_ms", "effect_deadline_ms"):
             if (v := self.declared(s, name)) is not None:
                 effects_[name] = v
-        return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}}
+        return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}, "timed": {"adopt_ms": s.adopt_ms}}
 
     # ---- who may say what happened to an effect -----------------------------------------------
-    def beyond(self, r: Resolver, req) -> str | None:
-        """Why the holder of this resolver may not ask this. A call it was not given is as one that never was."""
+    def beyond(self, s, r: Resolver, req) -> str | None:
+        """Why the holder of this resolver may not ask this. A call it was not given is as one that never was; one over
+        every call passes any call that is not settled."""
         if req["op"] in ("resolver", "unsettled"):
             return None                     # ``make_resolver`` gives no more than ``r`` has; ``unsettled`` lists only its calls
         if RIGHTS.get(req["op"]) not in r.rights:
             return "not_permitted"
-        return None if req.get("call_id") in r.calls else "unknown_call"
+        given = {k.call_id for k in s.record if k.st is not St.DONE and k.call_id} if r.calls is None else r.calls
+        return None if req.get("call_id") in given else "unknown_call"
 
     def make_resolver(self, ctx: TransitionContext[T], job):
         """A new channel for some of the calls of the one asked through, and some of its rights. The channel,
@@ -508,11 +529,16 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return P.refused("bad_request")
         r = s.resolvers.get(job.via)
         of = r.of if r else job.via
-        if not {*calls} <= ({*r.calls} if r else {k.call_id for k in s.record if k.job.via == of and k.st is St.UNCERTAIN}):
+        if r is not None and r.calls is None:   # one over every call: any unsettled call of any end
+            given = {k.call_id for k in s.record if k.st is St.UNCERTAIN and k.call_id}
+            of = next(k.job.via for k in s.record if k.call_id == calls[0]) if {*calls} <= given else of
+        else:
+            given = {*r.calls} if r else {k.call_id for k in s.record if k.job.via == of and k.st is St.UNCERTAIN}
+        if not {*calls} <= given:
             return P.refused("unknown_call")
         if r and not {*rights} <= {*r.rights}:
             return P.refused("not_permitted")
-        if any(o.by == job.via and {*calls} <= {*o.calls} and {*rights} <= {*o.rights} for o in s.resolvers.values()):
+        if any(o.by == job.via and (o.calls is None or {*calls} <= {*o.calls}) and {*rights} <= {*o.rights} for o in s.resolvers.values()):
             return P.refused("already_given")
         if len(s.resolvers) >= RESOLVERS:
             return P.refused("too_many_resolvers")
@@ -521,10 +547,10 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         return P.ok({"ep": P.ref(mine.dual)})
 
     def end_resolvers(self, ctx: TransitionContext[T]):
-        """One whose calls are all settled goes back to its holder, who closes it."""
+        """One whose calls are all settled goes back to its holder, who closes it (one over every call never does)."""
         s = ctx.state
         for e, r in list(s.resolvers.items()):
-            if not r.calls and not ctx.view.unread(e) and self.there(ctx, e):
+            if r.calls is not None and not r.calls and not ctx.view.unread(e) and self.there(ctx, e):
                 ctx.transfer(e, via=e)
                 del s.resolvers[e]
 
@@ -620,3 +646,75 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def closed(self, s, ends):
         super().closed(s, ends)
         s.resolvers = {e: r for e, r in s.resolvers.items() if e not in ends}
+
+
+S_ = TypeVar("S_", bound="ToolSteps")
+
+
+class ToolSteps(ToolState):
+    """The reference Tool's state: ``ToolState`` and its control state (tool.md §II.7). A subclass sets the format."""
+    omit_defaults = (*ToolState.omit_defaults, "step")
+    step: str = SERVE                       # SERVE, RECOVER (only while an intent exists), ADOPT
+
+
+class Tool(ToolService[S_]):
+    """The reference Tool executor (tool.md §II.4–§II.12): ``ToolService`` with three states of its own. A subclass with
+    ``OPS`` and ``invoke`` is a working Tool. Its one timed duty is adoption, woken by a Wait ``ADOPT`` keeps."""
+    BASE = True
+    control_field = "step"
+
+    @state(SERVE)
+    def serving(self, ctx: TransitionContext[S_]):
+        """Serve each call in ``work``, one commit per call (§II.3.1).
+        Waits for: calls (H8), answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests with no hint."""
+        s = ctx.state
+        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+            return ctx.enter(RECOVER)
+        self.upkeep(ctx)                    # (b)
+        self.keep_what_came(ctx)
+        while (job := self.next_call(s)) is not None:      # (c) one commit per call
+            s.work.remove(job)
+            self.serve_call(ctx, job)
+            ctx.commit()
+        self.upkeep(ctx)                    # (d)
+        if (then := self.select(ctx)) is not None:
+            return ctx.enter(then)
+
+    def select(self, ctx: TransitionContext[S_]) -> str | None:
+        """``ADOPT`` when the ledger is due to be read for orphans, or when the adoption's Wait is to be spawned or given
+        back; else None. A pure lookup."""
+        return ADOPT if self.adopt_wanted(ctx) else None
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[S_]):
+        """Answer ``uncertain`` once for each intent a lost activation left (§II.3.1, recovery).
+        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[S_]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller (nobody is there to be told); spawns a
+        ``std.wait``, or gives a tracked one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        until, back = self.adopt_plan(ctx, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, ADOPTION)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        ctx.enter(SERVE)

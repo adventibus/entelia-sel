@@ -18,17 +18,17 @@ import threading
 import pypdfium2 as pdfium
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
-from entelia_std.tool import ToolService, ToolState
+from entelia_std.tool import Tool, ToolSteps
 
 MAX_BYTES = 20 * 1024 * 1024
 PDFIUM = threading.Lock()  # one PDFium call at a time in this process
 
 
-class PdfState(ToolState):
-    format: int = 4
+class PdfState(ToolSteps):
+    format: int = 5
 
 
-class Pdf(ToolService[PdfState]):
+class Pdf(Tool[PdfState]):
     type = "acme.pdf"
     effect = "read"
     OPS = frozenset({"text"})

@@ -1,5 +1,6 @@
-"""SEL's reference Tool against tool.md Part II, in one process without a server: one test per handler row (H1–H15),
-the state function ``serve`` with a Worker lost after each of its commits, the three facts of a recovery (what
+"""SEL's reference Tool against tool.md Part II, in one process without a server: one test per handler row (H1–H16),
+the state function ``serve`` with a Worker lost after each of its commits, the library and the reference ``Tool``'s own
+states (§II.12 changes 1–6), adoption woken by a ``std.wait``, the three facts of a recovery (what
 happened, the fence, repeat safety), ``reconcile``, ``unsettled``, ``describe`` and the bound of unsettled calls."""
 
 from __future__ import annotations
@@ -11,20 +12,20 @@ import pytest
 from entelia import errors
 from entelia.testing.system import Crash, crash_everywhere
 from entelia.wire import Payload
-from entelia_std import bounds, effects, effects_admin, runtime, timed, tool
+from entelia_std import bounds, effects, effects_admin, keyed, record, runtime, timing, tool
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from entelia_std.tool import UNRESOLVED, NotSent, Rejected, ToolService, ToolState, Unknown
-from inprocess import Bench, judged, steps, taken_within_a_tick
+from entelia_std.tool import UNRESOLVED, NotSent, Rejected, Resolver, Tool, ToolService, ToolState, ToolSteps, Unknown
+from inprocess import Bench, judged, steps
 
 N = itertools.count()       # a ledger for each run of a scenario
 RAN: list = []              # what the Tools below did outside, in order: it outlives any Worker
 SAID = {"gone": True, "reconcile": "unknown", "outdated": False}     # what the backend says when asked
 
 
-class Once(ToolService[ToolState]):
+class Once(Tool[ToolSteps]):
     type = "t.once"
     effect = "nonrepeatable"
     OPS = frozenset({"do", "note", "look"})
@@ -88,7 +89,7 @@ class Versioned(Once):
         return SAID["outdated"]
 
 
-class Store(ToolService[ToolState]):
+class Store(Tool[ToolSteps]):
     type = "t.store"
     effect = "idempotent"
     OPS = frozenset({"put", "get"})
@@ -99,7 +100,7 @@ class Store(ToolService[ToolState]):
         return P.ok({"op": job.req["op"]})
 
 
-class Reader(ToolService[ToolState]):
+class Reader(Tool[ToolSteps]):
     type = "t.reader"
     effect = "read"
     OPS = frozenset({"get"})
@@ -115,6 +116,41 @@ class Reader(ToolService[ToolState]):
 def fresh():
     RAN.clear()
     SAID.update(gone=True, reconcile="unknown", outdated=False)
+
+
+HINTS: list = []            # every RetryLater an activation of a test's Tool ended with, over the whole module
+
+
+@pytest.fixture(autouse=True)
+def upkeep_watched(monkeypatch):
+    """Over every commit of this suite (tool.md change 1): ``upkeep`` never commits what was read (``keep_what_came``
+    is the answering state's, never upkeep's: its own commits only send answers) and never starts a request
+    (``next_key`` unchanged); and no activation ends with a ``RetryLater``: a quiet Tool rests with no hint."""
+    shared, keep, inside = ToolService.upkeep, ToolService.keep_what_came, []
+
+    def watched(self, ctx):
+        before = ctx.state.next_key
+        inside.append(ctx)
+        try:
+            shared(self, ctx)
+        finally:
+            inside.pop()
+        assert ctx.state.next_key == before, "the shared bookkeeping starts no request"
+
+    def kept(self, ctx):
+        assert not inside, "upkeep commits what was read"
+        return keep(self, ctx)
+    monkeypatch.setattr(ToolService, "upkeep", watched)
+    monkeypatch.setattr(ToolService, "keep_what_came", kept)
+    run = Tool._run
+
+    def hinted(self, act):
+        try:
+            return run(self, act)
+        except errors.RetryLater as r:
+            HINTS.append((self.type, r.after_ms))
+            raise
+    monkeypatch.setattr(Tool, "_run", hinted)
 
 
 @pytest.fixture
@@ -644,41 +680,107 @@ def test_recover_closes_each_intent_in_a_commit_of_its_own(effect_ledger):
     assert len(recovering) == 2             # one reply in each
 
 
-def test_an_orphan_is_adopted_after_the_operators_ledger_write_never_sooner_than_adopt_next(effect_ledger, ledger, monkeypatch):
-    clock = {"now": 1_000_000}
-    monkeypatch.setattr(tool, "now_ms", lambda: clock["now"])
-    b = bench()
-    cid = unsure(b, 1)
-    b.give_back("a")                        # nobody can settle it through the protocol any more
-    assert b.kept() == [(1, "uncertain")] and b.state.adopt_next == 1_000_000 + tool.ADOPT_WAIT_MS
-    assert tool.ADOPT in steps(b.s) and b.own["a"] in b.s.incoming                  # looked up once; the channel stays
+def operator_says(ledger: Ledger, cid: str) -> None:
     ledger.resolve(cid, {"resolution_id": "op-1", "call_id": cid, "disposition": "happened", "by": "operator",
                          "at": 1, "basis": "statement", "retry": "none"})
-    clock["now"] += tool.ADOPT_WAIT_MS - 1
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The Workers' clock (``timing.clock``): the system's time, from 1 000 000 ms."""
+    at = {"b": None, "now": None}           # ``now``: a clock the test holds, whatever the system's time
+
+    def clock() -> int:
+        if at["now"] is not None:
+            return at["now"]
+        return 1_000_000 + (at["b"].s.time if at["b"] is not None else 0)
+    monkeypatch.setattr(timing, "clock", clock)
+    return at
+
+
+def test_an_orphan_is_adopted_after_the_operators_ledger_write_never_sooner_than_adopt_next(effect_ledger, ledger, clock):
+    b = clock["b"] = bench()
+    cid = unsure(b, 1)
+    b.give_back("a")                        # nobody can settle it through the protocol any more
+    first = b.state.adopt_next - tool.ADOPT_MS
+    assert b.kept() == [(1, "uncertain")] and first > 1_000_000
+    assert tool.ADOPT in steps(b.s) and b.own["a"] in b.s.incoming                  # looked up once; the channel stays
+    operator_says(ledger, cid)
+    clock["now"] = b.state.adopt_next - 1
     assert one(b, "b", 1, {"op": "describe"})["ok"] and [k.call_id for k in b.state.record if k.st is St.UNCERTAIN] == [cid]
     # not before ``adopt_next``
     clock["now"] += 1
-    assert one(b, "b", 2, {"op": "describe"})["ok"]                                # the first activation after it
+    assert one(b, "b", 2, {"op": "describe"})["ok"]
     assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.own["a"] not in b.s.incoming   # adopted; K closed it
     judged(b.s)
 
 
-def test_a_pending_lookup_wakes_by_itself_and_new_input_waits_a_tick_at_most(effect_ledger, ledger, monkeypatch):
-    """README §8a: with an orphan, ``SERVE`` rests with ``RetryLater(min(adopt_next − now, tick))``: the lookup is made at
-    ``adopt_next`` with no other traffic, and a call that arrives meanwhile is answered within a tick."""
-    b = bench()
-    monkeypatch.setattr(tool, "now_ms", lambda: 1_000_000 + b.s.time)
+def test_adoption_is_woken_by_a_wait_with_no_other_traffic(effect_ledger, ledger, clock):
+    """tool.md change 3: ``ADOPT`` keeps a ``std.wait`` for ``adopt_next``; its ``woke`` alone wakes the Tool, which
+    adopts, gives no further Wait (no orphan left), and closes the Wait's channel. It never rests with a hint."""
+    b = clock["b"] = bench()
     cid = unsure(b, 1)
     b.give_back("a")
-    assert b.state.adopt_next > 1_000_000 + b.s.time + timed.TICK_MS
-    assert b.s.executors["it"].not_before - b.s.rested_at["it"] <= timed.TICK_MS
-    assert taken_within_a_tick(b, "b", (1, {"op": "describe"}), timed.TICK_MS)["ok"]
-    ledger.resolve(cid, {"resolution_id": "op-1", "call_id": cid, "disposition": "happened", "by": "operator",
-                         "at": 1, "basis": "statement", "retry": "none"})
-    b.s.time = b.state.adopt_next - 1_000_000           # nothing arrives: woken by its own time
+    [w] = b.state.waits
+    assert w.until_ms == b.state.adopt_next and w.id == "adopt:1" and len(b.s.named("std.wait")) == 1
+    operator_says(ledger, cid)
+    b.s.time = w.until_ms - 1_000_000       # nothing arrives: the Wait's time comes
     b.s.run()
     assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.own["a"] not in b.s.incoming
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and len(b.s.sent(P.Woke)) == 1
+    assert "it" not in b.s.rested_at and HINTS == []
     judged(b.s)
+
+
+def test_an_orphan_still_unresolved_gets_the_next_wait_at_its_next_look(effect_ledger, ledger, clock):
+    b = clock["b"] = bench()
+    unsure(b, 1)
+    b.give_back("a")
+    [w] = b.state.waits
+    b.s.time = w.until_ms - 1_000_000
+    b.s.run()
+    [w2] = b.state.waits
+    assert w2.id == "adopt:2" and w2.until_ms == b.state.adopt_next >= w.until_ms + tool.ADOPT_MS
+    assert len(b.s.named("std.wait")) == 1 and HINTS == []
+
+
+def test_a_stale_woke_is_digested_and_dropped(effect_ledger, clock):
+    """H16: a ``woke`` that matches no tracked Wait (another end, an id given back) is read and counted, and changes
+    nothing else."""
+    b = clock["b"] = bench()
+    unsure(b, 1)
+    b.give_back("a")
+    [w] = b.state.waits
+    b.send("b", P.Woke(id=w.id))            # the id, over an end that is no Wait's
+    b.send("b", P.Woke(id="adopt:99"))
+    b.send("b", P.Woke(id={"no": "id"}))
+    b.s.run()
+    assert b.state.strays == 3 and b.state.waits == [w] and b.me.read(P.Reply) == []
+    assert one(b, "b", 1, {"op": "describe"})["ok"]
+
+
+def test_adopt_gives_back_its_wait_when_no_orphan_is_left(effect_ledger, ledger, clock):
+    """change 3: once no orphan needs it, ``ADOPT`` gives the tracked Wait's end back; the Wait ends with no ``woke``."""
+    b = clock["b"] = bench()
+    cid = unsure(b, 1)
+    b.give_back("a")
+    [w] = b.state.waits
+    late = lambda n: not b.s.context(n).closed()     # noqa: E731  # a slow Worker: the Wait has not woken yet
+    b.s.sleeping = lambda n: n in b.s.named("std.wait") and late(n)
+    operator_says(ledger, cid)
+    b.s.time = w.until_ms - 1_000_000
+    assert one(b, "b", 1, {"op": "describe"})["ok"]                 # this activation adopts
+    assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.state.waits == []
+    assert b.s.named("std.wait") == [] and b.s.sent(P.Woke) == [] and HINTS == []
+    judged(b.s)
+
+
+def test_adoption_off_spawns_no_wait(effect_ledger, clock):
+    b = clock["b"] = bench(make=lambda own: ToolSteps(adopt_ms=None))
+    unsure(b, 1)
+    b.give_back("a")
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and tool.ADOPT not in steps(b.s)
+    assert one(b, "b", 1, {"op": "describe"})["ok"]["timed"] == {"adopt_ms": None}
 
 
 def test_the_shared_bookkeeping_starts_no_request(effect_ledger):
@@ -701,7 +803,143 @@ def test_the_shared_bookkeeping_starts_no_request(effect_ledger):
         c.s.run()
 
 
-def test_adopt_wait_ms_is_fixed_at_creation():
+def test_adopt_ms_and_max_waits_are_fixed_at_creation():
     t = Once()
-    assert t.check(None, ToolState()) and not t.check(None, ToolState(adopt_wait_ms=0))
-    assert not t.check(ToolState(), ToolState(adopt_wait_ms=5)) and t.check(ToolState(adopt_wait_ms=5), ToolState(adopt_wait_ms=5))
+    off, zero = ToolSteps(adopt_ms=None), ToolSteps(adopt_ms=0)
+    assert t.check(None, ToolSteps()) and t.check(off, off) and not t.check(zero, zero)
+    assert not t.check(ToolSteps(), ToolSteps(adopt_ms=5)) and t.check(ToolSteps(adopt_ms=5), ToolSteps(adopt_ms=5))
+    assert not t.check(ToolSteps(), off) and not t.check(ToolSteps(max_waits=0), ToolSteps(max_waits=0))
+    assert not t.check(ToolSteps(), ToolSteps(max_waits=3)) and t.check(ToolSteps(max_waits=3), ToolSteps(max_waits=3))
+
+
+# ---- tool.md §II.12: the library and the reference Tool -------------------------------------------------------
+
+
+def test_the_library_declares_no_state():
+    """change 1: no ``@state`` and no ``control_field`` in ``keyed``, ``record``, ``tool.ToolService``: each executor
+    declares its own (``Tool`` here)."""
+    for c in (keyed.Service, record.Recorded, ToolService):
+        assert not [k for k in getattr(c, "_table", {}) if k[0] == "state"], c
+        assert getattr(c, "control_field", None) in (None, ""), c
+    assert sorted(k[1] for k in Tool._table if k[0] == "state") == [tool.ADOPT, tool.RECOVER, tool.SERVE]
+    assert Tool.control_field == "step" and ToolSteps().step == tool.SERVE and "step" not in ToolState.field_schemas()
+    for gone in ("serve", "recovering", "adopting", "after_serving", "dues", "clock_ms", "rest_timed"):
+        assert gone not in vars(ToolService), gone
+    assert not hasattr(tool, "LEDGER_AGAIN_MS") and "tick_ms" not in ToolState.field_schemas()
+
+
+def test_upkeep_never_commits_what_was_read_and_never_starts_a_request(effect_ledger):
+    """change 1: watched over every commit of this module (``upkeep_watched``); here a scenario through every job."""
+    b = bench(Reconciling)
+    b.ask("a", (1, do()), (2, do("y")))
+    b.send("a", P.Release(2))
+    cid = unsure(b, 3)
+    r = resolver(b, "a", 4, [cid])
+    b.ask(r, (1, check(cid, "happened")), (2, decision(cid, "happened")))
+    b.give_back("a")
+    assert calls_sent_by_it(b) == [] and not [k for k in b.state.record if k.st is St.UNCERTAIN]
+
+
+def test_a_quiet_tool_releases_with_no_hint(effect_ledger, clock):
+    """change 1: no ``RetryLater`` in any trace of this module (``upkeep_watched`` records every one); here a Tool
+    with an orphan, which waits on its ``std.wait``, not on a tick."""
+    b = clock["b"] = bench()
+    b.ask("a", (1, do()))
+    unsure(b, 2)
+    b.give_back("a")
+    assert b.state.waits and "it" not in b.s.rested_at and HINTS == []
+
+
+def test_serve_selects_only_after_its_batch(effect_ledger, clock, monkeypatch):
+    """change 2: ``Tool.select`` is read once ``work`` is empty: a due adoption never comes between calls."""
+    b = clock["b"] = bench()
+    unsure(b, 1)
+    b.give_back("a")                        # an orphan: the adoption due at ``adopt_next``
+    b.s.time = b.state.adopt_next - 1_000_000
+    seen, select = [], Tool.select
+
+    def watched(self, ctx):
+        seen.append((len(ctx.state.work), self.adopt_due(ctx, timing.clock())))
+        return select(self, ctx)
+    monkeypatch.setattr(Tool, "select", watched)
+    b.s.sleeping = lambda n: n in b.s.named("std.wait") and not b.s.context(n).closed()
+    out = b.ask("b", *[(k, do(str(k))) for k in range(1, 4)])
+    assert sorted(out) == [1, 2, 3] and seen and all(n == 0 for n, _ in seen) and seen[0][1]
+    assert steps(b.s)[-2:] == [tool.ADOPT, tool.SERVE]
+
+
+def test_keep_what_came_precedes_the_first_answer_of_each_answering_state(effect_ledger, monkeypatch):
+    """change 2: ``SERVE`` and ``RECOVER`` call ``keep_what_came`` before the first answer they make."""
+    events: list = []
+    for name in ("keep_what_came", "serve_call", "recover"):
+        f = getattr(ToolService, name)
+        monkeypatch.setattr(ToolService, name, lambda self, ctx, *a, _f=f, _n=name: (events.append((_n, ctx)), _f(self, ctx, *a))[1])
+
+    def left(own):
+        job = Job(own.a, 1, do())
+        return ToolSteps(record=[Kept(job, St.INTENT, call_id=effects.Call(Once(), ToolState(), job, "nonrepeatable", [1, 0]).call_id,
+                                      made=[1, 0])])
+    b = bench(make=left)
+    b.send("a", (2, do("y")), (3, do("z")))
+    b.s.run()
+    answering = [(n, c) for n, c in events if n != "keep_what_came"]
+    assert {n for n, _ in answering} == {"serve_call", "recover"}
+    for n, c in answering:
+        first = next(i for i, (m, d) in enumerate(events) if d is c)
+        assert events[first][0] == "keep_what_came", n
+
+
+def test_a_check_effect_behind_an_invoke_whose_backend_is_unreachable_is_answered(effect_ledger):
+    """change 4: ``next_call`` takes ``LOCAL`` calls first: a settlement call is answered although an invocation read
+    before it cannot be made on this Worker (``NotHere``, nothing committed)."""
+    class Away(Once):
+        type = "t.away"
+
+        def reachable(self, s, job):
+            if job.req.get("text") == "away":
+                raise runtime.NotHere("the backend is not reachable from this Worker")
+    b = bench(Away)
+    cid = unsure(b, 1)
+    b.send("a", (2, do("away")), (3, check(cid, "happened")))
+    with pytest.raises(runtime.NotHere):    # the Worker leaves the activation (Transient); another Worker takes it
+        b.s.run()
+    got = {m.key: m.out for m in b.me.read(P.Reply)}
+    assert 3 in got and "ok" in got[3] and 2 not in got and RAN == [1]
+    assert [j.key for j in b.state.work] == [2]
+
+
+def test_an_own_ledger_call_appears_in_the_operator_report(effect_ledger, ledger):
+    """change 5: a call the executor makes for itself (no calling end) is reserved, run and reported like any other."""
+    class Engine:
+        def point(self):
+            return {"generation": 1, "journal_length": 1, "horizon": 0}
+
+        def outcome(self, x, n):
+            return {"status": "applied", "record": None, "generation": 1}
+    s = ToolSteps()
+    c = effects.Call.own(Once(), s, "release:1", {"op": "do", "text": "x"}, "nonrepeatable", [1, 0])
+    c.reserve()
+    c.run(lambda: P.UNCERTAIN, [1, 1])
+    row = ledger.row(c.call_id)
+    assert row["identity"]["end"] is None and row["identity"]["key"] == "release:1"
+    [shown] = [e for e in effects_admin.report(ledger, Engine())["effects"] if e["call_id"] == c.call_id]
+    assert shown["uncertain"] and shown["key"] == "release:1" and shown["op"] == "do"
+    assert effects_admin.executable({"executors": {"local": {}}, "channels": {}}, {}, row)
+
+
+def test_a_resolver_over_every_call_settles_any_end_and_is_never_given_back(effect_ledger):
+    """change 6: a resolver whose ``calls`` is null (given at creation) checks and settles any unsettled call, of any
+    end, now and later; lists them all; and stays when none is left."""
+    b = bench(make=lambda own: ToolSteps(resolvers={own.b: Resolver(own.b, own.b, None, ["check", "settle"])}))
+    first = unsure(b, 1)
+    assert one(b, "b", 1, {"op": "unsettled"})["ok"]["calls"][0]["call_id"] == first
+    assert allowed(one(b, "b", 2, check(first, "happened")))["allowed"] is True
+    assert one(b, "b", 3, decision(first, "happened")) == P.ok({"recorded": "r1"})
+    assert [(k.job.key, k.st.value) for k in b.state.record if k.job.via == b.own["a"]] == [(1, "done")]
+    assert b.own["b"] in b.state.resolvers and b.own["b"] in b.s.incoming
+    later = unsure(b, 2)                    # a call made after the resolver was given
+    assert one(b, "b", 4, decision(later, "happened", id_="r2")) == P.ok({"recorded": "r2"})
+    assert one(b, "b", 5, do()) == P.refused("not_permitted")
+    b.give_back("a")
+    assert b.own["b"] in b.state.resolvers and not [k for k in b.state.record if k.job.via == b.own["a"]]
+    assert b.state.waits == []              # a live resolver over every call: no call is an orphan

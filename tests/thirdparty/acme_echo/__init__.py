@@ -4,14 +4,14 @@ system definition and granted to sessions by the Session Provider's configuratio
 
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
-from entelia_std.tool import ToolService, ToolState
+from entelia_std.tool import Tool, ToolSteps
 
 
-class EchoState(ToolState):
-    format: int = 4
+class EchoState(ToolSteps):
+    format: int = 5
 
 
-class Echo(ToolService[EchoState]):
+class Echo(Tool[EchoState]):
     type = "acme.echo"
     effect = "read"
     OPS = frozenset({"echo"})
