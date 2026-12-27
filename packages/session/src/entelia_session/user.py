@@ -29,9 +29,11 @@ two ends of one channel at once. Its alias stays bound in the Engine (engine.md 
 
 **Handlers only digest; the state functions act** (README §8a). The control field is ``step``, one state per
 responsibility (session.md B.5); ``phase`` is only how far the session has gone. ``SELECT`` runs the bookkeeping K
-(``upkeep``: answers owed, releases, returned ends, withdrawn questions, finished lanes; it starts no request) and enters
-the one state that has work; that state does its one step and enters ``SELECT`` again, so every step has its own
-recovery point. The pure ``*_due`` methods say what each state has to do; ``SELECT`` and the state read the same one.
+(``upkeep``: answers owed, releases, returned ends closed with the fields naming them; it starts no request and makes no
+commit) and enters the one state that has work, ``INTAKE`` first; that state does its one step and enters ``SELECT``
+again, so every step has its own recovery point. Applying revocations, withdrawing questions whose asker is gone and
+dropping finished lanes are states of their own (``INTAKE``, ``WITHDRAW``, ``DROP_LANES``). The pure ``*_due`` methods
+say what each state has to do; ``SELECT`` and the state read the same one.
 
 Everything a user may see is in what ``U`` has committed (K4 egress, SEL21.4)."""
 
@@ -109,7 +111,7 @@ class For:
 OF_A_REQUEST = (For.DERIVE, For.SETTINGS, For.TASK, For.CONVERSATION, For.FILE)
 # the calls each state alone starts (B.5; ``check``): every other state, ``SELECT`` included, starts none
 STARTS_CALLS = {Step.ASK_ENDS: {For.DERIVE, For.SETTINGS}, Step.SPAWN: {For.TASK}, Step.RELAY: {For.CONVERSATION},
-                Step.FILES: {For.FILE}, Step.SETTLE: {For.CHECK, For.RECORD}, Step.ASK_UNTOLD: {For.UNTOLD},
+                Step.FILES: {For.FILE}, Step.SETTLE: {For.CHECK}, Step.RECORD: {For.RECORD}, Step.ASK_UNTOLD: {For.UNTOLD},
                 Step.CLOSE_CONVERSATIONS: {For.CLOSE}, Step.CLOSE_SERVICES: {For.CLOSER}}
 
 
@@ -331,6 +333,11 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def limits(self, s: SessionState) -> dict[str, int]:
         return L.limits(s.limits)
 
+    def accepts_input(self, state: SessionState) -> bool:
+        """R0: an input is judged against the view of its commit. What an earlier intake made (``fresh``) is in the view
+        only once ``INTAKE`` has committed, so until then no input is taken: it waits, never refused for a mark."""
+        return super().accepts_input(state) and not state.fresh
+
     # ---- requests, as they come --------------------------------------------------------------------------------
 
     @on_input()
@@ -503,7 +510,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def revoke(s: SessionState, value: dict) -> dict:
         """§3: the named operations (all, without ``scope``) leave ``to``'s delegations, with the same timing as a
         delegation: from the next commit's requests on. So the change is marked here (the commit's view still has the
-        delegation, R8) and made by K1 (``upkeep``); the answer names what goes."""
+        delegation, R8) and made by ``INTAKE``; the answer names what goes."""
         scope = value.get("scope")
         if scope is not None and (not isinstance(scope, list) or not all(q in DELEGABLE for q in scope)):
             return P.refused("bad_request")
@@ -586,7 +593,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     @handle(P.Respond)
     def on_respond(self, ctx: HandlerContext[SessionState], m: P.Respond) -> None:
         """R4: U's own, unread when the service gave its end of ι back: it resolved nothing. Consumed, so that ι has
-        nothing unread and ``withdraw`` can settle its prompt (B.9: never deferred)."""
+        nothing unread and ``WITHDRAW`` can settle its prompt (B.9: never deferred)."""
 
     @staticmethod
     def responded(s: SessionState, p: Prompt, seq: Any, out: dict) -> None:
@@ -769,22 +776,13 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     # ---- the bookkeeping K, at the top of every state (B.5) -----------------------------------------------------------
 
     def upkeep(self, ctx: TransitionContext[SessionState]) -> None:
-        """K, in every state, ``SELECT`` included. It starts no request to another executor and no outside effect: it
-        sends only answers already decided and ``release``, and closes or gives back ends that came back.
-        K1: the revocations of the commit before applied, ``fresh`` cleared (a large intake gets a commit of its own).
-        K2: answers owed, ``release`` (``tend``). K3: each end whose other end came back closed, the one field naming it
-        cleared (``closed``); a question whose asker gave ι back withdrawn (R4). K4: finished lanes dropped."""
-        s = ctx.state
-        self.revoked(s)
-        s.fresh = []
-        if bounds.size(s.to_value()) > bounds.payload() // 16:
-            ctx.commit()                    # what came has a commit of its own
+        """K, in every state, ``SELECT`` included: only README §8a's five things, and no commit of its own. It sends
+        answers already decided and ``release`` (``tend``), and closes the channels whose other end came back, with the
+        one field naming each (``closed``). Strays are counted by the handlers. It starts no request."""
         self.tend(ctx)
-        self.withdraw(ctx)
-        self.drop_lanes(ctx)
 
     def closed(self, s: SessionState, ends: set) -> None:
-        """K3: an end whose other end came back is closed; the one field that names it is cleared."""
+        """K: an end whose other end came back is closed; the one field that names it is cleared."""
         super().closed(s, ends)
         s.spawned = [e for e in s.spawned if e not in ends]
         s.untold = [u for u in s.untold if u.end not in ends]
@@ -800,25 +798,6 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             s.r = None
         if s.admin_to in ends:
             s.admin_to = None
-
-    def withdraw(self, ctx: TransitionContext[SessionState]) -> None:
-        """K3, R4: the asker is gone (the service returned its end of ι). No response to the question has a result; each
-        observes the withdrawal."""
-        for p in ctx.state.prompts:
-            if p.status == "pending" and self.whole(ctx, p.iota):
-                self.settle_prompt(ctx.state, p, "withdrawn")
-
-    @staticmethod
-    def drop_lanes(ctx: TransitionContext[SessionState]) -> None:
-        """K4, R5: a finished lane survives the commit that finished it (its ``by`` and ``low`` are the recorded
-        acknowledgement)."""
-        s = ctx.state
-        done = [n for n, ln in s.lanes.items() if L.finished(ln)]
-        for n in done:
-            s.lanes[n].over = True
-        if done:
-            ctx.commit()
-            s.lanes = {n: ln for n, ln in s.lanes.items() if n not in done}
 
     # ---- what each state has to do: pure reads of the state and the view (B.5) ------------------------------------------
 
@@ -850,6 +829,15 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     @staticmethod
     def conversation(s: SessionState, r: Request) -> Conversation | None:
         return s.conversations.get(r.conversation) if r.conversation is not None else None
+
+    def withdrawals_due(self, ctx: TransitionContext[SessionState]) -> list[Prompt]:
+        """``WITHDRAW``'s work (R4): pending prompts whose asker gave ι back (both ends here, nothing unread)."""
+        return [p for p in ctx.state.prompts if p.status == "pending" and self.whole(ctx, p.iota)]
+
+    @staticmethod
+    def lanes_due(s: SessionState) -> list[str]:
+        """``DROP_LANES``'s work (R5): lanes finished by an earlier commit, and those already marked ``over``."""
+        return [n for n, ln in s.lanes.items() if ln.over or L.finished(ln)]
 
     def responses_due(self, ctx: TransitionContext[SessionState]) -> list[tuple[Prompt, Request]]:
         """``RESPOND``'s work: per pending prompt with nothing sent and ι held, its first accepted response (by ``seq``)."""
@@ -934,17 +922,18 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     def settles_due(self, ctx: TransitionContext[SessionState]) -> bool:
         """``SETTLE``'s work: an accepted ``resolve`` of an effect ``U`` owns (no conversation) that is not waiting for a
-        check already asked; or a decided effect not recorded, with no ``RECORD`` out."""
+        check already asked."""
         s = ctx.state
         for _, r in self.each(s, Stage.ACCEPTED, "resolve"):
             assert r.resolve is not None    # a resolve is taken only with one
             e = next((e for e in s.effects if e.call_id == r.resolve["call_id"]), None)
             if self.conversation(s, r) is None and not (e is not None and e.decision is None and ctx.owns(e.end) and e.asked is not None):
                 return True
-        return bool(self.records_due(ctx))
+        return False
 
     @staticmethod
     def records_due(ctx: TransitionContext[SessionState]) -> list[Unresolved]:
+        """``RECORD``'s work: decisions committed and not recorded, with no ``RECORD`` out and the resolver held."""
         s = ctx.state
         telling = {c.about for c in s.calls.values() if c.purpose == For.RECORD}
         return [e for e in s.effects if e.decision is not None and e.unrecorded is None and e.call_id not in telling and ctx.owns(e.end)]
@@ -968,6 +957,12 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def next_step(self, ctx: TransitionContext[SessionState]) -> Step | None:
         """``SELECT``'s choice, in B.5's priority order: the first state with work, or none."""
         s = ctx.state
+        if s.fresh:
+            return Step.INTAKE
+        if self.withdrawals_due(ctx):
+            return Step.WITHDRAW
+        if self.lanes_due(s):
+            return Step.DROP_LANES
         if s.handovers:
             return Step.HAND_OVER
         if self.responses_due(ctx):
@@ -978,7 +973,8 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             stop, gone = self.retirements_due(ctx)
             for due, step in ((stop or gone, Step.RETIRE), (self.files_due(ctx), Step.FILES), (self.asks_due(ctx), Step.ASK_ENDS),
                               (self.spawns_due(ctx), Step.SPAWN), (self.relays_due(s), Step.RELAY),
-                              (self.settles_due(ctx), Step.SETTLE), (s.untold and self.untold_room(s), Step.ASK_UNTOLD)):
+                              (self.settles_due(ctx), Step.SETTLE), (self.records_due(ctx), Step.RECORD),
+                              (s.untold and self.untold_room(s), Step.ASK_UNTOLD)):
                 if due:
                     return step
         if s.phase is Phase.ENDING:
@@ -1011,6 +1007,41 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
         self.upkeep(ctx)
         if (step := self.next_step(ctx)) is not None:
             ctx.enter(step)
+
+    @state(Step.INTAKE)
+    def take_intake(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: ``fresh`` (what the last intake made). Sends: nothing. The revocations it recorded applied, then
+        ``fresh`` cleared, in one commit: from the next commit on, inputs are judged with it in their view. Next:
+        SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        self.revoked(s)
+        s.fresh = []
+        ctx.enter(Step.SELECT)
+
+    @state(Step.WITHDRAW)
+    def withdraw_prompts(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a pending prompt whose asker gave ι back (R4). Sends: nothing (its dispatched responses observe
+        ``withdrawn``, and their answers are K's). Next: SELECT."""
+        self.upkeep(ctx)
+        for p in self.withdrawals_due(ctx):
+            self.settle_prompt(ctx.state, p, "withdrawn")
+        ctx.enter(Step.SELECT)
+
+    @state(Step.DROP_LANES)
+    def drop_lanes(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a lane finished by an earlier commit (R5): that commit, which still holds the lane's ``by`` and
+        ``low``, is the recorded acknowledgement. Sends: nothing. Two commits: the lanes marked ``over``, then removed;
+        lost between, the ``over`` lanes are removed at the next entry. Next: SELECT."""
+        s = ctx.state
+        self.upkeep(ctx)
+        done = self.lanes_due(s)
+        if any(not s.lanes[n].over for n in done):
+            for n in done:
+                s.lanes[n].over = True
+            ctx.commit()
+        s.lanes = {n: ln for n, ln in s.lanes.items() if n not in done}
+        ctx.enter(Step.SELECT)
 
     @state(Step.JOIN)
     def join(self, ctx: TransitionContext[SessionState]) -> None:
@@ -1137,8 +1168,8 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
     def spawn(self, ctx: TransitionContext[SessionState]) -> None:
         """Second half of a start. Waits for: a ``making`` entry with every need answered. Sends, in one commit per entry:
         the target, its environment a new end to ``R`` (if the session has one), its tools the ends that came and its
-        conversation's own Interaction, and its task (``TASK``); or, if the target's own initialization contract refuses
-        it, the derived ends back and own ``bad_target``. The conversation is named by the spawn channel's name
+        conversation's own Interaction, and its task (``TASK``); or, if the target's or the Interaction's own
+        initialization contract refuses its probe, the derived ends back, nothing spawned, and own ``bad_target``. The conversation is named by the spawn channel's name
         (request-identity.md §6 item 3): never reused, restores included. Next: SELECT."""
         s = ctx.state
         self.upkeep(ctx)
@@ -1153,7 +1184,7 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
             probe = {**given, **({"env": P.endpoint_env(PROBE)} if s.r is not None else {}),
                      "tools": dict.fromkeys([*tools, *(["interaction"] if ui_type else [])], PROBE)}
             admin = s.admin_to is not None and self.takes(target, {**probe, "admin": "separate"})
-            if not admin and not self.takes(target, probe):
+            if not admin and not self.takes(target, probe) or ui_type and not self.takes(ui_type, {"parent": PROBE}):
                 for e in tools.values():
                     ctx.transfer(e, via=e)
                 self.say(r, P.refused("bad_target"))
@@ -1221,10 +1252,9 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
 
     @state(Step.SETTLE)
     def settle(self, ctx: TransitionContext[SessionState]) -> None:
-        """Waits for: an accepted ``resolve`` of an effect whose target ended, or a decision committed and not recorded.
-        Sends: ``check_effect`` through the effect's resolver (``CHECK``); ``record_resolution`` with the decision
-        (``RECORD``), which needs its check's answer and so comes in a later activation. One commit per send. Next:
-        SELECT."""
+        """Waits for: an accepted ``resolve`` of an effect whose target ended. Sends: ``check_effect`` through the effect's
+        resolver (``CHECK``), one commit per send; its answer, committed by its handler, is the decision, which
+        ``RECORD`` tells the Tool in a later activation. Next: SELECT."""
         s = ctx.state
         self.upkeep(ctx)
         sent = False
@@ -1243,10 +1273,16 @@ class UserSession(Service[SessionState], StandardExecutor[SessionState]):
                 e.asked, sent = k, True
                 self.call(ctx, e.end, {"op": "check_effect", "call_id": e.call_id, "disposition": r.resolve["disposition"],
                                        "evidence": r.resolve.get("evidence")}, For.CHECK, e.call_id)
-        for e in self.records_due(ctx):
-            if sent:
+        ctx.enter(Step.SELECT)
+
+    @state(Step.RECORD)
+    def record_resolutions(self, ctx: TransitionContext[SessionState]) -> None:
+        """Waits for: a decision committed and not recorded (``records_due``). Sends: ``record_resolution`` with it
+        through the effect's resolver (``RECORD``), one commit per send; the Tool takes a repeat. Next: SELECT."""
+        self.upkeep(ctx)
+        for n, e in enumerate(self.records_due(ctx)):
+            if n:
                 ctx.commit()
-            sent = True
             self.call(ctx, e.end, {"op": "record_resolution", "call_id": e.call_id, "resolution": e.decision}, For.RECORD, e.call_id)
         ctx.enter(Step.SELECT)
 

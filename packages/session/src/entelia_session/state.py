@@ -24,6 +24,9 @@ class Phase(enum.Enum):
 
 
 class Step(enum.Enum):                      # the control state (session.md B.5); ``phase`` is only the stage
+    INTAKE = "INTAKE"
+    WITHDRAW = "WITHDRAW"
+    DROP_LANES = "DROP_LANES"
     JOIN = "JOIN"
     SELECT = "SELECT"
     HAND_OVER = "HAND_OVER"
@@ -35,6 +38,7 @@ class Step(enum.Enum):                      # the control state (session.md B.5)
     SPAWN = "SPAWN"
     RELAY = "RELAY"
     SETTLE = "SETTLE"
+    RECORD = "RECORD"
     ASK_UNTOLD = "ASK_UNTOLD"
     CLOSE_CONVERSATIONS = "CLOSE_CONVERSATIONS"
     STOP_TARGETS = "STOP_TARGETS"
@@ -160,7 +164,7 @@ class Untold(State):
 
 class SessionState(ServiceState):
     omit_defaults = (*ServiceState.omit_defaults, "effects", "untold", "fresh", "handovers", "leftovers")
-    format: int = 8
+    format: int = 9
     step: Step = Step.JOIN
     phase: Phase = Phase.OPEN
     principal: str = ""
@@ -183,7 +187,7 @@ class SessionState(ServiceState):
     requests: dict[str, Request] = {}
     conflicts: list[str] = []               # numbers that received another request too (R3)
     refused: int = 0
-    fresh: list[str] = []                   # what this commit's intake made: not in its view (R0; ``lanes``)
+    fresh: list[str] = []                   # what the last intake made: not in its view (R0; ``lanes``); cleared by ``INTAKE``
     prompts: list[Prompt] = []
     settled: int = 0                        # prompts settled so far
     conversations: dict[str, Conversation] = {}
