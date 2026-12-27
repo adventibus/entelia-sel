@@ -293,6 +293,14 @@ class Service(Generic[S]):
         return not s.calls and not s.answers and not any(ctx.owns(e.dual) for e in ctx.view.endpoints)
 
     def give_back(self, ctx: TransitionContext[S]):
-        """Every endpoint to the owner of its other end (C6.5)."""
+        """Every endpoint to the owner of its other end (C6.5). A channel whose other end came back (both ends here) is
+        closed at its ``+`` end, never given over itself, which would only bring it back here: its ``-`` end, met later
+        in the same pass, is then no longer held and is skipped."""
         for e in ctx.view.endpoints:
-            ctx.transfer(e, via=e)
+            if not ctx.owns(e):             # closed with its other end just before
+                continue
+            if not ctx.owns(e.dual):
+                ctx.transfer(e, via=e)
+            elif e.sign == "+":
+                ctx.close(e)
+                self.closed(ctx.state, {e, e.dual})

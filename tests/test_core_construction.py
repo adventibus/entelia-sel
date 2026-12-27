@@ -514,3 +514,31 @@ def test_a_prov_withdrawn_between_its_reading_and_its_service_makes_nothing():
     s.run()
     assert replies(s.u) == {1: P.refused("withdrawn")} and s.named("std.registry") == []
     assert s.state("prov").record == [Answer(job, P.refused("withdrawn"))]
+
+
+# ---- the library's give_back -------------------------------------------------------------------------
+
+class Leaver(Service[ServiceState], StandardExecutor[ServiceState]):
+    """Gives every end back as soon as it runs, then terminates with none left."""
+
+    type = "t.leaver"
+
+    @state
+    def serve(self, ctx):
+        if not ctx.view.endpoints:
+            return ctx.terminate()
+        self.give_back(ctx)
+
+
+def test_give_back_closes_a_channel_whose_two_ends_it_holds_and_gives_the_rest_back():
+    """keyed.give_back over a view where a channel's other end has come back (both ends held): such a channel is closed
+    once, at its ``+`` end, never given over itself (its other end is no longer this executor's after the close); every
+    other end goes to the owner of its other end. As Model, Workspace, MCP and Auth ENDING do."""
+    s = System([Leaver])
+    s.keep = True
+    a, back = s.channel(), s.channel()
+    s.add("it", Leaver, ServiceState(), [a[1], back[1]])
+    u = s.outside("u", [a[0], back[0]])
+    u.give(back[0], via=back[0])                # the caller's end comes back: both ends of ``back`` at ``it``
+    s.run()
+    assert "it" not in s.executors and a[1] in u.endpoints
