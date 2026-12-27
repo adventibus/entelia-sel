@@ -1,10 +1,11 @@
 """Interaction (``std.ui``), the Human executor: one question to a person, one answer (docs/spec/executors/interaction.md).
 
-Part II of the specification, row by row: the handlers H1–H19 only change the state. Control states (``step``; §5), one
+Part II of the specification, row by row: the handlers H1–H18 only change the state. Control states (``step``; §5), one
 responsibility each: ``SERVE`` shows each asked question once and serves ``notify``, ``describe`` and repeats;
-``NOTIFY`` writes the owed notices; ``WITHDRAW`` withdraws the questions nobody waits for; ``ENDING`` gives every end
-back once ``stop`` was read (``stopping``); ``ENDED`` terminates. The bookkeeping ``upkeep`` (K) runs at the top of
-each and starts nothing."""
+``RESOLVE`` writes the owed notices; ``WITHDRAW`` withdraws the questions nobody waits for, or whose expiry has come;
+``WAKE`` keeps the ``std.wait``s that wake it for the expiries (timing.md Pattern B); ``ENDING`` gives every end back
+once ``stop`` was read (``stopping``); ``ENDED`` terminates. The bookkeeping ``upkeep`` (K) runs at the top of each
+and starts nothing. No state rests with a hint."""
 
 from __future__ import annotations
 
@@ -12,25 +13,32 @@ from typing import Any
 
 from entelia import Endpoint
 from entelia.standard import HandlerContext, StandardExecutor, State, TransitionContext, handle, state
-from entelia_std import bounds, decimals, jcs
+from entelia_std import bounds, decimals, jcs, timing
 from entelia_std import protocol as P
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, Recorded, RecordState, St
+from entelia_std.timing import WaitRec
 
 
-# ---- what is shown (Part I §4.6): the shared messages ``P.Prompt`` (``choices`` written only when given) and ``P.Show``
+# ---- what is shown (Part I §4.6): the shared messages ``P.Prompt`` (``choices``, ``select``, ``expires_at`` written only
+# when given), ``P.Show`` and ``P.Expired``
 
 # ---- what a request may say (Part I §4.1, §4.5): pure checks -------------------------------------------------
 
 KINDS = ("question", "approve", "plan", "authorize")
 DEFAULT_CHOICES: dict[str, list[str] | None] = {"question": None, "approve": ["approve", "deny"],
                                                 "plan": ["approve", "deny"], "authorize": ["done", "deny"]}
-ASK_FIELDS = frozenset({"op", "question", "kind", "about", "responders", "observers", "conversation", "choices"})
+ASK_FIELDS = frozenset({"op", "question", "kind", "about", "responders", "observers", "conversation", "choices", "select",
+                        "expiry_ms"})
 NOTIFY_FIELDS = frozenset({"op", "text", "observers", "conversation"})
 APPROVE_FIELDS = frozenset({"tool", "binding", "operation", "revision", "input", "input_digest", "scope"})
 STEP_FIELDS = frozenset({"tool", "reason", "binding", "operation", "revision", "scope", "range"})
 REVISION = "1"  # of each operation (README §6): this file's contract
 MAX_CHOICES, MAX_CHOICE_BYTES, MAX_NOTE_BYTES, MAX_STEPS, MAX_ONE_OF = 8, 64, 1024, 20, 16
+SELECT = ("one", "many")
+EXPIRY_MS = 600_000                 # a shown question's default expiry (README §8b): a policy default, fixed at creation
+MIN_EXPIRY_MS, MAX_EXPIRY_MS = 1_000, 30 * 24 * 3_600_000      # an ``ask``'s own ``expiry_ms``: 1 s to 30 days
+MAX_WAITS = 2                       # tracked Waits (timing.md rule B5)
 
 
 def utf8(x: str) -> int:
@@ -48,12 +56,20 @@ def choices_of(req: dict) -> list[str] | None:
     return req["choices"] if "choices" in req else DEFAULT_CHOICES[req.get("kind", "question")]
 
 
-def fits(choices: list[str] | None, answer: Any) -> bool:
-    """``answer`` is one a question with ``choices`` admits: any value with none, else ``{choice, note?}``."""
+def fits(choices: list[str] | None, answer: Any, select: str = "one") -> bool:
+    """``answer`` is one a question with ``choices`` admits: any value with none; else ``{choice, note?}``, or under
+    ``select: "many"`` ``{choices: [...], note?}`` with one or more distinct entries of ``choices``."""
     if choices is None:
         return True
-    return isinstance(answer, dict) and set(answer) in ({"choice"}, {"choice", "note"}) and answer["choice"] in choices \
-        and ("note" not in answer or isinstance(answer["note"], str) and utf8(answer["note"]) <= MAX_NOTE_BYTES)
+    picked = "choices" if select == "many" else "choice"
+    if not isinstance(answer, dict) or set(answer) not in ({picked}, {picked, "note"}) \
+            or "note" in answer and not (isinstance(answer["note"], str) and utf8(answer["note"]) <= MAX_NOTE_BYTES):
+        return False
+    if select != "many":
+        return answer["choice"] in choices
+    many = answer["choices"]
+    return isinstance(many, list) and len(many) >= 1 and all(isinstance(c, str) and c in choices for c in many) \
+        and len(set(many)) == len(many)
 
 
 def digest(value: Any) -> str | None:
@@ -126,11 +142,18 @@ def is_about(kind: Any, about: Any) -> bool:
         and texts(about, "service", "url") and about["url"].startswith(("https://", "http://"))
 
 
+def is_expiry(x: Any) -> bool:
+    """An ``ask``'s own ``expiry_ms``: 1 000 … ``MAX_EXPIRY_MS``, or ``None`` (it never expires)."""
+    return x is None or type(x) is int and MIN_EXPIRY_MS <= x <= MAX_EXPIRY_MS
+
+
 def is_ask(req: dict) -> bool:
-    kind = req.get("kind", "question")
+    kind, select = req.get("kind", "question"), req.get("select", "one")
     return set(req) <= ASK_FIELDS and isinstance(req.get("question"), str) and kind in KINDS \
         and is_about(kind, req.get("about")) and P.is_users(req.get("responders")) and P.is_users(req.get("observers")) \
-        and isinstance(req.get("conversation"), str | None) and ("choices" not in req or is_choices(req["choices"]))
+        and isinstance(req.get("conversation"), str | None) and ("choices" not in req or is_choices(req["choices"])) \
+        and select in SELECT and (select == "one" or kind == "question" and "choices" in req) \
+        and ("expiry_ms" not in req or is_expiry(req["expiry_ms"]))
 
 
 def is_notify(req: dict) -> bool:
@@ -138,23 +161,26 @@ def is_notify(req: dict) -> bool:
         and isinstance(req.get("conversation"), str | None)
 
 
-def described() -> dict:
-    """``describe`` (Part I §4.4): the service's own constants."""
+def described(expiry_ms: int | None = EXPIRY_MS) -> dict:
+    """``describe`` (Part I §4.4): the service's own constants, and its expiry setting as fixed at creation."""
     return {"kinds": list(KINDS), "max_question_bytes": bounds.prompt(), "choices": True, "notify": True,
+            "select": list(SELECT), "expiry": {"default_ms": expiry_ms, "max_ms": MAX_EXPIRY_MS},
             "ops": {op: {"revision": REVISION} for op in ("ask", "notify", "describe")}}
 
 
 # ---- the state (Part II §3) ------------------------------------------------------------------------------
 
 
-SERVE, NOTIFY, WITHDRAW, ENDING, ENDED = "SERVE", "NOTIFY", "WITHDRAW", "ENDING", "ENDED"     # its control states (§5)
+SERVE, RESOLVE, WITHDRAW, WAKE, ENDING, ENDED = "SERVE", "RESOLVE", "WITHDRAW", "WAKE", "ENDING", "ENDED"   # its control states (§5)
 
 
 class Question(State):
     """What an identity ι stands for: the call recorded under it."""
+    omit_defaults = ("withdrawn", "expires_at")
     via: Endpoint
     key: int | str
     withdrawn: bool = False  # its asker no longer waits
+    expires_at: int | None = None  # when it expires unanswered (ms since the epoch, Worker clock), fixed when shown; None: never
 
 
 class Notice(State):
@@ -165,13 +191,19 @@ class Notice(State):
 
 
 class InteractionState(RecordState):
-    omit_defaults = (*RecordState.omit_defaults, "questions", "notices", "step", "stopping")
-    format: int = 4
+    omit_defaults = (*RecordState.omit_defaults, "questions", "notices", "step", "stopping", "waits", "wait_seq",
+                     "last_spawn_ms", "max_waits")
+    format: int = 5
     parent: Endpoint | None = None  # the end toward the presenter, fixed at creation
+    expiry_ms: int | None = EXPIRY_MS  # a shown question's default expiry; None: questions never expire unless they say so
     questions: dict[Endpoint, Question] = {}  # by ι, as long as the call is recorded or ι is open
     notices: list[Notice] = []
     step: str = SERVE
     stopping: bool = False  # ``stop`` was read from ``parent`` (H14)
+    waits: list[WaitRec] = []  # the tracked Waits it spawned for expiries (timing.md III.1)
+    wait_seq: int = 0  # the last Wait's ``id``
+    last_spawn_ms: int | None = None  # when ``WAKE`` last spawned a Wait (rule B3)
+    max_waits: int = MAX_WAITS  # the bound of tracked Waits (rule B5); fixed at creation
 
 
 class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionState]):
@@ -182,12 +214,16 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
 
     type = "std.ui"
     OPS = frozenset({"ask", "notify", "describe"})
-    INIT = ("parent",)
+    INIT = ("parent", "expiry_ms")
+    PARAM_SCHEMAS = {"expiry_ms": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": MAX_EXPIRY_MS}, {"type": "null"}]}}
     HISTORY = (*Recorded.HISTORY, "questions")
     control_field = "step"
 
     def check(self, before: InteractionState | None, after: InteractionState) -> bool:
-        return super().check(before, after) and (before is None or not before.stopping or after.stopping) \
+        timed = (after.expiry_ms is None or type(after.expiry_ms) is int and 0 < after.expiry_ms <= MAX_EXPIRY_MS) \
+            and type(after.max_waits) is int and after.max_waits >= 1 and len(after.waits) <= after.max_waits
+        return super().check(before, after) and timed and (before is None or not before.stopping or after.stopping) \
+            and (before is None or (before.expiry_ms, before.max_waits) == (after.expiry_ms, after.max_waits)) \
             and (after.stopping or after.step not in (ENDING, ENDED)) and (before is None or before.step != ENDED or after.step == ENDED)
 
     def room(self, req: dict) -> int:
@@ -205,7 +241,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
     # ---- what arrives (§4) ------------------------------------------------------------------------------
 
     def asked(self, ctx: HandlerContext[InteractionState], job: Job) -> None:
-        """H1, H1a, H2 (released), H3, H4; a call read on ι is no ask (R8)."""
+        """H1, H1w, H1a, H2 (released), H3, H4; a call read on ι is no ask (R8)."""
         s = ctx.state
         k = self.entry(s, job)
         if job.via in s.questions:
@@ -216,10 +252,18 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             pass                                                                    # H4: its one reply is the resolution or withdrawal
         elif k is not None:
             s.work.append(job)                                                      # H3: from the record, or ``conflict``
+        elif self.withdraw_unread(ctx, job):
+            self.answer_later(ctx, job, P.refused("withdrawn"))                     # H1w: in either reading order
         elif s.stopping:
             self.answer_later(ctx, job, P.refused("ending"))                        # H1a: nothing is shown after ``stop``
         else:
             s.work.append(job)                                                      # H1
+
+    @staticmethod
+    def withdraw_unread(ctx: HandlerContext[InteractionState], job: Job) -> bool:
+        """A ``withdraw {key}`` of the call is unread on its end (interaction.md §7: an ``ask`` and its ``withdraw`` read
+        in one activation are one outcome, whatever the order they are offered in)."""
+        return any(isinstance(m, P.Withdraw) and m.key == job.key for m in ctx.view.messages(job.via, P.Withdraw))
 
     @handle(P.Respond)
     def on_respond(self, ctx: HandlerContext[InteractionState], m: P.Respond) -> None:
@@ -244,7 +288,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             said = k.out["ok"] if P.outcome(k.out) == "ok" else {"why": "withdrawn"}
         elif bounds.size(m.answer) > bounds.prompt():
             said = {"why": "too_long"}
-        elif not fits(choices_of(k.job.req), m.answer):
+        elif not fits(choices_of(k.job.req), m.answer, k.job.req.get("select", "one")):
             said = {"why": "bad_answer"}
         else:
             k.st, k.out = St.DONE, P.ok({"answer": m.answer, "by": m.principal})
@@ -274,20 +318,31 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         s = ctx.state
         if ctx.via != s.parent:
             s.strays += 1                   # H16
-        elif not s.stopping:                # H14
+        elif not s.stopping:                # H14: a withdrawn call is ``withdrawn``, whatever was read first
             for job in [j for j in s.work if self.entry(s, j) is None]:
                 s.work.remove(job)
-                self.answer_later(ctx, job, P.refused("ending"))
+                self.answer_later(ctx, job, P.refused("withdrawn" if self.withdraw_unread(ctx, job) else "ending"))
             s.stopping = True
         # H15: stopped already
+
+    @handle(P.Woke)
+    def on_woke(self, ctx: HandlerContext[InteractionState], m: P.Woke) -> None:
+        """H17: a tracked Wait's ``woke`` drops its record and marks nothing expired (``WITHDRAW`` compares
+        ``expires_at`` with the clock, timing.md rule B4); one that matches none (stale, or crossing a cancel) is a stray."""
+        s = ctx.state
+        w = next((w for w in s.waits if w.ep == ctx.via and w.id == m.id), None) if P.is_woke(m) else None
+        if w is None:
+            s.strays += 1
+        else:
+            s.waits.remove(w)
 
     # ---- what it does (§5) ------------------------------------------------------------------------------
 
     @state(SERVE)
     def serve(self, ctx: TransitionContext[InteractionState]) -> None:
-        """§5.1: show each asked question once on its own ι; serve ``notify``, ``describe`` and repeats.
-        Waits for: calls (H1, H3). Sends: a prompt on a new ι, ``show``, replies. Next: ``NOTIFY``, ``WITHDRAW``,
-        ``ENDING`` by (d); else stays."""
+        """§5.1: show each asked question once on its own ι, with its ``expires_at``; serve ``notify``, ``describe`` and
+        repeats. Waits for: calls (H1, H3), responses, a Wait's ``woke``. Sends: a prompt on a new ι, ``show``, replies.
+        Next: ``RESOLVE``, ``WITHDRAW``, ``WAKE``, ``ENDING`` by (d); else rests with no hint."""
         s = ctx.state
         self.upkeep(ctx)                    # (a)
         self.answer_known(ctx)              # a notify or describe whose intent was committed and its answer not
@@ -298,14 +353,16 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             ctx.commit()
         self.upkeep(ctx)
         if s.notices:                       # (d) notices go before any ι is given back
-            return ctx.enter(NOTIFY)
+            return ctx.enter(RESOLVE)
         if self.withdrawable(ctx):
             return ctx.enter(WITHDRAW)
+        if self.wake_plan(s, timing.clock()) != (None, []):
+            return ctx.enter(WAKE)
         if s.stopping and self.quiet(ctx):
             return ctx.enter(ENDING)
 
-    @state(NOTIFY)
-    def notify(self, ctx: TransitionContext[InteractionState]) -> None:
+    @state(RESOLVE)
+    def resolving(self, ctx: TransitionContext[InteractionState]) -> None:
         """§5.2: write each owed notice on its ι, once, in as many commits as they take (C2).
         Waits for: responses read. Sends: ``resolved``, ``not_admitted``. Next: ``SERVE``."""
         s = ctx.state
@@ -323,27 +380,56 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
 
     @state(WITHDRAW)
     def withdrawing(self, ctx: TransitionContext[InteractionState]) -> None:
-        """§5.3: withdraw the questions nobody waits for: ι goes back to the presenter through ι itself, which then holds
-        both ends with nothing unread and takes the prompt as withdrawn; the entry stays ``UNCERTAIN`` (Formal's
-        intent). Waits for: a withdrawn question, a gone asker, ``stop``. Sends: ι given back; ``uncertain``. Next:
-        ``SERVE`` (first, if a notice was recorded meanwhile)."""
+        """§5.3: withdraw the questions nobody waits for, or whose expiry has come: ι goes back to the presenter through
+        ι itself, which then holds both ends with nothing unread and takes the prompt as withdrawn (after ``expired
+        {iota}`` on ι, as expired). A withdrawn one stays ``UNCERTAIN`` (Formal's intent) and is answered ``uncertain``;
+        an expired one is ``DONE`` with ``refused(expired)``. Waits for: a withdrawn question, a gone asker, ``stop``,
+        ``expires_at``. Sends: ``expired``; ι given back; the reply. Next: ``SERVE`` (first, if a notice was recorded
+        meanwhile)."""
         s = ctx.state
         self.upkeep(ctx)
         if s.notices:
             return ctx.enter(SERVE)
-        for iota, k in self.withdrawable(ctx):
-            ctx.transfer(iota, via=iota)
-            self.settle(ctx, k, P.UNCERTAIN)
+        now = timing.clock()                # read once
+        for iota, k in self.withdrawable(ctx, now):
+            q = s.questions[iota]
+            if self.nobody_waits(ctx, q):
+                ctx.transfer(iota, via=iota)
+                self.settle(ctx, k, P.UNCERTAIN)
+            else:                           # its own expiry is the only reason it ends
+                ctx.send(iota, P.Expired(iota=P.ref(iota)["chan"]))
+                ctx.transfer(iota, via=iota)
+                self.settle(ctx, k, P.refused("expired"))
         ctx.enter(SERVE)                    # C3
+
+    @state(WAKE)
+    def waking(self, ctx: TransitionContext[InteractionState]) -> None:
+        """§5, ``WAKE``: keep the Waits for the questions' expiries: spawn one for the earliest uncovered ``expires_at``,
+        give back those no longer needed (timing.md rules B3, B5, B6). Waits for: nothing. Sends: spawns a ``std.wait``;
+        gives a tracked one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        until, back = self.wake_plan(s, now)
+        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            s.waits = [x for x in s.waits if x != w]
+        if until is not None:
+            s.wait_seq += 1
+            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", {"until_ms": until, "id": s.wait_seq}), until))
+            s.last_spawn_ms = now
+        ctx.enter(SERVE)
 
     @state(ENDING)
     def ending(self, ctx: TransitionContext[InteractionState]) -> None:
-        """§5.4: give every end back once ``stop`` was read and nothing is left. Next: ``ENDED`` (C4), or ``SERVE``."""
+        """§5.4: give every end back once ``stop`` was read and nothing is left, the live Waits' ends too (a cancel,
+        timing.md rule B7). Next: ``ENDED`` (C4), or ``SERVE``."""
         s = ctx.state
         self.upkeep(ctx)
         if s.work or s.answers or s.notices or self.withdrawable(ctx) or not self.quiet(ctx):
             return ctx.enter(SERVE)
         self.give_back(ctx)
+        s.waits = []
         ctx.enter(ENDED)
 
     @state(ENDED)
@@ -361,16 +447,28 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         self.close_returned(ctx)
         s.questions = {iota: q for iota, q in s.questions.items() if ctx.owns(iota) or self.under(s, q)}
 
-    def withdrawable(self, ctx: TransitionContext[InteractionState]) -> list[tuple[Endpoint, Kept]]:
-        """The pending questions nobody waits for (withdrawn, the asker's end gone, or the service stopped), with ι
-        held and nothing unread on it (a response already written is read first, and resolves it instead)."""
+    def nobody_waits(self, ctx: TransitionContext[InteractionState], q: Question) -> bool:
+        """Withdrawn by its asker, the asker's end gone, or the service stopped."""
+        return q.withdrawn or ctx.state.stopping or not self.there(ctx, q.via)
+
+    def withdrawable(self, ctx: TransitionContext[InteractionState], now: int | None = None) -> list[tuple[Endpoint, Kept]]:
+        """The pending questions nobody waits for, or whose ``expires_at`` has come, with ι held and nothing unread on
+        it (a response already written is read first, and resolves it instead, even after its time)."""
         s, out = ctx.state, []
+        now = timing.clock() if now is None else now
         for iota, q in s.questions.items():
             k = self.under(s, q)
-            if k is not None and k.st is St.INTENT and (q.withdrawn or s.stopping or not self.there(ctx, q.via)) \
+            if k is not None and k.st is St.INTENT \
+                    and (self.nobody_waits(ctx, q) or q.expires_at is not None and now >= q.expires_at) \
                     and ctx.owns(iota) and not ctx.view.unread(iota):
                 out.append((iota, k))
         return out
+
+    def wake_plan(self, s: InteractionState, now: int) -> tuple[int | None, list[WaitRec]]:
+        """``timing.wait_plan`` over the expiries of the pending questions not withdrawn. Pure."""
+        expiries = [q.expires_at for q in s.questions.values()
+                    if not q.withdrawn and (k := self.under(s, q)) is not None and k.st is St.INTENT]
+        return timing.wait_plan(expiries, s.waits, s.max_waits, s.last_spawn_ms or 0, now)
 
     def repeated(self, ctx: TransitionContext[InteractionState], job: Job) -> bool:
         k = self.entry(ctx.state, job)
@@ -400,18 +498,21 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             self.answer_known(ctx)                # C1': its ``ok`` (SEL4 T2: a non-repeatable result follows its intent)
         else:
             only = {f: None if (us := req.get(f)) is None else sorted(set(us)) for f in ("responders", "observers")}
+            expiry = req["expiry_ms"] if "expiry_ms" in req else s.expiry_ms
+            expires_at = None if expiry is None else timing.clock() + expiry
             iota = ctx.duplicate(s.parent)
             ctx.send(iota, P.Prompt(req["question"], **only, kind=req.get("kind", "question"), about=req.get("about"),
-                                  conversation=req.get("conversation"), choices=req.get("choices")))
+                                  conversation=req.get("conversation"), choices=req.get("choices"), select=req.get("select"),
+                                  expires_at=expires_at))
             s.record.append(Kept(job))
-            s.questions[iota] = Question(job.via, job.key)
+            s.questions[iota] = Question(job.via, job.key, expires_at=expires_at)
 
     def answer_known(self, ctx: TransitionContext[InteractionState]) -> None:
         """Answers each ``notify`` and ``describe`` whose intent is recorded: a notice's ``show`` was written in the
         commit of its intent, and ``describe`` reads only constants, so its result is known."""
         for k in ctx.state.record:
             if k.st is St.INTENT and k.job.req["op"] != "ask":
-                self.settle(ctx, k, P.ok() if k.job.req["op"] == "notify" else P.ok(described()))
+                self.settle(ctx, k, P.ok() if k.job.req["op"] == "notify" else P.ok(described(ctx.state.expiry_ms)))
 
     @staticmethod
     def under(s: InteractionState, q: Question) -> Kept | None:

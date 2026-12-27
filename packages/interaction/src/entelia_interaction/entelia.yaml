@@ -7,18 +7,18 @@ programs:
   - type: std.ui
     entrypoint: "entelia_interaction:UserInteraction"
     init: init/std.ui.json
-    state: {version: 4, accepts: [4, 4]}
+    state: {version: 5, accepts: [5, 5]}
     description:
       kind: interaction
       operations:
         ask:
           description: Ask a person one question and wait for the answer; an approval binds to exactly the call it approves.
-          input_schema: {type: object, required: [question], properties: {question: {type: string}, kind: {type: string, enum: [question, approve, plan, authorize]}, about: {type: object}, responders: {type: [array, "null"], items: {type: string}}, observers: {type: [array, "null"], items: {type: string}}, conversation: {type: [string, "null"]}, choices: {type: array, items: {type: string}, minItems: 1, maxItems: 8}}}
+          input_schema: {type: object, required: [question], properties: {question: {type: string}, kind: {type: string, enum: [question, approve, plan, authorize]}, about: {type: object}, responders: {type: [array, "null"], items: {type: string}}, observers: {type: [array, "null"], items: {type: string}}, conversation: {type: [string, "null"]}, choices: {type: array, items: {type: string}, minItems: 1, maxItems: 8}, select: {type: string, enum: [one, many]}, expiry_ms: {type: [integer, "null"], minimum: 1000}}}
         notify:
           description: Show a one-way notice that needs no answer.
           input_schema: {type: object, required: [text], properties: {text: {type: string}, observers: {type: [array, "null"], items: {type: string}}, conversation: {type: [string, "null"]}}}
         describe:
-          description: The service's own constants (kinds, the largest question, operation revisions).
+          description: The service's own constants (kinds, the largest question, multiple choice, the expiry setting, operation revisions).
           input_schema: {type: object}
 provides: [interaction/v1]
 requires: []

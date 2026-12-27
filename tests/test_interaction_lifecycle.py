@@ -84,7 +84,9 @@ class World:
         # the session's limits are committed at its creation (session.md §9): those a Session Provider configured so would give it
         self.state = {"U": SessionState(principal="alice", session="cccccccc", alias="session.cccccccc",
                                         limits=dict(runtime.config().get("session_limits") or {})),
-                      "UI": InteractionState(parent=parent)}
+                      # no expiry: this world applies no spawn, and these scenarios are not about time (the expiry's
+                      # own tests are in test_interaction_executor.py)
+                      "UI": InteractionState(parent=parent, expiry_ms=None)}
         self.inputs: list[bytes] = []
         self.next_key = 1
         self.history = [self.snapshot()] if keep_history else []
@@ -682,6 +684,28 @@ def test_an_ended_askers_channel_takes_its_told_results_and_no_other():
     w.settle()
     assert w.asker not in w.own and [(k.job.key, k.st.value) for k in w.ui.record] == [(2, "uncertain")]
     assert w.ui.low == {} and [p.status for p in w.u.prompts] == ["resolved", "withdrawn"]
+    w.put(w.ui.parent.dual, P.Stop())
+    w.settle()
+    assert "UI" not in w.prog and w.violations() == []
+
+
+@pytest.mark.parametrize("rotation", [0, 1])
+def test_an_ask_and_its_withdraw_read_together_are_withdrawn_in_either_order(rotation):
+    """interaction.md change 1: the scenario above with the ``ask`` and its ``withdraw`` read in one activation (the
+    settle between them left out), in both orders the service can be offered them (rotated by the right's id): the
+    question is never shown, the ``ask`` is ``refused(withdrawn)``, and the service still ends with its session."""
+    w = asked()
+    w.submit(req("respond", lane=CTRL, seq=1024, key="r", prompt=pid_of(w), answer="yes"))
+    w.settle()
+    again = w.ask("again?")
+    w.put(w.asker, P.Withdraw(key=again))
+    w.x = 99 + rotation                     # the right of the service's next commit: 100 + rotation
+    w.settle()
+    assert [r.out for r in w.replies() if r.key == again] == [P.refused("withdrawn")]
+    assert [p.status for p in w.u.prompts] == ["resolved"] and len(w.written(P.Prompt)) == 1
+    assert [(k.job.key, k.st.value) for k in w.ui.record] == [(1, "done")] and not w.inc[w.asker.dual]
+    asker_ended(w)
+    w.settle()
     w.put(w.ui.parent.dual, P.Stop())
     w.settle()
     assert "UI" not in w.prog and w.violations() == []

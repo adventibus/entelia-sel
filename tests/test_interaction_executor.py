@@ -5,8 +5,10 @@ written from Part I alone). The lifecycle with the session's User executor as pr
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
-from entelia.standard import StandardExecutor, State, handle, state
+from entelia.standard import RetryLater, StandardExecutor, State, handle, state
 from entelia.testing.system import System, crash_everywhere
 from entelia.wire import Dup, Endpoint, Init, Payload, View, Write
 from entelia_interaction import InteractionState, UserInteraction, described
@@ -17,7 +19,8 @@ from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
 from entelia_conformance import checks
 from entelia_conformance.contracts import checked
-from inprocess import Bench, judged, steps
+from entelia_std import timing
+from inprocess import Bench, Timed, judged, steps
 from translated import translate, typed
 
 
@@ -34,10 +37,39 @@ ASK = {"op": "ask", "question": "ok?"}
 APPROVE = {"op": "ask", "question": "Deploy web?", "kind": "approve", "about": APPROVAL}
 
 
-def bench() -> Bench:
+BASE = 1_000_000            # the Workers' clock (``timing.clock``) at the system's time 0
+CLOCK: dict = {}            # the system in use
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """The Workers' clock: the system's time of the system in use, from ``BASE``."""
+    CLOCK.clear()
+    monkeypatch.setattr(timing, "clock", lambda: BASE + (CLOCK["s"].time if "s" in CLOCK else 0))
+
+
+@pytest.fixture(autouse=True)
+def no_hints(monkeypatch):
+    """No activation ends with a retry hint (interaction.md §II.7: no state rests with one)."""
+    real, hints = UserInteraction._run, []
+
+    def run(self, act):
+        try:
+            return real(self, act)
+        except RetryLater as r:
+            hints.append(r.after_ms)
+            raise
+    monkeypatch.setattr(UserInteraction, "_run", run)
+    yield
+    assert hints == [], "Interaction rested with a hint"
+
+
+def bench(**kw) -> Bench:
     """The service, its asker ends ``a`` and ``b``, and ``p``: the presenter's end of the parent channel. The test plays
-    the asker and the presenter."""
-    return Bench(UserInteraction, lambda own: InteractionState(parent=own.p), "abp")
+    the asker and the presenter. ``kw``: the service's creation fields (``expiry_ms``)."""
+    b = Bench(UserInteraction, lambda own: InteractionState(parent=own.p, **kw), "abp")
+    CLOCK["s"] = b.s
+    return b
 
 
 def iota_of(b: Bench, key, via: str = "a"):
@@ -525,19 +557,19 @@ def test_every_commit_is_recoverable():
     def stage(b: Bench, n: int) -> None:
         if n == 0:
             b.send("a", (1, APPROVE), (2, ASK))
-        elif n == 1:
-            iota = iota_of(b, 1)
-            respond(b, iota, 1, "yes")
-            respond(b, iota, 2, {"choice": "approve"})
+        elif n == 1:                        # one response at a time per prompt (§4.6): the next after its notice
+            respond(b, iota_of(b, 1), 1, "yes")
             b.send("a", P.Withdraw(key=2))
         elif n == 2:
-            b.send("a", (3, {"op": "notify", "text": "done"}), (4, {"op": "describe"}), (1, APPROVE))
+            respond(b, iota_of(b, 1), 2, {"choice": "approve"})
         elif n == 3:
+            b.send("a", (3, {"op": "notify", "text": "done"}), (4, {"op": "describe"}), (1, APPROVE))
+        elif n == 4:
             b.send("p", P.Stop())
 
     def drive(s):
         b = s.bench
-        while s.stage < 4:
+        while s.stage < 5:
             if s.sent_at < s.stage:
                 stage(b, s.stage)
                 s.sent_at = s.stage
@@ -637,8 +669,9 @@ def in_range(request: dict, range_: dict) -> bool:
 
 def presented(fold_above: int = 1 << 20, presenter=Presenter):
     """The service, the presenter above as its parent, and an asker the test plays."""
-    s = System([UserInteraction, presenter])
+    s = Timed([UserInteraction, presenter])
     s.keep = True
+    CLOCK["s"] = s
     parent, p_end = s.channel()
     ask, ui_end = s.channel()
     s.add("ui", UserInteraction, InteractionState(parent=parent), [parent, ui_end])
@@ -708,21 +741,264 @@ def test_part1_a_plan_steps_range_decides_which_calls_it_covers():
 # ---- the control states (interaction.md Part II): SERVE, NOTIFY, WITHDRAW -------------------------------------------
 
 
-def test_a_response_is_answered_in_serve_and_its_notice_written_on_iota_by_notify():
-    b = bench()
+def test_a_response_is_answered_in_serve_and_its_notice_written_on_iota_by_resolve():
+    """change 4: the state that writes resolutions is ``RESOLVE`` (``NOTIFY`` was named like the ``notify`` operation)."""
+    b = bench(expiry_ms=None)
     b.ask("a", (1, ASK))
     iota = iota_of(b, 1)
     respond(b, iota, 5, "yes")
     assert b.ask("a") == {1: P.ok({"answer": "yes", "by": "alice"})}
-    assert steps(b.s) == ["SERVE", "NOTIFY", "SERVE"] and told(b, iota) == [(5, "yes")]
+    assert steps(b.s) == ["SERVE", "RESOLVE", "SERVE"] and told(b, iota) == [(5, "yes")]
     judged(b.s)
 
 
 def test_a_withdraw_is_settled_in_withdraw_and_the_question_given_back_there():
     b = bench()
     b.ask("a", (1, ASK))
-    assert steps(b.s) == ["SERVE"]                           # a question is shown by SERVE itself
+    assert steps(b.s) == ["SERVE", "WAKE", "SERVE"]          # a question is shown by SERVE itself; WAKE keeps its Wait
     b.send("a", P.Withdraw(key=1))
     b.s.run()
-    assert replies(b) == [(1, P.UNCERTAIN)] and steps(b.s) == ["SERVE", "WITHDRAW", "SERVE"]
+    assert replies(b) == [(1, P.UNCERTAIN)] and steps(b.s) == ["SERVE", "WAKE", "SERVE", "WITHDRAW", "SERVE"]
+    judged(b.s)
+
+
+# ---- v0.1 (interaction.md Part II §9) ---------------------------------------------------------------------------------
+
+
+ORDER: list[str] = []       # the handlers offered, in order, in the first activation of a ``Permuted`` service
+OFFER: list[str] = []       # the order a ``Permuted`` service is offered its messages in: by tag
+
+
+def tag(m: bytes) -> str:
+    return next((name for name, cls in (("call", P.Call), ("withdraw", P.Withdraw), ("stop", P.Stop))
+                 if isinstance(cls.from_bytes(m), cls)), "other")
+
+
+class Permuted(UserInteraction):
+    """The service as a Worker that offers the messages of an activation in the order ``OFFER`` names (the SDK rotates
+    them by the right's id, so it reaches only some orders: the contract holds for every one)."""
+
+    def handle_messages(self, run) -> bool:
+        waiting = [(p, m) for p, h in run.activation.view.endpoints.items() for m, count in h.items() for _ in range(count)]
+        waiting.sort(key=lambda pm: OFFER.index(tag(pm[1])) if tag(pm[1]) in OFFER else len(OFFER))
+        for via, m in waiting:
+            ORDER.append(tag(m))
+            did = self._offer(run, via, m)
+            if did == "entered":
+                return True
+            if did == "full":
+                return False
+        return False
+
+
+def offered(order: tuple, *sends: tuple) -> Bench:
+    """A service to which ``sends`` (``(who, message)``) are written before it runs, offered in ``order``."""
+    OFFER[:], ORDER[:] = list(order), []
+    b = Bench(Permuted, lambda own: InteractionState(parent=own.p), "abp")
+    CLOCK["s"] = b.s
+    for who, m in sends:
+        b.send(who, m)
+    b.s.run()
+    assert tuple(ORDER[:len(order)]) == order       # the first activation offered them so
+    return b
+
+
+@pytest.mark.parametrize("order", [("call", "withdraw"), ("withdraw", "call")])
+def test_an_ask_and_its_withdraw_in_one_activation_show_nothing_in_either_order(order):
+    """change 1 (H1w): read in one activation, an ``ask`` and its ``withdraw`` are ``refused(withdrawn)`` whatever the
+    order they are offered in: no ι, no prompt; the ``withdraw`` is consumed."""
+    b = offered(order, ("a", P.Call(9, ASK)), ("a", P.Withdraw(key=9)))
+    assert replies(b) == [(9, P.refused("withdrawn"))]
+    assert b.state.questions == {} and b.state.record == [] and b.s.sent(Prompt) == []
+    assert not [st for _, _, sts in b.s.journal for st in sts if isinstance(st, Dup)]
+    assert not b.s.incoming[b.own["a"]]                     # nothing left unread: the withdraw was consumed
+    judged(b.s)
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(("call", "withdraw", "stop"))))
+def test_withdrawn_beats_ending_before_a_question_is_shown(order):
+    """change 1 (H14): an ``ask``, its ``withdraw`` and ``Stop`` read in one activation, in every order: the ``ask`` is
+    ``refused(withdrawn)``, nothing is shown, and the service ends."""
+    b = offered(order, ("a", P.Call(9, ASK)), ("a", P.Withdraw(key=9)), ("p", P.Stop()))
+    assert replies(b) == [(9, P.refused("withdrawn"))] and b.s.sent(Prompt) == []
+    assert "it" not in b.s.executors
+
+
+def test_the_sdk_offers_an_ask_and_its_withdraw_in_both_orders():
+    """The scenario above as the SDK offers it (rotated by the right's id): either rotation, one outcome."""
+    for rotation in (0, 1):
+        b = Bench(UserInteraction, lambda own: InteractionState(parent=own.p), "abp")
+        CLOCK["s"] = b.s
+        b.s._right = 1000 + rotation - 1
+        b.send("a", P.Call(9, ASK), P.Withdraw(key=9))
+        b.s.run()
+        assert replies(b) == [(9, P.refused("withdrawn"))] and b.s.sent(Prompt) == []
+
+
+def test_a_multiple_choice_question_takes_only_distinct_entries_of_its_choices():
+    """change 2: ``select: "many"`` (a ``question`` with ``choices`` only) is shown with the prompt and admits
+    ``{choices: [...], note?}``, one or more distinct entries of ``choices``."""
+    b = bench()
+    many = {**ASK, "choices": ["red", "green", "blue"], "select": "many"}
+    for k, bad in enumerate([{**ASK, "select": "many"}, {**APPROVE, "select": "many"}, {**many, "select": "all"},
+                             {**ASK, "choices": ["x"], "select": None}], 10):
+        assert b.ask("a", (k, bad)) == {k: P.refused("bad_request")}, bad
+    b.ask("a", (1, many), (2, {**ASK, "choices": ["red", "green"], "select": "one"}))
+    p1, p2 = sorted(b.me.read(Prompt), key=lambda p: p.select or "")
+    assert (p1.select, p1.choices) == ("many", ["red", "green", "blue"]) and p2.select == "one"
+    iota = iota_of(b, 1)
+    for n, answer in enumerate([{"choice": "red"}, {"choices": []}, {"choices": ["red", "red"]}, {"choices": ["pink"]},
+                                {"choices": "red"}, {"choices": ["red"], "why": "x"}], 1):
+        respond(b, iota, n, answer)
+        b.s.run()
+    assert told(b, iota) == [(n, "bad_answer") for n in range(1, 7)] and replies(b) == []
+    respond(b, iota, 7, {"choices": ["blue", "red"], "note": "both"})
+    respond(b, iota_of(b, 2), 1, {"choices": ["red"]})
+    b.s.run()
+    assert told(b, iota) == [(7, {"choices": ["blue", "red"], "note": "both"})]
+    assert told(b, iota_of(b, 2)) == [(1, "bad_answer")]
+    assert replies(b) == [(1, P.ok({"answer": {"choices": ["blue", "red"], "note": "both"}, "by": "alice"}))]
+    d = b.ask("a", (3, {"op": "describe"}))[3]["ok"]
+    assert d["select"] == ["one", "many"] and d["expiry"] == {"default_ms": 600_000, "max_ms": 30 * 24 * 3_600_000}
+    judged(b.s)
+
+
+def presenter_got(b: Bench, iota) -> list:
+    """What the presenter's end of ι has been sent, in order: the class names."""
+    out = []
+    for m, n in b.s.incoming[iota.dual].items():
+        for cls in (P.Expired, P.Resolved, P.NotAdmitted, Prompt):
+            if isinstance(x := cls.from_bytes(m), cls):
+                out += [type(x).__name__] * n
+    return out
+
+
+def test_an_unanswered_question_expires_at_its_time_woken_by_a_wait():
+    """change 3: shown with ``expires_at``; ``WAKE`` spawns a Wait for it; with no other traffic, its ``woke`` wakes the
+    service, which writes ``expired {iota}`` on ι, gives ι back, and answers ``refused(expired)`` (recorded ``DONE``)."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 5_000}))
+    [p] = b.me.read(Prompt)
+    iota = iota_of(b, 1)
+    [w] = b.state.waits
+    assert p.expires_at == b.state.questions[iota].expires_at == w.until_ms and w.id == 1
+    assert BASE < p.expires_at - 5_000 <= BASE + b.s.time and len(b.s.named("std.wait")) == 1
+    assert replies(b) == [] and "it" not in b.s.waited      # it rests with no hint
+    b.s.time = w.until_ms - BASE - 1
+    b.s.run()
+    assert replies(b) == [] and b.kept() == [(1, "intent")]   # never before its time
+    b.s.time = w.until_ms - BASE            # nothing else arrives: the Wait's time comes
+    b.s.run()
+    assert replies(b) == [(1, P.refused("expired"))] and b.kept() == [(1, "done")]
+    assert presenter_got(b, iota) == ["Expired"] and iota in b.me.endpoints     # (the prompt read above) expired, then ι back
+    assert [m.iota for m in b.s.sent(P.Expired)] == [P.ref(iota)["chan"]]
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and len(b.s.sent(P.Woke)) == 1
+    assert b.ask("a", (1, {**ASK, "expiry_ms": 5_000})) == {1: P.refused("expired")}       # a repeat: the recorded answer
+    judged(b.s)
+
+
+def test_a_response_written_before_the_expiry_is_read_wins():
+    """§7: a response already written is read first, even after ``expires_at``: the answer wins over the expiry."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 5_000}))
+    iota, [w] = iota_of(b, 1), b.state.waits
+    respond(b, iota, 1, "yes")              # written before the time, read after it
+    b.s.time = w.until_ms - BASE + 10
+    b.s.run()
+    assert replies(b) == [(1, P.ok({"answer": "yes", "by": "alice"}))] and b.s.sent(P.Expired) == []
+    assert told(b, iota) == [(1, "yes")]
+    judged(b.s)
+
+
+def test_a_resolved_question_gives_its_wait_back():
+    """change 3: a question settled first leaves the expiries; once the slice since the spawn has passed (rule B5),
+    ``WAKE`` gives its Wait back: the Wait ends with no ``woke``."""
+    b = bench()
+    b.ask("a", (1, ASK))
+    [w] = b.state.waits
+    assert w.until_ms == b.state.questions[iota_of(b, 1)].expires_at
+    b.s.time += timing.SLICE_MS + 1         # a person answers after a minute
+    respond(b, iota_of(b, 1), 1, "yes")
+    b.s.run()
+    assert replies(b) == [(1, P.ok({"answer": "yes", "by": "alice"}))]
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and b.s.sent(P.Woke) == []
+    assert "WAKE" in steps(b.s)[2:]
+    judged(b.s)
+
+
+def test_an_earlier_expiry_gets_a_second_wait_and_never_more_than_two():
+    """rules B3, B5: a Wait for the earliest due; a new one only for an earlier due, at most one per slice; at the bound
+    the latest is given back first."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
+    [w1] = b.state.waits
+    b.ask("a", (2, {**ASK, "expiry_ms": 7_200_000}))         # later: covered by the tracked Wait
+    assert b.state.waits == [w1]
+    b.ask("a", (3, {**ASK, "expiry_ms": 600_000}))           # earlier, within the slice: none yet
+    assert b.state.waits == [w1]
+    b.s.time += timing.SLICE_MS + 1
+    b.ask("a", (4, {**ASK, "expiry_ms": 1_800_000}))         # any activation after the slice covers the earliest
+    w1_, w2 = b.state.waits
+    assert w1_ == w1 and w2.until_ms == b.state.questions[iota_of(b, 3)].expires_at and w2.id == 2
+    b.s.time += timing.SLICE_MS + 1
+    b.ask("a", (5, {**ASK, "expiry_ms": 300_000}))           # earlier again, at the bound: the latest (w1) given back
+    assert [w.id for w in b.state.waits] == [2, 3] and b.state.waits[1].until_ms == b.state.questions[iota_of(b, 5)].expires_at
+    assert all(len(x.get("waits", [])) <= 2 for x in states(b))
+    assert len(b.s.named("std.wait")) <= 3                   # live: the bound and those cancelled within the slice
+    b.s.time += timing.SLICE_MS + 1
+    b.s.run()
+    assert len(b.s.named("std.wait")) == 2
+    judged(b.s)
+
+
+def test_a_stale_woke_changes_nothing():
+    """H17: a ``woke`` that matches no tracked Wait is a stray; a late one, for a question already resolved, only drops
+    its record: nothing expires."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 5_000}))
+    [w] = b.state.waits
+    b.send("b", P.Woke(id=w.id))            # its id, over an end that is no Wait's
+    b.send("b", P.Woke(id=99))
+    b.s.run()
+    assert b.state.strays == 2 and b.state.waits == [w] and replies(b) == [] and b.kept() == [(1, "intent")]
+    respond(b, iota_of(b, 1), 1, "yes")     # within the slice: the Wait stays tracked
+    b.s.run()
+    assert b.state.waits == [w] and replies(b) == [(1, P.ok({"answer": "yes", "by": "alice"}))]
+    b.s.time = w.until_ms - BASE
+    b.s.run()                               # its ``woke`` now: a wake, never a decision
+    assert b.state.waits == [] and b.state.strays == 2 and b.s.sent(P.Expired) == [] and b.kept() == [(1, "done")]
+    judged(b.s)
+
+
+def test_expiry_off():
+    """``expiry_ms: null`` at creation: a question never expires unless it says so; a question's own ``null`` overrides
+    the service's setting; an ``expiry_ms`` out of range is ``bad_request``."""
+    b = bench(expiry_ms=None)
+    b.ask("a", (1, ASK))
+    [p] = b.me.read(Prompt)
+    assert p.expires_at is None and b.state.waits == [] and "WAKE" not in steps(b.s)
+    assert "expires_at" not in p.to_value() and "select" not in p.to_value()        # written only when set
+    b.ask("a", (2, {**ASK, "expiry_ms": 5_000}))
+    assert [w.until_ms for w in b.state.waits] == [b.state.questions[iota_of(b, 2)].expires_at]
+    d = bench()
+    d.ask("a", (1, {**ASK, "expiry_ms": None}))
+    assert d.state.waits == [] and d.state.questions[iota_of(d, 1)].expires_at is None
+    for k, ms in enumerate([999, 30 * 24 * 3_600_000 + 1, -1, "5000", True], 10):
+        assert d.ask("a", (k, {**ASK, "expiry_ms": ms})) == {k: P.refused("bad_request")}, ms
+    assert d.ask("a", (20, {"op": "describe"}))[20]["ok"]["expiry"]["default_ms"] == 600_000
+    assert b.ask("a", (20, {"op": "describe"}))[20]["ok"]["expiry"]["default_ms"] is None
+
+
+def test_stop_withdraws_every_question_and_gives_back_every_wait():
+    """change 5: on ``Stop`` the pending questions are withdrawn (``uncertain``), and ``ENDING`` gives back every live
+    Wait with every other end; the Waits end with no ``woke``."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
+    b.s.time += timing.SLICE_MS + 1
+    b.ask("a", (2, {**ASK, "expiry_ms": 5_000}))
+    assert len(b.state.waits) == 2 and len(b.s.named("std.wait")) == 2
+    b.send("p", P.Stop())
+    b.s.run()
+    assert sorted(replies(b)) == [(1, P.UNCERTAIN), (2, P.UNCERTAIN)] and "it" not in b.s.executors
+    assert b.s.named("std.wait") == [] and b.s.sent(P.Woke) == []
     judged(b.s)
