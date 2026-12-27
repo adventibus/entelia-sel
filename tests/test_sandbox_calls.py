@@ -50,6 +50,7 @@ class Host:
         self.written: list = []                     # each write-back's tag
         self.wrote = dict(WROTE)                    # what a write-back answers
         self.proves = "ended"                       # what a dispose proves of the processes
+        self.dirty = False                          # the copy holds changes a write-back would make (``unwritten``)
         self.results: dict = {}                     # kept results
         self.pulling: str | None = None             # the prefix of the last pull, for the command after it
         self.calls: list = []                       # every operation, in order
@@ -166,7 +167,7 @@ class Host:
                 "data": f"/kept/{cid}" if keep_data else None}
 
     def unwritten(self, bid, attachment):
-        return False
+        return self.dirty
 
 
 @pytest.fixture(autouse=True)
@@ -1109,6 +1110,7 @@ def test_an_attached_release_writes_back_first_and_conflicts_refuse_unsynced(hos
     bind(b)
     b.ask("a", (2, run()))
     n = len(host.written)
+    host.dirty = True                                 # the copy changed since its last write-back
     host.wrote = {**WROTE, "conflicts": ["/users/alice/a.txt"], "complete": True}
     out = b.ask("a", (3, {"op": "dispose"}))[3]
     assert out == {"refused": {"why": "unsynced", "paths": ["/users/alice/a.txt"], "complete": True}}
@@ -1148,12 +1150,28 @@ def test_wait_sync_and_remove_each_run_in_their_own_activation(host):
     rid = b.ask("a", (2, start(timeout_s=10)))[2]["ok"]["run"]
     host.runs[rid] = "exited"
     b.ask("a", (3, {"op": "status"}))
+    host.dirty = True                                 # the copy changed since its last write-back
     b.ask("a", (4, {"op": "dispose"}))
     order = [x for x in steps(b.s, first="CHECK") if x in ("RELEASE", "SYNC", "REMOVE", "ATTACH")]
     tail = order[order.index("RELEASE"):]
     assert tail[:1] == ["RELEASE"] and "REMOVE" in tail and tail.index("SYNC") < tail.index("REMOVE")
     journal = [x for x in steps(b.s, first="CHECK")]
     assert all(journal.count(x) >= 1 for x in ("RELEASE", "SYNC", "REMOVE"))
+
+
+def test_a_release_with_nothing_unwritten_removes_without_a_write_back(host):
+    """sandbox.md C12: ``SYNC`` only for an attached ``rw`` copy with ``unwritten`` changes. A copy already written back,
+    or a runtime no longer there (a restore to before an earlier dispose), goes straight to ``REMOVE``: a write-back of
+    nothing, or of a copy that is gone, could never succeed and only delays the answer."""
+    b = sandbox()
+    bind(b)
+    b.ask("a", (2, run()))
+    n = len(host.written)
+    out = b.ask("a", (3, {"op": "dispose"}))[3]
+    assert out["ok"]["disposed"] is True and len(host.written) == n and host.calls.count("write_back") == n
+    order = [x for x in steps(b.s, first="CHECK") if x in ("RELEASE", "SYNC", "REMOVE", "ATTACH")]
+    assert "SYNC" not in order[order.index("RELEASE"):] and "REMOVE" in order[order.index("RELEASE"):]
+    judged(b.s)
 
 
 def test_local_dispose_answers_uncertain_and_hands_over_at_once_with_the_home_deleted(host):

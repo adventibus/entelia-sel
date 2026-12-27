@@ -1455,9 +1455,25 @@ class Sandbox(ToolService[SandboxState]):
                 return ctx.enter(self.after_phase(ctx))
         attached_rw = s.mode == "rw" and s.connection == "copy" and r.backend_id is not None \
             and r.status not in ("unallocated", "disposed")
-        rel.phase, rel.attempts, rel.next_ms = ("sync" if attached_rw else "remove"), 0, now
+        sync = attached_rw and self.copy_unwritten(s)
+        rel.phase, rel.attempts, rel.next_ms = ("sync" if sync else "remove"), 0, now
         rel.attachment, rel.asked = None, None
         ctx.enter(self.after_phase(ctx))            # C12
+
+    @staticmethod
+    def copy_unwritten(s: SandboxState) -> bool:
+        """Whether the runtime's copy holds changes a write-back would make (C12: ``SYNC`` only then), read with the
+        attachment of its latest command (the excluded paths). A read; no command's attachment known, or an answer
+        that cannot be had, counts as changes. A runtime no longer there holds none (the backend's ``unwritten``)."""
+        attachment = next((c.attachment for c in reversed(s.commands.values()) if c.attachment), None)
+        if attachment is None or s.runtime.backend_id is None:
+            return True
+        try:
+            return resolve(s.driver).unwritten(s.runtime.backend_id, attachment) is not False
+        except runtime.NotHere:
+            raise
+        except Exception:  # noqa: BLE001 — cannot tell: written back
+            return True
 
     def release_wait(self, s: SandboxState, attempts: int) -> int:
         retry = s.timed.release_retry_ms or 0
