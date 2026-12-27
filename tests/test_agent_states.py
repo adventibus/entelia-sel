@@ -102,7 +102,7 @@ def test_a_tasks_answer_event_is_archived_after_the_last_answer_and_the_agent_en
     assert len(written) == len(set(written)) == 2                               # the user event, the answer: each once
 
 
-# ---- wait policies (II.5.0) ---------------------------------------------------------------------------------------
+# ---- wait policies (II.5.2) ---------------------------------------------------------------------------------------
 
 
 def test_the_wait_policies_are_committed_settings_with_the_ten_minute_and_one_hour_defaults():
@@ -123,10 +123,10 @@ def test_an_inference_past_its_deadline_fails_the_turn_and_a_late_answer_is_drop
     sim.call(1, {"op": "message", "text": "hi"})
     sim.settle()
     [(k, p)] = [(k, p) for k, p in sim.s.pending.items() if p.purpose == "infer"]
-    assert p.due == clock[0] + 600_000      # committed; an awaited answer's deadline is no timed duty (README §8a): a
-    assert sim.rests == []                  # hint would hold back the answer itself, so the rest has none
+    assert p.due == clock[0] + 600_000      # committed, with a Wait for it (II.5.3); no rest carries a hint
+    assert [w.until_ms for w in sim.s.waits] == [p.due] and sim.rests == []
     clock[0] += 600_000
-    sim.settle()                            # the next activation (an input, a stop, any message) acts on the deadline
+    sim.settle()                            # the next activation (the Wait's ``woke``, any message) acts on the deadline
     out = said(sim, 1)
     assert out["status"] == "failed" and out["reason"] == "no_answer" and sim.s.inference is None
     sim.release()                                                   # the answer comes after all: not current
@@ -155,7 +155,8 @@ def test_a_sent_tool_call_past_its_deadline_goes_late_and_its_answer_is_recorded
     assert sim.s.work == {} and sim.s.events[-1]["kind"] == "result" and sim.s.events[-1].get("late") is True
 
 
-def test_an_approval_question_past_its_deadline_is_withdrawn_and_taken_as_a_denial(monkeypatch):
+def test_an_approval_question_past_its_deadline_is_withdrawn_and_expired(monkeypatch):
+    """I.6.2 [change 6]: an expiry is ``expired``, never a denial (the old contract took it as ``not_approved``)."""
     clock = [10_000_000]
     monkeypatch.setattr(agent_module, "now_ms", lambda: clock[0])
     world = World(calling(("sandbox__run", {"argv": ["ls"]})))
@@ -167,7 +168,7 @@ def test_an_approval_question_past_its_deadline_is_withdrawn_and_taken_as_a_deni
     clock[0] += 600_000
     sim.settle()
     assert ("interaction", {"op": "withdraw", "key": k}) in sim.sent or k in sim.s.sent_withdrawals
-    assert P.refused("not_approved: no answer") in [e["content"] for e in sim.s.events if e["kind"] == "result"]
+    assert P.refused("expired") in [e["content"] for e in sim.s.events if e["kind"] == "result"]
     assert "run" not in sim.ops("sandbox")
 
 

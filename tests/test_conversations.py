@@ -12,9 +12,11 @@ import time
 
 import pytest
 from entelia_agent import harness
+from entelia_std import timing
 from deployment import secret_leaks, until
 
 ALICE, BOB = "tok-alice", "tok-bob"
+WAIT_GONE_S = 30 + timing.SLICE_MS // 1000  # a channel closed by its peer, a Wait's after its next slice
 PLAN = "/users/alice/notes/plan.md"
 
 
@@ -92,9 +94,10 @@ def test_a_conversation_lives_across_turns_stops_and_closes(deployment):
     assert d.post(ALICE, sid, "c3", {"op": "open"}) == (409, {"error": "ended"})
 
     # every end an ended Agent returned went back to its peer, which closed the channel: no channel
-    # is left with both ends at one executor (registry, services, the Agent's own Model, U)
+    # is left with both ends at one executor (registry, services, the Agent's own Model, U, its Waits).
+    # A Wait given back notices it at its next slice at the latest (timing.md §II.2): one slice more.
     try:
-        until(lambda: kept() <= before, 30, "every returned channel closed")
+        until(lambda: kept() <= before, WAIT_GONE_S, "every returned channel closed")
     except AssertionError:
         raise AssertionError(f"left with both ends at one executor: {sorted(kept() - before)}") from None
 
@@ -515,7 +518,7 @@ def test_a_session_over_and_released_ends_what_was_made_for_it(deployment):
     assert after.get("std.provider", 0) == before.get("std.provider", 0), after  # the session's own provider ended
     for t in ("std.model", "std.workspace", "std.auth", "std.mcp", "std.sessions"):
         assert after.get(t) == before.get(t), (t, after)
-    until(lambda: channels() == chans, 30, "no channel of the session left")
+    until(lambda: channels() == chans, WAIT_GONE_S, "no channel of the session left")   # an Agent's Waits too
     until(lambda: bindings() == bound, 30, "its Auth binding and Workspace scopes forgotten")
     assert d.call("GET", f"/v1/sessions/{sid}", ALICE)[0] == 404  # gone
 
