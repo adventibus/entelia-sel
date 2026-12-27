@@ -117,10 +117,10 @@ def is_decimal(v: Any) -> bool:
 
 
 def budget_ok(b: Any) -> bool:
-    """A ``Budget`` (model.md §4.2): a token total and/or a cost, a cost only with its prices; or none."""
+    """A ``Budget`` (model.md §4.2): ``{tokens?, cost?, price?}``, a cost only with its prices; or none."""
     if b is None:
         return True
-    if not isinstance(b, dict) or not set(b) <= {"tokens", "cost", "price"} or not {"tokens", "cost"} & set(b):
+    if not isinstance(b, dict) or not set(b) <= {"tokens", "cost", "price"}:
         return False
     price = b.get("price")
     return ("tokens" not in b or type(b["tokens"]) is int and b["tokens"] >= 1) \
@@ -404,6 +404,8 @@ class Model(ToolService[ModelState]):
             self.keep_wait(ctx, None, None, list(s.waits), timing.clock())
             ctx.commit()
         for e in list(ctx.view.endpoints):                          # (c) calling, resolver and ``manage``
+            if not ctx.owns(e):             # closed with its other end just before
+                continue
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)
             elif e.sign == "+":             # a channel whose other end came back: closed
