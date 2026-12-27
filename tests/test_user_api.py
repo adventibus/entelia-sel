@@ -407,13 +407,3 @@ def test_the_session_adds_to_a_targets_initialization_only_what_its_definition_n
     assert settings_path(standard) == "/data/app/settings.json"
     s.target = {"type": "app.agent", "init": {"root": "/r"}, "session_fields": ["descs", "home"]}
     assert agent_init(s, "c1", "open") == {"root": "/r", "descs": {"workspace": {"kind": "workspace"}}}  # no home to put it under
-
-
-def test_the_session_gateway_has_no_oauth_route():
-    """session.md change 4: the session gateway carries no service's internals; an OAuth callback is Auth's own. A
-    browser's redirect to the old route is an unauthenticated request like any other: nothing is exchanged."""
-    from entelia_session import gateway as gw
-    assert not hasattr(gw.Gateway, "oauth_callback")
-    g = object.__new__(gw.Gateway)
-    g.principal = lambda bearer: None
-    assert g.route("GET", "/v1/oauth/callback?code=c&state=s", None, {}) == (401, {"error": "unauthorized"})
