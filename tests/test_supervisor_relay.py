@@ -106,3 +106,71 @@ def test_a_switch_relays_the_new_lock_to_root_once_it_has_ended(tmp_path):
     got = sup.switch("acme/pdf")
     assert got["approved"] == {"types": ["acme.pdf"], "at": 10}
     assert admin.calls == [("bootstrap:run", {"op": "approve", "types": ["acme.pdf"], "at": 10})]
+
+
+# ---- admin.md A.9 change 4: the operator's tool forgets what it has read ------------------------------------------
+
+
+def admin_over_http(*earlier: dict, **state):
+    """A real Admin User (beside a Root registry) in one process, behind the two External API routes the tool uses."""
+    import base64
+    import json
+
+    import httpx
+    from entelia.testing.system import System
+    from entelia_core.admin import AdminState, AdminUser as AdminProgram
+    from entelia_core.registry import Registry, RegistryState
+    from entelia_packages.engine import AdminUser
+
+    s = System([AdminProgram, Registry])
+    root = s.channel()
+    s.add("admin", AdminProgram, AdminState(ends={"root": root[0]}, **state), [root[0]])
+    s.add("root", Registry, RegistryState(admins={root[1]}), [root[1]])
+    s.orders = []
+    for body in earlier:                    # orders by another tool, or an earlier run, answered before
+        s.input("admin", json.dumps(body).encode())
+    s.run()
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            body = base64.b64decode(json.loads(request.content)["input"])
+            s.orders.append(json.loads(body))
+            s.input("admin", body)
+            return httpx.Response(200, json={})
+        s.run()
+        return httpx.Response(200, json={"data": s.executors["admin"].data.to_json(), "journal_length": len(s.journal),
+                                         "generation": 1})
+
+    tool = AdminUser("http://engine.invalid", "a")
+    tool.http = httpx.Client(base_url="http://engine.invalid", transport=httpx.MockTransport(route))
+    return s, tool
+
+
+def test_three_hundred_successive_calls_never_meet_no_room():
+    """Each answer read is forgotten (with the note of the previous ``forget``): the 256 keys are never used up."""
+    s, tool = admin_over_http()
+    for _ in range(300):
+        assert tool.call("root", {"op": "list"}, timeout=5) == {"ok": {"entries": []}}
+    s.run()
+    x = s.state("admin")
+    assert len(x.results) <= 1 and len(x.notes) <= 1 and x.refused == 0
+
+
+def test_a_no_room_note_is_returned_at_once():
+    import time
+
+    from entelia_core.admin import Limits
+
+    s, tool = admin_over_http({"op": "call", "key": "other:a", "to": "root", "req": {"op": "list"}}, limits=Limits(keys=1))
+    t0 = time.monotonic()
+    assert tool.call("root", {"op": "list"}, timeout=30) == {"refused": "no_room"}
+    assert time.monotonic() - t0 < 5
+
+
+def test_results_an_earlier_run_gave_up_on_are_read_and_forgotten_on_start():
+    s, tool = admin_over_http({"op": "call", "key": "packages:list:aa", "to": "root", "req": {"op": "list"}},
+                              {"op": "call", "key": "other:b", "to": "root", "req": {"op": "list"}})
+    assert "ok" in tool.call("root", {"op": "list"}, timeout=5)
+    s.run()
+    assert tool.late == {"packages:list:aa": {"ok": {"entries": []}}}
+    assert set(s.state("admin").results) == {"other:b"}, "another tool's result is left alone"

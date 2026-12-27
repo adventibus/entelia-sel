@@ -1,7 +1,7 @@
 """Initialization policies (docs/plans/sel-target.md §6.1): what a caller may set in an executor it
 asks a provider for, and nothing else.
 
-A policy for one type is ``{"init": template, "overrides": {field: schema}, "all"?: schema}``:
+A policy for one type is ``{"init": template, "overrides": {field: schema}, "all"?: schema, "manage"?: bool}``:
 
 - the **template** is the provider's: every field the caller may not set, including every end.
   Ends are named by object tokens, ``{"$ref": "self"}``, ``{"$ref": "handover"}`` and
@@ -15,6 +15,8 @@ A policy for one type is ``{"init": template, "overrides": {field: schema}, "all
   fail-closed). A policy using a keyword outside it is malformed: a definition carrying it is
   refused when loaded (``malformed``), and a provider holding it refuses every ``prov`` for that
   type (``bad_policy``) — a schema is never partly applied.
+- ``manage: true``, the operator's explicit permission, gives the caller the child's management end ``m`` with
+  ``g`` (provider.md §2); without it the provider keeps that end.
 
 A caller's ``def`` is refused (``bad_def: <field>``) if it has a field outside ``overrides``, a field the program does not
 declare public (its ``PARAMS``: the program's own initialization schema; internal and authority
@@ -89,9 +91,9 @@ def valid(value: Any, schema: Any) -> bool:
 
 def malformed(pol: Any) -> str | None:
     """Why a policy for one type is malformed, or ``None``."""
-    if not isinstance(pol, dict) or not set(pol) <= {"init", "overrides", "all"} \
-            or not isinstance(pol.get("overrides") or {}, dict):
-        return "a policy is {init, overrides, all?}"
+    if not isinstance(pol, dict) or not set(pol) <= {"init", "overrides", "all", "manage"} \
+            or not isinstance(pol.get("overrides") or {}, dict) or not isinstance(pol.get("manage", False), bool):
+        return "a policy is {init, overrides, all?, manage?: bool}"
     try:
         for field, schema in (pol.get("overrides") or {}).items():
             initialization.check_schema(schema, f"overrides.{field}")

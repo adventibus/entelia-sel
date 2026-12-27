@@ -15,7 +15,7 @@ from entelia_core.registry import Entry, Phase, Registry, RegistryState
 from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, Service, ServiceState
-from inprocess import judged, replies
+from inprocess import Timed, judged, replies
 
 MEMBER = ("is not a member: u has",)  # the member is the test itself
 
@@ -315,8 +315,9 @@ def order(s, **body) -> None:
 
 def test_the_operator_calls_gives_and_delivers_with_a_crash_after_every_commit():
     call = lambda key, to, req, **more: {"op": "call", "key": key, "to": to, "req": req, **more}  # noqa: E731
-    steps = [[call("a", "root", {"op": "grantAdmin"}), call("n", "nowhere", {"op": "list"})],
-             [call("g", "root", {"op": "register", "name": "me"}, give="a"), call("a", "root", {"op": "list"})],
+    steps = [[call("a", "root", {"op": "grantAdmin"}), call("n", "nowhere", {"op": "list"}), call("b", "root", {"op": "grantAdmin"})],
+             [call("g", "root", {"op": "register", "name": "me"}, give="a"), call("a", "root", {"op": "list"}),
+              call("bl", "b", {"op": "list"}), {"op": "give_back", "key": "gb", "name": "b"}],
              [call("l", "root", {"op": "list"}), {"op": "deliver", "key": "d", "to": "root", "registry": "root"},
               call("self", "root", {"op": "list"}, give="root")], ]
 
@@ -337,7 +338,9 @@ def test_the_operator_calls_gives_and_delivers_with_a_crash_after_every_commit()
 
     def holds(s):
         x = s.state("admin")
-        assert set(x.results) == {"a", "n", "g", "l", "d", "self"} and x.orders == [] and x.calls == {}
+        assert set(x.results) == {"a", "n", "g", "l", "d", "self", "b", "bl", "gb"} and x.orders == [] and x.calls == {}
+        assert x.results["gb"] == P.ok() and "ok" in x.results["bl"] and "b" not in x.ends and x.returning == []
+        assert s.executors["admin"].endpoints == set(x.ends.values()), "the end given back by RETURN is not held"
         assert x.results["n"] == x.results["self"] == P.refused("no_such_end")
         assert x.results["g"] == P.ok() and "a" not in x.ends and "a" not in s.state("root").table
         assert x.results["l"] == P.ok({"entries": [["me", None]]}) and "d" in x.results["d"]["ok"]
@@ -367,7 +370,8 @@ POLICIES = {
 
 
 def provider(**fields) -> System:
-    s = system()
+    s = Timed(PROGRAMS)     # a call to a Provider below gets a std.wait (provider.md change 2): it sleeps, unactivated
+    s.keep = True
     a, u, e = s.channel(), s.channel(), s.channel()
     s.add("prov", ConfiguredProvider, ProviderState(grants={"echo": e[0]}, policies=POLICIES, admin=a[1], **fields), [a[1], u[1], e[0]])
     s.add("echo", Echo, ServiceState(), [e[1]])
@@ -411,7 +415,7 @@ def test_a_child_is_made_with_the_ends_its_template_names_once_with_a_crash_afte
         x, g = s.state(child), P.ep(P.ok_end(s.out[0]))
         assert x.environment == g.dual and g in s.u.endpoints  # InitLinked: the handover's far end
         assert {x.environment, *x.admins, x.table["echo"].end} <= s.executors[child].endpoints
-        assert s.state("prov").made == 1 and "ok" in s.out[9]
+        assert "ok" in s.out[9]
         judged(s, ("caller/key-reused",))
     crash_everywhere(build, drive, holds)
 
@@ -438,14 +442,14 @@ def test_a_change_is_acknowledged_once_every_provider_below_has_it_with_a_crash_
     """The provider below inherits the policy, learns each change in order, and is waited for; one that has ended is not."""
     def build():
         s = provider(withdrawn=["std.sandbox"], policy_version=3)
-        s.at = 0
+        s.sent_k = 0
         return s
 
     def drive(s):
         for k, (end, req) in enumerate([(s.p, prov("std.provider")), (s.a, {"op": "withdraw", "types": ["std.registry"], "version": 4}),
                                         (s.a, {"op": "allow", "types": ["std.registry"], "version": 5}), (s.a, {"op": "policy"})]):
-            if s.at == k:
-                s.at += 1
+            if s.sent_k == k:
+                s.sent_k += 1
                 s.u.send(end, P.Call(k, req))
             s.run()
             s.out |= replies(s.u)

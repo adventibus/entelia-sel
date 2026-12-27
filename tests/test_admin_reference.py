@@ -90,6 +90,14 @@ def test_a_full_notes_ring_is_never_overwritten_and_counts_what_it_could_not_kee
     order(s, op="frobnicate", key="d")                  # not recorded before: its key is free
     s.run()
     assert noted(s) == {"c": P.refused("bad_order"), "f": P.ok(), "d": P.refused("bad_order")}
+    order(s, op="end", key="e")                         # the ring full again: ``end`` has no effect (change 3)
+    s.run()
+    x = s.state("admin")
+    assert not x.ending and x.refused == 3 and "e" not in noted(s) and x.phase is Phase.SERVE
+    order(s, op="forget", key="g", keys=["c", "f"])   # its own note takes one of the two places made
+    order(s, op="end", key="e")
+    s.run()
+    assert "admin" not in s.executors, "with room for its note, ``end`` is taken: nothing outstanding, it ended"
     judged(s)
 
 
@@ -118,13 +126,14 @@ def test_an_answer_too_large_to_keep_is_recorded_by_its_size():
     s.root.send(s.far, P.Reply(c.key, c.req, out))
     s.run()
     kept = s.state("admin").results["big"]
-    assert kept == {"too_large": {"bytes": bounds.size(out), "outcome": "ok"}}
+    assert kept == {"too_large": {"bytes": bounds.size(out), "outcome": "ok", "kept": []}}
     judged(s)
 
 
 def test_give_back_waits_for_the_ends_own_call_and_end_gives_every_end_back():
-    """``give_back`` is carried out once no call through the end is open; ``end`` takes no new order and, once nothing
-    is outstanding, gives every end back and ends."""
+    """``give_back`` is taken at its turn (change 1: a later order naming the end is ``no_such_end``) and RETURN gives
+    the end back once no call through it is open; ``end`` takes no new order and, once nothing is outstanding, gives
+    every end back and ends."""
     def build():
         s = bench(played=True)
         s.step = 0
@@ -137,11 +146,13 @@ def test_give_back_waits_for_the_ends_own_call_and_end_gives_every_end_back():
             s.run()
             if s.step == 0:
                 s.call = s.root.read(P.Call)[0]
-                order(s, op="end", key="e")
                 order(s, **call("b", {"op": "list"}))
+                order(s, op="end", key="e")
             elif s.step == 1:
                 x = s.state("admin")
-                assert x.ending and x.phase is Phase.SERVE and [o.kind for o in x.orders] == ["give_back"], "waits for its call"
+                assert x.ending and x.phase is Phase.SERVE and x.orders == [] and [r.key for r in x.returning] == ["g"], \
+                    "taken, and waits for its call"
+                assert x.results["b"] == P.refused("no_such_end") and "g" not in x.results
                 s.root.send(s.far, P.Reply(s.call.key, s.call.req, P.ok({"entries": []})))
             else:
                 return
@@ -166,3 +177,69 @@ def test_ending_answers_ending_to_new_orders():
     assert x.ending and x.phase is Phase.SERVE and noted(s) == {"e": P.ok(), "b": P.refused("ending")}
     assert [c.about for c in x.calls.values()] == ["a"], "what was taken is still finished"
     judged(s, UNANSWERED)
+
+
+def test_an_end_ordered_back_is_not_used_by_a_later_order():
+    """change 1: from its turn the name is gone: a later call through it is ``no_such_end``, nothing is sent, and the
+    end goes back with ``give_back``'s result ``ok``."""
+    s = bench(played=True)
+    order(s, op="give_back", key="g", name="root")
+    order(s, **call("k", {"op": "list"}))
+    s.run()
+    x = s.state("admin")
+    assert x.results == {"g": P.ok(), "k": P.refused("no_such_end")} and x.returning == [] and x.ends == {}
+    assert s.root.read(P.Call) == [] and s.far.dual in s.root.endpoints
+    order(s, op="give_back", key="h", name="root")
+    s.run()
+    assert s.state("admin").results["h"] == P.refused("no_such_end")
+    judged(s, UNANSWERED)
+
+
+def test_a_waiting_give_back_holds_back_no_later_order():
+    """change 1: ``give_back root`` waits for the call through ``root``; a later call through another end goes out at
+    once, and the end goes back once its call is answered."""
+    s = System([AdminUser])
+    s.keep = True
+    r, o = s.channel(), s.channel()
+    s.add("admin", AdminUser, AdminState(ends={"root": r[0], "other": o[0]}), [r[0], o[0]])
+    s.root, s.other = s.outside("root", [r[1]]), s.outside("other", [o[1]])
+    order(s, **call("a", {"op": "list"}))
+    order(s, op="give_back", key="g", name="root")
+    order(s, op="call", key="b", to="other", req={"op": "list"})
+    s.run()
+    (a,) = s.root.read(P.Call)
+    (b,) = s.other.read(P.Call)
+    x = s.state("admin")
+    assert b.req == {"op": "list"} and [r.key for r in x.returning] == ["g"] and "g" not in x.results
+    s.root.send(r[1], P.Reply(a.key, a.req, P.ok({"entries": []})))
+    s.run()
+    x = s.state("admin")
+    assert x.results["g"] == P.ok() and x.returning == [] and r[0] in s.root.endpoints and x.phase is Phase.SERVE
+    judged(s, ("root", "other"))
+
+
+def test_ends_beyond_an_answers_room_go_back(monkeypatch):
+    """change 2: an answer naming more ends than its room holds is ``too_large``; the ends that fit are kept (named in
+    ``kept``), the others go back to their services, and the state stays within ``bounds.state``. (The room is made
+    small here, so that a hundred ends exceed it.)"""
+    monkeypatch.setattr(bounds, "result", lambda: 2_000)
+    s = bench(played=True)
+    order(s, **call("big", {"op": "run"}))
+    s.run()
+    (c,) = s.root.read(P.Call)
+    many = 100
+    pairs = [s.channel() for _ in range(many)]
+    svc = s.outside("svc", [p[1] for p in pairs])
+    s.root.endpoints.update(p[0] for p in pairs)
+    for p in pairs:
+        s.root.give(p[0], via=s.far)
+    s.root.send(s.far, P.Reply(c.key, c.req, P.ok({"left": {f"n{i}": P.ref(p[0]) for i, p in enumerate(pairs)}})))
+    s.run()
+    x = s.state("admin")
+    big = x.results["big"]["too_large"]
+    assert big["outcome"] == "ok" and 0 < len(big["kept"]) < many
+    assert set(x.ends) == {"root", *big["kept"]} and x.returning == []          # ``kept``: the names in ``ends``
+    back = [p[0] for i, p in enumerate(pairs) if f"big:n{i}" not in big["kept"]]
+    assert len(back) == many - len(big["kept"]) and all(e in svc.endpoints for e in back)
+    assert bounds.size(x.to_value()) <= bounds.state()
+    judged(s, (*UNANSWERED, "svc"))

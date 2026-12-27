@@ -268,7 +268,7 @@ def test_a_repeated_call_acts_once(repeated):
     oks = [o for o in prov if "ok" in o]
     assert oks and all(o == oks[0] for o in oks) and prov.count({"refused": "conflict"}) == 3 - len(oks)
     [provider] = of(server, "std.provider")
-    assert provider["made"] == 1 and len(provider["record"]) == 1
+    assert len(provider["record"]) == 1     # one spawn: the std.model count above (the provider keeps no ``made``)
     # the end the answers name was transferred once: the repeater owns it, nobody holds a second
     last = retained.history(server)[-1]
     assert last.owner(oks[0]["ok"]["ep"]) == next(e for e, t, _ in states(server) if t == "test.repeater")

@@ -8,25 +8,27 @@ from __future__ import annotations
 
 import pytest
 from entelia import codec
-from entelia.testing.system import System, crash_everywhere
+from entelia.testing.system import crash_everywhere
 from entelia_core import provider as provider_module
 from entelia_core.configurator import Configurator
-from entelia_core.provider import Below, Change, ConfiguredProvider, ProviderState
+from entelia_core.provider import BELOW_WAIT_MS, Below, Change, ConfiguredProvider, ProviderState
 from entelia_core.registry import Registry
+from entelia.wire import Write
 from entelia_std import protocol as P
+from entelia_std import timing
 from entelia_std.keyed import ServiceState
 from entelia_std.runtime import NotHere
-from inprocess import judged, replies
+from inprocess import Timed, judged, replies
 from test_core_construction import POLICIES, REF, Echo
 
 PROGRAMS = [ConfiguredProvider, Registry, Configurator, Echo]
 W = "std.registry"
 
 
-def bench(subs: int = 0, version: int = 4, **fields) -> System:
+def bench(subs: int = 0, version: int = 4, **fields) -> Timed:
     """A provider ``prov`` with an admin end ``s.a`` and a use end ``s.p``; ``subs`` providers below it, played by the
     test (``s.sub[i]``, through ``s.down[i]``), each at ``version``."""
-    s = System(PROGRAMS)
+    s = Timed(PROGRAMS)
     s.keep = True
     a, u, e = s.channel(), s.channel(), s.channel()
     down = [s.channel() for _ in range(subs)]
@@ -105,7 +107,7 @@ def test_a_type_with_a_policy_on_a_worker_without_its_descriptor_commits_nothing
     monkeypatch.undo()
     s.run()
     out = replies(s.u)
-    assert "ok" in out[1] and out[2] == P.refused("not_allowed") and len(s.named(W)) == 1 and s.state("prov").made == 1
+    assert "ok" in out[1] and out[2] == P.refused("not_allowed") and len(s.named(W)) == 1
     judged(s)
 
 
@@ -114,7 +116,7 @@ def test_a_child_that_takes_a_management_end_gets_its_creators_end():
     keeps (model.md §2-3: ending it is its creator's business): ``g`` stays a calling end, and a ``Stop`` through it is
     read and ends nothing."""
     pol = {**POLICIES, "std.configurator": {"init": {}, "overrides": {}}}
-    s = System(PROGRAMS)
+    s = Timed(PROGRAMS)
     s.keep = True
     a, u = s.channel(), s.channel()
     s.add("prov", ConfiguredProvider, ProviderState(policies=pol, admin=a[1]), [a[1], u[1]])
@@ -283,7 +285,7 @@ def test_the_ways_a_provider_ends():
     assert s.named("std.provider") == []
     judged(s)
 
-    s = System(PROGRAMS)
+    s = Timed(PROGRAMS)
     s.keep = True
     par = s.channel()
     s.add("prov", ConfiguredProvider, ProviderState(policies=POLICIES, parent=par[1]), [par[1]])
@@ -317,4 +319,232 @@ def test_a_stop_with_a_refusing_provider_below_ends_it():
     s.u.send(s.a, P.Stop())
     s.run()
     assert s.named("std.provider") == []
+    judged(s, PLAYED)
+
+
+# ---- provider.md II.9 change 1, 3: what the Provider keeps of a child, and the management end ---------------------
+
+
+def kept(s) -> set:
+    """The ends the provider holds beyond its creation ends (``s.a``, ``s.p``, the grant, the providers below)."""
+    return s.executors["prov"].endpoints - set(s.mine)
+
+
+def made(policies: dict) -> Timed:
+    s = bench(policies=policies)
+    s.mine = set(s.executors["prov"].endpoints)
+    return s
+
+
+def test_a_child_not_naming_self_gets_its_spawn_end_and_the_provider_keeps_none():
+    """change 1: the template names no ``self`` and the type takes no management end: the spawn end goes to the child."""
+    s = made({W: {"init": {"environment": REF("handover")}, "overrides": {}}})
+    g = P.ep(ask(s, s.p, (1, {"op": "prov", "type": W}))[1]["ok"]["ep"])
+    (child,) = s.named(W)
+    assert kept(s) == set() and s.state(child).environment == g.dual
+    assert not any(e.chan == g.chan for e in s.executors["prov"].endpoints)
+    judged(s)
+
+
+MANAGED = {"std.configurator": {"init": {}, "overrides": {}, "manage": True}}
+
+
+def test_a_policy_granting_manage_gives_the_caller_m_and_keeps_nothing():
+    """change 3: with ``manage: true`` the child's management end goes to the caller with ``g``; the provider keeps
+    nothing of the child; giving ``m`` back ends it."""
+    s = made(MANAGED)
+    out = ask(s, s.p, (1, {"op": "prov", "type": "std.configurator"}))[1]["ok"]
+    g, m = P.ep(out["ep"]), P.ep(out["manage"])
+    (conf,) = s.named("std.configurator")
+    assert s.state(conf).manage == m.dual and m in s.u.endpoints and g in s.u.endpoints and kept(s) == set()
+    s.u.give(m, via=m)
+    s.run()
+    assert s.named("std.configurator") == []
+    judged(s)
+
+
+def test_a_plain_prov_never_gets_m():
+    """change 3: without the grant the provider keeps the management end; a caller cannot ask for it in ``def``."""
+    s = made({"std.configurator": {"init": {}, "overrides": {}}})
+    out = ask(s, s.p, (1, {"op": "prov", "type": "std.configurator"}), (2, {"op": "prov", "type": "std.configurator", "def": {"manage": None}}))
+    assert set(out[1]["ok"]) == {"ep"} and out[2] == P.refused("bad_def: manage")
+    (conf,) = s.named("std.configurator")
+    assert kept(s) == {s.state(conf).manage.dual}
+    assert ask(s, s.a, (3, {"op": "describe"}))[3]["ok"]["timed"] == {"below_wait_ms": 600_000}
+    judged(s)
+
+
+def test_a_caller_lent_g_cannot_stop_a_managed_child():
+    """change 3: ``g`` stays a calling end: whoever it is lent to sends ``Stop`` through it and nothing ends; the
+    caller holding ``m`` does end it."""
+    s = made(MANAGED)
+    out = ask(s, s.p, (1, {"op": "prov", "type": "std.configurator"}))[1]["ok"]
+    g, m = P.ep(out["ep"]), P.ep(out["manage"])
+    other = s.outside("other", [])
+    s.u.endpoints.discard(g)                # lent on to whoever (the test moves it)
+    other.endpoints.add(g)
+    other.send(g, P.Stop())
+    s.run()
+    (conf,) = s.named("std.configurator")
+    assert s.state(conf).strays == 1 and not s.state(conf).stopping
+    s.u.send(m, P.Stop())
+    s.run()
+    assert s.named("std.configurator") == []
+    judged(s, ("other",))
+
+
+# ---- provider.md II.9 change 2: a silent Provider below (Pattern B) ----------------------------------------------------
+
+
+WAIT_MS = 10_000
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The Workers' clock (``timing.clock``), moved by the test."""
+    at = {"now": 1_000_000}
+    monkeypatch.setattr(timing, "clock", lambda: at["now"])
+    return at
+
+
+def silent_bench(clock, **fields) -> Timed:
+    s = bench(subs=1, below_wait_ms=WAIT_MS, **fields)
+    s.u.send(s.a, P.Call(1, withdraw(5)))
+    s.step, s.clock = 0, clock
+    return s
+
+
+def test_a_silent_provider_below_is_reported_not_applied_and_not_detached(clock):
+    """change 2: the change below unanswered after ``below_wait_ms``: the answer names it ``"silent"``, ``policy`` shows
+    it, and it is sent no ``Stop``; ``WAKE`` keeps one Wait for its due, which alone wakes the provider. With the
+    Worker lost after every commit (before and after WAKE's)."""
+    def build():
+        clock["now"] = 1_000_000
+        return silent_bench(clock)
+
+    def drive(s):
+        while True:
+            s.run()
+            s.out |= replies(s.u)
+            if s.step == 0:
+                (s.call,) = asked(s, 0)
+                x = s.state("prov")
+                [w] = x.waits
+                assert w.until_ms == 1_000_000 + WAIT_MS == x.below[s.down[0].dual].due_ms and 1 not in s.out
+                assert len(s.named("std.wait")) == 1
+                clock["now"] = w.until_ms        # nothing arrives: the Wait's time comes
+            elif s.step == 1:
+                s.u.send(s.a, P.Call(2, {"op": "policy"}))
+            else:
+                return
+            s.step += 1
+
+    def holds(s):
+        assert s.out[1] == P.ok({"version": 5, "withdrawn": [W], "complete": False,
+                                 "not_applied": [{"path": [0], "version": 4, "reason": "silent"}]})
+        assert s.out[2]["ok"]["subs"] == [{"id": 0, "version": 4, "silent": True}]
+        assert s.sub[0].read(P.Stop, s.down[0]) == [] and s.state("prov").below[s.down[0].dual].detaching is None
+        assert s.state("prov").waits == [] and s.named("std.wait") == [] and len(s.sent(P.Woke)) == 1
+        judged(s, PLAYED)
+    crash_everywhere(build, drive, holds)
+
+
+def test_on_silence_detach_detaches_a_silent_provider_below(clock):
+    s = silent_bench(clock, on_silence="detach")
+    s.run()
+    (c,) = asked(s, 0)
+    clock["now"] += WAIT_MS
+    s.run()
+    out = replies(s.u)
+    assert out[1] == P.ok({"version": 5, "withdrawn": [W], "complete": False,
+                           "not_applied": [{"path": [0], "version": 4, "reason": "detaching"}]})
+    assert len(s.sub[0].read(P.Stop, s.down[0])) == 1 and s.state("prov").below[s.down[0].dual].detaching == "sent"
+    answer(s, 0, c, P.refused("ending"))         # it answers what it read, then ends: cut off
+    s.sub[0].give(s.down[0], via=s.down[0])
+    s.run()
+    assert s.state("prov").below == {}
+    judged(s, PLAYED)
+
+
+def test_a_late_answer_clears_silent_and_records_the_version(clock):
+    s = silent_bench(clock)
+    s.run()
+    (c,) = asked(s, 0)
+    clock["now"] += WAIT_MS
+    s.run()
+    assert replies(s.u)[1]["ok"]["complete"] is False
+    answer(s, 0, c, P.ok({"version": 5}))
+    s.run()
+    page = ask(s, s.a, (2, {"op": "policy"}))[2]["ok"]
+    assert page["subs"] == [{"id": 0, "version": 5}] and page["complete"] == 5
+    assert ask(s, s.a, (3, withdraw(5))) == {3: P.ok({"version": 5, "withdrawn": [W], "complete": True})}
+    judged(s, PLAYED)
+
+
+def test_a_woke_after_the_answer_changes_nothing(clock):
+    s = silent_bench(clock)
+    s.run()
+    (c,) = asked(s, 0)
+    answer(s, 0, c, P.ok({"version": 5}))
+    s.run()
+    assert replies(s.u) == {1: P.ok({"version": 5, "withdrawn": [W], "complete": True})}
+    [w] = s.state("prov").waits
+    n = len(s.journal)
+    clock["now"] = w.until_ms
+    s.run()
+    x = s.state("prov")
+    assert len(s.sent(P.Woke)) == 1 and x.waits == [] and s.named("std.wait") == []
+    assert replies(s.u) == {} and asked(s, 0) == [] and s.sub[0].read(P.Stop, s.down[0]) == []
+    assert x.below[s.down[0].dual].version == 5 and not any(isinstance(st, Write) and st.ep in {d.dual for d in s.down}
+                                                       for _, _, steps in s.journal[n:] for st in steps)
+    judged(s, PLAYED)
+
+
+def test_below_wait_null_never_reports_silent(clock):
+    s = bench(subs=1, below_wait_ms=None)
+    s.u.send(s.a, P.Call(1, withdraw(5)))
+    s.run()
+    (c,) = asked(s, 0)
+    clock["now"] += 10 * BELOW_WAIT_MS
+    s.run()
+    assert replies(s.u) == {} and s.named("std.wait") == [] and s.state("prov").waits == []
+    assert ask(s, s.a, (2, {"op": "policy"}))[2]["ok"]["subs"] == [{"id": 0, "version": 4}]
+    answer(s, 0, c, P.ok({"version": 5}))
+    s.run()
+    assert replies(s.u) == {1: P.ok({"version": 5, "withdrawn": [W], "complete": True})}
+    judged(s, PLAYED)
+
+
+def test_at_most_two_waits_tracked_for_many_calls_below(clock):
+    """rule B5: changes passed to many providers below at many times keep at most ``max_waits`` Waits; each call's
+    silence is still found from its own ``due_ms``."""
+    s = bench(subs=6, below_wait_ms=WAIT_MS)
+    seen = 0
+    for v in range(5, 11):
+        s.u.send(s.a, P.Call(v, withdraw(v)))
+        s.run()
+        for i in range(6):
+            for c in asked(s, i):
+                if i != v % 6:
+                    answer(s, i, c, P.ok({"version": c.req["version"]}))
+        s.run()
+        seen = max(seen, len(s.state("prov").waits))
+        assert len(s.state("prov").waits) <= 2 and len(s.named("std.wait")) <= 2
+        clock["now"] += WAIT_MS // 3
+    clock["now"] += WAIT_MS
+    s.run()
+    assert seen >= 1 and all(P.outcome(o) == "ok" for o in replies(s.u).values())
+    judged(s, (*PLAYED, "sub2", "sub3", "sub4", "sub5"))
+
+
+def test_a_stopping_provider_gives_back_its_waits_and_ends(clock):
+    s = silent_bench(clock)
+    s.run()
+    (c,) = asked(s, 0)
+    answer(s, 0, c, P.ok({"version": 5}))
+    s.run()
+    assert len(s.state("prov").waits) == 1 and len(s.named("std.wait")) == 1
+    s.u.send(s.a, P.Stop())
+    s.run()
+    assert s.named("std.provider") == [] and s.named("std.wait") == [] and s.sent(P.Woke) == []
     judged(s, PLAYED)

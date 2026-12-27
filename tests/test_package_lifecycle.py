@@ -78,13 +78,34 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
     prov = {"op": "prov", "type": "std.sandbox", "def": {}}
     assert d.admin("prov-svc", "svc", prov) == {"refused": "withdrawn"}
     assert d.admin("prov-adm", ADMIN_END, prov) == {"refused": "withdrawn"}
-    made = sandbox_provider(d)["made"]
+    made = len([x for _, t, x, _ in d.states() if t == "std.sandbox"])    # the provider keeps no count (provider.md change 1)
 
     assert d.admin("a2", ADMIN_END, {"op": "allow", "types": SANDBOX, "version": 2}) == {"ok": {"version": 2, "withdrawn": [], "complete": True}}
     assert "ok" in d.admin("prov-adm-2", ADMIN_END, prov)  # prov through the admin end as well
     assert "ok" in d.admin("prov-svc-2", "svc", prov)
     p = sandbox_provider(d)
-    assert p["made"] == made + 2 and p["changes"] == []     # no provider below lacks a change (P8)
+    assert len([x for _, t, x, _ in d.states() if t == "std.sandbox"]) == made + 2
+    assert p["changes"] == []     # no provider below lacks a change (P8)
+
+
+def _auth_takes_an_operator_end() -> bool:
+    from entelia_auth import Auth
+    return "operator" in Auth.INIT
+
+
+@pytest.mark.skipif(not _auth_takes_an_operator_end(), reason="std.auth of this tree takes no `operator` end (auth.md change 8)")
+def test_the_admin_user_holds_auths_settlement_end_and_it_only_settles(deployment):
+    """admin.md B.9 change 3: the bootstrap gives the Admin User ``bootstrap:run:settle:auth``, through which Auth's
+    ``unsettled`` and ``resolve`` answer and ``session``, ``revoke`` and ``grantAdmin`` are refused ``not_permitted``."""
+    d = deployment
+    ends = admin_state(d)[0]["ends"]
+    end = "bootstrap:run:settle:auth"
+    assert end in ends and f"{end}:peer" not in ends and "bootstrap:run:admin:auth" not in ends
+    assert "ok" in d.admin("st-u", end, {"op": "unsettled"})
+    resolved = d.admin("st-r", end, {"op": "resolve", "call_id": "none", "resolution": "not_happened"})
+    assert resolved.get("refused") != "not_permitted", resolved    # answered on its merits (no such call)
+    for k, req in enumerate([{"op": "session", "principal": "alice"}, {"op": "revoke", "principal": "alice"}, {"op": "grantAdmin"}]):
+        assert d.admin(f"st-x{k}", end, req) == {"refused": "not_permitted"}
 
 
 SPLIT_CONTROL = {"core": ["entelia/core"], "session": ["entelia/session"],
@@ -122,14 +143,13 @@ def test_a_delayed_provisioning_is_refused_and_a_restore_brings_the_policy_back(
     sid = body["session"]
     assert d.admin("w1", ADMIN_END, {"op": "withdraw", "types": SANDBOX, "version": 1})["ok"]["version"] == 1
     _, withdrawn_at, _ = admin_state(d)
-    made = sandbox_provider(d)["made"]
     d.start_worker("session-2", "session")
 
     def failed():
         [s] = [x for _, t, x, _ in d.states() if t == "std.sessions"]
         return s["sessions"].get(sid, {}).get("status") in ("failed",)
     until(failed, 60, "the session's provisioning refused")
-    assert sandbox_provider(d)["made"] == made and not [x for _, t, x, _ in d.states() if t == "std.sandbox"]
+    assert not [x for _, t, x, _ in d.states() if t == "std.sandbox"], "none made"
 
     admin = d.server.admin()
     admin.restore(withdrawn_at)  # just after the withdrawal: it comes back from the committed state

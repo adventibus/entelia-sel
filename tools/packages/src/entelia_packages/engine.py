@@ -118,14 +118,24 @@ class Engine:
         return self._json(self.http.post("/v1/admin/worker-credentials/disable-all"))
 
 
+FORGET_MOST = 256  # keys in one ``forget`` order (admin.md §4.1)
+
+
 class AdminUser:
     """Keyed calls by the Admin User executor (exposed as ``admin``) through its named ends; the
-    answer is read from its committed data. Needs the control Workers running."""
+    answer is read from its committed data. Needs the control Workers running.
+
+    What it has read it forgets (admin.md A.9 change 4): each answer once read, and on its first call
+    the results and notes left under its own prefix by an earlier run that gave up waiting (read into
+    ``late``, not lost). Its own ``forget`` notes are forgotten by its next ``forget``."""
 
     def __init__(self, url: str, alias_token: str, prefix: str = "packages") -> None:
         self.url = url.rstrip("/")
         self.http = httpx.Client(base_url=self.url, timeout=30, headers={"Authorization": f"Bearer {alias_token}"})
         self.prefix = prefix
+        self.started = False
+        self.late: dict[str, dict] = {}     # results an earlier run gave up on, read on start
+        self.forgets: list[str] = []        # keys of our own ``forget`` orders: their notes go with the next one
 
     def data(self) -> tuple[dict, int, int]:
         """Its state, the journal length and the generation."""
@@ -142,20 +152,51 @@ class AdminUser:
     def ends(self) -> dict:
         return self.data()[0]["ends"]
 
-    def call(self, to: str, req: dict, timeout: float = 60.0, key: str | None = None) -> dict:
-        """One keyed call through the end ``to``; its answer. A key is never sent twice."""
-        key = key or f"{self.prefix}:{req['op']}:{os.urandom(6).hex()}"
-        c = {"op": "call", "key": key, "to": to, "req": req}
-        self.data()  # of a format this code reads, or nothing is sent
-        r = self.http.post("/v1/external/admin/inputs", json={"input": base64.b64encode(json.dumps(c).encode()).decode()})
+    def order(self, body: dict) -> None:
+        r = self.http.post("/v1/external/admin/inputs", json={"input": base64.b64encode(json.dumps(body).encode()).decode()})
         r.raise_for_status()
+
+    def forget(self, keys: list[str]) -> None:
+        """``forget`` the keys read, with the notes of our earlier ``forget`` orders; not waited for."""
+        keys, self.forgets = [*keys, *self.forgets], []
+        for i in range(0, len(keys), FORGET_MOST):
+            key = f"{self.prefix}:forget:{os.urandom(6).hex()}"
+            self.order({"op": "forget", "key": key, "keys": keys[i:i + FORGET_MOST]})
+            self.forgets.append(key)
+
+    @staticmethod
+    def found(s: dict, key: str) -> dict | None:
+        """The result under ``key``: in ``results``, or a short one in the ``notes`` ring."""
+        if key in s["results"]:
+            return s["results"][key]
+        return next((n["out"] for n in s["notes"] if n["key"] == key), None)
+
+    def start(self, s: dict) -> None:
+        """Once: read and forget what an earlier run left under our prefix."""
+        self.started = True
+        mine = f"{self.prefix}:"
+        left = {k: v for k, v in s["results"].items() if k.startswith(mine)}
+        left |= {n["key"]: n["out"] for n in s["notes"] if n["key"].startswith(mine)}
+        self.late |= {k: v for k, v in left.items() if not k.startswith(f"{mine}forget:")}
+        if left:
+            self.forget(sorted(left))
+
+    def call(self, to: str, req: dict, timeout: float = 60.0, key: str | None = None) -> dict:
+        """One keyed call through the end ``to``; its answer, then forgotten. A key is never sent twice.
+        A refusal noted at once (``no_room``, ``bad_order``) is returned at once."""
+        key = key or f"{self.prefix}:{req['op']}:{os.urandom(6).hex()}"
+        s = self.data()[0]  # of a format this code reads, or nothing is sent
+        if not self.started:
+            self.start(s)
+        self.order({"op": "call", "key": key, "to": to, "req": req})
         until = time.monotonic() + timeout
         while True:
             try:
-                out = self.data()[0]["results"].get(key)
+                out = self.found(self.data()[0], key)
             except httpx.TransportError:
                 out = None
             if out is not None:
+                self.forget([key])
                 return out
             if time.monotonic() > until:
                 raise ToolError(f"no answer to {req['op']} through {to} within {timeout:.0f} s "

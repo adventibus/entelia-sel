@@ -9,6 +9,7 @@ import json
 
 from entelia import codec
 from entelia.raw import Endpoint
+from entelia.wire import Write
 from entelia.testing.system import System, crash_everywhere
 from entelia_core.admin import AdminState, AdminUser
 from entelia_core.admin import Phase as AdminPhase
@@ -16,12 +17,13 @@ from entelia_core.configurator import Configurator, ConfiguratorState, Control, 
 from entelia_core.provider import Below, ConfiguredProvider, ProviderState
 from entelia_core.provider import Phase as ProviderPhase
 from entelia_core.registry import Phase as RegistryPhase
-from entelia_core.registry import Registry, RegistryState
+from entelia_core.registry import Entry, Registry, RegistryState
 from entelia_std import protocol as P
-from entelia_std.keyed import Job, Pending
+from entelia_std.keyed import Answer, Job, Pending
 from inprocess import judged, replies
 from test_configurator_reference import bench as conf_bench
 from test_configurator_reference import entry
+from test_configurator_reference import run as conf_run
 from test_provider_reference import answer, asked, withdraw
 from test_provider_reference import bench as prov_bench
 
@@ -173,6 +175,30 @@ def test_a_stop_during_a_run_fails_the_waiting_step_answers_and_ends():
     crash_everywhere(build, drive, holds)
 
 
+def test_upkeep_alone_never_changes_stopping_or_step(monkeypatch):
+    """admin.md B.9 change 1: ``manage``'s other end given back is read by the guards of ``idle`` and ``select``; the
+    bookkeeping decides nothing. Here during a run, its steps out, and with nothing under way."""
+    shared, changed = Configurator.upkeep, []
+
+    def watched(self, ctx):
+        before = (ctx.state.stopping, {i: v.st for i, v in ctx.state.steps.items()})
+        shared(self, ctx)
+        if (ctx.state.stopping, {i: v.st for i, v in ctx.state.steps.items()}) != before:
+            changed.append(before)
+    monkeypatch.setattr(Configurator, "upkeep", watched)
+    for running in (True, False):
+        s = conf_bench()
+        if running:
+            conf_run(s)
+            s.run()
+            assert s.root.read(P.Call), "a step out"
+        s.boss.give(s.m, via=s.m)
+        s.run()
+        assert s.state("conf").stopping if running else s.named("std.configurator") == []
+        assert changed == []
+        judged(s, ("root",) if running else ())
+
+
 # ---- Provider ------------------------------------------------------------------------------------------------------
 
 
@@ -229,6 +255,65 @@ def test_a_request_read_outside_serve_waits_unread_and_serve_answers_it_in_its_c
     s.run()
     out = replies(s.u)
     assert out[1] == P.ok() and "ok" in out[2] and s.state("reg").phase is RegistryPhase.SERVE
+    judged(s)
+
+
+def test_a_registry_forward_is_answered_only_by_pass_on_or_move_and_nothing_read_is_left_unserved():
+    r = Registry()
+    job = Job(E[1], 0, {"op": "resolve", "name": "x", "budget": 1})
+    for phase, ok in [(RegistryPhase.PASS_ON, True), (RegistryPhase.MOVE, True), (RegistryPhase.SERVE, False),
+                      (RegistryPhase.MEMBERS, False), (RegistryPhase.RETURN, False)]:
+        before = RegistryState(phase=phase, calls=pending("forward", ""), forwards={0: job})
+        assert r.check(before, RegistryState(phase=phase)) is ok, phase
+    read = Answer(job, P.ok())
+    assert r.check(RegistryState(), RegistryState(now=[job])) and not r.check(RegistryState(), RegistryState(upstream=[read]))
+    passing = RegistryState(phase=RegistryPhase.PASS_ON)
+    assert r.check(passing, RegistryState(phase=RegistryPhase.PASS_ON, upstream=[read])) and not r.check(passing, RegistryState(now=[job]))
+
+
+def test_serve_starts_no_offer_consent_move_or_members_answer():
+    """registry.md change 2: with a ``members`` read and a ``migrateOut`` waiting, the SERVE activation writes nothing
+    and enters the state ``next_phase`` names; MEMBERS and OFFER answer them."""
+    s = System([Registry])
+    s.keep = True
+    a, w = s.channel(), s.channel()
+    s.add("reg", Registry, RegistryState(admins={a[1]}), [a[1], w[1]])
+    s.u = s.outside("u", [a[0], w[0]])
+    s.u.send(w[0], P.Member())
+    s.run()
+    reg, state = s.executors["reg"], s.state("reg")
+    state.later = [Job(a[1], 1, {"op": "members"}), Job(a[1], 2, {"op": "migrateOut", "ep": P.ref(w[1]), "to": "peer"})]
+    reg.data = codec.typed(Registry.type, state.to_value())
+    n = len(s.journal)
+    s.activate("reg")
+    assert not [st for _, _, steps in s.journal[n:] for st in steps if isinstance(st, Write)], "SERVE sent nothing"
+    assert s.state("reg").phase is RegistryPhase.MEMBERS
+    s.run()
+    assert replies(s.u) == {1: P.ok({"members": [P.ref(w[1])]}), 2: P.refused("bad_migration")}
+    assert s.state("reg").phase is RegistryPhase.SERVE and s.state("reg").later == []
+
+
+def test_upkeep_gives_back_no_end(monkeypatch):
+    """registry.md change 4: an unregistered end goes back by RETURN, never by ``upkeep``."""
+    shared, inside = Registry.upkeep, []
+
+    def watched(self, ctx):
+        transfer = ctx.transfer
+        ctx.transfer = lambda e, via: inside.append(e)          # noqa: E731
+        try:
+            shared(self, ctx)
+        finally:
+            ctx.transfer = transfer
+    monkeypatch.setattr(Registry, "upkeep", watched)
+    s = System([Registry])
+    s.keep = True
+    a, e = s.channel(), s.channel()
+    s.add("reg", Registry, RegistryState(admins={a[1]}, table={"x": Entry(e[0])}), [a[1], e[0]])
+    s.u, s.svc = s.outside("u", [a[0]]), s.outside("svc", [e[1]])
+    s.u.send(a[0], P.Call(1, {"op": "unregister", "name": "x"}))
+    s.run()
+    assert replies(s.u) == {1: P.ok()} and inside == []
+    assert e[0] in s.svc.endpoints and s.state("reg").retired == set(), "given back by RETURN"
     judged(s)
 
 

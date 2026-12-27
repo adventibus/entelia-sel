@@ -10,11 +10,28 @@
     }
    ]
   },
+  "below_wait_ms": {
+   "anyOf": [
+    {
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "grants": {
    "additionalProperties": {
     "type": "endpoint"
    },
    "type": "object"
+  },
+  "on_silence": {
+   "enum": [
+    "report",
+    "detach"
+   ]
   },
   "parent": {
    "anyOf": [
@@ -42,9 +59,10 @@
  "public": {},
  "state": {
   "admin": null,
-  "format": 5,
+  "below_wait_ms": 600000,
+  "format": 6,
   "grants": {},
-  "made": 0,
+  "on_silence": "report",
   "parent": null,
   "phase": "serve",
   "policies": {},

@@ -7,12 +7,12 @@ from __future__ import annotations
 import pytest
 from entelia.testing.system import System, crash_everywhere
 from entelia_core import registry as registry_module
-from entelia_core.registry import Entry, Registry, RegistryState
+from entelia_core.registry import Entry, Phase, Registry, RegistryState
 from entelia_std import protocol as P
 from entelia_std.keyed import ServiceState
 from entelia_std.runtime import NotHere
 from inprocess import judged, replies
-from test_core_construction import Echo
+from test_core_construction import Echo, _Any
 
 MEMBER = ("is not a member: u has",)
 # Formal SEL8 D1 (the ``registry/list`` checker) requires one listing to show every match; a page cut by ``limit``
@@ -225,3 +225,158 @@ def test_lookups_changes_and_pages_with_a_crash_after_every_commit():
         assert x.now == [] and x.upstream == []
         judged(s, CUT_PAGE)
     assert crash_everywhere(build, drive, holds) >= 3
+
+
+# ---- registry.md II.9 changes 1-3: PASS_ON, MEMBERS, ends that came with an answer nobody can take ---------------
+
+ABOVE = ("above",)          # the registry above, played by the test
+
+
+def forwarding(**fields) -> System:
+    """``reg``, whose registry above the test plays (``s.above`` through ``s.up``; it holds ``s.svc``, an end to an
+    Echo, to pass down), with a use end ``s.b`` and an admin end ``s.a`` held by the test (``u``)."""
+    s = System([Registry, Echo])
+    s.keep = True
+    a, b, up, e = (s.channel() for _ in range(4))
+    s.add("reg", Registry, RegistryState(environment=up[0], admins={a[1]}, approved=["std.registry"], **fields), [a[1], b[1], up[0]])
+    s.add("echo", Echo, ServiceState(), [e[1]])
+    s.u, s.above = s.outside("u", [a[0], b[0]]), s.outside("above", [up[1], e[0]])
+    s.a, s.b, s.up, s.svc, s.out, s.step = a[0], b[0], up[1], e[0], {}, 0
+    return s
+
+
+def pass_down(s, call) -> None:
+    """The registry above answers a forward with its end to the Echo."""
+    s.above.give(s.svc, via=s.up)
+    s.above.send(s.up, P.Reply(call.key, call.req, P.ok({"ep": P.ref(s.svc)})))
+
+
+RESOLVE = {"op": "resolve", "name": "x", "budget": 2}
+
+
+def test_a_forwarded_answer_is_passed_on_by_pass_on_in_its_commit():
+    """change 1: SERVE leaves a forwarded answer unread; PASS_ON passes it on in the commit that reads it, and a
+    request read in that activation waits unread for SERVE. Then with the Worker lost after every commit."""
+    s = forwarding()
+    s.u.send(s.b, P.Call(1, RESOLVE))
+    s.run()
+    (c,) = s.above.read(P.Call)
+    pass_down(s, c)
+    s.activate("reg")
+    assert s.state("reg").phase is Phase.PASS_ON and replies(s.u) == {} and s.incoming[s.up.dual], "SERVE does not read it"
+    s.u.send(s.b, P.Call(2, {"op": "lookup", "name": "x"}))
+    s.activate("reg")
+    out = replies(s.u)
+    x = s.state("reg")
+    assert "ok" in out[1] and 2 not in out and s.incoming[s.b.dual], "passed on; the request waits for SERVE"
+    assert x.phase is Phase.SERVE and x.forwards == {} and x.upstream == [] and x.now == []
+    s.run()
+    assert replies(s.u) == {2: P.refused("not_found")}
+    judged(s, ABOVE)
+
+    def build():
+        s = forwarding()
+        s.u.send(s.b, P.Call(1, RESOLVE))
+        return s
+
+    def drive(s):
+        while True:
+            s.run()
+            s.out |= replies(s.u)
+            if s.step == 0:
+                (c,) = s.above.read(P.Call)
+                pass_down(s, c)
+                s.u.send(s.b, P.Call(2, {"op": "lookup", "name": "x"}))
+            elif s.step == 1:
+                s.u.send(P.ep(P.ok_end(s.out[1])), P.Call(3, {"op": "say", "text": "down"}))
+            else:
+                return
+            s.step += 1
+
+    def holds(s):
+        assert "ok" in s.out[1] and s.out[2] == P.refused("not_found") and s.out[3] == P.ok({"said": "down"})
+        assert s.above.read(P.Call) == [], "one forward"
+        x = s.state("reg")
+        assert x.phase is Phase.SERVE and x.forwards == x.calls == {} and x.upstream == x.now == []
+        judged(s, ABOVE)
+    crash_everywhere(build, drive, holds)
+
+
+def test_members_is_answered_from_the_committed_record_by_its_own_state():
+    """change 1: SERVE answers no ``members`` read; MEMBERS does, listing a member whose notice came with it."""
+    s = bench()
+    w = s.channel()
+    s.executors["root"].endpoints.add(w[1])
+    s.u.endpoints.add(w[0])
+    s.u.send(w[0], P.Member())
+    s.u.send(s.a, P.Call(1, {"op": "members"}))
+    s.activate("root")
+    assert replies(s.u) == {} and s.state("root").phase is Phase.MEMBERS
+    s.activate("root")
+    assert replies(s.u) == {1: P.ok({"members": [P.ref(w[1])]})} and s.state("root").phase is Phase.SERVE
+    judged(s, (*MEMBER, "a member notice through"))
+
+    def build():
+        s = bench()
+        w = s.channel()
+        s.executors["root"].endpoints.add(w[1])
+        s.u.endpoints.add(w[0])
+        s.w = w
+        s.u.send(w[0], P.Member())
+        s.u.send(s.a, P.Call(1, {"op": "members"}))
+        return s
+
+    def drive(s):
+        s.run()
+        s.out |= replies(s.u)
+
+    def holds(s):
+        assert s.out == {1: P.ok({"members": [P.ref(s.w[1])]})} and s.state("root").later == []
+        judged(s, (*MEMBER, "a member notice through"))
+    crash_everywhere(build, drive, holds)
+
+
+def test_a_forward_answered_after_its_requester_moved_gives_the_end_back():
+    """change 3: the member that asked moved to another registry (its forward answered ``migrated``); the late answer
+    from above matches no call, is counted, and the end it brings goes back to its service."""
+    s = System([Registry, Echo])
+    s.keep = True
+    a, w, up, e = (s.channel() for _ in range(4))
+    s.add("reg", _Any, RegistryState(environment=up[0], admins={a[1]}, members={w[1]}, approved=["std.registry"]),
+          [a[1], w[1], up[0]])
+    s.add("echo", Echo, ServiceState(), [e[1]])
+    s.u, s.above = s.outside("u", [a[0], w[0]]), s.outside("above", [up[1], e[0]])
+    s.up, s.svc = up[1], e[0]
+    create = {"op": "create", "name": "other", "type": "std.registry", "init": {"migration": ["$self"]}, "mig": True}
+    assert ask(s, a[0], (1, create)) == {1: P.ok()}
+    s.u.send(w[0], P.Call(2, RESOLVE))
+    s.run()
+    (c,) = s.above.read(P.Call)
+    out = ask(s, a[0], (3, {"op": "migrateOut", "ep": P.ref(w[1]), "to": "other"}))
+    assert out == {2: P.refused("migrated"), 3: P.ok()}
+    strays = s.state("reg").strays
+    pass_down(s, c)
+    s.run()
+    x = s.state("reg")
+    assert x.returning == [] and x.strays == strays + 1 and x.calls == {}
+    assert e[0] not in s.executors["reg"].endpoints and e[0] not in s.above.endpoints, "back to its service"
+    judged(s, (*MEMBER, *ABOVE))
+
+
+def test_a_forward_answered_after_its_requester_left_gives_the_end_back():
+    """change 3: the requester gave its end back while its question was out; the answer from above has nobody to go
+    to, and the end it brings goes back to its service, with the requester's channel closed."""
+    s = forwarding()
+    s.u.send(s.b, P.Call(1, RESOLVE))
+    s.run()
+    (c,) = s.above.read(P.Call)
+    s.u.give(s.b, via=s.b)
+    s.run()
+    assert s.state("reg").forwards, "still asked: the channel stays"
+    pass_down(s, c)
+    s.run()
+    x = s.state("reg")
+    assert x.forwards == x.calls == {} and x.returning == []
+    assert s.svc not in s.executors["reg"].endpoints and s.svc not in s.above.endpoints, "back to its service"
+    assert s.b not in s.executors["reg"].endpoints and s.b.dual not in s.executors["reg"].endpoints
+    judged(s, ABOVE)

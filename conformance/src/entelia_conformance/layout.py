@@ -228,11 +228,14 @@ def older(form: Callable[[dict], dict], left_out: dict) -> Callable[[dict], dict
 # By type and state format: a retained history may hold states of an earlier one. ``state_of`` completes only the format a
 # type's code writes now; an earlier one is completed here with what its code left out.
 FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
-    ("std.registry", 3): older(registry, KEYED), ("std.registry", 4): older(registry, KEYED), ("std.registry", 5): registry,
+    ("std.registry", 3): older(registry, KEYED), ("std.registry", 4): older(registry, KEYED), ("std.registry", 5): older(registry, KEYED),
+    ("std.registry", 6): registry,
     ("std.provider", 3): older(service, {**KEYED, "provs": [], "passing": [], "record": [], "changes": [], "below": {}}),
     ("std.provider", 4): older(service, {**KEYED, "provs": [], "passing": [], "record": [], "changes": [], "below": {}, "next_id": 0}),
-    ("std.provider", 5): service,
-    ("std.admin", 3): older(service, KEYED), ("std.admin", 4): older(service, KEYED), ("std.admin", 5): service,
+    ("std.provider", 5): older(service, {**KEYED, "provs": [], "passing": [], "record": [], "changes": [], "below": {}, "next_id": 0}),
+    ("std.provider", 6): service,
+    ("std.admin", 3): older(service, KEYED), ("std.admin", 4): older(service, KEYED), ("std.admin", 5): older(service, KEYED),
+    ("std.admin", 6): service,
     ("std.configurator", 4): older(service, {**KEYED, "namespace": ""}),
     ("std.configurator", 5): older(service, {**KEYED, "namespace": "", "run_end": None, "stopping": False, "record": [],
                                              "returning": [], "unknown": [], "resolvers": []}),
