@@ -660,7 +660,8 @@ class Gateway:
             if not self.session_exists(sid):
                 return 404, {"error": "unknown_session"}
             self.stream_known[sid] = time.monotonic()
-        event = {"conversation": stream.conversation_of(ref), **{k: body[k] for k in ("turn", "n", "delta", "end") if k in body}}
+        event = {"conversation": stream.conversation_of(ref), **{k: body[k] for k in ("turn", "n", "delta", "end", "attempt", "abandoned")
+                                                                  if k in body}}  # model.md §6: an attempt's mark, its abandonment
         with self.stream_cv:
             seq = self.stream_seq.get(sid, 0)
             self.stream_seq[sid] = seq + 1

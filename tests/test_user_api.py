@@ -207,6 +207,11 @@ def test_stream_ids_are_a_sequence_and_a_reader_behind_the_buffer_is_told_the_ga
     assert [e["id"] for e in behind[1:]] == [7, 8, 9, 10, 11]
     assert g.stream_events("alice", sid, 12, 0) == []  # nothing new yet: an empty wait, not a gap
     assert g.stream_events("bob", sid, 0, 0) is None
+    # model.md §6: each delta carries its attempt's mark, and an attempt that is not the answer ends abandoned
+    assert g.stream_post(bearer, {"ref": ref, "turn": 0, "n": 0, "delta": "x", "attempt": 7}) == (202, {})
+    assert g.stream_post(bearer, {"ref": ref, "turn": 0, "end": True, "attempt": 7, "abandoned": True}) == (202, {})
+    marked = g.stream_events("alice", sid, 12, 0)
+    assert [(e.get("attempt"), e.get("abandoned")) for e in marked] == [(7, None), (7, True)], marked
 
 
 def test_the_gateway_bounds_request_bodies_and_requests_at_once():
