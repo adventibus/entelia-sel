@@ -112,7 +112,9 @@ class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
     conversation: Any = None  # the conversation the asker works for
     choices: Any = None  # the answers the asker accepts (interaction.md §4.1); written only when given, so a reader
     # that knows no ``choices`` still reads every question that names none (the kind's default applies)
-    omit_defaults: ClassVar[tuple[str, ...]] = ("choices",)
+    select: Any = None  # ``"one"`` or ``"many"`` of ``choices``, as the asker set it; written only when set
+    expires_at: Any = None  # when the question expires unanswered (ms since the epoch); written only when set
+    omit_defaults: ClassVar[tuple[str, ...]] = ("choices", "select", "expires_at")
 
 
 class Show(StdMessage, tag="show"):  # interaction.md §4.3 ``notify``: a one-way notice on the asker's parent end
@@ -154,6 +156,10 @@ class Resolved(StdMessage, tag="resolved"):  # SEL10, SEL7.3 ``reply μ = (κ, r
     request: Any = None  # κ: the ``Respond`` it answers
     answer: Any = None
     by: Any = None
+
+
+class Expired(StdMessage, tag="expired"):  # interaction.md §4.6: nobody answered ι's question in time; ι comes back next
+    iota: Any = None
 
 
 class NotAdmitted(StdMessage, tag="not_admitted"):  # SEL10: a response refused: nothing changed, nothing revealed

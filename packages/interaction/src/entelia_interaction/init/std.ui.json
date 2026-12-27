@@ -1,5 +1,17 @@
 {
  "params": {
+  "expiry_ms": {
+   "anyOf": [
+    {
+     "maximum": 2592000000,
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
   "parent": {
    "anyOf": [
     {
@@ -13,7 +25,8 @@
  },
  "public": {},
  "state": {
-  "format": 4,
+  "expiry_ms": 600000,
+  "format": 5,
   "parent": null
  },
  "type": "std.ui"

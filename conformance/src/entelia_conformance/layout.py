@@ -91,7 +91,8 @@ def sandbox6(x: dict) -> dict:
 
 
 def interaction4(x: dict) -> dict:
-    """Format 4: ``stopping`` and the control state ``ENDED`` say how far it has ended."""
+    """Formats 4 and 5: ``stopping`` and the control state ``ENDED`` say how far it has ended (format 5's expiries and
+    Waits are the executor's own)."""
     return interaction({**x, "phase": "ended" if x["step"] == "ENDED" else "stopping" if x["stopping"] else "open"})
 
 
@@ -240,7 +241,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.model", 6): tool,
     ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): older(tool, TOOL6), ("std.mcp", 7): tool,
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): older(auth_grants, TOOL6),
-    ("std.auth", 7): auth_grants,
+    ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants,
     ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): older(workspace5, TOOL),
     ("std.workspace", 6): older(workspace6, TOOL6), ("std.workspace", 7): workspace6,
     ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}),
@@ -248,7 +249,9 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.sandbox", 6): older(sandbox6, {**TOOL6, "step": "CHECK", "attaching": [], "ends": {}, "returns": [], "commands": {},
                                          "binding": None, "retry_at": 0, "effect_deadline_ms": None}), ("std.sandbox", 7): sandbox6,
     ("std.ui", 3): older(interaction, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "phase": "open"}),
-    ("std.ui", 4): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
+    ("std.ui", 4): older(interaction4, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "step": "SERVE",
+                                        "stopping": False}),
+    ("std.ui", 5): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
     ("std.agent", 4): agent, ("std.agent", 5): agent5, ("std.agent", 6): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
 
