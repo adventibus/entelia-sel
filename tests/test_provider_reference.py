@@ -548,3 +548,23 @@ def test_a_stopping_provider_gives_back_its_waits_and_ends(clock):
     s.run()
     assert s.named("std.provider") == [] and s.named("std.wait") == [] and s.sent(P.Woke) == []
     judged(s, PLAYED)
+
+
+def test_a_stopping_provider_waits_for_a_silent_provider_below_only_until_its_due(clock):
+    """follow-up 9: ``Stop`` while a call below is out and unanswered. The stopping Provider keeps the Wait for that
+    call's ``due_ms`` (it never hangs on a silent Provider below): at the due the Wait wakes it, the change is answered
+    with the silent one ``not_applied``, nothing is detached (``on_silence`` is ``report``), and it ends."""
+    s = silent_bench(clock)
+    s.run()
+    (c,) = asked(s, 0)
+    s.u.send(s.a, P.Stop())
+    s.run()
+    x = s.state("prov")
+    assert x.stopping and [w.until_ms for w in x.waits] == [1_000_000 + WAIT_MS] and len(s.named("std.wait")) == 1
+    clock["now"] = 1_000_000 + WAIT_MS           # the Provider below never answers
+    s.run()
+    out = replies(s.u)
+    assert out[1]["ok"]["complete"] is False and [e["reason"] for e in out[1]["ok"]["not_applied"]] == ["silent"], out
+    assert s.sub[0].read(P.Stop, s.down[0]) == []                      # reported, never detached
+    assert s.named("std.provider") == [] and s.named("std.wait") == []
+    judged(s, PLAYED)

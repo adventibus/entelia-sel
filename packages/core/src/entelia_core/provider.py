@@ -444,12 +444,13 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
                 or b.detaching is None and s.on_silence == "detach" and self.silent(s, e, b, now)]
 
     def wait_wanted(self, s, now: int) -> tuple[int | None, list[WaitRec]]:
-        """The Wait to spawn and those to give back (timing.md §III.2): over the ``due_ms`` of calls out not yet past;
-        none when stopping, when every tracked Wait goes back (rule B7)."""
-        if s.stopping:
-            return None, list(s.waits)
+        """The Wait to spawn and those to give back (timing.md §III.2): over the ``due_ms`` of calls out not yet past,
+        stopping too: a stopping Provider ends only once each call out is answered or silent (``quiet``), and only a
+        Wait wakes it at a silent one's due. Stopping with no such due, every tracked Wait goes back (rule B7)."""
         asked = {c.to for c in s.calls.values()}
         dues = [b.due_ms for e, b in s.below.items() if e in asked and b.due_ms is not None and now < b.due_ms]
+        if s.stopping and not dues:
+            return None, list(s.waits)
         return timing.wait_plan(dues, s.waits, s.max_waits, s.last_spawn_ms, now)
 
     def quiet(self, ctx: TransitionContext[ProviderState]) -> bool:
@@ -527,7 +528,7 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
     @state(Phase.WAKE)
     def wake_below(self, ctx: TransitionContext[ProviderState]):
         """Keep the Waits (timing.md §III.2, Pattern B): one for the earliest ``due_ms`` of a call below, the others
-        given back; every one given back while stopping. Waits for: ``wait_wanted`` asking for a spawn or a give-back.
+        given back, stopping too; every one given back once stopping with no call below left to wait for. Waits for: ``wait_wanted`` asking for a spawn or a give-back.
         Sends: the spawn of a ``std.wait {until_ms, id}``; each given-back Wait's end over itself; one commit. It
         reports and detaches nothing (ANSWER and DETACH do, from ``due_ms`` against the clock). Next: SERVE."""
         s, now = ctx.state, timing.clock()

@@ -225,7 +225,9 @@ A Provider **never answers `uncertain`** (§6), so every `refused` means that no
   (`docs/spec/proposals/package-switch.md` C3).
 - **Ending words** (README §6): only the `Stop` notice from the `parent` or `admin` end, or either end given back. It
   ends the Provider once no policy change is still passing, never what it made. A change stops passing once every
-  Provider below has answered it, is silent (§4.5) or is detaching.
+  Provider below has answered it, is silent (§4.5) or is detaching. **[v0.1]** A stopping Provider still waits for a
+  call below only until it is silent (`below_wait_ms`): a silent Provider below never holds its ending forever; it is
+  reported, and detached only as §4.5 says. With `below_wait_ms` off, only an answer or the admin's `detach` lets it end.
 - **On ending:** every end goes back to the owner of its other end; children keep running (a child whose management
   end this Provider kept, a `std.provider` child by its `parent`, sees it come back, by its own contract).
 
@@ -357,7 +359,8 @@ back → `stopping` (an observation); a Provider below whose end is gone with no
 `release`, close returned channels. K starts no request. The next state is the pure lookup `next_phase` [change 2], in
 this order: `DETACH` (a `b` with `detaching = "due"`, or [change 2] with `on_silence = "detach"` a silent `b` not
 detaching), `PASS_ON` (a `b` with something `due`), `WAKE` (`wait_plan` asks for a spawn or a give-back, `timing.md`
-§III.1; `dues` are the `due_ms` of calls out not yet past, none when `stopping`), `ANSWER` (`passing` and
+§III.1; `dues` are the `due_ms` of calls out not yet past, also when `stopping` [change 4]; stopping with none, every
+tracked Wait goes back), `ANSWER` (`passing` and
 `tree_settled`, which counts a silent `b` as settled), `ENDING` (`stopping`, `passing` empty, `quiet`), else `SERVE`.
 Every state other than `SERVE` ends in `SERVE`.
 
@@ -399,8 +402,9 @@ clock. A `woke` after the call was answered changes nothing (H11 cleared `due_ms
 - **Timed behaviour** (Pattern B): one timed setting, `below_wait_ms`. `null`: no wait; only the admin detaches.
   Otherwise each call below gets `due_ms` in the commit that sends it; `WAKE` keeps a Wait for the earliest; a `b`
   whose call is still out at `due_ms` is silent (never before; `timing.md` Part I): `ANSWER` reports it, and `DETACH`
-  detaches it only under `on_silence = "detach"`. A `woke` is a wake: both re-check. Stopping, `WAKE` gives back every
-  Wait before `ENDING`.
+  detaches it only under `on_silence = "detach"`. A `woke` is a wake: both re-check. Stopping, `WAKE` keeps the Wait
+  for a call below still out and not yet past its `due_ms` (`ENDING` waits for it to be answered or silent, and only
+  that Wait wakes the Provider at its due) [change 4], and gives back every Wait once none is, before `ENDING`.
 - **Late answers** (README §8c): an answer from a Provider below after its wait ran out is digested by H11 (version,
   refusal or partial recorded; silent cleared); a detaching `b` stays detaching; the `Passing` already answered
   `complete: false` is not answered again. An answer to a forgotten `b` is read and changes nothing.
@@ -437,6 +441,13 @@ answers, the `Stop` rule, the four events of §4.5. How it splits states, and ho
    `test_a_child_that_takes_a_management_end_gets_its_creators_end` (unchanged: no grant, the Provider keeps it);
    `test_a_policy_granting_manage_gives_the_caller_m_and_keeps_nothing`; `test_a_plain_prov_never_gets_m`;
    `test_a_caller_lent_g_cannot_stop_a_managed_child`.
+
+4. **A stopping Provider never hangs on a silent Provider below** (a gap of change 2, found after the merge). Change 2
+   gave back every Wait once `stopping`, while `ENDING` waits for each call below to be answered or silent; silence is
+   derived from the clock at a wake, so with the Waits gone a Provider below that never answered held the ending
+   forever. Code: `wait_wanted` plans over the dues of calls out also when stopping, and gives every Wait back only
+   when stopping with none. Test: `test_a_stopping_provider_waits_for_a_silent_provider_below_only_until_its_due`
+   (the change answered with the silent one `not_applied`, no `Stop` sent below, the Provider ended).
 
 ## II.10 Tests
 
