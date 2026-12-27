@@ -6,14 +6,17 @@
   in the same commit (C3.3), whose reference the request carries as ``ep``.
 - ``{"op": "deliver", "key", "to", "registry"}``: an environment (C6.1 E3) for the child behind the handover end
   ``to``: a new end across the registry end ``registry``, handed over with ``env(d)`` in one commit.
-- ``{"op": "give_back", "key", "name"}``: the held end ``name`` back to its service, once no call of its own is
-  open through it.
+- ``{"op": "give_back", "key", "name"}``: the held end ``name`` back to its service. From its turn the name is no
+  longer usable (``SERVE`` moves the end to ``returning``); ``RETURN`` gives it back once no call of its own is open
+  through it, without holding back later orders.
 - ``{"op": "forget", "key", "keys"}``: those results and notes dropped.
 - ``{"op": "end", "key"}``: no new order is taken; once no call is outstanding every end goes back and it ends.
 
 An answer is kept in ``results`` under the operator's key, for the operator to read (K4 egress), and every end
-it names (``ep``, ``left``, ``resolvers``) is kept in ``ends``. A key is used once: an input whose key is waiting,
-outstanding, answered or noted changes nothing.
+it names (``ep``, ``left``, ``resolvers``) is kept in ``ends``, within the answer's room: an answer and the ends it
+keeps fit ``bounds.result`` together, else it is ``too_large {bytes, outcome, kept}`` and the ends beyond the room go
+back to their services. A key is used once: an input whose key is waiting, outstanding, being given back, answered
+or noted changes nothing.
 
 **Admission** (C1). An order is taken only with fewer than ``limits.keys`` keys held and with room reserved for
 its result (``bounds.result`` for every call outstanding, every ``call`` order not yet sent, and this one); otherwise
@@ -38,6 +41,7 @@ KEY_LONGEST, FORGET_MOST = 128, 256
 
 class Phase(enum.Enum):                     # the control state (admin.md A.5): one responsibility each
     SERVE = "serve"                         # carry out the orders taken; also after ``end``
+    RETURN = "return"                       # give back the ends due to go back whose calls are all answered
     ENDING = "ending"                       # give every end back, once ``end`` was taken and nothing is outstanding
     ENDED = "ended"
 
@@ -51,6 +55,11 @@ class Order(State):                         # an input taken, and not carried ou
     registry: str | None = None
 
 
+class Returning(State):                     # an end due to go back: ordered back (``key``), or beyond an answer's room
+    key: str | None
+    end: Endpoint
+
+
 class Note(State):                          # a short result, in the notes ring
     key: str
     out: dict
@@ -62,11 +71,12 @@ class Limits(State):                        # reference-implementation defaults 
 
 
 class AdminState(ServiceState):
-    format: int = 5
+    format: int = 6
     phase: Phase = Phase.SERVE
     ending: bool = False                    # the operator's ``end`` was taken: no new order, then every end goes back
     ends: dict[str, Endpoint] = {}          # what it calls through, by name
     orders: list[Order] = []
+    returning: list[Returning] = []         # ends due to go back, given back by RETURN
     results: dict[str, dict] = {}
     notes: list[Note] = []
     limits: Limits = Limits()
@@ -81,16 +91,18 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
 
     def check(self, before, after):
         """A key waits, is asked, is answered or is noted: one of them; the ring never exceeds its bound."""
-        open_ = [o.key for o in after.orders] + [c.about for c in after.calls.values()]
+        open_ = [o.key for o in after.orders] + [c.about for c in after.calls.values()] \
+            + [r.key for r in after.returning if r.key is not None]
         noted = [n.key for n in after.notes]
         return super().check(before, after) and len(set(open_)) == len(open_) and len(set(noted)) == len(noted) \
+            and not {r.end for r in after.returning} & set(after.ends.values()) \
             and not set(open_) & set(after.results) and not (set(open_) | set(after.results)) & set(noted) \
             and len(after.notes) <= after.limits.notes \
             and (before is None or after.calls.keys() <= before.calls.keys() or before.phase is Phase.SERVE) \
             and (before is None or before.ending <= after.ending)    # a call is started only by SERVE; ``ending`` never undone
 
     def needs(self, s):
-        return super().needs(s) | set(s.ends.values())
+        return super().needs(s) | set(s.ends.values()) | {r.end for r in s.returning}
 
     def accepts_input(self, s) -> bool:
         return s.phase is not Phase.ENDED
@@ -98,17 +110,19 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
     # ---- what arrives -------------------------------------------------------------------------
     def used(self, s, key) -> bool:
         return key in s.results or any(o.key == key for o in s.orders) or any(c.about == key for c in s.calls.values()) \
-            or any(n.key == key for n in s.notes)
+            or any(r.key == key for r in s.returning) or any(n.key == key for n in s.notes)
 
-    def note(self, s, key, out) -> None:
-        """A short result, if the ring has room; never over an unread one."""
+    def note(self, s, key, out) -> bool:
+        """A short result, if the ring has room; never over an unread one. Whether it was kept."""
         if len(s.notes) < s.limits.notes:
             s.notes.append(Note(key, out))
-        else:
-            s.refused += 1
+            return True
+        s.refused += 1
+        return False
 
     def held(self, s) -> int:
-        return len(s.orders) + sum(c.purpose == "order" for c in s.calls.values()) + len(s.results)
+        return len(s.orders) + sum(c.purpose == "order" for c in s.calls.values()) + len(s.results) \
+            + sum(r.key is not None for r in s.returning)
 
     def fits(self, s, order: Order) -> bool:
         """Room for this order's result, beside that of every call outstanding and every call order not yet sent (C1)."""
@@ -128,21 +142,26 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         if op == "forget":                  # always taken: it is how room is made
             keys = x.get("keys")
             if not isinstance(keys, list) or len(keys) > FORGET_MOST or not all(isinstance(k, str) for k in keys):
-                return self.note(s, key, P.refused("bad_order"))
+                self.note(s, key, P.refused("bad_order"))
+                return
             s.results = {k: v for k, v in s.results.items() if k not in keys}
             s.notes = [n for n in s.notes if n.key not in keys]
-            return self.note(s, key, P.ok())
-        if s.ending:
-            return self.note(s, key, P.refused("ending"))
-        if op == "end":
             self.note(s, key, P.ok())
-            s.ending = True                 # SERVE finishes what was taken, then enters ENDING
+            return
+        if s.ending:
+            self.note(s, key, P.refused("ending"))
+            return
+        if op == "end":
+            if self.note(s, key, P.ok()):   # with the ring full it has no effect (admin.md §4.1)
+                s.ending = True             # SERVE finishes what was taken, then enters ENDING
             return
         order = self.order(key, x)
         if order is None:
-            return self.note(s, key, P.refused("bad_order"))
+            self.note(s, key, P.refused("bad_order"))
+            return
         if not self.fits(s, order):
-            return self.note(s, key, P.refused("no_room"))
+            self.note(s, key, P.refused("no_room"))
+            return
         s.orders.append(order)
 
     @staticmethod
@@ -159,28 +178,64 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         return None
 
     def answered(self, ctx: HandlerContext[AdminState], key, call, out):
+        """H8: the answer under the operator's key, and the owned ends it names (``ep``, ``left``, ``resolvers``) kept
+        by name, within the answer's room (admin.md §5.1): whole if the answer and its ends fit ``bounds.result``
+        together; else ``too_large {bytes, outcome, kept}``, with the ends that fit kept and the rest due to go back."""
         s = ctx.state
         ok = out["ok"] if P.outcome(out) == "ok" and isinstance(out["ok"], dict) else {}
         left = ok["left"] if isinstance(ok.get("left"), dict) else {}       # other ends given back with the answer
         resolvers = ok["resolvers"] if isinstance(ok.get("resolvers"), list) else []
         named = [(call.about, ok.get("ep")), *((f"{call.about}:{n}", r) for n, r in left.items()),
                  *((f"{call.about}:resolver:{i}", r.get("ep")) for i, r in enumerate(resolvers) if isinstance(r, dict))]
-        for name, r in named:
-            if (end := P.ep(r)) is not None and ctx.owns(end):
-                s.ends[name] = end
+        owned = list({end: name for name, r in named if (end := P.ep(r)) is not None and ctx.owns(end)}.items())
+        held = lambda end, name: bounds.size({name: P.ref(end)})       # noqa: E731  # what keeping it adds to the state
         n = bounds.size(out)
-        s.results[call.about] = out if n <= bounds.result() else {"too_large": {"bytes": n, "outcome": P.outcome(out)}}
+        if n + sum(held(*x) for x in owned) <= bounds.result():
+            s.ends.update({name: end for end, name in owned})
+            s.results[call.about] = out
+            return
+        room, kept = bounds.result() - bounds.size({"too_large": {"bytes": n, "outcome": P.outcome(out), "kept": []}}), []
+        for end, name in owned:
+            cost = held(end, name) + bounds.size(name) + 1                  # in ``ends``, and its name in ``kept``
+            if cost <= room:
+                room -= cost
+                s.ends[name] = end
+                kept.append(name)
+            else:
+                s.returning.append(Returning(None, end))
+        s.results[call.about] = {"too_large": {"bytes": n, "outcome": P.outcome(out), "kept": kept}}
 
     # ---- what it does -------------------------------------------------------------------------
+    def returns_due(self, s) -> list[Returning]:
+        """The ends due to go back with no call of ours outstanding through them."""
+        return [r for r in s.returning if not any(c.to == r.end for c in s.calls.values())]
+
     @state(Phase.SERVE)
     def serve(self, ctx: TransitionContext[AdminState]):
-        """Waits for: orders (inputs), replies. Sends: each order's call, delivery or give-back, one order a commit;
-        then the keyed bookkeeping. Next: ENDING once ``end`` was taken and nothing is outstanding; else SERVE."""
+        """Waits for: orders (inputs), replies. Sends: each order's call or delivery, one order a commit (a
+        ``give_back`` moves its end to ``returning``); then the keyed bookkeeping. Next: RETURN if an end due to go back
+        has no call of ours outstanding; ENDING once ``end`` was taken and nothing is outstanding; else SERVE (rests)."""
         s = ctx.state
         self.carry_out_all(ctx)
         self.tend(ctx)
-        if s.ending and not s.orders and not s.calls and not s.answers:
+        if self.returns_due(s):
+            return ctx.enter(Phase.RETURN)
+        if s.ending and not s.orders and not s.calls and not s.answers and not s.returning:
             ctx.enter(Phase.ENDING)
+
+    @state(Phase.RETURN)
+    def return_ends(self, ctx: TransitionContext[AdminState]):
+        """Waits for: an end due to go back whose calls of ours are all answered. Sends: each such end over itself (a
+        keyed one's result ``ok {}``), all in one commit. Next: SERVE."""
+        s = ctx.state
+        self.tend(ctx)
+        for r in self.returns_due(s):
+            if ctx.owns(r.end):
+                ctx.transfer(r.end, via=r.end)
+            if r.key is not None:
+                s.results[r.key] = P.ok()
+            s.returning.remove(r)
+        ctx.enter(Phase.SERVE)
 
     @state(Phase.ENDING)
     def ending(self, ctx: TransitionContext[AdminState]):
@@ -188,7 +243,7 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         outstanding again (a reply or a refusal noted since)."""
         s = ctx.state
         self.tend(ctx)
-        if s.orders or s.calls or s.answers:
+        if s.orders or s.calls or s.answers or s.returning:
             return ctx.enter(Phase.SERVE)
         s.ends = {}
         self.give_back(ctx)
@@ -201,13 +256,9 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
             ctx.terminate()
 
     def carry_out_all(self, ctx: TransitionContext[AdminState]):
-        """Each order that can be carried out, in input order, one a commit. A ``give_back`` whose end has a call of
-        its own outstanding stays, until that call is answered."""
+        """Each order, in input order, one a commit."""
         s = ctx.state
         for order in list(s.orders):
-            end = s.ends.get(order.to or "")
-            if order.kind == "give_back" and end is not None and any(c.to == end for c in s.calls.values()):
-                continue
             s.orders.remove(order)
             self.carry_out(ctx, order)
             ctx.commit()
@@ -218,10 +269,9 @@ class AdminUser(Service[AdminState], StandardExecutor[AdminState]):
         wanted = [to, *([registry] if order.kind == "deliver" else []), *([gift] if order.give else [])]
         if to is None or not all(ctx.owns(e) for e in wanted) or gift is not None and gift == to:
             s.results[order.key] = P.refused("no_such_end")
-        elif order.kind == "give_back":
+        elif order.kind == "give_back":     # at its turn: no later order uses it; RETURN gives it back when it may
             del s.ends[order.to]
-            ctx.transfer(to, via=to)
-            s.results[order.key] = P.ok()
+            s.returning.append(Returning(order.key, to))
         elif order.kind == "deliver":
             assert registry is not None     # in wanted, so owned
             new = ctx.duplicate(registry)

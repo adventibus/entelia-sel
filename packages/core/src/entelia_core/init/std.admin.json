@@ -27,7 +27,7 @@
  "state": {
   "ending": false,
   "ends": {},
-  "format": 5,
+  "format": 6,
   "limits": {
    "keys": 256,
    "notes": 64
@@ -36,7 +36,8 @@
   "orders": [],
   "phase": "serve",
   "refused": 0,
-  "results": {}
+  "results": {},
+  "returning": []
  },
  "type": "std.admin"
 }

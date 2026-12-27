@@ -315,8 +315,9 @@ def order(s, **body) -> None:
 
 def test_the_operator_calls_gives_and_delivers_with_a_crash_after_every_commit():
     call = lambda key, to, req, **more: {"op": "call", "key": key, "to": to, "req": req, **more}  # noqa: E731
-    steps = [[call("a", "root", {"op": "grantAdmin"}), call("n", "nowhere", {"op": "list"})],
-             [call("g", "root", {"op": "register", "name": "me"}, give="a"), call("a", "root", {"op": "list"})],
+    steps = [[call("a", "root", {"op": "grantAdmin"}), call("n", "nowhere", {"op": "list"}), call("b", "root", {"op": "grantAdmin"})],
+             [call("g", "root", {"op": "register", "name": "me"}, give="a"), call("a", "root", {"op": "list"}),
+              call("bl", "b", {"op": "list"}), {"op": "give_back", "key": "gb", "name": "b"}],
              [call("l", "root", {"op": "list"}), {"op": "deliver", "key": "d", "to": "root", "registry": "root"},
               call("self", "root", {"op": "list"}, give="root")], ]
 
@@ -337,7 +338,9 @@ def test_the_operator_calls_gives_and_delivers_with_a_crash_after_every_commit()
 
     def holds(s):
         x = s.state("admin")
-        assert set(x.results) == {"a", "n", "g", "l", "d", "self"} and x.orders == [] and x.calls == {}
+        assert set(x.results) == {"a", "n", "g", "l", "d", "self", "b", "bl", "gb"} and x.orders == [] and x.calls == {}
+        assert x.results["gb"] == P.ok() and "ok" in x.results["bl"] and "b" not in x.ends and x.returning == []
+        assert s.executors["admin"].endpoints == set(x.ends.values()), "the end given back by RETURN is not held"
         assert x.results["n"] == x.results["self"] == P.refused("no_such_end")
         assert x.results["g"] == P.ok() and "a" not in x.ends and "a" not in s.state("root").table
         assert x.results["l"] == P.ok({"entries": [["me", None]]}) and "d" in x.results["d"]["ok"]
