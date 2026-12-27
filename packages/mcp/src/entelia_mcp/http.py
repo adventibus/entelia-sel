@@ -26,12 +26,17 @@ keyed by its digest.
 - it fails after sending (dropped, timed out, a malformed or missing response): ``Uncertain``;
 - 401 or 403, at ``initialize`` or at a request: an ``unauthorized`` error, with the server's
   ``WWW-Authenticate`` kept for OAuth discovery.
+
+**Requests from the server.** A response stream is read as it comes: a request the server sends in it (a ``ping``, a
+``sampling/createMessage``) is answered at once with a POST of its own (``client.from_server``: ``ping`` an empty
+result, anything else -32601), and the client goes on reading for its own response.
 """
 
 from __future__ import annotations
 
 import atexit
 import hashlib
+import itertools
 import threading
 import time
 from typing import Any
@@ -41,7 +46,7 @@ import httpx
 from entelia_std import decimals
 
 from .backend import NotSent, Uncertain, next_request
-from .client import PROTOCOL, answers
+from .client import PROTOCOL, answers, from_server
 
 
 def _sse_messages(text: str) -> list[dict]:
@@ -128,21 +133,54 @@ class _Session:
             id_ = self.next_id
             self.next_id += 1
             msg = {"jsonrpc": "2.0", "id": id_, "method": req["method"], "params": req.get("params", {})}
-            r, err = self.post(msg, sent_matters=True)
-            if err is not None:
-                return err
-            assert r is not None  # post has a response whenever it has no error
-            if r.status_code == 404 and "Mcp-Session-Id" in self.headers and not attempt:
+            status, m = self.exchange(msg)
+            if status == 404 and "Mcp-Session-Id" in self.headers and not attempt:
                 # the server ended the session; it did not process the request: open it again
                 self.open = False
                 if (failed := self.initialize()) is not None:
                     return refused_at_opening(failed)
                 continue
-            m = _answer(r, id_) if r.status_code < 500 else None
             if m is None:  # sent, and no response we can read: it may have run
-                raise Uncertain(f"{req['method']}: HTTP {r.status_code}, no response", req["method"])
+                raise Uncertain(f"{req['method']}: HTTP {status}, no response", req["method"])
             return m
         raise AssertionError("unreachable")
+
+    def exchange(self, msg: dict) -> tuple[int, dict | None]:
+        """Posts a request and reads its response, from a JSON body or an SSE stream as the stream comes, answering
+        each request the server sends in it meanwhile. ``(status, response)``: an ``unauthorized`` error for 401/403;
+        ``None`` for no response that can be read (a status ≥ 500 included). ``NotSent`` if the connection failed
+        before sending; ``Uncertain`` if it failed after."""
+        try:
+            with self.http.stream("POST", self.url, content=decimals.dumps(msg).encode(), headers=self.headers) as r:
+                if r.status_code in (401, 403):
+                    return r.status_code, {"error": {"message": "unauthorized", "status": r.status_code,
+                                                     "www_authenticate": r.headers.get("www-authenticate", "")}}
+                if r.status_code >= 500 or r.status_code == 404:
+                    return r.status_code, None
+                if not r.headers.get("content-type", "").startswith("text/event-stream"):
+                    r.read()
+                    return r.status_code, _answer(r, msg["id"])
+                data: list[str] = []
+                for line in itertools.chain(r.iter_lines(), [""]):     # as it comes; a last event with no blank line too
+                    if line.startswith("data:"):
+                        data.append(line[5:].lstrip(" "))
+                        continue
+                    if line or not data:
+                        continue
+                    try:
+                        m = decimals.loads("\n".join(data), constants=True)
+                    except ValueError:
+                        m = None
+                    data = []
+                    if (reply := from_server(m)) is not None:
+                        self.post(reply, sent_matters=False)        # answered at once; its own outcome changes nothing
+                    elif answers(m, msg["id"]):
+                        return r.status_code, m
+                return r.status_code, None
+        except httpx.ConnectError as e:  # nothing reached the server
+            raise NotSent(f"cannot connect: {type(e).__name__}") from None
+        except httpx.HTTPError as e:
+            raise Uncertain(f"{msg.get('method')}: {type(e).__name__}", msg.get("method")) from None
 
     def close(self) -> None:
         if self.open and "Mcp-Session-Id" in self.headers:

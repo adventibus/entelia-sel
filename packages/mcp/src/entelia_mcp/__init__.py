@@ -10,8 +10,8 @@ duplicate carries nothing (``unbound``). ``open``, only when the creator chooses
 tool. The management end (``manage``) carries ``describe`` and the ``Stop`` notice only.
 
 **Ending.** A ``Stop`` through the management end sets ``stopping``: what was read before is answered, new
-calls are ``refused(ending)``, settlement is still served; then ``ENDING`` gives every end back, and ``ENDED``
-terminates in the next activation.
+calls are ``refused(ending)``, settlement is still served; then ``ENDING`` gives back every tracked Wait, then every
+end, and ``ENDED`` terminates in the next activation.
 
 Handlers only digest into state (``asked``, ``on_stop``). Control states (``step``; mcp.md §II.5, §II.5a), its own on
 the library (``entelia_std.tool``): ``SERVE``, ``RECOVER``, ``ADOPT``, ``ENDING`` and ``ENDED``.
@@ -41,6 +41,7 @@ from .backend import McpClient, NotSent, Uncertain, Unresolvable
 SETTLING = frozenset({"check_effect", "record_resolution", "unsettled"})    # served after ``Stop`` too
 ENDING, ENDED = "ENDING", "ENDED"            # its own control states (mcp.md §II.5a)
 PAGES = 64                  # server pages one ``list`` answer follows at most
+TIMEOUT_S = 300             # the longest ``timeout_s``: one request's wait stays inside an activation (mcp.md §9)
 LISTING_ROOM = 512          # what a ``list`` answer keeps free for its ``fingerprint`` and ``next``
 
 
@@ -235,7 +236,7 @@ class McpState(ToolState):
     # server's: the class is the configuration's claim about it, not checked here.
     effect: str = "nonrepeatable"
     ends: str = "bound"     # "bound": only the ends in ``narrowed`` carry rights; "open": every end
-    timeout_s: int = 30     # the wait for one request, past which a call is ``uncertain``
+    timeout_s: int = 30     # the wait for one request, past which a call is ``uncertain``; 1..TIMEOUT_S
     narrowed: list[Bound] = []      # with ``ends: bound``, the ends that carry rights (by the creator, ``narrow``, ``derive``)
     limits: Limits = Limits()
     manage: Endpoint | None = None  # the management end: ``describe`` and ``Stop`` only
@@ -267,14 +268,14 @@ class Mcp(ToolService[McpState]):
     HISTORY = (*ToolService.HISTORY, "narrowed", "manage")      # each goes with its channel
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)},  # fixed: no rule writes it
                      "ends": {"type": "string", "enum": ["open", "bound"]},
-                     "timeout_s": {"type": "integer", "minimum": 1}}
+                     "timeout_s": {"type": "integer", "minimum": 1, "maximum": TIMEOUT_S}}
 
     def class_of(self, s: McpState) -> str:
         return s.effect
 
     def check(self, before: McpState | None, after: McpState) -> bool:
         if not super().check(before, after) or after.effect not in CLASSES or after.ends not in ("open", "bound") \
-                or type(after.timeout_s) is not int or after.timeout_s < 1:
+                or type(after.timeout_s) is not int or not 1 <= after.timeout_s <= TIMEOUT_S:
             return False
         if after.ends == "open" and after.narrowed or after.manage is not None and after.bound_to(after.manage):
             return False
@@ -466,15 +467,23 @@ class Mcp(ToolService[McpState]):
 
     @state(ENDING)
     def ending(self, ctx: TransitionContext[McpState]):
-        """Give every end back once ``Stop`` came and nothing is owed (II.5a). Waits for: ``work``, ``answers`` and
-        intents empty. Sends: every end given back. Next: ``SERVE`` (something to serve), ``ENDED``. Unsettled calls stay
-        in the effect ledger, for the operator."""
+        """Give back every tracked Wait, then every end, once ``Stop`` came and nothing is owed (§II.5). Waits for:
+        ``work``, ``answers`` and intents empty. Sends: each Wait's end, then every end, given back. Next: ``SERVE``
+        (something to serve), ``ENDED``. Unsettled calls stay in the effect ledger, for the operator."""
         s = ctx.state
         if s.answers or s.work or self.lost_intents(s):                     # (a)
             return ctx.enter(SERVE)
         self.upkeep(ctx)
         self.keep_what_came(ctx)
-        for e in list(ctx.view.endpoints):                                  # (b) bound, plain, resolver and ``manage``
+        if s.waits:                                                         # (b) cancelled: each Wait's end back
+            for w in list(s.waits):
+                if self.there(ctx, w.ep):
+                    ctx.transfer(w.ep, via=w.ep)
+                self.untrack(s, w)
+            ctx.commit()
+        for e in list(ctx.view.endpoints):                                  # (c) bound, plain, resolver and ``manage``
+            if not ctx.owns(e):             # closed with its other end just before
+                continue
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)
             elif e.sign == "+" and not ctx.view.unread(e) and not ctx.view.unread(e.dual):

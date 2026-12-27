@@ -6,7 +6,9 @@ With ``--faults`` (docs/spec/executors/mcp.md II.10) it lists its tools in three
 has a tool for each outcome: ``fails`` (``isError``), ``no_method`` (-32601), ``bad_params`` (-32602),
 ``internal`` (-32603), ``drop`` (the process ends after the call ran), ``garbage`` (an answer no client can
 read), ``parts`` (typed parts and ``structuredContent``), ``slow`` (it answers after ``s`` seconds); and
-``private``, listed only to a caller with the secret. Files beside the secrets file change it: ``mcp-version``
+``private``, listed only to a caller with the secret; ``ping_me`` and ``sample_me`` (not listed) send the client a
+``ping`` or a ``sampling/createMessage`` request with the call's own id before answering, and answer the client's
+response to it as their text. Files beside the secrets file change it: ``mcp-version``
 (``word_stats`` changes), ``mcp-deep`` (a tool too deep to hold is listed), ``mcp-init-error`` (``initialize``
 fails), ``mcp-no-drop`` (``drop`` answers). Every request's method goes to ``mcp-methods.log``."""
 
@@ -80,6 +82,11 @@ def fault(m: dict, name: str, arguments: dict) -> bool:
     elif name == "slow":
         time.sleep(float(arguments.get("s", 5)))
         answer(m, {"content": [{"type": "text", "text": "slept"}]})
+    elif name in ("ping_me", "sample_me"):
+        method = "ping" if name == "ping_me" else "sampling/createMessage"
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "method": method, "params": {}}), flush=True)
+        got = sys.stdin.readline()
+        answer(m, {"content": [{"type": "text", "text": got.strip()}]})
     elif name in ("drop", "private"):
         answer(m, {"content": [{"type": "text", "text": name}]})
     elif name != "word_stats":

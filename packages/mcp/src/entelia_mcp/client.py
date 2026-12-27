@@ -10,7 +10,12 @@ fails, after a request whose response never came (``Uncertain``, backend.py: nev
 when the Worker exits.
 
 **Nothing sent.** A server whose command cannot be started, or whose ``initialize`` fails, has been
-sent nothing of a call: ``NotSent`` (backend.py), never ``Uncertain``."""
+sent nothing of a call: ``NotSent`` (backend.py), never ``Uncertain``.
+
+**Requests from the server** (mcp.md §1, §II.5.1). The client offers no capabilities in ``initialize``. A request the
+server sends during a session anyway (a message with a ``method`` and an ``id``) is answered at once, while the client
+waits for its own response: ``ping`` with an empty result, any other with JSON-RPC error -32601. It is never left
+unanswered, and never taken for the response it waits for."""
 
 from __future__ import annotations
 
@@ -32,9 +37,19 @@ BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
 def answers(m: Any, id_: int) -> bool:
-    """``m`` is the message that answers request ``id_`` (``1.0`` is ``1``)."""
-    v = m.get("id") if isinstance(m, dict) else None
+    """``m`` is the message that answers request ``id_`` (``1.0`` is ``1``): a response, never the server's own request."""
+    v = m.get("id") if isinstance(m, dict) and "method" not in m else None
     return (decimals.normal(v) if decimals.is_number(v) else v) == id_
+
+
+def from_server(m: Any) -> dict | None:
+    """The answer to a request the server sent (``ping``: an empty result; anything else: -32601), or ``None`` if ``m``
+    is no request of the server (a response, or a notification, which needs none)."""
+    if not isinstance(m, dict) or not isinstance(m.get("method"), str) or "id" not in m:
+        return None
+    if m["method"] == "ping":
+        return {"jsonrpc": "2.0", "id": m["id"], "result": {}}
+    return {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": f"method not found: {m['method'][:100]}"}}
 
 
 class _Process:
@@ -194,6 +209,12 @@ class StdioClient:
                 continue
             except ValueError as e:  # a message, but none we can read: perhaps the answer
                 return {"error": {"message": f"an unreadable message: {e}", "lost": True}}
+            if (reply := from_server(m)) is not None:     # the server's own request: answered, and waited on
+                try:
+                    self._send(proc, reply)
+                except OSError:
+                    pass                    # it has gone: its response, if any, is read or missed as any other
+                continue
             if answers(m, id_):
                 return m
         return {"error": {"message": "no response", "lost": True}}

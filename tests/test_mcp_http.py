@@ -301,3 +301,81 @@ def test_a_stdio_answer_written_together_with_a_notification_is_read(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+# ---- requests from the server inside a response stream (mcp.md §II.9 change 4) -----------------------------------
+
+
+def asking_server(method: str):
+    """A Streamable HTTP server whose ``tools/call`` answers in an SSE stream: first a request of its own (``method``,
+    with the call's own id), then, only once the client has POSTed its response to that, the call's result, whose text
+    is that response. A client that read the whole stream before answering would never get it."""
+    import http.server
+    import queue
+    import threading
+    responses: queue.Queue = queue.Queue()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if "method" not in m:                       # the client's response to the server's request
+                responses.put(m)
+                return self.reply(202, b"")
+            if m["method"] == "initialize":
+                body = {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                                                   "serverInfo": {"name": "asking", "version": "0"}}}
+                return self.reply(200, json.dumps(body).encode(), {"Mcp-Session-Id": "s-1"})
+            if "id" not in m:
+                return self.reply(202, b"")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.event({"jsonrpc": "2.0", "id": m["id"], "method": method, "params": {}})
+            try:
+                got = responses.get(timeout=5)
+            except queue.Empty:
+                return                                  # never answered: the stream ends with no result
+            self.event({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": json.dumps(got)}]}})
+
+        def event(self, m: dict) -> None:
+            self.wfile.write(b"data: " + json.dumps(m).encode() + b"\n\n")
+            self.wfile.flush()
+
+        def reply(self, status: int, body: bytes, headers: dict | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}/mcp"
+
+
+def test_a_server_ping_during_a_call_is_answered_and_the_call_completes():
+    import entelia_mcp.http as H
+    server, url = asking_server("ping")
+    try:
+        [r] = HttpClient({"mcp_timeout_s": 10}, {"url": url}).session("tools", [_call("k1")], None)
+    finally:
+        H._close_all()
+        server.shutdown()
+    got = json.loads(r["result"]["content"][0]["text"])
+    assert set(got) == {"jsonrpc", "id", "result"} and got["result"] == {} and got["id"] == r["id"]
+
+
+def test_a_sampling_request_from_the_server_is_refused_with_method_not_found():
+    import entelia_mcp.http as H
+    server, url = asking_server("sampling/createMessage")
+    try:
+        [r] = HttpClient({"mcp_timeout_s": 10}, {"url": url}).session("tools", [_call("k1")], None)
+    finally:
+        H._close_all()
+        server.shutdown()
+    got = json.loads(r["result"]["content"][0]["text"])
+    assert got["error"]["code"] == -32601 and "result" not in got

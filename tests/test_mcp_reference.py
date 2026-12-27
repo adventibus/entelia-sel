@@ -518,3 +518,104 @@ def test_stop_is_ended_by_ending_after_serve_has_answered_what_was_read(world):
     assert [m.key for m in b.me.read(P.Reply, b.out["a"])] == [1]
     last = b.commits[-1]
     assert [type(x).__name__ for x in last] == ["Term"]     # ENDED: its activation's one step
+
+
+# ---- mcp.md §II.9: its own states, the adoption Wait, ending, timeout_s, requests from the server ----------------
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The Workers' clock (``timing.clock``): the system's time, from 1 000 000 ms."""
+    from entelia_std import timing
+    at = {"b": None}
+    monkeypatch.setattr(timing, "clock", lambda: 1_000_000 + (at["b"].s.time if at["b"] is not None else 0))
+    return at
+
+
+def orphan(world, b) -> str:
+    """An ``invoke`` that may have run (the server ended after it), whose caller then gave its end back: an orphan."""
+    cid = P.uncertain_call(one(b, "a", 1, invoke("drop", world.alice)))
+    assert cid
+    b.give_back("a")
+    return cid
+
+
+def operator_says(world, cid: str) -> None:
+    Ledger(world.ledger["effect_ledger"], world.ledger["system_namespace"]).resolve(cid, {
+        "resolution_id": "op-1", "call_id": cid, "disposition": "happened", "by": "operator", "at": 1,
+        "basis": "statement", "retry": "none"})
+
+
+def test_mcp_states_are_its_own():
+    """change 1: every state ``McpState.step`` names is a function of ``Mcp`` itself."""
+    own = {k[1]: name for k, name in Mcp._table.items() if k[0] == "state"}
+    assert sorted(own) == sorted(["SERVE", "RECOVER", "ADOPT", "ENDING", "ENDED"])
+    assert all(name in vars(Mcp) for name in own.values()) and Mcp.control_field == "step" and McpState().step == "SERVE"
+    assert not hasattr(Mcp, "after_serving")
+
+
+def test_adoption_wait_is_kept_by_adopt_and_given_back_when_no_orphan_is_left(world, clock):
+    """change 1: ``ADOPT`` keeps a ``std.wait`` for the next look at an orphan; once the operator's resolution is
+    adopted and no orphan is left, ``ADOPT`` gives the Wait's end back (it ends with no ``woke``)."""
+    b = clock["b"] = bench()
+    cid = orphan(world, b)
+    [w] = b.state.waits
+    assert w.id == "adopt:1" and w.until_ms == b.state.adopt_next and len(b.s.named("std.wait")) == 1
+    assert "it" not in b.s.rested_at                                      # no hint: the Wait wakes it
+    late = lambda n: not b.s.context(n).closed()     # noqa: E731  # a slow Worker: the Wait has not woken yet
+    b.s.sleeping = lambda n: n in b.s.named("std.wait") and late(n)
+    operator_says(world, cid)
+    b.s.time = w.until_ms - 1_000_000
+    assert one(b, "b", 1, {"op": "describe"}) == P.refused("unbound")    # any message wakes it: this activation adopts
+    assert [k for k in b.state.record if k.st is St.UNCERTAIN] == [] and b.state.waits == []
+    assert b.s.named("std.wait") == [] and b.s.sent(P.Woke) == [] and "ADOPT" in steps(b.s)
+    judged(b.s)
+
+
+def test_ending_with_a_live_adoption_wait_gives_it_back_before_every_end(world, clock):
+    """change 2: after ``Stop``, ``ENDING`` gives back the live adoption Wait in one commit, then every end; the Wait
+    ends with no ``woke``; the orphan stays in the ledger for the operator."""
+    from entelia.wire import Xfer
+    b = clock["b"] = managed()
+    cid = orphan(world, b)
+    [w] = b.state.waits
+    b.send("m", P.Stop())
+    b.s.run()
+    assert b.s.named("std.mcp") == [] and {b.own["b"], b.own["m"]} <= b.me.endpoints
+    assert b.s.named("std.wait") == [] and b.s.sent(P.Woke) == []
+    given = {x.ep: i for i, (name, _, done) in enumerate(b.s.journal) if name == "it" for x in done if isinstance(x, Xfer)}
+    assert given[w.ep] < given[b.own["m"]]
+    assert steps(b.s)[-2:] == ["ENDING", "ENDED"]
+    assert Ledger(world.ledger["effect_ledger"], world.ledger["system_namespace"]).row(cid)["resolution"] is None
+    judged(b.s)
+
+
+def test_creation_with_timeout_s_above_300_is_refused():
+    """change 3: one request's wait stays inside an activation's budget: ``timeout_s`` is 1..300."""
+    from entelia import initialization
+    m = Mcp()
+    assert m.check(None, McpState(timeout_s=300)) and not m.check(None, McpState(timeout_s=301))
+    assert not m.check(None, McpState(timeout_s=0))
+    schema = Mcp.descriptor()["params"]["timeout_s"]
+    initialization.check(schema, 300)
+    with pytest.raises(initialization.InitError):
+        initialization.check(schema, 301)
+
+
+def test_a_server_ping_during_a_call_is_answered_and_the_call_completes(world):
+    """change 4: a ``ping`` the server sends while the client waits for ``tools/call`` (with the call's own id) is
+    answered with an empty result, never taken for the response, and the call completes."""
+    b = bench(timeout_s=5)
+    out = one(b, "a", 1, invoke("ping_me", world.alice))
+    got = json.loads(text(out))
+    assert out["ok"]["error"] is False and set(got) == {"jsonrpc", "id", "result"} and got["result"] == {}
+    judged(b.s)
+
+
+def test_a_sampling_request_from_the_server_is_refused_with_method_not_found(world):
+    """change 4: a request the client offers no capability for is answered with -32601; the call completes."""
+    b = bench(timeout_s=5)
+    out = one(b, "a", 1, invoke("sample_me", world.alice))
+    got = json.loads(text(out))
+    assert out["ok"]["error"] is False and got["error"]["code"] == -32601 and "result" not in got
+    judged(b.s)

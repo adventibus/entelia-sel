@@ -107,6 +107,7 @@
    "type": "string"
   },
   "timeout_s": {
+   "maximum": 300,
    "minimum": 1,
    "type": "integer"
   }
