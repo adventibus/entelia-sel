@@ -32,7 +32,7 @@ from typing import Any, Sequence
 from entelia.budget import Budget
 from entelia.client import ExposureClient
 from entelia.codec import decode_typed
-from entelia.errors import EnteliaError, StopWorker, Transient
+from entelia.errors import EnteliaError, ProgramError, StopWorker, Transient
 from entelia.worker import ActivationOver, Backoff, BudgetSpent, Worker, current
 
 from . import bounds, lock
@@ -68,8 +68,8 @@ def committed_generation(x: int | None, n: int | None) -> int | None:
         return None
     try:
         o = ctx.outcome(x, n)
-    except EnteliaError:
-        return None
+    except (EnteliaError, ProgramError):    # ProgramError: a commit of an earlier activation's right (a state that
+        return None                         # invokes what ``SERVE`` intended), which only that right may ask about
     if o.status == "rolled_back":
         raise ActivationOver("a restore removed the commit this invocation was intended by")
     return o.generation
