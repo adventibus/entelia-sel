@@ -675,7 +675,7 @@ def test_a_refused_one_shot_task_ends_the_agent():
 
 def helpers(script: Callable[[dict], dict], delegation: Any = None, **kw: Any) -> Sim:
     """An Agent with a Workspace, an MCP listing and Auth; with ``delegation``, the listing is bound by ``configure``
-    with it (a session target's binding has ``delegation: none``, I.3.3)."""
+    with it (I.3.3; a creation binding states its own with the creation's ``delegation``, change 15)."""
     world = World(script, entries=[["model", {"kind": "model"}], ["agents", {"kind": "agents"}]])
     sim = make(script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, **kw)
     if delegation is not None:
@@ -687,6 +687,22 @@ def helpers(script: Callable[[dict], dict], delegation: Any = None, **kw: Any) -
 
 
 NARROW = {"narrow": {"op": "narrow", "fields": {"tools": "names"}}}
+
+
+def test_a_creation_binding_passes_to_a_helper_as_its_creator_delegates_it():
+    """change 15 (I.4.7): a session target's ``tools.mcp`` is bound with the creation's ``delegation.mcp``: with
+    ``{narrow}`` a helper gets the end ``narrow {tools}`` gave; without it (``none``) nothing of the listing."""
+    task = ("agent__task", {"text": "sum", "allow": ["mcp__word_stats"]})
+    for kw, gets in (({}, False), ({"delegation": {"mcp": NARROW}}, True)):
+        world = World(calling(task), entries=[["model", {"kind": "model"}], ["agents", {"kind": "agents"}]])
+        sim = make(world.script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, **kw)
+        sim.call(1, {"op": "message", "text": "delegate"})
+        sim.settle()
+        b = sim.s.held[sim.s.active_bindings["listing:mcp"]]
+        assert b.delegation == (NARROW if gets else "none")
+        [req] = [r for n, r in sim.sent if n == "child" and r["op"] == "task"]
+        assert ("listing:mcp" in req["bindings"]) is gets and req["allow"] == ["mcp__word_stats"]
+        assert (("mcp", {"op": "narrow", "tools": ["word_stats"]}) in sim.sent) is gets
 
 
 def test_a_helper_gets_a_narrowed_workspace_derived_ends_and_its_task_and_its_answer_is_the_result():

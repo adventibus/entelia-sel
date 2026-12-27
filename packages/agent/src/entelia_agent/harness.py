@@ -27,6 +27,11 @@ LIMITS = {
     "output_chars": 8000, "summary_chars": 4000, "keep_chars": 8000, "context_chars": 24000, "files_kept": 256,
     "skill_chars": 16000, "waits": 2, "resolver_max_ms": 3_600_000,
 }
+# I.3.3: how a binding passes to helpers: nothing (default), a duplicate, or a narrower end the service makes
+DELEGATION_SCHEMA = {"anyOf": [{"enum": ["none", "same"]},
+                               {"type": "object", "additionalProperties": False, "required": ["narrow"],
+                                "properties": {"narrow": {"type": "object", "additionalProperties": False, "required": ["op"],
+                                                          "properties": {"op": {"type": "string"}, "fields": {"type": "object"}}}}}]}
 FEATURES = {"workspace": True, "instructions": True, "skills": True, "tools": True, "listings": True, "sandbox": True,
             "helpers": True, "relay": False, "archive": True, "compaction": True, "model": True}
 UNKNOWN_MAX = 64                            # unsettled entries plus reserved calls (I.6.3)

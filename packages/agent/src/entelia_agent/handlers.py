@@ -100,11 +100,11 @@ class Handlers(Service[AgentState]):
         s.timing = H.timing(s)                                          # the policy defaults, committed (README §8a)
         for role, e in sorted(s.bindings.items()):
             if ctx.owns(e):
-                F.bind(s, role, e)
-        for name, e in sorted(s.tools.items()):
+                F.bind(s, role, e, delegation=s.delegation.get(role, "none"))
+        for name, e in sorted(s.tools.items()):        # I.4.7: a session target's ends, each as its creator delegates it
             role = F.role_of(s, name)
             if ctx.owns(e) and role not in s.active_bindings:
-                F.bind(s, role, e)
+                F.bind(s, role, e, delegation=s.delegation.get(name, "none"))
         if P.env_kind(s.env) == "endpoint" and ctx.owns(P.ep(P.env_ref(s.env))) and "registry" not in s.active_bindings:
             F.bind(s, "registry", P.ep(P.env_ref(s.env)))
         self.wanted_at_start(s)

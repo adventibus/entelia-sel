@@ -93,7 +93,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     PARAMS = {"limits": LIMIT_SCHEMA, "once": {"type": "boolean"}, "features": FEATURE_SCHEMA, "approval": NAMES,
               "allow": {"anyOf": [{"type": "null"}, NAMES]}}
     PARAM_SCHEMAS = {"env": P.ENV_SCHEMA, "admin": {"enum": [False, True, "separate"]},   # I.4.7
-                     "handover": {"enum": ["none", "creator", "separate"]}}
+                     "handover": {"enum": ["none", "creator", "separate"]},
+                     "delegation": {"type": "object", "additionalProperties": H.DELEGATION_SCHEMA}}
     LIMIT = staticmethod(bounds.state)
     HISTORY = ("links", "records", "rights", "relay_ends", "heir", "handover_ep", "owner", "env", "bindings", "tools")
 

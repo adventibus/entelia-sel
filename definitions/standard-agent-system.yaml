@@ -87,7 +87,9 @@ services:
       # one Agent per conversation; its transcript archive and the principal's skills in the workspace
       target:
         type: std.agent
-        init: {home: "/users/{principal}/.entelia", skills: ["/users/{principal}/.entelia/skills"]}
+        # delegation (agent.md I.3.3, I.4.7): a helper gets the MCP end only narrowed to the tools it is allowed
+        init: {home: "/users/{principal}/.entelia", skills: ["/users/{principal}/.entelia/skills"],
+               delegation: {mcp: {narrow: {op: narrow}}}}
         session_fields: [home, descs, once, stream]  # what the session adds for each conversation (building-on-sel.md)
         overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
     move: [workspace, auth, mcp]

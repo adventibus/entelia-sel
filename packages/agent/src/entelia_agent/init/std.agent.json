@@ -26,6 +26,43 @@
    },
    "type": "object"
   },
+  "delegation": {
+   "additionalProperties": {
+    "anyOf": [
+     {
+      "enum": [
+       "none",
+       "same"
+      ]
+     },
+     {
+      "additionalProperties": false,
+      "properties": {
+       "narrow": {
+        "additionalProperties": false,
+        "properties": {
+         "fields": {
+          "type": "object"
+         },
+         "op": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "op"
+        ],
+        "type": "object"
+       }
+      },
+      "required": [
+       "narrow"
+      ],
+      "type": "object"
+     }
+    ]
+   },
+   "type": "object"
+  },
   "descs": {
    "type": "object"
   },
@@ -342,7 +379,7 @@
   "disabled_skills": [],
   "env": null,
   "features": {},
-  "format": 7,
+  "format": 8,
   "handover": "none",
   "home": "",
   "limits": {},

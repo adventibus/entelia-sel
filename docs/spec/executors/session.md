@@ -212,7 +212,7 @@ This is the whole contract between `U` and a target.
 |---|---|---|---|
 | `env` | `{endpoint: end}` | if the session has a registry | a new, non-admin end to `R` |
 | `tools` | `{name: end}` | yes | one end per scoped service whose `derive` (or `lend`) was answered `ok`; `interaction`, the ask end of the conversation's own Interaction |
-| the target's `init` | as configured | yes | from the definition, `{principal}` filled in, overlaid by the user's settings file (only `overrides` fields) |
+| the target's `init` | as configured | yes | from the definition, `{principal}` filled in, overlaid by the user's settings file (only `overrides` fields). It is where the configuration says what the target may do with each `tools` end, e.g. the Agent's `delegation` (`agent.md` I.4.7); `U` passes it unread |
 | `home` | str | if named in `session_fields` and `init.home` is a str | `<init.home>/conversations/<session>/<C>` |
 | `descs` | object | if named | the scoped services' descriptions |
 | `once` | bool | if named | `true` for a `task` |

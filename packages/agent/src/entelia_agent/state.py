@@ -359,13 +359,14 @@ class Plan(State):
 
 
 class AgentState(ServiceState):
-    format: int = 7
+    format: int = 8
     phase: Phase = Phase.IDLE
     clock: int = 0                                      # the committed time (ms): never decreases (II.5.0, Time)
 
     # ---- creation parameters (I.8.1; settings, II.3.3): committed, never read from a Worker's configuration
     bindings: dict[str, Endpoint] = {}                  # at creation: role -> end (the records are ``held``)
     tools: dict[str, Endpoint] = {}                     # session target: ``tools.<name>`` -> end
+    delegation: dict[str, Any] = {}                     # role or ``tools`` name -> how that binding passes to helpers (I.3.3)
     descs: dict = {}                                    # session target: the services' descriptions
     env: dict | None = None                             # session target: the Registry's end, or the channel it comes on
     owner: Endpoint | None = None                       # the creation end, when the creator names it (a Provider's handover)
@@ -459,10 +460,10 @@ class AgentState(ServiceState):
     last_spawn_ms: int | None = None                    # when the last Wait was spawned (timing.md rule B3)
 
     INITS: ClassVar[tuple[str, ...]] = (
-        "bindings", "tools", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
+        "bindings", "tools", "delegation", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
         "approval", "allow", "once", "admin", "handover", "timing", "stream", "home", "skills", "working_dir",
         "disabled_skills")
-    omit_defaults = (*ServiceState.omit_defaults, "clock", "started_up", "rights", "admin_due", "handover_due", "handover_ep", "records",
+    omit_defaults = (*ServiceState.omit_defaults, "delegation", "clock", "started_up", "rights", "admin_due", "handover_due", "handover_ep", "records",
                      "revision", "instr_rev", "held", "active_bindings", "next_binding", "sources", "describes", "services",
                      "project", "offers", "next_offer", "tool_table", "excluded", "skill_index", "skill_notes", "approvals", "plan",
                      "credentials", "inbox", "refresh", "turn", "inference", "next_inference", "compaction", "work", "next_work",

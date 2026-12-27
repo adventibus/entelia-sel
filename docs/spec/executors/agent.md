@@ -528,6 +528,7 @@ The Agent meets `session.md` §4.4 with no adapter:
 |---|---|
 | `env` (an end to the session's Registry) | the `registry` binding; the `model` binding (and any other role the creation parameters name in `lookups`, such as `interaction`, `auth`, `provider:<name>`) is then obtained by a named `lookup` through it before the first turn, so `model` is not needed at creation in this case |
 | `tools.<name>` (derived ends) | the binding of the role `<name>` (`workspace`, `auth`, …); its tool entries, if any, from `descs.<name>` |
+| `delegation.<name>` in the target's `init` **[v0.1]** | that binding's `delegation` (I.3.3; default `none`): whoever configures the target states how each of its ends may reach a helper, since the binding comes with no request that could say it [change 15] |
 | `once: true` | task mode: the conversation is the one `task` and the Agent closes after answering it |
 | `home`, `descs`, `stream` | the archive location, the services' descriptions, the stream reference for inference deltas |
 | the target's `init` | creation parameters (system instructions, features, limits, `approval`, `skills`, `timing`, `lookups`); `admin: "separate"` when `U` has a managing party |
@@ -1058,17 +1059,19 @@ reply means. No answer or notice is ever answered. Handlers never call `ctx.ente
 | H51 | a Wait's end given back with no `woke` (not expected of `std.wait`; an independent Wait that ended early) | its `WaitRec` is tracked | dropped; `ARM_WAIT` plans again (slice rule included) | `on_wait_gone` | [change 1] |
 
 **Creation** (not a handler): before the first message is taken, `started_up` gives the creation end its rights,
-commits `timing` (the defaults, or the creator's values; `harness.timing`), binds the creation `bindings` and `tools`,
-and marks `lookups` roles `WANTED` (`wanted_at_start`) [now; `timing` shape change 5].
+commits `timing` (the defaults, or the creator's values; `harness.timing`), binds the creation `bindings` and `tools`
+(each with its `delegation.<role|name>`, default `none` [change 15]), and marks `lookups` roles `WANTED` (`wanted_at_start`) [now; `timing` shape change 5].
 
 ## II.4 Private state
 
 `AgentState` (`state.py`) extends `ServiceState` (`next_key`, `calls`, `links`, `answers`, `strays`, shared meaning).
-**Format 7** [change 1, 13, 14; was 6; one bump for all three]. Only the fields that are new or changed are marked.
+**Format 8** [change 15; format 7: change 1, 13, 14, was 6, one bump for all three]. Only the fields that are new or
+changed are marked.
 
 ```
 # creation parameters, committed (I.8.1); never read from a Worker's configuration
 bindings, tools: {role|name: Endpoint}      descs: dict      env: dict | None      owner: Endpoint | None
+delegation: {role|name: "none" | "same" | {narrow: {op, fields?}}}                 # [change 15]; I.3.3, I.4.7
 lookups: {role: name}   system, user_instructions: str   features, limits: dict   approval: [str]   allow: [str] | None
 once: bool   admin: false | true | "separate"   handover: "none" | "creator" | "separate"
 timing: {call_wait_ms, question_wait_ms, helper_wait_ms, resolver_wait_ms: Ms | None,      # [change 5]; None: off
@@ -1639,6 +1642,14 @@ regression test, written first. New tests go to `tests/test_agent_wait.py` unles
     is active and their round is not compacted, and counts them in `harness.budget`; `harness.transcript_text` (the
     summary request) leaves them out. Tests: `test_opaque_parts_go_back_unchanged_to_the_same_model`;
     `test_opaque_parts_are_dropped_after_a_model_rebinding`; `test_the_agent_never_reads_opaque_parts`.
+15. **A creation binding states its delegation (found after change 12).** Change 12 left a binding made at creation
+    with `delegation: none` always: a session target's `tools.<name>` comes with no request that could say otherwise,
+    so a helper could no longer be given a narrowed MCP end (a feature lost against `d0172a4`, which read the source's
+    `describe.ends`). New creation parameter `delegation: {role|name: Delegation}` (I.4.7), committed;
+    `Handlers.started_up` binds each `bindings` role and `tools` name with it; the descriptor checks its shape. The
+    standard definition gives its target `delegation: {mcp: {narrow: {op: narrow}}}`. Format 8. Test:
+    `tests/test_conversations.py::test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end` (unchanged),
+    `tests/test_agent.py::test_a_creation_binding_passes_to_a_helper_as_its_creator_delegates_it`.
 
 ## Open questions
 
