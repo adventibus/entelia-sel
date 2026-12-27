@@ -151,6 +151,8 @@ def ledger(d: dict, h: Sequence[Any], allow: Callable[[str, str], bool], execute
             if t not in EXTERNAL or s.get("effect") == "read":
                 continue
             ops, left_out = EXTERNAL[t]
+            if t == "std.sandbox" and (s.get("format") or 0) >= 8:
+                ops = ops - {"poll"}        # from format 8 a poll reads the committed record (sandbox.md II §9 change 5)
             for e in s.get("record", []):
                 if e["req"].get("op") not in ops or e["st"] == "intent":
                     continue

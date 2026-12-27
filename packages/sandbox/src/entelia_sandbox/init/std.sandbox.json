@@ -80,17 +80,17 @@
       }
      ]
     },
-    "disk_mb": {
+    "data": {
      "anyOf": [
       {
-       "type": "integer"
+       "type": "string"
       },
       {
        "type": "null"
       }
      ]
     },
-    "idle_s": {
+    "disk_mb": {
      "anyOf": [
       {
        "type": "integer"
@@ -104,16 +104,6 @@
      "anyOf": [
       {
        "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ]
-    },
-    "lifetime_s": {
-     "anyOf": [
-      {
-       "type": "integer"
       },
       {
        "type": "null"
@@ -184,6 +174,43 @@
     }
    ]
   },
+  "timed": {
+   "additionalProperties": false,
+   "properties": {
+    "idle_ms": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "lifetime_ms": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "release_retry_ms": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
   "ws": {
    "anyOf": [
     {
@@ -212,11 +239,11 @@
   }
  },
  "state": {
-  "abilities": {},
+  "capabilities": {},
   "connection": "copy",
   "driver": "bwrap",
   "effective": {},
-  "format": 7,
+  "format": 8,
   "handover": null,
   "mode": "rw",
   "policy": {},
@@ -230,6 +257,7 @@
   },
   "setup": "unchecked",
   "spawn": null,
+  "timed": {},
   "ws": null
  },
  "type": "std.sandbox"

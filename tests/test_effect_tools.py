@@ -137,8 +137,12 @@ def test_what_each_tool_declares():
         for name in ("effect_deadline_ms", "dedup_ttl_ms"):
             v = getattr(tool, name)
             assert (v(s) if callable(v) else v) is None, (tool, name)
-        assert tool.reconcile is None or isinstance(tool, (Auth, Workspace))   # Workspace: by the tag a conditional change leaves
+        # Workspace: by the tag a conditional change leaves; Sandbox: a ``dispose`` once the runtime is disposed
+        # (sandbox.md II §9 change 9), never a command
+        assert tool.reconcile is None or isinstance(tool, (Auth, Workspace, Sandbox))
     assert callable(Auth().reconcile)       # its store keeps every call under its call_id (auth.md §II.6)
+    run = {"identity": {"op": "run"}}
+    assert Sandbox().reconcile(SandboxState(), "c", run) == "unknown"
     assert Sandbox().client_wait_ms(SandboxState()) == 30_000
     stated = McpState(server="x", limits=Limits(dedup_ttl_ms=5, effect_deadline_ms=7))   # in its state, never a Worker's
     assert (Mcp().dedup_ttl_ms(stated), Mcp().effect_deadline_ms(stated)) == (5, 7)

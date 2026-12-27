@@ -7,36 +7,43 @@ a new channel. Any other end carries no role (``no_scope``). An execution end ma
 commands started through it: another end's run is ``unknown_run``, as one that never existed.
 
 Handlers only digest into state; the state functions act (README §8a), one responsibility each (``step``; Part II
-§5): ``CHECK`` checks once that the driver's published abilities can enforce the committed policy (``setup``);
-``SERVE`` serves each accepted call once (the library's intent and ledger path; ``invoke`` keeps the runtime's
-status, generation and backend ID in the result commit); ``RECOVER`` and ``ADOPT`` (its own, on the library); ``ATTACH``
-asks the Workspace for the attachments calls wait for; ``CANCEL`` cancels the runs of returned execution ends;
-``DISPOSE`` disposes of the runtime once no management end is left; ``ENDING`` gives every end back once nobody can
-reach it; ``ENDED`` terminates. The bookkeeping ``upkeep`` (K) also gives back the Workspace end of a refused
-``bind`` (``returns``), and starts no request."""
+§5). ``SERVE`` only accepts and records: every backend operation kind has exactly one state that performs it.
+``CHECK`` checks the policy once; ``RECOVER`` and ``ADOPT`` close what a lost activation or the operator left;
+``ATTACH`` asks the Workspace for attachments; ``ALLOCATE`` makes, resumes or finds the runtime; ``EXECUTE`` starts the
+oldest accepted command; ``OBSERVE`` notices which background commands have ended (a read); ``SYNC`` writes a finished
+command's changes back, or the copy before a release; ``CANCEL`` stops runs; ``SUSPEND`` stops the runtime;
+``RELEASE`` starts a release and decides its phase; ``REMOVE`` removes the runtime and records what is proven; ``WAKE``
+keeps the Waits that bring the Sandbox back at its dues (timing.md Pattern B; nothing rests with a hint); ``ENDING``
+gives every end back once nobody can reach it; ``ENDED`` terminates. Each runs in its own activation (``ctx.enter``
+ends one), so waiting, writing back and removing are never chained in one."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib
 import json
+import logging
 import re
-import time
 from typing import Any
 
 from entelia import Endpoint
-from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, state
-from entelia_std import process, runtime, timing
+from entelia.standard import HandlerContext, State, TransitionContext, state
+from entelia_std import effects, process, runtime, timing
 from entelia_std import protocol as P
 from entelia_std import scope as S
 from entelia_std.keyed import Job, Pending, mentioned
 from entelia_std.record import Kept, St
-from entelia_std.tool import ADOPT, ADOPTION, EFFECT_OPS, RECOVER, SERVE, Rejected, ToolService, ToolState, Unknown
+from entelia_std.tool import ADOPT, ADOPTION, EFFECT_OPS, RECOVER, SERVE, Rejected, ToolService, ToolState
 
 from .attachment import KINDS, NotAttachable
-from .backend import POLICY, Gone, SandboxBackend, UnknownRun, Unsupported, effective, unenforceable
+from .backend import POLICY, TIMED, Gone, NotWritten, SandboxBackend, UnknownRun, Unsupported, effective, unenforceable
 
-CHECK, ATTACH, CANCEL, DISPOSE, ENDING, ENDED_ = "CHECK", "ATTACH", "CANCEL", "DISPOSE", "ENDING", "ENDED"   # its own states
+log = logging.getLogger("entelia_sandbox")
+
+# its own states (Part II §5)
+CHECK, WAKE, ATTACH, ALLOCATE, EXECUTE, OBSERVE, SYNC, CANCEL, SUSPEND, RELEASE, REMOVE, ENDING, ENDED_ = (
+    "CHECK", "WAKE", "ATTACH", "ALLOCATE", "EXECUTE", "OBSERVE", "SYNC", "CANCEL", "SUSPEND", "RELEASE", "REMOVE",
+    "ENDING", "ENDED")
 DRIVERS = {"process": "entelia_sandbox.runtimes:LocalRuntime", "bwrap": "entelia_sandbox.runtimes:BwrapRuntime",
            "container": "entelia_sandbox.runtimes:ContainerRuntime"}
 
@@ -55,13 +62,13 @@ def resolve(driver: str) -> SandboxBackend:
     return getattr(importlib.import_module(module), name)(cfg)
 
 
-# ---- state (sandbox.md II §3), format 5 -----------------------------------------------------------------------------
+# ---- state (sandbox.md II §4), format 8 -----------------------------------------------------------------------------
 
 
 class Policy(State):
     """The committed limits (Part I §9); each null field is the driver's default, stated in ``describe``."""
     omit_defaults = ("isolation", "cpu", "memory_mb", "disk_mb", "processes", "command_s", "background_s", "parallel",
-                     "output_bytes", "copy_bytes", "idle_s", "lifetime_s", "network")
+                     "output_bytes", "copy_bytes", "network", "data")
     isolation: str | None = None    # none | namespaces | container | vm: the least required
     cpu: int | None = None
     memory_mb: int | None = None
@@ -72,9 +79,16 @@ class Policy(State):
     parallel: int | None = None     # background runs at once
     output_bytes: int | None = None  # kept of each stream
     copy_bytes: int | None = None   # largest attached scope for ``copy``
-    idle_s: int | None = None
-    lifetime_s: int | None = None
     network: str | None = None      # none | open
+    data: str | None = None         # standalone: kept (null) | disposable
+
+
+class Timed(State):
+    """The timed settings (Part I §8), each in ms or null (off): the Sandbox's own decisions, woken by its Waits."""
+    omit_defaults = ("idle_ms", "lifetime_ms", "release_retry_ms")
+    idle_ms: int | None = None
+    lifetime_ms: int | None = None
+    release_retry_ms: int | None = 60_000
 
 
 class Call(State):
@@ -85,24 +99,59 @@ class Call(State):
 class Runtime(State):
     """The one runtime. ``id`` is fixed from the creation identity before any outside call (C0): every Worker reaches
     the same runtime by it, and never makes a second one."""
+    omit_defaults = ("ready_ms", "active_ms", "cause", "data", "unsynced")
     id: str | None = None           # "sbx-" and 20 hex digits, from C0 on
-    status: str = "unallocated"     # unallocated provisioning ready dormant lost uncertain disposing disposed (§5.2)
+    status: str = "unallocated"     # unallocated allocating ready suspended disposed (Part I §8)
     generation: int = 0
-    backend_id: str | None = None   # set once an ``ensure`` or ``lookup`` confirmed a runtime ("had a runtime")
+    backend_id: str | None = None   # set once an ``ensure`` confirmed a runtime ("had a runtime")
+    ready_ms: int = 0               # when it was made or resumed (the lifetime's start)
+    active_ms: int = 0              # when a command last left it (the idle time's start)
+    cause: str | None = None        # disposed lost lifetime, iff ``disposed``
+    data: str | None = None         # where its kept data is (standalone ``kept``), once released
+    unsynced: list[str] = []        # paths a lifetime release could not write back; tried again after the next command
     lost: int = 0                   # how often it was found gone and made again (attached)
     last_lost: Call | None = None   # the command that found it so
 
 
 class Command(State):
-    """A background run started (``start``): through which end, by which call, on which generation."""
+    """Every command (``run`` and ``start``), and its lifecycle: accepted → started → running (``start``) → finished →
+    synced. ``result`` from ``finished`` on; from ``synced`` on it is what a ``poll`` reads."""
+    omit_defaults = ("end", "result", "syncing", "reply_to", "found", "seen_ms", "attachment")
     via: Endpoint
     key: int | str
     call_id: str | None
+    kind: str                       # run | start
     generation: int
-    status: str                     # running exited cancelled lost
+    status: str                     # accepted started running finished synced
     started_ms: int
     timeout_s: int
-    told: bool = False              # a poll answered its end
+    end: str | None = None          # exited cancelled lost unknown
+    result: dict | None = None
+    syncing: bool = False           # its write-back was begun (C9a)
+    reply_to: Job | None = None     # a ``run``'s call, answered at ``synced``
+    found: dict | None = None       # the runtime it ran on (``Found``)
+    seen_ms: int = 0                # the last time ``OBSERVE`` read it running; 0: never since it started or was cancelled
+    attachment: dict | None = None  # the attachment it runs with (``Kept.given``), kept with it for its write-back:
+                                    # a ``start``'s record entry is released once its caller's later keys pass it
+
+
+class Release(State):
+    """The release under way (Part I §8) and the two facts of its last removal attempt."""
+    omit_defaults = ("jobs", "discard", "attempts", "next_ms", "call_id", "asked", "attachment", "attach_failed",
+                     "unsynced", "home", "processes")
+    reason: str                     # dispose owner_gone lifetime
+    phase: str = "start"            # start wait sync remove given_up
+    jobs: list[Job] = []            # the ``dispose`` calls it answers
+    discard: bool = False
+    attempts: int = 0               # failed attempts of the phase under way
+    next_ms: int = 0                # the phase's due
+    call_id: str | None = None      # its own ledger call (class idempotent), from the first removal on
+    asked: int | None = None        # the key of its ``attach``
+    attachment: dict | None = None  # the attachment its write-back uses
+    attach_failed: int = 0
+    unsynced: list[str] = []
+    home: str | None = None         # deleted kept
+    processes: str | None = None    # ended unconfirmed
 
 
 class Attaching(State):
@@ -121,20 +170,21 @@ class Return(State):
 
 
 class SandboxState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "step", "attaching", "ends", "returns", "commands", "binding", "retry_at",
-                     "effect_deadline_ms")
-    format: int = 7
+    omit_defaults = (*ToolState.omit_defaults, "step", "attaching", "ends", "returns", "commands", "binding",
+                     "effect_deadline_ms", "release", "cancel_next_ms", "cancel_attempts")
+    format: int = 8
     step: str = CHECK               # the control state: first the policy check
     mode: str = "rw"                # standalone | r | rw, fixed at creation
     connection: str | None = "copy"  # copy | direct; null iff standalone
     policy: Policy = Policy()
+    timed: Timed = Timed()
     driver: str = "bwrap"
     effect_deadline_ms: int | None = None   # the creator's: after it the backend guarantees a call lands no more (§6)
     handover: Endpoint | None = None  # the management end: the creator's handover end
     spawn: Endpoint | None = None   # its own end of its spawn channel (the provider's template: {$ref: self})
-    ws: Endpoint | None = None      # the Workspace end, set once (at creation, or by an accepted ``bind`` at its C5)
+    ws: Endpoint | None = None      # the Workspace end, set once (at creation, or by an accepted ``bind``)
     setup: str = "unchecked"        # ok, or the policy field the driver can never enforce (C0)
-    abilities: dict = {}            # the driver's published abilities, read at C0
+    capabilities: dict = {}         # the driver's published capabilities, read at C0
     effective: dict = {}            # the policy in force, read at C0
     ends: dict[Endpoint, str] = {}  # execution ends made by ``narrow``
     binding: Endpoint | None = None  # the end of an accepted ``bind``, until its ``attach`` is answered
@@ -142,7 +192,9 @@ class SandboxState(ToolState):
     runtime: Runtime = Runtime()
     commands: dict[str, Command] = {}
     attaching: list[Attaching] = []
-    retry_at: int = 0               # a backend ``cancel`` or ``dispose`` that failed is tried again from then on (ms)
+    release: Release | None = None
+    cancel_next_ms: int = 0         # a returned end's failed cancel is tried again from then on
+    cancel_attempts: int = 0
 
 
 RUN_ID = re.compile(r"^run-[0-9a-f]{16}$")
@@ -152,17 +204,25 @@ MANAGE = frozenset({"bind", "suspend", "dispose", "narrow"})
 COMMANDS = frozenset({"run", "start"})
 RUNS = frozenset({"poll", "cancel"})
 ANY_POLICY = frozenset({"describe", "status", "dispose"})   # served whatever the committed policy
-ENDED = ("exited", "cancelled", "lost")
 ENDS_MAX = 64                       # execution ends at once
-KEPT_ENDED = 256                    # ended background runs kept
-RETRY_MS = 60_000                   # between two attempts of a backend ``cancel`` or ``dispose`` that failed
-TICK_MS = 5_000                     # TODO(sandbox.md change 11): the longest rest with a retry or a run pending, until WAKE keeps Waits
+KEPT_ENDED = 256                    # ended commands kept
+RETRY_MS = 60_000                   # a returned end's failed cancel: the first wait
+CANCEL_WAITS = (1, 5)               # times RETRY_MS after the first and second failed cancel; the third gives up
+CANCEL_TRIES = 3
+RELEASE_WAITS = (1, 5, 15, 60)      # times release_retry_ms after each failed attempt; the fifth gives up
+RELEASE_TRIES = 5
+GRACE_MS = 5_000                    # a background command's waiter has ended it this long after its time limit
+OBSERVE_AGAIN_MS = 60_000           # one still running past its due is read again this long after
+DUE = "due"                         # the duty of ``WAKE``'s Waits: ``due:<n>``
+IN_FLIGHT = ("accepted", "started", "running", "finished")
 FIELDS = {"run": {"argv", "cwd", "timeout_s", "env"}, "start": {"argv", "cwd", "timeout_s", "env"}, "poll": {"run"},
-          "cancel": {"run"}, "bind": {"ws"}}
+          "cancel": {"run"}, "bind": {"ws"}, "dispose": {"discard"}}
+WORKER_LIMITS = ("command_s", "background_s", "parallel", "output_bytes", "copy_bytes")
+SHOWN = ("isolation", "network", "background", "suspend", "release", "proves_ended", "mount", "connections", "enforces")
 
 
 def run_id(job: Job) -> str:
-    """A background run's name, from its call: the same on every Worker and every retry."""
+    """A command's name, from its call: the same on every Worker and every retry."""
     return "run-" + hashlib.sha256(json.dumps([P.ref(job.via), job.key], sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -175,8 +235,8 @@ def refusal_name(out: dict) -> str:
     return r.split(":")[0] if isinstance(r, str) and r else "uncertain"
 
 
-def now_ms() -> int:
-    return int(time.time() * 1000)
+def empty() -> dict:
+    return {"text": "", "cut": False, "bytes": 0}
 
 
 SCHEMAS = {
@@ -204,14 +264,14 @@ class Sandbox(ToolService[SandboxState]):
     type = "std.sandbox"
     control_field = "step"
     effect = "nonrepeatable"
-    LOCAL = frozenset({"bind", "status", "narrow"})
+    LOCAL = frozenset({"bind", "status", "narrow", "poll"})
     OPS = COMMANDS | RUNS | LOCAL | {"suspend", "dispose"}
-    INIT = ("mode", "connection", "policy", "driver", "handover", "spawn", "ws", "effect_deadline_ms")
+    INIT = ("mode", "connection", "policy", "timed", "driver", "handover", "spawn", "ws", "effect_deadline_ms")
     # Part I §2, §5: what a provider's policy may let a requester (an Agent's ``prov``) choose; the rest is the creator's
     PARAMS = {"mode": {"enum": ["standalone", "r", "rw"]}, "connection": {"enum": ["copy", "direct", None]}}
     PARAM_SCHEMAS = {"effect_deadline_ms": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}}
-    EFFECT_FREE = frozenset({"status", "bind", "narrow"})
-    REPEAT_SAFE = frozenset({"status", "bind", "narrow", "cancel", "suspend", "dispose"})
+    EFFECT_FREE = frozenset({"status", "bind", "narrow", "poll"})
+    REPEAT_SAFE = frozenset({"status", "bind", "narrow", "poll", "cancel", "suspend", "dispose"})
     SUPERSEDABLE = frozenset({"poll", "cancel", "suspend", "dispose"})
     HISTORY = (*ToolService.HISTORY, "handover", "ends", "commands", "runtime")
 
@@ -240,7 +300,7 @@ class Sandbox(ToolService[SandboxState]):
         if op not in ("cancel", *COMMANDS):
             return None
         if s.runtime.status == "disposed":
-            return True                         # disposal ends every process of the runtime, and its copy
+            return True                         # its release proved every process of the runtime ended
         if any((a["owner"] or {}).get("host") != process.host_id() for a in row["attempts"]):
             return None                         # its processes are, or were, on another host
         k = next((k for k in s.record if k.call_id == row["call_id"]), None)
@@ -250,13 +310,19 @@ class Sandbox(ToolService[SandboxState]):
         try:
             if op == "cancel":
                 return s.runtime.backend_id is not None and rt.run_ended(s.runtime.backend_id, k.job.req["run"]) is True or None
-            # a Worker lost before the result commit left no backend ID: the runtime is looked up by its creation ID
             bid = s.runtime.backend_id or rt.lookup(s.runtime.id)
             if getattr(rt, "ended", None) is None or rt.ended(bid or "", row["call_id"]) is not True:
                 return None
             return bid is None or not rt.unwritten(bid, (k.given or {}).get("attachment")) or None
         except (Gone, UnknownRun):
             return None
+
+    def reconcile(self, s: SandboxState, call_id: str, row: dict) -> str:
+        """Only for ``dispose`` (§6): ``happened`` once a release confirmed the runtime absent; else ``unknown``. A
+        command's own outcome is never reconciled here."""
+        if row["identity"]["op"] == "dispose" and s.runtime.status == "disposed":
+            return "happened"
+        return "unknown"
 
     def achieved(self, s: SandboxState, wanted: dict, req: dict, result: Any) -> bool:
         """Superseding (§6): the later answer shows the effect achieved; never for ``run`` or ``start``."""
@@ -270,14 +336,14 @@ class Sandbox(ToolService[SandboxState]):
         if op == "cancel":
             return wanted.get("run") == req.get("run")
         if op == "suspend":
-            return result.get("status") == "dormant"
+            return result.get("status") == "suspended"
         return op == "dispose" and result.get("disposed") is True
 
     def op_schema(self, op: str) -> Any:
         return SCHEMAS.get(op)
 
     def described(self, s: SandboxState) -> dict:
-        a = s.abilities
+        a = s.capabilities
         rw = s.mode == "rw"
         tools = []
         for op in ("run", "start", "poll", "cancel"):
@@ -289,9 +355,13 @@ class Sandbox(ToolService[SandboxState]):
                           **({"files": "changes"} if rw and op in ("run", "poll") else {}),
                           **({"effect_group": "command"} if op in COMMANDS else {}),
                           **({"stop": {"op": "cancel", "field": "run"}} if op == "start" else {})})
-        return {**super().described(s), "mode": s.mode, "connection": s.connection, "isolation": a.get("isolation"),
-                "mount": a.get("mount"), "policy": s.effective,
-                "abilities": {k: a.get(k) for k in ("background", "suspend", "reclaim", "proves_ended", "network")},
+        shared = super().described(s)
+        return {**shared, "mode": s.mode, "connection": s.connection, "policy": s.effective,
+                "capabilities": {k: a.get(k) for k in SHOWN},
+                "worker_limits": {k: s.effective.get(k) for k in WORKER_LIMITS},
+                "timed": {**shared["timed"], "idle_ms": s.timed.idle_ms, "lifetime_ms": s.timed.lifetime_ms,
+                          "release_retry_ms": s.timed.release_retry_ms},
+                "attachment": {"kinds": list(KINDS), "enforced": "holder"},
                 "offer": {"tools": tools}}
 
     # ---- who may ask what (Part I §3) ---------------------------------------------------------------------------
@@ -302,8 +372,15 @@ class Sandbox(ToolService[SandboxState]):
     def given_end(self, ctx: HandlerContext[SandboxState], job: Job) -> Endpoint | None:
         """The end a ``bind`` names, if it was transferred with it and is no end of ours already."""
         s, e = ctx.state, P.ep(job.req.get("ws")) if isinstance(job.req.get("ws"), dict) else None
-        known = {s.ws, s.binding, s.handover, s.spawn, job.via, *s.ends, *s.resolvers, *(r.end for r in s.returns)}
+        known = {s.ws, s.binding, s.handover, s.spawn, job.via, *s.ends, *s.resolvers, *(r.end for r in s.returns),
+                 *(w.ep for w in s.waits)}
         return e if e is not None and e not in known and ctx.owns(e) and not ctx.owns(e.dual) else None
+
+    def closing(self, s: SandboxState) -> bool:
+        """A release that refuses new commands: by ``dispose`` or the owner gone, under way or given up; or the runtime
+        disposed (Part I §5 ``disposed``)."""
+        r = s.runtime
+        return r.status == "disposed" and r.cause != "lost" or s.release is not None and s.release.reason != "lifetime"
 
     def form(self, s: SandboxState, job: Job, role: str) -> str | None:
         """Why the call is refused from its form, its end's role and the committed state (H1–H6), or None. Asked when
@@ -317,6 +394,10 @@ class Sandbox(ToolService[SandboxState]):
             return f"unsupported_policy: {s.setup}"
         if op == "bind":
             return "standalone" if s.mode == "standalone" else "not_bindable" if s.ws or s.binding else None
+        if op == "dispose":
+            if type(req.get("discard", False)) is not bool:
+                return "bad_request: discard"
+            return "disposed" if s.release is not None and s.release.phase == "given_up" else None
         if op in RUNS:
             run = req.get("run")
             if not (isinstance(run, str) and RUN_ID.match(run)):
@@ -325,7 +406,7 @@ class Sandbox(ToolService[SandboxState]):
             return "unknown_run" if c is None or role != "manage" and c.via != job.via else None
         if op in COMMANDS:
             return self.command_form(s, job)
-        if op == "suspend" and s.runtime.status in ("disposing", "disposed"):
+        if op == "suspend" and self.closing(s):
             return "disposed"
         return None
 
@@ -351,17 +432,17 @@ class Sandbox(ToolService[SandboxState]):
             return f"limit: env max {ENV_BYTES}"
         if s.mode != "standalone" and s.ws is None:
             return "unbound"                    # also while a ``bind`` is unanswered
-        if s.runtime.status in ("disposing", "disposed"):
-            return "disposed"
-        if s.mode == "standalone" and s.runtime.status == "lost":
+        if s.mode == "standalone" and s.runtime.status == "disposed" and s.runtime.cause == "lost":
             return f"runtime_lost: generation {s.runtime.generation}"
+        if self.closing(s):
+            return "disposed"
         return None
 
     def attaches(self, s: SandboxState, op: str) -> bool:
-        """Whether the call needs an attachment before its intent: an attached command; a ``poll`` that may write back."""
-        return s.mode != "standalone" and (op in COMMANDS or op == "poll" and s.mode == "rw" and s.connection == "copy")
+        """Whether the call needs an attachment before its intent: an attached command (a ``poll`` never does)."""
+        return s.mode != "standalone" and op in COMMANDS
 
-    # ---- what arrives (handlers H1–H15) --------------------------------------------------------------------------
+    # ---- what arrives (handlers H1–H14) --------------------------------------------------------------------------
 
     def waiting(self, s: SandboxState) -> list:
         return [*super().waiting(s), *(a.job for a in s.attaching if a.answer is None and not a.refused)]
@@ -370,7 +451,8 @@ class Sandbox(ToolService[SandboxState]):
         live = [a for a in s.attaching if not a.refused]
         return super().needs(s) | {s.ws, s.spawn, s.binding} | {a.job.via for a in live} \
             | mentioned([a.job.req for a in live]) | {r.end for r in s.returns} \
-            | {c.via for c in s.commands.values() if c.status == "running"}
+            | {c.via for c in s.commands.values() if c.status != "synced"} \
+            | ({j.via for j in s.release.jobs} if s.release is not None else set())
 
     def asked(self, ctx: HandlerContext[SandboxState], job: Job) -> None:
         s, op = ctx.state, job.req["op"]
@@ -403,19 +485,31 @@ class Sandbox(ToolService[SandboxState]):
             s.binding = given                       # H4
             s.attaching.append(Attaching(job))
         elif self.attaches(s, op):
-            s.attaching.append(Attaching(job))      # H1, H2
+            s.attaching.append(Attaching(job))      # H1
         else:
             s.work.append(job)                      # H1 (standalone), H2, H3
 
     def answered(self, ctx: HandlerContext[SandboxState], key: int, call: Pending, out: dict) -> None:
         """H10, H11: the answer to our ``attach``, checked against what was asked."""
         s = ctx.state
+        got = out["ok"] if P.outcome(out) == "ok" else None
+        why = self.unusable(s, got) if got is not None else refusal_name(out)
+        if call.purpose == "release":               # the release's write-back (H10, H11)
+            rel = s.release
+            if rel is None or rel.asked != key:
+                return                              # late: that release has moved on
+            rel.asked = None
+            if got is not None and why is None:
+                rel.attachment = got["attachment"]
+            else:
+                rel.attach_failed += 1
+                rel.attempts += 1
+                rel.next_ms = timing.clock() + self.release_wait(s, rel.attempts)
+            return
         a = next(a for a in s.attaching if a.asked == key)
         if a.refused:                               # answered late: its call was refused meanwhile
             s.attaching.remove(a)
             return
-        got = out["ok"] if P.outcome(out) == "ok" else None
-        why = self.unusable(s, got) if got is not None else refusal_name(out)
         if got is not None and why is None:
             a.answer = got                          # H10: the checked attachment; ``ws`` is not touched here
             s.work.append(a.job)
@@ -442,238 +536,130 @@ class Sandbox(ToolService[SandboxState]):
             return "mode"
         return "connection" if att.get("connection") != s.connection else None
 
-    # ---- what it does: the control states (§5) -------------------------------------------------------------------
+    # ---- the state check -----------------------------------------------------------------------------------------
 
     def check(self, before: SandboxState | None, after: SandboxState) -> bool:
-        return super().check(before, after) and (before is None or (before.step != ENDED_ or after.step == ENDED_)
-                                                 and before.effect_deadline_ms == after.effect_deadline_ms)
+        t = after.timed
+        ok = super().check(before, after) and after.policy.data in (None, "kept", "disposable") \
+            and all(v is None or type(v) is int and v > 0 for v in (t.idle_ms, t.lifetime_ms, t.release_retry_ms))
+        if before is None or not ok:
+            return ok
+        r0, r1, rel0 = before.runtime, after.runtime, before.release
+        return (before.step != ENDED_ or after.step == ENDED_) and before.effect_deadline_ms == after.effect_deadline_ms \
+            and before.timed == after.timed and before.policy == after.policy \
+            and (r0.status != "disposed" or r1.status == "disposed") \
+            and (rel0 is None or rel0.phase != "given_up" or after.release == rel0)
+
+    # ---- CHECK -------------------------------------------------------------------------------------------------
 
     @state(CHECK)
     def checking(self, ctx: TransitionContext[SandboxState]) -> None:
-        """§5.1a ``CHECK``: whether the driver's published abilities can ever enforce the committed choices (C0).
+        """``CHECK``: whether the driver's published capabilities can ever enforce the committed choices (C0).
         Waits for: the first activation. Sends: nothing; the backend's ``describe()``. Next: ``SERVE``."""
         self.upkeep(ctx)
         self.check_setup(ctx.state)
         ctx.enter(SERVE)                            # C0
 
-    # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
+    def check_setup(self, s: SandboxState) -> None:
+        """C0: whether the driver's published capabilities can ever enforce the committed choices and the timed
+        settings, and the runtime's identity. A Worker whose installation gives less serves nothing (``NotHere``)."""
+        rt = resolve(s.driver)                      # Unresolvable: not served here
+        d, policy = rt.describe(), {name: getattr(s.policy, name) for name in POLICY}
+        timed = {name: getattr(s.timed, name) for name in TIMED}
+        why = unenforceable(d, policy, s.mode, s.connection, timed, s.policy.data)
+        if why is None:
+            rt.installed()
+        s.capabilities, s.effective, s.setup = d, effective(d, policy), why or "ok"
+        seed = json.dumps([runtime.executor() or "local", P.ref(s.handover) if s.handover else None], sort_keys=True)
+        s.runtime.id = s.runtime.id or "sbx-" + hashlib.sha256(seed.encode()).hexdigest()[:20]
+
+    # ---- SERVE: accept and record; answer local and settlement calls ---------------------------------------------
 
     @state(SERVE)
     def serving(self, ctx: TransitionContext[SandboxState]):
-        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
-        Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
-        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        """Accept each call in ``work`` once, one commit per call: a local or settlement call is answered here; a
+        command, ``cancel``, ``suspend`` and ``dispose`` are recorded (their intent) for the state that does their work.
+        Waits for: calls, answers owed, a Wait's ``woke``, a returned end. Sends: replies of local calls, refusals.
+        Next: ``RECOVER`` when a lost activation left work half done; what ``select_own`` names; else rests (no hint)."""
         s = ctx.state
-        if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
+        if self.lost_intents(s):            # (a) a lost activation's local intent or started command
             return ctx.enter(RECOVER)
         self.upkeep(ctx)                    # (b)
         self.keep_what_came(ctx)
+        fresh = bool(s.work)                # this activation brought calls: background ends are noticed in it too
         while (job := self.next_call(s)) is not None:      # (c) one commit per call
             s.work.remove(job)
             self.serve_call(ctx, job)
             ctx.commit()
         self.upkeep(ctx)                    # (d)
-        if (then := self.select(ctx)) is not None:
+        if (then := self.select_own(ctx, fresh)) is not None:
             return ctx.enter(then)
-        self.rest_backoff(ctx)                # TODO(sandbox.md change 11)
 
-    def select(self, ctx: TransitionContext[SandboxState]) -> str | None:
-        """``SERVE`` (d), a pure lookup, in order: ``ATTACH``, ``CANCEL``, ``DISPOSE``, ``ENDING``, ``ADOPT``."""
-        if self.attach_due(ctx):
-            return ATTACH
-        backoff = ctx.state.retry_at > now_ms()     # a failed backend operation waits for its time
-        if self.cancel_due(ctx) and not backoff:
-            return CANCEL
-        if self.dispose_due(ctx) and not backoff:
-            return DISPOSE
+    def select_own(self, ctx: TransitionContext[SandboxState], fresh: bool = False) -> str | None:
+        """``SERVE`` (d), a pure lookup, in order (Part II §5): ``ATTACH``, ``RELEASE``, ``REMOVE``, ``CANCEL``,
+        ``SUSPEND``, ``OBSERVE``, ``SYNC``, ``ALLOCATE``, ``EXECUTE``, ``ENDING``, ``ADOPT``, ``WAKE``."""
+        now = timing.clock()
+        for name, wanted in ((ATTACH, self.attach_wanted), (RELEASE, self.release_wanted), (REMOVE, self.remove_wanted),
+                             (CANCEL, self.cancel_wanted), (SUSPEND, self.suspend_wanted)):
+            if wanted(ctx, now):
+                return name
+        if self.observe_wanted(ctx.state, now, fresh):
+            return OBSERVE
+        for name, wanted in ((SYNC, self.sync_wanted), (ALLOCATE, self.allocate_wanted), (EXECUTE, self.execute_wanted)):
+            if wanted(ctx, now):
+                return name
         if self.unreachable(ctx):
             return ENDING
-        return ADOPT if self.adopt_wanted(ctx) else None
+        if self.adopt_wanted(ctx):
+            return ADOPT
+        return WAKE if self.wake_wanted(ctx, now) else None
 
-    def rest_backoff(self, ctx: TransitionContext[SandboxState]) -> None:
-        """TODO(sandbox.md change 11): the dues are to be woken by the Sandbox's own Waits (``WAKE``). Until then, with a
-        failed backend ``cancel`` or ``dispose`` waiting for its next attempt, the rest carries ``RetryLater(min(time
-        until it, TICK_MS))`` as before (README §8a of d0172a4); with none, it rests with no hint."""
+    def serve_call(self, ctx: TransitionContext[SandboxState], job: Job) -> None:
+        """C3: a repeat from the record; a local call (``describe``, ``status``, ``narrow``, ``bind``, ``poll``, the
+        settlement calls) intended and answered; any other accepted: its intent, its ledger identity and the attachment
+        it runs with (``Kept.given``), plus its command record, or its place in the release. Nothing is invoked here."""
+        if self.repeated(ctx, job):
+            return
+        if job.req["op"] in self.LOCAL:
+            return self.serve_once(ctx, job, True)
         s = ctx.state
-        if s.retry_at > 0 and (bool(self.cancel_due(ctx)) or self.dispose_due(ctx)):
-            left = s.retry_at - now_ms()
-            ctx.commit()
-            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a backend retry is pending")
+        why = self.unfit(s, job) or ("unresolved_effects" if self.over_bound(s, job) else None)
+        if why:
+            return self.reply(ctx, job, P.refused(why))
+        self.reachable(s, job)
+        runtime.activation_live()
+        k = Kept(job, made=list(runtime.current_commit()))
+        with effects.reported():            # a ledger that cannot be used: no intent, no answer
+            call = self.ledger_call(s, k)
+            call.unfenced()
+        s.ledger_id, k.call_id, k.given = call.ledger_id, call.call_id, self.prepare(s, job)
+        s.record.append(k)
+        op, now = job.req["op"], timing.clock()
+        if op in COMMANDS:
+            timeout = job.req.get("timeout_s") or s.effective["command_s" if op == "run" else "background_s"]
+            s.commands[run_id(job)] = Command(job.via, job.key, k.call_id, op, s.runtime.generation, "accepted", now,
+                                              int(-(-timeout // 1)), reply_to=job if op == "run" else None,
+                                              attachment=(k.given or {}).get("attachment"))
+            s.runtime.unsynced = []         # a lifetime release that could not write back is tried after this one
+        elif op == "dispose":
+            rel = s.release = s.release or Release("dispose")
+            rel.reason = "dispose"          # joined: a lifetime release now refuses commands too
+            rel.jobs.append(job)
+            rel.discard = rel.discard or job.req.get("discard") is True
 
-
-    @state(RECOVER)
-    def recovering(self, ctx: TransitionContext[SandboxState]):
-        """Answer ``uncertain`` once for each intent a lost activation left (tool.md §II.3.1, recovery).
-        Waits for: nothing. Sends: ``uncertain {call_id}`` per intent (a local operation's answer). Next: ``SERVE``."""
-        self.upkeep(ctx)
-        self.keep_what_came(ctx)
-        lost = self.lost_intents(ctx.state)
-        for k in lost:                      # one commit per intent; the last holds the step
-            self.recover(ctx, k)
-            if k is not lost[-1]:
-                ctx.commit()
-        ctx.enter(SERVE)
-
-    @state(ADOPT)
-    def adopting(self, ctx: TransitionContext[SandboxState]):
-        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
-        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
-        one's end back. Next: ``SERVE``."""
-        s, now = ctx.state, timing.clock()
-        self.upkeep(ctx)
-        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
-            self.adopt_found(ctx)
-            s.adopt_next = now + s.adopt_ms
-        until, back = self.adopt_plan(ctx, now)
-        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
-            if self.there(ctx, w.ep):
-                ctx.transfer(w.ep, via=w.ep)
-            self.untrack(s, w)
-        if until is not None:
-            wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
-        ctx.enter(SERVE)
-
-    @state(ATTACH)
-    def attaching_(self, ctx: TransitionContext[SandboxState]) -> None:
-        """§5.1a ``ATTACH``: an ``attach`` for each call that waits for one (S2), all sent together; a call whose ``attach``
-        channel came back unanswered is refused. Waits for: an ``Attaching`` not asked, or its channel back. Sends:
-        ``call attach``. Next: ``SERVE``."""
+    def serve_once(self, ctx: TransitionContext[SandboxState], job: Job, local: bool) -> None:
+        """A local operation of its own is re-checked too (C3): the policy may have been found unenforceable since it
+        was read; a ``bind`` refused here gives its end back."""
         s = ctx.state
-        self.upkeep(ctx)
-        self.keep_what_came(ctx)
-        for a in [a for a in s.attaching if self.came_back(ctx, a)]:
-            a.refused = True                        # the call stays outstanding: it is never dropped unanswered
-            if a.job.req["op"] == "bind":
-                self.reply(ctx, a.job, P.refused("not_attachable: closed"))
-                s.binding = None                    # held by the outstanding call, never ``ws``
-            else:
-                self.reply(ctx, a.job, P.refused("attach_failed"))
-        for a in [a for a in s.attaching if a.asked is None]:
-            to = s.binding if a.job.req["op"] == "bind" else s.ws
-            assert to is not None  # an attached call is taken only with ``ws``, a ``bind`` only with ``binding``
-            a.asked = self.call(ctx, to, {"op": "attach", "mode": s.mode, "connection": s.connection,
-                                          "kinds": list(KINDS)}, "attach")
-        ctx.enter(SERVE)
-
-    @state(CANCEL)
-    def cancelling(self, ctx: TransitionContext[SandboxState]) -> None:
-        """§5.1a ``CANCEL``: the running commands of a returned execution end, once its last open call is answered (C6).
-        Waits for: such an end. Sends: backend ``cancel`` per run, idempotent by its ID. Next: ``SERVE``."""
-        s, r = ctx.state, ctx.state.runtime
-        if s.retry_at > now_ms():                   # a failed attempt waits for its time: ``SERVE`` rests until then
-            return ctx.enter(SERVE)
-        self.upkeep(ctx)
-        runs = self.cancel_due(ctx)
-        rt = resolve(s.driver) if runs else None
-        for run in runs:
-            if rt is not None and r.backend_id is not None and r.status not in ("disposing", "disposed"):
-                self.attempt(ctx, lambda: rt.cancel(r.backend_id, run))
-            s.commands[run].status = "cancelled"
-        s.retry_at = 0
-        ctx.enter(SERVE)                            # C6
-
-    @state(DISPOSE)
-    def disposing(self, ctx: TransitionContext[SandboxState]) -> None:
-        """§5.1a ``DISPOSE``: the runtime disposed of once no owner is left (C6a, C6b), or again where it was left
-        ``disposing``. Waits for: no background run still running: it waits here, with ``RetryLater(min(wait, tick))``
-        (README §8a), and anything read meanwhile is ``SERVE``'s first. Sends: backend ``dispose``. Next: ``SERVE``."""
-        s, r = ctx.state, ctx.state.runtime
-        if not self.dispose_due(ctx) or s.retry_at > now_ms():     # something read meanwhile, or a failed attempt's wait
-            return ctx.enter(SERVE)
-        self.upkeep(ctx)
-        if r.status != "disposing":
-            if wait := self.still_running(s):
-                ctx.commit()
-                raise RetryLater(min(wait, TICK_MS), "a background run still runs")      # TODO(sandbox.md change 9)
-            r.status = "disposing"
-            ctx.commit()                            # C6a
-        rt = resolve(s.driver)
-        self.attempt(ctx, lambda: rt.dispose(r.id))
-        self.disposed(s)
-        s.retry_at = 0
-        ctx.enter(SERVE)                            # C6b
-
-    @state(ENDING)
-    def ending(self, ctx: TransitionContext[SandboxState]) -> None:
-        """§5.1a ``ENDING``: every end given back once nobody can reach the Sandbox (C8). Next: ``ENDED``, or ``SERVE``."""
-        if not self.unreachable(ctx):
-            return ctx.enter(SERVE)
-        self.upkeep(ctx)
-        self.give_back(ctx)
-        ctx.enter(ENDED_)
-
-    @state(ENDED_)
-    def ended(self, ctx: TransitionContext[SandboxState]) -> None:
-        """``terminate`` once no end is left, in the first commit of an activation; else rest."""
-        if not ctx.view.endpoints:
-            ctx.terminate()
-
-    def upkeep(self, ctx: TransitionContext[SandboxState]) -> None:
-        """The shared K, with the Sandbox's own tidying: ``Attaching`` entries of calls refused after all, and ended
-        background runs told and released (§7). ``send_answers`` gives back ``returns``."""
-        s = ctx.state
-        s.attaching = [a for a in s.attaching if a.answer is None or a.job in s.work]
-        self.tidy_commands(s)
-        super().upkeep(ctx)
-
-    # ---- what the selector reads: pure lookups -----------------------------------------------------------------
-
-    def came_back(self, ctx: TransitionContext[SandboxState], a: Attaching) -> bool:
-        """Its ``attach`` went through ``ws`` or ``binding``, and that channel came back unanswered."""
-        call = ctx.state.calls.get(a.asked) if a.asked is not None else None
-        return a.answer is None and not a.refused and call is not None and ctx.owns(call.to.dual) \
-            and not ctx.view.unread(call.to.dual)
-
-    def attach_due(self, ctx: TransitionContext[SandboxState]) -> bool:
-        return any(a.asked is None or self.came_back(ctx, a) for a in ctx.state.attaching)
-
-    def cancel_due(self, ctx: TransitionContext[SandboxState]) -> list[str]:
-        """The running commands of the returned execution ends with no open call."""
-        s = ctx.state
-        gone = {e for e in s.ends if ctx.owns(e.dual) and not self.open_through(ctx, e)}
-        return [run for run, c in s.commands.items() if c.via in gone and c.status == "running"]
-
-    def dispose_due(self, ctx: TransitionContext[SandboxState]) -> bool:
-        """The runtime left ``disposing``, or no management end left and the runtime neither unallocated nor disposed;
-        nothing in flight and no write-back owed."""
-        s, r = ctx.state, ctx.state.runtime
-        quiet = not s.work and not s.attaching and not s.answers and all(k.st is not St.INTENT for k in s.record)
-        if not quiet:
-            return False
-        if r.status == "disposing":
-            return True
-        if not self.owner_gone(ctx) or r.status in ("unallocated", "disposed"):
-            return False
-        held = {e for e in s.ends if ctx.owns(e) and not ctx.owns(e.dual)}
-        return not any(c.via in held and not c.told and c.status != "lost" for c in s.commands.values())
-
-    def check_setup(self, s: SandboxState) -> None:
-        """(b), C0: whether the driver's published abilities can ever enforce the committed choices, and the runtime's
-        identity. A Worker whose installation gives less serves nothing (``NotHere``)."""
-        rt = resolve(s.driver)                      # Unresolvable: not served here
-        d, policy = rt.describe(), {name: getattr(s.policy, name) for name in POLICY}
-        why = unenforceable(d, policy, s.mode, s.connection)
-        if why is None:
-            rt.installed()
-        s.abilities, s.effective, s.setup = d, effective(d, policy), why or "ok"
-        seed = json.dumps([runtime.executor() or "local", P.ref(s.handover) if s.handover else None], sort_keys=True)
-        s.runtime.id = s.runtime.id or "sbx-" + hashlib.sha256(seed.encode()).hexdigest()[:20]
-
-    def send_answers(self, ctx: TransitionContext[SandboxState]) -> None:
-        """(c): each Workspace end of a refused ``bind`` goes back with its refusal (S5): to the requester over the end
-        the ``bind`` came through; over itself, to the Workspace, if that channel already came back; closed if its
-        own channel came back."""
-        s = ctx.state
-        for r in s.returns:
-            if ctx.owns(r.end.dual):
-                ctx.close(r.end)
-            elif self.there(ctx, r.via):
-                ctx.transfer(r.end, via=r.via)
-            else:
-                ctx.transfer(r.end, via=r.end)
-        s.returns = []
-        super().send_answers(ctx)
+        if local and job.req["op"] in ("narrow", "bind") and s.setup != "ok":
+            if job.req["op"] == "bind":
+                s.attaching = [a for a in s.attaching if a.job != job]
+                if s.binding is not None:
+                    s.returns.append(Return(s.binding, job.via))
+                s.binding = None
+                self.send_answers(ctx)
+            return self.reply(ctx, job, P.refused(f"unsupported_policy: {s.setup}"))
+        super().serve_once(ctx, job, local)
 
     def unfit(self, s: SandboxState, job: Job) -> str | None:
         """Re-checked before the intent (C3): the state may have changed since the call was read."""
@@ -689,29 +675,15 @@ class Sandbox(ToolService[SandboxState]):
             if s.mode != "standalone" and self.where(s, job) is None:
                 prefix = self.attachment(s, job)["scope"]["prefix"]
                 return f"out_of_scope: cwd must be within {prefix}"
-            running = sum(c.status == "running" for c in s.commands.values())
-            if op == "start" and running >= int(s.effective["parallel"]):
+            starts = sum(c.kind == "start" and c.status in ("accepted", "started", "running") for c in s.commands.values())
+            if op == "start" and starts >= int(s.effective["parallel"]):
                 return f"too_many_runs: max {s.effective['parallel']}"
         if op == "suspend":
-            if not s.abilities.get("suspend"):
+            if not s.capabilities.get("suspend"):
                 return "unsupported"
             if busy := [r for r, c in s.commands.items() if c.status == "running"]:
                 return f"busy: {len(busy)} runs"
         return None
-
-    def serve_once(self, ctx: TransitionContext[SandboxState], job: Job, local: bool) -> None:
-        """A local operation of its own is re-checked too (C3): the policy may have been found unenforceable since it
-        was read; a ``bind`` refused here gives its end back."""
-        s = ctx.state
-        if local and job.req["op"] in ("narrow", "bind") and s.setup != "ok":
-            if job.req["op"] == "bind":
-                s.attaching = [a for a in s.attaching if a.job != job]
-                if s.binding is not None:
-                    s.returns.append(Return(s.binding, job.via))
-                s.binding = None
-                self.send_answers(ctx)
-            return self.reply(ctx, job, P.refused(f"unsupported_policy: {s.setup}"))
-        super().serve_once(ctx, job, local)
 
     def reachable(self, s: SandboxState, job: Job) -> None:
         resolve(s.driver).installed()               # NotHere: never an intent this Worker cannot invoke
@@ -734,32 +706,19 @@ class Sandbox(ToolService[SandboxState]):
         return norm[len(prefix.rstrip("/")):].strip("/")
 
     def prepare(self, s: SandboxState, job: Job) -> dict:
-        """What the intent (C4) also holds: the attachment the call runs with (``Kept.given``) and the runtime's change."""
-        op = job.req["op"]
-        if op in COMMANDS and s.runtime.status == "unallocated":
-            s.runtime.status = "provisioning"
-        if op == "dispose":
-            s.runtime.status = "disposing"
+        """What the intent (C3) also holds: the attachment the call runs with (``Kept.given``)."""
         a = next((a for a in s.attaching if a.job == job and a.answer is not None), None)
         if a is None:
             return {}
         s.attaching.remove(a)
         return a.answer
 
-    def recover(self, ctx: TransitionContext[SandboxState], k: Kept) -> None:
-        """(d), C2: an intent of a lost Worker is ``uncertain``; a runtime it was making is looked up next time."""
-        super().recover(ctx, k)
-        if k.job.req["op"] in COMMANDS and ctx.state.runtime.status == "provisioning":
-            ctx.state.runtime.status = "uncertain"
-
     def local(self, ctx: TransitionContext[SandboxState], job: Job) -> dict:
         s, op = ctx.state, job.req["op"]
         if op == "status":
-            r, mine = s.runtime, self.role(s, job.via) == "manage"
-            return P.ok({"mode": s.mode, "runtime": {"status": r.status, "generation": r.generation,
-                                                    **({"backend_id": r.backend_id} if r.backend_id else {})},
-                         "commands": [{"run": run, "status": c.status} for run, c in s.commands.items()
-                                      if mine or c.via == job.via]})
+            return P.ok(self.status(s, self.role(s, job.via) == "manage", job.via))
+        if op == "poll":
+            return self.polled(s, job)
         if op == "narrow":
             if len(s.ends) >= ENDS_MAX:
                 return P.refused(f"limit: ends max {ENDS_MAX}")
@@ -771,182 +730,933 @@ class Sandbox(ToolService[SandboxState]):
         s.ws, s.binding = s.binding, None
         return P.ok({})
 
-    # ---- the backend operation of each call, once, after its intent (§5.1, table) --------------------------------
+    def status(self, s: SandboxState, mine: bool, via: Endpoint) -> dict:
+        """The two published lifecycles (Part I §8): the runtime's, with a release under way, and each command's."""
+        r, rel = s.runtime, s.release
+        out = {"status": r.status, "generation": r.generation, **({"backend_id": r.backend_id} if r.backend_id else {})}
+        if rel is not None:
+            out["release"] = {"reason": rel.reason, "phase": rel.phase, "attempts": rel.attempts,
+                              "processes": rel.processes, "home": rel.home}
+        if r.unsynced:
+            out["unsynced"] = r.unsynced
+        if r.data:
+            out["data"] = r.data
+        return {"mode": s.mode, "runtime": out,
+                "commands": [{"run": run, "status": c.status, **({"end": c.end} if c.end else {})}
+                             for run, c in s.commands.items() if mine or c.via == via]}
+
+    def polled(self, s: SandboxState, job: Job) -> dict:
+        """``poll`` (change 5): the run's committed record and nothing else; never the backend, never a write-back.
+        ``running`` until the Sandbox has noticed its end and synced it; then its recorded result, every time."""
+        c = s.commands[job.req["run"]]
+        if c.status != "synced":
+            return P.ok({"status": "running"})
+        if c.end in ("lost", "unknown") or c.result is None:
+            return P.ok({"status": "lost"})
+        return P.ok({**c.result, "runtime": c.found})
+
+    # ---- the backend operation of an intent, through ``ToolService.invoke_once`` ---------------------------------
 
     def invoke(self, s: SandboxState, job: Job) -> dict:
-        rt, op = resolve(s.driver), job.req["op"]
-        k = self.entry(s, job)
-        assert k is not None  # invoked for its record
-        att = (k.given or {}).get("attachment")
-        if op == "dispose":
-            return self.dispose(s, rt)
+        op = job.req["op"]
+        if op == "cancel":
+            return self.cancel_run(s, job)
         if op == "suspend":
-            return self.suspend(s, rt)
-        if op in RUNS:
-            return self.follow(s, rt, job, att, k)
-        found = self.reach(s, rt, job, att)
+            return self.suspend(s)
+        return self.run_command(s, job)
+
+    def run_command(self, s: SandboxState, job: Job) -> dict:
+        """``EXECUTE``'s backend calls: attached, the storage's changes pulled into the copy; then the command, with no
+        write-back (``SYNC`` does that). ``Rejected`` for what refuses it before it runs."""
+        rt, r, op = resolve(s.driver), s.runtime, job.req["op"]
+        k = self.entry(s, job)
+        assert k is not None and r.backend_id is not None  # invoked for its record, on a ready runtime
+        att = (k.given or {}).get("attachment")
         rel = self.where(s, job, att)
         assert rel is not None  # refused ``out_of_scope`` before the intent otherwise
-        timeout = job.req.get("timeout_s") or s.effective["command_s" if op == "run" else "background_s"]
+        timeout = s.commands[run_id(job)].timeout_s
+        env = job.req.get("env") or {}
         try:
+            pulled = rt.refresh(r.backend_id, att, s.effective) if att is not None and s.connection == "copy" else None
             if op == "start":
-                run = run_id(job)
-                rt.launch(s.runtime.backend_id, run, job.req["argv"], rel, job.req.get("env") or {}, timeout, att, s.effective)
-                s.commands[run] = Command(job.via, job.key, k.call_id, s.runtime.generation, "running", now_ms(),
-                                          int(-(-timeout // 1)))
-                return P.ok({"run": run, "runtime": found})
-            out = rt.exec(s.runtime.backend_id, job.req["argv"], rel, job.req.get("env") or {}, timeout, att,
-                          s.effective, tag=k.call_id)
+                rt.launch(r.backend_id, run_id(job), job.req["argv"], rel, env, timeout, s.effective)
+                return P.ok({})
+            out = rt.exec(r.backend_id, job.req["argv"], rel, env, timeout, s.effective)
         except NotAttachable as e:                  # refused before anything ran
             raise Rejected(f"not_attachable: {e.why}") from None
-        return P.ok({**out, "runtime": found})
+        return P.ok({**out, "pulled": pulled})
 
-    def reach(self, s: SandboxState, rt: SandboxBackend, job: Job, att: dict | None) -> dict:
-        """The runtime a command runs on, by §5.2, kept in ``s.runtime`` for the result commit: ``Found``."""
-        r, attached = s.runtime, s.mode != "standalone"
+    def cancel_run(self, s: SandboxState, job: Job) -> dict:
+        run, r = job.req["run"], s.runtime
+        c = s.commands[run]
+        if c.status != "running" or r.backend_id is None or c.generation != r.generation:
+            return P.ok({"cancelled": False})
+        try:
+            stopped = resolve(s.driver).cancel(r.backend_id, run)
+        except (Gone, UnknownRun):
+            return P.ok({"cancelled": False})
+        if stopped:
+            c.seen_ms = 0                           # ``OBSERVE`` reads its end
+        return P.ok({"cancelled": bool(stopped)})
+
+    def suspend(self, s: SandboxState) -> dict:
+        r = s.runtime
+        if r.backend_id is not None and r.status == "ready":
+            try:
+                resolve(s.driver).suspend(r.backend_id)
+            except Unsupported:
+                raise Rejected("unsupported") from None
+            except Gone:
+                pass                                # nothing there runs: the next command finds it gone
+            r.status = "suspended"
+        return P.ok({"status": "suspended"})
+
+    # ---- RECOVER, ADOPT ----------------------------------------------------------------------------------------------
+
+    def lost_intents(self, s: SandboxState) -> list[Kept]:
+        """What a lost activation left half done (change 2): a local operation's intent, and a command it had started.
+        An accepted command, a ``cancel``, a ``suspend`` and a ``dispose`` are not lost: their states do them."""
+        started = {c.call_id for c in s.commands.values() if c.status == "started"}
+        return [k for k in s.record if k.st is St.INTENT and (k.job.req["op"] in self.LOCAL or k.call_id in started)]
+
+    @state(RECOVER)
+    def recovering(self, ctx: TransitionContext[SandboxState]):
+        """Close each intent a lost activation left (C2). Waits for: nothing. Sends: a local operation's answer; for a
+        started command, ``uncertain {call_id}``. Next: ``SERVE``."""
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        lost = self.lost_intents(ctx.state)
+        for k in lost:                      # one commit per intent; the last holds the step
+            self.recover(ctx, k)
+            if k is not lost[-1]:
+                ctx.commit()
+        ctx.enter(SERVE)
+
+    def recover(self, ctx: TransitionContext[SandboxState], k: Kept) -> None:
+        """C2: a started command may be running: ``uncertain``, and it is ``finished`` with ``end: unknown`` (its changes
+        stay in the copy, for the next write-back)."""
+        super().recover(ctx, k)
+        for c in ctx.state.commands.values():
+            if c.call_id == k.call_id and c.status == "started":
+                c.status, c.end = "finished", "unknown"
+
+    @state(ADOPT)
+    def adopting(self, ctx: TransitionContext[SandboxState]):
+        """Adopt the operator's ledger resolutions for orphans, and keep the Wait for the next look (timing.md
+        Pattern B). Waits for: ``adopt_next``. Sends: nothing to a caller; spawns a ``std.wait``, or gives a tracked
+        one's end back. Next: ``SERVE``."""
+        s, now = ctx.state, timing.clock()
+        self.upkeep(ctx)
+        if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
+            self.adopt_found(ctx)
+            s.adopt_next = now + s.adopt_ms
+        self.keep_waits(ctx, ADOPTION, *self.adopt_plan(ctx, now), now)
+        ctx.enter(SERVE)
+
+    def keep_waits(self, ctx: TransitionContext[SandboxState], duty: str, until: int | None, back: list, now: int) -> None:
+        """The Waits of one duty as planned: those not needed given back (one back with its ``woke`` only dropped),
+        one spawned for ``until``, recorded in the same commit (timing.md B2)."""
+        s = ctx.state
+        for w in back:
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None:
+            wid = self.next_wait_id(s, duty)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+
+    # ---- WAKE: one Wait for the earliest due -------------------------------------------------------------------
+
+    def command_due(self, c: Command) -> int:
+        """A background command's due: its time limit plus ``GRACE_MS`` (its waiter has ended it by then); one read
+        running after that is read again ``OBSERVE_AGAIN_MS`` later."""
+        due = c.started_ms + c.timeout_s * 1000 + GRACE_MS
+        return due if c.seen_ms < due else c.seen_ms + OBSERVE_AGAIN_MS
+
+    def idle_due(self, s: SandboxState) -> int | None:
+        r = s.runtime
+        if s.timed.idle_ms is None or r.status != "ready" or s.release is not None or self.busy(s):
+            return None
+        return r.active_ms + s.timed.idle_ms
+
+    def lifetime_due(self, s: SandboxState) -> int | None:
+        r = s.runtime
+        if s.timed.lifetime_ms is None or r.status not in ("ready", "suspended") or s.release is not None \
+                or r.unsynced or self.busy(s) or self.kept(s) and r.status == "suspended":
+            return None
+        return r.ready_ms + s.timed.lifetime_ms
+
+    def release_due(self, s: SandboxState) -> int | None:
+        rel = s.release
+        if rel is None or rel.phase in ("start", "given_up"):
+            return None
+        if rel.phase == "sync" and rel.attachment is None and rel.asked is not None:
+            return None                     # its attach is answered by the Workspace
+        return rel.next_ms
+
+    def cancel_due(self, ctx: TransitionContext[SandboxState]) -> int | None:
+        s = ctx.state
+        return s.cancel_next_ms if 0 < s.cancel_attempts < CANCEL_TRIES and self.returned_runs(ctx) else None
+
+    def due_times(self, ctx: TransitionContext[SandboxState]) -> list[int | None]:
+        """The dues of the timed duties (Part II §7), each listed while it exists (change 11)."""
+        s = ctx.state
+        return [self.idle_due(s), self.lifetime_due(s), self.release_due(s), self.cancel_due(ctx),
+                *(self.command_due(c) for c in s.commands.values() if c.status == "running")]
+
+    def wake_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        return self.wait_plan(ctx, DUE, self.due_times(ctx), now) != (None, [])
+
+    @state(WAKE)
+    def waking(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Keep the Waits (C15): one spawned for the earliest due not covered, and those no due needs given back.
+        Waits for: nothing. Sends: a ``std.wait`` spawned; a Wait's end given back. Next: ``SERVE``."""
+        now = timing.clock()
+        self.upkeep(ctx)
+        self.keep_waits(ctx, DUE, *self.wait_plan(ctx, DUE, self.due_times(ctx), now), now)
+        ctx.enter(SERVE)
+
+    def after_phase(self, ctx: TransitionContext[SandboxState]) -> str:
+        """After a commit of a release phase, only ``WAKE`` (a Wait for the next phase's due), then rest."""
+        return WAKE if self.wake_wanted(ctx, timing.clock()) else SERVE
+
+    # ---- ATTACH ------------------------------------------------------------------------------------------------
+
+    def came_back(self, ctx: TransitionContext[SandboxState], a: Attaching) -> bool:
+        """Its ``attach`` went through ``ws`` or ``binding``, and that channel came back unanswered."""
+        call = ctx.state.calls.get(a.asked) if a.asked is not None else None
+        return a.answer is None and not a.refused and call is not None and ctx.owns(call.to.dual) \
+            and not ctx.view.unread(call.to.dual)
+
+    def release_attach(self, s: SandboxState, now: int) -> bool:
+        rel = s.release
+        return rel is not None and rel.phase == "sync" and rel.attachment is None and rel.asked is None \
+            and rel.attempts < RELEASE_TRIES and rel.next_ms <= now and s.ws is not None
+
+    def attach_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        return any(a.asked is None or self.came_back(ctx, a) for a in ctx.state.attaching) \
+            or self.release_attach(ctx.state, now)
+
+    @state(ATTACH)
+    def attaching_(self, ctx: TransitionContext[SandboxState]) -> None:
+        """``ATTACH`` (C5): an ``attach`` for each call that waits for one, and for a release about to write back (S2),
+        all sent together; a call whose ``attach`` channel came back unanswered is refused. Next: ``SERVE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        self.keep_what_came(ctx)
+        for a in [a for a in s.attaching if self.came_back(ctx, a)]:
+            a.refused = True                        # the call stays outstanding: it is never dropped unanswered
+            if a.job.req["op"] == "bind":
+                self.reply(ctx, a.job, P.refused("not_attachable: closed"))
+                s.binding = None                    # held by the outstanding call, never ``ws``
+            else:
+                self.reply(ctx, a.job, P.refused("attach_failed"))
+        ask = {"op": "attach", "mode": s.mode, "connection": s.connection, "kinds": list(KINDS)}
+        for a in [a for a in s.attaching if a.asked is None]:
+            to = s.binding if a.job.req["op"] == "bind" else s.ws
+            assert to is not None  # an attached call is taken only with ``ws``, a ``bind`` only with ``binding``
+            a.asked = self.call(ctx, to, ask, "attach")
+        if self.release_attach(s, timing.clock()):
+            assert s.release is not None and s.ws is not None  # ``release_attach``
+            s.release.asked = self.call(ctx, s.ws, ask, "release")
+        ctx.enter(SERVE)
+
+    # ---- ALLOCATE ----------------------------------------------------------------------------------------------
+
+    def waiting_commands(self, s: SandboxState) -> list[tuple[str, Command]]:
+        return [(run, c) for run, c in s.commands.items() if c.status == "accepted"]
+
+    def allocate_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        s = ctx.state
+        return bool(self.waiting_commands(s)) and s.runtime.status not in ("ready", "disposed") and s.release is None
+
+    @state(ALLOCATE)
+    def allocating(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Make, resume or find the runtime (C6a, C6b; change 3). ``allocating`` found at the start: a lost or failed
+        activation's, so ``lookup`` decides first; a second runtime is never made. Next: ``SERVE``."""
+        s = ctx.state
+        if not self.allocate_wanted(ctx, timing.clock()):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        r, attached, rt = s.runtime, s.mode != "standalone", resolve(s.driver)
         had = r.backend_id is not None
-        if r.status == "uncertain":
+        if r.status == "allocating":
             try:
                 there = rt.lookup(r.id)
             except runtime.NotHere:
                 raise
             except Exception:                       # the backend cannot tell now: nothing ran, no second runtime
-                raise Rejected("runtime_unknown") from None
+                return self.allocation_refused(ctx, "runtime_unknown")
             if there is None and had and not attached:
-                r.status = "lost"
-                raise Rejected(f"runtime_lost: generation {r.generation}")
+                return self.runtime_lost(ctx)
+            before = "unallocated"
+        else:
+            before, r.status = r.status, "allocating"
+            ctx.commit()                            # C6a
+        run, c = self.waiting_commands(s)[0]
+        k = self.command_entry(s, c)
+        att = (k.given or {}).get("attachment") if k is not None else None
         try:
             got = rt.ensure(r.id, r.generation + 1 if had else r.generation, att, s.effective, attached or not had)
         except runtime.NotHere:
             raise
         except NotAttachable as e:                  # before anything was made (a partial home counts as absent)
-            if r.status == "provisioning":
-                r.status = "unallocated"
-            raise Rejected(f"not_attachable: {e.why}") from None
-        except Exception as e:
-            r.status = "uncertain"
-            raise Unknown(f"ensure: {type(e).__name__}: {e}") from None
+            r.status = before
+            return self.allocation_refused(ctx, f"not_attachable: {e.why}")
+        except Exception as e:                      # its outcome is unknown: looked up next time
+            log.warning("sandbox: ensure: %s: %s", type(e).__name__, str(e)[:300])
+            return self.allocation_refused(ctx, "runtime_unknown")
         if got is None:                             # standalone, and gone: never made again by the Sandbox
-            r.status = "lost"
-            raise Rejected(f"runtime_lost: generation {r.generation}")
+            return self.runtime_lost(ctx)
+        now = timing.clock()
         if got["found"] == "created" and had:
-            r.generation, r.lost, r.last_lost, found = r.generation + 1, r.lost + 1, Call(job.via, job.key), "recreated"
+            r.generation, r.lost, r.last_lost, found = r.generation + 1, r.lost + 1, Call(c.via, c.key), "recreated"
         elif got["found"] == "created":
-            found = "created"
+            found = "recreated" if r.generation > 0 else "created"   # after a lifetime release: made again
         else:
-            found = "resumed" if got["found"] == "resumed" or r.status == "dormant" else "reused"
-        r.backend_id, r.status = got["backend_id"], "ready"
-        return {"generation": r.generation, "found": found}
+            found = "resumed" if got["found"] == "resumed" or before == "suspended" else "reused"
+        if found != "reused" or not r.ready_ms:
+            r.ready_ms = now
+        r.backend_id, r.status, r.active_ms = got["backend_id"], "ready", now
+        for _, w in self.waiting_commands(s):
+            w.found, w.generation = {"generation": r.generation, "found": found}, r.generation
+        ctx.enter(SERVE)                            # C6b
 
-    def follow(self, s: SandboxState, rt: SandboxBackend, job: Job, att: dict | None, k: Kept) -> dict:
-        """``poll`` (an effect: its first answer of an ended run writes back) and ``cancel``."""
-        run, op, r = job.req["run"], job.req["op"], s.runtime
-        c = s.commands[run]
-        if r.status in ("disposing", "disposed") and c.status == "cancelled":
-            if op == "cancel":
-                return P.ok({"cancelled": False})
-            c.told = True
-            return P.ok({"status": "cancelled", "exit": None, "timed_out": False, "stdout": {"text": "", "cut": False, "bytes": 0},
-                         "stderr": {"text": "", "cut": False, "bytes": 0}, "changes": None,
-                         "runtime": {"generation": c.generation, "found": "reused"}})
-        if r.backend_id is None or c.generation != r.generation:
-            if op == "cancel":
-                return P.ok({"cancelled": False})
-            c.status = "lost"
-            return P.ok({"status": "lost"})
+    def allocation_refused(self, ctx: TransitionContext[SandboxState], why: str) -> None:
+        """The oldest waiting command refused: nothing ran."""
+        s = ctx.state
+        run, c = self.waiting_commands(s)[0]
+        self.drop_command(ctx, run, c, P.refused(why))
+        ctx.enter(SERVE)
+
+    def runtime_lost(self, ctx: TransitionContext[SandboxState]) -> None:
+        """A standalone runtime found gone: ``disposed (lost)``, never made again; every waiting command refused."""
+        s, r = ctx.state, ctx.state.runtime
+        r.status, r.cause = "disposed", "lost"
+        for run, c in self.waiting_commands(s):
+            self.drop_command(ctx, run, c, P.refused(f"runtime_lost: generation {r.generation}"))
+        ctx.enter(SERVE)
+
+    def drop_command(self, ctx: TransitionContext[SandboxState], run: str, c: Command, out: dict) -> None:
+        k = self.command_entry(ctx.state, c)
+        del ctx.state.commands[run]
+        if k is not None and k.st is St.INTENT:
+            self.settle(ctx, k, out)
+
+    def command_entry(self, s: SandboxState, c: Command) -> Kept | None:
+        return next((k for k in s.record if (k.job.via, k.job.key) == (c.via, c.key)), None)
+
+    # ---- EXECUTE -----------------------------------------------------------------------------------------------
+
+    def execute_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        s = ctx.state
+        return bool(self.waiting_commands(s)) and s.runtime.status == "ready" \
+            and (s.release is None or s.release.phase == "start")
+
+    @state(EXECUTE)
+    def executing(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Start the oldest accepted command (change 4): C7a ``started``; the ledger reservation; attached, the pull;
+        the command. C7b: a ``run`` ``finished`` with its result (``synced`` and answered when nothing is to be written
+        back); a ``start`` ``running`` and answered. Next: ``SERVE``."""
+        s = ctx.state
+        if not self.execute_wanted(ctx, timing.clock()):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        r, rt = s.runtime, resolve(s.driver)
+        run, c = self.waiting_commands(s)[0]
+        k = self.command_entry(s, c)
+        assert k is not None  # an accepted command has its intent
         try:
-            if op == "cancel":
-                stopped = rt.cancel(r.backend_id, run)
-                if stopped:
-                    c.status = "cancelled"
-                return P.ok({"cancelled": stopped})
-            got = rt.poll(r.backend_id, run, att, s.effective, tag=k.call_id)
-        except UnknownRun:
-            raise Rejected("unknown_run") from None
-        except Gone:                                # the runtime it ran on is gone: its effects are unknown
-            if op == "cancel":
-                return P.ok({"cancelled": False})
-            c.status = "lost"
-            return P.ok({"status": "lost"})
-        if got["status"] in ENDED:
-            c.status = got["status"]
-        if got["status"] in ("exited", "cancelled"):
-            c.told = True
-            return P.ok({**got, "runtime": {"generation": c.generation, "found": "reused"}})
-        return P.ok({"status": got["status"]})
+            there = rt.lookup(r.id)
+        except runtime.NotHere:
+            raise
+        except Exception:                           # nothing ran: whether the runtime is there cannot be told now
+            self.drop_command(ctx, run, c, P.refused("runtime_unknown"))
+            return ctx.enter(SERVE)
+        if there != r.backend_id:                   # gone since: made again (attached), or lost (standalone)
+            if s.mode == "standalone":
+                return self.runtime_lost(ctx)
+            r.status = "unallocated"
+            return ctx.enter(SERVE)
+        c.status, c.found = "started", c.found or {"generation": r.generation, "found": "reused"}
+        c.generation = r.generation
+        ctx.commit()                                # C7a
+        out = self.invoke_once(ctx, k)
+        now = timing.clock()
+        if P.outcome(out) == "refused":             # refused before anything ran
+            self.drop_command(ctx, run, c, out)
+        elif P.outcome(out) == "uncertain":
+            c.status, c.end = "finished", "unknown"
+            self.settle(ctx, k, out)
+        elif c.kind == "start":
+            c.status, c.started_ms, c.seen_ms = "running", now, 0
+            self.settle(ctx, k, P.ok({"run": run, "runtime": c.found}))
+        else:
+            got = out["ok"]
+            c.status, c.end = "finished", "exited"
+            c.result = {"status": "exited", **{f: got[f] for f in ("exit", "timed_out", "stdout", "stderr")},
+                        "changes": self.pulled(got.get("pulled"))}
+            if not self.writes_back(s, k):
+                self.synced(ctx, c, k, None)
+        ctx.enter(SERVE)                            # C7b
 
-    def suspend(self, s: SandboxState, rt: SandboxBackend) -> dict:
-        r = s.runtime
-        if r.backend_id is not None and r.status in ("ready", "dormant"):
+    @staticmethod
+    def pulled(p: dict | None) -> dict | None:
+        """What the pull before a command did, kept until its write-back."""
+        return None if p is None else {"pulled": p["pulled"], "conflicts": p["conflicts"], "complete": p["complete"]}
+
+    def writes_back(self, s: SandboxState, k: Kept | None) -> bool:
+        att = (k.given or {}).get("attachment") if k is not None else None
+        return att is not None and s.mode == "rw" and s.connection == "copy"
+
+    # ---- OBSERVE -----------------------------------------------------------------------------------------------
+
+    def observe_wanted(self, s: SandboxState, now: int, fresh: bool = False) -> bool:
+        """A running command not read since it started or was cancelled, or past its due; any running command in an
+        activation that brought calls (Part I §8: noticed at any activation, and at its own due)."""
+        return any(c.status == "running" and (fresh or c.seen_ms == 0 or self.command_due(c) <= now)
+                   for c in s.commands.values())
+
+    @state(OBSERVE)
+    def observing(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Notice which background commands have ended (change 5): every running command read once (``poll``, a
+        read), C8 all together. No write-back, no reply. Next: ``SERVE``."""
+        s, r = ctx.state, ctx.state.runtime
+        self.upkeep(ctx)
+        running = [(run, c) for run, c in s.commands.items() if c.status == "running"]
+        rt = resolve(s.driver) if running else None
+        now = timing.clock()
+        for run, c in running:
+            c.seen_ms = now
+            if r.backend_id is None or c.generation != r.generation:
+                got = {"status": "lost"}
+            else:
+                assert rt is not None
+                try:
+                    got = rt.poll(r.backend_id, run)
+                except runtime.NotHere:
+                    raise
+                except (Gone, UnknownRun):          # the runtime it ran on is gone: its effects are unknown
+                    got = {"status": "lost"}
+                except Exception as e:  # noqa: BLE001 — read again at its due or the next activation
+                    log.warning("sandbox: poll %s: %s: %s", run, type(e).__name__, str(e)[:300])
+                    continue
+            if got["status"] == "lost":
+                c.status, c.end, c.result = "synced", "lost", {"status": "lost"}
+            elif got["status"] in ("exited", "cancelled"):
+                c.status, c.end = "finished", got["status"]
+                c.result = {"status": got["status"], **{f: got.get(f) for f in ("exit", "timed_out")},
+                            "stdout": got.get("stdout") or empty(), "stderr": got.get("stderr") or empty(), "changes": None}
+        ctx.enter(SERVE)                            # C8
+
+    # ---- SYNC --------------------------------------------------------------------------------------------------
+
+    def finished(self, s: SandboxState) -> list[Command]:
+        return [c for c in s.commands.values() if c.status == "finished"]
+
+    def release_sync(self, s: SandboxState, now: int) -> bool:
+        """The release writes back: with its attachment; or with none after its attach was refused every time."""
+        rel = s.release
+        return rel is not None and rel.phase == "sync" and rel.next_ms <= now \
+            and (rel.attachment is not None or rel.asked is None and rel.attempts >= RELEASE_TRIES)
+
+    def sync_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        return bool(self.finished(ctx.state)) or self.release_sync(ctx.state, now)
+
+    @state(SYNC)
+    def syncing(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Write back the copy (change 6): for the oldest finished command, with the attachment committed with its
+        intent; or for the release. C9a ``syncing``; C9b ``synced`` with its changes and its answer. Next: ``SERVE``; after
+        a release phase, ``WAKE``."""
+        s = ctx.state
+        self.upkeep(ctx)
+        if self.finished(s):
+            self.sync_command(ctx, self.finished(s)[0])
+            return ctx.enter(SERVE)
+        if not self.release_sync(s, timing.clock()):
+            return ctx.enter(SERVE)
+        self.sync_release(ctx)
+        ctx.enter(self.after_phase(ctx))
+
+    def sync_command(self, ctx: TransitionContext[SandboxState], c: Command) -> None:
+        s, r = ctx.state, ctx.state.runtime
+        k = self.command_entry(s, c)
+        result = dict(c.result or {"status": c.end})
+        pulled = result.get("changes")
+        att = c.attachment or ((k.given or {}).get("attachment") if k is not None else None)
+        if c.end == "unknown" or att is None or s.mode != "rw" or s.connection != "copy" or r.backend_id is None:
+            return self.synced(ctx, c, k, None)
+        begun = c.syncing                           # found at the start: a lost activation's write-back
+        if not begun:
+            c.syncing = True
+            ctx.commit()                            # C9a
+        rt = resolve(s.driver)
+        pulled = pulled or {"pulled": [], "conflicts": [], "complete": True}
+        try:
+            got = rt.write_back(r.backend_id, att, c.call_id)
+        except runtime.NotHere:
+            raise
+        except NotWritten as e:                     # nothing written back: the outcome is known, the duty kept
+            log.info("sandbox: write-back of %s: %s", c.call_id, e)
+            got = {"written": [], "deleted": [], "not_deleted": [], "conflicts": [], "complete": False, "pending": True}
+        except Exception as e:  # noqa: BLE001 — a write may have landed: unknown, the duty kept in the copy
+            log.warning("sandbox: write-back of %s: %s: %s", c.call_id, type(e).__name__, str(e)[:300])
+            got = None
+        if got is None:
+            changes = {"written": [], "deleted": [], "not_deleted": [], "conflicts": list(pulled["conflicts"]),
+                       "pulled": pulled["pulled"], "complete": False, "pending": False}
+            return self.synced(ctx, c, k, changes, unknown=True)
+        changes = {"written": got["written"], "deleted": got["deleted"], "not_deleted": got["not_deleted"],
+                   "conflicts": sorted(set(pulled["conflicts"]) | set(got["conflicts"])), "pulled": pulled["pulled"],
+                   "complete": bool(got["complete"] and pulled["complete"] and not begun and not got.get("pending")),
+                   "pending": bool(got.get("pending"))}
+        self.synced(ctx, c, k, changes)
+
+    def synced(self, ctx: TransitionContext[SandboxState], c: Command, k: Kept | None, changes: dict | None,
+               unknown: bool = False) -> None:
+        """C9b: ``synced``, its result recorded, and its answer: a ``run``'s reply (``uncertain`` when its write-back's
+        outcome is unknown); a ``start``'s result kept beside it, its ledger row left unsettled when unknown."""
+        s, r = ctx.state, ctx.state.runtime
+        c.status, c.syncing = "synced", False
+        if c.result is not None:
+            c.result = {**c.result, "changes": changes}
+        r.active_ms = timing.clock()
+        if c.kind == "start" and c.result is not None and r.backend_id is not None and c.end != "unknown":
             try:
-                rt.suspend(r.backend_id)
-            except Unsupported:
-                raise Rejected("unsupported") from None
-            except Gone:
-                pass                                # nothing there runs: dormant, and the next command finds it gone
-            r.status = "dormant"
-        return P.ok({"status": "dormant"})
+                resolve(s.driver).keep_result(r.backend_id, run_id(Job(c.via, c.key, {})), c.result)
+            except Exception as e:  # noqa: BLE001 — the record holds it
+                log.info("sandbox: keep_result: %s: %s", type(e).__name__, e)
+        if k is None:                       # a ``start`` answered long ago, its entry released: the result says it
+            if unknown:
+                log.warning("sandbox: the write-back of %s has an unknown outcome; its entry is released", c.call_id)
+            return
+        if unknown:
+            with effects.reported():
+                self.ledger_call(s, k).told("uncertain", list(runtime.current_commit()))
+        if k.st is St.INTENT:                       # a ``run``: answered now
+            assert c.result is not None  # a run is finished with its result
+            out = P.uncertain(k.call_id) if unknown else \
+                P.ok({**{f: c.result[f] for f in ("exit", "timed_out", "stdout", "stderr")}, "changes": changes,
+                      "runtime": c.found})
+            self.settle(ctx, k, out)
+        elif unknown:
+            k.st = St.UNCERTAIN                     # a ``start``: its effect is unsettled; it holds the Sandbox
 
-    def dispose(self, s: SandboxState, rt: SandboxBackend) -> dict:
-        """Ends every process, background runs included, then removes the runtime: idempotent by its creation ID."""
-        disposed = rt.dispose(s.runtime.id)
-        self.disposed(s)
-        return P.ok({"disposed": disposed})
+    def sync_release(self, ctx: TransitionContext[SandboxState]) -> None:
+        s, r = ctx.state, ctx.state.runtime
+        rel = s.release
+        assert rel is not None and r.backend_id is not None  # ``release_sync``
+        if rel.attachment is None:                  # its attach refused every time: nothing could be written back
+            return self.unsynced(ctx, [], False)
+        try:
+            got = resolve(s.driver).write_back(r.backend_id, rel.attachment, rel.call_id)
+        except runtime.NotHere:
+            raise
+        except Exception as e:  # noqa: BLE001 — tried again at its due, as a failed removal
+            log.warning("sandbox: release write-back: %s: %s", type(e).__name__, str(e)[:300])
+            rel.attempts += 1
+            if rel.attempts >= RELEASE_TRIES:
+                return self.unsynced(ctx, [], False)
+            rel.next_ms = timing.clock() + self.release_wait(s, rel.attempts)
+            return
+        left = sorted({*got["conflicts"], *got["not_deleted"]}) if got else []
+        if left:
+            return self.unsynced(ctx, left, bool(got and got["complete"]))
+        rel.phase, rel.attempts, rel.next_ms = "remove", 0, timing.clock()
 
-    def disposed(self, s: SandboxState) -> None:
-        s.runtime.status = "disposed"
-        for c in s.commands.values():
-            if c.status == "running":
-                c.status = "cancelled"
+    def unsynced(self, ctx: TransitionContext[SandboxState], paths: list[str], complete: bool) -> None:
+        """The copy holds changes the Workspace has changed too (or could not take): with ``discard``, the release goes
+        on and names them; ``dispose`` refused ``unsynced``; the owner gone, handed over with the copy kept; a lifetime
+        release skipped, reported in ``status``."""
+        s = ctx.state
+        rel = s.release
+        assert rel is not None
+        if rel.discard:
+            rel.unsynced, rel.phase, rel.attempts, rel.next_ms = paths, "remove", 0, timing.clock()
+            return
+        if rel.reason == "dispose":
+            for j in rel.jobs:
+                k = self.entry(s, j)
+                if k is not None and k.st is St.INTENT:
+                    self.settle(ctx, k, {"refused": {"why": "unsynced", "paths": paths, "complete": complete}})
+            s.release = None
+        elif rel.reason == "owner_gone":
+            rel.unsynced = paths
+            self.give_up(ctx, {"processes": None, "home": None, "data": None, "unsynced": paths})
+        else:                               # lifetime: tried again after the next command (or, with no path to name,
+            if paths:                       # after another lifetime)
+                s.runtime.unsynced = paths
+            else:
+                s.runtime.ready_ms = timing.clock()
+            s.release = None
 
-    # ---- returned ends, and the runtime once no owner is left -------------------------------------------------
+    # ---- CANCEL ------------------------------------------------------------------------------------------------
 
     def open_through(self, ctx: TransitionContext[SandboxState], e: Endpoint) -> bool:
         s = ctx.state
         return bool(ctx.view.unread(e)) or any(j.via == e for j in [*s.work, *(a.job for a in s.attaching), *(a.job for a in s.answers)]) \
             or any(k.job.via == e and k.st is St.INTENT for k in s.record)
 
+    def returned_runs(self, ctx: TransitionContext[SandboxState]) -> list[str]:
+        """The running commands of the returned execution ends with no open call."""
+        s = ctx.state
+        gone = {e for e in s.ends if ctx.owns(e.dual) and not self.open_through(ctx, e)}
+        return [run for run, c in s.commands.items() if c.via in gone and c.status == "running"]
+
+    def intents(self, s: SandboxState, op: str) -> list[Kept]:
+        return [k for k in s.record if k.st is St.INTENT and k.job.req["op"] == op]
+
+    def cancel_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        s = ctx.state
+        return bool(self.intents(s, "cancel")) or s.cancel_attempts < CANCEL_TRIES and s.cancel_next_ms <= now \
+            and bool(self.returned_runs(ctx))
+
+    @state(CANCEL)
+    def cancelling(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Stop background runs (C10; change 7): each ``cancel`` intent through its reservation; the running commands of
+        a returned execution end, a failure tried again at ``cancel_next_ms`` (a Wait's due), after three left to their
+        own time limit. Next: ``SERVE``."""
+        s, r = ctx.state, ctx.state.runtime
+        self.upkeep(ctx)
+        for k in self.intents(s, "cancel"):
+            self.settle(ctx, k, self.invoke_once(ctx, k))
+            ctx.commit()
+        if not (s.cancel_attempts < CANCEL_TRIES and s.cancel_next_ms <= timing.clock()):
+            return ctx.enter(SERVE)
+        runs = self.returned_runs(ctx)
+        rt = resolve(s.driver) if runs else None
+        try:
+            for run in runs:
+                if rt is not None and r.backend_id is not None:
+                    rt.cancel(r.backend_id, run)
+                c = s.commands[run]
+                c.status, c.end = "finished", "cancelled"
+                c.result = {"status": "cancelled", "exit": None, "timed_out": False, "stdout": empty(),
+                            "stderr": empty(), "changes": None}
+        except runtime.NotHere:
+            raise
+        except (Gone, UnknownRun):
+            pass
+        except Exception as e:  # noqa: BLE001 — tried again at its due
+            log.warning("sandbox: cancel: %s: %s", type(e).__name__, str(e)[:300])
+            s.cancel_attempts += 1
+            waits = CANCEL_WAITS[min(s.cancel_attempts, len(CANCEL_WAITS)) - 1]
+            s.cancel_next_ms = timing.clock() + RETRY_MS * waits
+            return ctx.enter(SERVE)
+        s.cancel_attempts, s.cancel_next_ms = 0, 0
+        ctx.enter(SERVE)                            # C10
+
+    # ---- SUSPEND -----------------------------------------------------------------------------------------------
+
+    def busy(self, s: SandboxState) -> bool:
+        """A command in flight: accepted, started, running or waiting for its write-back."""
+        return any(c.status in IN_FLIGHT for c in s.commands.values())
+
+    def kept(self, s: SandboxState) -> bool:
+        """A standalone runtime whose data is kept: its lifetime only suspends it."""
+        return s.mode == "standalone" and s.policy.data != "disposable"
+
+    def own_suspend(self, s: SandboxState, now: int) -> bool:
+        """The idle due, or a kept runtime's lifetime due, passed."""
+        idle, life = self.idle_due(s), self.lifetime_due(s)
+        return idle is not None and idle <= now \
+            or life is not None and life <= now and self.kept(s) and s.runtime.status == "ready"
+
+    def suspend_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        s = ctx.state
+        if self.busy(s) or s.release is not None and s.release.phase != "start":
+            return False
+        return bool(self.intents(s, "suspend")) or self.own_suspend(s, now)
+
+    @state(SUSPEND)
+    def suspending(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Stop the runtime's processes, its files kept (C11; change 8): each ``suspend`` intent through its
+        reservation; the idle due, or a kept runtime's lifetime due, the Sandbox's own. A failed own suspend moves its
+        due on. Next: ``SERVE``."""
+        s, r = ctx.state, ctx.state.runtime
+        self.upkeep(ctx)
+        for k in self.intents(s, "suspend"):
+            self.settle(ctx, k, self.invoke_once(ctx, k))
+            ctx.commit()
+        now = timing.clock()
+        if self.own_suspend(s, now) and r.backend_id is not None:
+            idle = self.idle_due(s) is not None and self.idle_due(s) <= now  # type: ignore[operator]
+            try:
+                resolve(s.driver).suspend(r.backend_id)
+                r.status = "suspended"
+            except runtime.NotHere:
+                raise
+            except Gone:
+                r.status = "suspended"              # nothing runs there: the next command finds it gone
+            except Exception as e:  # noqa: BLE001 — its due moves on
+                log.warning("sandbox: suspend: %s: %s", type(e).__name__, str(e)[:300])
+                if idle:
+                    r.active_ms = now
+                else:
+                    r.ready_ms = now
+        ctx.enter(SERVE)                            # C11
+
+    # ---- RELEASE -----------------------------------------------------------------------------------------------
+
     def owner_gone(self, ctx: TransitionContext[SandboxState]) -> bool:
         h = ctx.state.handover
         return h is None or not ctx.owns(h) or ctx.owns(h.dual)
 
-    def still_running(self, s: SandboxState) -> int:
-        """How long to wait for the last background run that may still run, in ms; 0: none."""
-        r, now, wait = s.runtime, now_ms(), 0
-        if r.backend_id is None:
-            return 0
-        rt = resolve(s.driver)
-        for run, c in s.commands.items():
-            left = c.started_ms + c.timeout_s * 1000 + 5000 - now
-            if c.status == "running" and left > 0:
+    def release_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        """A release to start (``dispose`` set by ``SERVE``; the owner gone; the lifetime due, nothing in flight), or one
+        in ``wait`` past its due. Never while a command waits to start or to be written back, or a ``cancel`` or
+        ``suspend`` intent waits (Part I §7)."""
+        s, r, rel = ctx.state, ctx.state.runtime, ctx.state.release
+        if any(c.status in ("accepted", "started", "finished") or c.status == "running" and c.seen_ms == 0
+               for c in s.commands.values()) or self.intents(s, "cancel") or self.intents(s, "suspend"):
+            return False
+        if rel is not None:
+            return rel.phase == "start" or rel.phase == "wait" and rel.next_ms <= now
+        if r.status in ("unallocated", "disposed"):
+            return False
+        if self.owner_gone(ctx):
+            return True
+        life = self.lifetime_due(s)
+        return life is not None and life <= now and not self.kept(s)
+
+    @state(RELEASE)
+    def releasing(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Start a release and decide its next phase (C12; change 9): ``wait`` (the owner gone, a background run alive
+        within its time), ``sync`` (attached ``rw``: the copy written back first) or ``remove``. Reads only
+        (``alive``). Next: ``WAKE``, then rest."""
+        s, r, now = ctx.state, ctx.state.runtime, timing.clock()
+        if not self.release_wanted(ctx, now):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        if s.release is None:
+            s.release = Release("owner_gone" if self.owner_gone(ctx) else "lifetime")
+        rel = s.release
+        if rel.reason == "owner_gone" and r.backend_id is not None:
+            rt, latest, unseen = resolve(s.driver), 0, False
+            for run, c in s.commands.items():
+                end = c.started_ms + c.timeout_s * 1000 + GRACE_MS
+                if c.status != "running" or end <= now:
+                    continue
                 try:
                     alive = rt.alive(r.backend_id, run)
+                except runtime.NotHere:
+                    raise
                 except (Gone, UnknownRun):
                     alive = False
+                except Exception:  # noqa: BLE001 — cannot tell: waited for
+                    alive = True
                 if alive:
-                    wait = max(wait, min(left, 60_000))
-        return wait
+                    latest = max(latest, end)
+                elif rel.phase != "wait" or c.seen_ms < rel.next_ms:
+                    c.seen_ms, unseen = 0, True     # ended: ``OBSERVE`` notices it, then the release goes on
+                # else ``OBSERVE`` read it since, still running by its record: the removal ends it
+            if latest or unseen:
+                rel.phase, rel.next_ms = "wait", latest or now
+                return ctx.enter(self.after_phase(ctx))
+        attached_rw = s.mode == "rw" and s.connection == "copy" and r.backend_id is not None \
+            and r.status not in ("unallocated", "disposed")
+        rel.phase, rel.attempts, rel.next_ms = ("sync" if attached_rw else "remove"), 0, now
+        rel.attachment, rel.asked = None, None
+        ctx.enter(self.after_phase(ctx))            # C12
 
-    def attempt(self, ctx: TransitionContext[SandboxState], f: Any) -> Any:
-        """A backend operation of ``CANCEL`` or ``DISPOSE``, idempotent by its ID: one that fails is done again later."""
+    def release_wait(self, s: SandboxState, attempts: int) -> int:
+        retry = s.timed.release_retry_ms or 0
+        return retry * RELEASE_WAITS[min(attempts, len(RELEASE_WAITS)) - 1]
+
+    # ---- REMOVE ------------------------------------------------------------------------------------------------
+
+    def remove_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
+        rel = ctx.state.release
+        return rel is not None and rel.phase == "remove" and rel.next_ms <= now
+
+    def release_call(self, s: SandboxState) -> effects.Call:
+        """The Sandbox's own ledger call for this release (class idempotent; identity: this executor, ``op: release``,
+        the runtime's ID and generation): no caller can make it; reported to the operator like any other."""
+        r = s.runtime
+        req = {"op": "release", "runtime": r.id, "generation": r.generation}
+        with effects.reported():
+            return effects.Call.own(self, s, f"release:{r.id}:{r.generation}", req, "idempotent",
+                                    list(runtime.current_commit()))
+
+    def release_told(self, call: effects.Call, out: dict, what: str) -> None:
+        """The end of the release's attempt in the ledger: ``done`` once absence is proven; ``uncertain``, with both facts,
+        when it is handed over. A ledger that cannot take it now claims less (the row stays reserved)."""
         try:
-            return f()
+            call.ledger.finish(call.call_id, "finished", out, (what, list(runtime.current_commit())))
+        except effects.Unusable as e:
+            log.warning("sandbox: the end of release %s was not recorded: %s", call.call_id, e.why)
+
+    @state(REMOVE)
+    def removing(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Remove the runtime and record what is proven (C13; changes 9, 10): its own ``release`` call reserved once;
+        ``dispose(id, keep_data)``; ``home`` and ``processes`` apart. Proven: ``disposed`` (or ``unallocated`` after an
+        attached lifetime release), answered ``ok``; else tried again at ``next_ms``, the first failure answered
+        ``uncertain``; given up (attempts used up, or a backend that can never prove): handed over. Next: ``WAKE``."""
+        s, r = ctx.state, ctx.state.runtime
+        if not self.remove_wanted(ctx, timing.clock()):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        rel = s.release
+        assert rel is not None  # ``remove_wanted``
+        if r.status in ("unallocated", "disposed"):     # no runtime is there to remove
+            self.release_done(ctx, made=False)
+            return ctx.enter(self.after_phase(ctx))
+        rt, call = resolve(s.driver), self.release_call(s)
+        if rel.call_id is None:
+            self.reserve(s, call)
+            rel.call_id = call.call_id
+        for j in rel.jobs:                          # each ``dispose`` call's own row, reserved once
+            k = self.entry(s, j)
+            if k is not None and k.st is St.INTENT:
+                self.reserve(s, self.ledger_call(s, k))
+        keep = self.kept(s)
+        try:
+            facts = rt.dispose(r.id, keep, [c.call_id for c in s.commands.values() if c.call_id])
         except runtime.NotHere:
             raise
-        except Exception as e:  # noqa: BLE001 — done again from ``retry_at`` on, from the committed state
-            ctx.state.retry_at = now_ms() + RETRY_MS
-            ctx.commit()
-            raise RetryLater(min(RETRY_MS, TICK_MS), f"sandbox runtime: {type(e).__name__}: {e}"[:300]) from None  # TODO(sandbox.md change 11)
+        except Exception as e:  # noqa: BLE001 — absence not observed; the home untouched
+            log.warning("sandbox: dispose: %s: %s", type(e).__name__, str(e)[:300])
+            facts = {"processes": "unconfirmed", "home": None, "data": None}
+        rel.home, rel.processes = facts.get("home"), facts.get("processes")
+        r.data = facts.get("data") or r.data
+        if rel.processes == "ended":
+            self.release_told(call, P.ok(facts), "done")
+            self.release_done(ctx, made=True)
+            return ctx.enter(self.after_phase(ctx))
+        rel.attempts += 1
+        for j in rel.jobs:                          # the first failure answers ``uncertain``; the duty is kept
+            k = self.entry(s, j)
+            if k is not None and k.st is St.INTENT:
+                with effects.reported():
+                    self.ledger_call(s, k).told("uncertain", list(runtime.current_commit()))
+                self.settle(ctx, k, P.uncertain(k.call_id))
+        rel.jobs = []
+        never = s.capabilities.get("release") == "home"     # retrying could not change the answer
+        if never or rel.attempts >= RELEASE_TRIES or s.timed.release_retry_ms is None:
+            self.give_up(ctx, facts)
+        else:
+            rel.next_ms = timing.clock() + self.release_wait(s, rel.attempts)
+        ctx.enter(self.after_phase(ctx))
 
-    # ---- clean-up (§7) --------------------------------------------------------------------------------------------
+    def release_done(self, ctx: TransitionContext[SandboxState], made: bool) -> None:
+        """Absence confirmed (or nothing was there): the runtime ``disposed`` (``unallocated`` after an attached
+        lifetime release, made again at the next command), its running commands cancelled, the ``dispose`` calls
+        answered, the release cleared."""
+        s, r = ctx.state, ctx.state.runtime
+        rel = s.release
+        assert rel is not None
+        self.runtime_released(s, rel.reason)
+        out = {"disposed": made, "processes": rel.processes if made else None, "home": rel.home if made else None,
+               **({"discarded": rel.unsynced} if rel.discard and rel.unsynced else {})}
+        for j in rel.jobs:
+            k = self.entry(s, j)
+            if k is not None and k.st is St.INTENT:
+                call = self.ledger_call(s, k)
+                if not made:                # nothing to remove: reserved all the same, so its ``done`` has a row
+                    self.reserve(s, call)
+                with effects.reported():
+                    call.told("done", list(runtime.current_commit()))
+                self.settle(ctx, k, P.ok(out))
+        s.release = None
+
+    def runtime_released(self, s: SandboxState, reason: str) -> None:
+        r = s.runtime
+        for c in s.commands.values():
+            if c.status == "running":
+                c.status, c.end = "synced", "cancelled"
+                c.result = {"status": "cancelled", "exit": None, "timed_out": False, "stdout": empty(),
+                            "stderr": empty(), "changes": None}
+        if r.status == "disposed":
+            return
+        if reason == "lifetime" and s.mode != "standalone":
+            r.status, r.generation = "unallocated", r.generation + (1 if r.backend_id is not None else 0)
+            r.backend_id, r.ready_ms, r.active_ms = None, 0, 0
+        else:
+            r.status, r.cause = "disposed", "lifetime" if reason == "lifetime" else "disposed"
+
+    def give_up(self, ctx: TransitionContext[SandboxState], facts: dict) -> None:
+        """The duty handed over: an unsettled effect of the Sandbox in the ledger, with the runtime's identity, both
+        facts and where its data is, for the operator. Never success. A lifetime release then lets the next command
+        make the runtime again; any other ends here (``given_up``)."""
+        s = ctx.state
+        rel = s.release
+        assert rel is not None
+        call = self.release_call(s)
+        if rel.call_id is None:
+            self.reserve(s, call)
+            rel.call_id = call.call_id
+        r = s.runtime
+        self.release_told(call, {"uncertain": {"call_id": call.call_id, "runtime": r.id, "generation": r.generation,
+                                               "backend_id": r.backend_id, **facts}}, "uncertain")
+        for c in s.commands.values():
+            if c.status == "running":
+                c.status, c.end, c.result = "synced", "lost", {"status": "lost"}
+        if rel.reason == "lifetime":
+            if s.mode != "standalone" and rel.home is not None:
+                self.runtime_released(s, "lifetime")
+            s.release = None
+        else:
+            rel.phase = "given_up"
+
+    # ---- ENDING, ENDED -----------------------------------------------------------------------------------------
+
+    def unreachable(self, ctx: TransitionContext[SandboxState]) -> bool:
+        """Made by a provider that gave it its spawn end, with no end left but that one, its Workspace end and its
+        Waits, its runtime disposed or never made (or its release handed over), and nothing in flight: an effect
+        still unknown holds it."""
+        s, rel = ctx.state, ctx.state.release
+        gone = s.runtime.status in ("unallocated", "disposed") and rel is None or rel is not None and rel.phase == "given_up"
+        waits = {w.ep for w in s.waits}
+        return s.spawn is not None and gone and self.quiet(ctx) and not self.busy(s) \
+            and not s.attaching and not s.returns and s.binding is None and all(k.st is St.DONE for k in s.record) \
+            and all(e in (s.spawn, s.ws) or e in waits for e in ctx.view.endpoints)
+
+    @state(ENDING)
+    def ending(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Every end given back once nobody can reach the Sandbox (C14), each live Wait's too (that cancels it).
+        Next: ``ENDED``, or ``SERVE``."""
+        if not self.unreachable(ctx):
+            return ctx.enter(SERVE)
+        self.upkeep(ctx)
+        self.give_back(ctx)
+        ctx.state.waits = []
+        ctx.enter(ENDED_)
+
+    @state(ENDED_)
+    def ended(self, ctx: TransitionContext[SandboxState]) -> None:
+        """``terminate`` once no end is left, in the first commit of an activation; else rest."""
+        if not ctx.view.endpoints:
+            ctx.terminate()
+
+    # ---- bookkeeping -------------------------------------------------------------------------------------------
+
+    def upkeep(self, ctx: TransitionContext[SandboxState]) -> None:
+        """The shared K, with the Sandbox's own tidying: ``Attaching`` entries of calls refused after all, and ended
+        commands beyond the kept number. ``send_answers`` gives back ``returns``."""
+        s = ctx.state
+        s.attaching = [a for a in s.attaching if a.answer is None or a.job in s.work]
+        self.tidy_commands(s)
+        super().upkeep(ctx)
+
+    def send_answers(self, ctx: TransitionContext[SandboxState]) -> None:
+        """Each Workspace end of a refused ``bind`` goes back with its refusal (S5): to the requester over the end the
+        ``bind`` came through; over itself, to the Workspace, if that channel already came back; closed if its own
+        channel came back."""
+        s = ctx.state
+        for r in s.returns:
+            if ctx.owns(r.end.dual):
+                ctx.close(r.end)
+            elif self.there(ctx, r.via):
+                ctx.transfer(r.end, via=r.via)
+            else:
+                ctx.transfer(r.end, via=r.end)
+        s.returns = []
+        super().send_answers(ctx)
 
     def tidy_commands(self, s: SandboxState) -> None:
-        """An ended run goes once a poll told its end and that poll's key is released; beyond ``KEPT_ENDED`` ended runs,
-        the oldest. A running one is never dropped."""
-        def recorded(run: str, c: Command) -> bool:
-            return any(k.job.via == c.via and (k.job.key == c.key or k.job.req.get("run") == run) for k in s.record)
-        s.commands = {run: c for run, c in s.commands.items() if c.status == "running" or not c.told or recorded(run, c)}
-        ended = [run for run, c in s.commands.items() if c.status != "running"]
+        """Beyond ``KEPT_ENDED`` synced commands, the oldest go (an older one polls as ``unknown_run``). One in flight
+        is never dropped."""
+        ended = [run for run, c in s.commands.items() if c.status == "synced"]
         for run in ended[:-KEPT_ENDED] if len(ended) > KEPT_ENDED else []:
             del s.commands[run]
 
@@ -955,12 +1665,6 @@ class Sandbox(ToolService[SandboxState]):
         s.ends = {e: role for e, role in s.ends.items() if e not in ends}
         if s.handover in ends:
             s.handover = None
-        s.commands = {run: c for run, c in s.commands.items() if c.via not in ends or c.status == "running"}
-
-    def unreachable(self, ctx: TransitionContext[SandboxState]) -> bool:
-        """Made by a provider that gave it its spawn end, with no end left but that one and its Workspace end, its
-        runtime disposed or never made, and nothing in flight: an effect still unknown holds it."""
-        s = ctx.state
-        return s.spawn is not None and s.runtime.status in ("unallocated", "disposed") and self.quiet(ctx) \
-            and not s.attaching and not s.returns and s.binding is None and all(k.st is St.DONE for k in s.record) \
-            and all(e in (s.spawn, s.ws) for e in ctx.view.endpoints)
+        s.commands = {run: c for run, c in s.commands.items() if c.via not in ends or c.status != "synced"}
+        if s.release is not None:
+            s.release.jobs = [j for j in s.release.jobs if j.via not in ends]
