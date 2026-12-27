@@ -18,7 +18,7 @@ from entelia import packages
 ALICE = "tok-alice"
 REPO = Path(__file__).resolve().parents[1]
 EXPECTED = {
-    "entelia/core": {"std.registry", "std.provider", "std.admin", "std.configurator"},
+    "entelia/core": {"std.registry", "std.provider", "std.admin", "std.configurator", "std.wait"},
     "entelia/session": {"std.sessions", "std.session"},
     "entelia/agent": {"std.agent"},
     "entelia/model": {"std.model"},
@@ -57,7 +57,8 @@ def test_no_program_list_and_no_imports_between_packages():
     assert not hasattr(entelia_std, "PROGRAMS")
     modules = {f"entelia_{d.name}" for d in (REPO / "packages").iterdir() if d.is_dir()}
     for path in [*(REPO / "std" / "src").rglob("*.py"), *(REPO / "packages").rglob("*.py")]:
-        own = next((m for m in modules if m in path.parts), None)
+        rel = path.relative_to(REPO).parts           # a file of packages/<name>/ (its tests too) is entelia_<name>'s own
+        own = f"entelia_{rel[1]}" if rel[0] == "packages" else None
         for node in ast.walk(ast.parse(path.read_text())):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
                 [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else []
