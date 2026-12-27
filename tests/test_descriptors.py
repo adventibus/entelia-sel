@@ -53,7 +53,7 @@ def test_descriptors_build_the_states_the_programs_build():
                 samples += [{"env": {"pending": REF}}, {"env": {"self": True}}]
             initialization.verify(packages.program(sp.type), d, samples)
             seen.append(sp.type)
-    assert len(seen) == 12
+    assert len(seen) == 13
 
 
 def test_the_third_partys_descriptor_is_its_own():

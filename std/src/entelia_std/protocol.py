@@ -69,6 +69,15 @@ class Release(StdMessage, tag="release"):  # SEL3/SEL4 T0′: the caller will ne
     below: int
 
 
+class Woke(StdMessage, tag="woke"):  # timing.md Part I: a ``std.wait`` tells the executor that made it its time has come
+    id: Any = None
+
+
+def is_woke(m: Woke) -> bool:
+    """``id``: an integer or a text of at most 128 characters (timing.md Part I)."""
+    return type(m.id) is int or isinstance(m.id, str) and len(m.id) <= 128
+
+
 def is_release(m: Release) -> bool:
     return isinstance(m.below, int) and not isinstance(m.below, bool) and m.below >= 0
 

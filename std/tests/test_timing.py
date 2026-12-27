@@ -1,0 +1,133 @@
+"""The helpers of ``entelia_std.timing`` on their edges (timing.md §III.1, §II.4 change 2): pure functions and records;
+none spawns, sends, commits or changes a control state."""
+
+from __future__ import annotations
+
+import pytest
+from entelia.errors import ActivationOver
+from entelia.wire import Endpoint, Init
+from entelia_std import timing
+from entelia_std.timing import SLICE_MS, Deadline, WaitRec, expired, remaining, wait_plan
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The Worker's clock, moved by each nap instead of sleeping: what ``wait_until`` slept, nap by nap."""
+    at = {"now": 1_000_000, "naps": []}
+
+    def nap(seconds: float) -> None:
+        at["naps"].append(round(seconds * 1000))
+        at["now"] += round(seconds * 1000)
+    monkeypatch.setattr(timing, "clock", lambda: at["now"])
+    monkeypatch.setattr(timing, "nap", nap)
+    monkeypatch.setattr(timing, "current", lambda: None)
+    return at
+
+
+def rec(id_, until: int) -> WaitRec:
+    return WaitRec(id_, Endpoint(Init(id_ if isinstance(id_, int) else 0), "+"), until)
+
+
+def test_expired_at_the_due_and_not_before():
+    d = Deadline(100)
+    assert not expired(d, 99) and expired(d, 100) and expired(d, 101)
+
+
+def test_remaining_is_never_negative():
+    d = Deadline(100)
+    assert remaining(d, 40) == 60 and remaining(d, 100) == 0 and remaining(d, 500) == 0
+
+
+def test_clock_is_ms_since_the_epoch():
+    assert 1_700_000_000_000 < timing.clock() < 10_000_000_000_000
+
+
+def test_wait_until_is_false_at_a_slice_end_and_true_at_the_due(clock):
+    start = clock["now"]
+    assert timing.wait_until(Deadline(start + 2 * SLICE_MS + 500)) is False
+    assert clock["now"] == start + SLICE_MS and max(clock["naps"]) <= timing.STEP_MS     # one slice, in naps of 1 s at most
+    assert timing.wait_until(Deadline(start + 2 * SLICE_MS + 500)) is False
+    assert timing.wait_until(Deadline(start + 2 * SLICE_MS + 500)) is True
+    assert clock["now"] == start + 2 * SLICE_MS + 500                                      # never past the due
+
+
+def test_wait_until_a_due_already_past_is_true_at_once(clock):
+    assert timing.wait_until(Deadline(clock["now"])) is True and clock["naps"] == []
+
+
+def test_wait_until_takes_a_shorter_slice(clock):
+    start = clock["now"]
+    assert timing.wait_until(Deadline(start + 5_000), slice_ms=2_000) is False and clock["now"] == start + 2_000
+
+
+class Act:
+    """The activation as ``entelia.worker.current()`` gives it: what is left before it would be reclaimed, and whether it
+    still holds its right (lost after ``lives`` checks)."""
+
+    def __init__(self, left_ms: float | None, lives: int = 10**9) -> None:
+        self.deadline_left_ms, self.lives, self.checks = left_ms, lives, 0
+
+    def check_live(self) -> None:
+        self.checks += 1
+        if self.checks > self.lives:
+            raise ActivationOver("the right has ended")
+
+
+def test_wait_until_naps_no_closer_than_its_margin_to_being_reclaimed(clock, monkeypatch):
+    act = Act(left_ms=25_000)
+    monkeypatch.setattr(timing, "current", lambda: act)
+    start = clock["now"]
+    assert timing.wait_until(Deadline(start + SLICE_MS)) is False
+    assert clock["now"] == start + 25_000 - timing.MARGIN_MS and act.checks == len(clock["naps"])   # checked after each nap
+
+
+def test_wait_until_raises_once_the_right_is_lost(clock, monkeypatch):
+    monkeypatch.setattr(timing, "current", lambda: Act(left_ms=None, lives=2))
+    with pytest.raises(ActivationOver):
+        timing.wait_until(Deadline(clock["now"] + SLICE_MS))
+    assert len(clock["naps"]) == 3
+
+
+def test_wait_until_never_commits_nor_raises_retry_later():
+    import inspect
+    source = inspect.getsource(timing)
+    assert "raise RetryLater" not in source and ".commit(" not in source and ".spawn(" not in source and ".send(" not in source
+
+
+# ---- wait_plan: rules B3 and B5 --------------------------------------------------------------------------------------
+
+
+def test_wait_plan_with_no_due_and_no_wait_does_nothing():
+    assert wait_plan([], [], 2, 0, 10**9) == (None, []) and wait_plan([None], [], 2, 0, 10**9) == (None, [])
+
+
+def test_wait_plan_a_due_with_no_wait_tracked_always_gets_one_whatever_the_last_spawn():
+    now = 5_000_000
+    assert wait_plan([now + 30_000], [], 2, last_spawn_ms=now - 1, now=now) == (now + 30_000, [])
+    assert wait_plan([now + 90_000, now + 30_000, None], [], 2, now, now) == (now + 30_000, [])     # the earliest
+
+
+def test_wait_plan_a_due_already_covered_spawns_nothing():
+    now, w = 5_000_000, rec(1, 5_020_000)
+    assert wait_plan([5_030_000], [w], 2, 0, now) == (None, [])
+    assert wait_plan([5_020_000], [w], 2, 0, now) == (None, [])         # at the very time of the Wait
+
+
+def test_wait_plan_a_second_spawn_within_one_slice_is_refused():
+    now, w = 5_000_000, rec(1, 5_100_000)
+    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == (None, [])
+    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (5_050_000, [])
+
+
+def test_wait_plan_an_earlier_due_at_the_bound_gives_back_the_latest_first():
+    now = 5_000_000
+    early, late = rec(1, 5_200_000), rec(2, 5_300_000)
+    assert wait_plan([5_100_000], [late, early], 2, 0, now) == (5_100_000, [late])
+    assert wait_plan([5_100_000], [late, early], 1, 0, now) == (5_100_000, [late, early])
+    assert wait_plan([5_100_000], [early], 2, 0, now) == (5_100_000, [])           # below the bound: kept
+
+
+def test_wait_plan_no_due_left_gives_back_its_waits_only_once_the_slice_has_passed():
+    now, w = 5_000_000, rec("adopt:1", 5_200_000)
+    assert wait_plan([], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == (None, [])
+    assert wait_plan([None], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (None, [w])

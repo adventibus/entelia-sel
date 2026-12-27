@@ -1,0 +1,30 @@
+{
+ "params": {
+  "id": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "string"
+    }
+   ]
+  },
+  "slice_ms": {
+   "type": "integer"
+  },
+  "until_ms": {
+   "type": "integer"
+  }
+ },
+ "public": {},
+ "state": {
+  "format": 1,
+  "id": 0,
+  "slice_ms": 60000,
+  "step": "SLEEP",
+  "strays": 0,
+  "until_ms": 0
+ },
+ "type": "std.wait"
+}

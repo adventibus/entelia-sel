@@ -41,6 +41,9 @@
  "std.ui": {
   "4": "c2acd1a1023de9beb0ff8039c2791f624b457c1d4c104caf022ae062127ff3f5"
  },
+ "std.wait": {
+  "1": "19e3c30a51d0346f90679057a41bca9417cc57f653139a7218926521a3f44ecd"
+ },
  "std.workspace": {
   "6": "3eb7390929cefcb733fd09acdc9cf9ae18fe533cd58fe80c60caf3a7ca3fede9"
  }

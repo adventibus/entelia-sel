@@ -10,6 +10,7 @@ dependencies = ["entelia-std", "pyyaml>=6"]
 "std.provider" = "entelia_core.provider:ConfiguredProvider"
 "std.admin" = "entelia_core.admin:AdminUser"
 "std.configurator" = "entelia_core.configurator:Configurator"
+"std.wait" = "entelia_core.wait:Wait"
 
 [build-system]
 requires = ["hatchling"]
