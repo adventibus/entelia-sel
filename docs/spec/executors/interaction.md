@@ -1,72 +1,75 @@
-# Interaction (`std.ui`): the Human executor
+# Interaction (`std.ui`): the human resource
 
-**Status: first design, for review.** Builds on the shared contract in [`README.md`](README.md). **[now]** is the
-code at `entelia-sel` `2534320` (its file:line references are in Part II §9); **[new]** is proposed. Formal: SEL10
-(`lean/Entelia/SEL/UserInteraction.lean`) and SEL7.3, read-only. The lifecycle rules R1–R8 of
-[`../proposals/interaction-lifecycle.md`](../proposals/interaction-lifecycle.md) (approved 2026-12-16) stand;
-this file restates them as a contract and adds the [new] items. Nothing here changes Formal or the Engine. Revised
-with the owner's decisions of 26 and 27 December (`open-questions.md`, top).
+**Status: v0.1 design, 28 December (Phase 0).** Builds on [`README.md`](README.md) (§8a the standard, §8b timed
+duties, §8c late answers) and [`timing.md`](timing.md) (`std.wait`). Part I unmarked text is what
+the code at `d0172a4` does; **[v0.1]** marks a contract change of this round. Part II rows are marked **[now]** or
+**[change n]** (Part II §9). Formal: SEL10 (`lean/Entelia/SEL/UserInteraction.lean`) and SEL7.3, read-only. The
+lifecycle rules R1–R8 of [`../proposals/interaction-lifecycle.md`](../proposals/interaction-lifecycle.md) stand.
+Nothing here changes Formal, the Engine or the SDK.
 
-Paths in references (Part II): `ui/` is `packages/interaction/src/entelia_interaction/`, `std/` is `std/src/entelia_std/`.
+Paths in Part II: `ui/` is `packages/interaction/src/entelia_interaction/`, `std/` is `std/src/entelia_std/`.
 
 ---
 
 # Part I: public contract
 
-Part I is all a caller or a presenter needs.
+Part I is all an asker or a presenter needs.
 
 ## 1. Purpose
 
-Interaction puts **one question to a person** and gives the asker **one answer**, or tells it that no answer will
-come. Questions are plain questions, **approvals**, plan approvals, and consent requests. [new] It also shows one-way
-notices that need no answer (`notify`). Nobody holds a Worker while a person thinks, for a minute or a month.
+Interaction is **a general human resource**: any executor that holds an end can put a structured question to a person
+and get one answer, or learn that none will come; or show a person a one-way notice. Questions are free text, single
+or [v0.1] multiple choice, approvals of an exact call or plan, and consent requests. Nobody holds a Worker while a
+person thinks; a question nobody answers ends by [v0.1] **expiry** (`expired`, never a denial), by withdrawal, or when
+the service is stopped. No Agent is needed, and no user interface is assumed.
 
 It has two counterparts, each with its own contract:
 - the **asker**: any executor that holds an end to the service. It asks with a keyed call and may withdraw.
 - the **presenter**: the one executor given at creation (`parent`; today the session's User executor `U`). It shows
-  questions to people, authenticates them, applies its own policy, and sends their responses back (§4.6).
+  questions to people, by any interface (web, CLI, chat bridge, test driver), authenticates them, applies its own
+  policy, and sends their responses back (§4.6).
 
-**It does:** record each question with an **identity channel ι** made for it, and show it on ι; admit a response only
-through ι, naming ι, from a user the question admits, and resolve the call once; tell the asker the resolution, and
-tell the presenter the outcome of each response it sent (**notices**); withdraw a question when its asker stops
-waiting or the service is stopped.
+**Responsibilities**, each exact:
 
-**It does not:** authenticate people or decide by policy who may answer (the presenter's `allowed`); check an approval
-against the call it approves, or make that call (the asker's, §4.5); read free text as a decision ([new] approvals have
-typed choices); time a question out (there is no timer; an asker that stops waiting withdraws); choose a user
-interface (a different presenter, a chat bridge or a test driver, meets the same contract).
+| Responsibility | Operation | What it promises |
+|---|---|---|
+| **ask** | `ask` | the question is recorded and shown once, on an identity channel ι made for it |
+| **notify** | `notify` | a one-way notice (progress, information) is shown once; no answer |
+| **resolve** | a presenter's `respond` on ι | the first admitted response resolves the question once; the asker gets the answer, the presenter a notice |
+| **withdraw** | `withdraw`; the asker's end given back; `Stop`; [v0.1] expiry | a question nobody waits for any more is taken back from the presenter, and the asker told how it ended |
+
+**It does not:** authenticate people or decide by policy who may answer (the presenter's); check an approval against
+the call it approves, or make that call (the asker's, §4.5); read free text as a decision (decisions are `choices`);
+choose a user interface.
 
 ## 2. Endpoint
 
 - **How an asker gets an end:** from its environment Registry (`ui`, description `kind: interaction`), or passed by a
-  holder. A session's Interaction is made by the Session Provider with `parent = U` [now:
-  one for the whole session]. [new] **By default an
-  Interaction serves one conversation** (decision E2 of 27 December; §8); a session's `U` makes one per conversation
+  holder. By default an Interaction serves one conversation; a session's `U` makes one per conversation
   (`session.md` §4.4).
 - **Lending ι:** for each shown question the service duplicates its parent channel; the presenter receives ι's far end
-  together with the prompt.
-- **Giving back:** on withdrawal the service transfers its end of ι back through ι. When the presenter gives its end
-  back, the service closes ι. The asker gives its end back by transferring it over itself; its pending questions are
-  then withdrawn, and the service closes the channel once nothing on it is needed.
+  with the prompt.
+- **Giving back:** on withdrawal or expiry the service transfers its end of ι back through ι. When the presenter gives
+  its end back, the service closes ι. The asker gives its end back by transferring it over itself; its pending
+  questions are then withdrawn, and the service closes the channel once nothing on it is needed.
+- [v0.1] The service may hold the parent end of a `std.wait` it spawned for an expiry ([`timing.md`](timing.md)); it
+  is never passed.
 - **No endpoint in any answer.**
 
 ## 3. Authority
 
 | End | Who holds the far end | What it carries | A duplicate carries |
 |---|---|---|---|
-| **ask end** | an asker | `ask`, `notify` [new], `describe` [new]; `withdraw` of calls made **through this end** | the same right to ask; nothing over calls made through other ends |
-| **parent end** | the presenter, fixed at creation | the service makes ι across it; `stop` is accepted only from it | — (the presenter does not duplicate it) |
+| **ask end** | an asker | `ask`, `notify`, `describe`; `withdraw` of calls made **through this end** | the same right to ask; nothing over calls made through other ends |
+| **parent end** | the presenter, fixed at creation | the service makes ι across it and writes `show` on it; `Stop` is accepted only from it | — |
 | **ι** (one per shown question) | the presenter | exactly one question: the prompt, the responses to it and their notices | — (made only by the service) |
 
 - **A call is named by its end and key.** One asker cannot see, withdraw or answer another's question.
-- **A response grants itself nothing.** Only a response read on ι, naming ι, from a user the recorded question
-  admits, resolves it.
+- **A response grants itself nothing.** Only a response read on ι, naming ι, from a user the question admits, resolves.
 
 ## 4. Operations
 
 ### 4.1 `ask`
-
-**Request** [now]:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -74,42 +77,43 @@ interface (a different presenter, a chat bridge or a test driver, meets the same
 | `question` | `str` | the question in words, for a presenter that shows only text |
 | `kind` | `"question" \| "approve" \| "plan" \| "authorize"`, default `"question"` | what is asked; set by the asking **code**, never by a model's words |
 | `about` | per kind (below); absent for `question` | the fields of the kind, shown as they are |
+| `choices` | `[str]`, 1–8 distinct, each 1–64 bytes | the answers allowed; default per kind; absent for `question`: a free answer |
+| `select` [v0.1] | `"one" \| "many"`, default `"one"` | with `"many"`, the person may pick several of `choices`; only for `kind: question` with `choices` |
+| `expiry_ms` [v0.1] | `int` 1 000 … `describe.expiry.max_ms`, or `null` | how long the question may stay unanswered once shown; absent: the service's `expiry_ms` setting (§8); `null`: it never expires |
 | `responders` | `[str] \| null` | the users the asker accepts an answer from; `null`: anybody the presenter admits |
 | `observers` | `[str] \| null` | who may see the question and its resolution; `null`: as `responders` |
 | `conversation` | `str \| null` | the conversation the asker works for, shown to the user |
-| `choices` [new] | `[str]`, 1–8 distinct, each ≤ 64 bytes | the answers allowed; default per kind. Absent for `question`: any answer |
 
-`about` by kind [now; approve extended [new], §4.5]:
-
-| `kind` | `about` | Default `choices` [new] |
+| `kind` | `about` | Default `choices` |
 |---|---|---|
 | `question` | absent | none (free answer) |
-| `approve` | [now] `{tool, input, cut?}`; [new] §4.5, without `cut` | `["approve", "deny"]` |
-| `plan` | `{plan: [{tool, reason}]}`, 1–20 steps; [new] each step also `{binding, operation, revision, range, scope}` | `["approve", "deny"]` |
+| `approve` | §4.5 | `["approve", "deny"]` |
+| `plan` | `{plan: [step], expires?}`, 1–20 steps, §4.5 | `["approve", "deny"]` |
 | `authorize` | `{service, url}`, `url` `http(s)://` | `["done", "deny"]` |
 
-**Answer:** `ok {answer, by}`. `by` is the user who answered (a delegate is recorded as the delegate). `answer` is any
-value for a free question; [new] `{choice: str, note?: str ≤ 1024 bytes}` for a question with `choices`.
+**Answer:** `ok {answer, by}`. `by` is the user who answered (a delegate is recorded as the delegate). `answer` is:
+a free question: any JSON value the presenter sends (text, for a person typing); a question with `choices`:
+`{choice: str, note?: str ≤ 1024 bytes}`; [v0.1] with `select: "many"`: `{choices: [str], note?}`, one or more distinct
+entries of `choices`.
 
 ### 4.2 `withdraw` (a message, not a call)
 
 `{p: "withdraw", key}` on the same end as the `ask`. It has no reply of its own; the `ask`'s reply is its outcome (§5).
 It is a message and not a keyed call, because a keyed call would get a `done` result that resolves no question (SEL10
-`ResultFromIdentity`). Giving the ask end back withdraws every pending question asked through it, with no reply
-(nobody could read one).
+`ResultFromIdentity`). Giving the ask end back withdraws every pending question asked through it, with no reply.
 
-### 4.3 `notify` [new]
+### 4.3 `notify`
 
-`{op: "notify", text: str, observers?: [str] | null, conversation?: str | null}` → `ok {}`, together with
-`show {text, observers, conversation}` written to the presenter on the parent end. No ι is made; the presenter shows
-it to whom `observers` and its policy allow, and keeps it as long as it likes.
+`{op: "notify", text: str, observers?: [str] | null, conversation?: str | null}` → `ok {}`, with
+`show {text, observers, conversation}` written to the presenter on the parent end. No ι is made; the presenter shows it
+to whom `observers` and its policy allow. It is how an executor reports progress to a person.
 
-### 4.4 `describe` [new]
+### 4.4 `describe`
 
-`{op: "describe"}` → `ok {kinds: [str], max_question_bytes: int, choices: true, notify: true, ops: {<op>: {revision:
-str}}}` (README §6): the service's own constants, for an asker that got its end without a Registry description.
+`{op: "describe"}` → `ok {kinds: [str], max_question_bytes: int, choices: true, notify: true, select: ["one",
+"many"] [v0.1], expiry: {default_ms: int | null, max_ms: int} [v0.1], ops: {<op>: {revision: str}}}` (README §6, §8b).
 
-### 4.5 Approvals [new]
+### 4.5 Approvals
 
 An approval is the person's decision **bound to exactly what it approves**, never to a tool name alone.
 
@@ -118,81 +122,75 @@ An approval is the person's decision **bound to exactly what it approves**, neve
 | Field | Type | Meaning |
 |---|---|---|
 | `tool` | `str` | the name shown to the person |
-| `binding` | `str` | the asker's own name for the endpoint the call will go to (for the Agent: service and binding number, e.g. `"mcp.github#3"`) |
+| `binding` | `str` | the asker's own name for the endpoint the call will go to (for the Agent: `"<role>#<id>"`) |
 | `operation` | `str` | the operation that will be called |
 | `revision` | `str` | the tool's revision when asked (README §6) |
-| `input` | any | the **whole** request that will be sent, without only its credential reference; never cut (B2 of 27 December). A request larger than one question cannot be approved by digest; the asker covers it by a plan step or does not send it |
-| `input_digest` | `"sha256:" + 64 hex` | README §6's digest of the **whole request actually sent** (JCS by `entelia_std.jcs`), the credential reference left out |
-| `scope` | `str \| object \| null` | README §6's `scope` (the end's authority, including its principal), as its service states it, or `null` if it states none. Never a lifetime |
-| `expires` | `{uses: int ≥ 1, until?: str}` | how many calls it allows (default 1), and the asker's turn it lasts until (B2). No time expiry: transitions read no clock |
+| `input` | any | the **whole** request that will be sent, without only its credential reference; never cut. A request larger than one question cannot be approved by digest; the asker covers it by a plan step or does not send it |
+| `input_digest` | `"sha256:" + 64 hex` | README §6's digest of the whole request actually sent (JCS), the credential reference left out |
+| `scope` | `str \| object \| null` | README §6's `scope` (the end's authority, including its principal), as its service states it, or `null`. Never a lifetime |
+| `expires` | `{uses: int ≥ 1, until?: str}` | how many calls it allows (default 1), and the asker's turn it lasts until. This is the approval's validity, not the question's expiry |
 
-**What Interaction checks:** the shapes above; that `cut` is absent; that `input_digest` is the digest of `input`.
+**What Interaction checks:** the shapes above; that `input_digest` is the digest of `input`.
 
-**Seen whole before approved** (B2): the prompt carries the whole `input`. A presenter may fold a long input for
-display, but it admits `approve` only from a person to whom it has shown all of it; otherwise the only choice it may
-send for that person is `deny`. This is the presenter's promise, a trust boundary (§9).
+**Seen whole before approved:** the prompt carries the whole `input`. A presenter may fold a long input for display, but
+admits `approve` only from a person to whom it has shown all of it; otherwise the only choice it may send for that
+person is `deny` (a trust boundary, §9).
 
-**What the asker must check, before it sends the approved call** (in its own state and transitions):
-0. the answer is `ok` and `answer.choice == "approve"`;
-1. the call goes to the same `binding`, `operation` and `revision`;
-2. the digest of the canonical input to be sent equals `input_digest`;
-3. the endpoint's scope is still `scope` (not swapped or widened);
-4. a use is left, and the turn named by `until` is still current.
+**What the asker must check, before it sends the approved call:** 0. the answer is `ok` and `answer.choice ==
+"approve"`; 1. the call goes to the same `binding`, `operation` and `revision`; 2. the digest of the canonical input to
+be sent equals `input_digest`; 3. the endpoint's scope is still `scope`; 4. a use is left, and the turn named by `until`
+is still current. If any differs, the approval does not cover the call: the asker asks again. `deny`, `refused` (an expiry included)
+and `uncertain` mean **not approved**. An approval is never moved to another tool, binding, revision
+or input. The decision is read from `answer.choice` only, never from words.
 
-If any differs, the approval does not cover the call: the asker asks again. `deny`, `refused` and `uncertain` mean
-**not approved**. An approval is never moved to another tool, binding, revision or input.
-
-**Plan approvals** (`kind: plan`, B1): each step names `{tool, reason, binding, operation, revision, scope, range}`,
-and the plan has one `expires`. `range` names every field of the request that will be sent (except `op`, the
-credential reference and a revision-check field such as MCP's `expect`), each `{is: v}`, `{one_of: [v, …]}` (≤ 16) or
-`{under: path}` (`agent.md` I.6.2); a field it does not name must be absent. **No open field by default** (B1 of 27
-December): a bare `"any"` is `bad_request`; a field may be left open only as `{any: <reason>}`, where the operation's
-specification allows it for that named field; the reason is shown with the field. Interaction checks only that a
-reason is there; that the specification allows it is the asker's check, and repeat safety is never such a reason. The
-asker checks steps 0, 1, 3 and 4, and instead of step 2 that the request to be sent lies in the step's `range`.
+**Plan approvals** (`kind: plan`): each step names `{tool, reason, binding, operation, revision, scope, range}`, and the
+plan has one `expires`. `range` names every field of the request that will be sent (except `op`, the credential
+reference and a revision-check field such as MCP's `expect`), each `{is: v}`, `{one_of: [v, …]}` (≤ 16) or
+`{under: path}`; a field it does not name must be absent. No open field by default: a field may be left open only as
+`{any: <reason>}`, where the operation's specification allows it; the reason is shown with the field. Interaction
+checks only that a reason is there. The asker checks steps 0, 1, 3 and 4, and instead of step 2 that the request lies
+in the step's `range`.
 
 ### 4.6 The presenter's protocol (ι)
 
 A presenter is any executor that holds the parent end. It must:
-- read `prompt {question, kind, about?, responders, observers, conversation, choices?}` on each new ι and keep ι
-  while the prompt is pending; [new] read `show {text, observers, conversation}` on the parent end and show it;
-- authenticate each person, apply its own policy (`allowed`), and show a prompt and its resolution only to people both
-  its policy and the question's `observers` allow;
-- [new] for `kind: approve`, show the person the whole `input` and write `approve` only after it was shown whole; for
-  `kind: plan`, show every step's `range`, each `{any: reason}` with its reason;
-- [new] make one Interaction per conversation by default and stop it once the conversation has ended (§8);
+- read `prompt {question, kind, about?, responders, observers, conversation, choices?, select?, expires_at?}` on each new
+  ι and keep ι while the prompt is pending ([v0.1] `select` and `expires_at`, milliseconds since the epoch, written only
+  when set); read `show {text, observers, conversation}` on the parent end and show it;
+- authenticate each person, apply its own policy, and show a prompt and its resolution only to people both its policy
+  and the question's `observers` allow;
+- for `kind: approve`, show the person the whole `input` and write `approve` only after it was shown whole; for `kind:
+  plan`, show every step's `range`, each `{any: reason}` with its reason;
 - write **one `respond {iota, request, answer, principal}` at a time per prompt**, naming ι and a `request` of its own;
-  write the next only after a `not_admitted` for the previous one (one written earlier is read only after the notice
-  for the previous one has been written);
+  write the next only after the notice for the previous one;
 - treat `resolved` as the only resolution; never resolve a prompt itself;
-- take a prompt as withdrawn only when it holds **both** ends of ι with nothing unread on either;
+- take a prompt as withdrawn only when it holds **both** ends of ι with nothing unread on either; [v0.1] if it read
+  `expired {iota}` on ι first, the prompt expired (show it so, not as withdrawn);
 - drop a settled prompt by closing ι (if it holds both ends) or giving its end back through ι;
-- send `stop` on the parent end to end the service.
-
-Today `U` does all of this [now].
+- make one Interaction per conversation by default and send `Stop` on the parent end once the conversation has ended.
 
 ## 5. Results
 
-**`ask` refusals** (nothing shown):
+**`ask` refusals** (nothing shown, except for `expired`):
 
 | Reason | When |
 |---|---|
-| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, [new] bad `choices`, an approval whose `input_digest` does not match `input`, an approval with `cut`, a plan `range` with a bare `"any"` or an `{any}` without a reason; or the service has no presenter |
+| `bad_request` | a field of the wrong type, an unknown `kind`, `about` not the kind's fields, a bad `url`, bad `choices`, [v0.1] `select: "many"` without `choices` or with a kind other than `question`, an `expiry_ms` out of range; an approval whose `input_digest` does not match `input`; a plan `range` with an open field and no reason; or the service has no presenter |
 | `too_long` | the request is larger than `prompt()` bytes (34 815 at the default commit size) |
-| `withdrawn` | the asker withdrew it before it was shown |
-| `ending` [new] | the service was stopped (§8) before it was shown; it never will be (decision A3 of 28 December) |
+| `withdrawn` | the asker withdrew it before it was shown (§7: an `ask` and its `withdraw` read in one activation count as before) |
+| `ending` | the service was stopped before it was shown; it never will be |
+| `expired` [v0.1] | it **was shown** and nobody answered within its `expiry_ms`; no decision was recorded and none will be (below) |
 | shared | `unknown_op`, `too_large`, `conflict`, `released` |
 
-`notify` refusals: `bad_request` (also with no presenter), `too_long`, [new] `ending`. `describe`: shared only, [new]
-`ending`.
+`notify` refusals: `bad_request` (also with no presenter), `too_long`, `ending`. `describe`: shared only, `ending`.
 
 **`uncertain`** (no `call_id`): the question **was shown** and will never be answered here: the asker withdrew it, the
-asker's end came back, or the service was stopped while it was shown (§8). The person may have read it and acted (for example consented at a
-URL). There is nothing to settle: no `check_effect`, no resolver; README §5 does not apply.
+asker's end came back, or the service was stopped while it was shown. The person may have read it and acted (for
+example consented at a URL); there is nothing to settle (no `check_effect`, no resolver; README §5 does not apply).
 
-**What a `withdraw` leads to:** `refused(withdrawn)` if the question was not shown yet; `uncertain` if it was shown and
-unanswered; the answer if the answer came first. A `withdraw` for a key the service does not know changes nothing; one
-read before its `ask` waits for it.
+[v0.1] **`refused(expired)`**: the question was shown and its own expiry ended it. The outcome is known: no decision
+was taken here, and none will be. It promises nothing about what the person did outside after reading it (for
+`authorize`, Auth is asked again). **An expiry is not a denial** (a person's `deny` is an `ok` with that choice).
 
 **Asker:**
 
@@ -201,100 +199,118 @@ read before its `ask` waits for it.
 | `ok {answer, by}` | use it. For an approval: check §4.5 before sending, every time |
 | `refused(bad_request \| too_long)` | the request is wrong; nothing was shown |
 | `refused(withdrawn)` | nothing was shown; ask again under a new key if still wanted |
-| `refused(ending)` [new] | nothing was shown; this Interaction will show nothing more. Ask through another one if still wanted |
-| `uncertain` | shown, never answered. Treat an approval as **not approved**. For `authorize`, ask Auth again (harmless). For a question, ask again under a new key if still needed |
+| `refused(ending)` | nothing was shown; this Interaction will show nothing more |
+| `refused(expired)` [v0.1] | shown, nobody answered in time; **not approved**, never a denial. Ask again under a new key if still needed |
+| `uncertain` | shown, never answered. An approval is **not approved**. For `authorize`, ask Auth again (harmless). For a question, ask again under a new key if still needed |
 | no answer, the service gone | the same as `uncertain` for anything shown |
+| an answer after the asker stopped waiting | still a real outcome (§8.1) |
 
 **Presenter** (notices on ι):
 
 | Notice | Meaning |
 |---|---|
-| `resolved {iota, request, answer, by}` | the question is resolved so; it is the result of response `request` |
-| `not_admitted {why: "not_responder"}` | this user is outside the question's `responders`; nothing changed, another may answer |
+| `resolved {iota, request, answer, by}` | the question is resolved so; it is the result of response `request` (also for a response read after the resolution: the same answer) |
+| `not_admitted {why: "not_responder"}` | this user is outside the question's `responders`; nothing changed |
 | `not_admitted {why: "unknown_prompt"}` | the call is no longer recorded (its asker released it) |
-| `not_admitted {why: "bad_answer"}` [new] | not one of `choices`, or not `{choice, note?}`; the question stays pending |
-| `not_admitted {why: "too_long"}` [new] | the answer is larger than `prompt()` bytes; the question stays pending |
-| ι given back to you | withdrawn: no response gets a result |
+| `not_admitted {why: "bad_answer"}` | not an answer the question allows (§4.1); the question stays pending |
+| `not_admitted {why: "too_long"}` | the answer is larger than `prompt()` bytes; the question stays pending |
+| `expired {iota}` [v0.1] | nobody answered in time; ι comes back next |
+| ι given back | withdrawn (or, after `expired`, expired): no response gets a result |
 
 ## 6. Effects
 
 - **Effect class:** Formal's non-repeatable class, with nothing invoked outside: a shown question is never shown twice,
-  and nothing outside needs settling (SEL10). [`tool.md`](tool.md) §1 requires no shared Tool class or ledger.
+  and nothing needs settling (SEL10). [`tool.md`](tool.md) requires no shared Tool class or ledger here.
 - `notify` is shown once; a repeat gets the recorded `ok`.
-- **Interaction makes no outside call.** What a person does after reading a question (consenting at a URL) is outside
-  its knowledge; `uncertain` says so.
+- **Interaction makes no outside call.** What a person does after reading a question is outside its knowledge;
+  `uncertain` says so. It makes no calls; [v0.1] it spawns `std.wait` for its expiries.
 
 ## 7. Concurrency
 
 - **At most one resolution per question, and it never changes.** The first admitted response the service takes
-  resolves it.
-- **Answer against withdrawal: whichever the service takes first wins.** The service never gives ι back while
-  anything is unread on it, so a response already written is read first and resolves the question. The loser of an
-  answered question is told the answer.
-- **Repeat:** the same key and request after the resolution gets the same answer. [new] While the question is still
-  pending, a repeat gets no reply of its own: the one reply comes with the resolution or the withdrawal
-  ([`tool.md`](tool.md) §7, "a repeat waits for the outcome"). [now] it is answered `uncertain` at once
-  and the real answer follows later under the same key.
+  resolves it. A later response, by the same or another person, is told the same resolution.
+- **Answer against withdrawal or expiry: whichever the service takes first wins.** The service never gives ι back while
+  anything is unread on it, so a response already written is read first and resolves the question, even after its
+  `expires_at`. A Wait's `woke` is a wake, never proof that nobody answered.
+- [v0.1] **`ask` against `withdraw` before showing.** A question is shown only by a state function, after every handler
+  of its activation has run. So an `ask` and its `withdraw` read in **the same activation**, in either order, are
+  answered `refused(withdrawn)` and nothing is shown. A `withdraw` read in a later activation than the one that showed
+  the question gets `uncertain`. No outcome depends on the order in which one activation reads its messages.
+- [v0.1] **`withdraw` against `Stop` before showing:** a question both withdrawn and caught by `Stop` before it was shown
+  is `refused(withdrawn)`. **After showing:** an asker's withdrawal, its end coming back and `Stop` give `uncertain`;
+  `refused(expired)` only when the question's own expiry is the only reason it ended.
+- **Repeat:** the same key and request after the resolution gets the same answer. While the question is pending, a
+  repeat gets no reply of its own: the one reply comes with the resolution, withdrawal or expiry.
 - **No order between questions.** Answers come in any order, matched by end and key.
 
 ## 8. Lifecycle
 
-**One call:**
-
 ```
-asked ──shown (recorded, prompt on ι)────────▶ shown ──first admitted response──▶ answered   → ok {answer, by}
-  │                                                │
-  ├──withdraw before shown──▶ refused(withdrawn)   └──withdraw / asker gone / stop──▶ withdrawn → uncertain
-  └──stop before shown──▶ refused(ending) [new]
+asked ──shown (recorded, prompt on ι)──▶ shown ──first admitted response──▶ answered      → ok {answer, by}
+  │                                        │
+  ├──withdraw before shown──▶ refused(withdrawn)   ├──withdraw / asker gone / Stop──▶ withdrawn → uncertain
+  └──Stop before shown──▶ refused(ending)          └──expiry_ms passed, unanswered──▶ expired   → refused(expired) [v0.1]
 ```
-
-"Asked" is read and not yet shown; "shown" is recorded and written on ι.
 
 - **A resolution is always delivered**, to the asker and on ι, even when the service is stopped, its Worker is lost,
   the asker releases the key, or the asker's end comes back.
 - **No Worker is held while waiting.**
-- **Ending:** on `stop` from the parent end, every pending question is withdrawn, every notice written, every end
-  given back, and the service ends. Until then calls are still read, so none is left unread [new] (decision A3 of 28
-  December): a call not yet shown when `stop` is read, and every new call read after it (`ask`, `notify`,
-  `describe`), is answered `refused(ending)` and nothing is shown; a repeat of a recorded key still gets its recorded
-  answer, and a pending question's resolution is still delivered if its response is read before the withdrawal.
-  Ending words (README §6): only the ending of the executor, from the parent end
-  (README's `Stop`, named `stop` [now]); no `stop` of current work, no `close`, no
-  `dispose`. A `stop` from any other end is ignored [new].
-- **One Interaction per conversation by default** (E2 of 27 December): the presenter's side makes one per
-  conversation and stops it when that conversation has ended, so its withdrawn questions end with it. An Interaction
-  shared by several conversations or kept for a long life is a deliberate choice of whoever makes it.
+- **Creation:** with `parent` and [v0.1] the timed setting **`expiry_ms`** (README §8b: milliseconds or `null`;
+  default 600 000, 10 minutes; a question's own `expiry_ms` overrides it; `null`: questions never expire unless they
+  say so). An expiry is "not before `expires_at`; late by at most `timing.md` Part I §8".
+- **Ending:** on `Stop` from the parent end, every pending question is withdrawn, every notice written, every end given
+  back, and the service ends. Until then calls are still read: a call not yet shown when `Stop` is read, and every new
+  call read after it, is answered `refused(ending)` and nothing is shown; a repeat of a recorded key still gets its
+  recorded answer, and a pending question's resolution is still delivered if its response is read before the
+  withdrawal. Only the ending of the executor, from the parent end (README §6); no `close`, no `dispose`. A `Stop` from
+  any other end is read and has no effect.
+- **One Interaction per conversation by default:** the presenter's side makes one per conversation and stops it when
+  that conversation has ended. A shared or long-lived Interaction is a deliberate choice of whoever makes it.
+
+### 8.1 Repeated and late answers [v0.1]
+
+- **A person answers twice, or two people answer:** one at a time per ι; the first admitted resolves; every later one is
+  told `resolved` with that same answer.
+- **A person answers after the question was withdrawn or expired:** the presenter already holds ι back; its response
+  reaches nobody, and the presenter shows the prompt as withdrawn or expired (its own policy). An answer written before
+  the service gave ι back is read first and resolves the question.
+- **The asker stopped waiting** (its own deadline; README §8c): an answer that comes later is still the real outcome.
+  The asker digests it (records it, ends its call record) but does not use it as the result of work that has moved on;
+  an approval that arrives late approves nothing for a later turn (§4.5 check 4).
+- **A late `woke`** for a question already settled changes nothing.
 
 ## 9. Limits
 
-- **Sizes:** a question and its fields ≤ `prompt()` bytes; [new] an answer larger than `prompt()` bytes is not
-  admitted (`too_long`); at most 32 calls waiting; past that a request is left unread until there is room.
+- **Sizes:** a question and its fields ≤ `prompt()` bytes; an answer larger than `prompt()` bytes is not admitted; at
+  most 32 calls waiting; past that a request is left unread until there is room.
+- **Expiry:** `expiry_ms` up to `describe.expiry.max_ms` (default 30 days).
 - **No lists,** so nothing is cut.
 - **Lifetime and clean-up:** a resolved call leaves when its asker releases the key (or gives its end back) and its
-  notices are written; its ι when the presenter drops the settled prompt [now]; a `notify` leaves with its key; a
-  question **withdrawn after it was shown** stays recorded for the service's life (Formal's record retention never
-  removes a pending intent; SEL10, "A question nobody answers"), so a long-lived shared Interaction grows with them,
-  bounded only by its state bound, past which new questions are not taken; nothing pending or owed leaves by clean-up.
+  notices are written; its ι when the presenter drops the settled prompt; a `notify` leaves with its key; a question
+  withdrawn after it was shown stays recorded for the service's life (Formal's record retention; SEL10), so
+  a long-lived shared Interaction grows with them, bounded by its state bound; nothing pending or owed leaves by
+  clean-up.
 - **Trust boundary:** who a responder is, who may see a question, and whether a person was shown an approval's whole
-  input before approving, are the presenter's authentication, policy and display; Interaction checks only that the
-  principal the presenter names is admitted by the question.
+  input, are the presenter's authentication, policy and display; Interaction checks only that the principal the
+  presenter names is admitted by the question.
 
-## 10. Examples (no Agent)
+## 10. Example (no Agent)
 
-A deploy executor that asks a person before each deploy, through an Interaction end it was given:
+A deploy executor that asks a person before each deploy:
 
 ```python
 digest = "sha256:" + sha256(jcs(inp)).hexdigest()
 about = {"tool": "deploy", "binding": "deployer#1", "operation": "deploy", "revision": "7",
          "input": inp, "input_digest": digest, "scope": None, "expires": {"uses": 1}}
-self.call(ctx, s.ui, {"op": "ask", "kind": "approve", "question": f"Deploy {inp['app']}?", "about": about},
-          "approve", name)
+self.call(ctx, s.ui, {"op": "ask", "kind": "approve", "question": f"Deploy {inp['app']}?", "about": about,
+                      "expiry_ms": 3_600_000}, "approve", name)
 ...
 def answered(self, ctx, key, call, out):           # a handler: state only
     if call.purpose == "approve":
-        yes = "ok" in out and out["ok"]["answer"].get("choice") == "approve"
+        ans = out["ok"]["answer"] if "ok" in out else None   # refused(expired), uncertain: not approved
         job = s.waiting.pop(call.about)
-        if yes and digest_of(job.input) == call.req["about"]["input_digest"]:
+        if isinstance(ans, dict) and ans.get("choice") == "approve" \
+                and digest_of(job.input) == call.req["about"]["input_digest"]:
             s.ready.append(job)                      # sent by the next state function
         else:
             self.answer_later(ctx, job.caller, P.refused("not_approved"))
@@ -305,322 +321,193 @@ Provider or Agent is needed.
 
 ---
 
-# Part II: reference implementation
+# Part II: reference implementation (`ui/__init__.py`)
 
-SEL's Interaction is a `Recorded` service (`std/record.py`, `std/keyed.py`) with five control states (§5). The shared
-code gives keyed bookkeeping (accepting calls, `release`, sending owed answers, closing returned channels); every row
-and step below is nonetheless Interaction's own.
+`UserInteraction` is a `Recorded` service (`std/record.py`, `std/keyed.py`), not a `ToolService`: it has no ledger
+and no settlement. The shared code gives keyed bookkeeping (accepting calls, `release`, owed answers, closing returned
+channels, own calls and their replies); every row and state below is Interaction's own.
 
-## 1. Contracts
+## 1. What it provides
 
-**Provided:** Part I: the asker contract (§4.1–4.5) and the presenter protocol (§4.6).
-
-**Required:** none. Interaction calls no executor and no backend; the presenter is a counterpart executor following
+Part I: the asker contract (§4.1–4.5) and the presenter protocol (§4.6). **Required:** no backend, no executor; [change 3] it spawns
+`std.wait` (`timing.md` Part I) for expiries. The presenter is a counterpart executor following
 §4.6, not a service it calls.
 
 ## 2. Message inventory
 
-**Received:**
+| # | Message | Through | Keyed | Answer forms |
+|---|---|---|---|---|
+| R1 | `call ask`, `notify`, `describe` | ask end (any end not ι, not a Wait's) | yes | `ok`, `refused`, `uncertain` (shown questions) |
+| R2 | `call` malformed; unknown `op`; too large; released key | ask end | yes | `refused(unknown_op \| too_large \| released)`, or counted |
+| R3 | `call` repeating a key: after resolution, while pending, or with another request | ask end | yes | the recorded answer, none yet, or `refused(conflict)` |
+| R4 | `call` that cannot be taken now (full, the same call waiting, an earlier key unread) | ask end | yes | later |
+| R5 | `withdraw {key}` | ask end | no | none (the `ask`'s reply) |
+| R6 | `release {below}` | ask end | no | none |
+| R7 | `respond {iota, request, answer, principal}` | ι | no | a notice on ι (S3) |
+| R8 | `respond` naming another channel, with no key, or on no ι held | any | no | none (counted) |
+| R9 | `Stop` | parent end; any other end | no | none |
+| R10 | `woke {id}` [change 3] | the parent end of a Wait it spawned | no (notice) | none |
+| R11 | `reply` not to one of its calls; other protocol messages; bytes | any | no | none (counted) |
+| R12 | a returned end (view change): ι given back by the presenter; an ask end given back | ι, ask end | — | — |
+| S1 | `reply {key, req, out}` | the asker's end | — | — |
+| S2 | ι made by `duplicate(parent)`, and `prompt {…}` on it | ι | — | — |
+| S3 | `resolved`, `not_admitted`, [change 3] `expired {iota}` | ι | — | — |
+| S4 | `show {text, observers, conversation}` | parent end | — | — |
+| S5 | ι transferred back through itself | ι | — | — |
+| S6 | [change 3] spawn of a `std.wait {until_ms, id}`; its end given back to cancel it | — | — | R10 |
+| S7 | a returned channel closed; at the end, every end given back | — | — | — |
 
-| # | Message | End |
-|---|---|---|
-| R1 | `call {key, req}`: `ask`, `notify`, `describe` | ask (any end not ι) |
-| R2 | `call` malformed; unknown `op`; too large; released key | ask |
-| R3 | `call` repeating a key: after resolution, while pending (same request), or with another request | ask |
-| R4 | `call` that cannot be taken now (full, the same call waiting, an earlier key unread) | ask |
-| R5 | `withdraw {key}`: of a pending shown call, of a call not yet shown, of a resolved call, of an unknown key, before its `ask` is read | ask |
-| R6 | `release {below}`, well formed or not | ask |
-| R7 | `respond {iota, request, answer, principal}` on ι: admitted; `principal` outside `responders`; after the entry was released; `answer` not a choice [new]; `answer` too large [new]; on a resolved or withdrawn entry | ι |
-| R8 | `respond` naming another channel, with a `request` that is no key, or on no ι the service holds | any |
-| R9 | `stop` | parent; any other end |
-| R10 | `reply` (the service asks nothing: always uncorrelated) | any |
-| R11 | other protocol messages (`env`, `member`, `prompt`, `resolved`, `show`, …) | any |
-| R12 | bytes that are no protocol message | any |
-| R13 | a returned end (view change): ι given back by the presenter; an ask end given back by its asker | ι, ask |
+## 3. Handlers
 
-**Sent:**
+Every row changes state only; replies, prompts, notices, spawns, transfers and closes are done by a state function.
 
-| # | Message | Through |
-|---|---|---|
-| S1 | `reply {key, req, out}` | the asker's end |
-| S2 | ι made by `duplicate(parent)`, and `prompt {…}` on it | ι |
-| S3 | `resolved {iota, request, answer, by}`, `not_admitted {iota, request, why}` | ι |
-| S4 | `show {text, observers, conversation}` [new] | parent |
-| S5 | ι transferred back through itself (withdrawal) | ι |
-| S6 | a returned channel closed; at the end, every end given back | — |
+| # | Message | Checks | State change | Code function | Mark |
+|---|---|---|---|---|---|
+| H1 | R1, not a repeat, not `stopping` | call shape; `op` ∈ OPS; size; key ≥ `low`; [change 1] an unread `withdraw {key}` on the same end → H1w | `work += job` | `Service.on_call` → `asked` | [now] |
+| H1w | R1 with its `withdraw` unread on the same end (any control state) | as H1 | `answers += refused(withdrawn)`; nothing recorded; the `withdraw` is then consumed by H9 (at the latest in the next activation) | `asked` | [change 1] |
+| H1a | R1, not a repeat, `stopping`, no unread `withdraw` for it | as H1 | `answers += refused(ending)`; nothing recorded or shown | `asked` | [now] |
+| H2 | R2 | shared; released keys in `asked` | `strays += 1`, or `answers += refused(unknown_op \| too_large \| released)` | `Service.on_call`, `asked` | [now] |
+| H3 | R3 after resolution, or another request under the key | an entry for `(via, key)` | `work += job` (answered from the record, or `conflict`) | `asked` | [now] |
+| H4 | R3 while pending, same request | the entry is `INTENT` and its request equals | none: its one reply comes with the resolution, withdrawal or expiry | `asked` | [now] |
+| H5 | R4 | shared (`full`, `out_of_turn`) | none; **defer** until room is made, the waiting copy is shown, or the earlier key is read | `Service.on_call` | [now] |
+| H6 | R5 of a shown call | `(via, key)` names a `questions` entry | `withdrawn = true` (a resolved one is left) | `on_withdraw` | [now] |
+| H7 | R5 of a call in `work` | `(via, key)` in `work` | removed; `answers += refused(withdrawn)` | `on_withdraw` | [now] |
+| H8 | R5 before its `ask` is read | a `call` with that key unread on the same end | none; **defer** until that `ask` is read (H1w then answers it) | `on_withdraw` | [now] |
+| H9 | R5 of an unknown key | none of the above | none | `on_withdraw` | [now] |
+| H10 | R6 | shared | raise `low`; drop told `DONE` entries below it, except those with an unwritten notice; **defer** while a call below `below` waits | `Recorded.on_release` | [now] |
+| H11 | R7 admitted | ι in `questions`; names ι; `request` a key; principal admitted (`P.may_respond`); entry `INTENT`; `answer` ≤ `prompt()` bytes and allowed (`fits`; [change 2] `{choices: [...]}` under `select: "many"`) | entry `DONE`, `out = ok {answer, by}`, `answers += out`; `notices += {ι, request, out.ok}` | `on_respond` | [now]; `select` [change 2] |
+| H12 | R7 not admitted | entry gone; principal outside `responders`; bad answer; too large; or already resolved (told its answer) | `notices += {ι, request, why \| the resolution}`; the question stays as it was | `on_respond` | [now] |
+| H12a | R7 while a notice for ι is owed | a `notices` entry names ι | none; **defer** until that notice is written | `on_respond` | [now] |
+| H13 | R8 | — | `strays += 1` | `on_respond` | [now] |
+| H14 | R9 from `parent`, not `stopping` | — | `stopping = true`; each job in `work` that is not a repeat removed, with `answers += refused(withdrawn)` if its `withdraw` is unread on its end [change 1], else `refused(ending)` | `on_stop` | [now]; precedence [change 1] |
+| H15 | R9 from `parent`, `stopping` | — | none | `on_stop` | [now] |
+| H16 | R9 from another end | — | `strays += 1` | `on_stop` | [now] |
+| H17 | R10 | a `WaitRec` in `waits` with this end and `id` | that `WaitRec` removed; nothing marked expired (`WITHDRAW` compares `expires_at` with the clock, `timing.md` rule B4); no match (stale, or crossing a cancel): `strays += 1` | `on_woke` (new) | [change 3] |
+| H18 | R11 | — | `strays += 1` | `Service.on_reply`, `Service.on_other` | [now] |
 
-## 3. State schema
+R12 (a returned end) is a view change, seen by the upkeep and by `SERVE`'s guard (§5).
 
-`InteractionState` [now: `ui/__init__.py:35-41`] extends `RecordState` (`std/record.py:37-41`) and `ServiceState`
-(`std/keyed.py:53-60`).
+## 4. Private state
 
-| Field | Type, initial | Fact it represents | Changed by | Created / removed | Invariant | Max size |
-|---|---|---|---|---|---|---|
-| `format` | int, 3 | the encoding | — | creation | constant | — |
-| `parent` | Endpoint \| null, creator's | the end toward the presenter | — | creation | never changed; null ⇒ every `ask`/`notify` is `bad_request` [now, `:153`] | — |
-| `step` | `SERVE \| NOTIFY \| WITHDRAW \| ENDING \| ENDED`, `SERVE` | the control state (§5) | `ctx.enter` in SF | — | `ENDING`, `ENDED` only with `stopping`; `ENDED` never left | — |
-| `stopping` [new] | bool, false | `stop` was read from `parent` | H14 | — | only false → true | — |
-| `questions` | dict[Endpoint, `Question {via, key, withdrawn}`], {} | which call each ι stands for, and whether its asker withdrew it | SF `SERVE` (add at `ask`), K (prune), H `withdraw` (`withdrawn = true`) | `ask` shown / ι gone and its entry gone | every `INTENT` entry has exactly one ι here, added in the commit that recorded it; ι names one call over the whole history (a channel name is never reused) | one per recorded call |
-| `notices` | list[`Notice {iota, request, said}`], [] | notices owed on ι; `said` is `{answer, by}` or `{why}` | H11, H12 (append), SF (written, removed) | response read / written | each written once, in order, before its ι is given back; **at most one per ι** (H12a defers a further `respond` on that ι) | one per held ι, so bounded by the shown questions; each ≤ `prompt()` bytes |
-| `record` | list[`Kept {job, st, out}`], [] | each shown call: `INTENT` (pending), `DONE` (`ok {answer, by}`, or `ok {}` for `notify`/`describe`), `UNCERTAIN` (withdrawn after shown) | SF (append at `ask`; settle at withdrawal), H `respond` (`INTENT → DONE`), H `release` (drop) | shown / `DONE`, released and told | `call_id` always null; an `INTENT` or `UNCERTAIN` entry is never dropped; a refused `ask` is not recorded | state bound |
-| `work` | list[`Job`], [] | asked, not yet shown | H `call` (append), H `withdraw` (remove), SF (remove) | read / shown, refused or withdrawn | with `answers` ≤ 32 | 32 |
-| `answers` | list[`Answer`], [] | replies owed, decided in handlers (resolutions, `refused(withdrawn)`, shared refusals) | H (append), SF (send) | decided / sent | — | 32 |
-| `low` | dict[Endpoint, int], {} | released keys per asker | H `release` | first release / channel closed | only grows per end | — |
-| `calls`, `links`, `next_key` | {}, {}, 0 | the service's own calls | never | — | always empty | — |
-| `strays` | int, 0 | messages that name nothing it holds | H | — | only grows | — |
+`InteractionState` (`ui/__init__.py`) extends `RecordState` (`std/record.py`) and `ServiceState` (`std/keyed.py`).
+**Format 4 → 5** [change 6]: `expiry_ms`, `waits`, `wait_seq`, `max_waits`; `Question` gains `expires_at`; the control
+value `NOTIFY` becomes `RESOLVE` and `WAKE` is added.
 
-**Rest:** nothing in `work`, `answers` or `notices`, nothing to withdraw or close. **Termination:** `ENDED` with no end
-left.
+| Field | Type, initial | Fact | Changed by | Invariant | Mark |
+|---|---|---|---|---|---|
+| `parent` | `Endpoint \| null` | the end toward the presenter | creator | constant; null ⇒ every `ask`/`notify` is `bad_request` | [now] |
+| `expiry_ms` | `int \| null`, 600000 | the default expiry of a shown question | creator | constant; > 0 when set | [change 3] |
+| `step` | `SERVE \| RESOLVE \| WITHDRAW \| WAKE \| ENDING \| ENDED` | the control state | `ctx.enter` | `ENDING`, `ENDED` only with `stopping`; `ENDED` never left | [now]; values [change 4, 5] |
+| `stopping` | `bool`, false | `Stop` was read from `parent` | H14 | false → true only | [now] |
+| `questions` | `{ι: Question {via, key, withdrawn, expires_at}}` | which call each ι stands for; whether its asker withdrew it; [change 3] when it expires (`null`: never) | `SERVE` adds at `ask`; H6 marks; upkeep prunes | every `INTENT` entry has exactly one ι here, added in the commit that recorded it; ι names one call for ever; an entry stays while ι is held or its record entry exists | [now]; `expires_at` [change 3] |
+| `notices` | `[Notice {iota, request, said}]` | notices owed on ι | H11, H12 add; `RESOLVE`, `WITHDRAW` write | at most one per ι (H12a); each written before ι is given back | [now] |
+| `record` | `[Kept {job, st, out}]` | each shown call: `INTENT` (pending), `DONE`, `UNCERTAIN` (withdrawn after shown), or [change 3] `DONE` with `refused(expired)` | `SERVE` appends; H11 settles; `WITHDRAW` settles; H10 drops | `call_id` always null; `INTENT` and `UNCERTAIN` entries never dropped; a refused `ask` is not recorded | [now] |
+| `work`, `answers` | `[Job]`, `[Answer]` | asked and not shown; replies owed | handlers; `SERVE`, upkeep | together ≤ 32 | [now] |
+| `low`, `strays` | shared | released keys; counted strays | handlers | only grow | [now] |
+| `waits`, `wait_seq`, `max_waits` | `[WaitRec]`, `[]`; `int`, 0; `int`, 2 | the live Waits it spawned (`timing.md` §III.1); the last Wait `id`; their bound | `WAKE`, `ENDING`; H17 | `len(waits) ≤ max_waits` | [change 3] |
 
-## 4. Handlers
-
-Every row changes state only; replies, prompts, notices, transfers and closes are done by a state function.
-
-| # | Contract | Message type | Endpoint | Authority | Control state | Validation | State mutation | Disposition | Subsequent transition |
-|---|---|---|---|---|---|---|---|---|---|
-| H1 | §4.1, §4.3, §4.4 | `call ask \| notify \| describe` (R1) | ask | any holder of an end may ask | not `stopping` | call shape; `op` ∈ OPS; size; key ≥ `low` [now, `std/keyed.py:146-165`, `std/record.py:65-68`] | `work += job` | consume | `SERVE` |
-| H1a | §8 | `call ask \| notify \| describe` (R1), not a repeat (H3, H4 come first) [new] | ask | — | `stopping` (in `ENDED` every end is given back, so a call comes back to its sender unread) | as H1 | `answers += refused(ending)` (A3 of 28 December); nothing recorded, nothing shown | consume (or defer by H5 until `answers` has room) | K sends |
-| H2 | README §1, §7 | malformed, unknown op, too large, released (R2) | ask | — | any | — | `strays += 1`, or `answers += refused(unknown_op \| too_large \| released)` | consume | `SERVE` |
-| H3 | §7 | repeat after resolution, or with another request (R3) | ask | the same end | any | an entry for `(via, key)` | `work += job` (answered from the record, or `conflict`) | consume | `SERVE` |
-| H4 | §7 | repeat of a pending `ask`, same request (R3) [new] | ask | the same end | any | the entry is `INTENT` and its request equals | none: the one reply comes with the resolution or withdrawal | consume | none |
-| H5 | README §7 | `call` that cannot be taken now (R4) | ask | — | any | — | none | **defer**, until room is made (an answer sent, a question shown), the waiting copy is shown (then H4 takes it), or the earlier key is read | same |
-| H6 | §4.2 | `withdraw` of a shown call (R5) | ask | calls made through this end | any | `(via, key)` names a `questions` entry [now, `ui/__init__.py:96-108`] | `withdrawn = true` (a resolved one is left as it is) | consume | `WITHDRAW` (S5) |
-| H7 | §4.2 | `withdraw` of a call in `work` (R5) | ask | as H6 | any | `(via, key)` in `work` | remove it; `answers += refused(withdrawn)` | consume | `SERVE` |
-| H8 | §4.2 | `withdraw` before its `ask` is read (R5) | ask | as H6 | any | a `call` with that key unread on the same end | none | **defer**, until that `ask` is read | same |
-| H9 | §4.2 | `withdraw` of an unknown key (R5) | ask | — | any | none of the above | none | consume | none |
-| H10 | README §1 | `release` (R6) | ask | the end's own keys | any | shared [now, `std/record.py:70-81`] | raise `low`; drop told `DONE` entries below it, except those with an unwritten notice (`ui/__init__.py:68-69`); malformed: `strays += 1` | consume; **defer** while a call of that end below `below` waits, until it is answered | same |
-| H11 | §4.6, SEL10 | `respond` admitted (R7) | ι | the principal is admitted by `responders` (`P.may_respond`) | any | ι in `questions`; names ι; `request` a key [now, `:73-94`]; [new] `answer` meets `choices` and ≤ `prompt()` bytes | `INTENT`: `DONE`, `out = ok {answer, by}`, `answers += out`; then `notices += {ι, request, out.ok}` (or `{why: withdrawn}` for an `UNCERTAIN` entry, unreachable: ι is given back only with nothing unread) | consume | K (S1), `NOTIFY` (S3) |
-| H12 | §5 | `respond` not admitted (R7) | ι | — | any | entry gone; principal outside `responders`; [new] bad answer; [new] too large | `notices += {ι, request, why: unknown_prompt \| not_responder \| bad_answer \| too_long}`; the question stays pending | consume | `NOTIFY` (S3) |
-| H12a | §4.6 | `respond` on ι while a notice for ι is still in `notices` (R7, a presenter that did not wait) | ι | — | any | a `notices` entry names ι (checked before H11, H12) | none | **defer**, until that notice is written (by `NOTIFY`); then H11 or H12 takes it | same |
-| H13 | SEL10 | `respond` not for us (R8) | any | — | any | — | `strays += 1` | consume; never answered | none |
-| H14 | §8 | `stop` from `parent` (R9) | parent | the presenter | not `stopping` | — | `stopping = true`; [new] each job in `work` that is not a repeat is removed and `answers += refused(ending)` for it (asked, not shown: nothing is shown after `stop`) | consume | `SERVE` → `WITHDRAW` → `ENDING` |
-| H15 | §8 | `stop` from `parent` (R9) | parent | — | `stopping` | — | none | consume | none |
-| H16 | §8 | `stop` from another end (R9) | other | none | any | — | `strays += 1` [new; now deferred for ever, `:112-113`] | consume | none |
-| H17 | README §8a | `reply` (R10) | any | — | any | — | `strays += 1` | consume; never answered | none |
-| H18 | README §8a | other protocol messages (R11) | any | — | any | — | `strays += 1` [new; now deferred for ever, `std/keyed.py:187-191`] | consume; never answered | none |
-| H19 | README §8a | bytes (R12) | any | — | any | — | `strays += 1` | consume | none |
-
-R13 (a returned end) is a view change, seen by K and by `SERVE` (d) (§5).
+**Rest:** nothing in `work`, `answers` or `notices`; nothing to withdraw or close; `waits` as `wait_plan` wants them. **Termination:** `ENDED`
+with no end left.
 
 ## 5. State functions
 
-[now] `serve` does five things in one activation (answers, showing questions, writing notices, withdrawing, tidying),
-and `stopping` calls the `@state` function `serve` (`ui/__init__.py:119-146`). [new, README §8a] Control field `step`,
-one responsibility per state; a committed `stopping` (set by H14) says that `stop` was read.
+The upkeep (`upkeep`, every state; README §8a): send owed replies (`send_answers`), commit what was read if large
+(`keep_what_came`), drop released entries (`drop_released`), close returned channels (`close_returned`), prune
+`questions` entries no longer needed. It starts nothing.
 
-| State | Responsibility | Waits for | Sends | Next |
-|---|---|---|---|---|
-| `SERVE` | serve each call in `work` once: show an `ask`, `notify`, `describe`, answer a repeat | calls (H1, H3) | `prompt` on a new ι (S2), `show` (S4), replies (S1) | `NOTIFY`, `WITHDRAW`, `ENDING` by its guard (d); else stays |
-| `NOTIFY` | write each owed notice on its ι | responses read (H11, H12) | `resolved`, `not_admitted` (S3) | `SERVE` |
-| `WITHDRAW` | withdraw the questions nobody waits for (all pending ones once `stopping`) | a withdrawn question, a gone asker, `stop`; ι held with nothing unread | ι given back (S5); `uncertain` to the asker (S1) | `SERVE` |
-| `ENDING` | give every end back | `stopping`, `quiet`, no notice, nothing to withdraw | every end (S6) | `ENDED` |
-| `ENDED` | terminate | no end in view | — | — |
+| State | One responsibility | Entry condition | Outside calls | Commits | Next | Recovery (Worker lost) | Code function | Mark |
+|---|---|---|---|---|---|---|---|---|
+| `SERVE` | serve each call in `work` once: **ask** (record, ι, prompt, `expires_at`), **notify** (`show`), `describe`, repeats | default | none (channel writes only) | one per call (C1): for `ask` the `INTENT` entry, ι, `questions[ι]` with `expires_at = now + expiry_ms`, and the prompt together; for `notify` the entry and `show`, then its `ok` | `RESOLVE`, `WITHDRAW`, `WAKE`, `ENDING` by its guard; else rests | before C1: the call is read again (or found in `work`) and shown once; after: shown and recorded, its Wait still to spawn (`WAKE`) | `serve` → `take`, `repeated`, `answer_known` | [now]; `expires_at` [change 3] |
+| `RESOLVE` | write each owed notice on its ι (**resolve**: the presenter learns the outcome of its response) | `notices` non-empty | none | as many as the notices need (C2); the last with `ctx.enter(SERVE)` | `SERVE` | after a resolution's handler commit, before C2: notices and reply still owed and written next | `resolving` (renamed from `notify`) | [now]; name [change 4] |
+| `WITHDRAW` | **withdraw** the questions nobody waits for: withdrawn by the asker, its end gone, `stopping`, or [change 3] expired; ι given back, the asker told | such an `INTENT` question, ι held, nothing unread on ι, no notice owed | none | one (C3): per question, [change 3] `expired {iota}` on ι if it expired, ι transferred over itself, the entry `UNCERTAIN` with reply `uncertain`, or [change 3] `DONE` with reply `refused(expired)`; `ctx.enter(SERVE)` | `SERVE` | before C3: nothing transferred, done again; after: ι with the presenter, the entry settled | `withdrawing`, `withdrawable` | [now]; expiry [change 3] |
+| `WAKE` | keep the Waits for the questions' expiries: spawn one for the earliest uncovered `expires_at`, give back those no longer needed (`timing.md` rules B3, B5, B6) | `wait_plan(expiries, waits, max_waits)` is not `(None, [])`, `expiries` = `expires_at` of each `INTENT` question not withdrawn | spawn of a `std.wait {until_ms, id}`; transfer of each given-back Wait's end over itself | one: the spawn, the transfers, `waits`, `wait_seq`, `ctx.enter(SERVE)` | `SERVE` | before the commit: nothing spawned, done again; after: the Waits are as recorded | `waking` (new) | [change 3] |
+| `ENDING` | give every end back | `stopping`; `quiet`: nothing in `work`, `answers`, `notices`, nothing to withdraw | none | one (C4): every live Wait given back (`timing.md` rule B7), every end given back (`parent`, ask ends, ι still held), `ctx.enter(ENDED)` | `ENDED`, or `SERVE` | before C4: `ENDING` again, or `SERVE` if something was read | `ending` | [now]; Waits [change 5] |
+| `ENDED` | terminate | every end given back | none | `ctx.terminate()` in the first commit of an activation with no end in view | — | repeated | `ended` | [now] |
 
-**Bookkeeping K**, at the top of every state function, starting no request: send each owed reply (S1; **C0**, a
-commit of its own if large; what was read, if large); drop released entries (`std/record.py`); close each returned
-channel not needed (S6); drop questions whose ι is gone and whose entry is gone.
+**`SERVE`'s guard** (after its calls, in this order): `notices` → `RESOLVE` (a resolution reaches the presenter before
+any ι leaves); a withdrawable question (H6's mark, an asker gone, `stopping`, or `expires_at ≤ now`) → `WITHDRAW`; `wait_plan`
+wants a change → `WAKE`; `stopping` and `quiet` → `ENDING`;
+else rest with no hint. Once `stopping`, `SERVE` finds only repeats in `work` (H14, H1a, H1w answered every other call),
+so nothing is shown after `Stop`.
 
-### 5.1 `SERVE` [now, `ui/__init__.py:119-134`]
+**`WITHDRAW`.** It re-checks every question: an entry no longer `INTENT` (a response read in this activation resolved
+it) is left alone; ι with anything unread waits (the response is read first). The reason is `withdrawn` if the asker
+withdrew, its end is gone, or `stopping`; else `expired` (`expires_at ≤ now`, the Worker clock read once). If a notice
+became owed, it enters `SERVE` first.
 
-1. **Meaning.** Show each asked question once on its own ι; serve `notify`, `describe` and repeats.
-2. **Precondition.** §3's invariants hold.
-3. **Guards, in priority order.** (a) K; (b) `work` not empty → take each, oldest first; (c) — ; (d) with `work` empty:
-   `notices` not empty → enter `NOTIFY`; an `INTENT` entry whose question is withdrawn, whose asker's end came back,
-   or (with `stopping`) any `INTENT` entry, with ι held and nothing unread on ι → enter `WITHDRAW`; `stopping`,
-   `quiet` (no `work`, `answers`, `INTENT`; no channel whose other end came back) and no `notices` → enter `ENDING`.
-   None → return unchanged (Rest).
-4. **Private state.** Reads all; changes `answers`, `work`, `record`, `questions`.
-5. **Channel operations, in order.** K's; per job in `work`: a repeat → its recorded answer or `conflict` (S1); `ask`
-   with bad fields, no `parent` held, or over `prompt()` bytes → `refused(bad_request | too_long)` (S1), nothing
-   recorded; a valid `ask` → `ι = duplicate(parent)`, `prompt` on ι (S2); [new] `notify` → `show` on `parent` (S4)
-   and `ok {}` (S1); [new] `describe` → `ok {…}` (S1). Once `stopping`, (b) finds only repeats (H14 and H1a answered
-   every other call `refused(ending)`), so [new] nothing is shown after `stop`.
-6. **Backend operations.** None.
-7. **Commit positions.** **C1**, one per job: for `ask`, the `INTENT` entry, ι, `questions[ι]` and the prompt together
-   (shown = recorded); for `notify`, the `DONE` entry, `show` and the reply together; otherwise the reply. The final
-   commit holds the `ctx.enter` of (d).
-8. **Next control state.** `NOTIFY`, `WITHDRAW`, `ENDING`, or `SERVE`.
-9. **Rest or release.** Rest when no guard holds. No `RetryLater`: nothing outside the view.
-10. **Recovery if the Worker is lost.** Before C1: the call is read again (or found in `work`) and shown once. After
-    C1: the prompt is on ι, the entry `INTENT`. A `respond` read but not committed: still unread on ι, read again.
-    No point exists where something outside may have happened.
+## 6. Ends
 
-### 5.2 `NOTIFY`
+- **Obtained:** `parent` at creation; the parent end of each Wait (`WAKE`) [change 3]; ask ends from holders; ι by `ctx.duplicate(parent)`
+  in `take`.
+- **Passed:** the far end of each ι, with its prompt (S2). Nothing else; never `parent` or a Wait's end.
+- **Given back:** ι through itself on withdrawal or expiry (`withdrawing`); channels given back to it are closed by the
+  upkeep; at the end every end it holds (`give_back` in `ending`), live Waits' ends included (a cancel).
+- **Narrowed:** none.
 
-1. **Meaning.** Write each owed notice on its ι, so that a resolution reaches the presenter before ι can leave.
-2. **Precondition.** `notices` not empty.
-3. **Guards.** K; then each notice, in order.
-4. **Private state.** `notices` (written ones removed).
-5. **Channel operations.** Each notice on its ι, if ι is still held (S3).
-6. **Backend operations.** None.
-7. **Commit positions.** **C2**, as many as the notices need (`ui/__init__.py:180-190`); the last holds
-   `ctx.enter(SERVE)`.
-8. **Next.** `SERVE`.
-9. **Rest.** Never.
-10. **Recovery.** After a resolution's commit, before C2 or the reply: both are in `notices` and `answers` and written
-    next (I-12).
+## 7. Lifecycle, timed behaviour, late answers
 
-**Why notices go before withdrawals:** a resolution read in this activation must reach the presenter before ι leaves;
-otherwise the presenter could see ι come back and take the question as withdrawn. So `SERVE` (d) enters `WITHDRAW`
-only with `notices` empty, and `WITHDRAW` goes back to `SERVE` (and so to `NOTIFY`) if a notice was recorded meanwhile.
+- **Lifecycle:** Part I §8; states after `Stop`: `SERVE` (repeats) → `RESOLVE` → `WITHDRAW` → `ENDING` (gives back the Waits) →
+  `ENDED`.
+- **Timed behaviour** [change 3] (Pattern B, `timing.md` §III.4): one due time per shown question with an expiry,
+  `expires_at`, fixed in the show's commit (so it never moves). `WAKE` keeps at most `max_waits` Waits, for the
+  earliest; when it wakes, `WITHDRAW` expires every question past its time and `WAKE` covers the next. A question
+  settled first leaves the expiries; a Wait no question needs is given back. No state rests with a retry hint.
+- **Late answers:** Part I §8.1; a stale `woke` is counted by `on_woke` and changes nothing.
+- **Traces.** *Normal:* Agent `ask {kind: approve, …}` key 7 → C1: `INTENT`, ι₁, `prompt`, `expires_at = t + 600 s`;
+  `WAKE`: spawns a Wait `{until_ms: t + 600 s, id: 1}`. Alice answers; H11: `DONE`, reply and notice owed; `RESOLVE`:
+  `resolved`; the reply goes by the upkeep; `WAKE`: the Wait given back. *Expired:* nobody answers; `woke {id: 1}`
+  (H17 drops the Wait); `WITHDRAW`: `expired {iota: ι₁}`, ι₁ back, key 7 answered `refused(expired)`. *Race:* Alice's
+  `respond` and `woke` read in one activation: H11 resolves; `WITHDRAW` finds the entry `DONE` and leaves it; the
+  answer wins. *Ask and withdraw together* [change 1]: `ask` key 9 and `withdraw {key: 9}` arrive before the service
+  runs; in either reading order the `ask` is answered `refused(withdrawn)` (H1w, or H8 then H1w) and no ι is made.
+  *Stopped:* `U` sends `Stop`; H14: key 8 in `work` → `refused(ending)`; `RESOLVE`, `WITHDRAW` (pending questions
+  `uncertain`), `ENDING` (gives back the Waits), `ENDED`.
 
-### 5.3 `WITHDRAW`
+## 8. Replaceability
 
-1. **Meaning.** Withdraw the questions nobody waits for: withdrawn by the asker, or whose asker's end came back, and,
-   once `stopping`, every pending one (the service is stopped).
-2. **Precondition.** Such an `INTENT` entry with ι held and nothing unread on ι.
-3. **Guards.** K; `notices` not empty → enter `SERVE` (it writes them first); else each such question.
-4. **Private state.** `record` (`INTENT` → `UNCERTAIN`), `questions`.
-5. **Channel operations.** Per question: transfer ι over itself (S5), then `uncertain` to the asker if it can read it
-   (S1).
-6. **Backend operations.** None.
-7. **Commit positions.** **C3**: the withdrawals (ι transferred, entry `UNCERTAIN`, reply) with `ctx.enter(SERVE)`.
-8. **Next.** `SERVE`.
-9. **Rest.** Never.
-10. **Recovery.** Before C3: nothing transferred; done again. After C3: ι is with the presenter, the entry
-    `UNCERTAIN`.
+An independent Interaction must honour Part I only: one resolution per question, never changed; a shown question shown
+once; `refused` only when nothing was shown, except `refused(expired)`; `uncertain` once shown and unanswered, or `refused(expired)` when its own
+expiry ended it; expiry not before `expires_at`, never a denial, and never winning over a response already written; the
+same-activation rules of §7; repeats; `Stop` with `refused(ending)` for what was not shown; the presenter protocol of
+§4.6. It may store questions in another layout, wait in any way (README §8b), and be built with
+other states.
 
-### 5.4 `ENDING` (was `stopping`, `STOPPING`) [now, `ui/__init__.py:136-141`]
+**Conformance tests (from Part I alone):** an asker written only from Part I asks (free, single, multiple choice),
+withdraws, repeats, and checks approvals (refusing a call whose binding, revision, digest or scope changed, or, under a
+plan, whose request is outside `range`); an expired question is `refused(expired)` and an asker treats it
+as not approved; a presenter written only from §4.6 replaces `U` and shows `expired`; a presenter that writes
+`approve` without showing the whole input fails; `notify` is shown once; a second Interaction written from Part I
+passes the same tests; no Registry, Provider or Agent is needed.
 
-1. **Meaning.** Give every end back once `stop` was read and nothing is left.
-2. **Precondition.** `stopping`; entered by `SERVE` (d).
-3. **Guards.** K; anything in `work`, `answers`, `notices`, or a question to withdraw → enter `SERVE`; else act.
-4. **Private state.** None but `step`.
-5. **Channel operations.** Every end given back (S6): `parent`, ask ends, any ι still held.
-6. **Backend operations.** None.
-7. **Commit positions.** **C4**: the give-back and `ctx.enter(ENDED)`.
-8. **Next control state.** `ENDED`, or `SERVE`.
-9. **Rest or release.** Never rests; the waits (a response already written on ι to be read, a returned channel) are
-   rests of `SERVE`.
-10. **Recovery.** Before C4: `ENDING` again (or `SERVE`, if something was read).
+**Implementation tests** are in `tests/test_interaction_executor.py` (one or more per row of §3 and §5) and
+`tests/test_interaction_lifecycle.py` (I-01…I-14, the deployment), plus the regression tests of §9.
 
-### 5.5 `ENDED` [now, `ui/__init__.py:143-146`]
+## 9. Changes from d0172a4
 
-1. Meaning: terminate. 2. Precondition: every end given back at C4. 3. Guard: no end in the view → `terminate`.
-4. State: unchanged. 5. Channels: none. 6. Backend: none. 7. Commit: `terminate`, the first commit of the activation.
-8. Next: none. 9. Rest: never with no end. 10. Recovery: repeated.
-
-## 6. Backend interface
-
-None. Interaction calls nothing outside. Its counterpart on the human side is an executor (the presenter, §4.6), not a
-backend: a different presenter is another executor holding the parent end.
-
-## 7. Lifetime, clean-up, trust boundaries
-
-| Record | Leaves when | Never dropped while |
-|---|---|---|
-| `record` `DONE` | its key is released (or its end given back) and its reply and notice are written | a reply or notice is owed |
-| `record` `UNCERTAIN` | never: the service's life (Formal retention; hence one Interaction per conversation, Part I §8) | — |
-| `questions` entry | its ι is gone and its record entry is gone | its entry is `INTENT` |
-| `notices` entry | written | — |
-| ι | the presenter drops the settled prompt, or a withdrawal gives it back | a notice for it is owed |
-
-Trust boundary: Part I §9.
-
-## 8. Traces
-
-1. **Normal.** Agent `ask {kind: approve, …}` key 7 → C1: `INTENT`, ι₁, `prompt` on ι₁. `U` shows it; Alice answers;
-   `U` writes `respond {iota: ι₁, request: 41, answer: {choice: "approve"}, principal: "alice"}`. H11: `DONE ok
-   {answer, by: alice}`, reply and notice owed; K: C0 reply to key 7; `NOTIFY`: C2 `resolved {ι₁, 41, …}`.
-2. **Refused.** `ask {kind: "approve", about: {tool: "x"}}` → C1 `refused(bad_request)`, nothing recorded or shown.
-3. **Not admitted.** Bob, outside `responders`, answers first: H12 `not_admitted {why: not_responder}`; Alice's
-   response, written next by `U`, resolves it.
-4. **Repeat while pending** [new]. The Agent's Worker resends key 7 while ι₁ is pending: H4 consumes it; one reply
-   comes, with Alice's answer.
-5. **Race.** The Agent writes `withdraw {key: 7}` while Alice's `respond` is on ι₁; both read in one activation: H11
-   resolves it, H6 finds it resolved and leaves it. The Agent gets `ok`, and ignores it because its work is gone.
-6. **Withdrawn.** No response yet: `WITHDRAW` C3 transfers ι₁ back through ι₁ and answers key 7 `uncertain`. `U` holds both ends
-   with nothing unread and marks the prompt withdrawn.
-7. **Stopped.** `U` sends `stop`: H14 sets `stopping`; an `ask` (key 9) read in the same activation after it, and one in
-   `work` not yet shown (key 8), are answered `refused(ending)` (H1a, H14) with no ι made; `NOTIFY`: notices
-   written; `WITHDRAW`: pending questions withdrawn (their askers get `uncertain`); `ENDING`: C4 every end given back,
-   `ENDED`: terminate.
-8. **Recovered.** Worker lost after the resolution's commit: the next activation writes the reply and `resolved`.
-
-## 9. [now] versus [new], and gaps
-
-**Where Part I's [now] statements are in the code** (moved out of Part I):
-- §2: one Interaction per session, made by the Session Provider: `packages/session/src/entelia_session/provider.py:18,228`.
-- §4.1: the request `ui/__init__.py:148-165`; `about` by kind `std/protocol.py:106-120`.
-- §4.6: what `U` does today: `packages/session/src/entelia_session/user.py:413-480, 697-739`.
-- §7: a pending repeat answered `uncertain` at once: `std/record.py:107` (see the table below).
-- §8: the ending notice `stop`: `ui/__init__.py:110-115`.
-
-| Item | [now] | [new] |
-|---|---|---|
-| decisions | free text; the Agent reads "yes", "ok", … (`packages/agent/src/entelia_agent/harness.py:130`, `tools.py:233-250`) | `choices` and `{choice, note?}`; `bad_answer` |
-| approval binding | `about = {tool, input, cut?}` (`std/protocol.py:114-115`); the Agent's approval holds for its work item and is sent to whatever end `tools[service]` is at send time (`tools.py:160-165`) | `binding`, `operation`, `revision`, `input_digest`, `scope`, `expires`; the asker's checks of §4.5 |
-| plan approval | binds tool **names** for the rest of the turn (`tools.py:242-244`) | steps bind binding, operation, revision, scope and an explicit `range`; no open field except `{any: reason}` |
-| cut input | `about.cut` accepted | refused: the whole input is sent and shown before `approve` |
-| withdrawn questions | kept for the service's life; one Interaction per session (`provider.py:228`) | one Interaction per conversation by default |
-| one-way notice | none | `notify` → `show` |
-| repeat of a pending ask | `uncertain` at once, the answer later under the same key (`std/record.py:107`) | H4: consumed, one reply |
-| answer size | not checked (`ui/__init__.py:90`); kept twice | `too_long` above `prompt()` |
-| `stop` from a non-parent end | deferred for ever (`:112-113`) | H16: consumed |
-| other protocol messages | deferred for ever (`std/keyed.py:187-191`) | H18: consumed |
-| `stopping` | calls the `@state` function `serve` (`:136-141`) | states `SERVE`, `NOTIFY`, `WITHDRAW`, `ENDING`, `ENDED`, one responsibility each; `stopping` a flag (README §8a, 26 December) |
-| a call read after `stop` | an `ask` shown on a new ι and withdrawn at once, `uncertain` (`:136-141`, `:167-178`) | `refused(ending)`, nothing shown (H1a, H14; A3 of 28 December) |
-| `describe` | none | §4.4 |
-| `not_admitted {why: withdrawn}` | coded (`:93`), unreachable | kept as defensive, listed as unreachable |
-
-**Gaps found in the code:**
-
-1. **A repeated `ask` while its question is pending gets a second final answer.** `repeated` (`std/record.py:106`)
-   replies `k.out or P.UNCERTAIN`; for an `INTENT` entry `out` is null, so the repeat is answered `uncertain` at once
-   (via `ui/__init__.py:126`), and the real answer then comes as a second reply under the same key. An asker that took
-   the first reply as final loses the answer, and an approval the person gave is lost. **Fix:** H4: a repeat whose
-   entry is `INTENT` with the same request is consumed in the handler with no state change and no reply; the one
-   reply is the resolution or withdrawal, sent to the same `(end, key)`. A repeat with another request stays
-   `conflict` (H3). Test: a repeat of a pending ask, then the answer: exactly one reply, the answer.
-2. The answer of a response is not size-checked (`ui/__init__.py:90`) and is kept twice (record and notice): a large
-   answer can push the state past its bound. Fix: H12 `too_long`.
-3. A `stop` from any end other than `parent` is deferred for ever (`ui/__init__.py:112-113`), with no condition under
-   which it is taken; the channel can never be closed. Fix: H16.
-4. [new] Any other well-formed protocol message (a stray `prompt`, `env`, `member`) is deferred for ever by the shared
-   fallback (`std/keyed.py:187-191`), with the same effect. Fix: H18.
-5. Decisions are read from free text by the Agent (`harness.py:130`): "yes." approves, "yes, but not on prod" does not.
-6. The Agent's approval is not bound to an endpoint, revision or scope (`tools.py:160-165`); a plan approval holds by
-   tool name for the turn (`tools.py:242-244`).
-7. `not_admitted {why: "withdrawn"}` cannot occur (`ui/__init__.py:93`): ι is given back only when nothing is unread.
-8. An `ask` read after `stop` is shown on a new ι and withdrawn in the same activation (`stopping` runs the `ask`
-   step, then the withdrawal step, `ui/__init__.py:136-141`, `:167-178`): the presenter receives a prompt and ι back
-   at once, and the asker gets `uncertain` for a question nobody can answer. Fix (A3 of 28 December): H1a and H14
-   answer `refused(ending)`, nothing shown.
-9. A presenter that writes several `respond`s on one ι without waiting makes one notice each, with no bound
-   (`ui/__init__.py:73-94`). Fix: H12a, at most one owed notice per ι.
-
-## 10. Tests
-
-**Implementation tests** (against this Part II; most exist in `tests/test_interaction_lifecycle.py`, I-01…I-14):
-
-- every handler row H1–H19 and H1a, including each deferral and its condition (H5, H8, H10) and every consumed stray;
-- the race both ways and a response written before the withdrawal is read (I-13);
-- a resolution delivered across stop, Worker loss, release and the asker's end returned (I-12);
-- [new] an `ask`, `notify` or `describe` read after `stop`, in the same activation or later, and an `ask` in `work`
-  when `stop` is read: `refused(ending)`, no ι made, no prompt or `show` written; a repeat of a resolved key after
-  `stop` gets its recorded answer; a presenter writing
-  many `respond`s on one ι at once: one notice at a time, `notices` never above one per ι;
-- [new] H4: a repeat of a pending ask gets exactly one reply; H12: `bad_answer` and `too_long` leave the question
-  pending; H16, H18: a `stop` from another end and a stray `prompt` are consumed and the channel can be closed;
-- each state function per guard, with a Worker lost after every commit position C0–C4 (I-07); `WITHDRAW` never runs
-  with a notice owed; `SERVE` shows nothing once `stopping`;
-- internals changed, no caller change: questions stored inside the record entries instead of `questions`.
-
-**Protocol conformance** (from Part I alone): an asker written only from Part I asks, withdraws, repeats, and checks
-approvals (refusing to send a call whose binding, revision, digest or scope changed, or, under a plan, whose request is
-outside `range`); a presenter written only from §4.6 replaces `U`; a test presenter that writes `approve` without
-showing the whole input fails the presenter test; an approval with a wrong `input_digest`, with `cut`, or a plan with a
-bare `"any"` or a reasonless `{any}` is `bad_request`; `notify` is shown once and a repeat gets the recorded `ok`; an
-Interaction made for one conversation and stopped at its end leaves no withdrawn question behind; a second Interaction
-written from Part I passes the same asker and presenter tests; no Registry, Provider or Agent is needed; the asker
-handles stop, Worker restart and the presenter's loss through §5 only.
-
----
-
-## Open questions
-
-Settled earlier and written in above: B1, B2, E2, `notify`, the digest over the request actually sent, leaving out
-only the credential reference. Settled 28 December and written in above: A3 (a call read after `stop` is not shown:
-`refused(ending)`).
-
-No open question is left in this file.
+1. **An `ask` and its `withdraw` in one activation have one outcome.** Today the result depends on the order the SDK
+   offers the two messages (rotated by the right id): the `ask` first → H7 → `refused(withdrawn)`; the `withdraw` first →
+   H8 defers it, the question is shown, and the later `withdraw` gets `uncertain`. The test change of `b0cbbfa`
+   (`test_an_ended_askers_channel_takes_its_told_results_and_no_other`, `_run_ended`) only made the scenario settle the
+   `ask` first. Code: `asked` answers `refused(withdrawn)` when a `withdraw {key}` for the call is unread on the same end
+   (H1w), before H1a; `on_stop` (H14) uses the same test for each removed job. The `b0cbbfa` settle stays (it tests the
+   shown case). Regression tests: `test_an_ask_and_its_withdraw_in_one_activation_show_nothing_in_either_order` (both
+   offer orders forced; no ι, no prompt, one `refused(withdrawn)`, the `withdraw` consumed);
+   `test_withdrawn_beats_ending_before_a_question_is_shown` (`ask`, `Stop`, `withdraw` in one activation, all orders).
+2. **Multiple choice.** `ask.select`; `is_ask` checks it (only `kind: question` with `choices`); `fits` takes `{choices:
+   [...]}` under `"many"`; `P.Prompt` gains `select` (written only when set); `described` adds `select`. Regression
+   test: `test_a_multiple_choice_question_takes_only_distinct_entries_of_its_choices`.
+3. **Expiry through Waits (Pattern B).** Fields `expiry_ms`, `waits`, `wait_seq`, `max_waits`, `Question.expires_at`;
+   `ask.expiry_ms` in `is_ask`; `take` sets `expires_at`; new `@state` `waking` (`WAKE`, with `timing.wait_plan`); new
+   handler `on_woke` (H17); `withdrawable` includes questions past `expires_at`; `withdrawing` writes `expired {iota}`
+   (new `P.Expired`) and answers `refused(expired)` (entry `DONE`); `P.Prompt` gains `expires_at`; `described` adds
+   `expiry`. Regression tests: `test_an_unanswered_question_expires_at_its_time_woken_by_a_wait` (no other traffic;
+   `refused(expired)`, `expired` then ι on the presenter's side), `test_a_response_written_before_the_expiry_is_read_wins`,
+   `test_a_resolved_question_gives_its_wait_back`, `test_an_earlier_expiry_gets_a_second_wait_and_never_more_than_two`,
+   `test_a_stale_woke_changes_nothing`, `test_expiry_off`.
+4. **`NOTIFY` renamed `RESOLVE`.** The state that writes resolutions was named like the `notify` operation, which
+   `SERVE` serves. Code: the constant `NOTIFY` → `RESOLVE`, `notify` → `resolving`. Regression test:
+   `test_a_response_is_answered_in_serve_and_its_notice_written_on_iota_by_notify` renamed `…_by_resolve`.
+5. **`ENDING` gives back the live Waits.** `ending` gives back every `waits` end in C4. Regression test:
+   `test_stop_withdraws_every_question_and_gives_back_every_wait`.
+6. **Format 5.** `InteractionState.format = 5`; `tests/state_versions.json` and the conformance layout updated
+   (`test_state_formats.py`). No reader of format 4 is kept (unreleased).

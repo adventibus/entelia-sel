@@ -1,9 +1,10 @@
 # MCP: one MCP server's tools as operations of one executor
 
-**Status: first design, for approval before any code changes.** It builds on [`README.md`](README.md) and
-[`tool.md`](tool.md), and follows README §8 and §8a. **[now]** is the code at `entelia-sel` `2534320` (its
-`file:line` references are in Part II §II.9); **[new]** is proposed. Formal and the Engine are not changed. Paths
-in Part II are under `packages/mcp/src/entelia_mcp/` unless written in full.
+**Status: final design (Phase 0, 28 December), for the owner's review.** It builds on [`README.md`](README.md) and
+[`tool.md`](tool.md), and follows README §8 and §8a. Part I is the contract; **[v0.1]** marks what this design changes
+in it. In Part II every row is **[now]** (the code at `entelia-sel` `d0172a4` does it, function named) or **[change
+n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths in Part II are under
+`packages/mcp/src/entelia_mcp/` unless written in full.
 
 ---
 
@@ -11,54 +12,61 @@ in Part II are under `packages/mcp/src/entelia_mcp/` unless written in full.
 
 ## 1. Purpose
 
-- **What it does.** An MCP executor stands for one MCP server, named when the executor is made [now]. It lists the server's tools (`list`) and calls one (`invoke`), as the principal whose
-  credential the caller passes.
+- **What it does.** An MCP executor stands for one MCP server, named when the executor is made. It lists the server's
+  tools (`list`) and calls one (`invoke`), as the principal whose credential the caller passes. It is a complete
+  resource on its own: an end is enough to use it, with no Registry, Provider or Agent.
 - **What it does not do.**
   - It keeps no tool list for its callers. A list belongs to one caller and one identity, so the caller keeps it
     (decision C.4.8). The executor only says whether what it saw changed (`fingerprint`, `digest`).
   - It does not decide whether a tool may be called. Approval is the caller's (an Agent with Interaction); the
     executor gives what an approval binds to (§4.6).
-  - It does not offer MCP resources, prompts, sampling or server-to-client requests. They wait (decision of
-    25 December).
-  - It does not choose the server or how it is reached: the Worker's configuration does, and a Worker that cannot
-    reach it leaves the call to another Worker [now].
-- **An Agent uses it with no code of its own for MCP:** the tools come from `list`, each is called through the one
-  operation `invoke {operation, input, cred}`, as any other Tool's operation.
+  - It does not choose the server or how it is reached: the Worker's configuration does. A Worker that cannot reach it
+    leaves the call to another Worker.
+  - **The caller never sees the transport or the MCP session.** Stdio or HTTP, `initialize`, session ids, pages of
+    `tools/list` and re-opened sessions are the Worker's. A caller sees `list`, `invoke`, `describe` and the three
+    answers.
+- **Scope of v0.1 [v0.1]:** tool listing and invocation only. MCP resources, prompts and sampling come later, as
+  operations added beside `list` and `invoke`. Nothing else in this contract, in the Tool contract or in the Agent is
+  shaped by their absence. The Worker's client offers the server no client capabilities. A request the server sends
+  during a session anyway is answered: `ping` with an empty result, any other with JSON-RPC error -32601. It is never
+  left unanswered.
+- **An Agent uses it with no code of its own for MCP:** the tools come from `list`, and each is called through the one
+  operation `invoke {operation, input, cred}`, as any other Tool's operation, following `describe.listing`.
 
 ## 2. Endpoint
 
 - **How one is obtained:** from a Provider or the executor's creator, passed explicitly; an `open` one (§3) also from a
-  Registry `lookup`. **A `bound` one is never usable through a Registry** (a `lookup` gives a plain duplicate, which is
-  unbound): its holder passes ends it made by `derive` or `narrow`; in a session it is a `scoped` service, and each
-  target gets a `derive`d end ([`session.md`](session.md) §4.4). A Registry entry may still carry its description. The
-  tool list needs no Registry: `list` on the end is enough. [new] (decision D1 of 28 December) **Registry metadata is
-  not access:** a description found in a Registry grants nothing, and `describe` through the plain end a `lookup` gives
-  of a `bound` executor is `refused(unbound)` like every other operation (§4.3).
-- **Ends in answers:** resolver ends ([`tool.md`](tool.md) §2) and [new] the end made by `narrow` or `derive`, transferred
+  Registry `lookup`. **A `bound` one is never usable through a Registry**: a `lookup` gives a plain duplicate, which is
+  unbound. Its holder passes ends it made by `derive` or `narrow`. In a session it is a `scoped` service, and each
+  target gets its own `derive`d end, given back when the target ends ([`session.md`](session.md) §4.4). A Registry
+  entry may still carry its description. **Registry metadata is not access** (decision D1 of 28 December): a
+  description found in a Registry grants nothing, and `describe` through the plain end a `lookup` gives of a `bound`
+  executor is `refused(unbound)` like every other operation (§4.3).
+- **Ends in answers:** resolver ends ([`tool.md`](tool.md) §2) and the end made by `narrow` or `derive`, transferred
   with its `ok`. No other.
 - **Given back:** a caller gives its end back when done. A narrowed or derived end goes back the same way.
-- **The management end [new]** (decision A1 of 28 December) is the creator's, named at creation, or none; it is never
-  lent, `narrow` and `derive` never make it, and a duplicate of it carries what any plain duplicate carries (with
+- **The management end** (decision A1 of 28 December) is the creator's, named at creation, or none. It is never lent,
+  `narrow` and `derive` never make it, and a duplicate of it carries what any plain duplicate carries (with
   `ends: bound`, nothing). It is the only end through which `Stop` is accepted (§8).
 
 ## 3. Authority
 
 - **Authority at the server comes from the credential, never from the end.** A call carries `cred`, a reference that
-  Auth issued for this executor's `resource` (default `"mcp"`) [now]. The MCP Worker resolves it
-  to the principal's secret; the secret is never in a state, a commit, the journal, a message or the ledger, however
-  short-lived (Formal `H_cred`, decision C5 of 27 December): only the opaque reference travels [now]. Holding an MCP end without a valid reference lets a caller `list` only what the connection
-  itself may see.
-- **Which tools an end may use** depends on `ends`, fixed at creation [new] (decision C1 of 27 December):
+  Auth issued for this executor's `resource` (default `"mcp"`). The MCP Worker resolves it to the principal's secret.
+  The secret is never in a state, a commit, the journal, a message or the ledger, however short-lived (Formal
+  `H_cred`, decision C5 of 27 December): only the opaque reference travels. Holding an MCP end without a valid
+  reference lets a caller `list` only what the connection itself may see.
+- **Which tools an end may use** depends on `ends`, fixed at creation (decision C1 of 27 December):
   - `bound` (**the default**): only ends the executor recorded carry rights: those its creator named, and those it
-    made by `derive` (the same tools) or `narrow {tools}` (a subset). A plain duplicate, including a Registry `lookup`,
+    made by `derive` (the same tools) or `narrow {tools}` (a subset). A plain duplicate, a Registry `lookup` included,
     carries nothing: `refused(unbound)`, as a Workspace's (README §1). So a duplicate of a narrowed end never regains
     the full set.
-  - `open` (today's behaviour, **only when the creator chooses it explicitly**): every end, a plain duplicate or a
-    Registry `lookup` included, may `list` and `invoke` every tool. `narrow` is `refused(unsupported)`. Such an
-    executor is passed to a helper only under `delegation: same`, and only if every tool of the server reaches nothing
-    the helper's scope would not (decision C1 of 26 December).
+  - `open` (**only when the creator chooses it explicitly**): every end, a plain duplicate or a Registry `lookup`
+    included, may `list` and `invoke` every tool. `narrow` is `refused(unsupported)`. Such an executor is passed to a
+    helper only under `delegation: same`, and only if every tool of the server reaches nothing the helper's scope
+    would not (decision C1 of 26 December).
 - **Resolver ends** carry only the settlement rights of [`tool.md`](tool.md) §3.
-- **The management end** [new] carries `describe` and the `Stop` notice only; any other operation through it is
+- **The management end** carries `describe` and the `Stop` notice only; any other operation through it is
   `refused(not_permitted)`. It is never a calling end, whatever `ends` says.
 - **What narrowing limits:** which tools an end may name, never what a tool reaches. A tool that reads files or runs
   commands at the server reaches what the server and the credential allow. No isolation beyond that is claimed.
@@ -70,63 +78,63 @@ in Part II are under `packages/mcp/src/entelia_mcp/` unless written in full.
 ### 4.1 `list`
 
 - **Request:** `{op: "list", cred?: str, limit?: int, cursor?: str}`.
-  - `cred` [new]: the credential to list as; the server may show each principal other tools. Without it, the
-    connection's own credential, if the operator configured one [now].
-  - `limit`, `cursor` [new]: README §7. `cursor` is the `next` of an earlier answer; it is the server's own
-    `nextCursor` (wrapped), so it is stable only as long as the server keeps it.
+  - `cred`: the credential to list as; the server may show each principal other tools. Without it, the connection's
+    own credential, if the operator configured one.
+  - `limit`, `cursor`: README §7. `cursor` is the `next` of an earlier answer. It wraps the server's own `nextCursor`,
+    so it is stable only as long as the server keeps it.
 - **Result:** `ok {tools: [ToolEntry], left_out?: {name: why}, fingerprint: str, next?: str}`.
-  - `ToolEntry` is `{name: str, description: str, input_schema: object, output_schema?: object, digest: str}`
-    [now without `digest`].
-  - `digest` [new]: `sha256` of the canonical JSON of the entry without `digest`. It is the tool's **revision**
-    (README §6: for MCP the revision is per tool and comes with the listing, not from `describe.ops`).
-  - `fingerprint` [new]: `sha256` of the sorted `[name, digest]` pairs of this answer, with `cursor`. MCP servers give
-    no revision, so this names what was seen.
-  - `left_out` [now]: a tool no state can hold (nested deeper than 64 levels, or not representable),
-    named with why. The server's other tools stay usable.
-  - `next` [new]: present if and only if the list was cut, by the server's pages, by `limit` or by the answer's size.
+  - `ToolEntry` is `{name: str, description: str, input_schema: object, output_schema?: object, digest: str}`.
+  - `digest`: `sha256` of the canonical JSON of the entry without `digest`. It is the tool's **revision** (README §6:
+    for MCP the revision is per tool and comes with the listing, not from `describe.ops`).
+  - `fingerprint`: `sha256` of the sorted `[name, digest]` pairs of this answer, with `cursor`. MCP servers give no
+    revision, so this names what was seen.
+  - `left_out`: a tool no state can hold (nested deeper than 64 levels, or not representable), named with why. The
+    server's other tools stay usable.
+  - `next`: present if and only if the list was cut, by the server's pages, by `limit` or by the answer's size.
   - Through a narrowed end, only its tools are listed.
 
 ### 4.2 `invoke`
 
-- **Request:** `{op: "invoke", operation: str, input?: object (default {}), cred?: str, expect?: str}`.
+- **Request:** `{op: "invoke", operation: str, input?: object (default {}), cred: str, expect?: str}`.
   - `operation`: the tool's name, as listed.
-  - `expect` [new]: the tool's `digest` from the caller's last `list`. A caller that had the call approved sends it by
+  - `expect`: the tool's `digest` from the caller's last `list`. A caller that had the call approved sends it by
     default (decision B3 of 27 December); a client driven by `describe.listing` puts the entry's `digest` there
     (`expect_field`, §4.3).
-  - `cred`: see §7 for what it does to the call's identity.
+  - `cred`: required; see §7 for what it does to the call's identity.
 - **Result:** `ok {content: [Part], structured?: any, error: bool, omitted?: [{index: int, type: str, bytes?: int}],
   rpc_error?: {code: int, message: str}}`.
-  - `Part` [new] is one of `{type: "text", text: str}`, `{type: "resource_link", uri: str, name?: str, mime_type?: str}`,
-    `{type: "resource", uri: str, mime_type?: str, text: str}`.
-  - A part of another type (`image`, `audio`, a binary resource) is not carried; it is named in `omitted`, never dropped.
-  - `structured`: the server's `structuredContent`, always when present [new].
-  - `error: true` when the server's result says `isError` [new], or the server reported a JSON-RPC error other than
-    those refused (§5), then with `rpc_error`.
+  - `Part` is one of `{type: "text", text: str}`, `{type: "resource_link", uri: str, name?: str, mime_type?: str}`,
+    `{type: "resource", uri: str, mime_type?: str, text: str}`. These are parts of a tool's result, carried as the
+    server gives them; they are not the MCP resources feature.
+  - A part of another type (`image`, `audio`, a binary resource) is not carried; it is named in `omitted`, never
+    dropped.
+  - `structured`: the server's `structuredContent`, always when present.
+  - `error: true` when the server's result says `isError`, or the server reported a JSON-RPC error other than those
+    refused (§5), then with `rpc_error`.
 
-### 4.3 `describe` [new]
+### 4.3 `describe`
 
 - **Request:** `{op: "describe"}`.
 - **Result:** `ok {server: str, resource: str, list_needs_cred: bool, ends: "open" | "bound", tools_fixed: bool,
-  effects: Effects, listing: ListingRule, narrowed?: [str]}`.
+  effects: Effects, listing: ListingRule, narrowed?: [str], timed: …}`.
   - `tools_fixed`: as fixed at creation (§5, `expect`). `resource`: what Auth must grant for `cred`.
   - `list_needs_cred`: whether the connection has no credential of its own, so `list` without `cred` shows nothing.
-  - `effects`: as [`tool.md`](tool.md) §4.3; `effect_free: ["list"]`; `repeat_safe` is `["list"]`, plus `invoke` only as
-    the definition states; `supersedable` is empty, plus `invoke` only if the definition states superseding is safe
-    for this server (§6); `reconcile` is always `false` (MCP has no way to ask what became of a call [now]); `fences` holds `deadline` only if the operator states that the server refuses requests older
-    than `effect_deadline_ms`, and `process_gone` only for a stdio server.
+  - `effects`: as [`tool.md`](tool.md) §4.3; `effect_free: ["list"]`; `repeat_safe` is `["list"]`, plus `invoke` only
+    as the definition states; `supersedable` is empty, plus `invoke` only if the definition states superseding is
+    safe for this server (§6); `reconcile` is always `false` (MCP has no way to ask what became of a call); `fences`
+    holds `deadline` only if the operator states that the server refuses requests older than `effect_deadline_ms`,
+    and `process_gone` only for a stdio server.
   - No `ops` revisions: the server's tools change per principal and over time, so each tool's revision is its
     `digest` in `list`.
-  - `listing` [new]: what a client needs to make one tool entry per listed tool, as data (`agent.md` I.4.4,
-    "Listings"): `{list_op: "list", operation: "invoke", name_field: "operation", input_field: "input",
-    expect_field: "expect", answer: "content", credential: {resource: <resource>, field: "cred"}}`. Fixed for every MCP
-    executor.
+  - `listing`: what a client needs to make one tool entry per listed tool, as data (`agent.md` I.4.4, "Listings"):
+    `{list_op: "list", operation: "invoke", name_field: "operation", input_field: "input", expect_field: "expect",
+    answer: "content", credential: {resource: <resource>, field: "cred"}}`. Fixed for every MCP executor.
   - `narrowed`: the tools this end is limited to, if it is narrowed.
-- **Through which ends** [new] (decision D1 of 28 December): with `ends: bound`, only an end that carries rights (one
-  the creator named or one made by `narrow`/`derive`) and the management end; through a plain end it is
-  `refused(unbound)`. With `ends: open`, through every end. A holder from a Registry learns what the Registry entry
-  says, and nothing from the executor, until someone passes it a bound end.
+  - **[v0.1]** `timed`: the shared adoption setting `adopt_ms` (`tool.md` §4.3). MCP has no timed setting of its own.
+- **Through which ends** (decision D1 of 28 December): with `ends: bound`, only an end that carries rights and the
+  management end; through a plain end it is `refused(unbound)`. With `ends: open`, through every end.
 
-### 4.4 `narrow`, `derive` [new] (`ends: bound` only)
+### 4.4 `narrow`, `derive` (`ends: bound` only)
 
 - **Request:** `{op: "narrow", tools: [str] (≥ 1, distinct)}` or `{op: "derive"}`.
 - **Result:** `ok {ep}`: a new end limited to `tools` ∩ the caller's tools (`narrow`), or to the caller's tools
@@ -149,52 +157,50 @@ executor check the digest at the call, send it as `expect` (§5: sent by default
 
 **`list`, refused:**
 
-| `why` | When | Status |
-|---|---|---|
-| `store_unavailable` | the credential store could not be read; nothing sent | [now] |
-| `bad_credential` | `cred` does not resolve for this resource | [new] for `list` |
-| `unauthorized` | the server refused the credential | [now] |
-| `unavailable` | the server could not be started or reached, or its `initialize` failed; nothing sent | [new]; today `server_error` |
-| `rejected: <code>` | the server answered `tools/list` with a JSON-RPC error | [new]; today `server_error` |
-| `unbound` | `ends: bound` and the end carries nothing | [new] |
+| `why` | When |
+|---|---|
+| `store_unavailable` | the credential store could not be read; nothing sent |
+| `bad_credential` | `cred` does not resolve for this resource |
+| `unauthorized` | the server refused the credential |
+| `unavailable` | the server could not be started or reached, `initialize` failed, or no usable answer came; it changes nothing outside (README §2 rule 4) |
+| `rejected: <code>` | the server answered `tools/list` with a JSON-RPC error |
+| `unbound`, `bad_request` | `ends: bound` and the end carries nothing; `limit` or `cursor` malformed |
 
-`list` `uncertain`: only where the class is `nonrepeatable` or `deduplicated` and the Worker was lost during the call
-(one class per executor, decision A2).
+`list` is `uncertain` only where the class is `nonrepeatable` or `deduplicated` and the Worker was lost during the
+call (one class per executor, decision A2).
 
 **`invoke`, refused:**
 
-| `why` | When | Status |
-|---|---|---|
-| `bad_request` | `operation` not text, `input` not an object | [new] |
-| `store_unavailable` | the credential store could not be read; nothing sent | [now] |
-| `bad_credential` | no `cred`, or it does not resolve (wrong resource, other trust domain, expired) | [now] |
-| `unauthorized` | the server refused the credential (HTTP 401/403, or an `unauthorized` error) | [now] |
-| `unavailable` | the server could not be started or reached, or `initialize` failed; nothing sent | [new]; today `tool_error` |
-| `invalid_params: <message>` | JSON-RPC error -32602 (unknown tool, or arguments the server rejects): the tool did not run | [new]; today `tool_error` |
-| `unsupported` | JSON-RPC error -32601: the server has no `tools/call` | [new]; today `tool_error` |
-| `tool_changed {digest}` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs (or, with `tools_fixed`, the tool is not one recorded at creation with that digest); `tools/call` not sent | [new] |
-| `not_permitted` / `unbound` | the end may not name this tool, or (with `ends: bound`) carries nothing | [new] |
-| `tool_error` | [now] `isError`, or any JSON-RPC error | removed: see `error: true` and the rows above |
+| `why` | When |
+|---|---|
+| `bad_request` | `operation` not text, `input` not an object |
+| `store_unavailable` | the credential store could not be read; nothing sent |
+| `bad_credential` | no `cred`, or it does not resolve (wrong resource, other trust domain, expired) |
+| `unauthorized` | the server refused the credential (HTTP 401/403, or an `unauthorized` error) |
+| `unavailable` | the server could not be started or reached, or `initialize` failed; nothing sent |
+| `invalid_params: <message>` | JSON-RPC error -32602 (unknown tool, or arguments the server rejects): the tool did not run |
+| `unsupported` | JSON-RPC error -32601: the server has no `tools/call` |
+| `tool_changed: <digest>` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs (or, with `tools_fixed`, the tool is not one recorded at creation with that digest); `tools/call` not sent |
+| `not_permitted` / `unbound` | the end may not name this tool, or (with `ends: bound`) carries nothing |
 
-- **`ok {error: true}`: the tool ran and reported a failure.** A JSON-RPC error with a code other than -32601/-32602 (for
-  example -32603) is not proof that nothing ran: [new] `ok {content: [{type: "text", text: <message>}], error: true,
-  rpc_error}`. It says nothing about what the tool changed before failing (decision A5): the call is not unsettled,
+- **`ok {error: true}`: the tool ran and reported a failure.** A JSON-RPC error with a code other than -32601/-32602
+  (for example -32603) is not proof that nothing ran: `ok {content: [{type: "text", text: <message>}], error: true,
+  rpc_error}`. It says nothing about what the tool changed before failing (decision A5). The call is not unsettled,
   because it has its result, but the caller must not read it as "nothing happened".
-- **`uncertain`:** the request was sent and no usable answer came: the connection dropped, the server process died, the
-  wait (`mcp_timeout_s`, default 30 s) ran out, or the answer could not be read [now]. The tool may
-  have run. It is never sent again by itself.
+- **`uncertain`:** the request was sent and no usable answer came: the connection dropped, the server process died,
+  the wait (`timeout_s`) ran out, or the answer could not be read. The tool may have run. It is never sent again by
+  itself.
 - **What `expect` guarantees, and what not** (decision B3): the tool was unchanged at a listing made just before the
   call, in the same session. **It is not atomic:** MCP has no atomic check of a revision, so a server that changes the
   tool between the two requests is not caught. It costs one `tools/list` per call, **except** where the executor's
   definition states `tools_fixed: true` (the operator guarantees the server's tools never change): then `expect` is
-  checked against digests fixed at creation and no `tools/list` is sent. A server whose tools may change is never
-  declared `tools_fixed`.
+  checked against digests fixed at creation and no `tools/list` is sent.
 
-**`describe`:** envelope refusals, `unbound` (a plain end of a `bound` executor, §4.3). **`narrow`, `derive`:**
+**`describe`:** envelope refusals, `unbound` (a plain end of a `bound` executor). **`narrow`, `derive`:**
 `unsupported` (`ends: open`), `unbound`, `bad_request`.
 
-**Every operation** [new]: `not_permitted` through the management end (any operation but `describe`); `ending` after
-the executor accepted `Stop` (§8): it takes no new call, nothing was sent.
+**Every operation:** `not_permitted` through the management end (any operation but `describe`); `ending` after the
+executor accepted `Stop` (§8): it takes no new call, nothing was sent.
 
 **Outcomes** (decision C.4.8):
 
@@ -213,70 +219,70 @@ the executor accepted `Stop` (§8): it takes no new call, nothing was sent.
 | `ok {error: false}` | use `content` and `structured` |
 | `ok {error: true}` | the tool ran and failed; show it to whoever decides (a model sees it as a failed tool result) |
 | `refused(bad_credential)` | ask Auth for a new reference, then send under a new key: nothing was sent |
-| `refused(unauthorized)` | the principal lacks access at the server; Auth may need the user's consent (`authorize {url}`) |
+| `refused(unauthorized)` | the principal lacks access at the server; Auth may need the user's consent |
 | `refused(unavailable / store_unavailable)` | try later under a new key |
 | `refused(invalid_params / unsupported / bad_request / tool_changed)` | fix the call; list again if the tool may have changed |
 | `uncertain {call_id}` of `list` | list again under a new key; close the first `not_happened` with basis `no_effect` (§6) |
 | `uncertain {call_id}` of `invoke` | the tool may have run. Settle it ([`tool.md`](tool.md) §6) before sending it again |
-| `refused(ending)` [new] | nothing was sent; this executor takes no new call. Use another MCP executor |
+| `refused(ending)` | nothing was sent; this executor takes no new call. Use another MCP executor |
 
 ## 6. Effects
 
 - **Effect class:** the executor's, fixed at creation from its definition: `nonrepeatable` unless the definition names
-  a weaker one for a server known to honour it [now]. For every class but
-  `read` the call's `call_id` travels as `_meta.idempotencyKey` [now]; `deduplicated` means the
-  server honours it.
+  a weaker one for a server known to honour it. For every class but `read` the call's `call_id` travels as
+  `_meta.idempotencyKey`; `deduplicated` means the server honours it.
 - **`list`** is `effect_free` and `repeat_safe`: an unknown one is closed `not_happened` with basis `no_effect`
   ([`tool.md`](tool.md) §5).
 - **`invoke`** is `repeat_safe` only if the definition also says a repeat is safe under concurrent callers; `idempotent`
-  alone does not. Settled by `never_started`; `inspected` only while fenced, with evidence from the server's side that
-  decides what the tool did (the executor cannot judge it; the caller's evidence is recorded); or `superseded {by}`
-  under the conditions of [`tool.md`](tool.md) §6 (fenced, `by` through the same end), where the definition states
-  superseding is safe for this server, `by` has the same `operation`, `input`, principal and scope, and `by`'s result is
-  `ok {error: false}` with no `rpc_error`. Otherwise `may_still_complete`, and the caller may still close it `happened`.
+  alone does not. It is settled by `never_started`; by `inspected` only while fenced, with evidence from the server's
+  side that decides what the tool did; or by `superseded {by}` under the conditions of [`tool.md`](tool.md) §6, where
+  the definition states superseding is safe for this server, `by` has the same `operation`, `input`, principal and
+  scope, and `by`'s result is `ok {error: false}` with no `rpc_error`. Otherwise `may_still_complete`, and the caller
+  may still close it `happened`.
 - **Kept:** each answer until its key is released; in the effect ledger, the request without `cred` and the result body
-  up to 64 KiB [now, `docs/spec/programs.md` §5.1].
+  up to 64 KiB (`docs/spec/programs.md` §5.1).
 
 ## 7. Concurrency
 
 - **Order:** answers come in any order.
 - **Repeat:** the recorded answer. A new key is a new call; [`tool.md`](tool.md) §6 says when that is safe.
-- **`cred` and the call's identity:** a renewed reference for the **same principal, resource and scope** leaves the
-  same call [now, where any `cred` does]. [new] The identity includes the principal and scope the
-  reference stands for (never the secret): the same key with a reference of another principal or scope is
-  `refused(conflict)`.
-- **A list is the caller's.** The executor keeps none, so a caller's list is never stale by someone else's doing; it is
-  stale when the server changed, which `fingerprint` shows.
+- **`cred` and the call's identity:** the identity includes the principal and scope the reference stands for, never
+  the secret. A renewed reference for the **same principal, resource and scope** is the same call; the same key with a
+  reference of another principal or scope is `refused(conflict)`.
+- **A list is the caller's.** The executor keeps none, so a caller's list is never stale by someone else's doing; it
+  is stale when the server changed, which `fingerprint` shows.
 
 ## 8. Lifecycle
 
-- **Creation:** by a Provider or a creator, with `server`, `resource`, the class, and [new] `ends`, `tools_fixed` (with
-  the fixed digests), the stated limits and the management end (or none), all fixed then.
-- **Ending words (README §6)** [new] (decision A1 of 28 December): only the `Stop` notice, and only through the
-  management end. A `Stop` through any other end, a second `Stop`, and every other notice are read and have no effect
-  (`tool.md` §8); an executor created with no management end accepts no `Stop` and is ended by its creator's
-  lifecycle. After `Stop` it takes no new call: each is answered `refused(ending)`, except a repeat (its recorded
-  answer) and, for classes other than `read`, `check_effect`, `record_resolution`, `unsettled` (served, so callers can
-  still settle `uncertain` calls). Calls read before `Stop` are served and answered as usual, `uncertain` included.
-  Then every end is given back and the executor ends; a call that reaches an end after that comes back to its sender
-  unread (`returned`). Unsettled calls stay in the effect ledger, where the operator settles them (`tool.md` §3); MCP
-  has no `reconcile` that could settle them first. **Three facts, kept apart:** `Stop` accepted (read through the
-  management end); the executor ended (every end given back, terminated); the server sessions closed. A server session
-  is the Worker's, never committed: it ends by the Worker's own rule (§8, `mcp_session_idle_s`, on failure, at the
-  Worker's exit), not when the executor ends, and a call in flight at the server is not recalled.
-- **Lifetime and clean-up:** an answer leaves when its key is released or its end given back; a narrowed or derived end
-  leaves with its channel; a Worker's server session ends after `mcp_session_idle_s` (300 s) idle [now]; ledger rows as [`tool.md`](tool.md) §8. Unsettled calls never leave by clean-up.
+- **Creation:** by a Provider or a creator, with `server`, `resource`, the class, `ends`, `tools_fixed` (with the
+  fixed digests), the stated limits, `timeout_s` (**[v0.1]** 1..300 s) and the management end (or none), all fixed
+  then (`tool.md` §8).
+- **Ending words (README §6)** (decision A1 of 28 December): only the `Stop` notice, and only through the management
+  end. A `Stop` through any other end, a second `Stop`, and every other notice are read and have no effect (`tool.md`
+  §8). An executor created with no management end accepts no `Stop` and is ended by its creator's lifecycle. After
+  `Stop` it takes no new call: each is answered `refused(ending)`, except a repeat (its recorded answer) and, for
+  classes other than `read`, `check_effect`, `record_resolution`, `unsettled`. Calls read before `Stop` are served and
+  answered as usual, `uncertain` included. Then every end is given back and the executor ends. A call that reaches an
+  end after that comes back to its sender unread (`returned`). Unsettled calls stay in the effect ledger, where the
+  operator settles them (`tool.md` §3).
+- **Three facts, kept apart:** `Stop` accepted; the executor ended (every end given back, terminated); the server
+  sessions closed. A server session is the Worker's, never committed. It ends by the Worker's own rule (idle,
+  failure, exit), not when the executor ends, and a call in flight at the server is not recalled.
+- **Late answers [v0.1]** (README §8c). A server response that comes after `timeout_s` is never read: the client ends
+  that stdio process, or drops that HTTP session and never reuses it. The call stays `uncertain` and is never sent
+  again. A caller's own deadline ends its wait, not the call; the executor still answers and records.
+- **Lifetime and clean-up:** an answer leaves when its key is released or its end given back; a narrowed or derived
+  end leaves with its channel; ledger rows as [`tool.md`](tool.md) §8. Unsettled calls never leave by clean-up.
 
 ## 9. Limits
 
 - **Size:** an answer is at most `bounds.result()` (255 KiB at the default commit limit). A larger `invoke` answer is
-  cut to `ok {truncated, bytes}` (classes other than `read`) [now]. [new] A
-  larger `list` is cut at a tool boundary, with `next`.
-- **Wait:** `timeout_s` (default 30 s, committed at creation; [now] the Worker's `mcp_timeout_s`) per request; past it,
-  `uncertain`. `mcp_session_idle_s` (300 s) is the Worker's own resource rule and changes no outcome (README §8a).
+  cut to `ok {truncated, bytes}` (classes other than `read`). A larger `list` is cut at a tool boundary, with `next`.
+- **Wait:** `timeout_s` (default 30, committed at creation) per request; past it, `uncertain`. It is a synchronous wait
+  inside one activation, not a timed duty; **[v0.1]** its bound of 300 s keeps it inside an
+  activation's budget.
 - **What differs by server:** its tools and their schemas, per principal; the class; `dedup_ttl_ms` and
-  `effect_deadline_ms` if the operator states them [now]; the transport (stdio or HTTP), which
-  callers never see.
+  `effect_deadline_ms` if the operator states them; the transport (stdio or HTTP), which callers never see.
 
 ## 10. Examples
 
@@ -288,7 +294,7 @@ self.call(ctx, s.auth, {"op": "acquireCredential", "resource": "mcp"}, "credenti
 self.call(ctx, s.mcp, {"op": "invoke", "operation": "word_stats",
                        "input": {"text": job.req["text"]}, "cred": s.cred}, "invoke", name)
 ...
-if "ok" in out and out["ok"]["error"]:          # in the handler: [new] the tool ran and failed
+if "ok" in out and out["ok"]["error"]:          # in the handler: the tool ran and failed
     self.answer_later(ctx, job, P.ok({"failed": out["ok"]["content"]}))
 elif "uncertain" in out:                        # keep P.uncertain_call(out), or hand a resolver up
     ...
@@ -298,276 +304,180 @@ elif "uncertain" in out:                        # keep P.uncertain_call(out), or
 
 # Part II: reference implementation (`entelia/mcp`)
 
-`Mcp` is a [`tool.md`](tool.md) Part II `ToolService`: it reuses the shared bookkeeping, handlers H1–H15 and the states
-`SERVE`, `RECOVER`, `ADOPT`. What follows is MCP's own, [new] including its states `ENDING` and `ENDED`.
+## II.1 What it provides
 
-## II.1 Contracts
+`Mcp` (`__init__.py`) is a [`tool.md`](tool.md) Part II `ToolService`: one MCP server's tools as two operations,
+`list` and `invoke`, plus `describe`, `narrow`, `derive` and, for non-read classes, settlement. It reuses the shared
+handlers H1–H16 and the shared states `SERVE`, `RECOVER`, `ADOPT`, `WAKE`. Its own states are `ENDING` and `ENDED`.
 
-- **Provided:** Part I (`list`, `invoke`, [new] `describe`, `narrow`, `derive`, the settlement operations unless `read`).
-- **Required (other executors):** none by call. A `cred` is a reference issued by Auth (`auth.md` §4); MCP never calls
-  Auth, it resolves the reference in its own Worker (`credentials.resolve`, `__init__.py:139`).
-- **Required outside Entelia:** the MCP server through an `McpClient` (stdio or HTTP), as the Worker's `mcp_servers`
-  configures it; the trust domain's credential store, read only; the effect ledger unless `read`.
+**Required:** no executor by call; a `cred` is a reference issued by Auth (`auth.md` §4), resolved in MCP's own Worker
+(`credentials.resolve`). It spawns `std.wait` for adoption only, through the shared `WAKE` (`timing.md`). Outside Entelia: the MCP server through an
+`McpClient` (stdio or HTTP) as the Worker's `mcp_servers` configures it; the trust domain's credential store, read
+only; the effect ledger unless `read`.
 
 ## II.2 Message inventory
 
-**Received on a calling end** (bound or plain) **or a resolver end:**
+| Message | Direction, end | Keyed | Answer forms |
+|---|---|---|---|
+| `call list` | in, bound or open end | yes | `ok {tools, left_out?, fingerprint, next?}`; refusals of §5; `uncertain` (lost Worker, non-read classes) |
+| `call invoke` | in, bound or open end | yes | `ok {content, structured?, error, omitted?, rpc_error?}`; refusals of §5; `uncertain {call_id}` |
+| `call describe` | in, bound or open end, `manage` | yes | `ok` (§4.3) |
+| `call narrow`, `derive` | in, bound end | yes | `ok {ep}`; `unsupported`, `unbound`, `bad_request` |
+| `call` settlement | in, calling or resolver end (non-read) | yes | `tool.md` §4.2 |
+| `call` other op (`reconcile` included) | in | yes | `refused(unknown_op)` |
+| any `call` through an unbound plain end | in | yes | `refused(unbound)` |
+| any new `call` after `Stop` | in | yes | `refused(ending)` |
+| `Stop` | in, `manage` (accepted once) or any other end (no effect) | no | none |
+| `release`, `reply`, other notices, uninterpretable | in | — | as `tool.md` §II.2 |
+| `reply`, a narrowed or derived end with its `ok`, resolver ends, `close` | out | — | — |
+| spawn of a `std.wait` (adoption); a Wait's end given back | out, by `WAKE`; given back by `WAKE` or `ENDING` **[change 2]** | — | `woke {id}` (`timing.md` Part I) |
+| every end given back over itself | out, in `ENDING` | — | — |
 
-| Kind | Variants |
-|---|---|
-| `call list` | valid; through an unbound end; a repeat; envelope cases (`tool.md` §II.2) |
-| `call invoke` | valid; `operation` not text or `input` not an object; a tool outside the end's list; through an unbound end; with `expect`; a repeat with another principal's `cred` |
-| `call describe`, `narrow`, `derive` [new] | valid; `narrow`/`derive` with `ends: open`; through an unbound end; malformed `tools` |
-| `call` settlement | class `read`; class not `read`; through a resolver |
-| `call` other op (`reconcile` included) | unknown op |
-| `release`, `reply`, notices (`withdraw`, …), uninterpretable | as `tool.md` §II.2 |
-| `Stop` | [new] through `manage` (accepted once); through any other end (no effect) |
-| `call` through `manage` [new] | `describe`; any other op (`not_permitted`) |
-| any `call` after `Stop` [new] | a repeat; a settlement call; any other (answered `ending`) |
+## II.3 Handlers
 
-**Sent:** `reply`; a narrowed or derived end with its `ok` [new]; resolver ends; `close` of given-back channels; [new]
-in `ENDING`, every end given back over itself.
+The envelope rows H1–H16 of `tool.md` §II.3 come first. X1–X7 are taken while `stopping` is false; X14–X15 replace
+them once it is true; X13 comes before both.
 
-## II.3 State schema
+| Handler | Message | Checks | State change | Code function |
+|---|---|---|---|---|
+| X1 [now] | `call`, any op but settlement through a resolver, `describe` included | calling end not in `narrowed`, not `manage`, `ends: bound` | answer later `refused(unbound)` | `Mcp.asked` → `tools_of` |
+| X2 [now] | `call invoke` | `operation` text, `input` object, `expect` text; the tool in the end's list | answer later `refused(bad_request \| not_permitted)` when a check fails | `Mcp.asked` → `malformed` |
+| X3 [now] | `call list` / `invoke`, valid | as X2; `list`: `limit ≥ 1`, `cursor` ours | `work += Job` | `Mcp.asked` → `ToolService.asked` |
+| X4 [now] | `call describe` | envelope | `work += Job` | `Mcp.asked` → `ToolService.asked` |
+| X5 [now] | `call narrow` / `derive` | `ends: open` → `refused(unsupported)`; `narrow`: `tools` a non-empty distinct list of text, else `refused(bad_request)` | `work += Job`, or answer later that refusal | `Mcp.asked` → `malformed` |
+| X6 [now] | `call` settlement | resolver rights (H6) | `work += Job` | `ToolService.asked` |
+| X7 [now] | `call reconcile` | — | answer later `refused(unknown_op)` | `Mcp.asked` |
+| X10 [now] | `Stop` through an end other than `manage`, or a second `Stop`; other notices | — | `strays += 1` | `Mcp.on_stop`, `Service.on_other` |
+| X12 [now] | `Stop` through `manage` | not `stopping` | `stopping = true` | `Mcp.on_stop` |
+| X13 [now] | `call` through `manage` | op ≠ `describe` → `refused(not_permitted)`; `describe` after `Stop` → `refused(ending)` | answer later the refusal, or `work += Job` | `Mcp.asked` |
+| X14 [now] | after `Stop`: a call with a kept entry (a repeat), or (non-read) `check_effect`, `record_resolution`, `unsettled` | `stopping` | `work += Job` | `Mcp.asked` |
+| X15 [now] | after `Stop`: any other well-formed `call` | `stopping` | answer later `refused(ending)` | `Mcp.asked` |
 
-`McpState` (`__init__.py:63-71`) is `ToolState` plus:
+## II.4 Private state
 
-| Field | Type, initial | Fact | Changed by | Created / removed | Invariant, max |
-|---|---|---|---|---|---|
-| `format` | `int`, 4 | layout | never | creation | constant |
-| `server` | `str`, `""` | the server's name in the Worker's `mcp_servers` | creator only | creation | constant |
-| `resource` | `str`, `"mcp"` | what a `cred` must be issued for | creator only | creation | constant |
-| `effect` | `str`, `"nonrepeatable"` | the class | creator only | creation | never changes (`__init__.py:89-90`) |
-| `ends` | `"open" \| "bound"`, `"bound"` | [new] whether ends are bound | creator only | creation | constant |
-| `timeout_s` | `int`, 30 | [new, 26 December] the wait per request past which a call is `uncertain`: a reference-implementation default (README §8a), committed here; [now] the Worker's `mcp_timeout_s` | creator only | creation | constant |
-| `narrowed` | `dict[Endpoint, list[str] \| None]`; initial: with `ends: bound`, each end the creator named → `None`; with `ends: open`, `{}` | [new] (`bound` only) by the executor's own end: its tools; `None` is every tool | creator; `SERVE` adds in the commit of a `narrow`/`derive` `ok`; `closed` removes | creation or `ok` / channel closed | each key a live end of this executor; a made end's list ⊆ its maker's; empty with `ends: open`, always; ≤ state bound |
-| `limits` | `{effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke: bool, supersedable_invoke: bool}` | [new] the server's stated guarantees (F1); [now] read from the Worker's configuration (`__init__.py:104-108`) | creator only | creation | constant |
-| `manage` | `Endpoint \| null`, `null` | [new] the management end (A1 of 28 December) | creator only; cleared when its channel closes | creation | never a key of `narrowed`; ≤ 1 |
-| `step` | `SERVE \| RECOVER \| ADOPT \| ENDING \| ENDED`, `SERVE` | [new] the control state (`tool.md` §II.5, §II.5a) | `ctx.enter` in state functions | creation | `ENDING`, `ENDED` only with `stopping` |
-| `stopping` | `bool`, `false` | [new] `Stop` came through `manage` | X12 | — | only false → true |
-| `fixed_tools` | `dict[str, str] \| None`, `None` | [new] with `tools_fixed: true`, each tool's name and `digest` | creator only | creation | constant |
+`McpState` is `ToolState` (`tool.md` §II.4) plus these fields. **Format 6 → 7** [change 1].
+
+| Field | Type, initial | Fact | Changed by | Invariant, max |
+|---|---|---|---|---|
+| `server` [now] | `str`, `""` | the server's name in the Worker's `mcp_servers` | creator only | constant |
+| `resource` [now] | `str`, `"mcp"` | what a `cred` must be issued for | creator only | constant |
+| `effect` [now] | `str`, `"nonrepeatable"` | the class | creator only | constant |
+| `ends` [now] | `"bound" \| "open"`, `"bound"` | whether ends are bound | creator only | constant |
+| `timeout_s` [now] | `int`, 30 | the wait per request, past which a call is `uncertain` | creator only | constant; [change 3] 1..300 |
+| `narrowed` [now] | `list[Bound {end, tools: [str] \| None}]`, the ends the creator named | with `ends: bound`, the ends that carry rights and their tools (`None`: every tool) | creator; `SERVE` adds in the commit of a `narrow`/`derive` `ok`; `closed` removes | each a live end; a made end's tools ⊆ its maker's; empty with `ends: open` |
+| `limits` [now] | `Limits {effect_deadline_ms?, dedup_ttl_ms?, repeat_safe_invoke, supersedable_invoke}` | the server's stated guarantees (F1) | creator only | constant |
+| `manage` [now] | `Endpoint \| None`, `None` | the management end | creator; cleared when its channel closes | never in `narrowed` |
+| `stopping` [now] | `bool`, `false` | `Stop` came through `manage` | X12 | only false → true |
+| `fixed_tools` [now] | `dict[str, str] \| None`, `None` | with `tools_fixed: true`, each tool's name and `digest` | creator only | constant |
 
 No secret, URL credential or tool list for callers is ever in the state.
 
-## II.4 Handlers
+## II.5 State functions
 
-X1–X7 are taken while `stopping` is false; [new] X14–X15 replace them once it is true (X13 in both, before X1); the
-others always, in every control state. "Answer later" is recorded in `answers` and sent by K1 of the next state
-function. The envelope
-rows H1–H7 of `tool.md` §II.4 come first; then:
+| State | One responsibility | Entry condition | Outside calls | Commits | Next state | Recovery, Worker lost before / after each commit | Code function |
+|---|---|---|---|---|---|---|---|
+| `SERVE` [now] | serve each call once: `list`, `invoke`, `describe`, `narrow`, `derive`, settlement | as `tool.md` | `connect` (configuration, the connection's own secret); `credentials.grant` and `credentials.resolve` (the store, read only); `client.session` (`initialize`, then `tools/list` and/or `tools/call`); the ledger unless `read` | per call, as `tool.md` §II.5.3 | `RECOVER`; `select` (`ENDING`, `ADOPT`, `WAKE`); else rest | `tool.md` §II.5.3; `nonrepeatable`: after the intent and before the reservation `never_started`, after it `uncertain`, never sent again. Sessions are the Worker's: a replacement Worker opens its own | `ToolService.serve` → `serve_call`, `Mcp.invoke`, `list_tools`, `call_tool`, `Mcp.local` |
+| `ENDING` [change 2] | give every end back once `Stop` came and nothing is owed | `select_own`: `stopping` | transfer of each live Wait's end (cancel) | (b) one: the Waits given back; (c) one: the give-back with `enter(ENDED)` | `SERVE` (guard a), `ENDED` | before (c): the messages are read again and (a) or (c) holds again; after: `ENDED` | `Mcp.ending` |
+| `ENDED` [now] | terminate | entered by `ENDING` | — | the first commit of an activation with no end in view | — | checked again | `Mcp.ended` |
+| `RECOVER`, `ADOPT` [now]; `WAKE` [change 2] | as `tool.md` §II.5.2 | | | | | | `ToolService.recovering`, `adopting`, `waking` |
 
-| # | Contract | Message type | Endpoint | Authority | Validation | State mutation | Disposition | Then |
-|---|---|---|---|---|---|---|---|---|
-| X1 | §3, §4.3 | `call` any op but settlement through a resolver, `describe` included (D1 of 28 December) | calling end ∉ `narrowed`, ≠ `manage`, `ends: bound` | none: unbound | [new] end lookup | answer later `refused(unbound)` | consume | K1 sends |
-| X2 | §4.2 | `call invoke` | bound or open end | `operation` in the end's list | [new] `operation` text, `input` object; the tool in `narrowed[via]` | answer later `refused(bad_request \| not_permitted)` when it fails | consume | K1 sends |
-| X3 | §4.1, §4.2 | `call list` / `invoke`, valid | bound or open end | as X2 | as above | `work += Job` | consume (or defer by H5) | `SERVE` step 7 |
-| X4 | §4.3 | `call describe` [new] | bound or open end, or `manage` | — | envelope | `work += Job` | consume | `SERVE`, local |
-| X5 | §4.4 | `call narrow` / `derive` [new] | bound end | the maker's list | `ends: open` → `refused(unsupported)`; else (`narrow`) `tools` not a non-empty distinct list of text → `refused(bad_request)` | `work += Job` when both pass; else answer later that refusal | consume | `SERVE`, local |
-| X6 | §4.5 | `call` settlement | calling or resolver | resolver rights (H6) | envelope | `work += Job` | consume | `SERVE`; `read` → `unknown_call` |
-| X7 | §5 | `call` other op | any | — | `op ∉ OPS` | answer later `unknown_op` | consume | K1 sends |
-| X8 | `tool.md` §4.1 | `release` | calling | — | H9–H11 | as H11 | consume / defer by H10 | — |
-| X9 | README §8a | `reply` | any | — | never correlated (MCP makes no calls) | `strays += 1` | consume | — |
-| X10 | §8 | `Stop` through any end but `manage`, or through `manage` once `stopping`; `withdraw`, other notices | any | — | well-formed | [now] none; [new] `strays += 1` | [now] defer, no condition (H14); [new] consume, no effect | — |
-| X12 | §8 | `Stop` [new] | `manage` | management | well-formed; not `stopping` | `stopping = true` | consume | `SERVE` → `ENDING` |
-| X13 | §3 | `call` other than `describe` [new] | `manage` | none for it | op ≠ `describe` | answer later `refused(not_permitted)` | consume | the state function sends |
-| X14 | §8 | `call`, after H1–H7: a repeat of a kept call (same end, key, request), or (class not `read`) `check_effect`, `record_resolution`, `unsettled` [new] | calling or resolver (H6) | as before `Stop` | `stopping` | `work += Job` (a repeat is answered from `record`) | consume (or defer by H5, taken once `SERVE` has served `work`) | `SERVE` |
-| X15 | §8 | any other well-formed `call` (a new `list`, `invoke`, `describe`, `narrow`, `derive`, `resolver`) [new] | any | — | `stopping`; well-formed (else H1–H4) | answer later `refused(ending)` | consume: an unread call would block the give-back (README §8a) | K1 sends |
-| X11 | README §8a | uninterpretable | any | — | — | `strays += 1` | consume | — |
+**`LIST` and `INVOKE` are the two step sequences of `SERVE`, not states.** Each is one call to the same server,
+answered in one commit by the same class path, with nothing left pending. A state each would add an activation at
+every switch and no recovery point (README §8a: one serving state for independent calls).
 
-## II.5 State function `SERVE`
+**`select_own`** (renamed from `Mcp.after_serving`, [change 1]): `ENDING` when `stopping`; else `None`.
 
-The `SERVE` of `tool.md` §II.5.1, with MCP's steps.
+**`SERVE`, the steps of one call** (`serve_call`; the class path of `tool.md` §II.5.3). Guards per call: `repeated`
+(`Mcp.repeated`: a renewed reference of the same principal and scope gets the recorded answer, `renewed`) → the bound
+→ `unfit` (the principal and scope of `cred` read from the store into the identity, never the secret;
+`store_unavailable` on failure) → `reachable` (`connect`; `Unresolvable` leaves the call to another Worker) → the
+ledger. A `nonrepeatable` executor records an intent for `list` too (`tool.md` §6: one class).
 
-1. **Meaning.** Answer each `list`, `invoke`, `describe`, `narrow`, `derive` read, as the shared `SERVE`.
-2. **Precondition.** As `tool.md` §II.5.
-3. **Guards in priority order.** As `tool.md`; per call: `repeated` → (`nonrepeatable`: `unresolved_effects` bound) →
-   `reachable` (`connect`, `__init__.py:121-122`) → the ledger usable.
-4. **State read and changed.** As `tool.md`, plus `narrowed` [new].
-5. **Channel operations.** `reply`; [new] for `narrow`/`derive`, `ctx.duplicate` of the asking end, transferred with the
-   `ok`; resolver ends; `close`.
-6. **Backend operations.** `connect` (configuration, the connection's own secret); `credentials.resolve` (the store);
-   `client.session` (`initialize`, then `tools/list` and/or `tools/call`); the ledger unless `read`.
-7. **Execution order and commits.** Steps 1–3 and 5–6 of `tool.md` §II.5. Step 4, per call:
-   - **`nonrepeatable`** (the default): `list` and `invoke` both go through an intent, because a `nonrepeatable` Tool
-     has no reads (`std/src/entelia_std/tool.py:94-95`). [new] Before the intent, `invoke` reads the principal and scope
-     of `cred` from the store (never the secret) into the call's identity. **Commit** the intent; then `invoke`
-     (`__init__.py:124-155`):
-     1. Connect; the store unreadable → `refused(store_unavailable)`.
-     2. `list`: one session with `tools/list` (no cursor), as the connection's own credential; a JSON-RPC error →
-        `refused(unauthorized | server_error)`; else the listing, with what cannot be held left out. [new] From the
-        server cursor in `cursor`, follows `nextCursor` within the session until `limit` or the answer's room; with
-        `cred`; filtered by `narrowed[via]`; adds `digest` and `fingerprint`.
-     3. `invoke`: resolve `cred` for `resource` in the server's trust domain (`trusted`, `__init__.py:39-46`); failures →
-        `store_unavailable` or `bad_credential`. [new] With `expect`: `tools/list` first in the same session (or compare
-        with `fixed_tools`, sending nothing) and stop with `tool_changed` on a different digest. One session with
-        `tools/call {name, arguments, _meta.idempotencyKey: call_id}`.
-     4. Map: [now] `unauthorized` → refused; any JSON-RPC error or `isError` → `refused(tool_error)`; else `ok {content:
-        [text…], structured?}`, `structured` only if no part had text (`__init__.py:153-155`). [new] As Part I §5.
-     **Commit** the result and the reply.
-   - **`deduplicated`:** one commit per call; sent again with the same `_meta.idempotencyKey` after a lost Worker while
-     `dedup_ttl_ms` allows; then intent committed and `uncertain`.
-   - **`idempotent`, `read`:** one commit per call; sent again after a lost Worker. [now] `Uncertain` is retried 3 times
-     at once by `invoke_again`, then `refused(program_error)` for `idempotent` (`tool.py:349-358`); [new] `uncertain`.
-   - **`describe`, `narrow`, `derive`** [new]: local. `narrow`/`derive`: duplicate the asking end; `narrowed[mine] =
-     tools ∩ narrowed[via]` (or `narrowed[via]`); `ok {ep: mine.dual}`; **commit** all three together, so the new end is
-     recorded before any message can arrive on it (as Workspace `narrow` does).
-8. **Next control state.** As `tool.md` §II.5.1; [new] with `stopping` and nothing to serve, `ENDING` (§II.5a).
-9. **Rest or release.** As `tool.md`. `Unresolvable` (no configured server, transport or trust domain, or the
-   connection's secret not resolvable): nothing committed, another Worker serves.
-10. **Recovery, Worker lost:** as `tool.md` §II.5 item 10. For `nonrepeatable`: after the intent and before the
-    reservation, `never_started`; after it, `uncertain`, never sent again. Sessions are the Worker's, never committed: a
-    replacement Worker opens its own (`http.py:16-17`).
+- **LIST** (`Mcp.invoke` → `list_tools`):
+  1. Connect; the store unreadable → `refused(store_unavailable)`.
+  2. With `cred`, resolve it (`secret`): `bad_credential` / `store_unavailable`. Else the connection's own secret.
+  3. One session: `tools/list` from the server cursor in `cursor`, following `nextCursor` up to 64 pages, until
+     `limit` or the answer's room.
+  4. A JSON-RPC error → `refused(unauthorized | rejected: <code>)`; no usable answer (`Uncertain`) →
+     `refused(unavailable)`.
+  5. Filter by the end's tools; leave out what no state can hold (`left_out`); add each `digest`, the `fingerprint`,
+     and `next` at a tool boundary.
+- **INVOKE** (`Mcp.invoke` → `call_tool`):
+  1. Resolve `cred` for `resource` in the server's trust domain (`secret`): `bad_credential` / `store_unavailable`.
+  2. With `expect` and `fixed_tools`: compare, sending nothing; a different digest → `refused(tool_changed: …)`.
+     With `expect` and no `fixed_tools`: `tools/list` first in the same session; `tools/call` only if the tool is
+     there unchanged, else `refused(tool_changed: …)`.
+  3. `tools/call {name, arguments, _meta.idempotencyKey: call_id}` (the key for every class but `read`).
+  4. Map as §5: `Uncertain` during the listing → `refused(unavailable)`; after `tools/call` → `Unknown`, which is
+     `uncertain`; an `error` → `rpc_error` (`refused(unauthorized | unsupported | invalid_params: …)` or
+     `ok {error: true, rpc_error}`); a result → `ok {content, structured?, error, omitted?}` (`parts`).
+- **Local:** `describe` (`Mcp.act_local` → `Mcp.describe`); `narrow`, `derive` (`Mcp.local`): duplicate the asking
+  end, record `Bound(mine, tools)`, `ok {ep}`, all three in one commit, so the new end is recorded before any message
+  can arrive on it.
 
-## II.5a Ending: states `ENDING` and `ENDED` [new]
+**`ENDING` in order** (`Mcp.ending`):
+- (a) `work`, `answers` or an `INTENT` entry (X14's repeats and settlement calls, read in this activation) → enter
+  `SERVE`.
+- (b) A live Wait → give back its end (`timing.md` rule B7), commit [change 2].
+- (c) Give every end back (bound, plain, resolver, `manage`), close each channel given back with nothing unread, and
+  `enter(ENDED)`. `UNCERTAIN` entries stay in the ledger. No server session is closed.
 
-[now] one state function. [new] MCP's control states (README §8a): the shared `SERVE`, `RECOVER`, `ADOPT`
-(`tool.md` §II.5), and its own `ENDING` and `ENDED`. MCP has no retry scheduling and no sweep, so serving keeps no
-other state.
+Callers that keep sending settlement calls keep MCP between `SERVE` and `ENDING` as long as they send; each is
+answered.
 
-| State | Responsibility | Waits for | Sends | Next |
-|---|---|---|---|---|
-| `SERVE` | serve each call once (§II.5) | calls | replies | shared; `ENDING` when `stopping` and nothing is owed |
-| `ENDING` | give every end back once `Stop` came and nothing is owed | `work`, `answers`, `INTENT` empty | every end given back | `SERVE` (something to serve), `ENDED` |
-| `ENDED` | terminate | no end in view | — | — |
+### II.5.1 Backend interface
 
-**`ENDING`.**
-1. **Meaning.** End after `Stop` through `manage` (A1 of 28 December).
-2. **Precondition.** `stopping` (X12), entered by `SERVE` when it had nothing to serve.
-3. **Guards in priority order.** (a) a job in `work`, an answer owed or an `INTENT` entry (X14's repeats and settlement
-   calls, X15's refusals, read in this activation) → enter `SERVE`; (b) otherwise give every end back.
-4. **State.** None changed but `step`.
-5. **Channels.** K's; `transfer(e, via=e)` of every end it holds (bound, plain, resolver and `manage`).
-6. **Backend.** None. No server session is closed: sessions are the Worker's (§II.6).
-7. **Commits.** (b): one, the give-back with `ctx.enter(ENDED)`. `UNCERTAIN` entries stay in the ledger, where the
-   operator settles them (`tool.md` §3).
-8. **Next.** `SERVE` or `ENDED`.
-9. **Rest.** Never while it holds an end. Callers that keep sending settlement calls keep MCP between `SERVE` and
-   `ENDING` as long as they send; each is answered.
-10. **Recovery.** Lost before the give-back commit: the messages are read again and (a) or (b) holds again. After:
-    `ENDED`.
-
-**`ENDED`.** Terminate in the first commit of an activation with no end in view; else Rest.
-
-## II.6 Backend interface
-
-**[now] `McpClient`** (`backend.py:38-42`): `session(server, requests, secret) -> [response]`: one MCP session,
-`initialize` first, then each JSON-RPC request; an `initialize` that fails answers every request with that error. It
-raises `Uncertain` for a request sent whose response never came (`backend.py:18-21`, `backend.py:34-35`).
+**`McpClient`** [now] (`backend.py`): `session(server, requests, secret) -> [response]`: one MCP session, `initialize`
+first, then each JSON-RPC request. A request may be a function of the responses so far (`next_request`): a listing
+that follows `nextCursor`, or a call sent only if the listing just before shows the tool unchanged. It raises
+`NotSent` when nothing reached the server (not started, connect failed, `initialize` refused) and `Uncertain` for a
+request sent whose response never came.
 
 | Client | Sessions | Failure mapping |
 |---|---|---|
-| `StdioClient` (`client.py`) | one process per server and credential digest, reused; ended after `mcp_session_idle_s` (300 s), on failure, after `Uncertain`, at exit (`client.py:6-10`) | write fails before sending → reopen once (`client.py:141-148`); process closes or answer unreadable after sending → `Uncertain` (`client.py:182-192`); minimal environment, credential as `MCP_TOKEN` (`client.py:90`) |
-| `HttpClient` (`http.py`) | one session per URL and credential digest; 404 on the session id → reopened and sent once more (`http.py:126-131`) | connect error → error answer (`http.py:85-86`); other transport error after sending → `Uncertain` (`http.py:87-89`); 401/403 → `unauthorized` with `WWW-Authenticate` (`http.py:91-93`); status ≥ 500 or no readable answer → `Uncertain` (`http.py:132-134`) |
+| `StdioClient` (`client.py`) | one process per server and credential digest, reused; ended after `mcp_session_idle_s` (300 s), on failure, after `Uncertain`, at exit | a write that fails before sending → reopened once; the process closes, or no answer within `timeout_s`, or an unreadable answer after sending → `Uncertain`; minimal environment, credential as `MCP_TOKEN` |
+| `HttpClient` (`http.py`) | one session per URL and credential digest; 404 on the session id → reopened and sent once more | connect error → `NotSent`; other transport error after sending → `Uncertain`; 401/403 → `unauthorized`; status ≥ 500 or no readable answer → `Uncertain` |
 
-**[new] What a client must say.** Each result is one of: `NotSent` (could not start, connect or initialize),
-`Rejected(kind)` (401/403, JSON-RPC -32601/-32602), a JSON-RPC response (the tool ran: `result`, possibly `isError`, or
-another error code), or `Unknown` (sent, no usable answer). Any exception from the client counts as `Unknown`, except
-`NotSent`, which a client raises only when it knows nothing was written to the server.
+**[change 4]** A request from the server inside a session (a JSON-RPC message with a `method` and an `id`) is
+answered by the client at once: `ping` with `{}`, any other with error -32601. Both clients declare no client
+capabilities in `initialize`.
 
 **A client never decides** which end may name which tool, the call's identity, the answer to a recorded call, or when
-Entelia commits; it never sees a reference, only the resolved secret, and never writes it anywhere.
+Entelia commits. It never sees a reference, only the resolved secret, and never writes it anywhere.
 
-## II.7 Lifetime, clean-up, trust boundaries
+## II.6 Ends
 
-- `Kept` entries and ledger rows as `tool.md` §II.7; a `narrowed` entry leaves when its channel closes; [new] `manage`
-  when its channel closes (after that the executor can no longer be stopped).
-- A server session is the Worker's and ends after `mcp_session_idle_s`, on failure or after `Uncertain`.
-- Trust boundaries: the tool list of an end is enforced only by this Worker's code (§3); the reference is resolved only
-  for `resource` and the server's trust domain by this Worker's code, which reads the store directly.
+- **Obtained:** its channel from creation; `narrowed` ends and `manage` named by the creator; the parent end of each Wait `WAKE` spawns.
+- **Passed:** a narrowed or derived end, a duplicate of the asking end, with its `ok` (`Mcp.local`); resolver ends
+  (`tool.md`).
+- **Given back:** live Waits by `WAKE` or `ENDING`; every end in `ENDING`; a session's derived ends by the session when its target
+  ends (`session.md` §4.4).
+- **Narrowed:** `narrow` gives the intersection of the asked tools and the asker's; `derive` the asker's tools; a plain
+  duplicate of a bound end gets nothing (X1). Ends stay bound per session target as now.
 
-## II.8 Traces
+## II.7 Lifecycle, timed behaviour, late answers
 
-1. **Normal:** `call(0, list {cred: c})` → `ok {tools, fingerprint: f}`; `call(1, invoke {operation: "send", input, cred:
-   c})` → commit intent `call_id=k` → reserve → `tools/call` with `_meta.idempotencyKey: k` → result → commit,
-   `ok {content, error: false}`.
-2. **Refused:** `call(2, invoke …)` with an expired reference → `refused(bad_credential)`; nothing sent. Through a plain
-   duplicate of a bound end → X1 records `refused(unbound)`; K1 sends it; nothing recorded.
-3. **Partly failed:** the tool answers `isError: true` → `ok {content: [{type: text, text: "quota exceeded"}], error: true}`.
-4. **Stopped:** the HTTP connection drops after the POST → `Uncertain` → `uncertain {call_id: k}`; the session is closed
-   and never reused. [new] **Ended:** the creator sends `Stop` through `manage`: X12 sets `stopping`. `SERVE`
-   answers an `invoke` read before `Stop` (commit), K1 a new `invoke` `refused(ending)` (X15), `SERVE` a `check_effect`
-   on `k` (X14); then `ENDING`, with nothing owed, gives every end back (commit); `ENDED` terminates. `k` stays `UNCERTAIN` in the ledger for the operator. The Worker's stdio session ends after
-   `mcp_session_idle_s`.
-5. **Recovered:** Worker lost after the reservation of `k` → next Worker: `uncertain {call_id: k}`, never sent again;
-   the caller settles it or hands a resolver up.
-6. **[new] Registry holder:** a plain end from a Registry `lookup` of a `bound` executor → `describe` → X1 records
-   `refused(unbound)`; the holder reads only the Registry entry's description.
+- **Lifetime:** `Kept` entries and ledger rows as `tool.md` §II.7; a `narrowed` entry leaves when its channel closes;
+  `manage` when its channel closes (after that the executor can no longer be stopped). A server session is the
+  Worker's and ends after `mcp_session_idle_s`, on failure or after `Uncertain`.
+- **Timed behaviour:** no timed setting of its own. `timeout_s` is a synchronous backend wait. Adoption is the shared
+  setting (`tool.md` §II.7), Pattern B; a live Wait is given back in `ENDING` [change 2].
+- **Late answers:** a server response after `timeout_s` is never read; the stdio process is ended, or the HTTP session
+  dropped (`StdioClient.session`, `HttpClient.session`). A stale `woke` is dropped (H16).
+- **Trust boundaries:** the tool list of an end is enforced only by this Worker's code (§3). The reference is resolved
+  only for `resource` and the server's trust domain, by this Worker's code, which reads the store directly.
 
-## II.9 [now] versus [new], and gaps
+## II.8 Replaceability
 
-**Where Part I's [now] statements are in the code** (moved out of Part I):
-- §1: `__init__.py:63-71`, `backend.py:15-16`.
-- §3: `__init__.py:138-145`, `backend.py:10-13`.
-- §4.1: `__init__.py:131`, `__init__.py:134-137` (`ToolEntry`), `__init__.py:49-60` (`left_out`).
-- §4.3: `__init__.py:92-94` (no reconcile).
-- §5: `list`: `store_unavailable` `__init__.py:128-129`, `unauthorized` `__init__.py:133`; `invoke`:
-  `store_unavailable` `__init__.py:140-141`, `bad_credential` `__init__.py:142-145`, `unauthorized`
-  `__init__.py:149-150`, `tool_error` `__init__.py:151-152`; `uncertain` `backend.py:18-21`.
-- §6: `__init__.py:67-71`, `__init__.py:89-90`, `__init__.py:146-148`.
-- §7: `__init__.py:118-119`.
-- §8: `client.py:6-10`.
-- §9: `std/src/entelia_std/bounds.py:151-173`, `__init__.py:104-108`.
-- §10: the example is `examples/compositions/word_count.py`.
-
-| # | [now] | [new] |
-|---|---|---|
-| 1 | `isError` → `refused(tool_error)` (`__init__.py:151-152`) | `ok {…, error: true}` |
-| 2 | server not started, connect error, failed `initialize` → `refused(tool_error)` or `server_error` (`client.py:95-98`, `http.py:85-86`, `__init__.py:132-133`) | `refused(unavailable)` |
-| 3 | every JSON-RPC error → `refused(tool_error)` | -32601/-32602 refused by name; other codes `ok {error: true, rpc_error}` |
-| 4 | content: only `text` of each part, `null` for any other part (`__init__.py:153`) | typed parts; other types named in `omitted` |
-| 5 | `structured` only when no part has text (`__init__.py:154-155`) | always when present |
-| 6 | `list` takes no `cred`; uses the connection's secret (`__init__.py:131`) | `cred` |
-| 7 | `list` reads only the first page of `tools/list` (`__init__.py:131`, `params: {}`) | follows `nextCursor`; `{limit?, cursor?}`, cut with `next` |
-| 8 | no revision of a tool or a list | `digest` per tool, `fingerprint` per answer |
-| 9 | no `describe` | `describe` |
-| 10 | every end may call every tool | `ends: bound` by default, with `narrow`/`derive`, plain duplicates unbound (X1); `ends: open` when chosen explicitly |
-| 11 | `invoke` input not checked: a non-object `input` goes to the server | `refused(bad_request)` by the handler (X2) |
-| 12 | `backend.py:10-12` says the connection's secret is used when a call carries no credential; the code refuses `invoke` without one (`__init__.py:144-145`) | the code's behaviour, and the comment corrected |
-| 13 | an `uncertain` `list` can only be settled `happened` by statement | `list` `effect_free`: closed with basis `no_effect` |
-| 14 | `cred` is left out of the identity, whatever principal it stands for (`__init__.py:118-119`) | principal and scope in the identity |
-| 15 | no check of a tool's digest at the call | `expect` → `tool_changed`; no re-list with `tools_fixed` |
-| 16 | `effect_deadline_ms`, `dedup_ttl_ms` from the Worker's configuration (`__init__.py:104-108`) | in state at creation |
-| 17 | `Stop`, `withdraw` and other notices deferred for ever (`keyed.py:187-191`) | read and ignored (X10); `Stop` through `manage` accepted (X12, `stopping`, `ENDING`) |
-| 18 | no management end, never ends | `manage`; `stopping`, states `ENDING`, `ENDED`; `refused(ending)`; `not_permitted` through `manage` (X13) |
-| 19 | `stopping` serves calls itself, as a second copy of `serve` | ending in its own state `ENDING`, which serves nothing; what is read after `Stop` is served by `SERVE` (README §8a, 26 December) |
-
-**Gaps found in the code.**
-- **A notice that reaches an MCP executor is never read** (`keyed.py:187-191`), so the channel it came on can never be
-  closed and a settled resolver with one unread never goes back ([`tool.md`](tool.md) §II.9).
-- `tools/list` pagination is ignored: tools after the server's first page are silently missing (`__init__.py:131`).
-- Non-text content parts become `null` in `content`, and `structuredContent` is hidden when any text exists
-  (`__init__.py:153-155`).
-- A stdio server whose command cannot be started raises from `subprocess.Popen` (`client.py:91-92`): nothing was sent,
-  yet a `nonrepeatable` executor answers `uncertain`, and an `idempotent` one `program_error`.
-- A connect error before sending is `refused(tool_error)`, the same name as a tool's own failure (`http.py:85-86`,
-  `__init__.py:151-152`).
-- `invoke` does not check that `operation` is text and `input` an object (`__init__.py:146-148`).
-- A same-key call with another principal's reference is taken as the same call (`__init__.py:118-119`).
-- The comment on credentials in `backend.py:10-12` does not match the code.
-
-## II.10 Tests
-
-**Implementation tests:**
-- one per row X1–X15: an unbound end refused with nothing recorded (X1); a bad `input` and a tool outside the end's list
-  refused by the handler (X2); `narrow` under `ends: open` (X5); a notice read, after which a given-back channel closes
-  (X10); [new] `describe` through a plain end of a `bound` executor `unbound` (X1); `Stop` through a bound end or a
-  duplicate of `manage` changes nothing (X10), through `manage` sets `stopping` (X12); `invoke` through `manage`
-  `not_permitted` (X13); after `Stop` a repeat and a settlement call served (X14), a new call `refused(ending)` and
-  nothing left unread at the give-back (X15);
-- `ENDING`: calls read before `Stop` answered first (by `SERVE`); a call read in `ENDING`'s activation sends it back to
-  `SERVE`; every end given back only with nothing owed; termination in the next; the Worker lost before and after
-  each commit;
-- `SERVE`: a narrowed end recorded in the commit of its `ok`, before any message on it; `expect` with a changed tool sends
-  no `tools/call`; with `fixed_tools`, no `tools/list`; the principal read before the intent; Worker lost after each
-  commit of `invoke` and of `list`: one answer per key, one `tools/call` at most;
-- a fake server (stdio and HTTP) for each row of the outcomes table: not started, connect refused, `initialize` error,
-  401, -32601, -32602, -32603, `isError`, connection dropped after the request, process killed after the request,
-  answer unreadable.
-
-**Protocol conformance (from Part I alone):**
-- every refusal and outcome by name; parts carried or named in `omitted`, nothing dropped silently;
-- listing: three pages; a tool too deep to hold; a list larger than the answer bound (cut with `next`); two credentials
-  with different tools; `fingerprint` changes exactly when a tool changes;
+An independent MCP executor honours Part I only: `list` and `invoke` with their answers and refusals by name; parts
+carried or named in `omitted`; `digest`, `fingerprint`, `next`; `ends` and narrowing; the identity rule for `cred`;
+`describe.listing`; `Stop` through `manage` only. It may use any MCP client or transport. Conformance from Part I
+alone:
+- every refusal and outcome by name; a fake server (stdio and HTTP) for each row of the outcomes table: not started,
+  connect refused, `initialize` error, 401, -32601, -32602, -32603, `isError`, connection dropped after the request,
+  process killed after the request, answer unreadable;
+- listing: three pages; a tool too deep to hold; a list larger than the answer bound (cut with `next`); two
+  credentials with different tools; `fingerprint` changes exactly when a tool changes;
 - narrowing: a narrowed end cannot invoke or see other tools; a narrowed end of a narrowed end is never wider; a plain
   duplicate of a narrowed end, and a Registry `lookup` of a `bound` executor, are `unbound` for every operation,
   `describe` included; an executor created without `ends` is `bound`;
@@ -575,22 +485,47 @@ Entelia commits; it never sees a reference, only the resolved secret, and never 
   changes nothing; a call after the give-back comes back `returned`;
 - identity: the same key with a renewed reference of the same principal gets the recorded answer; another principal's
   is `conflict`;
-- isolation: an executor written from Part I only (like `word_count.py`) calls a tool and handles every answer against
-  the stdio client, the HTTP client and an independently written fake MCP executor; no Registry, Provider or Agent; a
-  server or Worker restart is seen only through the published answers.
+- isolation: an executor written from Part I only (like `examples/compositions/word_count.py`) calls a tool and handles
+  every answer against the stdio client, the HTTP client and an independently written fake MCP executor; no Registry,
+  Provider or Agent.
+
+**Traces.**
+1. **Normal:** `call(0, list {cred: c})` → `ok {tools, fingerprint: f}`; `call(1, invoke {operation: "send", input,
+   cred: c})` → commit intent `call_id=k` → reserve → `tools/call` with `_meta.idempotencyKey: k` → result → commit,
+   `ok {content, error: false}`.
+2. **Refused:** an expired reference → `refused(bad_credential)`; nothing sent. Through a plain duplicate of a bound
+   end → X1 records `refused(unbound)`; upkeep sends it.
+3. **Partly failed:** the tool answers `isError: true` → `ok {content: [{type: text, text: "quota exceeded"}],
+   error: true}`.
+4. **Ended:** `Stop` through `manage` (X12). `SERVE` answers an `invoke` read before `Stop`; a new `invoke` is
+   `refused(ending)` (X15); a `check_effect` on `k` is served (X14); then `ENDING` gives back a live Wait, gives
+   every end back, and `ENDED` terminates. `k` stays `UNCERTAIN` in the ledger.
+5. **Recovered:** Worker lost after the reservation of `k` → next Worker: `uncertain {call_id: k}`, never sent again.
+
+## II.9 Changes from d0172a4
+
+1. **Shared changes of `tool.md` §II.9 (1, 2).** `Mcp.after_serving` → `select_own`; format 6 → 7. Regression:
+   `tests/test_state_formats.py`.
+2. **Ending gives back live Waits.** `Mcp.ending` gives back each live Wait's end in (b), then every end, without
+   waiting for own calls. Regression (`tests/test_mcp_reference.py`):
+   `test_ending_with_a_live_adoption_wait_gives_it_back_before_every_end`.
+3. **`timeout_s` within an activation.** `Mcp.check` refuses `timeout_s > 300`. Regression:
+   `test_creation_with_timeout_s_above_300_is_refused`.
+4. **Server requests answered.** `StdioClient._call` writes the answer to a server request read while it waits;
+   `_Session.request` posts it for one found in a response stream (`_answer`). `ping` gets `{}`, anything else
+   -32601, and the client goes on waiting for its own response. Regression (`tests/test_mcp_reference.py`, `tests/test_mcp_http.py`):
+   `test_a_server_ping_during_a_call_is_answered_and_the_call_completes`;
+   `test_a_sampling_request_from_the_server_is_refused_with_method_not_found`.
+
+**Gaps found in the code:** none open beyond these. Every gap of the earlier version of this file (notices never read,
+pagination ignored, non-text parts, `isError` refused, connect errors named `tool_error`, `input` unchecked, another
+principal's reference taken as the same call) is closed at d0172a4.
 
 ---
 
 ## Open questions
 
-Settled 26 December and written in above: C1 (`narrow` with `ends: bound`), B3 (`expect`), A5 (other JSON-RPC errors
-are `ok {error: true}`, apart from settlement), A2 (`list` stays under the executor's one class), the credential rule.
-Images and binary parts wait (decided earlier). Settled 27 December and written in above: C1 (`bound` by default,
-`open` an explicit choice), B3 (`expect` by default on approved dynamic calls, not atomic, no re-list with
-`tools_fixed`; `expect_field` in `listing`), C5 (no secret in commits, journal or messages), A1/A2 (`inspected` and
-`superseded` for `invoke`).
-Settled 28 December and written in above: A1 (`Stop` only through the management end fixed at creation; `refused(ending)`
-after it; `stopping`), D1 (`describe` through a plain end of a `bound` executor stays `unbound`; Registry metadata is not
-access).
+Settled 26 to 28 December and written in above: C1, B3, A5, A2, the credential rule, C5, A1/A2 (`inspected`,
+`superseded`), A1 (`Stop` through `manage`), D1, and the v0.1 scope (tools only).
 
-No open question is left in this file.
+None open in this file.

@@ -117,13 +117,14 @@ model do not change.
 ## Owner decisions of 28 December (the 25 questions on `a9419e5`)
 
 Accepting `Stop`, actually ending, and every outside resource being cleaned up are three different facts. A time limit
-never shows that an effect did not happen; a limit that needs real time uses the SDK's `RetryLater` with a stated time
-policy. No new shared protocol or SDK feature.
+never shows that an effect did not happen; a limit that needs real time uses a stated time policy. No new shared
+protocol or SDK feature. [v0.1: the time comes from a Wait or a waiting state (`timing.md`, README §8b), no longer from
+`RetryLater` rests.]
 
 - **A1** Model and MCP accept `Stop` only through the management end fixed at creation. **A2** Auth while stopping:
   `refused(ending)`; looking up recorded results and settling effects stay allowed. **A3** Interaction while stopping:
   a new `ask` is not shown; `refused(ending)`. **A4** no endless wait for a helper: a bounded number of `close` attempts
-  (time by `RetryLater` and a stated policy), then the helper is reported in `leftovers`, its duties and ends are
+  (timed by a stated policy, README §8b), then the helper is reported in `leftovers`, its duties and ends are
   handed over or given back lawfully, and the Agent ends only if it carries no unsettled duty itself. **A5** a stopping
   Configurator only finishes changes already in progress, safely. **A6** a Configurator may be stopped before `run`
   through the management end fixed at creation. **A7** resources left by a failed session creation have their own
@@ -338,7 +339,7 @@ Admin and Configurator:
 Agent:
 - `agent.py:98`: any end that can send may `message`, `stop` or `close` the Agent; no `Stop` handler (`:98-112`).
 - `agent.py:214`: the tool table is rebuilt when the Model's answer is read; a schema changed during inference applies silently.
-- `harness.py:63`, `tools.py:241`: approval matched by tool name from free text; the approved input not checked again.
+- `harness.py:63`: approval matched by tool name; the approved input not checked again. [Checked at `d0172a4`: decisions come from `choice`; `tools.py` no longer exists.]
 - `tools.py:96`, `:98`, `harness.py:179`: MCP and Interaction have code paths of their own.
 - `context.py:59`: archive and working files share one binding.
 - `harness.py:199`: helpers receive every MCP service as a plain duplicate.
@@ -372,7 +373,7 @@ Interaction:
 - `std/record.py:106`, `ui/__init__.py:126`: a repeated pending `ask` is answered `uncertain`, then the real answer comes as a second reply.
 - `ui/__init__.py:90`: a response's answer not size-checked and kept twice.
 - `ui/__init__.py:112-113`: a `stop` from a non-parent end deferred for ever.
-- `harness.py:130`: decisions read from free text by the Agent.
+- ~~`harness.py:130`: decisions read from free text by the Agent.~~ Closed at `d0172a4`: `on_approve`, `on_plan`, `on_authorize` read `choice` only.
 - `tools.py:160-165`, `:242-244`: approval not bound to endpoint, revision or scope; a plan approval holds by tool name for the turn.
 - `ui/__init__.py:93`: `not_admitted {why: "withdrawn"}` cannot occur.
 - `ui/__init__.py:136-141`, `:167-178`: an `ask` read while stopping is shown and withdrawn in the same activation (current design; A.3).
@@ -471,3 +472,16 @@ inference ends the turn `failed`, a tool call goes late with `no_answer` and its
 may have an effect is never ended by time); a question unanswered after 10 min is withdrawn and taken as a denial; a
 helper's task or message has 1 h; an unanswered Sandbox `dispose` follows the helper `close` give-up (3 sends, then
 handed over).
+
+## Phase 0 (v0.1 design, 28 December): questions for the owner
+
+1. Auth gets a standing operator admin end (`bootstrap:run:admin:auth`), so the operator can settle Auth's
+   uncertain calls at any time, not only while Auth ends (`admin.md`, `auth.md`).
+2. Provider hands a `manage` child's management end to the caller (`ok {ep, manage}`): `complete`, `detach` and
+   clean-up never read it. A Part I change (`provider.md`).
+3. Local and bwrap `dispose` answer `ok {confirmed: false}`: these backends cannot prove that every process ended,
+   and `describe` says so (`sandbox.md`).
+4. Model thinking blocks with tools: carried as an opaque part, or thinking off when a request has tools. To be
+   decided on the real-model run (`model.md`).
+5. Where `std.wait` lives: `packages/core` (proposed) or `std` (`timing.md`).
+6. The same key with another request is the shared `refused(conflict)` everywhere, not a new `key_conflict`.

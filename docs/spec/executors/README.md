@@ -1,9 +1,11 @@
 # The shared contract of the standard executors
 
-**Status: proposal, for approval before any service changes.** Every executor specification in this folder builds on
-it. **[now]** is how the code behaves at the commit this branch starts from (`entelia-sel` `2534320`); **[new]** is
-proposed. Formal and the Engine are not changed by anything here. Revised 25 December after the owner's reviews of the
-master plan (`tmp/notes/master-plan.md`, Part 0 and C.4.1).
+**Status: SEL v0.1 design, for the owner's review before any code changes.** Every executor specification in this
+folder builds on it. Formal, the Engine and the SDK are not changed by anything here. Revised 28 December (plan
+`tmp/notes/plan-sel-v01-refinement.md`, revision 3). The marks **[now]** and **[new]** in §1–§7 are from the
+25 December revision (base `entelia-sel` `2534320`) and are kept as its record; **[v0.1]** marks what this revision
+changes. Part II rows of every specification are marked **[now]** (the code at `d0172a4` does it) or **[change n]**
+(§8).
 
 ## 0. Principles
 
@@ -76,6 +78,8 @@ master plan (`tmp/notes/master-plan.md`, Part 0 and C.4.1).
 2. **A caller never turns `uncertain` into `refused`.** An executor whose own answer depends on an uncertain one answers `uncertain`,
    or `ok` with the unknown effect named in it.
 3. **`refused` after something was sent needs proof** that nothing happened: the other system said so.
+   A question shown to a person and withdrawn or expired with no answer is `refused(withdrawn | expired)`: being shown
+   decides nothing (`interaction.md`).
 4. **An operation that only reads may answer `refused(unavailable)`** whenever it cannot read, because rule 3 is met without proof.
 5. **A composite answers for all of its steps [new].** An executor whose request is served by several calls of its own may
    answer `refused` only if none of those calls changed anything outside. Once one did, it answers `ok` with its own
@@ -260,7 +264,8 @@ scope are inside the digest through `scope`, so a renewal for another principal 
 - **Every executor states its largest state [now, `bounds`],** and leaves a request unread while its answer has no room.
 - **Every list says when it was cut [new], in one form:** request `{limit?: int, cursor?: str}`; answer has `next: str`
   if and only if it was cut, to pass as `cursor`. A cursor is stable only as the specification states.
-- **An idle executor holds no Worker [now]** and names every outside resource it still keeps [new].
+- **An idle executor holds no Worker [now]** and names every outside resource it still keeps [new]. The one
+  exception is a sleeping Wait, or a Pattern A waiting state (`timing.md`) [v0.1]: holding a Worker slot is its job.
 - **Every executor has a lifetime and clean-up policy [new]:** a maximum state is not enough. Each specification says
   how finished records (results, sessions, ends, logs, retired entries) leave its state, so that long normal use keeps
   accepting new work. Nothing in flight, pending or owed is dropped by clean-up.
@@ -288,100 +293,156 @@ executors and has Part I only, plus what each side must hold.
 9. **Limits:** answer sizes, paging, resource bounds.
 10. **Examples:** use from an independent outside executor, with no Agent.
 
-**Part II: reference implementation**, written in this order, each step derived from the one before:
-1. **Contracts:** *provided* (Part I) and *required* (each other executor's Part I it calls, by operation).
-2. **Message inventory:** every message it can receive (requests, answers, notices, outside inputs, unknown or
-   malformed ones) and every message it sends, by endpoint.
-3. **State schema:** for every field and every record inside it: type and initial value; the fact it represents; which
-   handler or transition changes it; when it is created and removed; invariants; maximum size.
-4. **Handlers:** one row per received message kind: *Contract*, *Message type* (wire schema), *Endpoint*, *Authority*,
-   *Control state* in which it is taken, *Validation* (form and correlation: endpoint, key and request must match a
-   pending record), *State mutation*, *Disposition* (consume, or defer with the condition under which it will be taken),
-   *Subsequent transition* (which state function acts on it).
-5. **State functions:** for each `@state`: (1) meaning; (2) precondition at activation start; (3) guards in priority
-   order; (4) private state read and changed; (5) channel operations; (6) backend operations; (7) exact commit
-   positions; (8) choice of the next control state; (9) rest or release conditions; (10) recovery if the Worker is lost
-   at each point. A diagram alone is not enough: the order of execution is shown.
-6. **Backend interface** (where there is one): operations, results (`NotSent`, `Rejected`, `Unknown`), guarantees,
-   stated limits. A backend never decides the next control state, the messages to other executors, any widening of an
-   end's authority, or when Entelia commits.
-7. **Lifetime and clean-up; trust boundaries** (§7).
-8. **Traces:** normal, refused, partly failed, stopped, recovered.
-9. **[now] versus [new]** with file references, and **gaps found in the code**.
-10. **Tests:** implementation tests for every handler row and state function, recovery at every commit; protocol
-    conformance tests from Part I alone; isolation (internals changed with no caller change, backend swapped, used
-    without Registry, Provider or Agent).
+**Part II: reference implementation** [v0.1], in this order, each step derived from the one before. Every table row
+is marked **[now]** (the code at `d0172a4` does it; the code function is named) or **[change n]** (item n of step 9).
+Code function names are real (or, for [change n], the proposed name), and rows map one to one onto code functions
+after the changes.
+1. **What it provides:** the resource or function in three to five lines, usable without the Agent; who uses it.
+2. **Message inventory:** every message in and out: operation, from which end, keyed or not, answer forms; notices,
+   outside inputs, unknown or malformed messages.
+3. **Handlers:** a table `handler | message | checks | state change | code function`.
+4. **Private state:** the schema with its invariants and bounds; the format number (raised on any change,
+   `docs/operations/formats.md` §4).
+5. **State functions:** a table `state | one responsibility | entry condition | outside calls (executors, backends) |
+   commits | next state | recovery if the Worker dies before or after each commit | code function`; then one short
+   paragraph per state only where the table is not enough.
+6. **Ends:** where each end is obtained, passed, given back and narrowed.
+7. **Lifecycle and ending; timed behaviour** (which duties, which pattern, which state spawns and cancels Waits,
+   §8b); **late answers** (§8c).
+8. **Replaceability:** what an independent implementation must honour (Part I only).
+9. **Changes from `d0172a4`:** a numbered list, each with the code functions to change and its regression test.
 
-## 8a. How SEL's reference implementations are built (SDK `docs/spec/sdk.md` §4, entelia #61)
+## 8a. Implementation standard [v0.1]
 
-**Handlers digest information; state functions act on it.** Private state joins the two.
+How SEL's reference implementations are built (SDK `docs/spec/sdk.md` §4). **Handlers digest information; state
+functions act on it; private state joins the two.**
+
+### The eight rules
+
+1. **Public contract.** Part I alone is enough to use the executor or to replace it. A caller knows the requests, the
+   answers, the authority they need and the guarantees given; never private state, backend, transitions or the
+   number of commits.
+2. **Handler.** One per received message kind. It validates the form, the end's authority and the correlation (end,
+   key, request), interprets the meaning, and changes private state only; it may `ctx.enter` and may read the
+   Worker's clock. It never sends, spawns, transfers, closes, calls a backend or commits, and never runs a state
+   function. What must be sent or closed because of a message is **recorded** by the handler and **done** by a state
+   function. Every message kind has a policy: consume, or defer with the condition under which it will be taken. A
+   message that can never be taken is consumed (and counted), never left unread, since an unread message blocks
+   closing its channel. Answers and notices are never answered with an error.
+3. **State function.** One control state = **one execution responsibility** (one kind of outside work, or one
+   decision), never a phase of the whole executor. It decides from state, re-checks its conditions, makes its outside
+   calls, sends, commits and chooses the next control state, and says at its top what it waits for, what it sends and
+   where it goes next. It may **batch** independent requests of the same kind: their messages may share a commit, and
+   each backend call in the batch has its own commit of its result before the next call starts (one call per
+   commit). It may not hide a second kind of work, nor a loop of its own across states. A synchronous backend result
+   is handled in the state function that called it; it is not turned into a message. A **selector** state only reads
+   state and enters the state that has work. Simple executors need one state function (`serve`).
+4. **Backend.** A backend reports `NotSent`, `Rejected(kind)` or `Unknown` (§3); it never decides the next control
+   state, the messages to other executors, any widening of an end's authority, or when Entelia commits. It claims a
+   capability only where it enforces it (§8d).
+5. **Authority.** Authority comes from the end a message arrived through (§1, §6), never from what the message says.
+6. **Recovery.** Every committed state is one the program can go on from. The specification says, for each commit,
+   what happens if the Worker is lost just before and just after it. Nothing lives in the instance or the Worker's
+   memory between commits.
+7. **Liveness.** Every pending duty is woken by a message: an answer, an outside input, or a Wait's `woke` (§8b). A
+   state with nothing to do rests **with no hint**. `RetryLater` is used only by an activation that could not do its
+   work now and committed nothing for it (a backend not reachable), and as `RetryLater(0)` between the slices of a
+   sleep that holds its right (the Wait, a Pattern A state; `timing.md`). It never schedules a duty, and no state
+   polls the clock with it.
+8. **Composition.** An executor uses another only through that one's Part I. Its Part II lists the contracts it
+   requires, by operation. Optional services (`model`, …) are bindings given at creation; a configuration that
+   needs a binding it was not given is refused at creation, naming what is missing. No executor depends on another's
+   internals or placement.
+
+### The eight audit questions (asked of every executor)
+
+1. What is its essential job, in three lines?
+2. Is its contract readable and usable apart from its implementation?
+3. What state change does each handler make from which message?
+4. What is the one job of each state function?
+5. Is every outside call (message, spawn, backend) visible where it happens?
+6. Is every commit a meaningful recovery point?
+7. Is the structure still clear with every helper removed?
+8. Can a new resource be used without a needless intermediate step?
+
+### What follows from them
 
 - **One activation:** each observed message goes to its handler once, then each outside input; then the function of
-  the control state runs **once**; then what is left is committed and the right released. State functions are never
-  chained inside one activation: `ctx.enter(S)` ends the activation after its commit, and `S` runs in a later one.
-- **A handler** validates the form, the endpoint's authority and the correlation (endpoint, key, request), interprets
-  the meaning of an outside result, and changes private state only. It may `ctx.enter`. It never calls a backend,
-  sends, spawns, transfers, closes or commits, and never runs a state function. What must be sent, withdrawn, passed on
-  or closed because of a message is **recorded** by the handler and **done** by a state function (possibly in the same
-  commit).
-- **A state function** decides from state, re-checks conditions, calls the backend, performs channel operations,
-  commits (an activation may commit several times; **every committed state must be recoverable on its own**), and
-  chooses the next control state. A backend's synchronous return value is handled in the state function that called
-  it; it is not turned into a message.
-- **Nothing lives in the instance or the Worker's memory** between commits: no progress, no callbacks.
-- **Every message kind has a policy;** that is not the same as consuming everything at once. A defer always names the
-  condition under which the message will be taken; a message that can never be taken is consumed (and recorded if
-  needed), never left unread, because an unread message blocks giving back or closing the channel. Answers and notices
-  are never answered with an error (no reply loops); an unknown or uncorrelated answer is consumed and, if useful,
-  recorded.
-- **Simple executors need one state function** (`serve`); control states are added only where execution really has
-  phases.
-- **One responsibility per state function; no big transition** [owner review of 26 December]. A control state
-  exists for one execution responsibility (one kind of outside work, or one decision), not for a phase of the whole
-  executor, and the number of control states is never kept small by hiding several responsibilities in one function or
-  in a helper it calls. Each state function shows, at its top, **what it waits for, what it sends and where it goes
-  next**. It starts outside requests only for its own responsibility. Independent requests are sent together from the
-  same function, so parallel work stays parallel; their progress is kept as **pending records** in private state
-  (`wanted` → `asked` → `ready` | `failed`), and a request that needs another's answer is sent in a later activation.
-  The four stages are meanings, not required field values: each specification keeps its own fields and says which
-  value is which stage (`agent.md` II.5.2). The control field is `step`; where a specification names it `phase` and
-  has no separate published stage (Agent, Provider, Registry, Admin User) that name is kept, and where both exist
-  (User Session, Configurator) `step` is the control state and `phase` the published stage.
-  A **selector** state (such as an Agent's `PREPARE` or `ACT`) only reads state and enters the specialised state that
-  has work; it starts no request. Bookkeeping that every state shares (sending queued answers, giving back released ends,
-  counting strays) may be one helper that runs in every state, selectors included; it **never starts a request to
-  another executor or an outside effect**, and no state exists only to run it.
-  **One activation performs one logical step;** the next step is reached by an explicit transition to a later
-  activation, so every step has its own recovery point and recovery never depends on an internal control flow. Length
-  or several commits are not by themselves the problem; several logical steps, or an execution policy hidden in a
-  helper, are. A helper that runs in every state (an "upkeep") must not become a second execution system across
-  states. A service whose one responsibility is serving independent calls keeps one serving state, with its per-call
-  steps explicit, and its other responsibilities (retry scheduling, settlement, sweeps, lifecycle, ending) in states
-  of their own. Code that runs on Entelia is not, for that reason alone, a good Entelia program.
-- **Helpers are allowed** for pure lookups and computation. Sending, passing ends and execution decisions stay visible
-  in the state function. No dispatcher, scheduler, workflow engine, state-machine DSL, Agent runtime, static Agent YAML,
-  implicit multi-executor client, multi-activation abstraction, hidden commit or hidden retry.
+  the control state runs **once**; then what is left is committed and the right released. `ctx.enter(S)` ends the
+  activation after its commit, and `S` runs in a later one. One activation performs one logical step.
+- **Pending records.** Independent requests are sent together; their progress is kept in private state as pending
+  records (`wanted` → `asked` → `ready` | `failed`, meanings, not required field values; each specification says
+  which of its values is which stage). A request that needs another's answer is sent in a later activation. The
+  control field is `step`; where a specification names it `phase` and has no separate published stage (Agent,
+  Provider, Registry, Admin User) that name is kept; where both exist (User Session, Configurator) `step` is the
+  control state and `phase` the published stage.
+- **`upkeep`.** One helper may run in every state, selectors included, and does only five things, each finishing
+  what was already done: (1) send owed replies; (2) release answered keys (`release {below}` to a service whose
+  answers it has taken); (3) give back settled resolvers; (4) close channels given back to it (both ends held, nothing
+  unread), with the records of those channels; (5) drop strays. It never starts a request, never calls or reads a
+  backend, and no state exists only to run it.
+- **Helpers** are allowed for pure lookups and computation. Sending, passing ends and execution decisions stay visible
+  in the state function. No dispatcher, scheduler, workflow engine, state-machine DSL, Agent runtime, static Agent
+  YAML, implicit multi-executor client, multi-activation abstraction, hidden commit or hidden retry.
 - **Policy numbers are defaults, not protocol constants** [owner decision of 26 December]. Every number a
-  specification in this folder gives for a wait, a retry, a count of attempts or a bound (a helper's `close` waits,
-  a `resolver` retry, Auth's end-check lookups, Session's `keep_held` and `keep_created_total`, Admin's notes ring,
-  limits and ceilings) is a **reference-implementation policy default**. Another implementation may choose other
-  values; no caller may rely on one as part of the protocol. A value that affects execution (what is sent, when, or
-  what an answer says) is part of the executor's **committed state**, set at creation (`settings`, `limits` or a
-  named constant field) and, where the specification allows, changed only by a committed operation; it is never read
-  from the Worker's configuration. A Worker's own resource rule that changes no outcome (how long it keeps a process
-  or connection open) may stay in the Worker's configuration.
-- **Timed duties rest a tick at most** [found in implementation, 27 December; owner to confirm]. A release with a retry hint holds the executor
-  back until the hint passes, whatever arrives (scheduler.md §3), and a release without one never wakes an executor
-  that is not exposed and has no message. So a state with a pending timed duty (a deadline, a retry, a repeat, a
-  lookup, a sweep) rests with `RetryLater(min(time until the earliest due, tick))`, `tick` a committed policy default
-  of 5 000 ms in the executor's settings (`std.timed`), so new input waits at most one tick; with none pending it
-  rests without a hint. A duty is never left to "the next activation". A deadline on an **awaited answer** is not a
-  timed duty: a hint would hold back the very answer that ends it, so it is looked at in every activation (the answer,
-  an input, a stop) and wakes nothing by itself; a peer that stays silent is noticed at the next input.
+  specification gives for a wait, a retry, a count of attempts or a bound is a reference-implementation default;
+  another implementation may choose other values, and no caller may rely on one. A value that affects execution
+  (what is sent, when, or what an answer says) is committed state, set at creation (`settings`, `limits` or a named
+  field) and changed only by a committed operation where the specification allows; it is never read from the
+  Worker's configuration. A Worker's own resource rule that changes no outcome may stay in the Worker's configuration.
 - **Shared code** (typed messages and results, keyed request bookkeeping, pure endpoint checks, invariant checks,
   effect-recovery helpers, test and trace tools) is factored out only after it actually repeats, and never makes a
-  public contract into a class to inherit. Reusing shared code does not excuse a specification from stating its own
-  handlers and transitions.
+  public contract into a class to inherit. Reusing it does not excuse a specification from stating its own handlers
+  and state functions.
+- **Static checks are an aid only.** A check that finds a send in a handler or a long state function helps a
+  reviewer; passing it never shows that an executor is good. The audit questions are answered by reading the
+  specification against the code.
+
+## 8b. Timed duties [v0.1]
+
+SEL has no shared Timer. An executor with a timed duty (a deadline, a retry, a sweep, an idle limit, a lifetime; each
+specification names its own) meets it with the pieces of [`timing.md`](timing.md): pure helpers in
+`entelia_std.timing` and the `std.wait` executor.
+
+- **Two patterns** (`timing.md` §III.2). **A, synchronous:** a waiting state holds the executor's right until the
+  time (`wait_until`, then `RetryLater(0)` with no commit between slices) and reacts to nothing meanwhile. **B,
+  asynchronous:** a named state of the executor spawns a `std.wait` with `until_ms`; the Wait sends `woke {id}` once
+  and ends; the executor's handler matches the `woke` against its committed record of live Waits and ignores a stale
+  one. Each specification says which pattern it uses (`timing.md` §III.4).
+- **No tick.** A waiting state in Pattern B rests **with no hint**; it is woken by a message, a `woke` or anything
+  else. No state releases with `RetryLater` to schedule a duty or poll the clock.
+- **A wake is not proof.** `woke` never comes early, but it is never evidence that something did not happen: the
+  state that owns the duty re-checks it against its committed due time (`expired`).
+- **Bounded, cancellable.** At most `max_waits` live Waits per executor (default 2: one for the earliest due, a new one
+  only for an earlier due). Cancel is giving the Wait's end back. An ending executor gives back every live Wait.
+- **Settings.** Each timed setting is a duration (milliseconds, or seconds where an existing public name ends in `_s`,
+  as Model's `retry_s`) or `null` (off), fixed at creation, and `describe` (or
+  `inspect`, for an executor with no `describe`) repeats it under `timed`. No setting needs a binding: a creation is
+  never refused for want of a timer.
+- **Precision.** "Not before; late by at most the time to start a Wait, one lease if a Worker is lost, and clock skew"
+  (`timing.md` Part I §8). The deployment hosts `std.wait` (`timing.md` §III.5).
+
+## 8c. Late answers [v0.1]
+
+A deadline ends the **wait**, not the **call**. When an answer comes after its deadline, the executor still digests
+it, exactly as it would have in time, except that it is not used as the result of a turn or request that has moved
+on:
+
+- the real outcome is recorded in the call's record, which is then ended;
+- an unsettled effect it names is closed, or kept with its resolver (§5);
+- ends it returns are taken back or given back;
+- credentials it carries are kept or revoked, as the executor's specification says.
+
+Applies to every executor that waits for another with a deadline (Agent, Model, Tool, Sandbox, Auth, MCP). A late
+answer is never dropped as a stray while its call record exists.
+
+## 8d. Backend capabilities and executor decisions [v0.1]
+
+- **Backend capabilities:** memory, CPU, disk quota, isolation, suspend and dispose. A backend claims one only where
+  it enforces it on every path; a check before a run is not a limit. `describe` lists what the backend enforces.
+- **Executor decisions:** the idle timeout, the runtime's lifetime and every lifecycle decision (when to suspend,
+  resume, dispose, give up) belong to the executor, timed by its own Waits (§8b). A backend needs no idle or lifetime
+  feature of its own.
 
 ## 9. What the first three examples showed
 
