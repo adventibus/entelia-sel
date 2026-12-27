@@ -447,7 +447,8 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
 
     def needs(self, s):
         return super().needs(s) | set(s.ends.values()) | ({s.run.via} if s.run else set()) | {j.via for j in s.queued} \
-            | {e for r in s.returning for e in (r.job.via, r.ep)} | {r.ep for r in s.resolvers}
+            | {e for r in s.returning for e in (r.job.via, r.ep)} | {r.ep for r in s.resolvers} \
+            | ({s.manage} if s.manage is not None and not s.stopping else set())   # its other end back: read by a guard
 
     # ---- what arrives -------------------------------------------------------------------------
     def asked(self, ctx: HandlerContext[ConfiguratorState], job):
@@ -618,12 +619,10 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
 
     # ---- what it does -------------------------------------------------------------------------
     def upkeep(self, ctx: TransitionContext[ConfiguratorState]):
-        """Bookkeeping K, at the top of every state function; it starts no request: ``manage``'s other end back is a
-        request to end (its channel then closes); each end received with a refused ``run`` goes back with the refusal;
-        then owed answers, releases and returned channels."""
+        """Bookkeeping K, at the top of every state function; it starts no request and decides nothing: each end
+        received with a refused ``run`` goes back with the refusal; then owed answers, releases and returned channels
+        (``manage``'s, once stopping)."""
         s = ctx.state
-        if s.manage is not None and ctx.owns(s.manage.dual):
-            s.stopping = True
         for r in s.returning:
             if self.there(ctx, r.job.via):
                 ctx.transfer(r.ep, via=r.job.via)
@@ -632,6 +631,12 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
                 ctx.transfer(r.ep, via=r.ep)
         s.returning = []
         self.tend(ctx)
+
+    @staticmethod
+    def stop_asked(ctx: TransitionContext[ConfiguratorState]) -> bool:
+        """``manage``'s other end given back: a request to end (A6), read by the first guard of ``idle`` and ``select``."""
+        s = ctx.state
+        return s.manage is not None and ctx.owns(s.manage.dual)
 
     def can_end(self, ctx: TransitionContext[ConfiguratorState]) -> bool:
         """Stopping, and nothing under way or owed: no run, step out, switch, queued change or answer, unread message."""
@@ -645,6 +650,8 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         """Waits for: ``run`` (its handler records it), ``Stop``. Sends: nothing but K's (a refused ``run``'s end back).
         Next: SELECT with the run accepted; ENDING if stopped first (A6); else IDLE."""
         s = ctx.state
+        if self.stop_asked(ctx):
+            s.stopping = True
         self.upkeep(ctx)
         if s.run is not None and not s.stopping:
             return self.accept(ctx)
@@ -675,6 +682,8 @@ class Configurator(Service[ConfiguratorState], StandardExecutor[ConfiguratorStat
         """Selector: K, then enters the first state that has work. Starts no request. Rests when none has work (steps
         out and nothing else; or after the run, nothing owed; or a switch past ``prepared`` waiting for ``advance``)."""
         s = ctx.state
+        if self.stop_asked(ctx):
+            s.stopping = True
         self.upkeep(ctx)
         waiting = [i for i, v in s.steps.items() if v.st == "waiting"]
         sent = any(v.st == "sent" for v in s.steps.values())

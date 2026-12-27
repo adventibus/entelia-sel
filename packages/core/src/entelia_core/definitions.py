@@ -49,6 +49,7 @@ from entelia import packages
 from . import policy
 
 BOOTSTRAP_TYPES = ["std.admin", "std.registry", "std.configurator"]
+HOSTED = ["std.wait"]  # spawned by timed executors whatever the plan (timing.md B): hosted and in every plan
 CONFIGURATOR = "configurator"  # the configurator's Root entry (entelia_core.bootstrap)
 PROVIDER = "std.provider"
 
@@ -194,9 +195,9 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None, approved: li
 
 
 def types(plan: list[dict]) -> list[str]:
-    """The program types a plan composes: each created type, every ``type`` its init names, and every type a
-    provider's ``policies`` lets it make."""
-    found: list[str] = list(BOOTSTRAP_TYPES)
+    """The program types a plan composes: the bootstrap's and ``std.wait`` (admin.md B.9 change 2), each created
+    type, every ``type`` its init names, and every type a provider's ``policies`` lets it make."""
+    found: list[str] = [*BOOTSTRAP_TYPES, *HOSTED]
 
     def walk(v: Any) -> None:
         if isinstance(v, dict):

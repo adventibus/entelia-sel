@@ -166,3 +166,65 @@ def test_a_stopping_configurator_finishes_only_switches_past_prepared():
     s.run()
     assert s.named("std.configurator") == [] and s.m in s.boss.endpoints
     judged(s, PLAYED)
+
+
+def test_an_uncertain_step_hands_back_a_resolver(effect_ledger):
+    """admin.md B.9 change 4: a step calling a ``nonrepeatable`` Tool answered ``uncertain`` is ``uncertain`` and the run
+    ``failed``; its answer carries a resolver for the step's ``call_id``, asked once (a Worker lost after the
+    ``ASK_RESOLVERS`` commit asks no second one); a step answered ``uncertain`` with no ``call_id`` asks none and is
+    listed with ``call_id: null``."""
+    from entelia.budget import Budget
+    from entelia.testing.system import crash_everywhere
+    from entelia_std import bounds
+    from inprocess import Timed
+    from test_tool_reference import Once
+
+    Once.budget = Budget(bytes=bounds.commit_bytes())       # as ``runtime.worker`` gives it
+    plan = [{"id": "t", "to": "root", "req": {"op": "lookup", "name": "tool"}},
+            {"id": "x", "to": "t", "req": {"op": "do", "text": "cannot tell"}, "after": ["t"]},
+            {"id": "odd", "to": "root", "req": {"op": "lookup", "name": "odd"}, "after": ["t"]}]   # sent with x
+
+    def build():
+        s = Timed([Configurator, Registry, Once])
+        s.keep = True
+        a, r, t = s.channel(), s.channel(), s.channel()
+        s.add("conf", Configurator, ConfiguratorState(), [a[1]])
+        s.add("tool", Once, Once.State(), [t[1]])
+        s.u, s.root = s.outside("u", [a[0], r[0]]), s.outside("root", [r[1], t[0]])
+        s.a, s.ep, s.far, s.t, s.out = a[0], r[0], r[1], t[0], {}
+        s.u.give(s.ep, via=s.a)
+        s.u.send(s.a, P.Call(1, {"op": "run", "plan": plan, "ep": P.ref(s.ep), "namespace": "ns"}))
+        return s
+
+    def drive(s):
+        while 1 not in s.out:
+            s.run()
+            calls = s.root.read(P.Call)
+            for c in calls:
+                if c.req["name"] == "tool":
+                    s.root.give(s.t, via=s.far)
+                    s.root.send(s.far, P.Reply(c.key, c.req, P.ok({"ep": P.ref(s.t)})))
+                else:
+                    s.root.send(s.far, P.Reply(c.key, c.req, {"uncertain": {}}))
+            s.run()
+            s.out |= replies(s.u)
+            if not calls and 1 not in s.out:
+                raise AssertionError("no progress")
+
+    def holds(s):
+        out = s.out[1]["ok"]
+        assert out["phase"] == "failed" and out["failed"] == "x" and out["steps"]["x"] == "uncertain"
+        (cid,) = [u["call_id"] for u in out["unknown"] if u["what"]["step"] == "x"]
+        (r,) = out["resolvers"]
+        assert cid is not None and r["calls"] == [cid] and P.ep(r["ep"]) in s.u.endpoints
+        assert len(s.state("tool").resolvers) == 1, "one resolver asked"
+        odd = [u["call_id"] for u in out["unknown"] if u["what"]["step"] == "odd"]
+        # ``odd`` goes out one commit after ``x``: a Worker lost between them, the run has failed before it is sent
+        assert odd == [None] if out["steps"]["odd"] == "uncertain" else (odd == [] and out["steps"]["odd"] == "waiting")
+        judged(s, ("root",))
+
+    s = build()
+    drive(s)
+    holds(s)
+    assert s.out[1]["ok"]["steps"] == {"t": "done", "x": "uncertain", "odd": "uncertain"}, "with no Worker lost"
+    crash_everywhere(build, drive, holds)

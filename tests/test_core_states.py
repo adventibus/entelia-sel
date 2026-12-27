@@ -23,6 +23,7 @@ from entelia_std.keyed import Answer, Job, Pending
 from inprocess import judged, replies
 from test_configurator_reference import bench as conf_bench
 from test_configurator_reference import entry
+from test_configurator_reference import run as conf_run
 from test_provider_reference import answer, asked, withdraw
 from test_provider_reference import bench as prov_bench
 
@@ -172,6 +173,30 @@ def test_a_stop_during_a_run_fails_the_waiting_step_answers_and_ends():
         assert s.named("std.configurator") == [] and s.ep in s.u.endpoints
         judged(s, ("root",))
     crash_everywhere(build, drive, holds)
+
+
+def test_upkeep_alone_never_changes_stopping_or_step(monkeypatch):
+    """admin.md B.9 change 1: ``manage``'s other end given back is read by the guards of ``idle`` and ``select``; the
+    bookkeeping decides nothing. Here during a run, its steps out, and with nothing under way."""
+    shared, changed = Configurator.upkeep, []
+
+    def watched(self, ctx):
+        before = (ctx.state.stopping, {i: v.st for i, v in ctx.state.steps.items()})
+        shared(self, ctx)
+        if (ctx.state.stopping, {i: v.st for i, v in ctx.state.steps.items()}) != before:
+            changed.append(before)
+    monkeypatch.setattr(Configurator, "upkeep", watched)
+    for running in (True, False):
+        s = conf_bench()
+        if running:
+            conf_run(s)
+            s.run()
+            assert s.root.read(P.Call), "a step out"
+        s.boss.give(s.m, via=s.m)
+        s.run()
+        assert s.state("conf").stopping if running else s.named("std.configurator") == []
+        assert changed == []
+        judged(s, ("root",) if running else ())
 
 
 # ---- Provider ------------------------------------------------------------------------------------------------------
