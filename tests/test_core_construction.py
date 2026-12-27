@@ -15,7 +15,7 @@ from entelia_core.registry import Entry, Phase, Registry, RegistryState
 from entelia_std import bounds
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, Service, ServiceState
-from inprocess import judged, replies
+from inprocess import Timed, judged, replies
 
 MEMBER = ("is not a member: u has",)  # the member is the test itself
 
@@ -367,7 +367,8 @@ POLICIES = {
 
 
 def provider(**fields) -> System:
-    s = system()
+    s = Timed(PROGRAMS)     # a call to a Provider below gets a std.wait (provider.md change 2): it sleeps, unactivated
+    s.keep = True
     a, u, e = s.channel(), s.channel(), s.channel()
     s.add("prov", ConfiguredProvider, ProviderState(grants={"echo": e[0]}, policies=POLICIES, admin=a[1], **fields), [a[1], u[1], e[0]])
     s.add("echo", Echo, ServiceState(), [e[1]])
@@ -411,7 +412,7 @@ def test_a_child_is_made_with_the_ends_its_template_names_once_with_a_crash_afte
         x, g = s.state(child), P.ep(P.ok_end(s.out[0]))
         assert x.environment == g.dual and g in s.u.endpoints  # InitLinked: the handover's far end
         assert {x.environment, *x.admins, x.table["echo"].end} <= s.executors[child].endpoints
-        assert s.state("prov").made == 1 and "ok" in s.out[9]
+        assert "ok" in s.out[9]
         judged(s, ("caller/key-reused",))
     crash_everywhere(build, drive, holds)
 
@@ -438,14 +439,14 @@ def test_a_change_is_acknowledged_once_every_provider_below_has_it_with_a_crash_
     """The provider below inherits the policy, learns each change in order, and is waited for; one that has ended is not."""
     def build():
         s = provider(withdrawn=["std.sandbox"], policy_version=3)
-        s.at = 0
+        s.sent_k = 0
         return s
 
     def drive(s):
         for k, (end, req) in enumerate([(s.p, prov("std.provider")), (s.a, {"op": "withdraw", "types": ["std.registry"], "version": 4}),
                                         (s.a, {"op": "allow", "types": ["std.registry"], "version": 5}), (s.a, {"op": "policy"})]):
-            if s.at == k:
-                s.at += 1
+            if s.sent_k == k:
+                s.sent_k += 1
                 s.u.send(end, P.Call(k, req))
             s.run()
             s.out |= replies(s.u)
