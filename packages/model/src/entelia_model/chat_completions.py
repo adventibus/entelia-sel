@@ -1,6 +1,11 @@
 """An OpenAI-compatible Chat Completions adapter: the inference contract (``protocol``) as a
 ``POST {endpoint}/chat/completions``, the answer back as a result. The endpoint and the secret are the
-Worker's (``targets.connection``); the model and options are the executor's."""
+Worker's (``targets.connection``); the model and options are the executor's.
+
+Carried without loss (model.md §4.1): user parts go as a content array, one text part each; an assistant message's
+texts and calls keep their order, and one whose text follows a call (an order this protocol cannot say) is refused by
+name with nothing sent; a tool result with ``error`` goes as ``{"error": true, "content": …}``, for the protocol has no
+flag of its own; this driver makes no opaque part and leaves out (and counts) any it is sent."""
 
 from __future__ import annotations
 
@@ -12,12 +17,13 @@ from typing import Any, Callable
 
 from entelia_std import decimals
 
-from .protocol import other_part, result, user_texts
+from .protocol import assistant_parts, foreign, other_part, result, user_texts
 from .targets import Lost, NotSent, Rejected, Unreadable, rejected
 
 # what reading an answer of another shape raises, or one that is no JSON or nested without end
 UNREADABLE = (KeyError, IndexError, TypeError, AttributeError, ValueError)
 STOPS = {"length": "max_tokens", "content_filter": "refusal"}
+MARK = "openai-compatible"      # the mark of an opaque part this driver would make (it makes none)
 
 
 def _arguments(text: str) -> Any:
@@ -87,17 +93,29 @@ class ChatCompletions:
 
     @staticmethod
     def messages(request: dict) -> list[dict]:
+        """Contract messages as Chat Completions messages; ``Rejected(unsupported: …)`` for one it cannot carry."""
         out = [{"role": "system", "content": request["system"]}] if request.get("system") else []
         for m in request["messages"]:
             if m["role"] == "user":
-                out.append({"role": "user", "content": "".join(user_texts(m))})
+                out.append({"role": "user", "content": m["text"]} if "parts" not in m
+                           else {"role": "user", "content": [{"type": "text", "text": t} for t in user_texts(m)]})
             elif m["role"] == "assistant":
-                calls = [{"id": c["id"], "type": "function",
-                          "function": {"name": c["name"], "arguments": decimals.dumps(c["input"], sort_keys=True)}}
-                         for c in m.get("calls", [])]
-                out.append({"role": "assistant", "content": m.get("text") or None, **({"tool_calls": calls} if calls else {})})
+                parts = [p for p in assistant_parts(m) if p["type"] != "opaque"]
+                called = False
+                for p in parts:
+                    if p["type"] == "text" and p["text"] and called:
+                        raise Rejected("unsupported: text after a call")      # nothing sent
+                    called = called or p["type"] == "call"
+                texts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
+                calls = [{"id": p["id"], "type": "function",
+                          "function": {"name": p["name"], "arguments": decimals.dumps(p["input"], sort_keys=True)}}
+                         for p in parts if p["type"] == "call"]
+                content = None if not texts else texts[0] if len(texts) == 1 else [{"type": "text", "text": t} for t in texts]
+                out.append({"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})})
             else:
                 content = m["content"] if isinstance(m["content"], str) else decimals.dumps(m["content"], sort_keys=True)
+                if m.get("error"):
+                    content = decimals.dumps({"error": True, "content": m["content"]}, sort_keys=True)
                 out.append({"role": "tool", "tool_call_id": m["id"], "content": content})
         return out
 
@@ -112,7 +130,7 @@ class ChatCompletions:
     @staticmethod
     def _assembled(lines: Any, on_delta: Callable[[str], None]) -> dict:
         calls: dict[int, list[dict[str, Any]]] = {}  # tool call fragments by their index in the stream
-        text, finish, done, usage, model = [], None, False, None, None
+        text, refused, finish, done, usage, model = [], [], None, False, None, None
         for raw in lines:
             line = raw.decode().strip() if isinstance(raw, bytes) else str(raw).strip()
             done = done or line == "data: [DONE]"
@@ -128,6 +146,8 @@ class ChatCompletions:
             if isinstance(delta.get("content"), str) and delta["content"]:
                 text.append(delta["content"])
                 on_delta(delta["content"])
+            if isinstance(delta.get("refusal"), str):
+                refused.append(delta["refusal"])
             for c in delta.get("tool_calls") or []:
                 at = calls.setdefault(c.get("index", 0), [])
                 if not at or (c.get("id") and at[-1]["id"] and c["id"] != at[-1]["id"]):
@@ -143,7 +163,7 @@ class ChatCompletions:
         for at in calls.values():
             for acc in at:
                 acc["function"]["arguments"] = _once(acc["function"]["arguments"])
-        message = {"content": "".join(text),
+        message = {"content": "".join(text), **({"refusal": "".join(refused)} if refused else {}),
                    **({"tool_calls": [c for k in sorted(calls) for c in calls[k]]} if calls else {})}
         return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage, "model": model}
 
@@ -189,10 +209,10 @@ class ChatCompletions:
             msg = choice.get("message") or {}
             parts: list[dict] = []
             text = msg.get("content") or ""
-            if not isinstance(text, str):
+            refusal = msg.get("refusal")
+            if not isinstance(text, str) or not (refusal is None or isinstance(refusal, str)):
                 raise ValueError("not a text")
-            if text:
-                parts.append({"type": "text", "text": text})
+            parts += [{"type": "text", "text": t} for t in (text, refusal) if t]
             for c in msg.get("tool_calls") or []:
                 args = _arguments(c["function"].get("arguments") or "{}")
                 name = _name(c["function"].get("name"))
@@ -202,4 +222,6 @@ class ChatCompletions:
             said = answer.get("model")
         except UNREADABLE as e:
             raise Unreadable(f"the response is not an inference result: {e}") from None
-        return result(stop=STOPS.get(choice.get("finish_reason")), usage=_usage(answer.get("usage")), model=said if isinstance(said, str) else None, parts=parts)
+        stop = "refusal" if refusal else STOPS.get(choice.get("finish_reason"))
+        return result(stop=stop, usage=_usage(answer.get("usage")), model=said if isinstance(said, str) else None, parts=parts,
+                      opaque_dropped=foreign(request, MARK))

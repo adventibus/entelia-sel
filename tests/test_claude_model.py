@@ -57,7 +57,9 @@ def test_the_backend_converts_only():
         {"type": "tool_use", "id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}]})
     out = ClaudeBackend({}, client=fake).infer("claude-opus-5-5", {k: v for k, v in request().items() if k != "op"})
     call = {"id": "toolu_2", "name": "sandbox__run", "input": {"argv": ["wc"]}}
-    assert out == {"text": "", "calls": [call], "stop": "tool", "usage": None, "model": None}
+    thinking = {"type": "opaque", "data": {"anthropic": {"type": "thinking", "thinking": ""}}}    # model.md change 4
+    assert out == {"text": "", "calls": [call], "stop": "tool", "usage": None, "model": None,
+                   "parts": [thinking, {"type": "call", **call}]}
     r = fake.requests[0]
     assert "fallbacks" not in r  # the provider's fallback only where the executor's creator allowed it
     assert r["model"] == "claude-opus-5-5" and r["thinking"] == {"type": "adaptive"}

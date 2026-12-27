@@ -5,7 +5,11 @@ caller's. The credential is the connection's secret, or the SDK's own (``ANTHROP
 ``ambient: true``; with neither, the target is unresolvable. Never in a state, a message or the
 journal (security.md §2). Configuration: ``claude_effort``
 (default ``medium``). The provider's server-side fallback is asked for only when the executor's creator allowed it
-(``fallback`` in the request); the answer names the model that answered (``model``)."""
+(``fallback`` in the request); the answer names the model that answered (``model``).
+
+Thinking and redacted-thinking blocks come back as opaque parts (``{"type": "opaque", "data": {"anthropic": block}}``)
+and are sent back as they came from a later request's assistant ``parts``; an opaque part of another driver is left out
+and counted (``opaque_dropped``); any other block the response has is named in ``omitted`` (model.md §4.1)."""
 
 from __future__ import annotations
 
@@ -13,10 +17,12 @@ from typing import Any
 
 from entelia_std import decimals
 
-from .protocol import other_part, result, user_texts
+from .protocol import assistant_parts, foreign, other_part, result, user_texts
 from .targets import Lost, NotSent, Rejected, Unreadable, rejected
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MARK = "anthropic"                          # what this driver's opaque parts are keyed by
+OPAQUE = ("thinking", "redacted_thinking")  # the blocks it keeps as opaque parts, to be sent back unchanged
 
 
 class ClaudeBackend:
@@ -50,9 +56,14 @@ class ClaudeBackend:
                 out.append({"role": "user", "content": m["text"]} if "parts" not in m
                            else {"role": "user", "content": [{"type": "text", "text": t} for t in user_texts(m)]})
             elif m["role"] == "assistant":
-                blocks = [{"type": "text", "text": m["text"]}] if m.get("text") else []
-                blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
-                           for c in m.get("calls", [])]
+                blocks = []
+                for p in assistant_parts(m):        # in their order; another driver's opaque part is left out
+                    if p["type"] == "text" and p["text"]:
+                        blocks.append({"type": "text", "text": p["text"]})
+                    elif p["type"] == "call":
+                        blocks.append({"type": "tool_use", "id": p["id"], "name": p["name"], "input": p["input"]})
+                    elif p["type"] == "opaque" and MARK in p["data"]:
+                        blocks.append(p["data"][MARK])
                 out.append({"role": "assistant", "content": blocks})
             else:
                 block = {"type": "tool_result", "tool_use_id": m["id"],
@@ -87,15 +98,21 @@ class ClaudeBackend:
             raise rejected(e.status_code, str(e.message)[:4096]) from None
         try:
             answer = decimals.loads(response)
-            parts = []
-            for b in answer["content"]:
+            parts, omitted = [], []
+            for i, b in enumerate(answer["content"]):
                 if b["type"] == "text":
                     parts.append({"type": "text", "text": b["text"]})
                 elif b["type"] == "tool_use":
-                    parts.append({"type": "call", "id": b["id"], "name": b["name"],
-                                  "input": b["input"] if decimals.is_object(b.get("input")) else {}})
+                    if not decimals.is_object(b.get("input")):     # never replaced by {}: the answer cannot be read
+                        raise Unreadable(f"a tool_use whose input is not an object: {b['name']!r}")
+                    parts.append({"type": "call", "id": b["id"], "name": b["name"], "input": b["input"]})
+                elif b["type"] in OPAQUE:
+                    parts.append({"type": "opaque", "data": {MARK: b}})
+                else:
+                    omitted.append({"index": i, "type": str(b["type"])[:64]})
             out = result(stop={"refusal": "refusal", "max_tokens": "max_tokens"}.get(answer.get("stop_reason")),
-                         usage=self._usage(answer.get("usage")), parts=parts,
+                         usage=self._usage(answer.get("usage")), parts=parts, omitted=omitted,
+                         opaque_dropped=foreign(request, MARK),
                          model=answer.get("model") if isinstance(answer.get("model"), str) else None)
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             raise Unreadable(f"the response is not an inference result: {e}") from None

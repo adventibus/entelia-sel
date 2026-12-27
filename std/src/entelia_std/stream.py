@@ -46,10 +46,12 @@ def conversation_of(reference: Any) -> str | None:
 
 
 class Poster:
-    """A Model Worker's deltas for one inference, posted in order; failures dropped (best effort)."""
+    """A Model Worker's deltas for one inference attempt, posted in order; failures dropped (best effort). Each event
+    carries the attempt's mark (``attempt``: when it started, Worker-clock ms), and an attempt that does not become the
+    answer ends with ``abandoned: true``, so a display can drop its text (model.md §6)."""
 
-    def __init__(self, url: str, key: str, reference: str, turn: Any) -> None:
-        self.url, self.reference, self.turn = url.rstrip("/") + "/v1/streams", reference, turn
+    def __init__(self, url: str, key: str, reference: str, turn: Any, attempt: int | None = None) -> None:
+        self.url, self.reference, self.turn, self.attempt = url.rstrip("/") + "/v1/streams", reference, turn, attempt
         self.headers = {"Authorization": f"Bearer {credential(key, reference)}"}
         self.http = httpx.Client(timeout=5)
         self.n = 0
@@ -57,7 +59,8 @@ class Poster:
     def post(self, event: dict) -> None:
         try:
             self.http.post(self.url, headers=self.headers,
-                           json={"ref": self.reference, "turn": self.turn, "n": self.n, **event})
+                           json={"ref": self.reference, "turn": self.turn, "n": self.n,
+                                 **({"attempt": self.attempt} if self.attempt is not None else {}), **event})
         except httpx.HTTPError:
             pass
         self.n += 1
@@ -66,6 +69,6 @@ class Poster:
         if text:
             self.post({"delta": text})
 
-    def end(self) -> None:
-        self.post({"end": True})
+    def end(self, abandoned: bool = False) -> None:
+        self.post({"end": True, **({"abandoned": True} if abandoned else {})})
         self.http.close()

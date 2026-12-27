@@ -1,5 +1,44 @@
 {
  "params": {
+  "budget": {
+   "anyOf": [
+    {
+     "type": "null"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "cost": {
+       "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+       "type": "string"
+      },
+      "price": {
+       "additionalProperties": false,
+       "properties": {
+        "input": {
+         "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+         "type": "string"
+        },
+        "output": {
+         "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+         "type": "string"
+        }
+       },
+       "required": [
+        "input",
+        "output"
+       ],
+       "type": "object"
+      },
+      "tokens": {
+       "minimum": 1,
+       "type": "integer"
+      }
+     },
+     "type": "object"
+    }
+   ]
+  },
   "dedup_ttl_ms": {
    "anyOf": [
     {
@@ -88,6 +127,11 @@
     }
    ]
   },
+  "max_attempts": {
+   "maximum": 64,
+   "minimum": 1,
+   "type": "integer"
+  },
   "model": {
    "type": "string"
   },
@@ -95,15 +139,61 @@
    "type": "object"
   },
   "retry_s": {
-   "maximum": 86400,
-   "minimum": 1,
-   "type": "integer"
+   "anyOf": [
+    {
+     "maximum": 86400,
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
   },
   "target": {
    "type": "object"
   }
  },
  "public": {
+  "budget": {
+   "anyOf": [
+    {
+     "type": "null"
+    },
+    {
+     "additionalProperties": false,
+     "properties": {
+      "cost": {
+       "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+       "type": "string"
+      },
+      "price": {
+       "additionalProperties": false,
+       "properties": {
+        "input": {
+         "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+         "type": "string"
+        },
+        "output": {
+         "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$",
+         "type": "string"
+        }
+       },
+       "required": [
+        "input",
+        "output"
+       ],
+       "type": "object"
+      },
+      "tokens": {
+       "minimum": 1,
+       "type": "integer"
+      }
+     },
+     "type": "object"
+    }
+   ]
+  },
   "fallback": {
    "type": "boolean"
   },
@@ -151,6 +241,11 @@
    },
    "type": "object"
   },
+  "max_attempts": {
+   "maximum": 64,
+   "minimum": 1,
+   "type": "integer"
+  },
   "model": {
    "maxLength": 64,
    "type": "string"
@@ -187,9 +282,16 @@
    "type": "object"
   },
   "retry_s": {
-   "maximum": 86400,
-   "minimum": 1,
-   "type": "integer"
+   "anyOf": [
+    {
+     "maximum": 86400,
+     "minimum": 1,
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
   },
   "target": {
    "oneOf": [
@@ -247,13 +349,15 @@
   }
  },
  "state": {
+  "budget": null,
   "dedup_ttl_ms": null,
   "effect": "read",
   "effect_deadline_ms": null,
   "fallback": false,
-  "format": 6,
+  "format": 7,
   "limits": {},
   "manage": null,
+  "max_attempts": 16,
   "model": "echo",
   "options": {},
   "retry_s": 600,

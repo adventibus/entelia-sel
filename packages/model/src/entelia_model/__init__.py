@@ -5,23 +5,30 @@ connects (``targets``: its configuration's services, adapters and secrets; no fa
 Worker serves executors on different backends.
 
 What changes what is sent or answered is committed state, fixed when the executor is made (F1): ``limits``,
-``retry_s``, ``fallback``, the management end ``manage``, and what the backend guarantees of a call
-(``dedup_ttl_ms``, ``effect_deadline_ms``); never a Worker's configuration. A passing failure is retried within
-``retry_s`` from the committed ``Retry.since``, and a call waiting for its next attempt never holds up the others.
+``retry_s``, ``max_attempts``, ``budget``, ``fallback``, the management end ``manage``, and what the backend guarantees
+of a call (``dedup_ttl_ms``, ``effect_deadline_ms``); never a Worker's configuration. **Attempts are counted in committed
+state** (model.md §6): before each backend call the call's ``Try.attempts`` is committed, so an attempt a lost Worker
+made counts too, and a call gets at most ``max_attempts``. A passing failure is retried within ``retry_s`` from the
+committed ``Try.since``; a call waiting for its next attempt never holds up the others, and its next attempt is woken by
+a ``std.wait`` that ``RETRY`` keeps (timing.md Pattern B). ``spent`` counts what committed answers' ``usage`` said, and
+a spent ``budget`` refuses before anything is sent.
 
 Control states (``step``; model.md §II.5), one responsibility each, its own on the library (``entelia_std.tool``):
-``SERVE`` (each call attempted once), ``RECOVER`` and ``ADOPT``; ``RETRY`` (each due ``Retry`` attempted again, or given up at its bound); ``ENDING``
-(after ``Stop`` through ``manage``: the waiting calls refused, then every end given back); ``ENDED``."""
+``SERVE`` (each new call served once: an ``infer`` attempted once), ``RECOVER`` and ``ADOPT``; ``RETRY`` (each due
+``Try`` attempted again, or given up at its bound; the retry Wait kept); ``ENDING`` (after ``Stop`` through ``manage``:
+the waiting calls answered and every Wait given back, then every end given back); ``ENDED``. A waiting state rests
+with no hint."""
 
 from __future__ import annotations
 
+import decimal
 import logging
-import time
+from decimal import Decimal
 from typing import Any, Protocol
 
 from entelia.errors import ActivationOver
 from entelia.raw import Endpoint
-from entelia.standard import HandlerContext, RetryLater, State, TransitionContext, handle, state
+from entelia.standard import HandlerContext, State, TransitionContext, handle, state
 
 from entelia_std import decimals, runtime, timing
 from entelia_std import protocol as P
@@ -38,12 +45,9 @@ log = logging.getLogger("entelia_model")
 SETTLING = frozenset({"check_effect", "record_resolution", "unsettled"})    # still served after ``Stop`` (non-read classes)
 PAUSE_MS = (1_000, 60_000)          # the pause before the next attempt grows with the time waited, within these
 RETRY, ENDING, ENDED = "RETRY", "ENDING", "ENDED"     # Model's own control states (model.md §II.5)
-TICK_MS = 5_000     # TODO(model.md change 2): the longest rest while a Retry waits, until RETRY keeps a Wait for it
-
-
-def now_ms() -> int:
-    """The Worker's clock, in ms: when a passing failure was seen (a backend fact, like the ledger's ``at``)."""
-    return int(time.time() * 1000)
+RETRYING = "retry"                  # the duty a retry Wait is for: its ``id`` is ``retry:<n>``
+MAX_ATTEMPTS = 16                   # the default most attempts of one call (model.md §9)
+TRYING = 32                         # calls with an attempt counted, at most (``work`` holds no more)
 
 
 class ModelBackend(Protocol):
@@ -57,9 +61,10 @@ class ModelBackend(Protocol):
     # def limits(self, model: str) -> dict: ...
 
 
-def poster(stream: Any) -> Any:
-    """A request's stream (``{ref, turn}``) as a poster of deltas, if this Worker is configured to
-    stream (``stream_url`` and the ``stream_key`` secret); else None. Never a failure."""
+def poster(stream: Any, attempt: int) -> Any:
+    """A request's stream (``{ref, turn}``) as a poster of one attempt's deltas, each marked with ``attempt`` (when it
+    started, Worker-clock ms), if this Worker is configured to stream (``stream_url`` and the ``stream_key`` secret);
+    else None. Never a failure."""
     from entelia_std import credentials
     from entelia_std import stream as S
     cfg = runtime.config()
@@ -69,17 +74,26 @@ def poster(stream: Any) -> Any:
         key = credentials.secret("stream_key", cfg)
     except Exception:  # noqa: BLE001 — the store unreachable: no stream, the inference is the same
         return None
-    return S.Poster(cfg["stream_url"], key, stream["ref"], stream.get("turn")) if key else None
+    return S.Poster(cfg["stream_url"], key, stream["ref"], stream.get("turn"), attempt) if key else None
 
 
-class Retry(State):
-    """A call waiting out a passing failure (model.md §II.3)."""
+class Try(State):
+    """An ``infer`` job in ``work`` with an attempt counted (model.md §II.4). ``next`` is null while an attempt is under
+    way: one found so at an activation's start is an attempt a lost Worker left, which counts and may have landed."""
     via: Endpoint
     key: int | str
-    since: int                      # its first passing failure (ms): the bound counts from here, on every Worker
-    next: int                       # the earliest time of its next attempt (ms)
+    attempts: int                   # attempts counted so far, each committed before its backend call
+    since: int                      # its first attempt (ms, Worker clock): the bound counts from here, on every Worker
+    next: int | None = None         # the earliest time of its next attempt (ms); null while one is under way
     last: str = "unavailable"       # what a passed bound answers it: ``rate_limited`` after a 429, else ``unavailable``
-    landed: bool = False            # an attempt may have taken effect (a non-read class, lost after sending): then ``uncertain``
+    landed: bool = False            # an attempt may have taken effect (a non-read class): giving up is then ``uncertain``
+
+
+class Spent(State):
+    """What committed answers' ``usage`` counted (model.md §6): input and output tokens, and their cost at the budget's
+    prices (a decimal text)."""
+    tokens: int = 0
+    cost: str = "0"
 
 
 _COUNT = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
@@ -87,27 +101,53 @@ LIMITS_SCHEMA = {"type": "object", "additionalProperties": False, "properties": 
     "context_tokens": _COUNT, "output_tokens": _COUNT,
     "input_parts": {"type": "array", "items": {"enum": list(PART_TYPES)}},
     "tools": {"type": "boolean"}, "streaming": {"type": "boolean"}}}
-RETRY_S_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 86_400}
+RETRY_S_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 86_400}, {"type": "null"}]}
+ATTEMPTS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 64}
+DECIMAL = {"type": "string", "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$"}
+BUDGET_SCHEMA = {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": False, "properties": {
+    "tokens": {"type": "integer", "minimum": 1}, "cost": DECIMAL,
+    "price": {"type": "object", "additionalProperties": False, "required": ["input", "output"],
+              "properties": {"input": DECIMAL, "output": DECIMAL}}}}]}
 MS_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
 
 
+def is_decimal(v: Any) -> bool:
+    return isinstance(v, str) and len(v) <= 32 and v.replace(".", "", 1).isdigit() and not v.startswith(".") \
+        and not v.endswith(".") and (v == "0" or not v.startswith("0") or v.startswith("0."))
+
+
+def budget_ok(b: Any) -> bool:
+    """A ``Budget`` (model.md §4.2): a token total and/or a cost, a cost only with its prices; or none."""
+    if b is None:
+        return True
+    if not isinstance(b, dict) or not set(b) <= {"tokens", "cost", "price"} or not {"tokens", "cost"} & set(b):
+        return False
+    price = b.get("price")
+    return ("tokens" not in b or type(b["tokens"]) is int and b["tokens"] >= 1) \
+        and ("cost" not in b or is_decimal(b["cost"]) and price is not None) \
+        and (price is None or isinstance(price, dict) and set(price) == {"input", "output"} and all(map(is_decimal, price.values())))
+
+
 class ModelState(ToolState):
-    omit_defaults = (*ToolState.omit_defaults, "step", "retrying", "stopping")
-    format: int = 6
+    omit_defaults = (*ToolState.omit_defaults, "step", "trying", "stopping", "spent")
+    format: int = 7
     step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, RETRY, ENDING, ENDED
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
     options: dict = {}  # maxTokens, temperature (a backend without one refuses it)
     effect: str = "read"  # what a request sent again may do (``Model.serve_call``); a creator may ask for a stricter class
     limits: dict = {}  # context_tokens, output_tokens, input_parts, tools, streaming: as the creator gave them
-    retry_s: int = 600  # the bound on retrying passing failures, from a call's first one
+    retry_s: int | None = 600  # the bound on retrying passing failures, from a call's first attempt; null: retrying off
+    max_attempts: int = MAX_ATTEMPTS  # the most attempts of one call, lost Workers' included
+    budget: dict | None = None  # the executor's spending limit: ``{tokens?, cost?, price?}``
+    spent: Spent = Spent()  # what committed answers' ``usage`` counted; only grows
     fallback: bool = False  # whether the provider's own fallback may be asked for
     manage: Endpoint | None = None  # the management end: ``describe`` and ``Stop`` only; never lent
     dedup_ttl_ms: int | None = None  # how long the backend knows an idempotency key (``deduplicated``): the creator's,
     #                                  or the driver's promise taken with the class at a call's first serving
     effect_deadline_ms: int | None = None  # after it the backend guarantees a call can land no more, if the creator says so
     stopping: bool = False  # ``Stop`` came through ``manage`` (M8a)
-    retrying: list[Retry] = []  # one per call in ``work`` that waits out a passing failure
+    trying: list[Try] = []  # one per ``infer`` job in ``work`` with an attempt counted
 
 
 class Model(ToolService[ModelState]):
@@ -121,17 +161,19 @@ class Model(ToolService[ModelState]):
     control_field = "step"
     effect = "nonrepeatable"  # of the type: the most any driver may need; an executor's own is in its state
     OPS = frozenset({"infer"})
-    INIT = ("target", "model", "options", "effect", "limits", "retry_s", "fallback", "manage", "dedup_ttl_ms",
-            "effect_deadline_ms")
+    INIT = ("target", "model", "options", "effect", "limits", "retry_s", "max_attempts", "budget", "fallback", "manage",
+            "dedup_ttl_ms", "effect_deadline_ms")
     HISTORY = (*ToolService.HISTORY, "manage")      # the management end never keeps its channel open: it leaves with it
     PARAM_SCHEMAS = {"effect": {"type": "string", "enum": list(CLASSES)}, "limits": LIMITS_SCHEMA, "retry_s": RETRY_S_SCHEMA,
-                     "dedup_ttl_ms": MS_SCHEMA, "effect_deadline_ms": MS_SCHEMA}
+                     "max_attempts": ATTEMPTS_SCHEMA, "budget": BUDGET_SCHEMA, "dedup_ttl_ms": MS_SCHEMA,
+                     "effect_deadline_ms": MS_SCHEMA}
     PARAMS = {"model": {"type": "string", "maxLength": 64}, "target": targets.TARGET_SCHEMA,
               "options": {"type": "object", "additionalProperties": False,
                           "properties": {"maxTokens": {"type": "integer", "minimum": 1, "maximum": 200000},
                                          "temperature": decimals.SCHEMA}},
-              "limits": LIMITS_SCHEMA, "retry_s": RETRY_S_SCHEMA, "fallback": {"type": "boolean"}}
-    FIXED = ("target", "model", "options", "limits", "retry_s", "fallback", "effect_deadline_ms")
+              "limits": LIMITS_SCHEMA, "retry_s": RETRY_S_SCHEMA, "max_attempts": ATTEMPTS_SCHEMA, "budget": BUDGET_SCHEMA,
+              "fallback": {"type": "boolean"}}
+    FIXED = ("target", "model", "options", "limits", "retry_s", "max_attempts", "budget", "fallback", "effect_deadline_ms")
     retain_results = False
 
     def check_worker(self, worker: runtime.StdWorker) -> None:
@@ -139,11 +181,17 @@ class Model(ToolService[ModelState]):
             super().check_worker(worker)
 
     def check(self, before: ModelState | None, after: ModelState) -> bool:
-        if not (super().check(before, after) and after.effect in CLASSES and len(after.retrying) <= 32
-                and all(any((j.via, j.key) == (r.via, r.key) for j in after.work) for r in after.retrying)):
+        if not (super().check(before, after) and after.effect in CLASSES and len(after.trying) <= TRYING
+                and type(after.max_attempts) is int and 1 <= after.max_attempts <= 64
+                and (after.retry_s is None or type(after.retry_s) is int and 1 <= after.retry_s <= 86_400)
+                and budget_ok(after.budget) and type(after.spent.tokens) is int and after.spent.tokens >= 0
+                and is_decimal(after.spent.cost)
+                and all(1 <= t.attempts <= after.max_attempts for t in after.trying)
+                and all(any((j.via, j.key) == (t.via, t.key) for j in after.work) for t in after.trying)):
             return False
         return before is None or stricter(before.effect, after.effect) == after.effect \
             and all(getattr(before, f) == getattr(after, f) for f in self.FIXED) \
+            and after.spent.tokens >= before.spent.tokens and Decimal(after.spent.cost) >= Decimal(before.spent.cost) \
             and after.manage in (before.manage, None) and before.dedup_ttl_ms in (None, after.dedup_ttl_ms) \
             and (not before.stopping or after.stopping) and (after.stopping or after.step not in (ENDING, ENDED))
 
@@ -170,7 +218,7 @@ class Model(ToolService[ModelState]):
 
     def closed(self, s: ModelState, ends: set) -> None:
         super().closed(s, ends)
-        s.retrying = [r for r in s.retrying if r.via not in ends]
+        s.trying = [t for t in s.trying if t.via not in ends]
         if s.manage in ends:
             s.manage = None
 
@@ -191,7 +239,8 @@ class Model(ToolService[ModelState]):
         base = super().described(s)
         base["effects"]["repeat_safe"] = ["infer"] if s.effect == "read" else []   # a second charge excluded (§6)
         return {"model": s.model, **self.limits_of(s), "options": s.options, "retry_s": s.retry_s,
-                "fallback": s.fallback, **base}
+                "max_attempts": s.max_attempts, "budget": s.budget, "spent": {"tokens": s.spent.tokens, "cost": s.spent.cost},
+                "fallback": s.fallback, **base, "timed": {"retry_s": s.retry_s, "adopt_ms": s.adopt_ms}}
 
     # ---- what arrives (§II.4) -------------------------------------------------------------------------------
 
@@ -219,20 +268,48 @@ class Model(ToolService[ModelState]):
         else:                                                                             # M8: read, no effect
             s.strays += 1
 
-    # ---- what it does (§II.5) --------------------------------------------------------------------------------
+    # ---- pure lookups ---------------------------------------------------------------------------------------
 
     def next_call(self, s: ModelState) -> Job | None:
-        """``SERVE`` serves the oldest call with no ``Retry``: one that waits for its next attempt is ``RETRY``'s, and
-        holds up nobody."""
-        return next((j for j in s.work if self.retry_of(s, j) is None), None)
+        """``SERVE`` serves the oldest call with no ``Try``: one with an attempt counted is ``RETRY``'s, and holds up
+        nobody."""
+        return next((j for j in s.work if self.try_of(s, j) is None), None)
+
+    @staticmethod
+    def try_of(s: ModelState, job: Job) -> Try | None:
+        return next((t for t in s.trying if (t.via, t.key) == (job.via, job.key)), None)
+
+    @staticmethod
+    def job_of(s: ModelState, t: Try) -> Job:
+        return next(j for j in s.work if (j.via, j.key) == (t.via, t.key))
+
+    def due(self, ctx: TransitionContext[ModelState], t: Try, now: int) -> bool:
+        """A ``Try`` to look at now: its next attempt has come, a lost Worker left one under way, or its caller is gone."""
+        return t.next is None or t.next <= now or not self.there(ctx, t.via)
+
+    def retry_plan(self, ctx: TransitionContext[ModelState], now: int) -> tuple[int | None, list]:
+        """The retry Wait to spawn and those to give back: ``wait_plan`` over every ``Try.next``, none while ``stopping``."""
+        s = ctx.state
+        return self.wait_plan(ctx, RETRYING, [] if s.stopping else [t.next for t in s.trying], now)
+
+    def bound_ms(self, s: ModelState, job: Job) -> int:
+        """The retry bound of this call: ``min(retry_s, wait_s)``, as the request recorded it; none with retrying off."""
+        return 0 if s.retry_s is None else 1000 * min(s.retry_s, job.req.get("wait_s", s.retry_s))
+
+    @staticmethod
+    def exhausted(s: ModelState) -> bool:
+        """The ``budget`` is spent (counted use only, model.md §6)."""
+        b = s.budget
+        return b is not None and ("tokens" in b and s.spent.tokens >= b["tokens"]
+                                  or "cost" in b and Decimal(s.spent.cost) >= Decimal(b["cost"]))
 
     # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
 
     @state(SERVE)
     def serving(self, ctx: TransitionContext[ModelState]):
-        """Serve each call in ``work``, one commit per call (tool.md §II.3.1).
+        """Serve each new call in ``work`` once, one commit per call (tool.md §II.3.1); an ``infer`` gets one attempt.
         Waits for: calls, answers owed, a Wait's ``woke``. Sends: each call's reply; a resolver end with its ``ok``.
-        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests."""
+        Next: ``RECOVER`` when a lost activation left an intent; what ``select`` names; else rests, no hint. Never spawns."""
         s = ctx.state
         if self.lost_intents(s):            # (a) no activation of SERVE leaves one committed: a lost Worker's
             return ctx.enter(RECOVER)
@@ -245,28 +322,16 @@ class Model(ToolService[ModelState]):
         self.upkeep(ctx)                    # (d)
         if (then := self.select(ctx)) is not None:
             return ctx.enter(then)
-        self.rest_retrying(ctx)               # TODO(model.md change 2)
 
     def select(self, ctx: TransitionContext[ModelState]) -> str | None:
-        """``SERVE`` (d), a pure lookup: a ``Retry`` due (or whose caller is gone) → ``RETRY``; ``stopping`` with only
-        waiting calls left → ``ENDING``; the adoption due → ``ADOPT``."""
-        s, now = ctx.state, now_ms()
-        if any(r.next <= now or not self.there(ctx, r.via) for r in s.retrying) and not s.stopping:
+        """``SERVE`` (d), a pure lookup, in order: a ``Try`` due, or the retry Wait to change → ``RETRY`` (not while
+        ``stopping``); ``stopping`` with only calls with a ``Try`` left → ``ENDING``; the adoption due → ``ADOPT``."""
+        s, now = ctx.state, timing.clock()
+        if not s.stopping and (any(self.due(ctx, t, now) for t in s.trying) or self.retry_plan(ctx, now) != (None, [])):
             return RETRY
-        if s.stopping and len(s.work) == len(s.retrying):
+        if s.stopping and len(s.work) == len(s.trying):
             return ENDING
         return ADOPT if self.adopt_wanted(ctx) else None
-
-    def rest_retrying(self, ctx: TransitionContext[ModelState]) -> None:
-        """TODO(model.md change 2): ``RETRY`` is to keep a Wait for the earliest ``Retry.next`` (Pattern B). Until then,
-        with a ``Retry`` waiting, the rest carries ``RetryLater(min(time until it, TICK_MS))`` as before (README §8a of
-        d0172a4); with none, it rests with no hint."""
-        s = ctx.state
-        if s.retrying and not s.stopping:
-            left = min(r.next for r in s.retrying) - now_ms()
-            ctx.commit()
-            raise RetryLater(TICK_MS if left <= 0 else max(1, min(left, TICK_MS)), "a Retry is pending")
-
 
     @state(RECOVER)
     def recovering(self, ctx: TransitionContext[ModelState]):
@@ -291,55 +356,53 @@ class Model(ToolService[ModelState]):
         if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
             self.adopt_found(ctx)
             s.adopt_next = now + s.adopt_ms
-        until, back = self.adopt_plan(ctx, now)
-        for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
-            if self.there(ctx, w.ep):
-                ctx.transfer(w.ep, via=w.ep)
-            self.untrack(s, w)
-        if until is not None:
-            wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        self.keep_wait(ctx, ADOPTION, *self.adopt_plan(ctx, now), now)
         ctx.enter(SERVE)
 
     @state(RETRY)
     def retrying_(self, ctx: TransitionContext[ModelState]) -> None:
-        """Attempt again each job whose ``Retry.next`` has come, or give it up at its bound (§II.5.2).
-        Waits for: ``Retry.next``. Sends: the reply of each job answered or given up. Next: ``SERVE``."""
+        """Attempt again each due ``Try``, or give it up at its bound; then keep the retry Wait for the earliest
+        ``Try.next`` (timing.md Pattern B). Waits for: ``Try.next``. Sends: the reply of each job answered or given up;
+        spawns a ``std.wait``, or gives a tracked one's end back. Next: ``SERVE``."""
         s = ctx.state
         self.upkeep(ctx)
         self.keep_what_came(ctx)
-        now = now_ms()
-        due = sorted((r for r in s.retrying if r.next <= now or not self.there(ctx, r.via)), key=lambda r: r.since)
-        for retry in due:
-            if s.stopping:                  # (b) the waiting calls are ``ENDING``'s
+        self.count_lost(s)
+        now = timing.clock()
+        for t in sorted((t for t in s.trying if self.due(ctx, t, now)), key=lambda t: t.since):
+            if s.stopping:                  # (a) the waiting calls are ``ENDING``'s
                 break
-            job = next(j for j in s.work if (j.via, j.key) == (retry.via, retry.key))
-            if not self.there(ctx, job.via) or now - retry.since >= self.bound_ms(s, job):
-                self.give_up(ctx, job, retry)                       # (a) nobody waits any more, or the bound has passed
-            elif (failed := self.try_once(ctx, job)) is not None:   # (c) a passing failure again: a later attempt
-                retry.last, retry.landed = failed[0], retry.landed or failed[1]
-                retry.next = now + min(max(now - retry.since, PAUSE_MS[0]), PAUSE_MS[1])
-            else:
-                s.work.remove(job)
-                s.retrying.remove(retry)
-            ctx.commit()
+            job = self.job_of(s, t)
+            if not self.there(ctx, job.via) or now - t.since >= self.bound_ms(s, job) or t.attempts >= s.max_attempts:
+                self.give_up(ctx, job, t)                           # (b) nobody waits, the bound passed, or no attempt left
+            elif self.exhausted(s):
+                self.give_up(ctx, job, t, "budget_exhausted")       # (c) ``uncertain`` instead if one may have landed
+            else:                                                   # (d)
+                self.reachable(s, job)      # a Worker that cannot reach the backend counts no attempt
+                t.attempts, t.next = t.attempts + 1, None
+                ctx.commit()                # (1) the attempt counts from here, on every Worker
+                self.try_once(ctx, job, t)
+            ctx.commit()                    # (2) answered, given up, or its next attempt
+        now = timing.clock()
+        self.keep_wait(ctx, RETRYING, *self.retry_plan(ctx, now), now)
         ctx.enter(SERVE)
 
     @state(ENDING)
     def ending(self, ctx: TransitionContext[ModelState]) -> None:
-        """After ``Stop`` through ``manage``: refuse the calls waiting between attempts, then give every end back
-        (§II.5.3). Waits for: nothing owed. Sends: ``refused(ending)``; every end given back. Next: ``SERVE`` (something
-        to serve), ``ENDED``."""
+        """After ``Stop`` through ``manage``: answer the calls waiting between attempts and give back every Wait, then
+        give every end back (§II.5). Waits for: nothing owed. Sends: ``refused(ending)`` (``uncertain`` where an attempt
+        may have landed); every Wait's end and every end given back. Next: ``SERVE`` (something to serve), ``ENDED``."""
         s = ctx.state
-        if s.answers or any(self.retry_of(s, j) is None for j in s.work) or self.lost_intents(s):
+        if s.answers or any(self.try_of(s, j) is None for j in s.work) or self.lost_intents(s):
             return ctx.enter(SERVE)                                 # (a)
         self.upkeep(ctx)
         self.keep_what_came(ctx)
-        if s.retrying:                                              # (b) its last attempt changed nothing, or ``uncertain``
-            for retry in list(s.retrying):
-                job = next(j for j in s.work if (j.via, j.key) == (retry.via, retry.key))
-                self.give_up(ctx, job, retry, "ending")
-            return ctx.commit()
+        if s.trying or s.waits:                                     # (b)
+            self.count_lost(s)
+            for t in list(s.trying):
+                self.give_up(ctx, self.job_of(s, t), t, "ending")
+            self.keep_wait(ctx, None, None, list(s.waits), timing.clock())
+            ctx.commit()
         for e in list(ctx.view.endpoints):                          # (c) calling, resolver and ``manage``
             if not ctx.owns(e.dual):
                 ctx.transfer(e, via=e)
@@ -350,59 +413,85 @@ class Model(ToolService[ModelState]):
 
     @state(ENDED)
     def ended(self, ctx: TransitionContext[ModelState]) -> None:
-        """Terminate in the first commit of an activation with no end in view (§II.5.4); else rest."""
+        """Terminate in the first commit of an activation with no end in view (§II.5); else rest."""
         if not ctx.view.endpoints:
             ctx.terminate()
 
-    @staticmethod
-    def retry_of(s: ModelState, job: Job) -> Retry | None:
-        return next((r for r in s.retrying if (r.via, r.key) == (job.via, job.key)), None)
+    # ---- the steps the states take --------------------------------------------------------------------------
 
-    def bound_ms(self, s: ModelState, job: Job) -> int:
-        return 1000 * min(s.retry_s, job.req.get("wait_s", s.retry_s))
+    def keep_wait(self, ctx: TransitionContext[ModelState], duty: str | None, until: int | None, back: list,
+                  now: int) -> None:
+        """What a ``wait_plan`` said, done by the state that owns the duty: each Wait given back (its end over itself;
+        one already back with its ``woke`` is only dropped), and the new one spawned and tracked."""
+        s = ctx.state
+        for w in back:
+            if self.there(ctx, w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            self.untrack(s, w)
+        if until is not None and duty is not None:
+            wid = self.next_wait_id(s, duty)
+            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+
+    def count_lost(self, s: ModelState) -> None:
+        """A ``Try`` with no ``next`` at an activation's start is an attempt a lost Worker left: it is counted already,
+        and may have landed (a non-read class)."""
+        for t in s.trying:
+            if t.next is None and s.effect != "read":
+                t.landed = True
 
     def serve_call(self, ctx: TransitionContext[ModelState], job: Job) -> None:
-        """``SERVE`` 7.1–7.5: an ``infer`` attempted once; a passing failure leaves the job in ``work`` with a ``Retry``."""
+        """``SERVE``, one call: an ``infer`` gets its ``Try`` committed, then one attempt (§II.5 steps 1–6)."""
         s = ctx.state
         if job.req["op"] != "infer":
             return super().serve_call(ctx, job)
-        if self.repeated(ctx, job):
+        if self.repeated(ctx, job):                                 # 1
             return
-        promise = targets.promise(s.target, runtime.config())   # its first serving: the class the call is recorded under
+        promise = targets.promise(s.target, runtime.config())       # 2: the class the call is recorded under
         s.effect = stricter(s.effect, promise.effect)
         if s.effect == "deduplicated" and s.dedup_ttl_ms is None:
             s.dedup_ttl_ms = promise.dedup_ttl_ms
+        if self.exhausted(s):                                       # 3: nothing sent
+            k = Kept(job)
+            s.record.append(k)
+            return self.settle(ctx, k, P.refused("budget_exhausted"))
         if s.effect == "nonrepeatable":
-            return super().serve_call(ctx, job)                 # an intent, then one attempt (tool.md §II.5)
+            return super().serve_call(ctx, job)                     # 4: an intent, then one attempt (tool.md §II.5)
         if self.over_bound(s, job):
-            self.reply(ctx, job, P.refused("unresolved_effects"))
-            return
-        if (failed := self.try_once(ctx, job)) is not None:     # 7.4: no second attempt here, and no bound decision
-            now = now_ms()
-            s.work.append(job)
-            s.retrying.append(Retry(job.via, job.key, now, now + PAUSE_MS[0], *failed))
+            return self.reply(ctx, job, P.refused("unresolved_effects"))
+        self.reachable(s, job)              # 5: a Worker that cannot reach the backend commits nothing
+        t = Try(job.via, job.key, attempts=1, since=timing.clock())
+        s.work.append(job)
+        s.trying.append(t)
+        ctx.commit()                        # (1) the attempt counts from here, on every Worker
+        self.try_once(ctx, job, t)          # 6: no second attempt here, and no spawn
 
-    def try_once(self, ctx: TransitionContext[ModelState], job: Job) -> tuple | None:
-        """One attempt of a repeatable class, its answer settled; ``(last, landed)`` for a passing failure, with nothing
-        recorded of the attempt."""
+    def try_once(self, ctx: TransitionContext[ModelState], job: Job, t: Try) -> None:
+        """One attempt of a repeatable class, its ``Try`` committed with ``attempts`` counted. An answer is settled and
+        the job and its ``Try`` leave; a passing failure sets ``next`` (``last``, ``landed``), or is answered at once as a
+        passed bound would be when retrying is off or no attempt is left."""
         s = ctx.state
-        self.reachable(s, job)
         k = Kept(job)
         s.record.append(k)
         out = self.attempt(ctx, k)
         if isinstance(out, tuple):
             s.record.remove(k)
-            return out
+            t.last, t.landed = out[0], t.landed or out[1]
+            if s.retry_s is None or t.attempts >= s.max_attempts:
+                return self.give_up(ctx, job, t)
+            now = timing.clock()
+            t.next = now + (PAUSE_MS[0] if t.attempts == 1 else min(max(now - t.since, PAUSE_MS[0]), PAUSE_MS[1]))
+            return
+        s.work.remove(job)
+        s.trying.remove(t)
         if out is None or P.outcome(out) == "uncertain":
             ctx.commit()                    # ``uncertain`` is said only of an intent already committed
             self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
         else:
             self.settle(ctx, k, out)
-        return None
 
     def attempt(self, ctx: TransitionContext[ModelState], k: Kept) -> dict | tuple | None:
-        """One attempt, mapped as §II.6 says: an answer; ``(last, landed)`` for a passing failure; ``None`` where the
-        ledger allows no further attempt (an expired idempotency key)."""
+        """One attempt, mapped as §II.5.1 says: an answer; ``(last, landed)`` for a passing failure; ``None`` where the
+        ledger allows no further attempt (an expired idempotency key). Interpreted against the call's recorded class."""
         s, job = ctx.state, k.job
         if s.effect == "read":
             try:
@@ -445,36 +534,62 @@ class Model(ToolService[ModelState]):
         """Sent, then no answer, and it may pass: ``Lost``, or a transport failure of a driver that does not say."""
         return isinstance(e, targets.Lost) or not isinstance(e, targets.Unknown) and runtime.transient(e)
 
-    def give_up(self, ctx: TransitionContext[ModelState], job: Job, retry: Retry, why: str | None = None) -> None:
-        """Answers a waiting call without another attempt: ``refused(why or retry.last)`` where no attempt may have
+    def give_up(self, ctx: TransitionContext[ModelState], job: Job, t: Try, why: str | None = None) -> None:
+        """Answers a call with a ``Try`` without another attempt: ``refused(why or t.last)`` where no attempt may have
         landed, else ``uncertain`` with its call's name, after an intent committed."""
         s = ctx.state
         s.work.remove(job)
-        s.retrying.remove(retry)
+        s.trying.remove(t)
         k = Kept(job)
         s.record.append(k)
-        if not retry.landed:
-            return self.settle(ctx, k, P.refused(why or retry.last))
+        if not t.landed:
+            return self.settle(ctx, k, P.refused(why or t.last))
         call = self.ledger_call(s, k)
         k.call_id = call.call_id
         ctx.commit()
         call.told("uncertain", list(runtime.current_commit()))
         self.settle(ctx, k, P.uncertain(k.call_id))
 
+    def settle(self, ctx: TransitionContext[ModelState], k: Kept, out: dict) -> None:
+        """The answer recorded is the answer sent; an ``infer`` answer's ``usage`` grows ``spent`` in the same commit."""
+        if k.job.req["op"] == "infer" and P.outcome(out) == "ok":
+            self.spend(ctx.state, out["ok"].get("usage") if isinstance(out["ok"], dict) else None)
+        super().settle(ctx, k, out)
+
+    @staticmethod
+    def spend(s: ModelState, usage: Any) -> None:
+        """``spent`` grown by one answer's ``usage``: its input and output tokens, and their cost at the budget's prices.
+        An answer that counted nothing adds nothing."""
+        if not isinstance(usage, dict):
+            return
+        given, made = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+        price = (s.budget or {}).get("price")
+        cost = s.spent.cost
+        if price:
+            with decimal.localcontext() as c:
+                c.prec = 60
+                total = Decimal(cost) + (Decimal(price["input"]) * given + Decimal(price["output"]) * made) / 1_000_000
+                cost = format(total.normalize(), "f") if total else "0"
+        s.spent = Spent(tokens=s.spent.tokens + given + made, cost=cost)
+
     def invoke(self, s: ModelState, job: Job) -> dict:
-        """The inference: ``ok`` with a result of the contract, or one of the backend's failures (§II.6) raised."""
+        """The inference: ``ok`` with a result of the contract, or one of the backend's failures (§II.5.1) raised. A
+        streamed attempt's events carry its mark; one that does not become an ``ok`` ends ``abandoned``."""
         req = job.req
         backend: ModelBackend = targets.resolve(s.target, runtime.config())
         body = {"system": req.get("system", ""), "messages": req["messages"], "tools": req.get("tools", []),
                 "options": s.options, "fallback": s.fallback}
         stream = getattr(backend, "infer_stream", None)  # optional (``ModelBackend``)
-        live = poster(req.get("stream")) if stream is not None else None
+        live = poster(req.get("stream"), timing.clock()) if stream is not None else None
+        answered = False
         try:
             out = stream(s.model, body, live.delta) if stream is not None and live else backend.infer(s.model, body)
+            try:
+                got = P.ok(readable(out))
+            except ValueError as e:
+                raise targets.Unreadable(f"not a result of the contract: {e}") from None
+            answered = True
+            return got
         finally:
             if live:
-                live.end()
-        try:
-            return P.ok(readable(out))
-        except ValueError as e:
-            raise targets.Unreadable(f"not a result of the contract: {e}") from None
+                live.end(abandoned=not answered)

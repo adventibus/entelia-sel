@@ -1,25 +1,30 @@
 """SEL's reference Model against model.md, in one process without a server or a model service: one test per handler row
-(M1–M13), the state functions ``serve`` (here ``serving``) and ``stopping`` with a Worker lost after each of their
-commits, every backend fault of §II.6 under ``read`` and ``idempotent``, and the protocol of Part I (describe, the
-retry bound, ``wait_s``, ``Stop`` through the management end). The backends are fakes and the scripted driver."""
+(M1–M13), the state functions ``SERVE``, ``RETRY`` and ``ENDING`` with a Worker lost after each of their commits, every
+backend fault of §II.5.1 under ``read`` and ``idempotent``, and the protocol of Part I (describe, the retry bound,
+``wait_s``, ``Stop`` through the management end, attempts counted in committed state, the budget). The retries are woken
+by a ``std.wait`` that ``RETRY`` keeps (§II.9 changes 1–6). The backends are fakes and the scripted driver."""
 
 from __future__ import annotations
 
 import pytest
 import entelia_model
+from entelia import codec
+from entelia.errors import ActivationOver
 from entelia.testing.system import crash_everywhere
-from entelia_model import Model, ModelState, Retry, targets
+from entelia.wire import Comp, Spawn, Xfer
+from entelia_model import Model, ModelState, Try, targets
 from entelia_model.protocol import result
-from entelia_std import effects, runtime
+from entelia_std import effects, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
 from entelia_std.record import Kept, St
-from inprocess import Bench, judged, steps, taken_within_a_tick
+from inprocess import Bench, judged, steps
 
 SENT: list = []                 # what reached a fake backend, in order: (text, call_id); it outlives any Worker
 PLAN: dict = {}                 # text → the outcomes of its next attempts, in order; then ``ok``
 NOW = {"s": None}               # the system whose step counter is the Worker's clock (ms)
+COUNTED: list = []              # at each backend call: the attempts the committed state counted for it
 
 
 class Fake:
@@ -32,8 +37,12 @@ class Fake:
     def infer(self, model, request):
         text = request["messages"][-1].get("text", "")
         what = PLAN.get(text, []).pop(0) if PLAN.get(text) else "ok"
+        if NOW["s"] is not None and "it" in NOW["s"].executors:
+            COUNTED.append([t.attempts for t in NOW["s"].state("it").trying])
         if what != "notsent":
             SENT.append((text, effects.current_call_id()))
+        if what == "die":
+            raise ActivationOver("the Worker is lost during the call")
         if what == "notsent":
             raise targets.NotSent("refused to connect")
         if what == "429":
@@ -48,21 +57,29 @@ class Fake:
             return {"text": "x", "calls": [], "stop": "maybe"}
         if what.startswith("rejected:") or what in ("too_long", "unauthorized", "unknown_model"):
             raise targets.Rejected(what)
-        return result(f"{model}: {text}", usage={"input_tokens": 3, "output_tokens": 2}, model="m-served")
+        usage = None if what == "nousage" else {"input_tokens": 3, "output_tokens": 2}
+        return result(f"{model}: {text}", usage=usage, model="m-served")
 
 
 class Acting(Fake):
     effect = "nonrepeatable"
 
 
+class Streaming(Fake):
+    def infer_stream(self, model, request, on_delta):
+        on_delta("partial")
+        return self.infer(model, request)
+
+
 @pytest.fixture(autouse=True)
 def fakes(effect_ledger, monkeypatch):
     SENT.clear()
     PLAN.clear()
-    runtime.configure({**effect_ledger, "model_drivers": {"ref-fake": f"{__name__}:Fake", "ref-acting": f"{__name__}:Acting"},
+    COUNTED.clear()
+    runtime.configure({**effect_ledger, "model_drivers": {"ref-fake": f"{__name__}:Fake", "ref-acting": f"{__name__}:Acting",
+                                                          "ref-stream": f"{__name__}:Streaming"},
                        "model_services": {"plain": {}, "idem": {"effect": "idempotent"}}})
-    import entelia_model
-    monkeypatch.setattr(entelia_model, "now_ms", lambda: NOW["s"].time if NOW["s"] is not None else 0)
+    monkeypatch.setattr(timing, "clock", lambda: NOW["s"].time if NOW["s"] is not None else 0)
     yield effect_ledger
     NOW["s"] = None
 
@@ -78,8 +95,23 @@ def infer(text: str = "hi", **more) -> dict:
     return {"op": "infer", "messages": [{"role": "user", "text": text}], **more}
 
 
+def run(s) -> None:
+    """``run``, and while only sleeping Waits are left, the clock moved to the earliest one's time: the retries play out
+    by their Waits, with no other traffic."""
+    s.run()
+    for _ in range(200):
+        sleeping = [n for n in s.named("std.wait") if s.sleeping(n)]
+        if not sleeping:
+            return
+        s.time = max(s.time, min(s.state(n).until_ms for n in sleeping))
+        s.run()
+    raise AssertionError("the Waits never end")
+
+
 def one(b: Bench, who, key, req) -> dict:
-    return b.ask(who, (key, req))[key]
+    b.send(who, (key, req))
+    run(b.s)
+    return {m.key: m.out for m in b.me.read(P.Reply, b.out[who])}[key]
 
 
 def rows(fakes) -> list:
@@ -95,7 +127,7 @@ def test_m1_an_inference_is_answered_with_usage_model_and_parts():
     # one text part: ``parts`` would say nothing ``text`` does not, so it is not written (model.md §4.1)
     assert out == P.ok({"text": "m: hi", "calls": [], "stop": "end", "usage": {"input_tokens": 3, "output_tokens": 2},
                         "model": "m-served"})
-    assert b.kept() == [(1, "done")] and len(b.commits) == 1
+    assert b.kept() == [(1, "done")] and len(b.commits) == 2      # the attempt counted, then the answer (§II.5 SERVE)
     judged(b.s)
 
 
@@ -132,8 +164,9 @@ def test_m3_describe_says_what_was_fixed_at_creation_the_same_on_every_worker():
     out = one(b, "a", 1, {"op": "describe"})["ok"]
     assert {k: v for k, v in out.items() if k not in ("effects", "ops")} == {
         "model": "m", "context_tokens": 1000, "output_tokens": None, "input_parts": ["text"], "tools": False,
-        "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "fallback": False,
-        "timed": {"adopt_ms": 60_000}}      # tool.md change 3: the adoption setting, every Tool's
+        "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "max_attempts": 16, "budget": None,
+        "spent": {"tokens": 0, "cost": "0"}, "fallback": False,
+        "timed": {"retry_s": 90, "adopt_ms": 60_000}}      # change 2 and tool.md change 3: the retry bound and adoption
     assert out["effects"]["class"] == "read" and out["effects"]["repeat_safe"] == ["infer"] and out["effects"]["reconcile"] is False
     assert out["effects"]["supersedable"] == [] and list(out["ops"]) == ["infer"]
     runtime.configure({**runtime.config(), "model_timeout_s": 1, "claude_effort": "high"})      # another Worker
@@ -176,7 +209,7 @@ def test_m8_m9_stop_through_a_calling_end_and_withdraw_are_read_with_no_effect()
     PLAN["slow"] = ["429"]
     b.send("a", P.Stop(), (1, infer("slow")), P.Withdraw(key=1))
     b.send("m", P.Withdraw(key=7))
-    b.s.run()
+    run(b.s)
     assert not b.state.stopping and b.state.strays == 3
     assert b.me.read(P.Reply) and SENT == [("slow", None), ("slow", None)]    # still served, and answered
     b.give_back("a")
@@ -249,11 +282,11 @@ def test_a_call_waiting_out_a_passing_failure_never_holds_up_the_others():
     PLAN["slow"] = ["429", "429"]
     b.send("a", (1, infer("slow")), (2, infer("fast")))
     b.s.activate("it")
-    r = b.state.retrying
-    assert [(x.key, x.since, x.next, x.last) for x in r] == [(1, 0, 1000, "rate_limited")]
+    r = b.state.trying
+    assert [(x.key, x.attempts, x.since, x.next, x.last) for x in r] == [(1, 1, 0, 1000, "rate_limited")]
     assert {m.key: m.out["ok"]["text"] for m in b.me.read(P.Reply)} == {2: "m: fast"}      # served while 1 waits
-    b.s.run()
-    assert [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: slow"] and b.state.retrying == []
+    run(b.s)
+    assert [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: slow"] and b.state.trying == []
     assert sorted(t for t, _ in SENT) == ["fast", "slow", "slow", "slow"]
     judged(b.s)
 
@@ -264,7 +297,7 @@ def test_past_the_retry_bound_a_read_call_is_refused_by_its_last_failure(failure
     PLAN["down"] = [failure] * 100
     assert one(b, "a", 1, infer("down")) == P.refused(why)
     tried = len([1 for t, _ in SENT if t == "down"]) if failure != "notsent" else 100 - len(PLAN["down"])
-    assert 3 <= tried <= 6 and b.state.retrying == [] and b.kept() == [(1, "done")]
+    assert 3 <= tried <= 6 and b.state.trying == [] and b.kept() == [(1, "done")]
     assert one(b, "a", 1, infer("down")) == P.refused(why)              # recorded: the same answer, nothing sent
     judged(b.s)
 
@@ -277,43 +310,25 @@ def test_wait_s_shortens_the_bound_for_its_request_and_is_part_of_its_identity()
     assert one(b, "a", 1, infer("down", wait_s=3)) == P.refused("conflict")
 
 
-def test_a_retry_wakes_by_itself_and_new_input_waits_a_tick_at_most():
-    """README §8a: ``SERVE`` rests with ``RetryLater(min(next − now, tick))``: each attempt is made at its ``next`` with no
-    other traffic, and a call that arrives while a later attempt waits is answered within a tick."""
-    b = bench(retry_s=600)
-    PLAN["down"] = ["lost"] * 100
-    b.send("a", (1, infer("down")))
-    b.s.run()                               # attempts within a tick are made by their wakes; then it rests a tick at most
-    [r] = b.state.retrying
-    assert r.next > b.s.time and b.s.executors["it"].not_before - b.s.rested_at["it"] <= entelia_model.TICK_MS
-    assert P.outcome(taken_within_a_tick(b, "b", (2, infer("hi")), entelia_model.TICK_MS)) == "ok"
-    [r2] = b.state.retrying
-    sent = len(SENT)
-    b.s.time = r2.next                      # nothing arrives: woken by its own time
-    b.s.run()
-    assert len(SENT) > sent and b.state.retrying[0].since == r.since
-
-
 def test_the_bound_counts_from_the_committed_since_on_every_worker():
-    """A Worker lost after the ``Retry`` commit: the next one keeps ``since`` and ``next``, and does not restart the bound."""
+    """A Worker lost after the ``Try`` commit: the next one keeps ``since`` and ``next``, and does not restart the bound."""
     b = bench(retry_s=5)
     PLAN["down"] = ["lost"] * 100
     b.send("a", (1, infer("down")))
-    b.s.activate("it")
-    [r] = b.state.retrying
+    b.s.activate("it")                                                    # SERVE: one attempt; RETRY is to keep its Wait
+    [r] = b.state.trying
     b.s.time = 4_000
     runtime.configure({**runtime.config(), "model_timeout_s": 1})        # another Worker, another configuration
-    b.s.activate("it")                                                    # SERVE: the retry is due, enters RETRY
-    b.s.activate("it")                                                    # RETRY: tries again
-    [r2] = b.state.retrying
-    assert (r2.since, r2.next) == (r.since, 4_000 + 4_000)
+    b.s.activate("it")                                                    # RETRY: the attempt is due: tries again
+    [r2] = b.state.trying
+    assert (r2.since, r2.next, r2.attempts) == (r.since, 4_000 + 4_000, 2)
     b.s.time = 5_000
     b.s.activate("it")                                                    # not due yet: passed over
-    assert b.state.retrying == [r2]
+    assert b.state.trying == [r2]
     b.s.time = 8_000
-    b.s.activate("it")
-    b.s.activate("it")
-    assert b.state.retrying == [] and [m.out for m in b.me.read(P.Reply)] == [P.refused("unavailable")]
+    b.s.activate("it")                                                    # SERVE: due, enters RETRY
+    b.s.activate("it")                                                    # RETRY: past the bound
+    assert b.state.trying == [] and [m.out for m in b.me.read(P.Reply)] == [P.refused("unavailable")]
 
 
 def test_a_waiting_call_whose_caller_gave_its_end_back_is_answered_at_once_and_the_channel_closes():
@@ -322,7 +337,7 @@ def test_a_waiting_call_whose_caller_gave_its_end_back_is_answered_at_once_and_t
     b.send("a", (1, infer("down")))
     b.s.activate("it")
     b.give_back("a")
-    assert b.state.retrying == [] and b.own["a"] not in b.s.incoming and b.s.time < 5_000
+    assert b.state.trying == [] and b.own["a"] not in b.s.incoming and b.s.time < 5_000
 
 
 def test_the_class_grows_before_the_first_serving_and_the_ttl_comes_with_it(fakes):
@@ -398,7 +413,7 @@ def test_stopping_answers_a_waiting_call_ending_without_an_attempt_and_one_read_
     PLAN["down"] = ["429"] * 100
     b.send("a", (1, infer("down")))
     b.s.activate("it")
-    assert b.state.retrying
+    assert b.state.trying
     b.send("b", (1, infer("read before stop")))
     b.send("m", P.Stop())
     b.s.activate("it")                                                    # the handlers: M1, then M8a
@@ -441,12 +456,12 @@ def test_a_worker_lost_after_every_commit_of_serve_and_stopping(service, fakes):
 
     def drive(s):
         NOW["s"] = s
-        s.run()
+        run(s)
         s.got |= {(m.key, m.req["op"]): m.out for m in s.b.me.read(P.Reply)}
         if not s.stopped:
             s.stopped = True
             s.b.send("m", P.Stop())
-        s.run()
+        run(s)
         s.got |= {(m.key, m.req["op"]): m.out for m in s.b.me.read(P.Reply)}
 
     def holds(s):
@@ -464,21 +479,25 @@ def test_a_worker_lost_after_every_commit_of_serve_and_stopping(service, fakes):
 # ---- the control states (§II.5): SERVE attempts once, RETRY retries, ENDING ends -------------------------------------
 
 
-def test_serve_attempts_a_call_once_and_retry_is_entered_only_with_a_due_retry():
+def test_serve_attempts_a_call_once_and_retry_attempts_again_and_keeps_the_wait():
     b = bench(retry_s=600)
     PLAN["slow"] = ["429"]
     b.send("a", (1, infer("slow")))
     b.s.activate("it")
-    [r] = b.state.retrying
-    assert SENT == [("slow", None)] and b.state.step == "SERVE" and r.next == r.since + 1000
+    [r] = b.state.trying
+    assert SENT == [("slow", None)] and r.next == r.since + 1000 and r.attempts == 1
+    assert b.state.step == "RETRY" and b.state.waits == []                # SERVE never spawns: RETRY keeps the Wait
+    b.s.activate("it")                                                    # RETRY: not due; the Wait for ``next``
+    [w] = b.state.waits
+    assert SENT == [("slow", None)] and b.state.step == "SERVE" and (w.id, w.until_ms) == ("retry:1", r.next)
     b.s.activate("it")                                                    # not due: SERVE rests, nothing sent again
     assert SENT == [("slow", None)] and b.state.step == "SERVE"
     b.s.time = r.next
     b.s.activate("it")                                                    # due: SERVE enters RETRY, which attempts
     assert b.state.step == "RETRY" and SENT == [("slow", None)]
     b.s.activate("it")
-    assert b.state.step == "SERVE" and b.state.retrying == [] and [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: slow"]
-    assert steps(b.s) == ["SERVE", "RETRY", "SERVE"]
+    assert b.state.step == "SERVE" and b.state.trying == [] and [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: slow"]
+    assert steps(b.s) == ["SERVE", "RETRY", "SERVE", "RETRY", "SERVE"]
     judged(b.s)
 
 
@@ -488,14 +507,15 @@ def test_retry_pauses_grow_and_are_at_most_a_minute():
     b.send("a", (1, infer("down")))
     b.s.activate("it")
     pauses = []
-    while b.state.retrying:
-        [r] = b.state.retrying
+    while b.state.trying:
+        [r] = b.state.trying
         b.s.time = r.next
-        b.s.activate("it")                  # SERVE → RETRY
-        b.s.activate("it")                  # RETRY: attempted, ``next`` committed
-        if b.state.retrying:
-            pauses.append(b.state.retrying[0].next - b.s.time)
+        b.s.activate("it")                  # SERVE → RETRY (the first time: RETRY, which attempts)
+        b.s.activate("it")                  # RETRY: attempted, ``next`` committed (the first time: SERVE rests)
+        if b.state.trying:
+            pauses.append(b.state.trying[0].next - b.s.time)
     assert pauses == sorted(pauses) and max(pauses) == 60_000 and pauses[0] >= 1000
+    assert len(SENT) == 16                  # at ``max_attempts`` (16), before the bound: answered at once
     assert [m.out for m in b.me.read(P.Reply)] == [P.refused("unavailable")]
 
 
@@ -506,6 +526,240 @@ def test_ending_answers_waiting_calls_then_gives_every_end_back_and_ended_termin
     b.s.activate("it")
     b.send("m", P.Stop())
     b.s.run()
-    assert steps(b.s) == ["SERVE", "ENDING", "ENDED"] and b.s.named("std.model") == []
+    assert steps(b.s) == ["SERVE", "RETRY", "SERVE", "ENDING", "ENDED"] and b.s.named("std.model") == []
     assert [m.out for m in b.me.read(P.Reply)] == [P.refused("ending")] and [t for t, _ in SENT] == ["down"]
+    judged(b.s)
+
+
+# ---- model.md §II.9: its own states, the retry Wait, ending, streams, attempts and budget -------------------------
+
+
+def test_model_states_are_its_own():
+    """change 1: every state ``ModelState.step`` names is a function of ``Model`` itself, none inherited."""
+    own = {k[1]: name for k, name in Model._table.items() if k[0] == "state"}
+    assert sorted(own) == sorted(["SERVE", "RECOVER", "ADOPT", "RETRY", "ENDING", "ENDED"])
+    assert all(name in vars(Model) for name in own.values()) and Model.control_field == "step"
+    assert ModelState().step == "SERVE" and not hasattr(entelia_model, "TICK_MS") and not hasattr(entelia_model, "now_ms")
+    for gone in ("dues", "clock_ms", "after_serving", "rest_retrying"):
+        assert not hasattr(Model, gone), gone
+
+
+def spawning_steps(s) -> list[str]:
+    """The control state each commit of ``it`` that spawned something started from."""
+    step, out = "SERVE", []
+    for name, _, done in s.journal:
+        if name != "it" or not done:
+            continue
+        if any(isinstance(x, Spawn) for x in done):
+            out.append(step)
+        for x in done:
+            if isinstance(x, Comp) and (typed := codec.decode_typed(x.data)) is not None:
+                step = typed[1].get("step", "SERVE")
+    return out
+
+
+def test_a_retry_is_woken_by_a_wait_with_no_other_traffic():
+    """change 2: ``RETRY`` keeps a ``std.wait`` for the earliest ``Try.next``; its ``woke`` alone wakes the Model, which
+    attempts again at that time, never before, and rests with no hint meanwhile."""
+    b = bench(retry_s=600)
+    PLAN["down"] = ["lost"]
+    b.send("a", (1, infer("down")))
+    b.s.run()
+    [t] = b.state.trying
+    [w] = b.state.waits
+    assert (w.id, w.until_ms) == ("retry:1", t.next) and len(b.s.named("std.wait")) == 1 and len(SENT) == 1
+    assert "it" not in b.s.rested_at                                     # no hint: the Wait wakes it
+    b.s.time = t.next - 1
+    b.s.run()
+    assert len(SENT) == 1                                                 # never before its time
+    b.s.time = t.next                                                     # nothing arrives: the Wait's time comes
+    b.s.run()
+    assert [m.out["ok"]["text"] for m in b.me.read(P.Reply)] == ["m: down"] and len(SENT) == 2
+    assert b.state.trying == [] and b.state.waits == [] and b.s.named("std.wait") == [] and len(b.s.sent(P.Woke)) == 1
+    assert "it" not in b.s.rested_at
+    judged(b.s)
+
+
+def test_serve_never_spawns_a_wait():
+    """change 2: only ``RETRY`` (and ``ADOPT``) spawn; ``SERVE`` makes one attempt and selects."""
+    b = bench(retry_s=600)
+    PLAN["a"] = ["429", "lost", "429"]
+    PLAN["b"] = ["lost"]
+    b.send("a", (1, infer("a")), (2, infer("b")), (3, infer("c")))
+    run(b.s)
+    assert sorted(m.out["ok"]["text"] for m in b.me.read(P.Reply)) == ["m: a", "m: b", "m: c"]
+    assert spawning_steps(b.s) and set(spawning_steps(b.s)) == {"RETRY"}
+    judged(b.s)
+
+
+@pytest.mark.parametrize("service,failure,why", [("plain", "429", "rate_limited"), ("plain", "lost", "unavailable"),
+                                                 ("idem", "lost", None)])
+def test_retry_off_answers_a_passing_failure_at_once(service, failure, why):
+    """change 2: with ``retry_s: null`` a passing failure is answered at once, as if the bound had passed; no Wait."""
+    b = bench(service, retry_s=None)
+    PLAN["x"] = [failure, "ok"]
+    out = one(b, "a", 1, infer("x"))
+    assert (out == P.refused(why)) if why else P.uncertain_call(out)
+    assert len(SENT) == 1 and b.state.trying == [] and b.s.named("std.wait") == [] and b.state.waits == []
+    described = one(b, "a", 2, {"op": "describe"})["ok"]
+    assert described["retry_s"] is None and described["timed"] == {"retry_s": None, "adopt_ms": 60_000}
+    assert one(b, "a", 3, infer("y", wait_s=1)) == P.refused("bad_request")      # no wait_s is in range
+    judged(b.s)
+
+
+def test_a_woke_for_an_answered_retry_is_dropped():
+    """change 2: the ``Try`` a Wait was kept for is answered meanwhile (its caller gave its end back); the ``woke`` that
+    still comes is digested and dropped (H16): no attempt, no stray, no Wait left."""
+    b = bench(retry_s=600)
+    PLAN["down"] = ["429"] * 10
+    b.send("a", (1, infer("down")))
+    b.s.run()
+    [w] = b.state.waits
+    b.give_back("a")                                                      # RETRY gives the Try up; the Wait is kept
+    assert b.state.trying == [] and b.state.waits == [w] and len(SENT) == 1
+    b.s.time = w.until_ms
+    b.s.run()
+    assert b.state.waits == [] and b.s.named("std.wait") == [] and len(b.s.sent(P.Woke)) == 1
+    assert b.state.strays == 0 and len(SENT) == 1
+    judged(b.s)
+
+
+@pytest.mark.parametrize("max_waits", [2, 1])
+def test_an_earlier_retry_gets_a_new_wait_within_max_waits(max_waits):
+    """change 2 (timing.md rules B3, B5): a due earlier than the tracked Wait gets its own Wait once a slice has passed
+    since the last spawn; at ``max_waits`` the tracked Wait with the latest time is given back first."""
+    def make(own):
+        return ModelState(target={"driver": "ref-fake", "service": "plain"}, model="m", manage=own.m, retry_s=600,
+                          max_waits=max_waits, work=[Job(own.a, 1, infer("far"))],
+                          trying=[Try(own.a, 1, attempts=3, since=0, next=100_000)])
+    b = Bench(Model, make, callers="abm")
+    NOW["s"] = b.s
+    b.s.run()
+    [w1] = b.state.waits
+    assert (w1.id, w1.until_ms) == ("retry:1", 100_000)
+    b.s.time = 70_000                                                     # a slice after that spawn
+    PLAN["near"] = ["429"]
+    b.send("b", (1, infer("near")))
+    b.s.run()
+    near = next(t for t in b.state.trying if t.next != 100_000)
+    assert near.next == near.since + 1000 < 100_000 and len(SENT) == 1
+    assert [w.id for w in b.state.waits] == (["retry:1", "retry:2"] if max_waits == 2 else ["retry:2"])
+    assert b.state.waits[-1].until_ms == near.next and len(b.s.named("std.wait")) == len(b.state.waits)
+    judged(b.s)
+
+
+def test_ending_gives_back_every_live_wait_then_every_end():
+    """change 3: ``ENDING`` answers the waiting call, gives back the live retry Wait (which ends with no ``woke``), then
+    gives every end back; ``ENDED`` terminates."""
+    b = bench(retry_s=600)
+    PLAN["down"] = ["429"] * 100
+    b.send("a", (1, infer("down")))
+    b.s.run()
+    [w] = b.state.waits
+    b.send("m", P.Stop())
+    b.s.run()
+    assert [m.out for m in b.me.read(P.Reply)] == [P.refused("ending")] and len(SENT) == 1
+    assert b.s.named("std.wait") == [] and b.s.sent(P.Woke) == [] and b.s.named("std.model") == []
+    assert {b.own[n] for n in "abm"} <= b.me.endpoints
+    given = {x.ep: i for i, (name, _, done) in enumerate(b.s.journal) if name == "it" for x in done if isinstance(x, Xfer)}
+    assert given[w.ep] < given[b.own["a"]]                                # the Wait in one commit, then every end
+    assert steps(b.s)[-2:] == ["ENDING", "ENDED"]
+    judged(b.s)
+
+
+def test_a_retried_inference_streams_each_attempt_apart(monkeypatch):
+    """change 5: each attempt's stream events carry its mark (when it started); one that does not become the answer
+    ends ``abandoned``, so a display drops its text."""
+    events = []
+
+    class Recorder:
+        def __init__(self, attempt):
+            self.attempt = attempt
+
+        def delta(self, text):
+            events.append((self.attempt, "delta", text))
+
+        def end(self, abandoned=False):
+            events.append((self.attempt, "end", abandoned))
+    monkeypatch.setattr(entelia_model, "poster", lambda stream, attempt: Recorder(attempt))
+    b = bench(driver="ref-stream", retry_s=600)
+    PLAN["x"] = ["lost"]
+    out = one(b, "a", 1, infer("x", stream={"ref": "r", "turn": 1}))
+    assert out["ok"]["text"] == "m: x"
+    first, second = events[0][0], events[2][0]
+    assert events == [(first, "delta", "partial"), (first, "end", True), (second, "delta", "partial"), (second, "end", False)]
+    assert second - first >= 1000
+
+    from entelia_std import stream as S
+    posted = []
+    p = S.Poster.__new__(S.Poster)
+    p.url, p.reference, p.turn, p.attempt, p.headers, p.n = "u", "r", 1, 7, {}, 0
+    p.http = type("H", (), {"post": lambda self, url, headers, json: posted.append(json), "close": lambda self: None})()
+    p.delta("t")
+    p.end(abandoned=True)
+    assert posted == [{"ref": "r", "turn": 1, "n": 0, "attempt": 7, "delta": "t"},
+                      {"ref": "r", "turn": 1, "n": 1, "attempt": 7, "end": True, "abandoned": True}]
+
+
+@pytest.mark.parametrize("service", ["plain", "idem"])
+def test_a_read_call_lost_with_its_worker_is_attempted_at_most_max_attempts_times(service, fakes):
+    """change 6: the Worker is lost during every backend call; each attempt was committed before it, so the next
+    activation counts it (possibly landed for a non-read class) and the call ends at ``max_attempts``."""
+    b = bench(service, retry_s=600, max_attempts=4)
+    PLAN["x"] = ["die"] * 100
+    out = one(b, "a", 1, infer("x"))
+    assert len(SENT) == 4 and b.state.trying == []
+    if service == "plain":
+        assert out == P.refused("unavailable")
+    else:
+        assert P.uncertain_call(out) and b.kept() == [(1, "uncertain")]
+        assert len({c for _, c in SENT}) == 1                             # the same call each time
+    judged(b.s)
+
+
+@pytest.mark.parametrize("service", ["plain", "idem"])
+def test_each_attempt_is_counted_in_a_commit_before_the_backend_call(service):
+    """change 6: at each backend call the committed state already counts that attempt."""
+    b = bench(service, retry_s=600)
+    PLAN["x"] = ["lost", "429", "notsent", "ok"]
+    assert one(b, "a", 1, infer("x"))["ok"]["text"] == "m: x"
+    assert COUNTED == [[1], [2], [3], [4]]
+    judged(b.s)
+
+
+def test_a_spent_budget_refuses_before_sending():
+    """change 6: once ``spent`` reaches the ``budget``, ``infer`` is ``refused(budget_exhausted)`` with nothing sent, a
+    new call and a call waiting between attempts alike."""
+    b = bench(retry_s=600, budget={"tokens": 5})
+    PLAN["wait"] = ["429"]
+    b.send("a", (1, infer("wait")))
+    b.s.activate("it")                                                    # 1 waits between attempts
+    assert [t.key for t in b.state.trying] == [1]
+    b.send("a", (2, infer("spend")))
+    run(b.s)
+    got = {m.key: m.out for m in b.me.read(P.Reply)}
+    assert got == {1: P.refused("budget_exhausted"), 2: P.ok(result("m: spend", usage={"input_tokens": 3, "output_tokens": 2},
+                                                                      model="m-served"))}
+    assert one(b, "a", 3, infer("more")) == P.refused("budget_exhausted")
+    assert [t for t, _ in SENT] == ["wait", "spend"]
+    assert one(b, "a", 4, {"op": "describe"})["ok"]["spent"] == {"tokens": 5, "cost": "0"}
+    judged(b.s)
+
+
+def test_spent_grows_by_each_answers_usage():
+    """change 6: each answer's commit grows ``spent`` by its ``usage``, the cost at the budget's prices; an answer that
+    counted nothing adds nothing; ``max_attempts`` and ``budget`` are constant and ``spent`` never shrinks."""
+    budget = {"cost": "1", "price": {"input": "1000", "output": "2000"}}
+    b = bench(retry_s=600, budget=budget)
+    PLAN["quiet"] = ["nousage"]
+    for k, text in enumerate(["a", "quiet", "b"], 1):
+        assert "ok" in one(b, "a", k, infer(text))
+    assert (b.state.spent.tokens, b.state.spent.cost) == (10, "0.014")    # 2 × (3 × 1000 + 2 × 2000) / 10⁶
+    out = one(b, "a", 9, {"op": "describe"})["ok"]
+    assert out["budget"] == budget and out["max_attempts"] == 16 and out["spent"] == {"tokens": 10, "cost": "0.014"}
+    m, now = Model(), b.state
+    before = ModelState.from_value({**now.to_value(), "spent": {"tokens": 11, "cost": "0.014"}})
+    assert m.check(now, now) and not m.check(before, now)
+    assert not m.check(now, ModelState.from_value({**now.to_value(), "max_attempts": 3}))
+    assert not m.check(None, ModelState(budget={"cost": "1"})) and not m.check(None, ModelState(max_attempts=65))
     judged(b.s)

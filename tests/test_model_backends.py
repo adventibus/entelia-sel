@@ -372,3 +372,175 @@ def test_a_chat_completions_answer_names_its_model_and_usage():
     got = ChatCompletions._assembled(['data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}', usage,
                                       "data: [DONE]"], lambda _: None)
     assert got["usage"] == {"prompt_tokens": 1, "completion_tokens": 1} and got["model"] == "s"
+
+
+# ---- content carried without loss (model.md §4.1, §II.9 change 4) ----------------------------------------------
+
+
+class Claude:
+    """A stand-in for the Messages API: answers ``response`` and keeps each request body."""
+
+    def __init__(self, response):
+        self.response, self.requests = response, []
+
+    def post(self, path, content, cast_to, options):
+        self.requests.append(json.loads(content))
+        return json.dumps(self.response)
+
+
+def chat_server(message: dict, finish: str = "stop"):
+    """An OpenAI-compatible service answering ``message``; the request bodies it got."""
+    import http.server
+    import threading
+    seen: list = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.dumps({"choices": [{"finish_reason": finish, "message": message}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1"}), seen
+
+
+END = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}
+THINKING = {"type": "thinking", "thinking": "let me see", "signature": "sig-1"}
+REDACTED = {"type": "redacted_thinking", "data": "opaque-bytes"}
+
+
+def asking(*messages) -> dict:
+    return {"system": "", "messages": [{"role": "user", "text": "hi"}, *messages], "tools": [], "options": {}}
+
+
+def test_assistant_parts_reach_each_backend_in_order():
+    from entelia_model.claude import ClaudeBackend
+    from entelia_model.protocol import message_error
+    c1, c2 = {"id": "c1", "name": "a", "input": {"x": 1}}, {"id": "c2", "name": "b", "input": {}}
+    parts = [{"type": "opaque", "data": {"anthropic": THINKING}}, {"type": "text", "text": "first"},
+             {"type": "call", **c1}, {"type": "text", "text": "then"}, {"type": "call", **c2}]
+    message = {"role": "assistant", "parts": parts}
+    assert message_error(message, ["text"]) is None
+    assert message_error({"role": "assistant", "parts": parts, "text": "x"}, ["text"]) == "bad_message"
+    assert message_error({"role": "assistant", "parts": [{"type": "opaque", "data": "x"}]}, ["text"]) == "bad_message"
+    fake = Claude(END)
+    ClaudeBackend({}, client=fake).infer("m", asking(message))
+    assert fake.requests[0]["messages"][1] == {"role": "assistant", "content": [
+        THINKING, {"type": "text", "text": "first"}, {"type": "tool_use", **c1}, {"type": "text", "text": "then"},
+        {"type": "tool_use", **c2}]}
+    server, chat, seen = chat_server({"content": "ok"})
+    try:
+        plain = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}, {"type": "call", **c1},
+                 {"type": "call", **c2}]
+        chat.infer("m", asking({"role": "assistant", "parts": plain}))
+        with pytest.raises(targets.Rejected, match="unsupported: text after a call"):
+            chat.infer("m", asking(message))           # an order this protocol cannot say: refused, nothing sent
+    finally:
+        server.shutdown()
+    [body] = seen
+    sent = body["messages"][1]
+    assert sent["content"] == [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    assert [(c["id"], json.loads(c["function"]["arguments"])) for c in sent["tool_calls"]] == [("c1", {"x": 1}), ("c2", {})]
+
+
+def test_a_non_object_tool_input_is_unreadable():
+    from entelia_model.claude import ClaudeBackend
+    fake = Claude({"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t", "name": "x", "input": "[1]"}]})
+    with pytest.raises(targets.Unreadable, match="not an object"):
+        ClaudeBackend({}, client=fake).infer("m", asking())
+
+
+def test_thinking_blocks_come_back_as_opaque_parts_and_are_sent_back():
+    from entelia_model.claude import ClaudeBackend
+    from entelia_model.protocol import readable
+    call = {"type": "tool_use", "id": "t1", "name": "x", "input": {"q": "y"}}
+    fake = Claude({"stop_reason": "tool_use", "content": [THINKING, REDACTED, {"type": "text", "text": "looking"}, call]})
+    backend = ClaudeBackend({}, client=fake)
+    out = backend.infer("m", asking())
+    assert out["parts"][:2] == [{"type": "opaque", "data": {"anthropic": THINKING}},
+                                {"type": "opaque", "data": {"anthropic": REDACTED}}]
+    assert out["text"] == "looking" and out["calls"] == [{"id": "t1", "name": "x", "input": {"q": "y"}}]
+    assert readable(out) == out                         # the contract carries them
+    backend.infer("m", asking({"role": "assistant", "parts": out["parts"]},
+                              {"role": "tool", "id": "t1", "content": "found"}))
+    assert fake.requests[1]["messages"][1]["content"] == [THINKING, REDACTED, {"type": "text", "text": "looking"}, call]
+
+
+def test_an_opaque_part_of_another_driver_is_dropped_and_counted():
+    from entelia_model.claude import ClaudeBackend
+    theirs = {"role": "assistant", "parts": [{"type": "opaque", "data": {"elsewhere": {"r": 1}}}, {"type": "text", "text": "a"}]}
+    fake = Claude(END)
+    out = ClaudeBackend({}, client=fake).infer("m", asking(theirs))
+    assert out["opaque_dropped"] == 1 and fake.requests[0]["messages"][1]["content"] == [{"type": "text", "text": "a"}]
+    server, chat, seen = chat_server({"content": "ok"})
+    try:
+        got = chat.infer("m", asking({"role": "assistant", "parts": [{"type": "opaque", "data": {"anthropic": THINKING}},
+                                                                     {"type": "text", "text": "a"}]}))
+    finally:
+        server.shutdown()
+    assert got["opaque_dropped"] == 1 and seen[0]["messages"][1] == {"role": "assistant", "content": "a"}
+    mine = ClaudeBackend({}, client=Claude(END)).infer("m", asking({"role": "assistant", "parts": [
+        {"type": "opaque", "data": {"anthropic": THINKING}}]}))
+    assert "opaque_dropped" not in mine
+
+
+def test_unknown_response_blocks_are_named_in_omitted():
+    from entelia_model.claude import ClaudeBackend
+    from entelia_model.protocol import readable
+    fake = Claude({"stop_reason": "end_turn", "content": [{"type": "text", "text": "a"},
+                                                         {"type": "server_tool_use", "id": "s", "name": "web", "input": {}},
+                                                         {"type": "text", "text": "b"}]})
+    out = ClaudeBackend({}, client=fake).infer("m", asking())
+    assert out["omitted"] == [{"index": 1, "type": "server_tool_use"}] and out["text"] == "ab"
+    assert readable(out) == out
+    with pytest.raises(ValueError, match="omitted"):
+        readable({**out, "omitted": [{"index": -1, "type": "x"}]})
+
+
+def test_a_tool_error_reaches_a_backend_without_an_error_flag():
+    from entelia_model.claude import ClaudeBackend
+    failed = {"role": "tool", "id": "c1", "content": {"code": 3}, "error": True}
+    server, chat, seen = chat_server({"content": "ok"})
+    try:
+        chat.infer("m", asking({"role": "assistant", "calls": [{"id": "c1", "name": "a", "input": {}}]}, failed))
+    finally:
+        server.shutdown()
+    tool = seen[0]["messages"][2]
+    assert tool["role"] == "tool" and json.loads(tool["content"]) == {"error": True, "content": {"code": 3}}
+    fake = Claude(END)
+    ClaudeBackend({}, client=fake).infer("m", asking({"role": "assistant", "calls": [{"id": "c1", "name": "a", "input": {}}]},
+                                                     failed))
+    assert fake.requests[0]["messages"][2]["content"][0]["is_error"] is True     # its own flag where it has one
+
+
+def test_user_parts_keep_their_boundaries():
+    from entelia_model.claude import ClaudeBackend
+    req = {"system": "", "messages": [{"role": "user", "parts": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]}],
+           "tools": [], "options": {}}
+    server, chat, seen = chat_server({"content": "ok"})
+    try:
+        chat.infer("m", req)
+    finally:
+        server.shutdown()
+    assert seen[0]["messages"][0] == {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]}
+    fake = Claude(END)
+    ClaudeBackend({}, client=fake).infer("m", req)
+    assert fake.requests[0]["messages"][0]["content"] == [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]
+
+
+def test_a_chat_completions_refusal_is_stop_refusal():
+    server, chat, _ = chat_server({"content": None, "refusal": "I cannot help with that."})
+    try:
+        out = chat.infer("m", asking())
+    finally:
+        server.shutdown()
+    assert out["stop"] == "refusal" and out["text"] == "I cannot help with that." and out["calls"] == []
+    got = ChatCompletions._assembled(['data: {"choices": [{"delta": {"refusal": "No."}, "finish_reason": "stop"}]}',
+                                      "data: [DONE]"], lambda _: None)
+    assert got["choices"][0]["message"]["refusal"] == "No."
