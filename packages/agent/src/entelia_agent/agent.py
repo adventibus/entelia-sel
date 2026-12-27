@@ -14,19 +14,18 @@ notices, give-backs of released bindings, key releases); it never starts a reque
 entry of each purpose is ``state.OWNER``; ``check`` enforces it at every commit (invariant 25).
 
 ``harness`` is pure (the Model's input, tool entries, digests, ``inspect``); ``flows`` changes the state for steps shared
-by handlers and state functions. Nothing is kept in a Worker's memory: every decision reads committed state, and
-real-time waits are ``RetryLater`` with their deadlines committed (``clock``, ``PendingCall.due``, ``Child.close``,
-``Binding.dispose``, ``Unsettled.end_next``): a rest with one pending is woken by the earliest or after
-``timing.tick_ms``, whichever is first (README §8a, timed duties), so new input waits at most one tick."""
+by handlers and state functions. Nothing is kept in a Worker's memory: every decision reads committed state. Every
+deadline is a committed due on its own record (``PendingCall.due``, ``Unsettled.end_next``); ``ARM_WAIT`` keeps a
+``std.wait`` for the earliest (timing.md Pattern B), whose ``woke`` only ends a rest: each owner compares its own due
+with the time. A selector with nothing to do rests with no hint (II.5.1, Time)."""
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from entelia.raw import Endpoint
-from entelia.standard import RetryLater, StandardExecutor, TransitionContext, state
-from entelia_std import bounds, decimals, stream
+from entelia.standard import StandardExecutor, TransitionContext, state
+from entelia_std import bounds, decimals, stream, timing
 from entelia_std import protocol as P
 from entelia_std.keyed import Answer, Job, mentioned
 
@@ -38,20 +37,9 @@ from .state import (DUTIES, EFFECT_STEPS, OWNER, P_, QUESTIONS, SELECTORS, Agent
                     Inference, Notice, PendingCall, Phase, Plan, Refresh, Turn, Work)
 
 
-def wake_ms(dues: list[int], now: int, tick: int) -> int | None:
-    """The hint of a rest: ``min(earliest due − now, tick)``, at least 1; None with no due pending.
-    TODO(agent.md change 2): the Agent's rests carry no hint once its deadlines are woken by Waits (change 1); this
-    copy of the deleted ``entelia_std.timed.wake_ms`` (timing.md change 2) goes with ``Agent.deadlines``."""
-    times = [d for d in dues if d is not None]
-    if not times:
-        return None
-    left = min(times) - now
-    return tick if left <= 0 else max(1, min(left, tick))
-
-
 def now_ms() -> int:
-    """The wall clock: read once per activation by the state function (II.5.0, Time)."""
-    return int(time.time() * 1000)
+    """The Worker's clock (``timing.clock``): read once per activation by the state function (II.5.1, Time)."""
+    return timing.clock()
 
 
 class AdminEnd(P.StdMessage, tag="admin_end"):          # I.4.6: the separate ``admin`` end, transferred with it
@@ -77,18 +65,23 @@ class Stale(P.StdMessage, tag="stale"):                 # I.7: an offer followin
 
 NOTICES = {"admin_end": AdminEnd, "handover_end": HandoverEnd, "stale": Stale}
 LIMIT_SCHEMA = {"type": "object", "additionalProperties": False,
-                "properties": {k: {"type": "integer", "minimum": 0, "maximum": 1000000} for k in LIMITS}}
+                "properties": {k: {"type": "integer", "minimum": 1 if k == "waits" else 0,
+                                   "maximum": 86_400_000 if k == "resolver_max_ms" else 1000000} for k in LIMITS}}
 FEATURE_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {k: {"type": "boolean"} for k in H.FEATURES}}
 NAMES = {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}}
 HANDS = 16                                  # resolver ends carried by one answer; the rest via ``unresolved``
+APPROVE_CHOICES = ("approve", "deny")       # I.6.2: the answers an approval or plan question names, read from ``choice``
+CONSENT_CHOICES = ("done", "deny")
 
-# Wait classes (II.5.0): progress calls wait ``call_wait_ms``, questions ``question_wait_ms``, a helper's ``task`` and
-# ``message`` ``helper_wait_ms``; every other call is a duty (or repeated, then given up), never ended by time.
+# Wait classes (II.5.2): progress calls wait ``call_wait_ms``, questions ``question_wait_ms``, a helper's ``task`` and
+# ``message`` ``helper_wait_ms``, a helper's ``close`` and a ``dispose`` ``close_waits_ms[sent − 1]`` (repeated, then given
+# up); every other call has no bound. A setting that is off gives no due.
 PROGRESS = (P_.DESCRIBE, P_.LOOKUP, P_.REG_LIST, P_.LIST, P_.PROJECT, P_.SKILL_LOCATE, P_.SKILL_INDEX, P_.SKILL_BODY,
             P_.PROV, P_.WS_NARROW, P_.BIND, P_.CREDENTIAL, P_.INFER, P_.SUMMARY, P_.INVOKE)
-# Calls that carry no effect and no duty: at ending, past their deadline, they do not hold the last answer (II.5.0).
+# Calls that carry no effect and no duty: at ending, past their deadline, they do not hold the last answer (II.5.2). An
+# ``infer`` or an Auth call is effect-free only by its ``sent.may_effect`` (``Agent.effect_free``).
 EFFECT_FREE = (P_.DESCRIBE, P_.LOOKUP, P_.REG_LIST, P_.LIST, P_.PROJECT, P_.SKILL_LOCATE, P_.SKILL_INDEX, P_.SKILL_BODY,
-               P_.WS_NARROW, P_.CREDENTIAL, *QUESTIONS)
+               P_.WS_NARROW, *QUESTIONS)
 SOURCES_OF = {Phase.DISCOVER: (P_.REG_LIST,), Phase.LOAD_TOOLS: (P_.DESCRIBE, P_.LIST), Phase.LOAD_INSTRUCTIONS: (P_.PROJECT,),
               Phase.DISCOVER_SKILLS: (P_.SKILL_LOCATE, P_.SKILL_INDEX)}
 
@@ -119,13 +112,16 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             and purposes.count(P_.INFER) <= 1 \
             and set(s.pending) <= set(s.calls) \
             and (not before.last_sent or s.last_sent) \
-            and (not s.last_sent or s.phase in (Phase.CLOSING, Phase.SETTLE_EFFECTS, Phase.ARCHIVE, Phase.HANDOVER, Phase.ENDED)) \
+            and (not s.last_sent or s.phase in (Phase.CLOSING, Phase.SETTLE_EFFECTS, Phase.ARCHIVE, Phase.ARM_WAIT,
+                                                Phase.HANDOVER, Phase.ENDED)) \
             and self.closing_kept(before, s) \
             and all(u.end is None for u in s.unsettled if u.given) \
             and all(bid in s.held for bid in s.active_bindings.values()) \
             and not gone \
             and self.owned_requests(before, s) \
-            and self.duties_kept(before, s)
+            and self.duties_kept(before, s) \
+            and self.waits_kept(before, s) \
+            and self.meaning_kept(before, s)
 
     @staticmethod
     def closing_kept(before: AgentState, s: AgentState) -> bool:
@@ -150,9 +146,31 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             p = s.pending[k]
             if before.phase is not Agent.owner(s, p):
                 return False
-            if (p.purpose in PROGRESS or p.purpose in QUESTIONS) and p.due is None:
+            op = s.calls[k].req.get("op") if k in s.calls else None
+            if (p.purpose in PROGRESS or p.purpose in QUESTIONS) and (p.due is None) != (Agent.wait_of(s, p.purpose, op) is None):
                 return False
         return True
+
+    @staticmethod
+    def waits_kept(before: AgentState, s: AgentState) -> bool:
+        """Invariants 25, 27: a Wait is tracked only by ``ARM_WAIT``, at most ``limits.waits``, and spawned within a slice
+        of the last spawn only when no Wait tracked before is still tracked (a Wait is never given back within a slice,
+        so one gone then has woken); ``last_spawn_ms`` is the time of the commit that spawns."""
+        spawned = [w for w in s.waits if w not in before.waits]
+        if len(s.waits) > H.limits(s)["waits"] or len(spawned) > 1:
+            return False
+        if spawned:
+            sliced = before.last_spawn_ms is None or s.clock >= before.last_spawn_ms + timing.SLICE_MS
+            kept = [w for w in before.waits if w in s.waits]
+            if before.phase is not Phase.ARM_WAIT or s.last_spawn_ms != s.clock or not sliced and kept:
+                return False
+        return s.phase is not Phase.ENDED or not s.waits
+
+    @staticmethod
+    def meaning_kept(before: AgentState, s: AgentState) -> bool:
+        """Invariant 28: every pending call has its recorded meaning from the commit of its send, never changed."""
+        return all(p.sent is not None and (k not in before.pending or before.pending[k].sent == p.sent)
+                   for k, p in s.pending.items())
 
     @staticmethod
     def owner(s: AgentState, p: PendingCall) -> Phase | None:
@@ -172,7 +190,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         for bid, b in before.held.items():
             if b.status == "GIVEN_UP" and bid not in s.held and not handed:
                 return False
-        if s.phase is Phase.ENDED and (s.helpers or s.held or s.pending or any(not u.given for u in s.unsettled)):
+        if s.phase is Phase.ENDED and (s.helpers or s.held or s.pending or s.waits or any(not u.given for u in s.unsettled)):
             return False
         return True
 
@@ -202,50 +220,52 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         ctx.enter(phase)
 
     def ask(self, ctx: TransitionContext[AgentState], now: int, to: Endpoint, req: dict, purpose: str, **fields: Any) -> int:
-        """A call of the Agent's, with its ``PendingCall`` (and its deadline by its wait class) in the same commit."""
+        """A call of the Agent's, with its ``PendingCall`` in the same commit: its deadline by its wait class
+        (``wait_of``) and its recorded meaning (``harness.sent_of``, README §8c)."""
+        s = ctx.state
+        sent = H.sent_of(s, purpose, fields.get("binding"), req, s.work.get(fields.get("work") or ""), fields.get("gen", 0))
         key = self.call(ctx, to, req, purpose)
-        wait = self.wait_of(ctx.state, purpose, req.get("op"))
-        ctx.state.pending[key] = PendingCall(purpose, due=None if wait is None else now + wait, **fields)
+        wait = self.wait_of(s, purpose, req.get("op"))
+        s.pending[key] = PendingCall(purpose, due=None if wait is None else now + wait, sent=sent, **fields)
         return key
 
     @staticmethod
-    def wait_of(s: AgentState, purpose: str, op: Any) -> int | None:
+    def wait_of(s: AgentState, purpose: str, op: Any, sent: int = 1) -> int | None:
+        """A call's wait by its class (II.5.2), ``None`` with no bound or its setting off. ``sent``: a repeated call's
+        number of sends so far (a helper's ``close``, a ``dispose``)."""
         t = H.timing(s)
         if purpose in QUESTIONS:
             return t["question_wait_ms"]
         if purpose == P_.HELPER:
             return t["helper_wait_ms"] if op in ("task", "message") else t["call_wait_ms"]
+        if purpose == P_.DISPOSE or purpose == P_.HELPER_CLOSE and op == "close":
+            waits = t["close_waits_ms"]
+            return waits[sent - 1] if waits is not None and sent <= len(waits) else None
         return t["call_wait_ms"] if purpose in PROGRESS else None
 
     @staticmethod
-    def past(p: PendingCall, now: int) -> bool:
-        """A progress, question or helper-work call whose deadline has come, not yet acted on."""
-        return p.due is not None and not p.abandoned and p.due <= now
+    def past(p: PendingCall | None, now: int) -> bool:
+        """A call whose deadline has come (``timing.expired``) and was not acted on yet."""
+        return p is not None and p.due is not None and not p.abandoned and timing.expired(timing.Deadline(p.due), now)
 
     def overdue(self, s: AgentState, now: int, purposes: tuple) -> list[tuple[int, PendingCall]]:
         return [(k, p) for k, p in sorted(s.pending.items()) if p.purpose in purposes and self.past(p, now)]
 
     @staticmethod
-    def deadlines(s: AgentState, now: int) -> list[int]:
-        """The committed deadlines still ahead that no message will end, the Agent's timed duties (README §8a): a
-        helper's ``close`` and a ``dispose`` repeated, a refused ``resolver`` asked again. One already past is acted on by
-        the state its selector enters, never by a rest. An awaited call's deadline (``PendingCall.due``) is not one: the
-        answer that ends it would itself wait behind a hint (scheduler.md §3), so it is looked at in every activation
-        (an answer, an input, a stop) and never by waking."""
-        times = [c.close["next"] for c in s.helpers.values() if c.close is not None and c.status != "GIVEN_UP"]
-        times += [b.dispose["next"] for b in s.held.values() if b.dispose is not None and b.status == "DISPOSING"]
-        times += [u.end_next for u in s.unsettled if u.end_refused and u.end_next is not None]
+    def dues(s: AgentState, now: int) -> list[int]:
+        """The committed deadlines still ahead (II.4): every pending call's ``due`` not acted on, and every refused
+        resolver's ``end_next``. One already past is acted on by its owner in this activation, never waited for."""
+        times = [p.due for p in s.pending.values() if p.due is not None and not p.abandoned]
+        times += [u.end_next for u in s.unsettled if u.end_next is not None]
         return [t for t in times if t > now]
 
+    def next_due(self, s: AgentState, now: int) -> int | None:
+        return min(self.dues(s, now), default=None)
+
     def rest(self, ctx: TransitionContext[AgentState], now: int) -> None:
-        """Nothing to do on this view (SDK §4.3). With a deadline ahead: what is done is committed, and the activation
-        ends with ``RetryLater(min(earliest − now, tick_ms))``. A release with a hint keeps the Agent from being offered
-        before it, whatever arrives (scheduler.md §3), so the hint never exceeds a tick: the deadline is met with no
-        other traffic, and an answer or a request waits at most one tick. With none, a plain rest."""
-        wake = wake_ms(self.deadlines(ctx.state, now), now, H.timing(ctx.state)["tick_ms"])
-        if wake is not None:
-            ctx.commit()
-            raise RetryLater(wake, "a committed deadline is ahead")
+        """Nothing to do on this view (SDK §4.3): the upkeep's commit, and no hint. A Wait's ``woke``, or any other
+        message, wakes the Agent (II.5.1, Time)."""
+        return None
 
     def select(self, ctx: TransitionContext[AgentState], now: int, nxt: Phase | None) -> None:
         if nxt is None:
@@ -285,6 +305,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         self.u3(ctx)
         self.u4(ctx)
         self.release_keys(ctx)                                          # U5
+        self.on_wait_gone(ctx)                                          # H51
         self.close_returned(ctx)
         ctx.commit()
 
@@ -346,7 +367,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     def duty(self, ctx: TransitionContext[AgentState], now: int) -> Phase | None:
         """The first duty state whose start condition holds; it selects, it sends nothing."""
         s = ctx.state
-        for phase, has in ((Phase.CANCEL_WORK, self.has_cancel_work), (Phase.WITHDRAW_QUESTIONS, self.has_withdraw),
+        for phase, has in ((Phase.ARM_WAIT, self.has_arm_wait), (Phase.CANCEL_WORK, self.has_cancel_work),
+                           (Phase.WITHDRAW_QUESTIONS, self.has_withdraw),
                            (Phase.RELAY, self.has_relay), (Phase.SETTLE_EFFECTS, self.has_settle_effects),
                            (Phase.CLOSE_HELPERS, self.has_close_helpers), (Phase.DISPOSE_SANDBOX, self.has_dispose_sandbox),
                            (Phase.ARCHIVE, self.has_archive)):
@@ -557,8 +579,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if i is None:
             return s.compaction is None and not self.open_work(s) and self.gather(ctx, now) is None \
                 and not self.missing(s) and not self.archive_first(s)
-        return i.obsolete or i.answer is not None or any(self.past(p, now) for p in s.pending.values()
-                                                         if p.purpose == P_.INFER and p.gen == i.id)
+        return i.obsolete or any(self.past(p, now) for p in s.pending.values() if p.purpose == P_.INFER and p.gen == i.id)
 
     @staticmethod
     def archive_first(s: AgentState) -> bool:
@@ -601,7 +622,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         for n in self.mine(s):
             w = s.work[n]
             ready = w.status == "APPROVED" or w.status == "CHECKED" and not H.needs_approval(s, w.tool)
-            if w.cred is not None and ready and self.cred_key(w) not in s.credentials or w.status in ("CONSENT", "AUTHORIZED"):
+            if w.cred is not None and ready and self.cred_of(s, w) is None or w.status in ("CONSENT", "AUTHORIZED"):
                 out.append(n)
         return out
 
@@ -616,7 +637,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             w = s.work[n]
             if not (w.status == "APPROVED" or w.status == "CHECKED" and not H.needs_approval(s, w.tool)):
                 continue
-            if w.cred is None or self.cred_key(w) in s.credentials:
+            if w.cred is None or self.cred_of(s, w) is not None:
                 out.append(n)
         return out
 
@@ -661,6 +682,15 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         s = ctx.state
         return bool(self.relays_wanted(s)) or bool(self.overdue(s, now, (P_.RELAY,)))
 
+    def wait_plan(self, s: AgentState, now: int) -> tuple[int | None, list]:
+        """``timing.wait_plan`` over the dues still ahead (II.5.3): the Wait to spawn (its ``until_ms``) and those to give
+        back, with its slice gate (rules B3, B5). Pure."""
+        return timing.wait_plan(self.dues(s, now), s.waits, H.limits(s)["waits"], s.last_spawn_ms or 0, now)
+
+    def has_arm_wait(self, ctx: TransitionContext[AgentState], now: int) -> bool:
+        """ARM_WAIT's start condition: the plan, after the slice gate, has something to do."""
+        return self.wait_plan(ctx.state, now) != (None, [])
+
     @staticmethod
     def has_cancel_work(ctx: TransitionContext[AgentState], now: int) -> bool:
         s = ctx.state
@@ -693,7 +723,10 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @staticmethod
     def retries_due(s: AgentState, now: int) -> list:
-        return [u for u in s.unsettled if u.end_refused and (u.end_next is None or u.end_next <= now)]
+        """Refused ``resolver`` entries whose retry is to be planned (``end_next`` unset, the setting on) or is due."""
+        on = H.timing(s)["resolver_wait_ms"] is not None
+        return [u for u in s.unsettled if u.end_refused and (u.end_next is None and on and u.end_wait > 0
+                                                             or u.end_next is not None and timing.expired(timing.Deadline(u.end_next), now))]
 
     def has_settle_effects(self, ctx: TransitionContext[AgentState], now: int) -> bool:
         s = ctx.state
@@ -705,7 +738,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if c.status == "GIVEN_UP":
                 continue
             if c.release_due or c.close_due and c.end is not None and c.close is None or c.unresolved_due and c.end is not None \
-                    and self.there(ctx, c.end) or c.close is not None and c.close["next"] <= now:
+                    and self.there(ctx, c.end) or c.close is not None and self.past(s.pending.get(c.close["call"]), now):
                 return True
         return False
 
@@ -716,7 +749,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 return True
             if b.status == "DISPOSE_DUE" and self.releasable(s, bid) and not any(x.binding == bid for x in s.started):
                 return True
-            if b.status == "DISPOSING" and b.dispose is not None and b.dispose["next"] <= now:
+            if b.status == "DISPOSING" and b.dispose is not None and self.past(s.pending.get(b.dispose["call"]), now):
                 return True
         return False
 
@@ -860,11 +893,13 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             return self.go(ctx, now, Phase.SETTLE_EFFECTS)
         if self.has_archive(ctx, now):                  # row 6a: a task's answer event, told with the last answer (B3)
             return self.go(ctx, now, Phase.ARCHIVE)
+        if self.has_arm_wait(ctx, now):                 # row 6b: the wake-up of a duty still the Agent's
+            return self.go(ctx, now, Phase.ARM_WAIT)
         self.select(ctx, now, Phase.HANDOVER if self.has_handover(ctx, now) else None)   # rows 7, 8
 
     def holding(self, ctx: TransitionContext[AgentState], now: int) -> bool:
         """CLOSING row 4: something still holds the last answer back. Not holding: calls to a given-up helper or Sandbox,
-        ``resolver`` retries of refused entries, effect-free calls past their deadline."""
+        ``resolver`` retries of refused entries, effect-free calls past their deadline; a live Wait never holds."""
         s = ctx.state
         retry = {u.binding for u in s.unsettled if u.end_wait > 0}
         for k, p in s.pending.items():
@@ -892,11 +927,13 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         return self.effect_free(s, k, p) and (p.abandoned or p.due is not None and p.due <= now)
 
     def effect_free(self, s: AgentState, k: int, p: PendingCall) -> bool:
+        """II.5.2: by the call's purpose, or for an ``infer`` and an Auth call by what it meant when sent (never by the
+        binding active now)."""
         if p.purpose in EFFECT_FREE:
             return True
         if p.purpose == P_.HELPER:
             return (s.calls[k].req.get("op") if k in s.calls else None) in ("narrow", "derive", "inspect")
-        return p.purpose in (P_.INFER, P_.SUMMARY) and H.model_class(s) == "read"
+        return p.purpose in (P_.INFER, P_.SUMMARY, P_.CREDENTIAL) and p.sent is not None and not p.sent.may_effect
 
     @staticmethod
     def archive_owed(s: AgentState) -> bool:
@@ -1018,8 +1055,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if self.registry_due(s):
             x = s.sources["registry.list"]
             b = self.supplier(s, x)
-            if not H.features(s)["tools"] and not H.features(s)["helpers"]:
-                x.held = x.gen                      # nothing to read for it now
+            if not any(H.features(s)[f] for f in ("tools", "listings", "helpers", "sandbox")):
+                x.held = x.gen                      # no feature that uses it is on: nothing to read for it now
             else:
                 x.asked = x.gen
                 self.ask(ctx, now, b.end, {"op": "list", **({"cursor": x.cursor} if x.cursor else {})}, P_.REG_LIST,
@@ -1086,8 +1123,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if name.startswith("describe:"):
             return {"op": "describe"}, P_.DESCRIBE
         if name.startswith("list:"):
-            rule = b.rule or H.MCP_RULE
-            return {"op": rule.get("list_op", "list"), **({"cursor": x.cursor} if x.cursor else {})}, P_.LIST
+            if not isinstance(b.rule, dict):        # no published and no given rule: nothing is read (H29: ``no_rule``)
+                return None, ""
+            return {"op": b.rule.get("list_op", "list"), **({"cursor": x.cursor} if x.cursor else {})}, P_.LIST
         if name == "instr.project":
             if not H.project_on(s):
                 return None, ""
@@ -1195,9 +1233,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     @state(Phase.INFER)
     def infer(self, ctx: TransitionContext[AgentState]) -> None:
         """The turn's one inference. Waits for: nothing. Sends: the ``infer`` (step a) only. Steps: (a) start: build the
-        input and send it, or decide a compaction or a limit; (b) obsolete: dropped; (c) an answer recorded and not yet
-        digested (H37 digests it in the commit that reads it, Formal A1); (d) past due: the turn ``failed``. A status
-        set here is ``turn.end``; ANSWER answers it. Next: home (ACT with work, else PREPARE)."""
+        input and send it, or decide a compaction or a limit; (b) obsolete: dropped; (c) past due: the call
+        ``abandoned``, the turn ``failed`` (``no_answer``). An answer is digested by H37 in the commit that reads it
+        (Formal A1). A status set here is ``turn.end``; ANSWER answers it. Next: home (ACT with work, else PREPARE)."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_infer(ctx, now):
@@ -1208,9 +1246,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             self.start_inference(ctx, now, t)
         elif i.obsolete:                                                # (b)
             s.inference = None
-        elif i.answer is not None:                                      # (c)
-            self.take_answer(s, t, i)
-        else:                                                           # (d)
+        else:                                                           # (c)
             for _, p in self.overdue(s, now, (P_.INFER,)):
                 p.abandoned = True
             s.inference = None
@@ -1246,24 +1282,28 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         self.ask(ctx, now, model.end, req, P_.INFER, binding=s.active_bindings["model"], gen=iid)
         return None
 
-    def take_answer(self, s: AgentState, t: Turn, i: Inference) -> None:
-        """(c): the Model's answer digested; ``inference`` is None after it in every case."""
+    def take_answer(self, s: AgentState, t: Turn, i: Inference, p: PendingCall) -> None:
+        """H37: the Model's answer digested, read against its call's recorded meaning ``p`` (the binding it went to,
+        ``sent.may_effect``); ``inference`` is None after it in every case. Opaque parts stay with the assistant event
+        and that binding, unread (``harness.answer``)."""
         s.inference = None
         a = H.answer(i.answer)
         if "status" in a:
-            if P.is_answer(i.answer) and P.outcome(i.answer) == "uncertain" and H.model_class(s) != "read" \
-                    and P.uncertain_call(i.answer):
-                F.unsettle(s, s.active_bindings["model"], {"tool": "model", "op": "infer"}, "", "", P.uncertain_call(i.answer), None)
+            if P.is_answer(i.answer) and P.outcome(i.answer) == "uncertain" and p.sent is not None and p.sent.may_effect \
+                    and P.uncertain_call(i.answer) and p.binding is not None:
+                F.unsettle(s, p.binding, {"tool": "model", "op": "infer"}, "", "", P.uncertain_call(i.answer), None)
             return self.decide(t, a["end"], "failed", a["reason"])
+        kept = {"parts": a["parts"], "binding": p.binding} if "parts" in a else {}
         if "end" in a:
             if i.steer_shown == len(t.steer):
                 return self.decide(t, a["end"], "completed")
-            F.tell(s, "assistant", text=a["end"], calls=[])             # a steer not shown yet: not final
+            F.tell(s, "assistant", text=a["end"], calls=[], **kept)     # a steer not shown yet: not final
             if t.inferences >= H.limits(s)["turn_inferences"]:
                 self.decide(t, a["end"], "limit", "steer_unapplied")
             return None
         calls = a["calls"]
-        F.tell(s, "assistant", text=a["text"], calls=[{"id": c["id"], "name": c["name"], "input": c["input"]} for c in calls])
+        F.tell(s, "assistant", text=a["text"], calls=[{"id": c["id"], "name": c["name"], "input": c["input"]} for c in calls],
+               **kept)
         if t.calls + len(calls) > H.limits(s)["turn_tool_calls"]:
             for c in calls:
                 F.tell(s, "result", cid=c["id"], content=P.refused("not_run"))
@@ -1368,8 +1408,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @state(Phase.APPROVE)
     def approve(self, ctx: TransitionContext[AgentState]) -> None:
-        """Approval and plan questions. Waits for: nothing. Sends: one ``ask {kind: approve}`` per call needing one, or
-        the plan's ``ask {kind: plan}``. Past due: withdrawn and taken as a denial. Next: home."""
+        """Approval and plan questions. Waits for: nothing. Sends: one ``ask {kind: approve, choices}`` per call needing
+        one, or the plan's ``ask {kind: plan, choices}``. Past due: withdrawn, the outcome ``expired`` (never a denial,
+        I.6.2). Next: home."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_approve(ctx, now):
@@ -1384,9 +1425,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 n = len(s.plan.steps)
                 s.plan = None
                 if p.work in s.work:
-                    F.result(s, p.work, P.ok({"approved": False, "steps": n}))
+                    F.result(s, p.work, P.ok({"approved": False, "steps": n, "expired": True}))
             elif p.work in s.work and s.work[p.work].status == "ASKING":
-                F.result(s, p.work, P.refused("not_approved: no answer"))
+                F.result(s, p.work, P.refused("expired"))
         ask = H.active(s, "interaction")
         conv = stream.conversation_of(s.stream)
         for n in self.paced(ctx, self.approvals_wanted(s), lambda n: bounds.size(s.work[n].req) if n in s.work else 0):
@@ -1400,7 +1441,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                          "expires": {"uses": 1, "until": f"turn:{t.seq}"}}
                 w.status = "ASKING"
                 self.ask(ctx, now, ask.end, {"op": "ask", "question": H.question_text(w.tool, w.req), "kind": "approve",
-                                             "about": about, **({"conversation": conv} if conv else {})},
+                                             "choices": list(APPROVE_CHOICES), "about": about,
+                                             **({"conversation": conv} if conv else {})},
                          P_.APPROVE, binding=s.active_bindings["interaction"], work=n)
             else:
                 F.result(s, n, P.refused("not_approved: too_long" if ask is not None else "not_approved: no one to ask"))
@@ -1429,6 +1471,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         text = "Approve this plan? " + "; ".join(f"{st['tool']}: {st['reason']}" for st in steps)
         pl.status = "ASKED"
         pl.call = self.ask(ctx, now, ask.end, {"op": "ask", "question": text[:4000], "kind": "plan",
+                                               "choices": list(APPROVE_CHOICES),
                                                "about": {"plan": steps, "expires": {"uses": pl.uses, "until": f"turn:{t.seq}"}},
                                                **({"conversation": conv} if conv else {})},
                            P_.PLAN, binding=s.active_bindings["interaction"], work=n)
@@ -1439,9 +1482,10 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     @state(Phase.AUTHORIZE)
     def authorize(self, ctx: TransitionContext[AgentState]) -> None:
-        """Credentials and consent. Waits for: nothing. Sends: ``acquireCredential``, ``resolveAuthorization`` to Auth;
-        ``ask {kind: authorize}`` to Interaction. Past due: ``no_credential: no answer``, or the consent withdrawn and
-        ``not_authorized: no answer``. Next: home."""
+        """Credentials and consent. Waits for: nothing. Sends: ``acquireCredential``, ``resolveAuthorization`` to Auth
+        (refused ``uncertain_not_repeated`` while the same Auth call's effect is open, ``unresolved_effects`` with no room
+        for one that may have an effect); ``ask {kind: authorize, choices}`` to Interaction. Past due:
+        ``no_credential: no_answer``, or the consent withdrawn and ``expired``. Next: home."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_authorize(ctx, now):
@@ -1453,9 +1497,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 if k not in s.withdrawals:
                     s.withdrawals.append(k)
                 if w is not None and w.status == "CONSENTING":
-                    F.result(s, p.work, P.refused("not_authorized: no answer"))
+                    F.result(s, p.work, P.refused("expired"))
             elif w is not None and w.status == "CREDENTIAL":
-                F.result(s, p.work, P.refused("no_credential: no answer"))
+                F.result(s, p.work, P.refused("no_credential: no_answer"))
         ask, auth = H.active(s, "interaction"), H.active(s, "auth")
         conv = stream.conversation_of(s.stream)
         for n in self.credentials_wanted(s):
@@ -1465,7 +1509,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 if w.consents < 2 and ask is not None and str(pending.get("url", "")).startswith(("https://", "http://")):
                     w.consents, w.status = w.consents + 1, "CONSENTING"
                     service, url = w.cred[0] if w.cred else "?", pending["url"]
-                    self.ask(ctx, now, ask.end, {"op": "ask", "kind": "authorize", "about": {"service": service, "url": url},
+                    self.ask(ctx, now, ask.end, {"op": "ask", "kind": "authorize", "choices": list(CONSENT_CHOICES),
+                                                 "about": {"service": service, "url": url},
                                                  "question": f"Authorize access to {service}: open {url} and answer done or deny.",
                                                  **({"conversation": conv} if conv else {})},
                              P_.AUTHORIZE, binding=s.active_bindings["interaction"], work=n)
@@ -1473,22 +1518,27 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                     F.result(s, n, P.refused("not_authorized"))
             elif auth is None:
                 F.result(s, n, P.refused("no_credential"))
-            elif w.status == "AUTHORIZED":
-                w.status = "CREDENTIAL"
-                self.ask(ctx, now, auth.end, {"op": "resolveAuthorization", "pending": (w.auth_pending or {}).get("pending")},
-                         P_.CREDENTIAL, binding=s.active_bindings["auth"], work=n)
             else:
-                assert w.cred is not None
-                w.status = "CREDENTIAL"
-                self.ask(ctx, now, auth.end, {"op": "acquireCredential", "resource": w.cred[0],
-                                              **({"scope": w.cred[1]} if w.cred[1] else {})},
-                         P_.CREDENTIAL, binding=s.active_bindings["auth"], work=n)
+                if w.status == "AUTHORIZED":
+                    req = {"op": "resolveAuthorization", "pending": (w.auth_pending or {}).get("pending")}
+                else:
+                    assert w.cred is not None
+                    req = {"op": "acquireCredential", "resource": w.cred[0], **({"scope": w.cred[1]} if w.cred[1] else {})}
+                bid = s.active_bindings["auth"]
+                if any(u.digest == H.credential_digest(req, w.cred) and not u.given for u in s.unsettled):
+                    F.result(s, n, P.refused("uncertain_not_repeated"))      # I.6.3: the same Auth call is still open
+                elif H.may_effect(s, bid, req["op"]) and H.room(s) <= 0:
+                    F.result(s, n, P.refused("unresolved_effects"))
+                else:
+                    w.status = "CREDENTIAL"
+                    self.ask(ctx, now, auth.end, req, P_.CREDENTIAL, binding=bid, work=n)
         self.go(ctx, now, self.home(s))
 
     @staticmethod
-    def cred_key(w: Work) -> str:
+    def cred_of(s: AgentState, w: Work) -> dict | None:
+        """The credential a work would use: kept for its ``(resource, scope)`` under the active ``auth`` binding only."""
         assert w.cred is not None
-        return f"{w.cred[0]} {w.cred[1] or ''}"
+        return H.credential(s, w.cred[0], w.cred[1])
 
     # ---- INVOKE_TOOLS (II.5.17) ---------------------------------------------------------------------------------------
 
@@ -1516,7 +1566,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             w = s.work[n]
             x = s.tool_table.get(w.tool)
             b = s.held.get(w.binding) if w.binding is not None else None
-            if b is None or b.status != "ACTIVE" or s.active_bindings.get(b.role) != w.binding or x is None or x.binding != w.binding:
+            if b is None or b.status != "ACTIVE" or s.active_bindings.get(b.role) != w.binding or x is None \
+                    or x.binding != w.binding or x.rev != w.tool_rev:
                 F.result(s, n, P.refused("tool_changed"))
                 continue
             if w.approval is not None and w.approval.range is not None:
@@ -1530,7 +1581,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 continue
             req = dict(w.req)
             if w.cred is not None:
-                req[x.entry["credential"]["field"]] = s.credentials[self.cred_key(w)]["ref"]
+                req[x.entry["credential"]["field"]] = self.cred_of(s, w)["ref"]
             w.status = "SENT"
             sent += 1
             self.ask(ctx, now, b.end, req, P_.INVOKE, binding=w.binding, work=n)
@@ -1606,8 +1657,8 @@ class Agent(Handlers, StandardExecutor[AgentState]):
 
     def make_helper(self, ctx: TransitionContext[AgentState], now: int, n: str, w: Work, inp: dict, once: bool) -> int:
         """``agent__task``/``agent__start``, one step per activation: ``prov``; then the setup ends (Workspace ``narrow``,
-        a derived end per listing, Auth ``derive``) together; then ``task`` or ``configure`` with those ends and a
-        duplicate of the Model's end transferred."""
+        a listing's end only as its ``delegation`` allows: ``narrow {tools}`` or, under ``same``, a duplicate; Auth
+        ``derive``) together; then ``task`` or ``configure`` with those ends and a duplicate of the Model's end."""
         s = ctx.state
         c = s.helpers.get(w.helper) if w.helper else None
         if c is None:
@@ -1642,16 +1693,16 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 if not role.startswith("listing:") or b is None or b.status != "ACTIVE" or b.end is None:
                     continue
                 names = [t for t, x in s.tool_table.items() if x.binding == bid and (allow is None or t in allow)]
-                if allow is not None and not names:
-                    continue
+                narrow = isinstance(b.delegation, dict) and "narrow" in b.delegation
+                if not names or b.delegation != "same" and not narrow:
+                    continue                    # I.3.3: only as the binding's delegation allows; ``none`` passes nothing
                 resources |= {s.tool_table[t].entry["credential"]["resource"] for t in names if s.tool_table[t].entry.get("credential")}
-                if (s.describes.get(bid) or {}).get("ends") == "open":
-                    same.append(role)           # an open server: a duplicate (delegation same, mcp.md §3)
+                if b.delegation == "same":
+                    same.append(role)           # a duplicate, made with the ``task``
                     continue
                 pre = H.role_prefix(s, role) + "__"
-                req = {"op": "narrow", "tools": [t.removeprefix(pre) for t in names]} \
-                    if allow is not None and isinstance(b.delegation, dict) and "narrow" in b.delegation else {"op": "derive"}
-                self.ask(ctx, now, b.end, req, P_.HELPER, helper=name, work=n, source=role)
+                self.ask(ctx, now, b.end, {"op": "narrow", "tools": [t.removeprefix(pre) for t in names]}, P_.HELPER,
+                         helper=name, work=n, source=role)
                 asked.append(role)
             auth = H.active(s, "auth")
             if auth is not None:
@@ -1766,6 +1817,30 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                 s.withdrawals.append(s.plan.call)
             s.plan = None
         s.turn = None
+        self.go(ctx, now, self.home(s))
+
+    # ---- ARM_WAIT (II.5.3) --------------------------------------------------------------------------------------------
+
+    @state(Phase.ARM_WAIT)
+    def arm_wait(self, ctx: TransitionContext[AgentState]) -> None:
+        """A tracked wake-up for the next due, and none that is not needed (timing.md Pattern B). Waits for: nothing.
+        Sends: no message; gives back the end of each Wait the plan names (its ``WaitRec`` dropped; a ``woke`` already on
+        its way is ignored by H50), then spawns ``std.wait {until_ms, id}`` if the plan asks, its ``WaitRec`` and
+        ``last_spawn_ms`` in the commit of the spawn. Next: home."""
+        s, now = ctx.state, self.now(ctx.state)
+        self.upkeep(ctx)
+        if not self.has_arm_wait(ctx, now):
+            return self.go(ctx, now, self.home(s))
+        until, back = self.wait_plan(s, now)
+        for w in back:
+            if ctx.owns(w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+            s.waits = [x for x in s.waits if x != w]
+        if until is not None:
+            wid, s.next_wait = s.next_wait, s.next_wait + 1
+            ep = ctx.spawn("std.wait", {"until_ms": until, "id": wid})
+            s.waits = [*s.waits, timing.WaitRec(wid, ep, until)]
+            s.last_spawn_ms = now
         self.go(ctx, now, self.home(s))
 
     # ---- CANCEL_WORK (II.5.21) ----------------------------------------------------------------------------------------
@@ -1894,13 +1969,13 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     @state(Phase.CLOSE_HELPERS)
     def close_helpers(self, ctx: TransitionContext[AgentState]) -> None:
         """End helpers and collect what they leave (I.1.4, I.8.2, A4). Waits for: nothing. Sends: ``close`` (repeated
-        under the same key at the committed waits, then given up with its end kept for HANDOVER), ``unresolved``; gives
-        back the ends made for a released helper. Next: home."""
+        under the same key when its call's deadline passes, the new ``due`` from ``close_waits_ms`` in the repeat's
+        commit; then given up with its end kept for HANDOVER), ``unresolved``; gives back the ends made for a released
+        helper. Next: home."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_close_helpers(ctx, now):
             return self.go(ctx, now, self.home(s))
-        waits = H.timing(s)["close_waits_ms"]
         for name, c in list(s.helpers.items()):
             if c.status == "GIVEN_UP":
                 continue
@@ -1908,17 +1983,12 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if c.close_due and c.end is not None and c.close is None:
                 if there:
                     key = self.ask(ctx, now, c.end, {"op": "close"}, P_.HELPER_CLOSE, helper=name)
-                    c.close, c.close_due, c.status = {"call": key, "sent": 1, "next": now + waits[0]}, False, "CLOSING"
+                    c.close, c.close_due, c.status = {"call": key, "sent": 1}, False, "CLOSING"
                 else:
                     c.close_due, c.status = False, "ENDED"
                     self.maybe_release(s, name)
-            elif c.close is not None and c.close["next"] <= now:
-                key = c.close["call"]
-                if c.close["sent"] < len(waits) and key in s.calls and there:
-                    ctx.send(c.end, P.Call(key, s.calls[key].req))      # the same call again: a repeat (README §1)
-                    c.close = {**c.close, "sent": c.close["sent"] + 1, "next": now + waits[c.close["sent"]]}
-                else:
-                    self.give_up(ctx, name, c, len(waits))
+            elif c.close is not None and self.past(s.pending.get(c.close["call"]), now):
+                self.repeat(ctx, now, c.close, c.end if there else None) or self.give_up(ctx, name, c, c.close["sent"])
             if c.unresolved_due and there and c.status != "GIVEN_UP":
                 self.ask(ctx, now, c.end, {"op": "unresolved"}, P_.HELPER_CLOSE, helper=name)
                 c.unresolved_due = False
@@ -1928,6 +1998,23 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                         ctx.transfer(e, via=e)
                 del s.helpers[name]
         self.go(ctx, now, self.home(s))
+
+    def repeat(self, ctx: TransitionContext[AgentState], now: int, rep: dict, to: Endpoint | None) -> bool:
+        """A repeated call past its deadline (a helper's ``close``, a ``dispose``): sent again under the same key (README
+        §1) with its next ``due`` in this commit, while ``close_waits_ms`` has a wait left; else its deadline is acted on
+        for good (``abandoned``) and False: the caller gives up."""
+        s, key = ctx.state, rep["call"]
+        p = s.pending.get(key)
+        wait = self.wait_of(s, p.purpose, "close" if p.purpose == P_.HELPER_CLOSE else "dispose", rep["sent"] + 1) \
+            if p is not None else None
+        if p is None or wait is None or to is None or key not in s.calls:
+            if p is not None:
+                p.abandoned = True
+            return False
+        ctx.send(to, P.Call(key, s.calls[key].req))
+        rep["sent"] += 1
+        p.due = now + wait
+        return True
 
     def give_up(self, ctx: TransitionContext[AgentState], name: str, c: Child, sent: int) -> None:
         """After the last wait: ``GIVEN_UP``; its end and pending entries kept for HANDOVER (``leftovers[].ep``)."""
@@ -1947,30 +2034,26 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     @state(Phase.DISPOSE_SANDBOX)
     def dispose_sandbox(self, ctx: TransitionContext[AgentState]) -> None:
         """Release a Sandbox the Agent made (I.8.4). Waits for: nothing. Sends: ``dispose`` once no call or command of it
-        is open (repeated under the same key at the committed waits, then given up with its end kept for HANDOVER).
-        Closing, an active owned Sandbox is first released. Next: home."""
+        is open (repeated under the same key when its call's deadline passes, then given up with its end kept for
+        HANDOVER). Closing, an active owned Sandbox is first released. Next: home."""
         s, now = ctx.state, self.now(ctx.state)
         self.upkeep(ctx)
         if not self.has_dispose_sandbox(ctx, now):
             return self.go(ctx, now, self.home(s))
-        waits = H.timing(s)["close_waits_ms"]
         for bid, b in list(s.held.items()):
             if s.closer is not None and b.owned and b.status == "ACTIVE" and b.role == "sandbox":
                 F.release(s, bid)                                       # DISPOSE_DUE: its dispose in a later activation
             elif b.status == "DISPOSE_DUE" and self.releasable(s, bid) and not any(x.binding == bid for x in s.started):
                 if b.end is not None and self.there(ctx, b.end):
                     key = self.ask(ctx, now, b.end, {"op": "dispose"}, P_.DISPOSE, binding=bid)
-                    b.status, b.dispose = "DISPOSING", {"call": key, "sent": 1, "next": now + waits[0]}
+                    b.status, b.dispose = "DISPOSING", {"call": key, "sent": 1}
                 else:
                     b.status = "RELEASING"                              # nobody there to dispose of it: U4 gives it back
-            elif b.status == "DISPOSING" and b.dispose is not None and b.dispose["next"] <= now:
-                key = b.dispose["call"]
-                if b.dispose["sent"] < len(waits) and key in s.calls and b.end is not None and self.there(ctx, b.end):
-                    ctx.send(b.end, P.Call(key, s.calls[key].req))      # the same call again: a repeat (README §1)
-                    b.dispose = {**b.dispose, "sent": b.dispose["sent"] + 1, "next": now + waits[b.dispose["sent"]]}
-                else:
+            elif b.status == "DISPOSING" and b.dispose is not None and self.past(s.pending.get(b.dispose["call"]), now):
+                there = b.end if b.end is not None and self.there(ctx, b.end) else None
+                if not self.repeat(ctx, now, b.dispose, there):
                     b.status = "GIVEN_UP"
-                    self.leftover(s, {"what": "sandbox", "out": {"no_dispose_answer": len(waits)}, "sandbox": bid})
+                    self.leftover(s, {"what": "sandbox", "out": {"no_dispose_answer": b.dispose["sent"]}, "sandbox": bid})
         self.go(ctx, now, self.home(s))
 
     # ---- HANDOVER (II.5.27) -------------------------------------------------------------------------------------------
@@ -2025,13 +2108,17 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         self.exit(ctx, now)
 
     def exit(self, ctx: TransitionContext[AgentState], now: int) -> None:
-        """The exit: every end given back, ``ENDED``."""
+        """The exit: every end given back, every live Wait's end included (``waits`` emptied), ``ENDED``."""
         s = ctx.state
         for bid, b in list(s.held.items()):
             if b.end is not None and ctx.owns(b.end):
                 ctx.transfer(b.end, via=b.end)
             F.gone_binding(s, bid)
         s.active_bindings = {}
+        for w in s.waits:
+            if ctx.owns(w.ep):
+                ctx.transfer(w.ep, via=w.ep)
+        s.waits = []
         self.give_back(ctx)
         self.go(ctx, now, Phase.ENDED)
 

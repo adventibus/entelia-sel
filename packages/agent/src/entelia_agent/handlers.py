@@ -1,4 +1,4 @@
-"""The Agent's handlers (agent.md II.4, H1–H49): each validates a message, interprets it, and changes the state only.
+"""The Agent's handlers (agent.md II.3, H1–H51): each validates a message, interprets it, and changes the state only.
 What must be sent, given back or closed because of it is recorded here and done by a state function (``agent.py``)."""
 
 from __future__ import annotations
@@ -17,9 +17,10 @@ from . import harness as H
 from .state import P_, QUESTIONS, USE, AgentState, Approval, Child, Closer, Narrow, Offer, Phase, Relay, Return, Skill, Started
 
 # Answers to these purposes, once their call is past its deadline (``abandoned``), are not current: dropped, their ends
-# given back (II.4). The others take an abandoned answer as their rows say (a late tool result, a late end released,
-# a relayed answer passed on, an ``uncertain`` with an effect kept).
-NOT_CURRENT = (P_.DESCRIBE, P_.LIST, P_.REG_LIST, P_.PROJECT, P_.SKILL_LOCATE, P_.SKILL_INDEX, P_.SKILL_BODY, P_.CREDENTIAL)
+# given back (II.3). The others take an abandoned answer as their rows say (a late tool result, a late end released,
+# a relayed answer passed on, a late credential kept, an ``uncertain`` with an effect kept).
+NOT_CURRENT = (P_.DESCRIBE, P_.LIST, P_.REG_LIST, P_.PROJECT, P_.SKILL_LOCATE, P_.SKILL_INDEX, P_.SKILL_BODY)
+CREDENTIALS = 32                            # credential references kept (II.4)
 
 OPS = frozenset({"task", "message", "steer", "stop", "configure", "instruct", "inspect", "offer_tool", "withdraw_tool",
                  "refresh", "resolve", "unresolved", "narrow", "close", "ask"})
@@ -600,6 +601,21 @@ class Handlers(Service[AgentState]):
         self.inherit(ctx, {"unknown": m.unknown, "resolvers": m.resolvers, "more": m.more}, c)
         self.maybe_release(s, name)
 
+    @handle(P.Woke)
+    def on_woke(self, ctx: HandlerContext[AgentState], m: Any) -> None:        # H50
+        """A tracked Wait's ``woke``: its ``WaitRec`` dropped (the Wait gives its end back; upkeep closes the channel).
+        Nothing else: a wake is never proof, each owner compares its own due with the time. One that matches no tracked
+        Wait (stale, late, of a Wait given back) is ignored."""
+        s = ctx.state
+        if P.is_woke(m):
+            s.waits = [w for w in s.waits if not (w.ep == ctx.via and w.id == m.id)]
+
+    def on_wait_gone(self, ctx: Any) -> None:                                    # H51
+        """A tracked Wait whose end came back with no ``woke`` (an independent Wait that ended early): dropped, so that
+        ARM_WAIT plans again (slice rule included). Done by the upkeep: a returned end is no message."""
+        s = ctx.state
+        s.waits = [w for w in s.waits if self.there(ctx, w.ep)]
+
     @handle()
     def on_other(self, ctx: HandlerContext[AgentState], m: Any) -> None:       # H25, R14
         ctx.state.strays += 1
@@ -651,8 +667,8 @@ class Handlers(Service[AgentState]):
         x.held = p.gen
         if P.outcome(out) != "ok" or not isinstance(out["ok"], dict):
             x.failed = str(out.get("refused", P.outcome(out)))[:200]
-            if b.role.startswith("listing:") and not b.rule:
-                b.rule = dict(H.MCP_RULE)
+            if b.role.startswith("listing:"):
+                self.listing_rule(s, p.binding, b.rule)
             if b.role == "model":
                 s.init_failed = f"no model: {x.failed}"
             return
@@ -661,9 +677,8 @@ class Handlers(Service[AgentState]):
                                   "resource", "list_needs_cred", "tools_fixed", "mode") if k in d}
         s.describes[p.binding] = kept
         if b.role.startswith("listing:"):
-            rule = dict(d["listing"]) if isinstance(d.get("listing"), dict) else dict(H.MCP_RULE)
-            b.rule = {**rule, **(b.rule or {})}
-            F.invalidate(s, f"list:{p.binding}", p.binding)
+            published = dict(d["listing"]) if isinstance(d.get("listing"), dict) else None
+            self.listing_rule(s, p.binding, {**published, **(b.rule or {})} if published is not None else b.rule)
         offer = d.get("offer")
         if b.role.startswith("service:"):                  # a Registry candidate: its published offer, else its description's
             ops = (s.services.get(b.role.removeprefix("service:")) or {}).get("operations") or {}
@@ -675,6 +690,17 @@ class Handlers(Service[AgentState]):
             desc = s.descs.get(b.role) if isinstance(s.descs.get(b.role), dict) else {}
             if isinstance(desc.get("offer"), dict):
                 F.register(s, p.binding, b.role, desc["offer"].get("tools") or [], f"binding:{b.role}")
+
+    @staticmethod
+    def listing_rule(s: AgentState, bid: int, rule: dict | None) -> None:
+        """A listing's rule, the binder's over the source's published one (I.4.4): its pages read anew; with neither, no
+        built-in rule: the source ``list:<b>`` fails ``no_rule`` and the listing offers nothing."""
+        b = s.held[bid]
+        b.rule = rule if isinstance(rule, dict) else None
+        F.invalidate(s, f"list:{bid}", bid)
+        if b.rule is None:
+            x = s.sources[f"list:{bid}"]
+            x.held, x.failed = x.gen, "no_rule"
 
     # H30 (lookup, prov of a role) and the archive's narrowed end
     def on_lookup(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
@@ -712,7 +738,7 @@ class Handlers(Service[AgentState]):
         if not isinstance(r, dict) or not isinstance(r.get("tools"), list):
             x.held, x.failed = p.gen, str(out.get("refused", P.outcome(out)))[:200]
             return
-        rule = b.rule or H.MCP_RULE
+        rule = b.rule or {}
         prefix = H.role_prefix(s, b.role)
         entries = [e for e in (H.from_listing(rule, i) for i in r["tools"]) if e is not None]
         source = f"listing:{p.binding}:{p.gen}"
@@ -836,6 +862,8 @@ class Handlers(Service[AgentState]):
 
     # H37
     def on_infer(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
+        """Read against the call's recorded meaning (README §8c): the binding it went to and ``sent.may_effect``, never
+        the Model bound now. A late answer is never the turn's: only an ``uncertain`` that may carry an effect is kept."""
         s = ctx.state
         if s.inference is not None and s.inference.id == p.gen:
             # digested in the commit that reads it (Formal A1: an assistant event only from a Model answer read in
@@ -844,8 +872,9 @@ class Handlers(Service[AgentState]):
                 s.inference = None
             else:
                 s.inference.answer = out
-                self.take_answer(s, s.turn, s.inference)
-        elif P.is_answer(out) and P.outcome(out) == "uncertain" and H.model_class(s) != "read":
+                self.take_answer(s, s.turn, s.inference, p)
+        elif P.is_answer(out) and P.outcome(out) == "uncertain" and p.sent is not None and p.sent.may_effect \
+                and p.binding is not None:
             F.unsettle(s, p.binding, {"tool": "model", "op": "infer"}, "", "", P.uncertain_call(out), None)
 
     # H38
@@ -883,15 +912,21 @@ class Handlers(Service[AgentState]):
         w = s.work.get(p.work or "")
         if w is None or w.status != "ASKING":
             return
-        said = out.get("ok") if P.outcome(out) == "ok" else None
-        ans = said.get("answer") if isinstance(said, dict) else None
         about = call.req.get("about") or {}
-        if isinstance(ans, dict) and ans.get("choice") == "approve" and about.get("input_digest") == w.input_digest:
+        if self.chose(out, "approve") and about.get("input_digest") == w.input_digest:
             w.approval = Approval(about["binding"], about["operation"], about["revision"], about["scope"], about["expires"],
                                   input_digest=about["input_digest"])
             w.status = "APPROVED"
         else:
-            F.result(s, p.work, P.refused("not_approved"))
+            F.result(s, p.work, P.refused("expired" if out == P.refused("expired") else "not_approved"))
+
+    @staticmethod
+    def chose(out: Any, choice: str) -> bool:
+        """I.6.2: a yes only from an ``ok`` whose ``answer.choice`` is the named choice; free text, any other choice,
+        ``refused`` and ``uncertain`` are no."""
+        said = out.get("ok") if isinstance(out, dict) and P.is_answer(out) and P.outcome(out) == "ok" else None
+        ans = said.get("answer") if isinstance(said, dict) else None
+        return isinstance(ans, dict) and ans.get("choice") == choice
 
     # H40a
     def on_plan(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
@@ -899,16 +934,14 @@ class Handlers(Service[AgentState]):
         pl = s.plan
         if pl is None or pl.work != p.work or p.work not in s.work:
             return
-        said = out.get("ok") if P.outcome(out) == "ok" else None
-        ans = said.get("answer") if isinstance(said, dict) else None
-        yes = isinstance(ans, dict) and ans.get("choice") == "approve"
+        yes = self.chose(out, "approve")
         if yes:
             for st in pl.steps:
                 s.approvals.append(Approval(st["binding"], st["operation"], st["revision"], st["scope"],
                                             {"uses": pl.uses, "until": f"turn:{pl.turn}"}, range=st["range"]))
         n = len(pl.steps)
         s.plan = None
-        F.result(s, p.work, P.ok({"approved": yes, "steps": n}))
+        F.result(s, p.work, P.ok({"approved": yes, "steps": n, **({"expired": True} if out == P.refused("expired") else {})}))
 
     # H41
     def on_authorize(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
@@ -916,31 +949,48 @@ class Handlers(Service[AgentState]):
         w = s.work.get(p.work or "")
         if w is None or w.status != "CONSENTING":
             return
-        said = out.get("ok") if P.outcome(out) == "ok" else None
-        ans = said.get("answer") if isinstance(said, dict) else None
-        if isinstance(ans, dict) and ans.get("choice") == "done":
+        if self.chose(out, "done"):
             w.status = "AUTHORIZED"
         else:
-            F.result(s, p.work, P.refused("not_authorized"))
+            F.result(s, p.work, P.refused("expired" if out == P.refused("expired") else "not_authorized"))
 
     # H42
     def on_credential(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
+        """Read against the call's recorded meaning: a reference is kept for the principal and ``auth`` binding of the
+        send (``sent.principal``, ``p.binding``), also late or with its work gone, and used only while that binding is
+        the active one; an ``uncertain`` that may carry an effect becomes an unsettled entry with its resolver duty."""
         s = ctx.state
-        res, sc = call.req.get("resource"), call.req.get("scope")
-        key = f"{res} {sc or ''}"
-        said = out.get("ok") if P.outcome(out) == "ok" else None
-        if isinstance(said, dict) and isinstance(said.get("cred"), str):
-            principal = (s.describes.get(s.active_bindings.get("auth", -1)) or {}).get("principal")
-            s.credentials[key] = {"ref": said["cred"], "principal": principal, "binding": p.binding}
         w = s.work.get(p.work or "")
-        if w is None or w.status != "CREDENTIAL":
+        cred = w.cred if w is not None else None
+        if cred is None:
+            cred = [call.req.get("resource"), call.req.get("scope")]
+        key = f"{cred[0]} {cred[1] or ''}"
+        said = out.get("ok") if P.is_answer(out) and P.outcome(out) == "ok" else None
+        got = isinstance(said, dict) and isinstance(said.get("cred"), str)
+        if got and self.keeps_credential(s, key, p.binding):
+            s.credentials.pop(key, None)
+            s.credentials[key] = {"ref": said["cred"], "principal": p.sent.principal if p.sent else None, "binding": p.binding}
+            while len(s.credentials) > CREDENTIALS:
+                del s.credentials[next(iter(s.credentials))]
+        uncertain = P.is_answer(out) and P.outcome(out) == "uncertain" and P.uncertain_call(out) is not None
+        if uncertain and p.sent is not None and p.sent.may_effect and p.binding is not None:
+            F.unsettle(s, p.binding, F.what_of("auth", call.req), H.credential_digest(call.req, cred),
+                       H.input_digest(call.req), P.uncertain_call(out), None)
+        if w is None or w.status != "CREDENTIAL" or p.abandoned:
             return
-        if key in s.credentials:
+        if got and p.binding == s.active_bindings.get("auth"):
             w.status = "APPROVED" if w.approval is not None else "CHECKED"
         elif isinstance(said, dict) and isinstance(said.get("authorize"), str):
             w.auth_pending, w.status = {"url": said["authorize"], "pending": said.get("pending")}, "CONSENT"
         else:
-            F.result(s, p.work, P.refused("no_credential"))
+            F.result(s, p.work, P.refused("no_credential: uncertain" if uncertain else "no_credential"))
+
+    @staticmethod
+    def keeps_credential(s: AgentState, key: str, bid: Any) -> bool:
+        """A reference is kept unless one for the active ``auth`` binding is already there and this one is of another."""
+        held = s.credentials.get(key)
+        active = s.active_bindings.get("auth")
+        return held is None or held.get("binding") != active or bid == active
 
     # H43
     def on_invoke(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
@@ -948,8 +998,7 @@ class Handlers(Service[AgentState]):
         w = s.work.get(p.work or "")
         if w is None:
             return self.unkept(ctx, call.to, out)
-        t = s.tool_table.get(w.tool)
-        entry = t.entry if t is not None else {}
+        entry = (p.sent.entry if p.sent is not None else None) or {}   # the entry's fields as sent, never the table now
         b = s.held.get(p.binding)
         if out == P.refused("bad_credential") and w.cred is not None and not w.renewed and s.turn is not None and s.turn.seq == w.turn:
             s.credentials.pop(f"{w.cred[0]} {w.cred[1] or ''}", None)     # refused before anything ran: asked for again, once
@@ -1035,12 +1084,20 @@ class Handlers(Service[AgentState]):
             F.invalidate(s, f"describe:{p.binding}", p.binding)
 
     def on_dispose(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
+        """``ok`` → ``RELEASING`` (a given-up leftover removed); ``refused`` → ``RELEASING`` with a leftover, the end
+        given back; ``uncertain`` → ``GIVEN_UP`` with a leftover naming it: the management end is kept for HANDOVER's
+        ``ep``, so the heir can dispose again (also after a give-up, before the end is handed over)."""
         s = ctx.state
         b = s.held.get(p.binding)
-        if b is not None:                                                  # also after GIVEN_UP, before its end is handed over
-            b.status, b.dispose = "RELEASING", None
+        kind = P.outcome(out) if P.is_answer(out) else "refused"
+        if b is not None:
             s.leftovers = [x for x in s.leftovers if x.get("sandbox") != p.binding]
-        if P.outcome(out) != "ok":                  # ``disposed: false``: there was no runtime to remove (sandbox.md §4)
+            if kind == "uncertain" and b.end is not None:
+                b.status = "GIVEN_UP"
+                self.leftover(s, {"what": "sandbox", "out": out, "sandbox": p.binding})
+                return
+            b.status, b.dispose = "RELEASING", None
+        if kind != "ok":                            # ``disposed: false``: there was no runtime to remove (sandbox.md §4)
             self.leftover(s, {"what": "sandbox", "out": out})
 
     # H46
@@ -1172,10 +1229,11 @@ class Handlers(Service[AgentState]):
             return
         if end is not None:
             s.returns.append(Return(end, end))
-        first, most = H.timing(s)["resolver_first_ms"], H.timing(s)["resolver_max_ms"]
-        for u in mine:
+        first, most = H.timing(s)["resolver_wait_ms"], H.limits(s)["resolver_max_ms"]
+        for u in mine:                      # asked again after ``end_wait`` (SETTLE_EFFECTS sets ``end_next``); off: never
             u.end_refused, u.asked_end, u.end_due = True, False, False
-            u.end_wait, u.end_next = min(u.end_wait * 2 if u.end_wait else first, most), None
+            u.end_wait = min(u.end_wait * 2 if u.end_wait else first, most) if first is not None else 0
+            u.end_next = None
 
     def on_reconcile(self, ctx: Any, p: Any, call: Any, out: dict) -> None:
         s = ctx.state

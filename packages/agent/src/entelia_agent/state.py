@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from entelia.raw import Endpoint
 from entelia.standard import State
 from entelia_std.keyed import Job, ServiceState
+from entelia_std.timing import WaitRec
 
 
 class Phase(enum.Enum):
@@ -40,6 +41,7 @@ class Phase(enum.Enum):
     RELAY = "relay"                         # helpers' questions to interaction
     ANSWER = "answer"                       # the job served
     # duties
+    ARM_WAIT = "arm_wait"                   # a tracked std.wait for the next due, and none that is not needed
     CANCEL_WORK = "cancel_work"             # stop what was started
     WITHDRAW_QUESTIONS = "withdraw_questions"
     SETTLE_EFFECTS = "settle_effects"       # unknown effects: evidence steps, resolver ends, the retry policy
@@ -52,13 +54,14 @@ class Phase(enum.Enum):
 
 
 SELECTORS = (Phase.IDLE, Phase.PREPARE, Phase.ACT, Phase.CLOSING)
-DUTIES = (Phase.CANCEL_WORK, Phase.WITHDRAW_QUESTIONS, Phase.RELAY, Phase.SETTLE_EFFECTS, Phase.CLOSE_HELPERS,
+DUTIES = (Phase.ARM_WAIT, Phase.CANCEL_WORK, Phase.WITHDRAW_QUESTIONS, Phase.RELAY, Phase.SETTLE_EFFECTS, Phase.CLOSE_HELPERS,
           Phase.DISPOSE_SANDBOX, Phase.ARCHIVE)
 
 
-# The policy defaults of I.9 and II.5.0 (README §8a): committed at creation in ``timing``, never changed by ``configure``.
-TIMING = {"close_waits_ms": [10_000, 30_000, 60_000], "resolver_first_ms": 60_000, "resolver_max_ms": 3_600_000,
-          "call_wait_ms": 600_000, "question_wait_ms": 600_000, "helper_wait_ms": 3_600_000, "tick_ms": 5_000}
+# The timed settings of I.9 (README §8a policy defaults): committed at creation in ``timing``, never changed by
+# ``configure``; each on by default, ``None`` to turn it off (that wait then has no bound).
+TIMING = {"call_wait_ms": 600_000, "question_wait_ms": 600_000, "helper_wait_ms": 3_600_000, "resolver_wait_ms": 60_000,
+          "close_waits_ms": [10_000, 30_000, 60_000]}
 
 USE = ("converse", "configure", "observe", "offer", "settle", "manage")     # the creation end's rights (I.3.1)
 RIGHTS = (*USE, "admin", "relay", "handover")
@@ -102,7 +105,7 @@ class Binding(State):
     name: str | None = None                 # looked up by this name, or made by ``prov`` of this type
     sandbox: SandboxUse | None = None
     why: str | None = None
-    dispose: dict | None = None             # {call, sent, next}: DISPOSE_SANDBOX's repeats (II.5.26)
+    dispose: dict | None = None             # {call, sent}: DISPOSE_SANDBOX's repeats; the deadline is pending[call].due
 
 
 class SandboxUse(State):
@@ -225,9 +228,21 @@ class Work(State):
     own: dict | None = None                 # an Agent's own tool: its input, and the step it is at
 
 
+class Sent(State):
+    """What a call meant when it was sent (II.4, README §8c): set in the commit of the send, never changed; a reply is
+    read against it, never against what is active when it comes."""
+    omit_defaults = ("rev", "principal", "scope", "approval", "may_effect", "entry")
+    rev: str | None = None                  # the tool revision shown (invoke), or the source's generation (reads)
+    principal: str | None = None            # credential calls: the auth binding's principal; invoke: the credential's
+    scope: Any = None                       # the authority it was sent under (README §6 scope)
+    approval: int | None = None             # the uses of the approval it was sent under
+    may_effect: bool = False                # harness.may_effect at the send (a Model's class, Auth's effect_free)
+    entry: dict | None = None               # invoke: the entry's {stop?, files?, answer?} a result is read with
+
+
 class PendingCall(State):
-    """What a call the Agent sent is for. ``due``: the progress, question or helper-work deadline (II.5.0), set at the
-    send; ``abandoned``: past it, kept for correlation only."""
+    """What a call the Agent sent is for. ``due``: its deadline by its wait class (II.5.2), set at the send (moved by a
+    repeat's send); ``abandoned``: past it and acted on, kept for correlation only; ``sent``: its recorded meaning."""
     omit_defaults = ("binding", "gen", "work", "helper", "effect", "source", "started", "due", "abandoned")
     purpose: str
     binding: int | None = None
@@ -239,6 +254,7 @@ class PendingCall(State):
     started: int | None = None
     due: int | None = None
     abandoned: bool = False
+    sent: Sent | None = None
 
 
 class Unsettled(State):
@@ -279,7 +295,7 @@ class Child(State):
     close_due: bool = False
     stop_due: bool = False
     unresolved_due: bool = False
-    close: dict | None = None               # {call, sent, next}
+    close: dict | None = None               # {call, sent}: the deadline is pending[call].due
     release_due: bool = False
     spec: dict | None = None                # what the Model asked: {text, input, allow, prefix, write}
     wants: list[str] = []                   # setup steps still to answer (roles whose narrowed or derived end is asked)
@@ -343,7 +359,7 @@ class Plan(State):
 
 
 class AgentState(ServiceState):
-    format: int = 6
+    format: int = 7
     phase: Phase = Phase.IDLE
     clock: int = 0                                      # the committed time (ms): never decreases (II.5.0, Time)
 
@@ -438,6 +454,9 @@ class AgentState(ServiceState):
     joined: bool = False
     init_failed: str | None = None
     turns: int = 0                                      # turns served (the refused one-shot ``task`` rule, H6)
+    waits: list[WaitRec] = []                           # the tracked std.wait wake-ups (II.5.3), ≤ limits.waits
+    next_wait: int = 0                                  # the next Wait's id
+    last_spawn_ms: int | None = None                    # when the last Wait was spawned (timing.md rule B3)
 
     INITS: ClassVar[tuple[str, ...]] = (
         "bindings", "tools", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
@@ -450,4 +469,4 @@ class AgentState(ServiceState):
                      "pending", "started", "next_started", "helpers", "next_helper", "relayed", "withdrawals", "sent_withdrawals", "notices", "returns",
                      "narrows", "relay_ends", "files_read", "located", "events", "next_seq", "summary", "summary_through", "archived_through",
                      "archive_head", "last_input", "unsettled", "settled", "heir", "askers", "last_sent", "closer", "leftovers",
-                     "joined", "init_failed", "turns")
+                     "joined", "init_failed", "turns", "waits", "next_wait", "last_spawn_ms")

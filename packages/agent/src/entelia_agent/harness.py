@@ -16,7 +16,7 @@ from entelia_std import bounds, decimals, jcs
 from entelia_std import protocol as P
 from entelia_std import stream
 
-from .state import TIMING, AgentState, Approval, Binding, ToolRec, Unsettled, Work
+from .state import TIMING, AgentState, Approval, Binding, Sent, ToolRec, Unsettled, Work
 
 # ---- settings (I.9; README §8a: reference-implementation policy defaults, committed at creation) -------------------
 
@@ -25,7 +25,7 @@ LIMITS = {
     "depth": 1, "offers": 16, "tools": 128, "sources": 64, "skills_listed": 64, "skills_loaded": 8, "ends": 64,
     "disabled_skills": 64, "plan_steps": 20, "message_chars": 16000, "result_chars": 4000, "request_chars": 64000,
     "output_chars": 8000, "summary_chars": 4000, "keep_chars": 8000, "context_chars": 24000, "files_kept": 256,
-    "skill_chars": 16000,
+    "skill_chars": 16000, "waits": 2, "resolver_max_ms": 3_600_000,
 }
 FEATURES = {"workspace": True, "instructions": True, "skills": True, "tools": True, "listings": True, "sandbox": True,
             "helpers": True, "relay": False, "archive": True, "compaction": True, "model": True}
@@ -39,12 +39,14 @@ def ceilings() -> dict:
             "ends": 64, "disabled_skills": 64, "plan_steps": 20, "message_chars": bounds.result() // 4,
             "result_chars": bounds.answer(), "request_chars": 2 * bounds.result(), "output_chars": bounds.result(),
             "summary_chars": bounds.answer(), "keep_chars": bounds.result(), "context_chars": 2 * bounds.result(),
-            "files_kept": 256, "skill_chars": bounds.answer()}
+            "files_kept": 256, "skill_chars": bounds.answer(), "waits": 4, "resolver_max_ms": 86_400_000}
 
 
 def limits(s: AgentState) -> dict:
     own, most = s.limits if isinstance(s.limits, dict) else {}, ceilings()
-    return {k: min(own[k] if type(own.get(k)) is int and own[k] >= 0 else v, most[k]) for k, v in LIMITS.items()}
+    out = {k: min(own[k] if type(own.get(k)) is int and own[k] >= 0 else v, most[k]) for k, v in LIMITS.items()}
+    out["waits"] = max(1, out["waits"])                 # a due always gets a wake-up (II.5.3)
+    return out
 
 
 def features(s: AgentState) -> dict:
@@ -53,11 +55,18 @@ def features(s: AgentState) -> dict:
 
 
 def timing(s: AgentState) -> dict:
+    """The timed settings in force (I.9): the creator's value of each, ``None`` (off) if it says ``null``, else the
+    default."""
     own = s.timing if isinstance(s.timing, dict) else {}
-    waits = own.get("close_waits_ms")
-    return {"close_waits_ms": waits if isinstance(waits, list) and waits and all(type(w) is int and w > 0 for w in waits)
-            else TIMING["close_waits_ms"],
-            **{k: own[k] if type(own.get(k)) is int and own[k] > 0 else TIMING[k] for k in TIMING if k != "close_waits_ms"}}
+
+    def setting(k: str) -> Any:
+        v = own.get(k, TIMING[k])
+        if v is None:
+            return None
+        if k == "close_waits_ms":
+            return list(v) if isinstance(v, list) and v and all(type(w) is int and w > 0 for w in v) else TIMING[k]
+        return v if type(v) is int and v > 0 else TIMING[k]
+    return {k: setting(k) for k in TIMING}
 
 
 def admin_mode(s: AgentState) -> str:
@@ -254,10 +263,6 @@ def from_listing(rule: dict, item: Any) -> dict | None:
     return e
 
 
-MCP_RULE = {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
-            "expect_field": "expect", "answer": "content"}
-
-
 def ask_entry(s: AgentState) -> dict:
     """The Model's own questions to the user, through the ``interaction`` binding (I.2.2), as an entry of data: Interaction
     publishes no offer, so the Agent registers this one. ``kind`` is fixed: never the Model's word (interaction.md §4.1)."""
@@ -441,6 +446,12 @@ def effect_digest(role: str, entry: dict, given: Any) -> str:
     return digest(json.dumps(decimals.normal(key), sort_keys=True, default=str))
 
 
+def credential_digest(req: dict, cred: Any) -> str:
+    """What makes two Auth calls one effect (I.6.3): the operation, resource and scope."""
+    resource, scope = (cred[0], cred[1]) if isinstance(cred, list | tuple) else (req.get("resource"), req.get("scope"))
+    return effect_digest("auth", {"operation": req.get("op")}, {"resource": resource, "scope": scope})
+
+
 def input_digest(req: dict) -> str:
     """README §6: ``sha256:`` and the hex of the JCS form of the whole request sent, the credential reference left out."""
     try:
@@ -480,11 +491,11 @@ def scope_of(s: AgentState, bid: int | None, entry: dict | None = None) -> Any:
 
 
 def reserved_calls(s: AgentState) -> int:
+    """Open calls that may answer with an unknown effect, by what they meant when sent (``sent.may_effect``): tool calls,
+    inferences and Auth calls; and archive writes and started commands."""
     n = 0
     for p in s.pending.values():
-        if p.purpose == "invoke" and p.work in s.work and may_effect(s, p.binding, s.work[p.work].req.get("op", "")):
-            n += 1
-        elif p.purpose == "infer" and model_class(s) != "read":
+        if p.purpose in ("invoke", "infer", "credential") and p.sent is not None and p.sent.may_effect:
             n += 1
         elif p.purpose == "archive":
             n += 1
@@ -496,7 +507,38 @@ def room(s: AgentState) -> int:
 
 
 def model_class(s: AgentState) -> str:
+    """The class of the Model bound now: read only when a call is about to be sent to it (a reply reads ``sent``)."""
     return effects_of(s, s.active_bindings.get("model")).get("class") or "read"
+
+
+def credential(s: AgentState, resource: str, scope: str | None) -> dict | None:
+    """A kept credential reference for ``(resource, scope)``, only while the ``auth`` binding it was asked under is the
+    active one (I.6.3, README §8c): never given to another principal or binding."""
+    c = s.credentials.get(f"{resource} {scope or ''}")
+    return c if c is not None and c.get("binding") == s.active_bindings.get("auth") else None
+
+
+def sent_of(s: AgentState, purpose: str, binding: int | None, req: dict, work: Any = None, gen: int = 0) -> Sent:
+    """What a call means as it is sent (``PendingCall.sent``, II.4): committed with it and never changed; its reply is
+    read against this, never against the binding, tool table or ``describe`` active when it comes. Pure."""
+    op = req.get("op", "") if isinstance(req, dict) else ""
+    if purpose == "invoke" and work is not None:
+        t = s.tool_table.get(work.tool)
+        entry = t.entry if t is not None else {}
+        cred = credential(s, *work.cred) if work.cred is not None else None
+        return Sent(rev=tool_revision(t) if t is not None else None, principal=(cred or {}).get("principal"),
+                    scope=work.scope, approval=work.approval.used if work.approval is not None else None,
+                    may_effect=binding is not None and may_effect(s, binding, op),
+                    entry={k: entry[k] for k in ("stop", "files", "answer") if k in entry})
+    if purpose in ("infer", "summary"):
+        return Sent(may_effect=(effects_of(s, binding).get("class") or "read") != "read")
+    if purpose == "credential":
+        principal = (s.describes.get(binding) or {}).get("principal") if binding is not None else None
+        return Sent(principal=principal if isinstance(principal, str) else None,
+                    may_effect=binding is not None and may_effect(s, binding, op))
+    if purpose in ("describe", "list", "reg_list", "project", "skill_locate", "skill_index", "skill_body"):
+        return Sent(rev=str(gen))
+    return Sent(may_effect=binding is not None and binding in s.held and may_effect(s, binding, op))
 
 
 # ---- approvals and plans (I.6.2) ------------------------------------------------------------------------------------
@@ -731,11 +773,20 @@ def answer(out: Any) -> dict:
         if not all(isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str)
                    and decimals.is_object(c.get("input")) for c in calls):
             return {"end": "the model gave an invalid call", "status": "failed", "reason": "bad_call"}
-        return {"calls": calls, "text": r.get("text", "") if isinstance(r.get("text"), str) else ""}
+        return {"calls": calls, "text": r.get("text", "") if isinstance(r.get("text"), str) else "", **opaque(r)}
     if r.get("stop") == "max_tokens":
         return {"end": "the model ran out of output", "status": "failed", "reason": "max_tokens"}
     text = r.get("text") if isinstance(r.get("text"), str) else ""
-    return {"end": text if text.strip() else "the model gave no answer", "final": True}
+    return {"end": text if text.strip() else "the model gave no answer", "final": True, **opaque(r)}
+
+
+def opaque(r: dict) -> dict:
+    """``{parts}``: the answer's own parts as they came, when it carries an opaque part (``model.md``), to be sent back
+    unchanged to the same Model binding. Only each part's ``type`` is looked at: an opaque part is never read."""
+    parts = r.get("parts")
+    if isinstance(parts, list) and any(isinstance(x, dict) and x.get("type") == "opaque" for x in parts):
+        return {"parts": parts}
+    return {}
 
 
 # ---- the Model's input (II.5.13) ------------------------------------------------------------------------------------
@@ -761,7 +812,10 @@ def messages(s: AgentState) -> list[dict]:
         elif e["kind"] == "answer":
             out.append({"role": "assistant", "text": e["text"], "calls": []})
         elif e["kind"] == "assistant":
-            out.append({"role": "assistant", "text": e.get("text", ""), "calls": e["calls"]})
+            if "parts" in e and e.get("binding") == s.active_bindings.get("model"):
+                out.append({"role": "assistant", "parts": e["parts"]})      # back unchanged to the Model that made them
+            else:
+                out.append({"role": "assistant", "text": e.get("text", ""), "calls": e["calls"]})
             for c in e["calls"]:
                 r = results.get(c["id"])
                 content = clip(r["content"], n) if r else P.refused("not_run")
@@ -866,9 +920,10 @@ def inspect(s: AgentState, req: dict) -> dict:
                  "helpers": [{"helper": n, "status": c.status, "progress": c.progress} for n, c in sorted(s.helpers.items())],
                  "work": [{"cid": w.cid, "tool": w.tool, "status": w.status} for w in s.work.values()],
                  "unknown": [unknown_item(u) for u in s.unsettled if not u.given][:64],
-                 "limits": lim, "archive": archive_on(s)}
+                 "limits": lim, "archive": archive_on(s),
+                 "timing": {**timing(s), "waits": len(s.waits), "next_wake_ms": min((w.until_ms for w in s.waits), default=None)}}
     if t is not None:
-        waiting = [f"helper {n}: close ({c.close['sent']} of {len(timing(s)['close_waits_ms'])})"
+        waiting = [f"helper {n}: close ({c.close['sent']} of {len(timing(s)['close_waits_ms'] or [])})"
                    for n, c in s.helpers.items() if c.close is not None]
         out["turn"] = {"seq": t.seq, "status": t.status, "calls": t.calls, "inferences": t.inferences,
                        "waiting_for": waiting + [p.purpose for p in s.pending.values()

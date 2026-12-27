@@ -2,6 +2,7 @@
 injected fault."""
 
 import copy
+from pathlib import Path
 
 import pytest
 from entelia.wire import Endpoint, Init
@@ -524,3 +525,9 @@ def test_a_cut_answer_states_the_whole_output_and_only_a_long_one_may_be_cut():
     assert output(cut(long, 50), [long]) == long and output({"text": short}, [short]) == short
     assert output(cut(short, 50), [short]) is None and output(cut(long, 50, kept=49), [long]) is None
     assert output({**cut(long, 50), "text": "x" * 50}, [long]) is None
+
+
+def test_the_agent_rests_with_no_hint():
+    """agent.md change 2: the Agent's deadlines are woken by its own Waits; no ``RetryLater`` is left in it."""
+    source = (Path(__file__).parent.parent / "packages" / "agent" / "src" / "entelia_agent" / "agent.py").read_text()
+    assert "RetryLater" not in source and "wake_ms" not in source

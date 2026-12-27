@@ -266,6 +266,11 @@
      "minimum": 0,
      "type": "integer"
     },
+    "resolver_max_ms": {
+     "maximum": 86400000,
+     "minimum": 0,
+     "type": "integer"
+    },
     "result_chars": {
      "maximum": 1000000,
      "minimum": 0,
@@ -315,6 +320,11 @@
      "maximum": 1000000,
      "minimum": 0,
      "type": "integer"
+    },
+    "waits": {
+     "maximum": 1000000,
+     "minimum": 1,
+     "type": "integer"
     }
    },
    "type": "object"
@@ -332,7 +342,7 @@
   "disabled_skills": [],
   "env": null,
   "features": {},
-  "format": 6,
+  "format": 7,
   "handover": "none",
   "home": "",
   "limits": {},
@@ -352,9 +362,7 @@
    ],
    "helper_wait_ms": 3600000,
    "question_wait_ms": 600000,
-   "resolver_first_ms": 60000,
-   "resolver_max_ms": 3600000,
-   "tick_ms": 5000
+   "resolver_wait_ms": 60000
   },
   "tools": {},
   "user_instructions": "",

@@ -20,7 +20,6 @@ from entelia.wire import Endpoint, Init, Payload, View
 from entelia_agent import Agent, AgentState, Phase, harness
 from entelia_agent import agent as agent_module
 from entelia_agent.handlers import Ended
-from entelia_agent.state import TIMING
 from entelia_model.protocol import result
 from entelia_std import protocol as P
 from translated import translate, typed
@@ -239,7 +238,7 @@ class World:
         if req["op"] == "list":
             return P.ok({"tools": [{"name": "word_stats", "description": "words", "input_schema": {"type": "object"},
                                     "digest": "d1"}]})
-        if req["op"] == "derive":
+        if req["op"] in ("derive", "narrow"):
             assert self.sim is not None
             return P.ok({"ep": P.ref(self.sim.give("mcp-derived"))})
         return P.ok({"content": [{"type": "text", "text": "7 words"}]})
@@ -674,19 +673,32 @@ def test_a_refused_one_shot_task_ends_the_agent():
     assert sim.out(1) == P.refused("bad_request") and sim.s.phase is Phase.ENDED
 
 
-def helpers(script: Callable[[dict], dict], **kw: Any) -> Sim:
+def helpers(script: Callable[[dict], dict], delegation: Any = None, **kw: Any) -> Sim:
+    """An Agent with a Workspace, an MCP listing and Auth; with ``delegation``, the listing is bound by ``configure``
+    with it (a session target's binding has ``delegation: none``, I.3.3)."""
     world = World(script, entries=[["model", {"kind": "model"}], ["agents", {"kind": "agents"}]])
-    return make(script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, **kw)
+    sim = make(script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, **kw)
+    if delegation is not None:
+        sim.s.tools = {k: v for k, v in sim.s.tools.items() if k != "mcp"}
+        sim.s.descs = {k: v for k, v in sim.s.descs.items() if k != "mcp"}
+        sim.call(0, {"op": "configure", "bindings": {"listing:mcp": {"end": P.ref(MCP), "delegation": delegation}}})
+        sim.settle()
+    return sim
+
+
+NARROW = {"narrow": {"op": "narrow", "fields": {"tools": "names"}}}
 
 
 def test_a_helper_gets_a_narrowed_workspace_derived_ends_and_its_task_and_its_answer_is_the_result():
-    sim = helpers(calling(("agent__task", {"text": "sum", "prefix": "notes", "allow": ["mcp__word_stats"]})))
+    """[change 12] the listing's end by its ``delegation`` (``narrow``), not the source's ``describe.ends``."""
+    sim = helpers(calling(("agent__task", {"text": "sum", "prefix": "notes", "allow": ["mcp__word_stats"]})), NARROW)
     sim.call(1, {"op": "message", "text": "delegate"})
     sim.settle()
     task = next(r for n, r in sim.sent if n == "child" and r["op"] == "task")
     assert set(task["bindings"]) == {"workspace", "listing:mcp", "auth", "model"} and task["allow"] == ["mcp__word_stats"]
     assert ("workspace", {"op": "narrow", "prefix": "/u/notes", "mode": "r"}) in sim.sent
-    assert ("auth", {"op": "derive", "grants": [{"resource": "mcp"}]}) in sim.sent and ("mcp", {"op": "derive"}) in sim.sent
+    assert ("auth", {"op": "derive", "grants": [{"resource": "mcp"}]}) in sim.sent
+    assert ("mcp", {"op": "narrow", "tools": ["word_stats"]}) in sim.sent
     child = sim.world.children[0]  # type: ignore[attr-defined]
     assert child["def"]["once"] is True and child["def"]["limits"]["depth"] == 0
     result_ = next(e for e in sim.s.events if e["kind"] == "result")
@@ -704,8 +716,9 @@ def test_a_helper_that_never_answers_close_is_given_up_after_three_waits(monkeyp
     sim.settle()
     closes = lambda: sum(1 for n, r in sim.sent if n == "child" and r["op"] == "close")  # noqa: E731
     [child] = sim.s.helpers.values()
-    assert closes() == 1 and child.close["next"] == clock[0] + 10_000      # committed; the rest wakes a tick at most
-    assert sim.rests[-1].after_ms == TIMING["tick_ms"]
+    key = child.close["call"]                                               # its due on its call, a Wait for it (II.5.3)
+    assert closes() == 1 and sim.s.pending[key].due == clock[0] + 10_000
+    assert [w.until_ms for w in sim.s.waits] == [clock[0] + 10_000] and sim.rests == []
     for wait in (10_000, 30_000):
         clock[0] += wait
         sim.settle()
@@ -758,7 +771,7 @@ def test_edge_a_model_bound_at_creation_with_no_registry_and_a_call_needing_appr
     assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.refused("not_approved: no one to ask")]
 
 
-def test_a_refused_resolver_is_asked_again_on_the_policy_and_the_entry_holds_the_agent(monkeypatch):
+def test_a_refused_resolver_is_asked_again_on_its_wait_after_the_last_answer(monkeypatch):
     clock = [5_000_000]
     monkeypatch.setattr(agent_module, "now_ms", lambda: clock[0])
     sim, ends = uncertain_once("none")
@@ -780,7 +793,8 @@ def test_a_refused_resolver_is_asked_again_on_the_policy_and_the_entry_holds_the
     out = said(sim, 1)                      # named, without a resolver: the entry stays the Agent's own (C8, B4)
     assert out["unknown"][0]["call_id"] == "call-1" and "resolvers" not in out
     [u] = sim.s.unsettled
-    assert sim.s.phase is Phase.CLOSING and u.end_next == clock[0] + 60_000 and sim.rests[-1].after_ms == TIMING["tick_ms"]
+    assert sim.s.phase is Phase.CLOSING and u.end_next == clock[0] + 60_000 and sim.rests == []
+    assert [w.until_ms for w in sim.s.waits] == [clock[0] + 60_000]     # its retry woken by a Wait (II.5.3)
     clock[0] += 60_000
     sim.settle()
     [u] = sim.s.unsettled
@@ -807,3 +821,24 @@ def test_recovery_after_every_commit_of_a_helper_close_given_up(monkeypatch):
         sim.settle()
     assert sum(1 for n, r in sim.sent if n == "child" and r["op"] == "close") == 3     # the close and its two repeats
     assert said(sim, 2)["leftovers"][0]["out"] == {"no_close_answer": 3} and sim.s.phase is Phase.ENDED
+
+
+def test_a_listing_without_a_rule_offers_nothing_and_says_no_rule():
+    """agent.md change 10: no built-in listing rule. A listing whose service publishes no rule and was given none is not
+    read (``list:<b>`` failed ``no_rule``) and shows no tool; one with its published rule is listed as before."""
+    world = World(calling(("mcp__word_stats", {"text": "a"})))
+    sim = make(world.script, world, ends={"mcp": MCP, "auth": AUTH})
+    sim.answer["mcp"] = service(lambda req: P.ok({"resource": "mcp", "ends": "bound", "effects": {"class": "write"}})
+                                if req["op"] == "describe" else world.mcp(req))
+    sim.call(1, {"op": "message", "text": "count"})
+    sim.settle()
+    bid = sim.s.active_bindings["listing:mcp"]
+    x = sim.s.sources[f"list:{bid}"]
+    assert x.failed == "no_rule" and x.held == x.gen and sim.ops("mcp") == ["describe"]
+    assert not any(t.startswith("mcp__") for t in sim.s.tool_table)
+    assert [e["content"] for e in sim.s.events if e["kind"] == "result"] == [P.refused("unknown_tool")] \
+        or all("word_stats" not in str(e.get("content")) for e in sim.s.events if e["kind"] == "result")
+    plain = make(world.script, World(calling(("mcp__word_stats", {"text": "a"}))), ends={"mcp": MCP, "auth": AUTH})
+    plain.call(1, {"op": "message", "text": "count"})
+    plain.settle()
+    assert "list" in plain.ops("mcp") and "mcp__word_stats" in plain.s.tool_table
