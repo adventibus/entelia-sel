@@ -50,6 +50,14 @@ def call_id(out: dict) -> str:
     return u["call_id"]
 
 
+def sizes(described: dict) -> dict:
+    """tool.md §4.3 [v0.1] (owner's decision C8): ``describe.sizes`` publishes the request and result size limits."""
+    s = described.get("sizes")
+    assert isinstance(s, dict) and set(s) == {"request_bytes", "result_bytes"}, f"describe.sizes: {s!r}"
+    assert all(type(v) is int and v > 0 for v in s.values()), s
+    return s
+
+
 def ends_of(value: Any) -> list[dict]:
     """Every endpoint reference ``{chan, sign}`` named in a value."""
     found: list[dict] = []

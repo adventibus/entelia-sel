@@ -72,7 +72,7 @@ Paths in Part II: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/` i
 
 | Operation | Request | `ok` answer |
 |---|---|---|
-| `describe` | `{}` | `{scope: {prefix, mode} \| null, effects, ops, abilities, limits, timed, offer}` |
+| `describe` | `{}` | `{scope: {prefix, mode} \| null, effects, ops, abilities, limits, timed, offer, sizes}` (`sizes`: [`tool.md`](tool.md) §4.3 [v0.1]) |
 | `stat` | `{path}` | `{kind: "file" \| "dir", size?, version?}` |
 | `read` | `{path, encoding?: "base64", offset?, length?}` or `{path, line ≥ 1, lines ≥ 1}` | `{text \| data, version?, size?, next?}`; by lines `{text, version, next_line: int \| null}` |
 | `list` | `{path, limit?, cursor?}` | `{names: [str], next?}` |
@@ -232,8 +232,9 @@ happened.
 - `refused(...)`: nothing was written. `version_conflict` after the change was sent comes only when the storage
   itself said it did not write.
 - `uncertain {call_id}`: anything else once the change may have been sent. The Workspace never applies it again.
-- **Proof.** Content cannot prove that our change landed. `check_effect` answers `happened` (basis `reconciled`) only
-  where `abilities.proof` and the current file carries the request's `call_id`; `not_happened` only when the change
+- **Proof.** Content cannot prove that our change landed. `reconcile` answers `happened` (and records it, basis
+  `reconciled`) only where `abilities.proof` and the current file carries the request's `call_id`; `check_effect` only
+  reports what is kept and never reads the file ([`tool.md`](tool.md) §5); `not_happened` only when the change
   was never sent; otherwise it stays `uncertain` until a resolver holder decides (README §5).
 - **Fences** only by a guarantee the backend states and tests show: `version` (another version **and** versions never
   recur), `deadline` (`effect_deadline_ms`). On `filesystem` and `s3` nothing is fenced, superseded or inspected; a
@@ -533,3 +534,7 @@ replaced between the two is deleted, which is last-writer-wins as §7 says.
    (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
    names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
    conformance layout). Tests: tool.md change 7's.
+10. **`describe.sizes`; the proof read only by `reconcile` [v0.1]** ([`tool.md`](tool.md) §II.12 changes 9, 10; owner's
+   decisions C3, C8). `Workspace.described_here` gets `sizes` from the library; `check_effect` no longer reads the
+   file's tag (the library's `check` calls no `reconcile` hook). No state changes, so no format bump. Tests: tool.md
+   changes 9 and 10.

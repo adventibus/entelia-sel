@@ -13,7 +13,13 @@
 **Class** ``nonrepeatable``: every operation that reaches the store (put, get, list, delete) is recorded as an intent
 in a commit, reserved in the store's ledger, sent once, and its result committed with its reply. A Worker lost after
 the reservation leaves an ``uncertain {call_id}`` answer; the Tool never sends the call again. put and delete are
-effects; get and list are effect-free.
+effects; get and list are effect-free: an uncertain get or list closes ``not_happened`` on ``no_effect`` and does not
+count toward the 64 of its end (tool.md §6, §9). Unsettled calls are kept in this Tool's own state, never in a shared
+ledger: it ends only once every one is settled.
+
+**Sizes** (tool.md §4.3, §9). ``describe.sizes``: a request up to ``REQUEST_BYTES`` (its JSON in UTF-8) is never
+``too_large``; no result is above ``RESULT_BYTES``. Its record (recorded answers, text keys' included, and calls) holds
+at most ``RECORD_LIMIT`` entries: at it, a new call other than settlement is ``refused(no_room)``.
 
 **Ends.** Every end of the Tool's channel is a calling end (``ends: "open"``), unless the creation says ``"bound"``:
 then only the ends named at creation (``bound``, ``manage``) and ends made by ``narrow`` carry operations, and a plain
@@ -52,6 +58,9 @@ VALUE_MAX = 16 * 1024
 NAME_MAX = 256
 TEXT_MAX = 1024              # evidence, note
 RESOLUTION_MAX = 16 * 1024   # tool.md §9
+REQUEST_BYTES = 80 * 1024    # a value at VALUE_MAX characters of 4 bytes each, a name and the rest fit
+RESULT_BYTES = 96 * 1024     # the largest of get (name, value), list (64 names) and unsettled (64 calls)
+RECORD_LIMIT = 4096          # entries of the record together (tool.md §9, the record total)
 DISPOSITIONS = ("happened", "not_happened", "superseded")
 
 INPUT_SCHEMAS: dict[str, dict] = {
@@ -187,6 +196,10 @@ class Notes(StandardExecutor[NotesState]):
         if isinstance(key, int) and e["below"] is not None and key < e["below"]:
             s.outbox.append({"to": e["ref"], "msg": {"p": "reply", "key": key, "req": req, "out": _no("released")}})
             return
+        op = req.get("op") if isinstance(req, dict) else None
+        if op not in SETTLE_OPS and self._kept(s) >= RECORD_LIMIT:     # run out of room, not too large (tool.md §5)
+            s.outbox.append({"to": e["ref"], "msg": {"p": "reply", "key": key, "req": req, "out": _no("no_room")}})
+            return
         rec = {"key": key, "req": req, "owed": 1, "out": None, "work": None, "cid": None}
         e["recs"][ktext(key)] = rec
         rec["out"] = self._request(s, e, rec)
@@ -222,7 +235,7 @@ class Notes(StandardExecutor[NotesState]):
             return _no("not_permitted")
         if s.stopping and op not in SETTLE_OPS and op != "describe":
             return _no("ending")
-        if len(_canon(req)) > VALUE_MAX + 4096:
+        if len(_canon(req).encode()) > REQUEST_BYTES:
             return _no("too_large")
         return getattr(self, "_op_" + op)(s, e, rec, req)
 
@@ -285,9 +298,15 @@ class Notes(StandardExecutor[NotesState]):
         return c["phase"] == "uncertain" and c["resolution"] is None
 
     def _held(self, s: NotesState, end: str) -> int:
-        """Unsettled calls of an end, and its calls in flight (each may become one): tool.md §9's bound."""
-        return sum(1 for c in s.calls.values()
-                   if c["end"] == end and (self._unsettled(c) or c["phase"] in ("new", "intent")))
+        """Unsettled calls of an end that may have an effect, and such calls in flight (each may become one): tool.md
+        §9's bound. An effect-free get or list does not count (C2)."""
+        return sum(1 for c in s.calls.values() if c["end"] == end and c["op"] in EFFECT_OPS
+                   and (self._unsettled(c) or c["phase"] in ("new", "intent")))
+
+    @staticmethod
+    def _kept(s: NotesState) -> int:
+        """The record total: every recorded answer of every end, and every call kept."""
+        return sum(len(e["recs"]) for e in s.ends.values()) + len(s.calls)
 
     # ---- settlement (tool.md §4.2, §5) --------------------------------------------------------------------------
 
@@ -315,8 +334,8 @@ class Notes(StandardExecutor[NotesState]):
                     "resolution": c["resolution"]}
         if c["phase"] != "uncertain":
             return {"allowed": False, "why": "not_uncertain", "fenced": fenced, "at": at}
-        if disposition == "happened":
-            return {"allowed": True, "basis": "statement", "fenced": fenced, "at": at}
+        if disposition == "happened":     # no result of an uncertain call was received, so none is kept (C4)
+            return {"allowed": True, "basis": "statement", "fenced": fenced, "at": at, "kept": False}
         if disposition == "not_happened":
             if c["op"] not in EFFECT_OPS:
                 return {"allowed": True, "basis": "no_effect", "fenced": fenced, "at": at}
@@ -619,6 +638,7 @@ def describe(s: NotesState) -> dict:
                     "reconcile": True, "unresolved_limit": UNRESOLVED_LIMIT, "retain_results": False},
         "ops": {op: {"revision": revision(op)} for op in STORE_OPS},
         "timed": {},
+        "sizes": {"request_bytes": REQUEST_BYTES, "result_bytes": RESULT_BYTES},
         "offer": {"tools": [{"name": f"notes_{op}", "description": DESCRIPTIONS[op], "operation": op,
                              "input_schema": INPUT_SCHEMAS[op], "revision": revision(op), "answer": "result",
                              "files": "none"} for op in STORE_OPS]},

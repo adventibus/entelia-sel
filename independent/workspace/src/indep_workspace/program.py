@@ -31,7 +31,9 @@ LIMITS = {"read_bytes": 262_144, "list_page": 256, "glob_limit": 256, "search_li
           "search_bytes": 4 * 2**20, "max_file_bytes": 262_144, "upload_bytes": 0, "upload_ttl_s": 0}
 MAX_WORK = 32            # accepted, unanswered calls (§9)
 MAX_RECORDS = 1024       # recorded answers per end not yet released
-MAX_UNSETTLED = 64       # per end (tool.md §9)
+MAX_UNSETTLED = 64       # per end, calls that may have an effect (tool.md §9; an effect-free read does not count)
+MAX_KEPT = 1024          # unsettled calls of every kind together: the record total (tool.md §9); at it `no_room`
+RESULT_BYTES = 1 << 20   # the largest result, as encoded (describe.sizes); a larger read is `result_too_large`
 MAX_RESOLVERS = 256
 PER_ACTIVATION = 8       # jobs served per activation
 
@@ -105,6 +107,11 @@ class Workspace(StandardExecutor[WorkspaceState]):
 
     def lim(self, s: WorkspaceState, name: str) -> int:
         return s.limits.get(name, LIMITS[name])
+
+    def request_bytes(self, s: WorkspaceState) -> int:
+        """describe.sizes.request_bytes: the largest content in base64, and room for its path and fields."""
+        most = max(self.lim(s, "read_bytes"), self.lim(s, "max_file_bytes"))
+        return 4 * ((most + 2) // 3) + 65536
 
     # ---- who an end is -------------------------------------------------------------------------------------
 
@@ -213,6 +220,8 @@ class Workspace(StandardExecutor[WorkspaceState]):
             return refused("not_permitted")
         if op not in R.FIELDS:
             return refused("unsupported")
+        if len(codec.encode(req)) > self.request_bytes(s):          # a fixed limit of one message (tool.md §5)
+            return refused("too_large", size=len(codec.encode(req)), most=self.request_bytes(s))
         field = R.check(req)
         if field is not None:
             return refused("bad_request", field=field)
@@ -226,8 +235,10 @@ class Workspace(StandardExecutor[WorkspaceState]):
                 return refused("read_only")
             if (op in R.CONDITIONAL or "expected_version" in req) and not s.conditional:
                 return refused("unsupported")
-            if sum(u["end"] == end for u in s.unsettled) >= MAX_UNSETTLED:
+            if sum(u["end"] == end and not u["free"] for u in s.unsettled) >= MAX_UNSETTLED:
                 return refused("unresolved_effects")
+        if op in R.STORAGE and len(s.unsettled) >= MAX_KEPT:
+            return refused("no_room")                               # capacity at run time, not the message's size
         if op == "write":
             size = len(req["text"].encode()) if "text" in req else len(req["data"]) * 3 // 4
             if size > self.lim(s, "read_bytes"):
@@ -295,6 +306,8 @@ class Workspace(StandardExecutor[WorkspaceState]):
 
     def answer(self, ctx, job: dict, out: dict, call_id: str | None = None) -> None:
         s = ctx.state
+        if "ok" in out and job["req"]["op"] in R.EFFECT_FREE and len(codec.encode(out)) > RESULT_BYTES:
+            out = refused("result_too_large", size=len(codec.encode(out)), most=RESULT_BYTES)   # a read: nothing changed
         if "uncertain" in out:
             out = {"uncertain": {"call_id": call_id}}
             s.unsettled.append({"seq": s.seq, "call_id": call_id, "end": job["end"], "key": job["key"],
@@ -436,6 +449,7 @@ class Workspace(StandardExecutor[WorkspaceState]):
                           "attachment": None},
             "limits": {k: self.lim(s, k) for k in LIMITS},
             "timed": {"sweep_ms": s.sweep_ms},
+            "sizes": {"request_bytes": self.request_bytes(s), "result_bytes": RESULT_BYTES},   # tool.md §4.3
             "offer": {"tools": tools},
         }
 
@@ -528,8 +542,8 @@ class Workspace(StandardExecutor[WorkspaceState]):
     @staticmethod
     def judge(entry: dict, disposition: str) -> dict:
         """What may close an unsettled call here: nothing is ever fenced on a filesystem (§6.3)."""
-        if disposition == "happened":
-            return {"allowed": True, "basis": "statement"}
+        if disposition == "happened":     # no result is kept (`retain_results: false`) (tool.md §5, C4)
+            return {"allowed": True, "basis": "statement", "kept": False}
         if disposition == "not_happened" and entry["free"]:
             return {"allowed": True, "basis": "no_effect"}
         return {"allowed": False, "why": "may_still_complete"}

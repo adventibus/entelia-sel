@@ -83,7 +83,7 @@ the attached prefix.
 
 | Operation | Role | Request | `ok` answer |
 |---|---|---|---|
-| `describe` | any | `{}` | `{mode, connection, policy, capabilities, worker_limits, timed, effects, ops, offer}` **[v0.1: `capabilities`, `worker_limits`, `timed`]** |
+| `describe` | any | `{}` | `{mode, connection, policy, capabilities, worker_limits, timed, effects, ops, offer, sizes}` **[v0.1: `capabilities`, `worker_limits`, `timed`, `sizes` ([`tool.md`](tool.md) §4.3)]** |
 | `bind` | management | `{ws: endpoint}`, transferred with the call | `{}` |
 | `run` | execution | `{argv, cwd?, timeout_s?, env?}` | `RunResult` |
 | `start` | execution | as `run` | `{run: RunId, runtime: Found}` |
@@ -662,3 +662,6 @@ retry, any message or end, or when Entelia commits.
     (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
     names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
     conformance layout). Tests: tool.md change 7's.
+16. **`describe.sizes`; `check_effect` asks no hook [v0.1]** ([`tool.md`](tool.md) §II.12 changes 9, 10). `sizes` from the
+    library's `described`; the Sandbox's `reconcile` hook is asked only by `reconcile`. No state changes, so no format
+    bump. Tests: tool.md changes 9 and 10.

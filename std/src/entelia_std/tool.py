@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any, ClassVar, TypeVar
 
 from entelia.errors import ActivationOver, Transient
@@ -88,9 +89,10 @@ class Unknown(Exception):
 log = logging.getLogger("entelia_std")
 
 
-def unresolved(s: Any, via: Endpoint) -> int:
-    """The unsettled effects of the calls made through ``via``: one caller's unknown outcomes stop only its own."""
-    return sum(k.st is not St.DONE and k.job.via == via for k in s.record)
+def unresolved(s: Any, via: Endpoint, counts: Callable[[Job], bool] = lambda job: True) -> int:
+    """The unsettled calls made through ``via`` that ``counts`` (those that may have an effect, for the bound of tool.md
+    §9; an effect-free call left uncertain does not count): one caller's unknown outcomes stop only its own."""
+    return sum(k.st is not St.DONE and k.job.via == via and counts(k.job) for k in s.record)
 
 
 def is_page(req: dict) -> bool:
@@ -244,7 +246,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         return self.class_of(s) != "read" and op not in self.LOCAL | self.READS | self.EFFECT_FREE
 
     def over_bound(self, s: Any, job: Job) -> bool:
-        return self.affects(s, job) and unresolved(s, job.via) >= UNRESOLVED
+        return self.affects(s, job) and unresolved(s, job.via, lambda j: self.affects(s, j)) >= UNRESOLVED
 
     # ---- what arrives -------------------------------------------------------------------------
     def needs(self, s):
@@ -519,7 +521,16 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         for name in ("dedup_ttl_ms", "effect_deadline_ms"):
             if (v := self.declared(s, name)) is not None:
                 effects_[name] = v
-        return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}, "timed": {"adopt_ms": s.adopt_ms}}
+        return {"effects": effects_, "ops": {op: {"revision": self.revision(s, op)} for op in own}, "timed": {"adopt_ms": s.adopt_ms},
+                "sizes": self.sizes()}
+
+    def sizes(self) -> dict:
+        """``describe.sizes`` (tool.md §4.3): no request up to ``request_bytes`` is ``too_large`` (``Service.on_call``
+        keeps the room of its answer beside it), and no answer is larger than ``result_bytes``. Fixed limits of one
+        message; running out of room at run time leaves a call unread (``full``)."""
+        rooms = [self.answer_room({"op": op}) for op in sorted(self.OPS)]
+        return {"request_bytes": min(bounds.message(), self.LIMIT() * 2 // 3) - bounds.SMALL - max(rooms),
+                "result_bytes": max(rooms)}
 
     # ---- who may say what happened to an effect -----------------------------------------------
     def beyond(self, s, r: Resolver, req) -> str | None:

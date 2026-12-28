@@ -11,7 +11,7 @@ import time
 import pytest
 
 import contract_impls
-from contract_forms import call_id, detail, kind, ok, reason, refused
+from contract_forms import call_id, detail, kind, ok, reason, refused, sizes
 from contract_harness import until
 
 IMPLS = contract_impls.of("sandbox")
@@ -53,6 +53,7 @@ def test_describe_shape(box):
     assert d["mode"] == "standalone" and d["effects"]["class"] == "nonrepeatable"
     assert {"idle_ms", "lifetime_ms", "release_retry_ms"} <= set(d["timed"])
     assert "run" in {t.get("operation") for t in d["offer"]["tools"]}
+    sizes(d)                                                               # tool.md §4.3 (C8)
 
 
 def test_run_ok_shapes(box):

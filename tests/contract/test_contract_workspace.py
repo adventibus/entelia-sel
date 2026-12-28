@@ -11,7 +11,7 @@ import hashlib
 import pytest
 
 import contract_impls
-from contract_forms import detail, kind, ok, reason, refused
+from contract_forms import detail, kind, ok, reason, refused, sizes
 
 IMPLS = contract_impls.of("workspace")
 
@@ -33,6 +33,7 @@ def test_describe_shape(ws):
     assert {"read", "write", "edit"} <= set(d["ops"])
     assert isinstance(d["offer"]["tools"], list) and d["offer"]["tools"]
     assert "sweep_ms" in d["timed"]                                       # §8: describe.timed.sweep_ms
+    sizes(d)                                                               # tool.md §4.3 (C8)
     for k in ("read_bytes", "list_page", "glob_limit", "search_limit", "search_bytes", "max_file_bytes",
               "upload_bytes", "upload_ttl_s"):
         assert isinstance(d["limits"][k], int), k

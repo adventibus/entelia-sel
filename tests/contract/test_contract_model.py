@@ -12,7 +12,7 @@ import time
 import pytest
 
 import contract_impls
-from contract_forms import call_id, kind, ok, reason, refused
+from contract_forms import call_id, kind, ok, reason, refused, sizes
 from fakes import inference_fake
 
 IMPLS = contract_impls.of("model")
@@ -65,6 +65,7 @@ def test_describe_shape(make):
     assert e["class"] == "read" and e["repeat_safe"] == ["infer"] and e["supersedable"] == [] and e["reconcile"] is False
     assert isinstance(d["ops"]["infer"]["revision"], str)
     assert {"retry_s", "adopt_ms"} <= set(d["timed"])
+    sizes(d)                                                                     # tool.md §4.3 (C8)
     said = json.dumps(d)
     assert "127.0.0.1" not in said and "openai" not in said        # §1: no provider detail
     assert ok(m.ask(m.end("manage"), {"op": "describe"}))["model"] == "fake"   # describe through the management end

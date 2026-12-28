@@ -783,10 +783,13 @@ def fence(tool: Any, s: Any, row: dict) -> str | None:
 
 
 def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any = None, by: Any = None) -> dict:
-    """``{allowed: True, basis, fenced, result?}`` or ``{allowed: False, why, fenced, resolution?}``. ``not_happened``
-    only on evidence about this call: the backend's (``reconciled``), nothing sent (``never_started``), no outside
-    effect at all (``no_effect``), or the caller's inspection while the call is fenced (``inspected``); never a
-    timeout, a gone Worker or a passed deadline alone. ``superseded`` only under every condition of tool.md §6."""
+    """``{allowed: True, basis, fenced, result? | kept: False}`` or ``{allowed: False, why, fenced, resolution?}``.
+    It observes only (tool.md §5, C3): what the ledger and the state keep, never the backend; the ``reconcile`` hook is
+    ``reconcile``'s alone, which records what it finds (then this answers ``already_resolved``). ``not_happened`` only
+    on evidence about this call: nothing sent (``never_started``), no outside effect at all (``no_effect``), or the
+    caller's inspection while the call is fenced (``inspected``); never a timeout, a gone Worker or a passed deadline
+    alone. ``superseded`` only under every condition of tool.md §6. ``happened`` goes with the result the Tool received
+    and kept, or ``kept: False`` (C4)."""
     fenced = fence(tool, s, row)
 
     def said(**x: Any) -> dict:
@@ -795,12 +798,9 @@ def check(tool: Any, s: Any, row: dict, disposition: Any, evidence: Any = None, 
         return said(allowed=False, why="already_resolved", resolution=row["resolution"])
     if not uncertain(row):
         return said(allowed=False, why="not_uncertain")
-    reconcile = hook(tool, "reconcile")
-    found = reconcile(s, row["call_id"], row) if reconcile is not None and disposition != "superseded" else "unknown"
-    if found in ("happened", "not_happened"):
-        return said(allowed=True, basis="reconciled") if found == disposition else said(allowed=False, why="contradicted")
-    if disposition == "happened":  # the principal's statement; what the ledger kept of the result goes with it
-        return said(allowed=True, basis="statement", **({"result": shown_result(row)} if row["body"] else {}))
+    if disposition == "happened":  # the principal's statement; the result the ledger kept goes with it, if there is one
+        result = kept_result(row)
+        return said(allowed=True, basis="statement", **({"result": result} if result is not None else {"kept": False}))
     if disposition == "not_happened":
         if row.get("never_started"):
             return said(allowed=True, basis="never_started")
@@ -853,6 +853,15 @@ def reconciled(tool: Any, s: Any, held: Ledger, row: dict) -> tuple[dict, dict |
         "resolution_id": "reconcile:" + row["call_id"], "call_id": row["call_id"], "disposition": found,
         "by": runtime.executor() or "local", "at": now_ms(), "basis": "reconciled", "retry": resolution.RETRY[found]})
     return P.ok({"disposition": kept["disposition"]}), kept
+
+
+def kept_result(row: dict) -> dict | None:
+    """The outside result the Tool received for the call and the ledger kept, as ``check_effect`` shows it; None when
+    it received none (its attempt gave no answer, or answered ``uncertain`` itself) or kept none (``retain_results``)."""
+    if not row["body"]:
+        return None
+    body = json.loads(row["body"])
+    return None if P.is_answer(body) and P.outcome(body) == "uncertain" else shown_result(row)
 
 
 def shown_result(row: dict) -> dict:

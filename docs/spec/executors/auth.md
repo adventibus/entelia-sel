@@ -27,7 +27,7 @@ Part II:
 | keep scope limits real | checked on every issue and refresh (§6) | `ISSUE`, `REFRESH`, the store |
 | renew | `refreshCredential` | `REFRESH` |
 | revoke | `revoke` | `REVOKE` |
-| settle unsettled outside effects | `reconcile`, `check_effect`; at the end, the store lookups; at any time, the operator's decisions through its settlement-only end | `SETTLE`, `END_OPERATOR`, `SERVE` |
+| settle unsettled outside effects | `reconcile` (`check_effect` only observes, in `SERVE`); at the end, the store lookups; at any time, the operator's decisions through its settlement-only end | `SETTLE`, `END_OPERATOR`, `SERVE` |
 
 Making ends (`session`, `derive`, `grantAdmin`) and `describe` are local.
 
@@ -105,7 +105,8 @@ tokens revoked at the authorization server (`0` unless `outside: true`).
 
 **`describe`** → `ok {bound: bool, principal: str | null, grants: [Grant] | null, admin: bool, operator: bool, credential_ttl_s: int,
 scopes: [{resource: str, scopes: [str], default: str}], revokes_outside: bool, effects: Effects, timed: {end_retry_ms:
-int | null, operator_recheck_ms: int | null, adopt_ms: int | null}, ops: {<op>: {revision: str}}}`.
+int | null, operator_recheck_ms: int | null, adopt_ms: int | null}, ops: {<op>: {revision: str}}, sizes: {request_bytes:
+int, result_bytes: int}}` (`sizes`: [`tool.md`](tool.md) §4.3).
 - `scopes`: **scope discovery, within the end's authority.** For a bound end, the resources its grants cover and, for
   each, the scopes the store can enforce (§6) within those grants, and the default scope. An admin or plain end gets
   `[]`. It is what the store is configured with, not a promise: `acquireCredential` decides.
@@ -433,7 +434,7 @@ ledger keeps only digests of results (`retain_results = False`).
 | `ISSUE` | make references: `acquireCredential` (policy and grant check; reuse a still-waiting `pending`; else `store.issue`, or start the flow) and `resolveAuthorization` (read the flow; on completion `store.issue` without consent) | an `acquireCredential` or `resolveAuthorization` is the oldest call `SERVE` routes | store `flow`, `issue`; policy `allow`; the ledger | per call, by class (tool.md): `idempotent`: the reservation, the store write under `call_id`, then one commit with the result, the `pending` change and the reply; `nonrepeatable`: the intent committed first | `SERVE` | before the reservation: served again; after it, by the ledger: served again (the store returns the same grant for the `call_id`) or `uncertain {call_id}`; after `issue` answered `{authorize}`: served again, the same `pending` while the store keeps it | `issuing` → `serve_call` → `invoke` → `acquire`, `consent`, `resolve_authorization` | [change 1]; steps [now] |
 | `REFRESH` | renew a reference for the same `(u, r, σ)`, re-checked now | a `refreshCredential` is the oldest routed call | store `held`, `refresh` (for OAuth, the token refresh at the authorization server, kept `started` before it); policy; the ledger | as `ISSUE` | `SERVE` | as `ISSUE`; lost after the outside request was sent: the store raises `Unknown`, nothing is sent again: `uncertain {call_id}`, `reconcile` answers `unknown` | `refreshing` → `serve_call` → `invoke` → `refresh`, `consent` | [change 1]; steps [now] |
 | `REVOKE` | end references: one of the end's principal, or every one of a principal up to `upto` | a `revoke` is the oldest routed call | store `revoke` or `revoke_principal`; the ledger | as `ISSUE` | `SERVE` | after the reservation: served again, acting only on what the first execution recorded under `call_id` (`upto`, token ids); a store failure part way: `uncertain`, finished by `lookup` | `revoking` → `serve_call` → `invoke` → `revoke` (new method, from `invoke`'s branches) | [change 1] |
-| `SETTLE` | settle unsettled calls by the store's evidence: callers' `reconcile` and `check_effect`; after `Stop`, the calls of `ending_check.todo` | a `reconcile` or `check_effect` is the oldest routed call; or `stopping`, `todo` non-empty and `wait_ms` null or past (see below) | store `lookup` (which fences a `none` and ends the grant of a `done` issue or refresh); the ledger `row`, `resolve` | per caller call: the ledger write before one commit with the state change and the reply (tool.md); per ending round: one commit with the settled entries, `todo`, `operator`, `tries`, the next `wait_ms` and its `round` Wait (spawned, or given back once `todo` is empty) | `SERVE` | after `lookup`, before the ledger write: `lookup` answers the same and changes nothing more; after the ledger write, before the commit: settled from the ledger, `lookup` not called; after the commit: the round is done, `wait_ms` set | `settling` (replaces `end_lookup`), `timing.wait_plan`; caller calls via `serve_call` → `act_local` → the library's settlement with Auth's `reconcile` hook | [change 2, 3] |
+| `SETTLE` | settle unsettled calls by the store's evidence: callers' `reconcile`; after `Stop`, the calls of `ending_check.todo` | a `reconcile` is the oldest routed call; or `stopping`, `todo` non-empty and `wait_ms` null or past (see below) | store `lookup` (which fences a `none` and ends the grant of a `done` issue or refresh); the ledger `row`, `resolve` | per caller call: the ledger write before one commit with the state change and the reply (tool.md); per ending round: one commit with the settled entries, `todo`, `operator`, `tries`, the next `wait_ms` and its `round` Wait (spawned, or given back once `todo` is empty) | `SERVE` | after `lookup`, before the ledger write: `lookup` answers the same and changes nothing more; after the ledger write, before the commit: settled from the ledger, `lookup` not called; after the commit: the round is done, `wait_ms` set | `settling` (replaces `end_lookup`), `timing.wait_plan`; caller calls via `serve_call` → `act_local` → the library's settlement with Auth's `reconcile` hook | [change 2, 3] |
 | `END_CHECK` | list the unsettled calls the end must settle | `stopping`; `ending_check` null; nothing `SERVE` serves | the ledger (read) | one: `ending_check = {todo: every UNCERTAIN call_id not resolved in the ledger}` with `ctx.enter(SERVE)` | `SERVE` | before the commit: the same `todo` from the same `record` | `end_check` | [now] |
 | `END_OPERATOR` | re-check the ledger for the operator's decisions on the calls handed over; keep the re-check Wait | `stopping`; `todo` empty; `operator` non-empty and (`recheck_ms` null or past), or `wait_plan` for `recheck_ms` asks for a change | the ledger `row`; a Wait spawned or given back | one: adopted entries leave `operator` (their `record` entry settled), the next `recheck_ms` (null once `operator` is empty), the `recheck` Wait | `SERVE` | before the commit: the ledger is read again at the next activation; after: as committed | `end_operator`, `timing.wait_plan` | [now]; recheck [change 4] |
 | `ENDING` | give every end back | `stopping`; `todo`, `operator` empty; nothing to serve | none | one: every tracked Wait given back (`timing.md` rule B7), every end given back (the operator end included), `ctx.enter(ENDED)` | `ENDED` | before the commit: `ENDING` again, or `SERVE` if something was read | `ending` | [now]; Waits [change 3] |
@@ -441,10 +442,11 @@ ledger keeps only digests of results (`retain_results = False`).
 
 **Routing (`SERVE`).** Auth's `next_call` returns the oldest call `SERVE` serves itself; `Auth.select` (a pure lookup,
 replacing `after_serving`) returns the state of the oldest call it leaves (`acquireCredential`, `resolveAuthorization`
-→ `ISSUE`; `refreshCredential` → `REFRESH`; `revoke` → `REVOKE`; `reconcile`, `check_effect` → `SETTLE`), so no kind
+→ `ISSUE`; `refreshCredential` → `REFRESH`; `revoke` → `REVOKE`; `reconcile` → `SETTLE`), so no kind
 waits behind another for ever; then `ADOPT` under its entry condition. Each routed state serves every waiting call of its kind, oldest first, one commit per call,
-then enters `SERVE`. A call that reaches no store or ledger is never routed. `reconcile` and `check_effect` go to
-`SETTLE` because Auth's `reconcile` hook writes its store. With `stopping` and nothing left, `Auth.select` chooses: `ending_check` null → `END_CHECK`; `todo` non-empty and `wait_ms` null or past → `SETTLE`; `operator` non-empty and `recheck_ms` null
+then enters `SERVE`. A call that reaches no store or ledger is never routed. `reconcile` goes to
+`SETTLE` because Auth's `reconcile` hook writes its store; `check_effect` asks no hook ([`tool.md`](tool.md) §5) and is
+served in `SERVE`. With `stopping` and nothing left, `Auth.select` chooses: `ending_check` null → `END_CHECK`; `todo` non-empty and `wait_ms` null or past → `SETTLE`; `operator` non-empty and `recheck_ms` null
 or past, or its Wait to plan → `END_OPERATOR`; `todo` or `operator` non-empty otherwise → `None` (rest with no hint);
 else `ENDING`. Every ending state first checks guard (0): a call `SERVE` serves, or an owed answer →
 enter `SERVE`.
@@ -615,3 +617,7 @@ regression tests of §9.
    (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
    names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
    conformance layout). Tests: tool.md change 7's.
+10. **`check_effect` observes only; `describe.sizes` [v0.1]** ([`tool.md`](tool.md) §II.12 changes 9, 10; owner's
+   decisions C3, C8 of 28 December). `ROUTED` loses `check_effect`: `SERVE` serves it, and the library's `check` no
+   longer calls Auth's `reconcile` hook (the store is looked up only by `reconcile` and the end's rounds). `describe`
+   adds `sizes`. No state changes, so no format bump. Tests: tool.md changes 9 and 10.

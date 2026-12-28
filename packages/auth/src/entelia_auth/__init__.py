@@ -3,9 +3,9 @@ one scope under the trust domain's policy; never the secret (H_cred).
 
 Control states (``step``; auth.md §II.5), one responsibility each, its own on the library (``entelia_std.tool``).
 ``SERVE`` serves the local calls (``session``, ``derive``, ``grantAdmin``, ``describe``), repeats and the ledger-only
-settlement calls (``record_resolution``, ``unsettled``, ``resolver``, the operator's ``resolve``) and routes every other
+settlement calls (``check_effect``, ``record_resolution``, ``unsettled``, ``resolver``, the operator's ``resolve``) and routes every other
 call to the state of its kind: ``ISSUE`` (``acquireCredential``, ``resolveAuthorization``), ``REFRESH``, ``REVOKE``
-against the credential store (``store.py``), ``SETTLE`` (callers' ``reconcile`` and ``check_effect``, and after
+against the credential store (``store.py``), ``SETTLE`` (callers' ``reconcile``, and after
 ``Stop`` the end's lookup rounds). ``RECOVER`` closes the intents a lost activation left; ``ADOPT`` adopts the
 operator's resolutions for orphans. After ``Stop`` through an admin end (``stopping``): ``END_CHECK`` lists the
 unsettled calls, ``SETTLE`` settles them by the store's evidence in rounds, ``END_OPERATOR`` keeps those the store
@@ -46,7 +46,7 @@ END_CHECK, END_OPERATOR, ENDING, ENDED = "END_CHECK", "END_OPERATOR", "ENDING", 
 ENDING_STATES = (END_CHECK, END_OPERATOR, ENDING, ENDED)         # only with ``stopping``
 # The state each call ``SERVE`` does not serve itself is served in (auth.md §II.5, routing).
 ROUTED = {"acquireCredential": ISSUE, "resolveAuthorization": ISSUE, "refreshCredential": REFRESH, "revoke": REVOKE,
-          "reconcile": SETTLE, "check_effect": SETTLE}
+          "reconcile": SETTLE}
 ROUND, RECHECK = "round", "recheck"     # the duties of the end's Waits: ``SETTLE``'s back-off, ``END_OPERATOR``'s re-check
 
 
@@ -346,7 +346,7 @@ class Auth(ToolService[AuthState]):
         return {"bound": b is not None, "principal": b.principal if b else None,
                 "grants": None if b is None or b.grants is None else [{"resource": g.resource, "scopes": g.scopes} for g in b.grants],
                 "admin": admin, "operator": operator, "credential_ttl_s": s.credential_ttl_s, "scopes": scopes,
-                "revokes_outside": caps["revokes_outside"], "effects": {**base["effects"], "repeat_safe": sorted(safe)},
+                "revokes_outside": caps["revokes_outside"], "effects": {**base["effects"], "repeat_safe": sorted(safe)}, "sizes": base["sizes"],
                 "timed": {**base["timed"], "end_retry_ms": s.end_retry_ms, "operator_recheck_ms": s.operator_recheck_ms},
                 "ops": {op: r for op, r in base["ops"].items() if op in carried}}
 
@@ -636,8 +636,8 @@ class Auth(ToolService[AuthState]):
 
     @state(SETTLE)
     def settling(self, ctx: TransitionContext[AuthState]):
-        """Settle unsettled calls by the store's evidence: callers' ``reconcile`` and ``check_effect`` (the library's
-        settlement with Auth's ``reconcile`` hook); after ``Stop``, one round over ``ending_check.todo`` once
+        """Settle unsettled calls by the store's evidence: callers' ``reconcile`` (the library's settlement with Auth's
+        ``reconcile`` hook); after ``Stop``, one round over ``ending_check.todo`` once
         ``wait_ms`` is null or past, and the ``round`` Wait kept for the next. Waits for: ``wait_ms``. Sends: each
         call's reply; store ``lookup``, the ledger's resolution; spawns or gives back a ``std.wait``. Next: ``SERVE``."""
         s = ctx.state

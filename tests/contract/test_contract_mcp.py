@@ -13,7 +13,7 @@ import time
 import pytest
 
 import contract_impls
-from contract_forms import call_id, kind, ok, reason, refused
+from contract_forms import call_id, kind, ok, reason, refused, sizes
 from contract_harness import until
 
 IMPLS = contract_impls.of("mcp")
@@ -60,6 +60,7 @@ def test_describe_shape(mcp):
     e = d["effects"]
     assert e["class"] == "nonrepeatable" and e["effect_free"] == ["list"] and e["reconcile"] is False
     assert "list" in e["repeat_safe"] and e["supersedable"] == []
+    sizes(d)                                                               # tool.md §4.3 (C8)
     assert d["listing"] == {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
                             "expect_field": "expect", "answer": "content",
                             "credential": {"resource": "mcp", "field": "cred"}}
