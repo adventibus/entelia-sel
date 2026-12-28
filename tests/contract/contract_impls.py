@@ -20,6 +20,10 @@ each). An entry must make them with exactly this meaning, through its creation i
   MCP server (``fakes/mcp_fake.py``); ``timeout_s`` 3; class `nonrepeatable`.
 - ``auth``: ``admin`` an admin end; ``alice`` a bound end of principal ``alice`` (policy: ``mcp`` allowed, ``other``
   not); ``operator`` the operator end. Resource ``mcp`` has a secret; class `nonrepeatable`.
+- ``tool``: ``use`` a calling end; ``manage`` the creator's end (the only one whose ``stop`` notice counts). Class
+  `nonrepeatable`, deadline fence ``env.deadline_ms`` (default 1000), its store a fresh directory (``env.store``, else
+  ``env.dir / "notes"``). SEL has no Tool executor creatable by type (tool.md Part II's ``Tool`` is a base for other
+  executors), so only independent implementations are listed.
 - ``interaction``: ``present`` the presenter's (parent) end; ``ask`` and ``ask2`` two ask ends. ``expiry_ms`` default
   ``env.expiry_ms`` (default 600000).
 """
@@ -162,13 +166,33 @@ def _own_init_only(env, programs):
     return nullcontext()
 
 
+def _store(env) -> Path:
+    return Path(getattr(env, "store", None) or env.dir / "notes")
+
+
+def _indep_tool(ends, env):
+    ends.to("notes", "use")          # a calling end: the Tool names none of them
+    return {"notes": ("indep.notes", {"store": str(_store(env)), "manage": ends.to("notes", "manage"),
+                                      "effect_deadline_ms": getattr(env, "deadline_ms", 1000)})}
+
+
+def _indep_tool_fault(env, op: str, when: str) -> None:
+    """indep.notes' store reads one-shot faults from ``faults.json`` (independent/tool/src/indep_tool/store.py)."""
+    d = _store(env)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "faults.json").write_text(json.dumps([{"op": op, "when": when}]))
+
+
 INDEPENDENT = {
     "model": [Impl("indep", ["indep/model"], _indep_model, inprocess=_own_init_only)],
+    "tool": [Impl("indep", ["indep/tool"], _indep_tool, faults=_indep_tool_fault, inprocess=_own_init_only)],
 }
 
 # Every test of tests/contract/test_contract_model.py applies to ``indep``: it declares no part of Part I not offered.
 
-IMPLS: dict[str, list[Impl]] = {contract: [impl, *INDEPENDENT.get(contract, [])] for contract, impl in SEL.items()}
+IMPLS: dict[str, list[Impl]] = {contract: [impl] for contract, impl in SEL.items()}
+for _contract, _impls in INDEPENDENT.items():
+    IMPLS.setdefault(_contract, []).extend(_impls)
 
 
 # ---- independent implementations (independent/<name>/, written from Part I and the SDK only) -----------------

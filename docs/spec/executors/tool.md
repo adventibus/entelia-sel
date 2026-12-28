@@ -85,7 +85,7 @@ They invoke nothing outside except `reconcile`. A `read` Tool refuses them (`unk
 |---|---|---|
 | `check_effect` (observe) | `{op, call_id: str, disposition: "happened" \| "not_happened" \| "superseded", by?: str, evidence?: str (≤ 1024)}`; `by` only, and always, with `superseded` | `{allowed: true, basis: str, fenced: str \| null, at: int, result?: object}` or `{allowed: false, why: str, fenced: str \| null, at: int, resolution?: object}` |
 | `record_resolution` (decide) | `{op, call_id: str, resolution: Resolution}`, at most 16 KiB | `{recorded: resolution_id}` |
-| `resolver` (delegate) | `{op, calls: [str] (≥ 1, distinct), rights: ["check" \| "settle"] (≥ 1, distinct)}` | `{ep: Ref}` |
+| `resolver` (delegate) | `{op, calls: [str] (≥ 1, distinct), rights: ["check" \| "settle"] (≥ 1, distinct)}` | `{ep: Ref}`: the asker's own end of a new channel to the Tool, which it holds from this answer |
 | `reconcile` (let the Tool find out) | `{op, call_id: str}`; offered only where `describe` says `reconcile: true` | `{disposition: "happened" \| "not_happened" \| "unknown"}` |
 | `unsettled` (what is still open) | `{op, limit?: int (1..64, default 64), cursor?: str}` (README §7) | `{calls: [{call_id: str, key, op: str, since: int}], next?: str}`, oldest first |
 
@@ -169,7 +169,8 @@ has a resolver covering these calls and rights); `too_many_resolvers` (256 live)
 
 **`reconcile`.** On a definite answer the Tool records the resolution itself, with basis `reconciled` and `by` the
 Tool, together with the answer. `unknown` is the answer when the backend cannot be read, never a guess. Refused:
-`unknown_call`, `not_permitted` (needs `settle`), `unsupported` (the backend cannot tell).
+`unknown_call`, `not_permitted` (needs `settle`), `unsupported` (the backend cannot tell), `already_resolved` (with the `resolution`; the call is
+no longer unsettled).
 
 **`unsettled`.** The unsettled calls of this end (through a resolver: the calls it names that are still unsettled).
 `next` is there if and only if the list was cut; send it as `cursor`. A cursor stays valid while the calls before it
@@ -269,6 +270,9 @@ unknown steps as in step 3.
 - **Ending words (README §6):** this contract adds none. A Tool is ended by its creator's lifecycle; each executor's
   specification says which of `stop`, `Stop`, `close`, `dispose` it accepts. A notice a Tool does not accept is read
   and has no effect; it never blocks its channel.
+- **[v0.1] The `Stop` notice**, where accepted, is `{"p": "stop"}` on the end the executor's specification names (its
+  creator's). From it, a new call is `refused(ending)`; calls already read are answered; settlement operations stay
+  served while any call is unsettled (an unsettled call keeps the Tool); then the Tool gives every end back and ends.
 - **An unsettled call is never forgotten.** Releasing its key does not drop it; the caller giving its end back does
   not drop it. It ends only by a resolution: through the calling end, a resolver, `reconcile`, or the operator.
 - **Lifetime and clean-up.** A recorded answer leaves when its key is released or its calling end is given back. A

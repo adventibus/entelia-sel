@@ -1,0 +1,19 @@
+[project]
+name = "indep-tool"
+version = "0.1.0"
+description = "An independent Tool executor (docs/spec/executors/tool.md Part I), from the contract and the Entelia SDK only"
+requires-python = ">=3.11"
+dependencies = ["entelia>=0.1"]
+
+[project.entry-points."entelia.programs"]
+"indep.notes" = "indep_tool:Notes"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+indep_tool = ["entelia.yaml"]
