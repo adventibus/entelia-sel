@@ -460,9 +460,12 @@ def recover(path: Path, source: Path | None, engine: Engine, by: str, reason: st
 
 
 def _blocked(call_id: str, tool: str, e: dict, ns: str) -> dict:
+    """The row of a call whose row was lost, under its identity (X1): the entry's end, key and operation, and the target
+    and request digest its intent recorded (``Kept.named``), so that it is the call ``call_id`` names."""
     return {"call_id": call_id, "seq": 0, "class": "nonrepeatable", "state": "reserved", "reserved_at": now_ms(), "gap": True,
-            "identity": {"v": 1, "ns": ns, "tool": tool, "end": e["via"], "key": e["key"], "op": e["req"]["op"], "target": None},
-            "req": {"digest": sha256(decimals.normal(e["req"]))}, "origin": e["req"].get("origin"), "limits": {}, "retain": False,
+            "identity": decimals.normal({"v": 1, "ns": ns, "tool": tool, "end": e["via"], "key": e["key"], "op": e["req"]["op"],
+                                         "target": e["target"]}),
+            "req": {"digest": e["req_digest"]}, "origin": e["req"].get("origin"), "limits": {}, "retain": False,
             "generation": None, "intents": [[e.get("x"), e.get("n")]],
             "results": [["uncertain", e.get("x"), e.get("n")]] if e["st"] == "uncertain" else [], "result": None, "body": None,
             "attempts": [], "resolution": None, "provenance": None}

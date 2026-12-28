@@ -1246,3 +1246,18 @@ def test_no_retry_later_is_left_in_the_sandbox():
     import pathlib
     root = pathlib.Path(entelia_sandbox.__file__).parent
     assert not [p for p in root.rglob("*.py") if "RetryLater" in p.read_text()]
+
+
+def test_a_recovered_row_of_an_open_run_is_the_call_its_call_id_names(host, effect_ledger):
+    """X1 over a recovery (tool.md change 7): the Worker lost during a ``run``, then the ledger; the row ``recover``
+    rebuilds from the intent's recorded target (the runtime) is the call its ``call_id`` names."""
+    from pathlib import Path
+    from test_effect_tools import Lost, recovered_after_loss
+    b = sandbox(mode="standalone")
+    e = narrow(b)
+    host.fails["exec"] = Lost()
+    b.send(e, (1, run("x")))
+    with pytest.raises(Lost):
+        b.s.run()
+    row = recovered_after_loss(b, Sandbox(), run("x"), Path(effect_ledger["effect_ledger"]), effect_ledger["system_namespace"])
+    assert row["identity"]["target"] == {"runtime": b.state.runtime.id}

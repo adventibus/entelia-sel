@@ -526,3 +526,8 @@ in-memory Workspace swapped under `examples/compositions/analyst.py` show it (pl
 
 Kept as stated, not changed: plain `delete` on S3 is a `stat` then a `delete_object` (`S3Storage.delete`): a file
 replaced between the two is deleted, which is last-writer-wins as §7 says.
+9. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+   `Kept.target`, `Kept.req_digest` in `WorkspaceState`'s `record`. Its calls name them where the library does
+   (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
+   names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
+   conformance layout). Tests: tool.md change 7's.

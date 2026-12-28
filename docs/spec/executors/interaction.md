@@ -517,3 +517,8 @@ passes the same tests; no Registry, Provider or Agent is needed.
    `select` and `expiry_ms` and may answer `refused(expired)`; `describe` says `select` and `expiry`: their revisions
    are `"2"`; `notify`'s stays `"1"`. Code: `REVISIONS` in place of the one `REVISION`. Regression test:
    `test_describe_says_the_services_constants`.
+8. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+   `Kept.target`, `Kept.req_digest` in `InteractionState`'s `record`. Interaction records no call in the effect
+   ledger, so it never sets them; its record entries are the library's `Kept`, and so its state changes. Format 5 → 6
+   (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the conformance layout). Tests:
+   tool.md change 7's.

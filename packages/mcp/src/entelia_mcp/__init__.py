@@ -226,7 +226,7 @@ class Limits(State):
 
 class McpState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step", "stopping")
-    format: int = 7
+    format: int = 8
     step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, ENDING, ENDED
     server: str = ""  # the MCP server, reached as the Worker's configuration says
     resource: str = "mcp"  # what Auth must grant for a ``cred``

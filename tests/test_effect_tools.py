@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from entelia_auth import Auth, AuthState, Bound
 from entelia_mcp import Bound as McpBound, Limits, Mcp, McpState
+from entelia_model import Model, ModelState
 from entelia_sandbox import Runtime, Sandbox, SandboxState
 from entelia_std import effects, effects_admin, runtime
 from entelia_std import protocol as P
@@ -249,3 +251,88 @@ def test_what_is_asked_about_an_effect_of_a_nonrepeatable_tool_is_an_intent_firs
 def states(config: dict) -> list[dict]:
     from entelia_conformance import checks
     return checks.Snapshot(config).states["it"][1].get("record", [])
+
+
+# ---- a ledger recovered without a call's row (effects_admin.recover, X1, C-b) ------------------------------------
+
+
+class Lost(BaseException):
+    """The Worker is gone in the middle of the invocation: after the intent commit, before any other."""
+
+
+SECRET = "the-secret-itself"
+
+
+def recovered_after_loss(b: Bench, tool, req: dict, path: Path, ns: str) -> dict:
+    """The ledger lost while ``b``'s Tool holds one open intent: ``recover`` blocks its call under a row rebuilt from the
+    committed state, which must be the very call (X1): the identity of the row reserved before, and ``sha256`` of it with
+    the request as identified is the ``call_id``. The target its intent recorded (``Kept.target``) carries no secret.
+    Returns the rebuilt row."""
+    from entelia import codec
+    from entelia_core.configurator import ConfiguratorState
+    from entelia_std import decimals
+    [k] = [k for k in b.state.record if k.st is St.INTENT]
+    held = Ledger(path, ns)
+    before = held.row(k.call_id)
+    held.close()
+    assert before is not None and k.target == before["identity"]["target"] and k.req_digest == before["req"]["digest"]
+    shown = json.dumps(k.target)
+    assert not any(x in shown for x in (SECRET, "cred-1", "pw", "key=q")), shown
+    path.unlink()
+    effects.head_path(path).unlink()
+    snap = b.s.snapshot()
+    snap["executors"]["local"] = snap["executors"].pop("it")   # outside a Worker, the executor a ledger call names
+    snap["executors"]["conf"] = {"data": codec.typed("std.configurator", {"format": ConfiguratorState().format,
+                                                                          "namespace": ns}).to_json()}
+
+    class Engine:
+        def point(self):
+            return {"generation": 1, "journal_length": len(b.s.journal), "horizon": 0}
+
+        def snapshot(self, prefix):
+            return snap
+    out = effects_admin.recover(path, None, Engine(), "op", "disk lost", accept_gap=True)
+    assert out["open_intents_blocked"] == [k.call_id]
+    row = Ledger(path, ns).row(k.call_id)
+    assert row["identity"] == before["identity"] and row["req"]["digest"] == before["req"]["digest"]
+    assert effects.sha256({**row["identity"], "req": decimals.normal(tool.identified(req))}) == k.call_id
+    return row
+
+
+CRASHED = {
+    Workspace: WITHOUT[Workspace],
+    Auth: (lambda own: AuthState(admins=[own.b], bound=[Bound(own.a, "alice")], effect="nonrepeatable"),
+           {"op": "acquireCredential", "resource": "r"}),
+    Mcp: (lambda own: McpState(server="x", narrowed=[McpBound(own.a)], resource="https://mcp.example"), mcp_call(n=1)),
+    Model: (lambda own: ModelState(target={"driver": "d", "service": "s"}, model="m", effect="nonrepeatable"),
+            {"op": "infer", "messages": [{"role": "user", "text": "hi"}], "stream": True}),
+}   # the Sandbox's: tests/test_sandbox_calls.py, with its runtime backend
+
+
+@pytest.mark.parametrize("cls", list(CRASHED), ids=lambda c: c.__name__)
+def test_a_recovered_row_of_an_open_intent_is_the_call_its_call_id_names(cls, effect_ledger, monkeypatch):
+    """X1 over a recovery (effects_admin._blocked): the row of a call lost with the ledger is rebuilt under the target
+    and request its intent recorded, never ``None`` (seen as tests/test_external_effects.py
+    ::test_cb_a_lost_ledger_is_recovered_from_its_backup failing). An MCP call's credential reference stands for a
+    principal and scope in the target; neither the reference nor its secret is recorded."""
+    import entelia_mcp
+    import entelia_model
+    from entelia_std import credentials
+    runtime.configure({**runtime.config(), "mcp_servers": {"x": {"command": ["true"], "url": "https://u:pw@mcp.example/mcp?key=q"}}})
+    monkeypatch.setattr(credentials, "resolve", lambda ref, resource, cfg=None: SECRET)
+    monkeypatch.setattr(entelia_mcp, "whose", lambda server, resource, ref: {"principal": "alice", "scope": "tools"})
+    monkeypatch.setattr(entelia_model.targets, "promise", lambda target, cfg: entelia_model.targets.Promise("nonrepeatable", None))
+    monkeypatch.setattr(cls, "reachable", lambda self, s, job: None)
+
+    def lost(self, s, job):
+        raise Lost()
+    monkeypatch.setattr(cls, "invoke", lost)
+    make, req = CRASHED[cls]
+    b = Bench(cls, make)
+    b.send("a", (1, req))
+    with pytest.raises(Lost):
+        b.s.run()
+    row = recovered_after_loss(b, cls(), req, Path(effect_ledger["effect_ledger"]), effect_ledger["system_namespace"])
+    if cls is Mcp:
+        assert row["identity"]["target"] == {"server": "x", "url": "https://mcp.example/mcp", "account": "https://mcp.example",
+                                             "principal": "alice", "scope": "tools"}

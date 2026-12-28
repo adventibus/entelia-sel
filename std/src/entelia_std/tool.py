@@ -416,7 +416,8 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             with effects.reported():        # a ledger that cannot be used: no intent, no answer
                 call = self.ledger_call(s, k)
                 call.unfenced()
-            s.ledger_id, k.call_id, k.given = call.ledger_id, call.call_id, self.prepare(s, job)
+            s.ledger_id, k.given = call.ledger_id, self.prepare(s, job)
+            k.named(call)
         s.record.append(k)
         ctx.commit()                        # from here on, it may have happened
         self.settle(ctx, k, self.act_local(ctx, job) if local else self.invoke_once(ctx, k))
@@ -617,7 +618,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
                     out = self.invoke(s, job)
                     return P.refused("unavailable") if P.is_answer(out) and P.outcome(out) == "uncertain" else out
                 call = self.ledger_call(s, k)
-                k.call_id = call.call_id
+                k.named(call)
                 if not self.reserve(s, call):
                     return None
                 reserved = call

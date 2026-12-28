@@ -80,7 +80,7 @@ class Limits(State):
 
 class WorkspaceState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step")
-    format: int = 8
+    format: int = 9
     step: str = SERVE                   # the control state: SERVE, RECOVER, ADOPT, UPLOAD, ISSUE, SWEEP, CLOSING, HANDING, ENDED
     resource: str = ""                  # the storage's identity, the same for every Worker serving it (targets)
     driver: str = "filesystem"          # which backend: "filesystem", "s3", or a Worker's own (targets)

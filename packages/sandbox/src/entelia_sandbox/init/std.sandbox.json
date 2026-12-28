@@ -243,7 +243,7 @@
   "connection": "copy",
   "driver": "bwrap",
   "effective": {},
-  "format": 8,
+  "format": 9,
   "handover": null,
   "mode": "rw",
   "policy": {},

@@ -652,3 +652,8 @@ retry, any message or end, or when Entelia commits.
     `ToolService` for those functions; no inherited state function is entered. Tests:
     `test_every_sandbox_step_is_a_sandbox_function` (each `step` maps to a `Sandbox` method);
     the existing settlement and adoption tests of `tests/test_sandbox_calls.py` kept.
+15. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+    `Kept.target`, `Kept.req_digest` in `SandboxState`'s `record`. Its calls name them where the library does
+    (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
+    names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
+    conformance layout). Tests: tool.md change 7's.

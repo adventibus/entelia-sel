@@ -83,7 +83,7 @@ class EndCheck(State):                      # the unsettled calls at the end
 
 class AuthState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step", "stopping", "operator")
-    format: int = 8
+    format: int = 9
     step: str = SERVE                       # the control state (auth.md §II.5)
     stopping: bool = False                  # ``Stop`` came through an admin end (A10)
     # The trust domain (M2-E): its issuer, policy and credential store, as the Worker's configuration names them

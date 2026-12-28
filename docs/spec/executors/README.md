@@ -143,6 +143,13 @@ nonrepeatable:  read call → commit intent → reserve in ledger → call backe
 
 `uncertain` is said only of an intent already committed. Formal requires it, and the shared code does it on every path.
 
+**The intent names its call** [v0.1]. The commit of an intent keeps, with the call's `call_id`, what of the call's
+identity (external-effects X1) the request does not say: its target and the digest of the request as identified. The
+target holds identifiers only, never a credential, a credential reference or a secret (an MCP server's target: the
+server, its URL without user or query, the account's name, and the principal and scope a credential reference stands
+for). An effect ledger lost and recovered (`effects_admin.recover`) rebuilds the row of every call still open from
+them, so that row is the call its `call_id` names (`tool.md` §II.12 change 7).
+
 ## 5. Settling an unknown outcome
 
 **[now]** The holder of the call's channel may ask `check_effect` and `record_resolution`, or make a `resolver`: a channel that
