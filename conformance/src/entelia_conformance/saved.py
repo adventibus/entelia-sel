@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, overload
 
-from .checks import Snapshot, Spilled, key
+from .checks import Snapshot, key
 
 
 def _payload(value: list) -> dict[str, int]:
@@ -111,7 +111,8 @@ class Replayed(Sequence[Snapshot]):
     def _next(self, last: Snapshot, record: dict) -> Snapshot:
         apply(self._state, record)
         ex, ch = self._state["executors"], self._state["channels"]
-        touched = {record["actor"], *(s["child"] for s in record["steps"] if s["op"] == "spawn")} & set(ex)
+        touched = {record["actor"], *(s["child"] for s in record["steps"] if s["op"] == "spawn"),
+                   *(s["actor"] for s in record["steps"] if s["op"] == "comp")} & set(ex)
         one = Snapshot({"executors": {c: copy.deepcopy(ex[c]) for c in touched}, "channels": {}})
         one.states = {c: one.states.get(c) or last.states[c] for c in ex if c in one.states or (c in last.states and c not in touched)}
         one.data = {c: one.data[c] if c in touched else last.data[c] for c in ex}
@@ -132,10 +133,9 @@ def _same(a: dict, b: dict) -> bool:
     return norm(a) == norm(b)
 
 
-def check_replay(snapshot: Callable[[int], dict], records: Sequence[dict],
-                 each: Callable[[dict], None] = lambda state: None) -> dict:
+def check_replay(snapshot: Callable[[int], dict], records: Sequence[dict]) -> dict:
     """``M0``, once the replay of ``records`` from it was compared with the Engine's snapshot at the end and at eight
-    points between (``snapshot(i)`` is the state after the prefix ``i``). ``each`` is given every state on the way."""
+    points between (``snapshot(i)`` is the state after the prefix ``i``)."""
     m0 = snapshot(0)
     n = len(records)
     points = sorted({n, *(n * k // 8 for k in range(8))})
@@ -145,7 +145,6 @@ def check_replay(snapshot: Callable[[int], dict], records: Sequence[dict],
             apply(state, records[i - 1])
         if i in points and not _same(state, snapshot(i)):
             raise AssertionError(f"the replay differs from the Engine's snapshot at {i}")
-        each(state)
     return {"executors": m0["executors"], "channels": m0["channels"]}
 
 
@@ -153,10 +152,12 @@ def history(snapshot: Callable[[int], dict], records: Sequence[dict]) -> Sequenc
     """The states after every prefix of ``records``, as ``checks.history`` reads them from the Engine, but replayed here
     from ``M0`` (``check_replay``: compared with the Engine at nine points). The Engine rebuilds the state after a
     prefix by replaying the journal up to it, so reading every prefix from it takes time quadratic in the journal's
-    length: a deployment test with some thousands of large commits did not finish its checks in 25 minutes."""
-    out = Spilled(Snapshot)
-    check_replay(snapshot, records, out.append)
-    return out
+    length: a deployment test with some thousands of large commits did not finish its checks in 25 minutes.
+
+    The states are ``Replayed``: the same ``apply`` the comparison checked, computed going forward, so a checker's
+    pass over the history decodes only what each commit changed (``records`` stay as they are, a ``Spilled`` journal
+    read one record at a time). ``tests/test_saved_history.py`` shows them equal to every state decoded whole."""
+    return Replayed(check_replay(snapshot, records), records)
 
 
 def save(path: Path, snapshot: Callable[[int], dict], records: Sequence[dict], **more: Any) -> None:
