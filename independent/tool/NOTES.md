@@ -2,7 +2,7 @@
 
 Written from `docs/spec/executors/tool.md` Part I, `README.md`, `docs/operations/`, `tests/contract/` and the Entelia
 SDK only (no `std/`, `packages/`, `conformance/`). Each item: what was missing, what this Tool does. **B** marks the
-three small omissions written into tool.md Part I on this branch; **C** is open.
+three small omissions written into tool.md Part I on this branch; **C** is resolved (owner, 28 December).
 
 ## A. Contract defect (resolved in SEL's Agent)
 
@@ -26,7 +26,7 @@ three small omissions written into tool.md Part I on this branch; **C** is open.
   `duplicate` the asker owns its end of the new channel directly. `ep` is the asker's own end.
 - **B3. `reconcile` of a call already settled** had no refusal. This Tool: `already_resolved` with the `resolution`.
 
-## C. Open items, sorted
+## C. Items, all resolved (Part I questions; C9–C11 recorded only)
 
 **Fixed in Part I (plain omissions):**
 
@@ -37,18 +37,25 @@ three small omissions written into tool.md Part I on this branch; **C** is open.
   settings committed, `{}` for none; `effect_deadline_ms` is a backend deadline, stated in `effects`. This Tool's
   `timed: {}` is right.
 
-**Listed for a decision (execution semantics or rights; Part I not changed):**
+**Decided by the owner, 28 December, and written into Part I (tool.md, README §5, model.md §8):**
 
-- **C2. Effect-free operations under `nonrepeatable`** (semantics): whether get/list go through an intent, may be
-  `uncertain`, and count toward the 64-call bound of §9.
-- **C3. `check_effect` basis `reconciled`** (semantics): when it can be answered if `reconcile` records itself.
-- **C4. `retain_results` and the `result` of an `uncertain` call** (semantics): what "kept" means for basis
-  `statement`.
-- **C6. Who may stop a Tool, which ends carry calls** (rights): no management end in the generic Part I; what a plain
-  duplicate carries (`ends: open | bound`) is left to each executor's spec.
-- **C7. Text keys are never released** (semantics): `release {below}` covers integer keys only.
-- **C8. `too_large` has no stated bound** (contract surface): whether a Tool must publish its size bounds in
-  `describe`.
+- **Effect ledger optional. Resolved.** A Tool may keep unsettled calls in SEL's shared ledger, its own state or its
+  own outside store; never end with one dropped (tool.md §6, "Where unsettled calls are kept"; §8). This Tool keeps
+  them in its state, serves settlement and does not end until all are settled: already so.
+- **C2. Effect-free operations under `nonrepeatable`. Resolved** (tool.md §6, §9): get/list go through an intent,
+  may be `uncertain`, close `not_happened` on `no_effect`, and do not count toward the 64 (the record total does).
+  This Tool: `_held` now counts only put/delete; contract test `test_an_uncertain_read_is_settled_on_no_effect`.
+- **C3. `check_effect` observes only. Resolved** (tool.md §5): it reports kept evidence and never asks the backend;
+  `reconcile` asks and settles only on decisive evidence. This Tool already did so.
+- **C4. `result` only if kept. Resolved** (tool.md §5): `happened`/`statement` carries the kept result or
+  `kept: false`, never a made-up one. This Tool keeps none: it now says `kept: false`.
+- **C6. Who may stop a Tool. Resolved** (tool.md §8): no generic management end or stop right; each executor's own
+  specification says who may stop it and what a duplicate carries. This Tool: `stop` on `manage` only (above).
+- **C7. Text keys. Resolved** (tool.md §4.1, §9): integer keys and `release {below}` recommended; text keys bounded
+  by the end's lifetime and the record total; no new release protocol. This Tool: `RECORD_LIMIT`, then `no_room`.
+- **C8. Size bounds. Resolved** (tool.md §4.3, §5): `describe.sizes {request_bytes, result_bytes}`; `too_large` is
+  that fixed limit, `no_room` the capacity at run time. This Tool publishes both; contract tests
+  `test_describe_effects_and_revisions`, `test_a_request_within_request_bytes_is_never_too_large`.
 
 **Not Part I (recorded only):**
 

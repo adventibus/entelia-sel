@@ -569,6 +569,7 @@ class Mcp(ToolService[McpState]):
                 "listing": {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
                             "expect_field": "expect", "answer": "content", "credential": {"resource": s.resource, "field": "cred"}},
                 "timed": {"adopt_ms": s.adopt_ms},                 # mcp.md §4.1: the shared adoption setting, none of its own
+                "sizes": self.sizes(),                             # tool.md §4.3
                 **({"narrowed": list(tools)} if found and tools is not None and via != s.manage else {})}
 
     # ---- the outside call --------------------------------------------------------------------------------------

@@ -114,7 +114,8 @@ it is never replaced by `{}`.
 - **Result:** `ok {model: str, context_tokens: int | null, output_tokens: int | null, input_parts: [str], tools: bool,
   streaming: bool, options: {maxTokens?: int, temperature?: number}, retry_s: int | null, max_attempts: int,
   budget: Budget | null, spent: {tokens: int, priced: str} | null, fallback: bool, effects: Effects,
-  ops: {infer: {revision: str}}, timed: {retry_s: int | null, adopt_ms: int | null}}`.
+  ops: {infer: {revision: str}}, timed: {retry_s: int | null, adopt_ms: int | null}, sizes: {request_bytes: int,
+  result_bytes: int}}`.
   - Every value but `spent` is fixed when the executor is made (decision F1), never taken from a Worker's
     configuration, so every Worker answers the same. `spent` is the confirmed usage: what the recorded answers' `usage`
     has counted so far (never the usage of an answer that was not recorded).
@@ -128,6 +129,8 @@ it is never replaced by `{}`.
   - `ops.infer.revision` (README §6): a digest of `model`, the limits, `options` and the class. It changes exactly
     when one of them changes.
   - **[v0.1]** `timed`: the retry bound (§9) and the shared adoption setting (README §8b, `tool.md` §4.3).
+  - **[v0.1]** `sizes`: as [`tool.md`](tool.md) §4.3: no request up to `request_bytes` is `too_large`; `result_bytes`
+    is the largest answer (§9, "Size").
 - **Why an operation:** an endpoint can arrive without a Registry; its holder must still learn what the Model takes.
 
 ### 4.3 Settlement operations
@@ -206,7 +209,8 @@ only where the class is not `read`: the request was sent and no usable answer ca
   started), and an attempt that does not become the answer ends its stream with `abandoned: true`, so a display can
   drop its text.
 - **Kept:** each answer until its key is released. Only the operation of a request is kept in the effect ledger, never
-  what it says.
+  what it says. An `uncertain` call has no result the Model received: `check_effect(happened)` answers `kept: false`
+  (`tool.md` §5).
 
 ## 7. Concurrency
 
@@ -226,7 +230,9 @@ only where the class is not `read`: the request was sent and no usable answer ca
   `check_effect`, `record_resolution`, `unsettled`. Calls read before `Stop` are answered. One waiting out a passing
   failure is answered at once: `refused(ending)` if no attempt may have landed, else `uncertain`. Then every end is
   given back and the Model ends. A call that reaches an end after that comes back to its sender unread
-  (`returned`). Unsettled calls stay in the effect ledger, where the operator settles them (`tool.md` §3). Accepting
+  (`returned`). Unsettled calls stay in the effect ledger, where the operator settles them (`tool.md` §3), or, in a
+  Model that keeps them itself (`tool.md` §6, "Where unsettled calls are kept"), are kept by the Model until settled:
+  it then does not end before every one is settled, and serves settlement meanwhile. Accepting
   `Stop`, ending and the backend's own clean-up are three facts: a Model holds no outside resource after its last
   answer.
 - **Late answers [v0.1]** (README §8c). A caller's deadline ends its wait, not the inference: the Model still answers
@@ -569,6 +575,9 @@ use any backend, retry scheduler or state. Conformance from Part I alone:
    (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
    names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
    conformance layout). Tests: tool.md change 7's.
+10. **`describe.sizes`; `kept: false` [v0.1]** ([`tool.md`](tool.md) §II.12 changes 9, 10; owner's decisions C4, C8).
+   `sizes` from the library's `described`; a non-read Model keeps no result body (`retain_results = False`), so
+   `check_effect(happened)` answers `kept: false`. No state changes, so no format bump. Tests: tool.md changes 9, 10.
 
 **Gaps found in the code** (not changed here):
 - `openai-compatible` streams ask for `usage` only through `stream_options`; a server that ignores it answers

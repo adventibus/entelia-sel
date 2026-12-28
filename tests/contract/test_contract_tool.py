@@ -12,7 +12,7 @@ import time
 import pytest
 
 import contract_impls
-from contract_forms import call_id, kind, ok, reason, refused
+from contract_forms import call_id, kind, ok, reason, refused, sizes
 from contract_harness import Impl, until
 
 IMPLS = contract_impls.of("tool")
@@ -49,6 +49,15 @@ def test_describe_effects_and_revisions(tool):
     assert set(e["effect_free"]) <= set(e["repeat_safe"]) or e["class"] == "read"
     assert all(isinstance(o["revision"], str) and o["revision"] for o in d["ops"].values())
     assert isinstance(d["timed"], dict) and all(v is None or isinstance(v, int) for v in d["timed"].values())
+    sizes(d)                                                                    # C8
+
+
+def test_a_request_within_request_bytes_is_never_too_large(tool):
+    """§4.3, §5 (C8): ``too_large`` is the fixed limit ``describe.sizes`` publishes."""
+    use = tool.end("use")
+    most = sizes(ok(tool.ask(use, {"op": "describe"})))["request_bytes"]
+    assert refused(tool.ask(use, {"op": "put", "name": "big", "value": "v" * (most + 1)}), "too_large")
+    assert not refused(tool.ask(use, {"op": "get", "name": "n" * min(200, most // 2)}), "too_large")
 
 
 def test_outcomes_repeat_conflict_release(tool):
@@ -75,7 +84,9 @@ def test_uncertain_is_settled_through_the_calling_end(tool):
     assert [c["call_id"] for c in ok(tool.ask(use, {"op": "unsettled"}))["calls"]] == [cid]
     early = ok(tool.ask(use, {"op": "check_effect", "call_id": cid, "disposition": "not_happened"}))
     assert early["allowed"] is False and early["why"] in ("may_still_complete", "evidence_required", "contradicted")
-    assert ok(tool.ask(use, {"op": "check_effect", "call_id": cid, "disposition": "happened"}))["basis"] == "statement"
+    stated = ok(tool.ask(use, {"op": "check_effect", "call_id": cid, "disposition": "happened"}))
+    assert stated["basis"] == "statement"
+    assert ("result" in stated) != (stated.get("kept") is False), stated       # C4: a kept result, or `kept: false`
     assert refused(tool.ask(use, {"op": "check_effect", "call_id": cid, "disposition": "superseded"}), "bad_request")
     assert refused(tool.ask(use, {"op": "check_effect", "call_id": "nobody", "disposition": "happened"}), "unknown_call")
     r = resolution(cid, "happened")
@@ -85,6 +96,23 @@ def test_uncertain_is_settled_through_the_calling_end(tool):
     assert reason(tool.ask(use, {"op": "record_resolution", "call_id": cid, "resolution": other})) == "already_resolved"
     k = tool.call(use, put)                                                     # a new key: a new call
     assert kind(tool.answer(use, k)) == "ok"
+    assert ok(tool.ask(use, {"op": "unsettled"}))["calls"] == []
+
+
+def test_an_uncertain_read_is_settled_on_no_effect(tool):
+    """§6, §9 (C2): an effect-free operation of a nonrepeatable Tool may be ``uncertain``; it closes ``not_happened``
+    on basis ``no_effect``, and the call asked again under its key gets that decision."""
+    use = tool.end("use")
+    d = ok(tool.ask(use, {"op": "describe"}))["effects"]
+    if d["class"] != "nonrepeatable" or "get" not in d["effect_free"]:
+        pytest.skip("no effect-free operation under nonrepeatable")
+    get, k = {"op": "get", "name": "r"}, "the-read"
+    cid = uncertain_call(tool, "get", get, key=k)
+    said = ok(tool.ask(use, {"op": "check_effect", "call_id": cid, "disposition": "not_happened"}))
+    assert said["allowed"] is True and said["basis"] == "no_effect", said
+    r = resolution(cid, "not_happened", basis="no_effect", retry="new_call_allowed")
+    assert ok(tool.ask(use, {"op": "record_resolution", "call_id": cid, "resolution": r})) == {"recorded": "r1"}
+    assert reason(tool.ask(use, get, key=k, nth=2)) == "resolved"
     assert ok(tool.ask(use, {"op": "unsettled"}))["calls"] == []
 
 

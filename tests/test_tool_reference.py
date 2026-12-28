@@ -408,6 +408,20 @@ def test_the_bound_of_unsettled_calls_holds_for_every_class_but_read(program, ef
     assert one(b, "a", 106, do("cannot tell")) and one(b, "a", 107, do()) == P.refused("unresolved_effects")
 
 
+@pytest.mark.parametrize("program", [Again, Dedup, Once])
+def test_an_uncertain_effect_free_call_does_not_count_toward_the_bound(program, effect_ledger):
+    """tool.md §6, §9 (C2): an effect-free call left ``uncertain`` closes ``not_happened`` on ``no_effect`` and does not
+    count toward the 64 of its end."""
+    b = bench(program)
+    looks = [unsure(b, k, op="look") for k in range(5)]
+    for k in range(5, 5 + UNRESOLVED - 1):
+        unsure(b, k)
+    assert "ok" in one(b, "a", 100, do())                                      # 63 that may have an effect: served
+    assert one(b, "a", 101, do("cannot tell")) and one(b, "a", 102, do()) == P.refused("unresolved_effects")
+    said = allowed(one(b, "a", 103, check(looks[0])))                         # whatever fence holds
+    assert (said["allowed"], said["basis"]) == (True, "no_effect")
+
+
 def test_while_the_ledger_cannot_be_used_nothing_is_reserved_and_reads_are_served(ledger):
     b = bench(Store)
     effects_admin.fence(ledger, "op", "backup")
@@ -426,16 +440,18 @@ def test_check_effect_bases_and_fences(effect_ledger):
     b = bench(Reconciling)
     cid = unsure(b, 1)
     stated = allowed(one(b, "a", 2, check(cid, "happened")))
-    assert stated.pop("result") == {"uncertain": None}  # what the ledger kept of the outside answer goes with it
-    assert stated == {"allowed": True, "basis": "statement", "fenced": "process_gone"}
+    assert stated == {"allowed": True, "basis": "statement", "fenced": "process_gone", "kept": False}  # its backend answered
+    # ``uncertain`` itself: no result was received, so none goes with it (tool.md §5, C4)
     SAID["gone"] = None
     assert allowed(one(b, "a", 3, check(cid, evidence="looked"))) == {"allowed": False, "why": "may_still_complete", "fenced": None}
     SAID["gone"] = True
     assert allowed(one(b, "a", 4, check(cid))) == {"allowed": False, "why": "evidence_required", "fenced": "process_gone"}
     assert allowed(one(b, "a", 5, check(cid, evidence="looked"))) == {"allowed": True, "basis": "inspected", "fenced": "process_gone"}
-    SAID["reconcile"] = "happened"
-    assert allowed(one(b, "a", 6, check(cid, "happened"))) == {"allowed": True, "basis": "reconciled", "fenced": "process_gone"}
-    assert allowed(one(b, "a", 7, check(cid, evidence="looked")))["why"] == "contradicted"
+    SAID["reconcile"] = "happened"         # check_effect observes only: the backend is asked by ``reconcile`` alone (C3)
+    RAN.clear()
+    assert allowed(one(b, "a", 6, check(cid, "happened")))["basis"] == "statement"
+    assert allowed(one(b, "a", 7, check(cid, evidence="looked")))["basis"] == "inspected"
+    assert not any(r[0] == "reconcile" for r in RAN if isinstance(r, tuple))
     look = unsure(b, 8, op="look")
     SAID.update(reconcile="unknown", gone=None)
     assert allowed(one(b, "a", 9, check(look))) == {"allowed": True, "basis": "no_effect", "fenced": None}

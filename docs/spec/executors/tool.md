@@ -61,8 +61,10 @@ still states its own handlers and state functions in its own specification and n
 - **A resolver end** carries only `check` and/or `settle` on the calls it names. It never widens: a resolver made
   through a resolver names a subset of its calls and of its rights. Through a resolver, any operation other than the
   settlement operations is `not_permitted`, and any call not named is `unknown_call`.
-- **The operator** can settle an effect in the ledger, outside Entelia. The Tool adopts that decision for a call whose
-  calling end is gone. This is not an end and grants nothing inside Entelia.
+- **The operator** can settle an effect in the ledger, outside Entelia, where the Tool keeps its calls in SEL's
+  shared effect ledger (§6, "Where unsettled calls are kept"). The Tool adopts that decision for a call whose calling
+  end is gone. This is not an end and grants nothing inside Entelia. A Tool that keeps its calls elsewhere states its
+  own operator path, if it has one.
 - **[v0.1] A resolver over every call.** An executor's own specification may give its creator, at creation, a resolver
   end whose calls are all its unsettled calls, of any end, now and later (Auth's operator end, `auth.md` §2). It
   carries the resolver rights of this section and nothing else, and it never goes back by itself.
@@ -76,6 +78,10 @@ still states its own handlers and state functions in its own specification and n
 `{"uncertain": null | {"call_id": str}}`. `key` is an integer, or a text of 1 to 128 characters. `release {below}`
 (a notice, no answer) says which integer keys the caller will not use again on that end.
 
+**[v0.1] Keys (C7).** Integer keys with `release {below}` are recommended. A text key is never released: its recorded
+answer stays until the calling end is given back, so a caller uses text keys only as far as that lifetime and the
+Tool's record total (§9) allow. There is no other release protocol.
+
 ### 4.2 The settlement contract (Tools of class other than `read`)
 
 These operations are served through the calling end that made the call, or through a resolver with the right named.
@@ -83,10 +89,10 @@ They invoke nothing outside except `reconcile`. A `read` Tool refuses them (`unk
 
 | Operation | Request | `ok` result |
 |---|---|---|
-| `check_effect` (observe) | `{op, call_id: str, disposition: "happened" \| "not_happened" \| "superseded", by?: str, evidence?: str (≤ 1024)}`; `by` only, and always, with `superseded` | `{allowed: true, basis: str, fenced: str \| null, at: int, result?: object}` or `{allowed: false, why: str, fenced: str \| null, at: int, resolution?: object}` |
+| `check_effect` (observe; local) | `{op, call_id: str, disposition: "happened" \| "not_happened" \| "superseded", by?: str, evidence?: str (≤ 1024)}`; `by` only, and always, with `superseded` | `{allowed: true, basis: str, fenced: str \| null, at: int, result?: object, kept?: false}` or `{allowed: false, why: str, fenced: str \| null, at: int, resolution?: object}` |
 | `record_resolution` (decide) | `{op, call_id: str, resolution: Resolution}`, at most 16 KiB | `{recorded: resolution_id}` |
 | `resolver` (delegate) | `{op, calls: [str] (≥ 1, distinct), rights: ["check" \| "settle"] (≥ 1, distinct)}` | `{ep: Ref}`: the asker's own end of a new channel to the Tool, which it holds from this answer |
-| `reconcile` (let the Tool find out) | `{op, call_id: str}`; offered only where `describe` says `reconcile: true` | `{disposition: "happened" \| "not_happened" \| "unknown"}` |
+| `reconcile` (let the Tool find out; asks the backend) | `{op, call_id: str}`; offered only where `describe` says `reconcile: true` | `{disposition: "happened" \| "not_happened" \| "unknown"}` |
 | `unsettled` (what is still open) | `{op, limit?: int (1..64, default 64), cursor?: str}` (README §7) | `{calls: [{call_id: str, key, op: str, since: int}], next?: str}`, oldest first |
 
 `Resolution` is `{resolution_id: str, call_id: str, disposition, by: str, under?: any, at: int, evidence?: str (≤ 1024),
@@ -109,6 +115,10 @@ A Tool that offers `describe` includes:
   - A value the backend does not guarantee is absent, never guessed. Values that change what an answer means
     (`effect_deadline_ms`, `dedup_ttl_ms`) are fixed when the executor is made and are the same on every Worker
     (decision F1).
+- **[v0.1]** `sizes: {request_bytes: int, result_bytes: int}` (C8): `request_bytes`, the size (the request as encoded
+  in a message) up to which no request is refused `too_large`; `result_bytes`, the largest `ok` result it answers (a
+  larger one is cut or refused as its specification says). Both are fixed limits of one message, set when the
+  executor is made; running out of room at run time is another fact (§5, `no_room`; §9).
 - `ops[op].revision`: a string, a digest of what the operation takes and does (its input schema and the Tool's class).
   It changes exactly when that changes. An approval binds to it (README §6). An executor whose operations come from
   elsewhere gives the revision per tool where it lists them (MCP: each listed tool's `digest`, `mcp.md` §4.1).
@@ -125,7 +135,8 @@ A Tool that offers `describe` includes:
 | `why` | When |
 |---|---|
 | `unknown_op` | `req.op` is not one of its operations |
-| `too_large` | the request and the room for its answer exceed what one message or the state may hold |
+| `too_large` | the request and the room for its answer exceed what one message may hold: a fixed limit, published as `describe.sizes` (§4.3) |
+| `no_room` | **[v0.1]** the Tool's record is at its total (§9): capacity run out at run time, not the message's size. The same request may be taken later. A Tool may instead leave the call unread until there is room (README §7); it states which |
 | `released` | the key is below what the caller released on this end |
 | `conflict` | the same end and key were used with another request |
 | `unresolved_effects` | this end has 64 unsettled calls (§9); only for a new call that may have an effect |
@@ -134,8 +145,16 @@ A Tool that offers `describe` includes:
 Every executor's specification adds its own reasons per operation.
 
 **`check_effect`.**
-- `fenced` names the fence that holds (§6), or `null`. `result` is what the Tool kept of the outside result, cut to
-  8 KiB, only for `happened` with basis `statement`.
+- **[v0.1] It observes; it never acts (C3).** It reports the evidence the Tool already keeps about the call and whether
+  the asked closing is allowed now. It never asks the backend, never reconciles and never records a decision; that is
+  `reconcile` and `record_resolution`. So `reconciled` and `contradicted` come only from backend evidence about this
+  call the Tool already keeps (a Tool whose `reconcile` records its finding answers `already_resolved` instead).
+- `fenced` names the fence that holds (§6), or `null`.
+- **[v0.1] `result` only if kept (C4).** For `happened` with basis `statement`, `result` is the outside result the Tool
+  actually received for this call and kept (`retain_results`), cut to 8 KiB. Where it received none (the usual case
+  for an `uncertain` call) or kept none, the answer carries `kept: false` and no `result`. A Tool never makes up a
+  result, and never later answers a success it did not receive: a settled call asked again under its key is
+  `ok {resolved: …}` (below), never a result.
 - `basis` when allowed:
 
 | `basis` | Allows | Means |
@@ -169,8 +188,10 @@ Every executor's specification adds its own reasons per operation.
 asking resolver); `not_permitted` (more rights than the asking resolver has); `already_given` (the same asker already
 has a resolver covering these calls and rights); `too_many_resolvers` (256 live).
 
-**`reconcile`.** On a definite answer the Tool records the resolution itself, with basis `reconciled` and `by` the
-Tool, together with the answer. `unknown` is the answer when the backend cannot be read, never a guess. Refused:
+**`reconcile`.** The Tool asks its backend about this call, and settles it only on decisive evidence about this
+call's effect (§6, "Three facts"): then it records the resolution itself, with basis `reconciled` and `by` the Tool,
+together with the answer. Anything less (the backend cannot be read, or its answer does not decide this call) is
+`unknown`, never a guess, and records nothing. Refused:
 `unknown_call`, `not_permitted` (needs `settle`), `unsupported` (the backend cannot tell), `already_resolved` (with the `resolution`; the call is
 no longer unsettled).
 
@@ -201,6 +222,10 @@ what a call may do if it is sent again, and so what the Tool does after losing i
 | `deduplicated` | is made once by the backend, while it remembers the call's key | made again with the same key while the backend remembers it; then `uncertain` | the backend's memory of the key has passed, or the attempts failed in an unknown way |
 | `nonrepeatable` | may do it twice | never made again: `uncertain` | the call may have run once, or not at all. It never runs again by itself |
 
+**[v0.1] Effect-free operations of a `nonrepeatable` Tool (C2).** They go through an intent like every call of the
+Tool, so after a lost Worker they too may be answered `uncertain {call_id}`. Such a call is settled `not_happened`
+by basis `no_effect`. It does not count toward the 64-call bound (§9); it counts toward the record total.
+
 A caller does not need to know the class to use a Tool correctly. It only must handle the three answers as §5 says.
 There is no per-operation class. An executor may publish per-operation `repeat_safe` and `effect_free` (§4.3); they
 never change its class (README §4).
@@ -211,6 +236,17 @@ never change its class (README §4).
   into `refused`, and never makes the call again by itself.
 - **Not promised:** exactly once; the same result from a repeated `read`; rollback (restoring Entelia state never
   undoes an outside effect).
+
+**[v0.1] Where unsettled calls are kept (decision of 28 December).** A Tool may keep its unsettled calls in SEL's
+shared effect ledger (Part II), in its own committed state, or in an outside store of its own. Whichever it uses:
+- it keeps every unsettled call until it is settled, and answers settlement for it (`check_effect`,
+  `record_resolution`, `resolver`, `unsettled`, and `reconcile` where offered) all that time;
+- it never ends with an unsettled call dropped. A Tool that keeps them itself does not end while one is unsettled: it
+  rests, with no hint, holding no Worker, and serves settlement; it does not hold its right waiting. A Tool using the
+  shared ledger may end with calls unsettled there: they stay in the ledger for the operator (§3);
+- it never claims to recover an outside effect across an Engine restore that removed its record of the call. Recovering
+  calls after such a restore is an ability of the shared ledger only (it lives outside the Engine's store and is not
+  restored with it); it is not the ordinary recovery after a lost Worker (§II.3.1), which every Tool has.
 
 **Three facts, kept apart (README §5):** what happened to this call (`happened` or `not_happened`, only on evidence
 about *this call's* effect); whether it is fenced (below); whether its operation is repeat-safe (§4.3). A later call's
@@ -269,12 +305,14 @@ unknown steps as in step 3.
 ## 8. Lifecycle
 
 - **Creation [v0.1]:** a Tool's timed settings are fixed when it is made (README §8b).
-- **Ending words (README §6):** this contract adds none. A Tool is ended by its creator's lifecycle; each executor's
-  specification says which of `stop`, `Stop`, `close`, `dispose` it accepts. A notice a Tool does not accept is read
-  and has no effect; it never blocks its channel.
-- **[v0.1] The `Stop` notice**, where accepted, is `{"p": "stop"}` on the end the executor's specification names (its
-  creator's). From it, a new call is `refused(ending)`; calls already read are answered; settlement operations stay
-  served while any call is unsettled (an unsettled call keeps the Tool); then the Tool gives every end back and ends.
+- **Ending words (README §6):** this contract adds none, and **[v0.1] (C6)** it gives no generic management end and no
+  generic right to end or stop a Tool. Each executor's own specification states who may stop it (which end, if any),
+  what a plain duplicate of a calling end carries, and which of `stop`, `Stop`, `close`, `dispose` it accepts. A notice
+  a Tool does not accept is read and has no effect; it never blocks its channel.
+- **[v0.1] The `Stop` notice**, where accepted, is `{"p": "stop"}` on the end the executor's specification names. From
+  it, a new call is `refused(ending)`; calls already read are answered; settlement operations stay served while any
+  call is unsettled; then the Tool gives every end back and ends, under §6's "Where unsettled calls are kept" (kept
+  by the Tool itself: not before every call is settled; in the shared ledger: they stay there).
 - **An unsettled call is never forgotten.** Releasing its key does not drop it; the caller giving its end back does
   not drop it. It ends only by a resolution: through the calling end, a resolver, `reconcile`, or the operator.
 - **Lifetime and clean-up.** A recorded answer leaves when its key is released or its calling end is given back. A
@@ -286,10 +324,15 @@ unknown steps as in step 3.
 
 - **64 unsettled calls per calling end.** At the bound, every new call through that end that may have an effect is
   `refused(unresolved_effects)`. Settlement operations and `unsettled` are still served. Other ends are not affected.
-  The bound counts for every class but `read`.
+  The bound counts for every class but `read`, and **[v0.1] (C2)** only calls that may have an effect: an unsettled
+  effect-free call does not count.
+- **[v0.1] A record total.** Everything the Tool keeps of its calls together (recorded answers, text keys' included,
+  and unsettled calls of every kind) is bounded by a total the Tool states (its largest state, README §7). At it, a new
+  call waits unread until there is room, or is `refused(no_room)` (§5), as the Tool states; nothing kept is dropped to
+  make room.
 - **256 live resolvers per Tool.**
 - **Sizes:** a `Resolution` at most 16 KiB; `evidence` and `note` at most 1024 characters; a kept `result` cut to
-  8 KiB; `unsettled` at most 64 per answer.
+  8 KiB; `unsettled` at most 64 per answer; a request and a result as `describe.sizes` says (§4.3).
 - **A Tool that cannot record safely does not answer.** If its record of outside calls is unusable, calls wait unread
   or unanswered; they are not refused or guessed. Operations that only read may still be served.
 - **Trust boundary.** The record, the bound and the fences are kept by the Tool's own Worker code. A `deadline` fence
@@ -424,7 +467,7 @@ purpose, what it is about), never against what the executor holds now (README §
 | `ToolService.ledger_call(s, k)`, `reserve(s, call)` | the `Call` of a record; the reservation, with `ledger_seq` and `ledger_id` | the ledger | [now] |
 | `ToolService.invoke_once(ctx, k)` | a `nonrepeatable` invocation: reserve, `activation_live`, run once; `NotSent` → `refused(unavailable)`, `Rejected` → `refused(kind)`, anything else → `uncertain` | the backend, the ledger | [now] |
 | `ToolService.invoke_again(ctx, k)` | a repeatable class: reserve (not for `read` or `READS`), run, up to `runtime.FAILURES` tries in this activation; `NotSent` → `Transient` | the backend, the ledger | [now] |
-| `effects.serve(tool, s, job)` | `check_effect`, `record_resolution`, `reconcile`, `unsettled` against the ledger, with the `reconcile` and `gone` hooks; any ledger write comes before the calling state's commit | the ledger; the `reconcile` hook | [now] |
+| `effects.serve(tool, s, job)` | `check_effect`, `record_resolution`, `reconcile`, `unsettled` against the ledger, with the `gone` hook, and the `reconcile` hook for `reconcile` only; any ledger write comes before the calling state's commit | the ledger; the `reconcile` hook | [now]; `check_effect` asks no hook but `gone`/`outdated` [change 9] |
 | `ToolService.act_local(ctx, job)` | a local operation: `describe`, the settlement operations (`effects.serve`, `make_resolver`, `list_unsettled`), else the executor's `local` | the ledger for settlement | [now] |
 | `ToolService.adopt(s, call_id, resolution)`, `resolved(k, resolution)` | a ledger resolution taken into state: the record `DONE` with its resolved answer, the `call_id` out of every resolver | — | [now] |
 | `ToolService.orphans(ctx)` | `UNCERTAIN` records whose calling end and every resolver of them are gone | pure | [now] |
@@ -439,7 +482,7 @@ purpose, what it is about), never against what the executor holds now (README §
 | `ToolService.beyond(r, req)` | why a resolver's holder may not ask this: an operation outside its `rights` (`not_permitted`), a call it does not name (`unknown_call`) | [now]; over every call [change 6] |
 | `ToolService.make_resolver(ctx, job)` | checks `calls` and `rights` (within the asker's; `already_given`; 256 live), duplicates the asking end, records `Resolver {of, by, calls, rights}`; its `ok {ep}` goes in the calling state's commit | [now]; [change 6] |
 | `ToolService.end_resolvers(ctx)` | gives back a resolver whose calls are all settled, over itself (upkeep job 3) | [now]; [change 6] |
-| `ToolService.affects(s, job)`, `over_bound(s, job)`, `tool.unresolved(s, via)` | whether a call may have an effect; whether its end is at 64 unsettled calls | [now] |
+| `ToolService.affects(s, job)`, `over_bound(s, job)`, `tool.unresolved(s, via, counts)` | whether a call may have an effect; whether its end is at 64 unsettled calls that may have an effect | [now]; an unsettled effect-free call not counted [change 8] |
 | `Service.there(ctx, e)` | whether an end is still in the view | [now] |
 
 ### II.2.5 Result forms
@@ -448,14 +491,15 @@ purpose, what it is about), never against what the executor holds now (README §
 |---|---|---|
 | `protocol.ok`, `refused`, `uncertain`, `uncertain_call`, `outcome`, `is_answer`, `ok_end` | the three answers and their reading | [now] |
 | `bounds.fit(out, limit, ran)`, `Service.bounded`, `effects.bounded` | an answer cut to its room: `refused(result_too_large)` when nothing ran, `ok {truncated, bytes}` when it ran | [now] |
-| `ToolService.described(s)`, `revision(s, op)`, `fences(s)` | `describe.effects`, `ops[op].revision`, the fences it can establish (§4.3) | [now]; `timed.adopt_ms` [change 3] |
+| `ToolService.described(s)`, `revision(s, op)`, `fences(s)` | `describe.effects`, `ops[op].revision`, the fences it can establish (§4.3) | [now]; `timed.adopt_ms` [change 3]; `sizes` [change 10] |
+| `ToolService.sizes()` | `describe.sizes` (§4.3): `request_bytes = min(message, LIMIT·2/3) − max over OPS of room`, so no request up to it is `too_large` (H3); `result_bytes = max over OPS of answer_room` | [change 10] |
 | `ToolService.list_unsettled(s, of, r, req)`, `tool.is_page(req)` | an `unsettled` page (§5), oldest first, with `next`; a well-formed page request | [now]; [change 6] |
 
 ### II.2.6 Pure checks (§5, §6; `effects.py`, `tool.py`)
 
 | Function | What it decides | Mark |
 |---|---|---|
-| `effects.check(tool, s, row, disposition, evidence, by)` | `check_effect`: allowed with which `basis`, or `why` not | [now] |
+| `effects.check(tool, s, row, disposition, evidence, by)` | `check_effect`: allowed with which `basis`, or `why` not, from what the ledger and the state keep; it calls no `reconcile` hook (§5); `result` only from a kept body that is not itself `uncertain`, else `kept: false` | [now]; [change 9] |
 | `effects.fence(tool, s, row)`, `passed_deadline`, `workers_done` | which permanent fence holds | [now] |
 | `effects.superseding(tool, s, row, by)` | every condition of "Closings" (§6) | [now] |
 | `effects.checkable(req)`, `is_resolution`, `uncertain(row)`, `repeatable(row, now)` | the form of settlement requests; whether a row is unsettled; whether a `deduplicated` call may still be made again | [now] |
@@ -674,7 +718,10 @@ of the library. These checks apply to it from outside:
   `may_still_complete`; each condition of `superseded` broken alone gives `not_superseding` (or `may_still_complete`);
 - resolvers: no widening, `already_given`, `too_many_resolvers`, return after the last settlement, a duplicated
   resolver where the first decision wins, a duplicate of the calling end that gets `unknown_call`;
-- release and closing never drop an unsettled call; a notice the Tool does not accept never blocks giving its end back.
+- release and closing never drop an unsettled call; a notice the Tool does not accept never blocks giving its end back;
+- **[v0.1]** an effect-free call left `uncertain` closes `not_happened` by `no_effect` and does not count toward the
+  64; `check_effect(happened)` of a call with no kept result says `kept: false`; `describe.sizes` is there, and a
+  request within `request_bytes` is never `too_large`.
 
 The same suite passes against `Tool`, against each resource executor of SEL, and against an independently written
 Tool (no `entelia_std.tool`), with `examples/compositions/word_count.py` unchanged; no Registry, Provider or Agent is
@@ -742,6 +789,18 @@ needed; a Tool restart is seen only through the three answers.
    `tests/test_effect_tools.py::test_a_recovered_row_of_an_open_intent_is_the_call_its_call_id_names` (Workspace,
    Auth, MCP, Model), `tests/test_sandbox_calls.py::test_a_recovered_row_of_an_open_run_is_the_call_its_call_id_names`.
 
+8. **An effect-free call does not count toward the bound** (owner's decision C2, 28 December). `tool.unresolved`
+   takes the counting rule; `over_bound` counts only records whose call `affects`. Regression:
+   `tests/test_tool_reference.py::test_an_uncertain_effect_free_call_does_not_count_toward_the_bound`.
+9. **`check_effect` observes only** (C3, C4). `effects.check` no longer calls the `reconcile` hook (a Tool's backend
+   is asked only by `reconcile`); `result` goes with `happened`/`statement` only from a kept body that is not itself
+   `uncertain`, else `kept: false`. Auth no longer routes `check_effect` to `SETTLE` (`auth.md` §II.9). The tests that encoded the
+   old contract move to it: `test_tool_reference.py::test_check_effect_bases_and_fences`,
+   `test_effect_ledger.py` (the `reconcile` hook is not asked by `check`).
+10. **`describe.sizes`** (C8). `ToolService.sizes`, in `described`; Auth's and MCP's own `describe` add it. No state
+   changes, so no format bump. Regression: `tests/contract` (`test_describe_effects_and_revisions` and the Model and
+   Workspace `describe` tests check `sizes`).
+
 **Gaps found in the code** (beyond the changes): none open in the shared code. Every earlier gap of this file (the
 deferred notices, `record_resolution` without a check, the fences allowing `not_happened`, the unchecked
 `disposition`, the bound for `nonrepeatable` only, `program_error` after a possible effect, the lost `call_id`, no
@@ -753,6 +812,9 @@ deferred notices, `record_resolution` without a check, the fences allowing `not_
 
 Settled 26 to 28 December and written in above: A1 (three facts, `superseded`, fences; `inspected` only while fenced),
 A2 (one class; `repeat_safe` and `effect_free` per operation; `superseded` conditions), A3 (fences permanent), A4
-(`reconcile` records itself; `unsettled`), A7 (`disallowed`).
+(`reconcile` records itself; `unsettled`), A7 (`disallowed`). Owner's decisions of 28 December: where unsettled calls are kept
+(§6; the shared ledger optional), C2 (effect-free calls of a `nonrepeatable` Tool, §6, §9), C3 (`check_effect`
+observes only, §5), C4 (`result` only if kept, §5), C6 (no generic stop right, §8), C7 (keys, §4.1), C8
+(`describe.sizes`, `no_room`, §4.3, §5).
 
 For the owner: none open in this file.

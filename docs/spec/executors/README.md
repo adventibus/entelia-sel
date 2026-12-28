@@ -239,6 +239,16 @@ Option (b), an endpoint on `uncertain`, would change a protocol rule and is not 
    is decided [now]. An executor with unsettled entries it still owns may end only after transferring their resolvers to the
    one it answers or to its own creator; otherwise it does not terminate. The Tool's own record survives either way.
 
+**[v0.1] Where a Tool keeps its unsettled calls (owner's decision, 28 December).** SEL's shared effect ledger is optional.
+A compatible Tool (a Model included) may keep its unsettled calls in that ledger, in its own committed state, or in an
+outside store of its own. What is forbidden is ending with an unsettled effect dropped. Without the shared ledger, the Tool
+keeps each unsettled call in its state, keeps answering settlement (`check_effect`, `record_resolution`, `resolver`,
+`unsettled`, `reconcile` where offered), and does not end until every one is settled: it rests with no hint and holds no
+right while it waits. With the shared ledger, a Tool may end with calls unsettled there, for the operator. No Tool claims to
+recover an outside effect across an Engine restore that removed its record of the call: recovery after such a restore is the
+shared ledger's own ability (it is outside the Engine's store), distinct from the ordinary recovery after a lost Worker that
+every Tool has (`tool.md` §6, §8).
+
 All of this lives in each executor's state and in one optional helper in `entelia_std`; none of it is an SDK concept, and a
 request with no unknown effect carries nothing extra.
 

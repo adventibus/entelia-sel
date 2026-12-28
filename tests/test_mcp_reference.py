@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from entelia.testing.system import crash_everywhere
 from entelia_mcp import Bound, Limits, Mcp, McpState, client
-from entelia_std import credentials, effects, effects_admin, runtime
+from entelia_std import bounds, credentials, effects, effects_admin, runtime
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -370,7 +370,9 @@ def test_describe_says_what_a_client_needs(world):
                              "retain_results": True, "dedup_ttl_ms": 6000, "effect_deadline_ms": 5000},
                  "listing": {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
                              "expect_field": "expect", "answer": "content", "credential": {"resource": "mcp", "field": "cred"}},
-                 "timed": {"adopt_ms": 60_000}}                 # mcp.md §4.1: the shared adoption setting only
+                 "timed": {"adopt_ms": 60_000},                 # mcp.md §4.1: the shared adoption setting only
+                 "sizes": {"request_bytes": min(bounds.message(), bounds.state() * 2 // 3) - bounds.SMALL - bounds.result(),
+                           "result_bytes": bounds.result()}}  # tool.md §4.3 (C8): no request within it is too_large
     plain = one(bench(), "a", 1, {"op": "describe"})["ok"]["effects"]
     assert plain["repeat_safe"] == ["list"] and plain["fences"] == ["process_gone"] and "effect_deadline_ms" not in plain
 

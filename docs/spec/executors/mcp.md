@@ -118,7 +118,8 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
 
 - **Request:** `{op: "describe"}`.
 - **Result:** `ok {server: str, resource: str, list_needs_cred: bool, ends: "open" | "bound", tools_fixed: bool,
-  effects: Effects, listing: ListingRule, narrowed?: [str], timed: …}`.
+  effects: Effects, listing: ListingRule, narrowed?: [str], timed: …, sizes: {request_bytes: int, result_bytes: int}}`
+  (`sizes`: [`tool.md`](tool.md) §4.3).
   - `tools_fixed`: as fixed at creation (§5, `expect`). `resource`: what Auth must grant for `cred`.
   - `list_needs_cred`: whether the connection has no credential of its own, so `list` without `cred` shows nothing.
   - `effects`: as [`tool.md`](tool.md) §4.3; `effect_free: ["list"]`; `repeat_safe` is `["list"]`, plus `invoke` only
@@ -537,6 +538,8 @@ alone:
    them where the library does (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
    names. Format 7 → 8 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
    conformance layout). Tests: tool.md change 7's.
+6. **`describe.sizes` [v0.1]** ([`tool.md`](tool.md) §II.12 change 10; owner's decision C8). `Mcp.describe` adds
+   `sizes` (`ToolService.sizes`). No state changes, so no format bump. Tests: tool.md change 10's.
 
 **Gaps found in the code:** none open beyond these. Every gap of the earlier version of this file (notices never read,
 pagination ignored, non-text parts, `isError` refused, connect errors named `tool_error`, `input` unchecked, another

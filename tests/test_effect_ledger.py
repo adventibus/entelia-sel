@@ -368,7 +368,7 @@ def test_an_effect_already_told_uncertain_can_still_be_settled_after_its_row_was
     now = held(effect_ledger)
     effects_admin.unfence(now, "op")
     row = now.row(c.call_id)
-    assert effects.check(None, None, row, "happened", None) == {"allowed": True, "basis": "statement", "fenced": None}
+    assert effects.check(None, None, row, "happened", None) == {"allowed": True, "basis": "statement", "fenced": None, "kept": False}
     assert effects.check(None, None, row, "not_happened", "seen")["why"] == "may_still_complete"
     with pytest.raises(NeverAgain):
         call(1, s=s).reserve()
@@ -487,10 +487,9 @@ def test_ca_not_happened_needs_evidence_of_the_backend(effect_ledger, tmp_path, 
     assert check(remote, failed.call_id, ev=None) == {"allowed": False, "why": "evidence_required", "fenced": "deadline"}
     assert check(remote, failed.call_id) == {"allowed": True, "basis": "inspected", "fenced": "deadline"}
     assert check(remote, c.call_id)["why"] == "may_still_complete"  # it declares none
-    for found, want in (("not_happened", {"allowed": True, "basis": "reconciled"}), ("unknown", None),
-                        ("happened", {"allowed": False, "why": "contradicted"})):
+    for found in ("not_happened", "unknown", "happened"):   # check_effect asks no ``reconcile`` hook (tool.md §5, C3)
         got = check(tool(reconcile=lambda s, cid, row, found=found: found), c.call_id)
-        assert got == {**(want or {"allowed": False, "why": "may_still_complete"}), "fenced": None}
+        assert got == {"allowed": False, "why": "may_still_complete", "fenced": None}
     # a local process tree proven gone, and the resource looked at
     local = tool(gone=lambda s, row: True)
     assert check(local, c.call_id, ev=None) == {"allowed": False, "why": "evidence_required", "fenced": "process_gone"}

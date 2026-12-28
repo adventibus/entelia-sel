@@ -14,7 +14,7 @@ from entelia.testing.system import crash_everywhere
 from entelia.wire import Comp, Endpoint, Init, Spawn, Xfer
 from entelia_model import Model, ModelState, Try, targets
 from entelia_model.protocol import result
-from entelia_std import effects, runtime, timing
+from entelia_std import bounds, effects, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.effects import Ledger
 from entelia_std.keyed import Job
@@ -166,7 +166,9 @@ def test_m3_describe_says_what_was_fixed_at_creation_the_same_on_every_worker():
         "model": "m", "context_tokens": 1000, "output_tokens": None, "input_parts": ["text"], "tools": False,
         "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "max_attempts": 16, "budget": None,
         "spent": {"tokens": 0, "priced": "0"}, "fallback": False,
-        "timed": {"retry_s": 90, "adopt_ms": 60_000}}      # change 2 and tool.md change 3: the retry bound and adoption
+        "timed": {"retry_s": 90, "adopt_ms": 60_000},      # change 2 and tool.md change 3: the retry bound and adoption
+        "sizes": {"request_bytes": min(bounds.message(), bounds.state() * 2 // 3) - bounds.SMALL - bounds.result(),
+                  "result_bytes": bounds.result()}}  # tool.md change 10
     assert out["effects"]["class"] == "read" and out["effects"]["repeat_safe"] == ["infer"] and out["effects"]["reconcile"] is False
     assert out["effects"]["supersedable"] == [] and list(out["ops"]) == ["infer"]
     runtime.configure({**runtime.config(), "model_timeout_s": 1, "claude_effort": "high"})      # another Worker

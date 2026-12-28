@@ -14,7 +14,7 @@ import time
 import pytest
 
 import contract_impls
-from contract_forms import call_id, kind, ok, reason, refused
+from contract_forms import call_id, kind, ok, reason, refused, sizes
 from contract_harness import until
 
 IMPLS = contract_impls.of("auth")
@@ -53,6 +53,7 @@ def test_describe_by_end(auth):
     assert e["class"] == "nonrepeatable" and e["reconcile"] is True and e["fences"] == [] and e["supersedable"] == []
     assert {"session", "derive", "grantAdmin", "resolve"} <= set(e["effect_free"])
     assert {"end_retry_ms", "operator_recheck_ms"} <= set(d["timed"])
+    sizes(d)                                                               # tool.md §4.3 (C8)
     a = ok(auth.ask(auth.end("admin"), {"op": "describe"}))
     assert a["admin"] is True and a["bound"] is False and a["scopes"] == []
     o = ok(auth.ask(auth.end("operator"), {"op": "describe"}))

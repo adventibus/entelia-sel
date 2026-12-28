@@ -167,7 +167,9 @@ def test_a_results_numbers_are_kept_as_they_came(tool, monkeypatch):
     done, unsure = sorted(ledger.rows(), key=lambda r: r["identity"]["key"])
     assert first[1] == json.loads(done["body"]) == P.ok(carried)
     assert done["result"]["digest"] == effects.sha256(P.ok(carried))
-    assert b.ask("0", (3, {"op": "check_effect", "call_id": unsure["call_id"], "disposition": "happened"}))[3]["ok"]["result"] == {"uncertain": carried}
+    assert json.loads(unsure["body"]) == {"uncertain": carried}
+    stated = b.ask("0", (3, {"op": "check_effect", "call_id": unsure["call_id"], "disposition": "happened"}))[3]["ok"]
+    assert "result" not in stated and stated["kept"] is False   # an ``uncertain`` answer is no result (tool.md §5, C4)
 
 
 def test_what_the_tool_says_survives_the_cut():
@@ -179,8 +181,9 @@ def test_what_the_tool_says_survives_the_cut():
 
 
 def test_what_is_asked_about_an_effect_fits_whatever_its_result_was(tool, monkeypatch):
-    """``check_effect`` for ``happened`` shows what the ledger kept, cut to what an answer can carry;
-    a resolution above its bound is refused before it is recorded."""
+    """``check_effect`` for ``happened`` shows what the ledger kept of a result the Tool received, cut to what an
+    answer can carry; an ``uncertain`` answer is no result (``kept: false``, tool.md §5, C4); a resolution above its
+    bound is refused before it is recorded."""
     bench, _, _, ledger = tool
     monkeypatch.setattr(Mcp, "invoke", lambda self, s, job: {"uncertain": {"half": 0.5, "text": "r" * (60 << 10)}})
     b = bench("nonrepeatable")
@@ -188,7 +191,9 @@ def test_what_is_asked_about_an_effect_fits_whatever_its_result_was(tool, monkey
     [row] = ledger.rows()
     assert out == P.uncertain(row["call_id"]) and len(row["body"]) > 60 << 10
     got = b.ask("0", (2, {"op": "check_effect", "call_id": row["call_id"], "disposition": "happened"}))[2]["ok"]
-    assert got["allowed"] and "rrr" in got["result"]["truncated"] and bounds.size(got) < bounds.RESOLUTION
+    assert got["allowed"] and got["kept"] is False and "result" not in got and bounds.size(got) < bounds.RESOLUTION
+    received = effects.kept_result({"body": effects.jcs(P.ok({"half": "0.5", "text": "r" * (60 << 10)}))})
+    assert "rrr" in received["truncated"] and bounds.size(received) < bounds.RESOLUTION // 2 + bounds.SMALL
     long = {"resolution_id": "r", "disposition": "happened", "note": "n" * bounds.RESOLUTION}
     out = b.ask("0", (3, {"op": "record_resolution", "call_id": row["call_id"], "resolution": long}))
     assert out == {3: P.refused("bad_request")} and ledger.row(row["call_id"])["resolution"] is None

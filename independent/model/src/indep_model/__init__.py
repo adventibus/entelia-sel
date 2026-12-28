@@ -29,6 +29,7 @@ from entelia.wire import Endpoint
 from . import chat, forms
 
 RESULT_LIMIT = 255 * 1024     # the largest answer kept (model.md §9)
+REQUEST_LIMIT = 1024 * 1024   # the largest request taken, as encoded; one larger is ``too_large`` (describe.sizes)
 UNSETTLED_LIMIT = 64          # per calling end (tool.md §9)
 RESOLVER_LIMIT = 256
 MAX_WAITS = 2
@@ -163,6 +164,7 @@ class Model(StandardExecutor[ModelState]):
                         "retain_results": True},
             "ops": {"infer": {"revision": revision}},
             "timed": {"retry_s": s.retry_s, "adopt_ms": None},
+            "sizes": {"request_bytes": REQUEST_LIMIT, "result_bytes": RESULT_LIMIT},   # tool.md §4.3
         }
 
     # ---- handlers: what each message means --------------------------------------------------------------------
@@ -229,6 +231,8 @@ class Model(StandardExecutor[ModelState]):
         op = req.get("op") if isinstance(req, dict) else None
         if not isinstance(op, str):
             return self.recorded(rec, {"refused": "bad_request"})
+        if len(codec.encode(req)) > REQUEST_LIMIT:              # a fixed limit of one message (tool.md §5)
+            return self.recorded(rec, {"refused": "too_large"})
         if s.manage is not None and via == s.manage:
             return self.recorded(rec, {"ok": self.described(s)} if op == "describe" else {"refused": "not_permitted"})
         resolver = next((r for r in s.resolvers if r["mine"] == end), None)
@@ -341,8 +345,8 @@ class Model(StandardExecutor[ModelState]):
             return {"allowed": False, "why": "already_resolved", "fenced": None, "at": at, "resolution": c["resolution"]}
         if not c.get("unsettled"):
             return {"allowed": False, "why": "not_uncertain", "fenced": None, "at": at}
-        if d == "happened":
-            return {"allowed": True, "basis": "statement", "fenced": None, "at": at}
+        if d == "happened":       # an unsettled inference gave no answer: no result was received or kept (C4)
+            return {"allowed": True, "basis": "statement", "fenced": None, "at": at, "kept": False}
         if d == "not_happened":   # no fence: nothing proves it can no longer land
             return {"allowed": False, "why": "may_still_complete", "fenced": None, "at": at}
         return {"allowed": False, "why": "not_superseding", "fenced": None, "at": at}
