@@ -105,7 +105,7 @@ tokens revoked at the authorization server (`0` unless `outside: true`).
 
 **`describe`** → `ok {bound: bool, principal: str | null, grants: [Grant] | null, admin: bool, operator: bool, credential_ttl_s: int,
 scopes: [{resource: str, scopes: [str], default: str}], revokes_outside: bool, effects: Effects, timed: {end_retry_ms:
-int | null, operator_recheck_ms: int | null}, ops: {<op>: {revision: str}}}`.
+int | null, operator_recheck_ms: int | null, adopt_ms: int | null}, ops: {<op>: {revision: str}}}`.
 - `scopes`: **scope discovery, within the end's authority.** For a bound end, the resources its grants cover and, for
   each, the scopes the store can enforce (§6) within those grants, and the default scope. An admin or plain end gets
   `[]`. It is what the store is configured with, not a promise: `acquireCredential` decides.
@@ -113,7 +113,8 @@ int | null, operator_recheck_ms: int | null}, ops: {<op>: {revision: str}}}`.
 - `effects` as [`tool.md`](tool.md) §4.3: `class` (§6); `repeat_safe` as §4.1; [v0.1] `effect_free`: `session`,
   `derive`, `grantAdmin`, `resolve` (the operations that are never `uncertain`, besides `describe` and the settlement
   operations); `supersedable: []`; `reconcile: true`; `fences: []`.
-- `timed` [v0.1]: each timed setting as fixed at creation (§8), in milliseconds or `null` (off) (README §8b).
+- `timed` [v0.1]: each timed setting it commits, as fixed at creation, in milliseconds or `null` (off) (README §8b):
+  the two of §8 and the shared adoption setting `adopt_ms` ([`tool.md`](tool.md) §4.3), exactly these three.
 - `ops` names what this end may call. It reveals only what the end itself carries.
 
 **Settlement operations.** Auth answers `check_effect`, `record_resolution`, `resolver`, `reconcile` and `unsettled` for
@@ -248,7 +249,7 @@ most once, and an unknown one is settled by `reconcile` or by `happened`.
   | `operator_recheck_ms` | `60000` | while calls wait for the operator at the end, when the ledger is read again with no message: doubling, at most 1 h | the ledger is read only when Auth runs for a message |
 
   A due is never acted on before its time; no latency is promised (`timing.md` Part I). `describe.timed` repeats the
-  settings.
+  settings, with the shared `adopt_ms` (§4).
 - **Hand-over.** When the party that manages Auth is replaced, the old admin asks `grantAdmin`, passes the new end to
   its successor, then gives its own end back; it stops being an admin end when its channel closes. Bound ends and
   pending authorizations are unaffected. A holder never gives back the last admin end before handing over: an Auth with

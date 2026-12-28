@@ -265,7 +265,7 @@ def test_gpt_oss_quirks_seen_on_the_reference_deployment_are_read_and_nothing_el
 def test_a_backends_failures_say_whether_anything_was_sent_and_whether_it_did_anything():
     """model.md §II.6: ``NotSent`` when no connection was made; ``Rejected(kind)`` for a status the service answers
     without acting (429 ``rate_limited``, 401/403 ``unauthorized``, 404 ``unknown_model``, a context too long, any other
-    4xx ``rejected: <status>``); ``Lost`` when it was sent and no answer came (a timeout, 5xx, 529). The Claude SDK's own
+    4xx ``rejected {status}``); ``Lost`` when it was sent and no answer came (a timeout, 5xx, 529). The Claude SDK's own
     exception types are told apart the same way. Which of them are retried, and how long, is the executor's."""
     import socket
     import threading
@@ -303,7 +303,7 @@ def test_a_backends_failures_say_whether_anything_was_sent_and_whether_it_did_an
                                   (status(401), targets.Rejected, "unauthorized"), (status(404), targets.Rejected, "unknown_model"),
                                   (status(400, b'{"error": {"message": "maximum context length is 8192 tokens"}}'),
                                    targets.Rejected, "too_long"),
-                                  (status(400), targets.Rejected, "rejected: 400"), (Silent, targets.Lost, None)):
+                                  (status(400), targets.Rejected, "rejected"), (Silent, targets.Lost, None)):
         srv = HTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
@@ -311,6 +311,7 @@ def test_a_backends_failures_say_whether_anything_was_sent_and_whether_it_did_an
             with pytest.raises(raised) as got:
                 backend.infer("m", req)
             assert kind is None or got.value.kind == kind
+            assert kind != "rejected" or got.value.detail == {"status": 400}
         finally:
             srv.shutdown()
 
@@ -335,8 +336,9 @@ def test_a_backends_failures_say_whether_anything_was_sent_and_whether_it_did_an
                          targets.Rejected)):
         with pytest.raises(raised):
             ClaudeBackend({}, {"secret": "x"}, client=Client(exc)).infer("m", req)
-    with pytest.raises(targets.Rejected, match="unsupported: temperature"):
+    with pytest.raises(targets.Rejected, match="unsupported") as got:
         ClaudeBackend({}, {"secret": "x"}, client=Client(None)).infer("m", {**req, "options": {"temperature": 1}})
+    assert got.value.detail == {"what": "temperature"}
 
 
 def test_a_chat_completions_answer_names_its_model_and_usage():
@@ -362,9 +364,10 @@ def test_a_chat_completions_answer_names_its_model_and_usage():
         out = ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1"}).infer(
             "m", {"messages": [{"role": "user", "parts": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]}],
                   "tools": [], "options": {}})
-        with pytest.raises(targets.Rejected, match="unsupported: image"):
+        with pytest.raises(targets.Rejected, match="unsupported") as got:
             ChatCompletions({}, {"endpoint": f"http://127.0.0.1:{server.server_port}/v1"}).infer(
                 "m", {"messages": [{"role": "user", "parts": [{"type": "image"}]}], "tools": [], "options": {}})
+        assert got.value.detail == {"what": "image"}
     finally:
         server.shutdown()
     assert out["model"] == "served-model" and out["usage"] == {"input_tokens": 5, "output_tokens": 2, "cache_read_tokens": 1}
@@ -439,8 +442,9 @@ def test_assistant_parts_reach_each_backend_in_order():
         plain = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}, {"type": "call", **c1},
                  {"type": "call", **c2}]
         chat.infer("m", asking({"role": "assistant", "parts": plain}))
-        with pytest.raises(targets.Rejected, match="unsupported: text after a call"):
+        with pytest.raises(targets.Rejected, match="unsupported") as got:
             chat.infer("m", asking(message))           # an order this protocol cannot say: refused, nothing sent
+        assert got.value.refusal == {"refused": {"why": "unsupported", "what": "text after a call"}}
     finally:
         server.shutdown()
     [body] = seen

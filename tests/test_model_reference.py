@@ -55,8 +55,8 @@ class Fake:
             raise ValueError("a driver's own mistake")
         if what == "badstop":
             return {"text": "x", "calls": [], "stop": "maybe"}
-        if what.startswith("rejected:") or what in ("too_long", "unauthorized", "unknown_model"):
-            raise targets.Rejected(what)
+        if what == "rejected" or what in ("too_long", "unauthorized", "unknown_model"):
+            raise targets.Rejected(what, **({"status": 422} if what == "rejected" else {}))
         usage = None if what == "nousage" else {"input_tokens": 3, "output_tokens": 2}
         return result(f"{model}: {text}", usage=usage, model="m-served")
 
@@ -145,10 +145,10 @@ def test_m2_a_request_out_of_form_is_refused_by_the_handler_with_nothing_sent_or
            3: (infer(wait_s=31), "bad_request"), 4: (infer(wait_s=True), "bad_request"),
            5: ({"op": "infer", "messages": [{"role": "robot"}]}, "bad_message"),
            6: ({"op": "infer", "messages": [{"role": "user", "text": "x", "parts": []}]}, "bad_message"),
-           7: ({"op": "infer", "messages": [{"role": "user", "parts": [{"type": "image", "data": "…"}]}]}, "unsupported: image"),
+           7: ({"op": "infer", "messages": [{"role": "user", "parts": [{"type": "image", "data": "…"}]}]}, P.why("unsupported", what="image")),
            8: ({"op": "infer", "messages": [{"role": "user", "parts": [{"type": "video"}]}]}, "bad_message"),
            9: ({**infer(), "tools": [{"description": "no name"}]}, "bad_tool"),
-           10: ({**infer(), "tools": [{"name": "t"}]}, "unsupported: tools"),
+           10: ({**infer(), "tools": [{"name": "t"}]}, P.why("unsupported", what="tools")),
            11: ({"op": "infer", "messages": [{"role": "tool", "id": "c", "content": 1, "error": "yes"}]}, "bad_message")}
     assert b.ask("a", *((k, r) for k, (r, _) in bad.items())) == {k: P.refused(why) for k, (_, why) in bad.items()}
     assert SENT == [] and b.state.record == [] and rows(fakes) == []
@@ -362,7 +362,7 @@ def test_the_class_grows_before_the_first_serving_and_the_ttl_comes_with_it(fake
     ("too_long", P.refused("too_long"), P.refused("too_long")),
     ("unauthorized", P.refused("unauthorized"), P.refused("unauthorized")),
     ("unknown_model", P.refused("unknown_model"), P.refused("unknown_model")),
-    ("rejected: 422", P.refused("rejected: 422"), P.refused("rejected: 422")),
+    ("rejected", P.refused("rejected", status=422), P.refused("rejected", status=422)),
     ("unreadable", P.refused("bad_response"), "uncertain"),
     ("boom", P.refused("bad_response"), "uncertain"),
     ("badstop", P.refused("bad_response"), "uncertain"),

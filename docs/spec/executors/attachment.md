@@ -155,7 +155,7 @@ The holder syncs at three points, each its own step with its own recovery ([`san
 | Situation | Storage | Holder's copy | Answer |
 |---|---|---|---|
 | `attach` refused | untouched | untouched | the command refused `attach_failed`; nothing ran |
-| attachment unusable (kind not asked, mode not the holder's, identity, size, confinement, storage away) | untouched | untouched | `refused(not_attachable {why})`, before the command runs |
+| attachment unusable (kind not asked, mode not the holder's, identity, size, confinement, storage away) | untouched | untouched | `refused(not_attachable {cause})`, before the command runs |
 | pull conflict | its version kept | the command's version kept | `ok`, the path in `changes.conflicts` |
 | write-back conflict | the other writer's version kept | the command's version kept | `ok`, the path in `changes.conflicts` |
 | conditional delete unsupported | the file stays | deleted | `ok`, the path in `changes.not_deleted` |
@@ -239,7 +239,7 @@ whenever it offers conditional changes; plain writes are last-writer-wins, state
 | outside any commit: its copy and manifest | §4.3 `copy` | in the runtime's home |
 
 - It checks each `ok` before use: the kind one it asked, the mode its own, the connection the one it asked; else
-  `not_attachable {why}` (`Sandbox.unusable`).
+  `not_attachable {cause}` (`Sandbox.unusable`).
 - It implements each kind it asks for from §4.3 alone, with its own storage modules (`sb/attachment.py`: `FsScope`,
   `S3Scope`, `scope`, `materialize`, `refresh`, `write_back`, `unwritten`).
 

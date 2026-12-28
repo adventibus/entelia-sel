@@ -1,14 +1,14 @@
 """Reading answers as README §1–§2 and tool.md §4.1 give them: ``out`` is exactly one of ``{"ok": result}``,
 ``{"refused": why}``, ``{"uncertain": null | {"call_id": str}}``.
 
-A refusal "is a reason name, then a typed detail" (workspace.md §5), written ``version_conflict {version}`` and
-``unsupported: <what>``. Part I gives no wire form for the detail (GAPS.md G1): ``reason`` reads the name from a text
-(``"name"`` or ``"name: detail"``) or from a map's ``why`` field, the one form the implementations under test use;
+A refusal (README §1) is the reason's name alone as a string when it has no detail, else ``{"why": name, ...detail}``
+(GAPS.md G1, resolved). ``reason`` reads the name and refuses any other form (free text after a name included);
 ``detail`` is the map without ``why``.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -27,7 +27,8 @@ def reason(out: dict) -> str:
     assert kind(out) == "refused", f"refused: {out!r}"
     why = out["refused"]
     if isinstance(why, str):
-        return why.split(":", 1)[0].strip()
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", why), f"a reason name alone, no text after it: {why!r}"
+        return why
     assert isinstance(why, dict) and isinstance(why.get("why"), str), f"a reason name: {why!r}"
     return why["why"]
 

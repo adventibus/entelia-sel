@@ -49,11 +49,13 @@ _adapters: dict[tuple, Any] = {}
 _proven: set[tuple] = set()
 
 MARKER = ".entelia-resource"
-HIDDEN = ("/" + MARKER, parts.STAGE)  # the deployment's own, never a user's path
+OWN = "/" + parts.STAGE.strip("/").split("/")[0]       # ``/.entelia``: the Workspace's own place (staged parts inside)
+HIDDEN = ("/" + MARKER, OWN)  # the deployment's own, never a user's path (workspace.md §9)
 
 
 def hidden(path: str) -> bool:
-    """The identity entry, what is being written in parts, or below them: never a user's path."""
+    """The identity entry, the Workspace's own place (what is being written in parts is inside it), or below them:
+    never a user's path, never listed."""
     return any(path == h or path.startswith(h + "/") for h in HIDDEN)
 
 

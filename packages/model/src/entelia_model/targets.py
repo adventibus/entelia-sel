@@ -30,7 +30,7 @@ An adapter is ``Class(cfg, connection)`` with ``connection = {"endpoint", "secre
 and ``infer(model, request) -> result``. **How it failed** it says by one of three (README §3; model.md §II.6), and
 the Model maps them, never guessing: ``NotSent`` (nothing reached the service: a refused connection, a name that
 does not resolve), ``Rejected(kind)`` (the service answered that it did nothing: ``too_long``, ``rate_limited``,
-``unauthorized``, ``unknown_model``, ``unsupported: <what>``, ``rejected: <status>``), or ``Unknown`` with its
+``unauthorized``, ``unknown_model``, ``unsupported {what}``, ``rejected {status}``), or ``Unknown`` with its
 reason: ``Lost`` (sent, then a timeout, a lost connection, 408 or 5xx) or ``Unreadable`` (status 200 with an answer
 that cannot be read). Any other exception after sending counts as ``Unreadable``. Which of these are retried, and
 for how long, is the executor's (its committed ``retry_s``), never the adapter's. A credential is used only as the
@@ -115,7 +115,7 @@ def rejected(status: int, said: str = "") -> Rejected:
         return Rejected("too_long")
     if status == 404:
         return Rejected("unknown_model")
-    return Rejected(f"rejected: {status}")
+    return Rejected("rejected", status=status)
 
 
 def allowed(url: str, prefixes: list[str]) -> bool:

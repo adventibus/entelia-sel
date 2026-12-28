@@ -32,13 +32,13 @@ def identity(req: dict) -> dict:
 # ---- infer ------------------------------------------------------------------------------------------------------
 
 
-def _part(p: Any, accepted: list[str]) -> str | None:
+def _part(p: Any, accepted: list[str]) -> str | dict | None:
     if not isinstance(p, dict) or not isinstance(p.get("type"), str):
         return "bad_message"
     if p["type"] == "text":
         return None if isinstance(p.get("text"), str) else "bad_message"
     if p["type"] in NAMED_PARTS:
-        return None if p["type"] in accepted else f"unsupported: {p['type']}"
+        return None if p["type"] in accepted else {"why": "unsupported", "what": p["type"]}
     return "bad_message"
 
 
@@ -60,7 +60,7 @@ def _out_part(p: Any) -> bool:
     return False
 
 
-def message_error(m: Any, accepted: list[str]) -> str | None:
+def message_error(m: Any, accepted: list[str]) -> str | dict | None:
     if not isinstance(m, dict):
         return "bad_message"
     role = m.get("role")
@@ -92,7 +92,7 @@ def message_error(m: Any, accepted: list[str]) -> str | None:
     return "bad_message"
 
 
-def infer_error(req: dict, retry_s: int | None, limits: dict) -> str | None:
+def infer_error(req: dict, retry_s: int | None, limits: dict) -> str | dict | None:
     """The refusal of a malformed ``infer``, or ``None``: in the order of model.md §5."""
     if not isinstance(req.get("system", ""), str):
         return "bad_request"
@@ -120,7 +120,7 @@ def infer_error(req: dict, retry_s: int | None, limits: dict) -> str | None:
         if "input_schema" in t and not isinstance(t["input_schema"], dict):
             return "bad_tool"
     if req.get("tools") and not limits.get("tools", True):
-        return "unsupported: tools"
+        return {"why": "unsupported", "what": "tools"}
     return None
 
 

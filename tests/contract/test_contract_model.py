@@ -19,17 +19,30 @@ IMPLS = contract_impls.of("model")
 MSG = [{"role": "user", "text": "hi"}]
 
 
-@pytest.fixture(params=IMPLS, ids=repr)
-def make(request, contract):
+def _maker(impl, start):
     fake = inference_fake.serve()
 
     def go(script=None, **env):
         if script is not None:
             fake.script = script
-        run = contract(request.param, model_url=fake.url, **env)
+        run = start(impl, model_url=fake.url, **env)
         run.fake = fake
         return run
 
+    return go, fake
+
+
+@pytest.fixture(params=IMPLS, ids=repr)
+def make(request, system):
+    go, fake = _maker(request.param, system)
+    yield go
+    fake.stop()
+
+
+@pytest.fixture(params=IMPLS, ids=repr)
+def make_composed(request, contract):
+    """On a real Engine: a call in flight on a Worker while the client goes on (one process cannot show it)."""
+    go, fake = _maker(request.param, contract)
     yield go
     fake.stop()
 
@@ -217,9 +230,9 @@ def test_stop_only_through_the_management_end(make):
     assert len(m.fake.requests) == 1
 
 
-def test_call_in_flight_is_answered_after_stop(make):
+def test_call_in_flight_is_answered_after_stop(make_composed):
     """§8: calls read before `Stop` are answered; a new one is `ending` (or returned once the Model ended)."""
-    m = make([{"hang": 2, "then": {"text": "late"}}])
+    m = make_composed([{"hang": 2, "then": {"text": "late"}}])
     use = m.end("use")
     k = m.call(use, infer())
     from contract_harness import until

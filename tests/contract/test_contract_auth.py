@@ -22,8 +22,8 @@ CRED = re.compile(r"^cred-[0-9a-f]{24}$")
 
 
 @pytest.fixture(params=IMPLS, ids=repr)
-def auth(request, contract):
-    return contract(request.param)
+def auth(request, system):
+    return system(request.param)
 
 
 def check_credential(c: dict, resource: str = "mcp") -> None:
@@ -35,11 +35,12 @@ def check_credential(c: dict, resource: str = "mcp") -> None:
 # ---- §4 ok shapes ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="GAPS.md G4: auth.md §4 lists timed as {end_retry_ms, operator_recheck_ms}; "
-                                      "SEL adds adopt_ms (as model.md and mcp.md do)")
-def test_describe_timed_is_the_two_settings(auth):
+def test_describe_timed_is_exactly_the_committed_settings(auth):
+    """§4: `timed` lists exactly the timed settings Auth commits: its two and the shared `adopt_ms` (GAPS.md G4)."""
     d = ok(auth.ask(auth.end("alice"), {"op": "describe"}))
-    assert d["timed"] == {"end_retry_ms": None, "operator_recheck_ms": None}
+    assert set(d["timed"]) == {"end_retry_ms", "operator_recheck_ms", "adopt_ms"}
+    assert d["timed"]["end_retry_ms"] is None and d["timed"]["operator_recheck_ms"] is None
+    assert d["timed"]["adopt_ms"] is None or isinstance(d["timed"]["adopt_ms"], int)
 
 
 def test_describe_by_end(auth):

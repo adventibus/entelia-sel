@@ -78,9 +78,9 @@ class ClaudeBackend:
 
     def infer(self, model: str, request: dict) -> dict:
         if "temperature" in (request.get("options") or {}):
-            raise Rejected("unsupported: temperature")  # adaptive thinking takes none: nothing sent
+            raise Rejected("unsupported", what="temperature")  # adaptive thinking takes none: nothing sent
         if (kind := other_part(request)) is not None:
-            raise Rejected(f"unsupported: {kind}")
+            raise Rejected("unsupported", what=kind)
         tools = [{"name": t["name"], "description": t.get("description", ""),
                   "input_schema": t.get("input_schema", {"type": "object"})} for t in request.get("tools", [])]
         client = self.client()

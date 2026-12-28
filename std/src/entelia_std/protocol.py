@@ -182,6 +182,13 @@ def names_channel(via: Endpoint, m: Any) -> bool:
     return m.iota == ref(via)["chan"]
 
 
+def names_end(via: Endpoint, m: Any) -> bool:
+    """The message names one end of ι by an endpoint reference ``{chan, sign}`` instead of ι's channel name, and came
+    on it (interaction.md §4.4: refused ``bad_request``, never counted as stray)."""
+    chan = ref(via)["chan"]
+    return m.iota in ({"chan": chan, "sign": "+"}, {"chan": chan, "sign": "-"})
+
+
 def is_users(x: Any) -> bool:
     """A restriction of a question: None (nobody is excluded) or a list of users."""
     return x is None or isinstance(x, list) and all(isinstance(u, str) for u in x)
@@ -222,8 +229,21 @@ def ok(result: Any = None) -> dict:
     return {"ok": {} if result is None else result}
 
 
-def refused(why: str) -> dict:
-    return {"refused": why}
+def why(name: str, /, **detail: Any) -> str | dict:
+    """A refusal's reason (README §1): the name alone when it has no detail, else ``{"why": name, ...detail}``."""
+    assert detail.keys().isdisjoint({"why"}), "a detail field is never named why"
+    return {"why": name, **detail} if detail else name
+
+
+def refused(reason: str | dict, /, **detail: Any) -> dict:
+    """``refused``: ``reason`` a name (with ``detail``), or a reason already made by ``why``."""
+    return {"refused": why(reason, **detail) if isinstance(reason, str) else reason}
+
+
+def reason(out: dict) -> str:
+    """The reason's name of a ``refused`` answer (README §1); ``""`` for anything else."""
+    r = out.get("refused") if isinstance(out, dict) else None
+    return r if isinstance(r, str) else r["why"] if isinstance(r, dict) and isinstance(r.get("why"), str) else ""
 
 
 UNCERTAIN = {"uncertain": None}

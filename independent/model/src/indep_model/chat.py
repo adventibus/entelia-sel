@@ -5,7 +5,7 @@
 
 - ``NotSent``: nothing reached the endpoint (no connection);
 - ``Rejected(kind)``: the endpoint answered that it did nothing (``too_long``, ``unauthorized``, ``unknown_model``,
-  ``rejected: <status>``) or ``Passing("rate_limited")`` (a 429, retried by the executor);
+  ``rejected {status}``) or ``Passing("rate_limited")`` (a 429, retried by the executor);
 - ``Lost``: sent, then a timeout, a lost connection, 408 or 5xx;
 - ``Unreadable``: status 200 with an answer that cannot be read.
 
@@ -29,9 +29,9 @@ class NotSent(Exception):
 
 
 class Rejected(Exception):
-    def __init__(self, kind: str) -> None:
-        super().__init__(kind)
-        self.kind = kind
+    def __init__(self, kind: str | dict) -> None:
+        super().__init__(str(kind))
+        self.kind = kind            # README §1: the name, or {"why": name, ...detail}
 
 
 class RateLimited(Exception):
@@ -199,7 +199,7 @@ def _rejected(status: int, raw: bytes) -> Exception:
         return Rejected("unauthorized")
     if status == 404:
         return Rejected("unknown_model")
-    return Rejected(f"rejected: {status}")
+    return Rejected({"why": "rejected", "status": status})
 
 
 # ---- one exchange -----------------------------------------------------------------------------------------------

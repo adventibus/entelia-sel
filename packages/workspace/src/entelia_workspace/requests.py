@@ -7,6 +7,7 @@ import base64
 import re
 from typing import Any
 
+from entelia_std import protocol as P
 from entelia_std import scope as S
 
 from . import parts
@@ -25,9 +26,8 @@ refuse = parts.refuse     # a refusal: the reason's name, and a typed detail whe
 
 
 def why(out: dict) -> str | None:
-    """The reason's name of a refusal, in either form."""
-    r = out.get("refused") if isinstance(out, dict) else None
-    return r.get("why") if isinstance(r, dict) else r.split(":")[0] if isinstance(r, str) else None
+    """The reason's name of a refusal (README §1), else None."""
+    return P.reason(out) or None
 
 
 def natural(v: Any, least: int = 0) -> bool:

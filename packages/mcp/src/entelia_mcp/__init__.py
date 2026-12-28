@@ -183,7 +183,7 @@ def rpc_error(r: dict) -> dict | None:
     if code == -32601:
         return P.refused("unsupported")
     if code == -32602:
-        return P.refused(f"invalid_params: {message[:200]}")
+        return P.refused("invalid_params", message=message[:200])
     return P.ok({"content": [{"type": "text", "text": message}], "error": True, "rpc_error": {"code": code, "message": message}})
 
 
@@ -194,7 +194,7 @@ def listed_error(r: dict) -> dict | None:
     e = r["error"] if isinstance(r["error"], dict) else {}
     if e.get("message") == "unauthorized" or e.get("status") in (401, 403):
         return P.refused("unauthorized")
-    return P.refused(f"rejected: {e['code']}") if type(e.get("code")) is int else P.refused("unavailable")
+    return P.refused("rejected", code=e["code"]) if type(e.get("code")) is int else P.refused("unavailable")
 
 
 def page(r: dict) -> tuple[list, Any] | None:
@@ -568,6 +568,7 @@ class Mcp(ToolService[McpState]):
                 "ends": s.ends, "tools_fixed": s.fixed_tools is not None, "effects": effects_,
                 "listing": {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
                             "expect_field": "expect", "answer": "content", "credential": {"resource": s.resource, "field": "cred"}},
+                "timed": {"adopt_ms": s.adopt_ms},                 # mcp.md §4.1: the shared adoption setting, none of its own
                 **({"narrowed": list(tools)} if found and tools is not None and via != s.manage else {})}
 
     # ---- the outside call --------------------------------------------------------------------------------------
@@ -682,11 +683,11 @@ class Mcp(ToolService[McpState]):
         name, expect = req["operation"], req.get("expect")
         call = {"method": "tools/call", "params": {"name": name, "arguments": req.get("input", {}),
                 **({"_meta": {"idempotencyKey": call_id}} if (call_id := effects.current_call_id()) else {})}}
-        changed: list[str] = []             # the digest the listing showed, if not the one expected
+        changed: list[str | None] = []             # the digest the listing showed, if not the one expected
         sending: list[bool] = []            # the call was let go
         if expect is not None and s.fixed_tools is not None:
             if s.fixed_tools.get(name) != expect:
-                return P.refused(f"tool_changed: {s.fixed_tools.get(name) or 'none'}")
+                return P.refused("tool_changed", digest=s.fixed_tools.get(name))
             requests: list = [call]
         elif expect is not None:
             def checked(got: list) -> dict | None:
@@ -706,7 +707,7 @@ class Mcp(ToolService[McpState]):
                         changed.append(digest(e))
                         return None
                 if found[1] is None or len(got) >= PAGES:
-                    changed.append("none")
+                    changed.append(None)
                     return None
                 return {"method": "tools/list", "params": {"cursor": found[1]}}
             requests = [checked] * (PAGES + 1)
@@ -720,7 +721,7 @@ class Mcp(ToolService[McpState]):
             raise
         if expect is not None and s.fixed_tools is None and not sending:     # nothing but the listing was sent
             if changed:
-                return P.refused(f"tool_changed: {changed[0]}")
+                return P.refused("tool_changed", digest=changed[0])
             return P.refused("unauthorized") if got and listed_error(got[-1]) == P.refused("unauthorized") else P.refused("unavailable")
         if not got:
             raise Unknown("no response")

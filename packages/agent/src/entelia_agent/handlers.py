@@ -1030,7 +1030,7 @@ class Handlers(Service[AgentState]):
                 for n, k in s.skill_index.items():
                     if k.state == "LOADED":
                         k.state = "STALE"
-        if isinstance(out.get("refused"), str) and out["refused"].startswith(("tool_changed", "unknown_tool")) and b is not None \
+        if P.reason(out) in ("tool_changed", "unknown_tool") and b is not None \
                 and b.role.startswith("listing:"):
             F.invalidate(s, f"list:{p.binding}", p.binding)
         error = isinstance(said, dict) and said.get("error") is True and entry.get("answer") == "content"

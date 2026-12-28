@@ -19,7 +19,13 @@ COUNT = ["sh", "-c", "echo . >> count; wc -l < count"]
 
 
 @pytest.fixture(params=IMPLS, ids=repr)
-def box(request, contract):
+def box(request, system):
+    return system(request.param)
+
+
+@pytest.fixture(params=IMPLS, ids=repr)
+def box_composed(request, contract):
+    """On a real Engine and Workers: a Worker lost, a command in flight while the client goes on."""
     return contract(request.param)
 
 
@@ -132,7 +138,8 @@ def test_repeat_runs_nothing_again(box):
 # ---- uncertain (§5, §6) --------------------------------------------------------------------------------------------
 
 
-def test_uncertain_when_the_worker_is_lost_during_a_command(box):
+def test_uncertain_when_the_worker_is_lost_during_a_command(box_composed):
+    box = box_composed
     x = exec_end(box)
     ok(box.ask(x, {"op": "run", "argv": ["true"]}))                              # the runtime exists
     k = box.call(x, {"op": "run", "argv": ["sh", "-c", "sleep 4; echo . >> lost"]})
@@ -174,8 +181,9 @@ def test_dispose_before_any_runtime(box):
     assert d["disposed"] is False and d["processes"] is None and d["home"] is None
 
 
-def test_run_in_flight_is_answered_before_the_release(box):
+def test_run_in_flight_is_answered_before_the_release(box_composed):
     """§7: a release starts only when no command is in flight; the command read first is answered."""
+    box = box_composed
     m, x = box.end("manage"), exec_end(box)
     k = box.call(x, {"op": "run", "argv": ["sh", "-c", "sleep 2; echo done"]})
     time.sleep(0.5)
@@ -185,10 +193,9 @@ def test_run_in_flight_is_answered_before_the_release(box):
     assert kind(box.answer(m, d, timeout=60)) in ("ok", "uncertain")
 
 
-@pytest.mark.xfail(strict=True, reason="GAPS.md G7: sandbox.md §2-§3 the management end polls every command and §9 "
-                                      "keeps the last 256 ended; SEL answers unknown_run once the run's end is returned")
 def test_background_run_of_a_returned_end_is_cancelled(box):
-    """§2: background runs started through a returned execution end are cancelled."""
+    """§2: background runs started through a returned execution end are cancelled; the management end polls such a
+    run until it is settled (GAPS.md G7)."""
     m, x = box.end("manage"), exec_end(box)
     run = ok(box.ask(x, {"op": "start", "argv": ["sleep", "30"]}))["run"]
     box.give_back(x)

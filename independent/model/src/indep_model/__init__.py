@@ -309,7 +309,7 @@ class Model(StandardExecutor[ModelState]):
                 return {"refused": "already_resolved"}
             judged = self.judged(c, r["disposition"])
             if not judged["allowed"]:
-                return {"refused": f"disallowed: {judged['why']}"}
+                return {"refused": {"why": "disallowed", "cause": judged["why"]}}
             c["resolution"], c["unsettled"] = r, False
             c["out"] = {"ok": {"resolved": "happened"}}   # the call asked again is answered so (tool.md §5)
             return {"ok": {"recorded": r["resolution_id"]}}

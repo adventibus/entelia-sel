@@ -84,9 +84,11 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
     so it is stable only as long as the server keeps it.
 - **Result:** `ok {tools: [ToolEntry], left_out?: {name: why}, fingerprint: str, next?: str}`.
   - `ToolEntry` is `{name: str, description: str, input_schema: object, output_schema?: object, digest: str}`.
-  - `digest`: `sha256` of the canonical JSON of the entry without `digest`. It is the tool's **revision** (README §6:
+  - `digest`: `"sha256:"` + the hex SHA-256 of the canonical JSON (JCS, RFC 8785, as `programs.md` uses it) of the
+    entry without `digest`. It is the tool's **revision** (README §6:
     for MCP the revision is per tool and comes with the listing, not from `describe.ops`).
-  - `fingerprint`: `sha256` of the sorted `[name, digest]` pairs of this answer, with `cursor`. MCP servers give no
+  - `fingerprint`: `"sha256:"` + the hex SHA-256 of the JCS form of the sorted `[name, digest]` pairs of this answer,
+    with `cursor`. MCP servers give no
     revision, so this names what was seen.
   - `left_out`: a tool no state can hold (nested deeper than 64 levels, or not representable), named with why. The
     server's other tools stay usable.
@@ -163,7 +165,7 @@ executor check the digest at the call, send it as `expect` (§5: sent by default
 | `bad_credential` | `cred` does not resolve for this resource |
 | `unauthorized` | the server refused the credential |
 | `unavailable` | the server could not be started or reached, `initialize` failed, or no usable answer came; it changes nothing outside (README §2 rule 4) |
-| `rejected: <code>` | the server answered `tools/list` with a JSON-RPC error |
+| `rejected {code}` | the server answered `tools/list` with a JSON-RPC error |
 | `unbound`, `bad_request` | `ends: bound` and the end carries nothing; `limit` or `cursor` malformed |
 
 `list` is `uncertain` only where the class is `nonrepeatable` or `deduplicated` and the Worker was lost during the
@@ -178,9 +180,9 @@ call (one class per executor, decision A2).
 | `bad_credential` | no `cred`, or it does not resolve (wrong resource, other trust domain, expired) |
 | `unauthorized` | the server refused the credential (HTTP 401/403, or an `unauthorized` error) |
 | `unavailable` | the server could not be started or reached, or `initialize` failed; nothing sent |
-| `invalid_params: <message>` | JSON-RPC error -32602 (unknown tool, or arguments the server rejects): the tool did not run |
+| `invalid_params {message}` | JSON-RPC error -32602 (unknown tool, or arguments the server rejects): the tool did not run |
 | `unsupported` | JSON-RPC error -32601: the server has no `tools/call` |
-| `tool_changed: <digest>` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs (or, with `tools_fixed`, the tool is not one recorded at creation with that digest); `tools/call` not sent |
+| `tool_changed {digest}` | `expect` was given and the tool's digest in a `tools/list` made in the same session just before differs (or, with `tools_fixed`, the tool is not one recorded at creation with that digest); `tools/call` not sent ; `digest` is the digest found, or `null` when the tool is not there |
 | `not_permitted` / `unbound` | the end may not name this tool, or (with `ends: bound`) carries nothing |
 
 - **`ok {error: true}`: the tool ran and reported a failure.** A JSON-RPC error with a code other than -32601/-32602
@@ -408,18 +410,18 @@ ledger. A `nonrepeatable` executor records an intent for `list` too (`tool.md` �
   2. With `cred`, resolve it (`secret`): `bad_credential` / `store_unavailable`. Else the connection's own secret.
   3. One session: `tools/list` from the server cursor in `cursor`, following `nextCursor` up to 64 pages, until
      `limit` or the answer's room.
-  4. A JSON-RPC error → `refused(unauthorized | rejected: <code>)`; no usable answer (`Uncertain`) →
+  4. A JSON-RPC error → `refused(unauthorized | rejected {code})`; no usable answer (`Uncertain`) →
      `refused(unavailable)`.
   5. Filter by the end's tools; leave out what no state can hold (`left_out`); add each `digest`, the `fingerprint`,
      and `next` at a tool boundary.
 - **INVOKE** (`Mcp.invoke` → `call_tool`):
   1. Resolve `cred` for `resource` in the server's trust domain (`secret`): `bad_credential` / `store_unavailable`.
-  2. With `expect` and `fixed_tools`: compare, sending nothing; a different digest → `refused(tool_changed: …)`.
+  2. With `expect` and `fixed_tools`: compare, sending nothing; a different digest → `refused(tool_changed {digest})`.
      With `expect` and no `fixed_tools`: `tools/list` first in the same session; `tools/call` only if the tool is
-     there unchanged, else `refused(tool_changed: …)`.
+     there unchanged, else `refused(tool_changed {digest})`.
   3. `tools/call {name, arguments, _meta.idempotencyKey: call_id}` (the key for every class but `read`).
   4. Map as §5: `Uncertain` during the listing → `refused(unavailable)`; after `tools/call` → `Unknown`, which is
-     `uncertain`; an `error` → `rpc_error` (`refused(unauthorized | unsupported | invalid_params: …)` or
+     `uncertain`; an `error` → `rpc_error` (`refused(unauthorized | unsupported | invalid_params {message})` or
      `ok {error: true, rpc_error}`); a result → `ok {content, structured?, error, omitted?}` (`parts`).
 - **Local:** `describe` (`Mcp.act_local` → `Mcp.describe`); `narrow`, `derive` (`Mcp.local`): duplicate the asking
   end, record `Bound(mine, tools)`, `ok {ep}`, all three in one commit, so the new end is recorded before any message

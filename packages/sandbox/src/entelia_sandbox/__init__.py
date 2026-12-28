@@ -227,12 +227,9 @@ def run_id(job: Job) -> str:
 
 
 def refusal_name(out: dict) -> str:
-    """The reason's name of an issuer's ``refused`` answer, in either wire form (a text ``name: detail``, or a typed
-    ``{why, …}`` as attachment.md §5 gives ``no_common_kind {offered}``); ``uncertain`` for an ``uncertain``."""
-    r = out.get("refused")
-    if isinstance(r, dict):
-        return str(r.get("why") or "refused")
-    return r.split(":")[0] if isinstance(r, str) and r else "uncertain"
+    """The reason's name of an issuer's ``refused`` answer (README §1: the name, or ``{why, …}`` as attachment.md §5 gives
+    ``no_common_kind {offered}``); ``uncertain`` for an ``uncertain``."""
+    return P.reason(out) or "uncertain"
 
 
 def empty() -> dict:
@@ -382,26 +379,26 @@ class Sandbox(ToolService[SandboxState]):
         r = s.runtime
         return r.status == "disposed" and r.cause != "lost" or s.release is not None and s.release.reason != "lifetime"
 
-    def form(self, s: SandboxState, job: Job, role: str) -> str | None:
+    def form(self, s: SandboxState, job: Job, role: str) -> str | dict | None:
         """Why the call is refused from its form, its end's role and the committed state (H1–H6), or None. Asked when
         it is read, and again before its intent."""
         req, op = job.req, job.req["op"]
         if op in MANAGE and role != "manage":
             return "not_permitted"
         if extra := sorted(set(req) - {"op"} - FIELDS.get(op, set())):
-            return f"bad_request: {extra[0]}"
+            return P.why("bad_request", field=extra[0])
         if op not in ANY_POLICY and s.setup not in ("unchecked", "ok"):
-            return f"unsupported_policy: {s.setup}"
+            return P.why("unsupported_policy", policy=s.setup)
         if op == "bind":
             return "standalone" if s.mode == "standalone" else "not_bindable" if s.ws or s.binding else None
         if op == "dispose":
             if type(req.get("discard", False)) is not bool:
-                return "bad_request: discard"
+                return P.why("bad_request", field="discard")
             return "disposed" if s.release is not None and s.release.phase == "given_up" else None
         if op in RUNS:
             run = req.get("run")
             if not (isinstance(run, str) and RUN_ID.match(run)):
-                return "bad_request: run"
+                return P.why("bad_request", field="run")
             c = s.commands.get(run)
             return "unknown_run" if c is None or role != "manage" and c.via != job.via else None
         if op in COMMANDS:
@@ -410,30 +407,30 @@ class Sandbox(ToolService[SandboxState]):
             return "disposed"
         return None
 
-    def command_form(self, s: SandboxState, job: Job) -> str | None:
+    def command_form(self, s: SandboxState, job: Job) -> str | dict | None:
         req, op = job.req, job.req["op"]
         argv, cwd, timeout, env = req.get("argv"), req.get("cwd"), req.get("timeout_s"), req.get("env")
         if not (isinstance(argv, list) and argv and all(isinstance(a, str) and a and "\0" not in a for a in argv)):
-            return "bad_request: argv"
+            return P.why("bad_request", field="argv")
         if not isinstance(cwd, str | None) or isinstance(cwd, str) and "\0" in cwd:
-            return "bad_request: cwd"
+            return P.why("bad_request", field="cwd")
         if s.mode == "standalone" and cwd and (cwd.startswith("/") or ".." in cwd.split("/")):
-            return "bad_request: cwd"           # standalone: relative to the runtime's work directory
+            return P.why("bad_request", field="cwd")           # standalone: relative to the runtime's work directory
         if timeout is not None and (type(timeout) not in (int, float) or not timeout > 0):
-            return "bad_request: timeout_s"
+            return P.why("bad_request", field="timeout_s")
         if env is not None and (not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME.match(k)
                                                                      and isinstance(v, str) and "\0" not in v
                                                                      for k, v in env.items()) or "ENTELIA_CALL" in env):
-            return "bad_request: env"
+            return P.why("bad_request", field="env")
         limit = s.effective.get("command_s" if op == "run" else "background_s")
         if timeout is not None and limit is not None and timeout > limit:
-            return f"limit: timeout_s max {limit}"
+            return P.why("limit", name="timeout_s", max=limit)
         if env and len(json.dumps(env).encode()) > ENV_BYTES:
-            return f"limit: env max {ENV_BYTES}"
+            return P.why("limit", name="env", max=ENV_BYTES)
         if s.mode != "standalone" and s.ws is None:
             return "unbound"                    # also while a ``bind`` is unanswered
         if s.mode == "standalone" and s.runtime.status == "disposed" and s.runtime.cause == "lost":
-            return f"runtime_lost: generation {s.runtime.generation}"
+            return P.why("runtime_lost", generation=s.runtime.generation)
         if self.closing(s):
             return "disposed"
         return None
@@ -461,7 +458,7 @@ class Sandbox(ToolService[SandboxState]):
         role = self.role(s, job.via)
         given = self.given_end(ctx, job) if op == "bind" else None
 
-        def refuse(why: str) -> None:
+        def refuse(why: str | dict) -> None:
             if given is not None:                   # H5: the end goes back to the requester that sent it (B6)
                 s.returns.append(Return(given, job.via))
             self.answer_later(ctx, job, P.refused(why))
@@ -516,12 +513,12 @@ class Sandbox(ToolService[SandboxState]):
             return
         s.attaching.remove(a)                       # H11
         if a.job.req["op"] == "bind":
-            self.answer_later(ctx, a.job, P.refused(f"not_attachable: {why}"))
+            self.answer_later(ctx, a.job, P.refused("not_attachable", cause=why))
             if s.binding is not None:
                 s.returns.append(Return(s.binding, a.job.via))
             s.binding = None
         else:
-            self.answer_later(ctx, a.job, P.refused(f"not_attachable: {why}" if got is not None else "attach_failed"))
+            self.answer_later(ctx, a.job, P.refused(P.why("not_attachable", cause=why) if got is not None else "attach_failed"))
 
     def unusable(self, s: SandboxState, got: Any) -> str | None:
         """Why an ``ok`` attachment cannot be used (attachment.md "Holder"): kind not asked, mode not ours, connection
@@ -659,31 +656,31 @@ class Sandbox(ToolService[SandboxState]):
                     s.returns.append(Return(s.binding, job.via))
                 s.binding = None
                 self.send_answers(ctx)
-            return self.reply(ctx, job, P.refused(f"unsupported_policy: {s.setup}"))
+            return self.reply(ctx, job, P.refused("unsupported_policy", policy=s.setup))
         super().serve_once(ctx, job, local)
 
-    def unfit(self, s: SandboxState, job: Job) -> str | None:
+    def unfit(self, s: SandboxState, job: Job) -> str | dict | None:
         """Re-checked before the intent (C3): the state may have changed since the call was read."""
         op = job.req["op"]
         role = self.role(s, job.via)
         if role is None:
             return "no_scope"
         if op != "dispose" and s.setup != "ok":
-            return f"unsupported_policy: {s.setup}"
+            return P.why("unsupported_policy", policy=s.setup)
         if why := self.form(s, job, role):
             return why
         if op in COMMANDS:
             if s.mode != "standalone" and self.where(s, job) is None:
                 prefix = self.attachment(s, job)["scope"]["prefix"]
-                return f"out_of_scope: cwd must be within {prefix}"
+                return P.why("out_of_scope", prefix=prefix)
             starts = sum(c.kind == "start" and c.status in ("accepted", "started", "running") for c in s.commands.values())
             if op == "start" and starts >= int(s.effective["parallel"]):
-                return f"too_many_runs: max {s.effective['parallel']}"
+                return P.why("too_many_runs", max=s.effective["parallel"])
         if op == "suspend":
             if not s.capabilities.get("suspend"):
                 return "unsupported"
             if busy := [r for r, c in s.commands.items() if c.status == "running"]:
-                return f"busy: {len(busy)} runs"
+                return P.why("busy", runs=len(busy))
         return None
 
     def reachable(self, s: SandboxState, job: Job) -> None:
@@ -722,7 +719,7 @@ class Sandbox(ToolService[SandboxState]):
             return self.polled(s, job)
         if op == "narrow":
             if len(s.ends) >= ENDS_MAX:
-                return P.refused(f"limit: ends max {ENDS_MAX}")
+                return P.refused("limit", name="ends", max=ENDS_MAX)
             mine = ctx.duplicate(job.via)
             s.ends[mine] = "execute"
             return P.ok({"ep": P.ref(mine.dual)})
@@ -784,7 +781,7 @@ class Sandbox(ToolService[SandboxState]):
                 return P.ok({})
             out = rt.exec(r.backend_id, job.req["argv"], rel, env, timeout, s.effective)
         except NotAttachable as e:                  # refused before anything ran
-            raise Rejected(f"not_attachable: {e.why}") from None
+            raise Rejected("not_attachable", cause=e.why) from None
         return P.ok({**out, "pulled": pulled})
 
     def cancel_run(self, s: SandboxState, job: Job) -> dict:
@@ -950,7 +947,7 @@ class Sandbox(ToolService[SandboxState]):
         for a in [a for a in s.attaching if self.came_back(ctx, a)]:
             a.refused = True                        # the call stays outstanding: it is never dropped unanswered
             if a.job.req["op"] == "bind":
-                self.reply(ctx, a.job, P.refused("not_attachable: closed"))
+                self.reply(ctx, a.job, P.refused("not_attachable", cause="closed"))
                 s.binding = None                    # held by the outstanding call, never ``ws``
             else:
                 self.reply(ctx, a.job, P.refused("attach_failed"))
@@ -1005,7 +1002,7 @@ class Sandbox(ToolService[SandboxState]):
             raise
         except NotAttachable as e:                  # before anything was made (a partial home counts as absent)
             r.status = before
-            return self.allocation_refused(ctx, f"not_attachable: {e.why}")
+            return self.allocation_refused(ctx, P.why("not_attachable", cause=e.why))
         except Exception as e:                      # its outcome is unknown: looked up next time
             log.warning("sandbox: ensure: %s: %s", type(e).__name__, str(e)[:300])
             return self.allocation_refused(ctx, "runtime_unknown")
@@ -1025,7 +1022,7 @@ class Sandbox(ToolService[SandboxState]):
             w.found, w.generation = {"generation": r.generation, "found": found}, r.generation
         ctx.enter(SERVE)                            # C6b
 
-    def allocation_refused(self, ctx: TransitionContext[SandboxState], why: str) -> None:
+    def allocation_refused(self, ctx: TransitionContext[SandboxState], why: str | dict) -> None:
         """The oldest waiting command refused: nothing ran."""
         s = ctx.state
         run, c = self.waiting_commands(s)[0]
@@ -1037,7 +1034,7 @@ class Sandbox(ToolService[SandboxState]):
         s, r = ctx.state, ctx.state.runtime
         r.status, r.cause = "disposed", "lost"
         for run, c in self.waiting_commands(s):
-            self.drop_command(ctx, run, c, P.refused(f"runtime_lost: generation {r.generation}"))
+            self.drop_command(ctx, run, c, P.refused("runtime_lost", generation=r.generation))
         ctx.enter(SERVE)
 
     def drop_command(self, ctx: TransitionContext[SandboxState], run: str, c: Command, out: dict) -> None:
@@ -1684,6 +1681,6 @@ class Sandbox(ToolService[SandboxState]):
         s.ends = {e: role for e, role in s.ends.items() if e not in ends}
         if s.handover in ends:
             s.handover = None
-        s.commands = {run: c for run, c in s.commands.items() if c.via not in ends or c.status != "synced"}
+        # its commands stay: the management end polls them until they are settled, and after as ended ones (§2, §9)
         if s.release is not None:
             s.release.jobs = [j for j in s.release.jobs if j.via not in ends]

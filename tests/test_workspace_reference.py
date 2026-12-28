@@ -216,7 +216,8 @@ def test_a_list_is_cut_into_pages_and_hidden_names_are_never_shown(users):
     assert why(one(b, "a", 4, {"op": "list", "path": A, "limit": 4})) == "bad_request"   # above list_page
     assert why(one(b, "a", 5, {"op": "list", "path": A, "cursor": "nonsense"})) == "bad_request"
     root = bench(prefix="/")
-    assert ok(one(root, "a", 1, {"op": "list", "path": "/.entelia"}))["names"] == []     # what is staged is never shown
+    assert why(one(root, "a", 1, {"op": "list", "path": "/.entelia"})) == "out_of_scope"   # §9: all of /.entelia hidden
+    assert ".entelia" not in ok(one(root, "a", 2, {"op": "list", "path": "/"}))["names"]
 
 
 def test_glob_finds_paths_in_path_order_within_the_scope(users):

@@ -52,13 +52,13 @@ class Issuer(Service[IssuerState], StandardExecutor[IssuerState]):
         if grant is None:
             out = P.refused("no_scope")
         elif req.get("mode") not in ("r", "rw") or not isinstance(req.get("kinds"), list):
-            out = P.refused("bad_request: mode")
+            out = P.refused("bad_request", field="mode")
         elif not within(prefix, grant.prefix) or req["mode"] == "rw" and grant.mode == "r":
             out = P.refused("beyond_scope")
         elif not (common := [k for k in req["kinds"] if k in s.kinds]):
-            out = P.refused(f"no_common_kind: {','.join(s.kinds)}")
+            out = P.refused("no_common_kind", offered=list(s.kinds))
         elif req.get("connection") not in s.connections:
-            out = P.refused(f"connection_unsupported: {','.join(s.connections)}")
+            out = P.refused("connection_unsupported", offered=list(s.connections))
         else:
             out = P.ok({"attachment": {
                 "kind": common[0], "connection": req["connection"], "resource": s.resource,

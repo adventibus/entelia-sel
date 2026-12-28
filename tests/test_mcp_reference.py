@@ -292,7 +292,7 @@ def test_every_outcome_of_a_tool_call_by_name(world):
     got = b.ask("a", *((k, invoke(t, world.alice)) for k, t in enumerate(
         ["fails", "no_method", "bad_params", "internal", "parts"], 1)))
     assert got[1] == P.ok({"content": [{"type": "text", "text": "quota exceeded"}], "error": True})
-    assert got[2] == P.refused("unsupported") and got[3] == P.refused("invalid_params: unknown argument")
+    assert got[2] == P.refused("unsupported") and got[3] == P.refused("invalid_params", message="unknown argument")
     assert got[4] == P.ok({"content": [{"type": "text", "text": "boom"}], "error": True, "rpc_error": {"code": -32603, "message": "boom"}})
     assert got[5] == P.ok({"content": [{"type": "text", "text": "two parts"},
                                        {"type": "resource_link", "uri": "file:///a", "name": "a", "mime_type": "text/plain"},
@@ -338,11 +338,12 @@ def test_expect_with_a_changed_tool_sends_no_call(world):
     assert text(one(b, "a", 2, invoke("word_stats", world.alice, input={"text": "a"}, expect=stats["digest"]))) == "words: 1"
     (world.dir / "mcp-version").write_text("v2")
     out = one(b, "a", 3, invoke("word_stats", world.alice, input={"text": "a"}, expect=stats["digest"]))
-    assert out["refused"].startswith("tool_changed: sha256:") and out["refused"] != f"tool_changed: {stats['digest']}"
+    assert out["refused"]["why"] == "tool_changed" and out["refused"]["digest"].startswith("sha256:") \
+        and out["refused"]["digest"] != stats["digest"]
     assert sent(world) == ["word_stats"]
     [late] = [t for t in one(b, "a", 4, {"op": "list"})["ok"]["tools"] if t["name"] == "slow"]   # on the third page
     assert P.uncertain_call(one(bench(timeout_s=1), "a", 1, invoke("slow", world.alice, input={"s": 3}, expect=late["digest"])))
-    assert one(b, "a", 5, invoke("word_stats", world.alice, expect="sha256:other")).get("refused", "").startswith("tool_changed")
+    assert one(b, "a", 5, invoke("word_stats", world.alice, expect="sha256:other"))["refused"]["why"] == "tool_changed"
 
 
 def test_with_fixed_tools_expect_sends_no_listing(world):
@@ -351,8 +352,8 @@ def test_with_fixed_tools_expect_sends_no_listing(world):
     fixed = bench(fixed_tools=listed)
     before = methods(world).count("tools/list")
     assert text(one(fixed, "a", 1, invoke("word_stats", world.alice, input={"text": "a b"}, expect=listed["word_stats"]))) == "words: 2"
-    assert one(fixed, "a", 2, invoke("word_stats", world.alice, expect="sha256:x")) == P.refused(f"tool_changed: {listed['word_stats']}")
-    assert one(fixed, "a", 3, invoke("gone", world.alice, expect="sha256:x")) == P.refused("tool_changed: none")
+    assert one(fixed, "a", 2, invoke("word_stats", world.alice, expect="sha256:x")) == P.refused("tool_changed", digest=listed["word_stats"])
+    assert one(fixed, "a", 3, invoke("gone", world.alice, expect="sha256:x")) == P.refused("tool_changed", digest=None)
     assert methods(world).count("tools/list") == before and sent(world) == ["word_stats"]
     assert one(fixed, "a", 4, {"op": "describe"})["ok"]["tools_fixed"] is True
 
@@ -368,7 +369,8 @@ def test_describe_says_what_a_client_needs(world):
                              "fences": ["deadline", "process_gone"], "reconcile": False, "unresolved_limit": 64,
                              "retain_results": True, "dedup_ttl_ms": 6000, "effect_deadline_ms": 5000},
                  "listing": {"list_op": "list", "operation": "invoke", "name_field": "operation", "input_field": "input",
-                             "expect_field": "expect", "answer": "content", "credential": {"resource": "mcp", "field": "cred"}}}
+                             "expect_field": "expect", "answer": "content", "credential": {"resource": "mcp", "field": "cred"}},
+                 "timed": {"adopt_ms": 60_000}}                 # mcp.md §4.1: the shared adoption setting only
     plain = one(bench(), "a", 1, {"op": "describe"})["ok"]["effects"]
     assert plain["repeat_safe"] == ["list"] and plain["fences"] == ["process_gone"] and "effect_deadline_ms" not in plain
 

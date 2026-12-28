@@ -1,8 +1,7 @@
 """Interaction, Part I (docs/spec/executors/interaction.md), from outside only. The test's client is both the asker
 (ends ``ask``, ``ask2``) and the presenter (``present``, the parent end): "a test presenter of a dozen lines" (§10).
 
-Quick tier (in process, no server) with questions that never expire unless they say so (``expiry_ms: null``): an
-expiry is timed by a ``std.wait`` that sleeps in real time. The expiry itself is checked on the composed tier.
+Questions never expire unless they say so (``expiry_ms: null``), but the one test of expiry.
 """
 
 from __future__ import annotations
@@ -21,13 +20,13 @@ IMPLS = contract_impls.of("interaction")
 
 
 @pytest.fixture(params=IMPLS, ids=repr)
-def ui(request, quick):
-    return quick(request.param, expiry_ms=None)
+def ui(request, system):
+    return system(request.param, expiry_ms=None)
 
 
 @pytest.fixture(params=IMPLS, ids=repr)
-def ui_composed(request, contract):
-    return contract(request.param, expiry_ms=600000)
+def ui_expiring(request, system):
+    return system(request.param, expiry_ms=600000)
 
 
 def prompts(ui) -> list[tuple[dict, dict]]:
@@ -44,8 +43,8 @@ def notices(ui, iota: dict, p: str) -> list[dict]:
 
 
 def respond_msg(iota: dict, request: str, answer, principal: str = "alice") -> dict:
-    """§4.6: `respond {iota, request, answer, principal}`, naming ι. Part I does not say how ι is named (GAPS.md G3):
-    the channel's name (``{"alloc": …}``, programs.md §2 "naming ι"), the form the notices echo back."""
+    """§4.4: `respond {iota, request, answer, principal}`, naming ι by its channel's name (``{"alloc": …}``), the form
+    the notices echo back (GAPS.md G3)."""
     return {"p": "respond", "iota": iota["chan"], "request": request, "answer": answer, "principal": principal}
 
 
@@ -83,6 +82,20 @@ def test_free_question_answered(ui):
     later = until(lambda: [r for r in notices(ui, iota, "resolved") if r["request"] == "r2"], 30, "told")
     assert later[0]["answer"] == "Ada"
     assert len(ui.replies(ask, k)) == 1
+
+
+def test_respond_naming_iota_by_an_end_is_a_bad_request(ui):
+    """§4.4: ι is named by its channel's name; an endpoint reference of ι is told `not_admitted {why: bad_request}`
+    and changes nothing (GAPS.md G3)."""
+    ask = ui.end("ask")
+    k = ui.call(ask, {"op": "ask", "question": "Your name?"})
+    iota, _ = shown(ui)
+    ui.send(iota, {"p": "respond", "iota": iota, "request": "r1", "answer": "Ada", "principal": "alice"})
+    na = until(lambda: notices(ui, iota, "not_admitted"), 30, "not admitted")
+    assert na[0]["why"] == "bad_request" and na[0]["request"] == "r1"
+    assert ui.replies(ask, k) == []
+    respond(ui, iota, "r2", "Ada")
+    assert ok(ui.answer(ask, k)) == {"answer": "Ada", "by": "alice"}
 
 
 def test_choices_and_admission(ui):
@@ -182,9 +195,8 @@ def test_ask_and_withdraw_in_one_commit(ui):
     assert prompts(ui) == []
 
 
-@pytest.mark.composed
-def test_expiry_is_not_a_denial(ui_composed):
-    ui = ui_composed
+def test_expiry_is_not_a_denial(ui_expiring):
+    ui = ui_expiring
     ask = ui.end("ask")
     k = ui.call(ask, {"op": "ask", "question": "Quick!", "choices": ["approve", "deny"], "expiry_ms": 1000})
     iota, p = shown(ui)

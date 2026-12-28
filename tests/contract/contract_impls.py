@@ -30,11 +30,13 @@ import json
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from contract_harness import HERE, Impl
 
 MCP_SECRET = "contract-mcp-secret-41c9"
+
 
 
 # ---- SEL (entelia-sel's reference implementations) ------------------------------------------------------------
@@ -95,18 +97,52 @@ def _secrets(env) -> dict:
             "policy": {"allow": {"alice": ["credential:mcp"]}}, "credential_scopes": {"mcp": "use"}}
 
 
+def _sel_inprocess(config):
+    """SEL in this process: what its Worker runtime (``entelia_std.runtime``) gives an activation, set as the default
+    configuration (the Worker's configuration ``config(env)`` and an effect ledger of its own), each program's commit
+    budget as a Worker gives it, and the MCP server processes it started ended after."""
+    @contextmanager
+    def setup(env, programs):
+        from entelia.budget import Budget
+        from entelia_std import bounds, effects, effects_admin, runtime
+        ledger, ns = env.dir / "effects" / "tools.sqlite", effects.new_namespace()
+        effects_admin.create(ledger, ns)
+        before = dict(runtime.config())
+        budgets = {p: p.__dict__.get("budget") for p in programs}
+        runtime.configure({"effect_ledger": str(ledger), "system_namespace": ns, **config(env)})
+        for p in programs:
+            p.budget = (p.budget or Budget()).over(Budget(bytes=bounds.commit_bytes()))
+        try:
+            yield
+        finally:
+            for p, b in budgets.items():
+                if b is None:
+                    del p.budget
+                else:
+                    p.budget = b
+            runtime.configure(before)
+            if any(p.type == "std.mcp" for p in programs):
+                from entelia_mcp import client
+                client._end_all()
+    return setup
+
+
+def _sel(packages, build, config=lambda env: {}):
+    return Impl("sel", packages, build, config, inprocess=_sel_inprocess(config))
+
+
 SEL = {
-    "workspace": Impl("sel", ["entelia/workspace", "entelia/core"], _sel_workspace,
+    "workspace": _sel(["entelia/workspace", "entelia/core"], _sel_workspace,
                       lambda env: {"storage": {"files": str(env.dir / "storage")}}),
-    "model": Impl("sel", ["entelia/model", "entelia/core"], _sel_model,
+    "model": _sel(["entelia/model", "entelia/core"], _sel_model,
                   lambda env: {"model_endpoints": [env.model_url], "model_timeout_s": 5}),
-    "sandbox": Impl("sel", ["entelia/sandbox", "entelia/core"], _sel_sandbox,
+    "sandbox": _sel(["entelia/sandbox", "entelia/core"], _sel_sandbox,
                     lambda env: {"sandbox_root": str(env.dir / "sandboxes")}),
-    "mcp": Impl("sel", ["entelia/mcp", "entelia/auth", "entelia/core"], _sel_mcp,
+    "mcp": _sel(["entelia/mcp", "entelia/auth", "entelia/core"], _sel_mcp,
                 lambda env: {**_secrets(env), "mcp_servers": {"fake": {
                     "command": [sys.executable, str(HERE / "fakes" / "mcp_fake.py"), str(env.dir)]}}}),
-    "auth": Impl("sel", ["entelia/auth", "entelia/core"], _sel_auth, _secrets),
-    "interaction": Impl("sel", ["entelia/interaction", "entelia/core"], _sel_interaction),
+    "auth": _sel(["entelia/auth", "entelia/core"], _sel_auth, _secrets),
+    "interaction": _sel(["entelia/interaction", "entelia/core"], _sel_interaction),
 }
 
 # ---- independent implementations (independent/<name>/, written from Part I and the SDK only) ---------------------
@@ -121,8 +157,13 @@ def _indep_model(ends, env):
         "manage": ends.to("model", "manage")})}
 
 
+def _own_init_only(env, programs):
+    """An independent implementation reads nothing a Worker gives (its creation init says all): nothing to set up."""
+    return nullcontext()
+
+
 INDEPENDENT = {
-    "model": [Impl("indep", ["indep/model"], _indep_model)],
+    "model": [Impl("indep", ["indep/model"], _indep_model, inprocess=_own_init_only)],
 }
 
 # Every test of tests/contract/test_contract_model.py applies to ``indep``: it declares no part of Part I not offered.
@@ -144,7 +185,8 @@ def _indep_workspace(ends, env):
 
 
 IMPLS["workspace"].append(Impl("indep", ["indep/workspace"], _indep_workspace, not_applicable={
-    "test_upload_in_parts": "no multi-part uploads: describe.abilities.parts is null (workspace.md §4.3)"}))
+    "test_upload_in_parts": "no multi-part uploads: describe.abilities.parts is null (workspace.md §4.3)"},
+    inprocess=_own_init_only))
 
 
 def of(contract: str) -> list[Impl]:

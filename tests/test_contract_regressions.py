@@ -121,7 +121,7 @@ def test_the_checker_accepts_an_unknown_effect_settled_only_by_its_resolution(ho
     said = {"op": "record_resolution", "call_id": "c1" if how == "of another call" else "c0",
             "resolution": {"disposition": "happened" if how == "said otherwise" else "not_happened"}}
     ground = [] if "operator" in how or how == "with none" else [{**_entry(1, "done"), "req": said}]
-    settled = {**unsure, "st": "done", "out": P.ok({"text": "x"}) if how == "with a result" else P.refused("resolved: not_happened")}
+    settled = {**unsure, "st": "done", "out": P.ok({"text": "x"}) if how == "with a result" else P.refused("resolved", disposition="not_happened")}
     ends = {"alloc:1:0:1": {"+": {"owner": "w" if how == "by the operator" else "c", "h": []}, "-": {"owner": "w", "h": []}}}
     h = [_snap({"w": ("std.sandbox", {"record": r})}, ends) for r in ([unsure, *({**g, "st": "intent", "out": None} for g in ground)], [settled, *ground])]
     found = checks.tool_records(h)
