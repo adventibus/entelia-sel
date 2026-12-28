@@ -512,8 +512,10 @@ ListingRule = {
 A developer using the standard Agent writes no `ToolEntry` or `ListingRule` for a Workspace, a Sandbox or an MCP
 server. **The service publishes its own default offer** as part of its contract: the Workspace and the Sandbox in
 `describe.offer` (`{tools: [ToolEntry]}`, the same document a Registry description or a session's `descs` may carry),
-an MCP server in `describe.listing`. When the `workspace`, `sandbox` or a `listing:<name>` role is bound, the Agent
-reads it and registers it against that binding's end; a new end for the role means reading it again (I.7). An explicit
+any other service with operations of its own (a Tool) likewise in `describe.offer`, an MCP server in
+`describe.listing`. When the `workspace`, `sandbox`, a `service:<name>` or a `listing:<name>` role is bound, the Agent
+reads it and registers it against that binding's end (a `service:<name>` role's entries as `<name>__<entry>`, with the
+same checks as an offer; without a published offer, the `offer` or the declared operations of its description); a new end for the role means reading it again (I.7). An explicit
 `offer_tool` or rule replaces the published one. For a service that publishes none, an optional SEL helper
 (`entelia_std`) builds the document as data; the Agent never has service-specific tool code. **An MCP server with
 `ends: bound`** (`mcp.md` §3) is never bound from a Registry `lookup`, whose plain duplicate carries nothing: whoever
@@ -537,7 +539,7 @@ The Agent meets `session.md` §4.4 with no adapter:
 | `U` sends | The Agent takes it as |
 |---|---|
 | `env` (an end to the session's Registry) | the `registry` binding; the `model` binding (and any other role the creation parameters name in `lookups`, such as `interaction`, `auth`, `provider:<name>`) is then obtained by a named `lookup` through it before the first turn, so `model` is not needed at creation in this case |
-| `tools.<name>` (derived ends) | the binding of the role `<name>` (`workspace`, `auth`, …); its tool entries, if any, from `descs.<name>` |
+| `tools.<name>` (derived ends) | the binding of a role by `<name>` and `descs.<name>`: a basic role by its name (`workspace`, `sandbox`, `auth`, …; `interaction` also for `kind: interaction`); `provider:<name>` for `kind: agents \| provider`; `listing:<name>` for a listing source only (`kind: mcp`, or a description carrying a `listing` rule; its rule from `describe.listing`, I.4.4); `service:<name>` for any other service, its tool entries from its published `describe.offer`, else from `descs.<name>` (`offer {tools}` or declared `operations`), I.4.5 |
 | `delegation.<name>` in the target's `init` **[v0.1]** | that binding's `delegation` (I.3.3; default `none`): whoever configures the target states how each of its ends may reach a helper, since the binding comes with no request that could say it [change 15] |
 | `once: true` | task mode: the conversation is the one `task` and the Agent closes after answering it |
 | `home`, `descs`, `stream` | the archive location, the services' descriptions, the stream reference for inference deltas |

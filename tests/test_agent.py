@@ -17,7 +17,7 @@ from entelia import codec
 from entelia.execution import check
 from entelia.standard import RetryLater
 from entelia.wire import Endpoint, Init, Payload, View
-from entelia_agent import Agent, AgentState, Phase, harness
+from entelia_agent import Agent, AgentState, Phase, flows, harness
 from entelia_agent import agent as agent_module
 from entelia_agent.handlers import Ended
 from entelia_model.protocol import result
@@ -410,6 +410,51 @@ def test_coding_project_instructions_skills_and_tools_reach_the_model_and_calls_
     assert ("sandbox", {"op": "run", "argv": ["ls"], "cwd": "/u"}) in sim.sent
     tool_results = [m for m in seen[1]["messages"] if m["role"] == "tool"]
     assert [m["id"] for m in tool_results] == ["a", "b"]
+
+
+NOTES_OFFER = [{"name": "put", "description": "Store a note.", "operation": "put", "answer": "result",
+                "input_schema": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}}}]
+
+
+def test_a_session_service_publishing_its_offer_is_shown_to_the_model_and_called():
+    """I.4.5, I.4.7: a session target's ``tools.notes`` that is no listing source (no ``kind: mcp``, no listing rule) is
+    the role ``service:notes``; its published ``describe.offer`` is registered against its end, and the Model calls it.
+    Before, every such name was bound as ``listing:notes``: only ``describe`` was asked, and the Model saw no tool."""
+    notes = fresh()
+    seen, stored = [], {}
+
+    def script(req: dict) -> dict:
+        seen.append(req)
+        if req["messages"][-1]["role"] == "user":
+            return result(calls=[{"id": "a", "name": "notes__put", "input": {"name": "plan", "value": "ship"}}])
+        return result("stored")
+
+    def tool(req: dict) -> Any:
+        if req["op"] == "describe":
+            return P.ok({"effects": {"class": "write"}, "ops": {"put": {"revision": "1"}}, "offer": {"tools": NOTES_OFFER}})
+        stored[req["name"]] = req["value"]
+        return P.ok({"version": 1})
+
+    world = World(script)
+    answers = {**world.answers(), "notes": service(tool)}
+    st = AgentState(**{"env": P.endpoint_env(P.ref(ENV)), "tools": {"workspace": WS, "notes": notes},
+                       "descs": {"workspace": {"kind": "workspace"}, "notes": {}}, "home": "/u/.entelia/c1"})
+    sim = Sim(st, answers, registry=ENV, workspace=WS, notes=notes)
+    world.sim = sim
+    sim.call(1, {"op": "message", "text": "store the plan"})
+    sim.settle()
+    assert said(sim, 1)["text"] == "stored"
+    assert "service:notes" in sim.s.active_bindings and not any(r.startswith("listing:") for r in sim.s.active_bindings)
+    assert "notes__put" in [t["name"] for t in seen[0]["tools"]]
+    assert ("notes", {"op": "put", "name": "plan", "value": "ship"}) in sim.sent and stored == {"plan": "ship"}
+    assert "list" not in sim.ops("notes")
+    # a listing role only for a listing source: an MCP server or a description carrying a listing rule
+    assert flows.role_of(sim.s, "github") == "service:github"
+    sim.s.descs["gh"] = {"kind": "mcp"}
+    assert flows.role_of(sim.s, "gh") == "listing:gh"
+    sim.s.descs["rules"] = {"listing": {"list_op": "list"}}
+    assert flows.role_of(sim.s, "rules") == "listing:rules"
+    assert not any(k.startswith("notes__") for k in sim.s.excluded)
 
 
 def test_an_approval_carries_the_whole_input_and_its_digest_and_a_deny_runs_nothing():

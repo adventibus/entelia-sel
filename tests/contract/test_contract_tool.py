@@ -187,15 +187,13 @@ def _agent_with(tool_impl: Impl, model_url: str):
                 lambda env: {"model_endpoints": [model_url], "model_timeout_s": 5})
 
 
-@pytest.mark.xfail(strict=True, reason="contract defect (independent/tool/NOTES.md A1): agent.md I.4.7 takes a "
-                   "`tools.<name>` end's entries from `descs.<name>`; std.agent binds it as `listing:<name>`, asks only "
-                   "`describe`, and shows the Model no tool (also with descs {tools}, {operations})")
 @pytest.mark.parametrize("tool_impl", IMPLS, ids=repr)
 def test_general_agent_calls_the_tool_through_a_session_binding(contract, tool_impl):
     from fakes import inference_fake
     fake = inference_fake.serve()
     try:
-        fake.script = [{"text": "", "calls": [{"id": "t1", "name": "notes_put",
+        # agent.md I.4.5/I.4.7: the Tool's published describe.offer, registered under its role's name
+        fake.script = [{"text": "", "calls": [{"id": "t1", "name": "notes__notes_put",
                                                "input": {"name": "plan", "value": "ship it"}}]},
                        {"text": "stored"}]
         run = contract(_agent_with(tool_impl, fake.url))
@@ -204,7 +202,7 @@ def test_general_agent_calls_the_tool_through_a_session_binding(contract, tool_i
         assert out["status"] == "completed" and out["text"] == "stored", out
         assert not out.get("unknown")
         shown = [t["function"]["name"] for t in fake.requests[0].get("tools", [])]
-        assert "notes_put" in shown, fake.requests[0]
+        assert "notes__notes_put" in shown, fake.requests[0]
         tool_turn = fake.requests[1]["messages"]
         assert any(m.get("role") == "tool" and "version" in str(m.get("content")) for m in tool_turn), tool_turn
         # the Tool's own answer, seen from outside: the note is there

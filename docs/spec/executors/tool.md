@@ -112,7 +112,9 @@ A Tool that offers `describe` includes:
 - `ops[op].revision`: a string, a digest of what the operation takes and does (its input schema and the Tool's class).
   It changes exactly when that changes. An approval binds to it (README §6). An executor whose operations come from
   elsewhere gives the revision per tool where it lists them (MCP: each listed tool's `digest`, `mcp.md` §4.1).
-- **[v0.1]** `timed`: each timed setting of the executor, in milliseconds or `null` (off) (README §8b).
+- **[v0.1]** `timed`: exactly the timed settings the executor commits, in milliseconds or `null` (off) (README §8b):
+  `adopt_ms` where it adopts orphans (§II.10), and its own timed duties' settings; `{}` for a Tool with none. A
+  backend deadline such as `effect_deadline_ms` is no timed setting (nothing waits for it): it is stated in `effects`.
 - **What may differ by backend:** the class (an executor may be stricter than its type, never weaker than its backend
   needs), the deadline, the key memory, whether `reconcile` and each fence exist.
 

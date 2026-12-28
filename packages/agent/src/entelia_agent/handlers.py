@@ -686,10 +686,17 @@ class Handlers(Service[AgentState]):
             published = dict(d["listing"]) if isinstance(d.get("listing"), dict) else None
             self.listing_rule(s, p.binding, {**published, **(b.rule or {})} if published is not None else b.rule)
         offer = d.get("offer")
-        if b.role.startswith("service:"):                  # a Registry candidate: its published offer, else its description's
-            ops = (s.services.get(b.role.removeprefix("service:")) or {}).get("operations") or {}
-            tools = offer["tools"] if isinstance(offer, dict) and isinstance(offer.get("tools"), list) else H.described_offer(ops, d)
-            F.register(s, p.binding, b.role.removeprefix("service:"), tools, f"binding:{b.role}")
+        if b.role.startswith("service:"):   # a Registry candidate or a session's ``tools.<name>`` (I.4.5, I.4.7): its published
+            name = b.role.removeprefix("service:")      # offer, else the offer or the operations its description carries
+            desc = s.services.get(name) or (s.descs.get(name) if isinstance(s.descs.get(name), dict) else None) or {}
+            given = desc.get("offer") if isinstance(desc.get("offer"), dict) else {}
+            if isinstance(offer, dict) and isinstance(offer.get("tools"), list):
+                tools = offer["tools"]
+            elif isinstance(given.get("tools"), list):
+                tools = given["tools"]
+            else:
+                tools = H.described_offer(desc.get("operations") or {}, d)
+            F.register(s, p.binding, name, tools, f"binding:{b.role}")
         elif b.role in ("workspace", "sandbox") and isinstance(offer, dict) and isinstance(offer.get("tools"), list):
             F.register(s, p.binding, b.role, offer["tools"], f"binding:{b.role}")
         elif b.role in ("workspace", "sandbox"):

@@ -49,18 +49,23 @@ def drop_source(s: AgentState, name: str) -> None:
 
 
 def role_of(s: AgentState, name: str) -> str:
-    """A session target's ``tools.<name>`` as a role (I.4.7): the basic roles by name, an MCP service as a listing, a
-    provider as ``provider:<name>``."""
-    kind = (s.descs.get(name) or {}).get("kind") if isinstance(s.descs.get(name), dict) else None
+    """A session target's ``tools.<name>`` as a role (I.4.7): the basic roles by name, a provider as
+    ``provider:<name>``, a listing source (an MCP server, or a description carrying a listing rule) as
+    ``listing:<name>``, and any other service as ``service:<name>``, whose tool entries are its published
+    ``describe.offer`` (I.4.5), else the offer or operations its description ``descs.<name>`` carries."""
+    desc = s.descs.get(name) if isinstance(s.descs.get(name), dict) else {}
+    kind = desc.get("kind")
     if name == "ui" or kind == "interaction":
         return "interaction"
     if kind in ("agents", "provider"):                  # before the basic names: ``sandbox`` may be a Sandbox provider
         return f"provider:{name}"
     if name in BASIC:
         return name
-    if kind == "mcp" or name == "mcp":
+    if ":" in name:
+        return name
+    if kind == "mcp" or desc.get("interface") == "mcp" or name == "mcp" or isinstance(desc.get("listing"), dict):
         return f"listing:{name}"
-    return name if ":" in name else f"listing:{name}"
+    return f"service:{name}"
 
 
 def bind(s: AgentState, role: str, end: Endpoint | None, status: str = "ACTIVE", **kw: Any) -> int:
