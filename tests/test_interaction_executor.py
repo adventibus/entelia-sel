@@ -984,6 +984,33 @@ def test_an_earlier_due_within_the_slice_is_met_by_the_long_wait_moved_earlier()
     judged(b.s)
 
 
+def test_with_a_short_slice_the_waits_and_their_gate_follow_the_workers_setting():
+    """timing.md §III.3: a Worker's ``timing.slice_ms`` of 2 s: the Wait is spawned with it, an ``earlier`` is read by
+    its due + 2 s, and a second Wait for an earlier due is spawned once 2 s have passed since the first."""
+    from entelia_std import runtime
+    kept = dict(runtime.config())
+    runtime.configure({**kept, "timing": {"slice_ms": 2_000}})
+    try:
+        b = bench()
+        b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
+        [w] = b.state.waits
+        [name] = b.s.named("std.wait")
+        assert b.s.state(name).slice_ms == 2_000
+        b.s.time += 500
+        b.ask("a", (2, {**ASK, "expiry_ms": 1_000}))           # within the slice: w moved earlier
+        due = b.state.questions[iota_of(b, 2)].expires_at
+        assert b.state.waits == [timing.WaitRec(w.id, w.ep, due)] and spawns(b) == 1
+        b.s.time = b.s.mail_at[name] + 2_000
+        b.s.run()
+        assert replies(b) == [(2, P.refused("expired"))] and b.s.time <= due - BASE + 2_000
+        b.s.time += 2_001
+        b.ask("a", (3, {**ASK, "expiry_ms": 1_000}))           # the slice passed: a Wait of its own, at once
+        assert spawns(b) == 3 and min(x.until_ms for x in b.state.waits) == b.state.questions[iota_of(b, 3)].expires_at
+        judged(b.s)
+    finally:
+        runtime.configure(kept)
+
+
 def test_a_wait_moved_earlier_while_it_answers_for_its_old_time_is_harmless():
     """A retarget racing the Wait's own answer (the Interaction's Worker clock 5 s behind the Wait's): the ``woke`` it
     sends for its old time drops the record (rule B4), the expiry not yet come is checked again, and a new Wait is

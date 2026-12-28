@@ -180,6 +180,24 @@ def test_at_most_one_new_wait_per_slice_and_no_give_back_within_it():
     assert [w.id for w in p.wait_plan(s, now)[1]] == [0]
 
 
+def test_the_gate_is_the_slice_committed_with_the_last_spawn():
+    """timing.md §III.3: ``ARM_WAIT`` gates by ``slice_ms``, committed with its last spawn (the Worker's setting then);
+    ``Agent.check`` judges a spawn by that committed slice, and the slice changes only with a spawn."""
+    p, now = Agent(), T0
+    s = plan_state([now + 1_000], [(0, now + 50_000)], now - 2_000)
+    assert p.wait_plan(s, now)[0] is None                                       # the default 60 s: moved, not spawned
+    s.slice_ms = 2_000
+    assert p.wait_plan(s, now) == (now + 1_000, [], None)                       # 2 s have passed: a second Wait
+    before = AgentState.from_value({**s.to_value(), "phase": Phase.ARM_WAIT.value, "clock": now})
+    spawned = AgentState.from_value({**before.to_value(), "last_spawn_ms": now,
+                                     "waits": [*before.to_value()["waits"], timing.WaitRec(1, fresh(), now + 1_000).to_value()]})
+    assert Agent.waits_kept(before, spawned)
+    early = AgentState.from_value({**before.to_value(), "last_spawn_ms": now - 1_999})
+    assert not Agent.waits_kept(early, AgentState.from_value({**spawned.to_value(), "slice_ms": 2_000}))
+    assert not Agent.waits_kept(before, AgentState.from_value({**before.to_value(), "slice_ms": 3_000}))   # no spawn
+    assert not Agent.waits_kept(before, AgentState.from_value({**spawned.to_value(), "slice_ms": 60_001}))
+
+
 def test_a_due_with_no_tracked_wait_always_gets_one():
     p, now = Agent(), T0
     assert p.wait_plan(plan_state([now + 1_000], [], now - 1), now) == (now + 1_000, [], None)

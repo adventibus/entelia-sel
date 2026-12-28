@@ -17,7 +17,7 @@ from entelia.raw import Endpoint
 from entelia.standard import State
 from entelia.worker import current
 
-SLICE_MS = 60_000                           # one slice: the longest nap of a sleep, and rule B3's spawn gate
+SLICE_MS = 60_000                           # the default and longest slice: a sleep's nap, and rule B3's spawn gate
 MARGIN_MS = 10_000                          # a nap ends this long before the activation would be reclaimed
 STEP_MS = 1_000                             # the longest nap between two checks that the activation still lives
 
@@ -30,6 +30,22 @@ class WaitRec(State):                       # a committed record of one tracked 
     id: int | str                           # what its ``woke`` carries: names the duty
     ep: Endpoint                            # the parent end: given back to cancel it
     until_ms: int
+
+
+def slice_ms() -> int:
+    """The slice in force: the Worker's setting ``timing: {slice_ms}`` (``0 < slice_ms ≤ SLICE_MS``), else ``SLICE_MS``
+    (timing.md §III.3). Every Worker of a system has the same; a Wait commits it at its spawn (``wait_init``), and an
+    executor whose check reads it commits it with its spawn."""
+    from entelia_std import runtime
+    v = (runtime.config().get("timing") or {}).get("slice_ms", SLICE_MS)
+    if type(v) is not int or not 0 < v <= SLICE_MS:
+        raise ValueError(f"the Worker's timing.slice_ms must be an integer in 1..{SLICE_MS}, not {v!r}")
+    return v
+
+
+def wait_init(until_ms: int, id_: int | str) -> dict:
+    """The initial fields of a ``std.wait`` spawned now: its time, its id and the slice in force."""
+    return {"until_ms": until_ms, "id": id_, "slice_ms": slice_ms()}
 
 
 def clock() -> int:
@@ -75,8 +91,8 @@ NOTHING: Plan = (None, [], None)            # a plan with nothing to do
 
 
 def wait_plan(dues: Iterable[int | None], waits: Sequence[WaitRec], max_waits: int, last_spawn_ms: int,
-              now: int) -> Plan:
-    """For one duty's dues and the Waits tracked for it (timing.md §III.2): which Wait to spawn (its ``until_ms``, or
+              now: int, slice_ms: int = SLICE_MS) -> Plan:
+    """For one duty's dues and the Waits tracked for it, ``slice_ms`` the slice in force (timing.md §III.2): which Wait to spawn (its ``until_ms``, or
     None), which tracked Waits to give back, and which tracked Wait to move earlier (``(wait, until_ms)``, or None):
 
     - B3: a Wait is kept for the **earliest** due; a new one only for a due earlier than every tracked Wait, at most
@@ -87,7 +103,7 @@ def wait_plan(dues: Iterable[int | None], waits: Sequence[WaitRec], max_waits: i
       ``until_ms`` first; with no due left, the tracked Waits are given back only once the slice since
       ``last_spawn_ms`` has passed (a due coming in meanwhile keeps them)."""
     times = [t for t in dues if t is not None]
-    sliced = now >= last_spawn_ms + SLICE_MS
+    sliced = now >= last_spawn_ms + slice_ms
     if not times:
         return None, list(waits) if sliced else [], None
     due = min(times)

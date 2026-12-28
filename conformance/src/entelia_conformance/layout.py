@@ -203,7 +203,7 @@ def agent5(x: dict) -> dict:
 def agent6(x: dict) -> dict:
     """Format 6 (agent.md Part II, one logical step per activation): as format 5, with the helper calls of CANCEL_WORK
     and CLOSE_HELPERS under their own purposes, and closing read from ``closer`` (the duty states run while closing).
-    Formats 7 (its own Waits, ``pending[].sent``) and 8 (``delegation``) are read the same: what they add is no field the
+    Formats 7 (its own Waits, ``pending[].sent``), 8 (``delegation``) and 9 (``slice_ms``) are read the same: what they add is no field the
     checkers read."""
     out = agent5(x)
     for c in out["calls"]:
@@ -269,7 +269,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
     ("std.session", 9): user8,
     ("std.agent", 4): agent, ("std.agent", 5): agent5, ("std.agent", 6): agent6,
-    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
+    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("std.agent", 9): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

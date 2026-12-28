@@ -19,7 +19,7 @@ code exists yet: every row is `[change n]` (§II.4).
   by the SDK; nothing runs. The end is never passed: a Wait notifies the executor that made it.
 - **Its messages:** it sends the notice `woke {id}` (`P.Woke`, `std/src/entelia_std/protocol.py`). It has no
   operations and accepts one message, **`earlier {until_ms}`** (`P.Earlier`, revision 5), from its parent: `until_ms`
-  an integer ≥ 0. It reads it at the start of its next slice (as it notices a cancel), so at most one slice (60 s)
+  an integer ≥ 0. It reads it at the start of its next slice (as it notices a cancel), so at most one slice (60 s by default, §III.3)
   after it arrives, and moves its `until_ms` to it if that is earlier; a later or equal one, or a malformed one, is
   read and dropped: `until_ms` never moves later. Anything else it receives is read and dropped.
 - **Promise.** It **never** sends `woke` before its `until_ms` by its Worker's clock (the creation's, or an earlier
@@ -103,6 +103,14 @@ An independent Wait honours Part I: never early, once, nothing after the cancel,
    end to end (`inprocess.Timed` reads an `earlier` at the Wait's next slice):
    `tests/test_interaction_executor.py::test_an_earlier_due_within_the_slice_is_met_by_the_long_wait_moved_earlier`
    (the expiry by its due + one slice, one Wait spawned), `test_a_wait_moved_earlier_while_it_answers_for_its_old_time_is_harmless`.
+5. **The slice a Worker setting (revision 5).** `timing.slice_ms`, `timing.wait_init`; `wait_plan` takes `slice_ms`;
+   every caller spawns with `wait_init` and plans with the slice in force; `AgentState.slice_ms` (format 8 → 9),
+   committed with each spawn, gates `ARM_WAIT` and `Agent.waits_kept`. Test deployments set `timing: {slice_ms: 2000}`
+   (`tests/deployment.py`), and `tests/test_conversations.py`'s bounds for a given-back Wait go from 90 s to 30 s; the
+   in-process benches keep the default 60 s. Tests: `test_the_slice_is_the_workers_setting_or_the_default`,
+   `test_wait_plan_gates_spawns_and_give_backs_by_the_slice_it_is_given`;
+   `tests/test_interaction_executor.py::test_with_a_short_slice_the_waits_and_their_gate_follow_the_workers_setting`;
+   `tests/test_agent_wait.py::test_the_gate_is_the_slice_committed_with_the_last_spawn`.
 
 ---
 
@@ -115,6 +123,7 @@ Pure functions and records. **A helper never spawns, sends, commits or changes t
 | Helper | What it is |
 |---|---|
 | `Deadline {due_ms}` | a committed record: when a duty is due, ms since the epoch |
+| `slice_ms() -> int`, `wait_init(until_ms, id) -> dict` | the slice in force (the Worker's `timing.slice_ms`, §III.3); a Wait's initial fields with it |
 | `clock() -> int` | the Worker's clock, ms since the epoch |
 | `expired(d, now)`, `remaining(d, now)` | `now ≥ d.due_ms`; `max(0, d.due_ms − now)` |
 | `wait_until(d) -> bool` | sleeps in the current activation until `d.due_ms` or one slice ends (II.2); true at the time. Never commits or raises: the caller does |
@@ -156,6 +165,20 @@ Pure functions and records. **A helper never spawns, sends, commits or changes t
   `upkeep` (README §8a).
 
 ## III.3 Deployment
+
+**The slice is a Worker setting (revision 5).** `timing: {slice_ms}` in the Worker's configuration, an integer
+`0 < slice_ms ≤ 60_000`, default `60_000` (`timing.SLICE_MS`, also the most); any other value fails the activation
+that reads it (`timing.slice_ms()`). Every Worker of a system has the same value. It sets both slices of this file:
+- **the Wait's**: a caller spawns with `timing.wait_init(until_ms, id)`, which adds `slice_ms`; the Wait commits it in
+  its state at creation (II.1), so its naps and the moment it notices a cancel or an `earlier` never depend on the
+  Worker that runs it later;
+- **the caller's gate** (B3, B5): `wait_plan(…, slice_ms)` with the slice in force. An executor whose own check
+  judges the gate commits the slice with each spawn and gates by the committed one: the Agent's `slice_ms`
+  (`agent.md` invariant 27, `AgentState` format 9). The other callers read the setting at each plan; with one value
+  per system, the bound of B5 holds with that slice.
+
+A shorter slice wakes sleeping Waits more often (one activation per slice each) and lets a due be met sooner after
+an `earlier`; test deployments use 2 s (`tests/deployment.py`), the in-process benches the default.
 
 Some Worker must host `std.wait` wherever a Pattern B executor runs, or no timed duty fires; the Configurator plans
 the type with every system (`admin.md` §4.6). Recommended: a Worker of its own (`types: [std.wait]`), with

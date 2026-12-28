@@ -462,7 +462,7 @@ class Mcp(ToolService[McpState]):
             self.untrack(s, w)
         if until is not None:
             wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+            self.track(s, wid, ctx.spawn("std.wait", timing.wait_init(until, wid)), until, now)
         if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
             self.retime(ctx, *earlier)
         ctx.enter(SERVE)

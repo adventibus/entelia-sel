@@ -1204,7 +1204,8 @@ no answer for the old binding can match.
     acted on; `end_next` is a committed deadline. No other wait exists.
 27. **Wake-ups cover the next due** [change 1]. `len(waits) ≤ limits.waits`; while a Wait is tracked, a Wait is
     spawned or given back only when `last_spawn_ms` is a slice (60 s) old (within it the newest is moved earlier
-    instead, `timing.md` rule B3); `last_spawn_ms` is set in the commit of a spawn. Whenever a commit ends in a resting state with `next_due(s)` set, a Wait is tracked (covering it, or kept
+    instead, `timing.md` rule B3); `last_spawn_ms` is set in the commit of a spawn, and with it `slice_ms`, the
+    slice in force (`timing.md` §III.3), which is the gate until the next spawn and changes only with a spawn. Whenever a commit ends in a resting state with `next_due(s)` set, a Wait is tracked (covering it, or kept
     by the slice gate), or `ARM_WAIT`'s start condition holds (it runs before the rest).
 28. **Recorded meaning** [change 13]. Every `PendingCall` has `sent`, set in the commit of its send and never changed;
     reply handlers read it, and `effect_free` reads `sent.may_effect`, never the binding active now.

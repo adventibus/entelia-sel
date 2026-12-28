@@ -153,3 +153,37 @@ def test_wait_plan_moves_the_newest_tracked_wait_earlier_and_never_later():
     assert wait_plan([5_100_000], moved, 2, now - 1, now) == (None, [], (moved[1], 5_100_000))    # earlier again
     assert wait_plan([5_250_000], moved, 2, now - 1, now) == NOTHING                               # later: covered, kept
     assert retimed(moved, old, 5_000_000)[0].until_ms == 5_000_000 and retimed(moved, old, 5_000_000)[1] == moved[1]
+
+
+# ---- the slice, a Worker setting (timing.md §III.3) ----------------------------------------------------------------
+
+
+@pytest.fixture
+def setting():
+    """The Worker's configuration with ``timing.slice_ms`` set by the test; restored after."""
+    from entelia_std import runtime
+    kept = dict(runtime.config())
+
+    def put(value):
+        runtime.configure({**kept, "timing": {"slice_ms": value}})
+    yield put
+    runtime.configure(kept)
+
+
+def test_the_slice_is_the_workers_setting_or_the_default(setting):
+    assert timing.slice_ms() == SLICE_MS and timing.wait_init(5, "x:1") == {"until_ms": 5, "id": "x:1", "slice_ms": SLICE_MS}
+    setting(2_000)
+    assert timing.slice_ms() == 2_000 and timing.wait_init(5, 1)["slice_ms"] == 2_000
+    for bad in (0, -1, SLICE_MS + 1, "2000", 2.5, True, None):
+        setting(bad)
+        with pytest.raises(ValueError, match="timing.slice_ms"):
+            timing.slice_ms()
+
+
+def test_wait_plan_gates_spawns_and_give_backs_by_the_slice_it_is_given():
+    now, w = 5_000_000, rec(1, 5_100_000)
+    assert wait_plan([5_050_000], [w], 2, now - 2_000 + 1, now, 2_000) == (None, [], (w, 5_050_000))
+    assert wait_plan([5_050_000], [w], 2, now - 2_000, now, 2_000) == (5_050_000, [], None)        # a short slice passed
+    assert wait_plan([], [w], 2, now - 2_000 + 1, now, 2_000) == NOTHING
+    assert wait_plan([], [w], 2, now - 2_000, now, 2_000) == (None, [w], None)
+    assert wait_plan([5_050_000], [w], 2, now - 2_000, now) == (None, [], (w, 5_050_000))           # the default: 60 s

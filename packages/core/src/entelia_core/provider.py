@@ -451,7 +451,7 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         dues = [b.due_ms for e, b in s.below.items() if e in asked and b.due_ms is not None and now < b.due_ms]
         if s.stopping and not dues:
             return None, list(s.waits), None
-        return timing.wait_plan(dues, s.waits, s.max_waits, s.last_spawn_ms, now)
+        return timing.wait_plan(dues, s.waits, s.max_waits, s.last_spawn_ms, now, timing.slice_ms())
 
     def quiet(self, ctx: TransitionContext[ProviderState]) -> bool:
         """Nothing owed, no live Wait, no channel back unclosed, and no call out but to a silent Provider below."""
@@ -540,7 +540,7 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
             s.waits = [x for x in s.waits if x != w]
         if until is not None:
             s.wait_seq += 1
-            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", {"until_ms": until, "id": s.wait_seq}), until))
+            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", timing.wait_init(until, s.wait_seq)), until))
             s.last_spawn_ms = now
         if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
             w, t = earlier

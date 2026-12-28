@@ -155,18 +155,20 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     @staticmethod
     def waits_kept(before: AgentState, s: AgentState) -> bool:
         """Invariants 25, 27: a Wait is tracked only by ``ARM_WAIT``, at most ``limits.waits``, and spawned within a slice
+        (``slice_ms``, committed with the last spawn)
         of the last spawn only when no Wait tracked before is still tracked (a Wait is never given back within a slice,
         so one gone then has woken); ``last_spawn_ms`` is the time of the commit that spawns. A tracked Wait's
         ``until_ms`` only moves earlier, and only in ``ARM_WAIT`` (rule B3's ``earlier``)."""
         was = {(w.id, w.ep): w.until_ms for w in before.waits}
         spawned = [w for w in s.waits if (w.id, w.ep) not in was]
         moved = [w for w in s.waits if (w.id, w.ep) in was and w.until_ms != was[w.id, w.ep]]
-        if len(s.waits) > H.limits(s)["waits"] or len(spawned) > 1:
+        if len(s.waits) > H.limits(s)["waits"] or len(spawned) > 1 or not 0 < s.slice_ms <= timing.SLICE_MS \
+                or s.slice_ms != before.slice_ms and not spawned:
             return False
         if moved and (before.phase is not Phase.ARM_WAIT or any(w.until_ms > was[w.id, w.ep] for w in moved)):
             return False
         if spawned:
-            sliced = before.last_spawn_ms is None or s.clock >= before.last_spawn_ms + timing.SLICE_MS
+            sliced = before.last_spawn_ms is None or s.clock >= before.last_spawn_ms + before.slice_ms
             kept = [w for w in s.waits if (w.id, w.ep) in was]
             if before.phase is not Phase.ARM_WAIT or s.last_spawn_ms != s.clock or not sliced and kept:
                 return False
@@ -691,7 +693,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     def wait_plan(self, s: AgentState, now: int) -> timing.Plan:
         """``timing.wait_plan`` over the dues still ahead (II.5.3): the Wait to spawn (its ``until_ms``) and those to give
         back, with its slice gate (rules B3, B5). Pure."""
-        return timing.wait_plan(self.dues(s, now), s.waits, H.limits(s)["waits"], s.last_spawn_ms or 0, now)
+        return timing.wait_plan(self.dues(s, now), s.waits, H.limits(s)["waits"], s.last_spawn_ms or 0, now, s.slice_ms)
 
     def has_arm_wait(self, ctx: TransitionContext[AgentState], now: int) -> bool:
         """ARM_WAIT's start condition: the plan, after the slice gate, has something to do."""
@@ -1844,7 +1846,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             s.waits = [x for x in s.waits if x != w]
         if until is not None:
             wid, s.next_wait = s.next_wait, s.next_wait + 1
-            ep = ctx.spawn("std.wait", {"until_ms": until, "id": wid})
+            init = timing.wait_init(until, wid)
+            ep = ctx.spawn("std.wait", init)
+            s.slice_ms = init["slice_ms"]           # the gate until the next spawn, the check's too
             s.waits = [*s.waits, timing.WaitRec(wid, ep, until)]
             s.last_spawn_ms = now
         if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait

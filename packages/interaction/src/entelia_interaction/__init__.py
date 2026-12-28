@@ -418,7 +418,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             s.waits = [x for x in s.waits if x != w]
         if until is not None:
             s.wait_seq += 1
-            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", {"until_ms": until, "id": s.wait_seq}), until))
+            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", timing.wait_init(until, s.wait_seq)), until))
             s.last_spawn_ms = now
         if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
             w, t = earlier
@@ -474,7 +474,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         """``timing.wait_plan`` over the expiries of the pending questions not withdrawn. Pure."""
         expiries = [q.expires_at for q in s.questions.values()
                     if not q.withdrawn and (k := self.under(s, q)) is not None and k.st is St.INTENT]
-        return timing.wait_plan(expiries, s.waits, s.max_waits, s.last_spawn_ms or 0, now)
+        return timing.wait_plan(expiries, s.waits, s.max_waits, s.last_spawn_ms or 0, now, timing.slice_ms())
 
     def repeated(self, ctx: TransitionContext[InteractionState], job: Job) -> bool:
         k = self.entry(ctx.state, job)

@@ -312,7 +312,8 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         """``timing.wait_plan`` for one duty: its dues against its own tracked Waits, every tracked Wait counted against
         ``max_waits`` (tool.md §II.2.7, "Waits of several duties"). Pure."""
         s, mine = ctx.state, self.waits_of(ctx.state, duty)
-        return timing.wait_plan(dues, mine, max(1, s.max_waits - (len(s.waits) - len(mine))), s.last_spawn_ms, now)
+        return timing.wait_plan(dues, mine, max(1, s.max_waits - (len(s.waits) - len(mine))), s.last_spawn_ms, now,
+                                timing.slice_ms())
 
     def adopt_plan(self, ctx: TransitionContext[T], now: int) -> timing.Plan:
         """The Wait of adoption to spawn and those to give back (``wait_plan`` over the adoption due; none once no orphan
@@ -722,7 +723,7 @@ class Tool(ToolService[S_]):
             self.untrack(s, w)
         if until is not None:
             wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+            self.track(s, wid, ctx.spawn("std.wait", timing.wait_init(until, wid)), until, now)
         if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
             self.retime(ctx, *earlier)
         ctx.enter(SERVE)
