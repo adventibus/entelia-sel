@@ -74,3 +74,17 @@ def test_the_rule_across_fields_sees_the_template_too():
                              {"type": "object", "properties": {"budget": False}}]}}
     assert policy.refusal({}, pol, PARAMS) is None
     assert refused_by(pol, {"budget": 5})  # the merged parameters say "echo"
+
+
+def test_only_the_executor_made_now_is_filled():
+    """provider.md change 5: a ``$template`` subtree is the next Provider's: unmarked one level, kept as written, its
+    tokens neither resolved nor counted; a top-level token is resolved; a caller's ``def`` may not carry the marker."""
+    template = {"parent": {"$ref": "handover"},
+                "policies": {"$template": {"t": {"init": {"x": {"$ref": "grant:model"}, "y": {"$template": {"z": {"$ref": "self"}}}}}}}}
+    assert policy.tokens(template) == {"handover"}
+    filled = policy.fill(template, {"handover": "H"})
+    assert filled == {"parent": "H", "policies": {"t": {"init": {"x": {"$ref": "grant:model"}, "y": {"$template": {"z": {"$ref": "self"}}}}}}}
+    assert policy.fill(filled["policies"]["t"]["init"], {"grant:model": "M"}) == {"x": "M", "y": {"z": {"$ref": "self"}}}
+    assert policy.malformed({"init": template, "overrides": {}}) is None
+    assert policy.malformed({"init": {"p": {"$template": {}, "q": 1}}, "overrides": {}})
+    assert refused({"options": {"$template": {}}})

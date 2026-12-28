@@ -50,6 +50,15 @@ II.9); everything else is what the code does.
 - **Template tokens** (never the caller's): `{"$ref": "self"}` the child's end toward this Provider,
   `{"$ref": "grant:<name>"}` a new end to a grant, `{"$ref": "handover"}` the dual of `g`. A child whose type takes a
   management end (`manage`: a Model, an MCP executor, a Configurator) and whose template names none gets `self`.
+- **[v0.1] Only the executor made now is filled.** A `prov` fills the template for the one child it makes: every token
+  in it, at any depth, is that child's end, made and given now. A subtree marked `{"$template": value}` is not the
+  child's: it is data the child, a Provider, uses later (its own `policies`). The Provider takes the marker off, one
+  level, and the child gets `value` exactly as written: its tokens are not resolved, not checked against this
+  Provider's grants, and this Provider keeps nothing for them; the child resolves them, against its own grants, when it
+  makes its own child. A `$template` inside `value` is the next level's. So a right never moves into a template, and a
+  template never takes a right from the Provider above. A `$template` key beside other keys makes the policy malformed
+  (`bad_policy`, and a definition carrying it is refused when loaded); in `def` it is refused like a token
+  (`bad_def`).
   **[v0.1]** The other end of that channel, the **management end** `m`, goes to the caller with `g` **only when the
   type's policy grants it** (`manage: true`, the operator's explicit permission); then the Provider keeps nothing of
   it. Otherwise the Provider keeps `m` until it ends, and a plain `prov` never gets it. `g` stays an ordinary calling
@@ -375,7 +384,7 @@ Every state other than `SERVE` ends in `SERVE`.
 | `ENDED` [now] | terminate | no end in view | none | the terminating commit | — | checks again | `ended` |
 
 **`SERVE`.** Per job (popped first; a job whose caller is gone is dropped): `provide` judges again by `refusal` (a
-Worker without the descriptor raises `NotHere`); checks every template token known and every named grant held
+Worker without the descriptor raises `NotHere`); checks every template token outside a `$template` known [change 5] and every named grant held
 (`not_granted`); checks the filled initial state with probes (`bad_init`); duplicates each named grant; spawns the
 child; duplicates the spawn end as `g`; for a `std.provider` child duplicates again as its admin channel, enters it in
 `below` with `id = next_id`, and passes it `withdrawn`, `policy_version`, `below_wait_ms` and `on_silence` [change
@@ -449,10 +458,21 @@ answers, the `Stop` rule, the four events of §4.5. How it splits states, and ho
    when stopping with none. Test: `test_a_stopping_provider_waits_for_a_silent_provider_below_only_until_its_due`
    (the change answered with the silent one `not_applied`, no `Stop` sent below, the Provider ended).
 
+5. **Only the executor made now is filled; a `$template` subtree is the next Provider's** (owner's decision, 28
+   December; changes Part I §2). At `faebed9`, `policy.fill` and `policy.tokens` resolve and count object tokens at any
+   depth, so a template written for a `std.provider` child's own child was filled with this Provider's ends (its
+   `self`, `handover` or grants), and its `self` made this Provider keep the spawn end. New: `policy.is_template`,
+   `TEMPLATE = "$template"`; `fill` unmarks a `{"$template": value}` subtree one level and keeps `value` as written;
+   `tokens` counts nothing inside it; `is_token` counts the marker, so a caller's `def` carrying it is `bad_def`;
+   `malformed` refuses a marker beside other keys (`stray_marker`). No state change (a template is data). Tests:
+   `tests/test_provider_reference.py::test_a_nested_template_is_not_resolved_and_a_top_level_ref_is`,
+   `::test_a_template_marker_beside_other_keys_is_a_malformed_policy`;
+   `tests/test_policy.py::test_only_the_executor_made_now_is_filled`.
+
 ## II.10 Tests
 
 - **Implementation (Part II):** one test per row of II.3; each state of II.5 with the Worker lost before and after
-  each commit: one child per request, each change sent down once, each `at` and `cancel` once; changes 1–3 as listed.
+  each commit: one child per request, each change sent down once, each `at` and `cancel` once; changes 1–5 as listed.
   Existing: `tests/test_provider_reference.py`, `tests/test_core_construction.py`, `tests/test_policy.py`,
   `tests/test_package_lifecycle.py`, `tests/test_core_states.py`.
 - **Protocol (Part I only):** a caller written from Part I asks `prov`, delivers `env`, gives `g` back and checks every
