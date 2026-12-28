@@ -83,6 +83,8 @@ class Impl:
     packages: list[str]
     build: Callable[[Ends, Any], dict[str, tuple[str, dict]]]
     config: Callable[[Any], dict] = lambda env: {}
+    faults: Callable[..., None] | None = None   # ``faults(env, op, when)``: the implementation's own backend fault, if
+                                                # it offers one (tests of `uncertain` are skipped without it)
 
     def __repr__(self) -> str:
         return self.name
@@ -110,13 +112,15 @@ class Running:
 
     # ---- Workers ----------------------------------------------------------------------------------
 
-    def start_worker(self, name: str) -> None:
+    def start_worker(self, name: str, packages: list[str] | None = None) -> None:
+        """A Worker hosting ``packages`` (default: the implementation's). Packages that name different Worker runtimes
+        (sdk ``packages.hosted``) need Workers of their own."""
         path = self.dir / f"worker-{name}.log"
         self.logs.append(path)
         log = open(path, "ab")
         env = dict(os.environ)
         self.workers[name] = subprocess.Popen(
-            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join(self.impl.packages), self.server.url,
+            [sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join(packages or self.impl.packages), self.server.url,
              str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log, env=env)
 
     def kill_worker(self, name: str) -> None:

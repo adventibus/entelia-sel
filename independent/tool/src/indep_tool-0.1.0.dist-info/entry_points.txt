@@ -1,0 +1,2 @@
+[entelia.programs]
+indep.notes = indep_tool:Notes

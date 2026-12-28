@@ -39,3 +39,17 @@ def test_the_scan_finds_a_forbidden_import(tmp_path):
     probe.write_text("import os\nfrom entelia_std import protocol\nimport entelia_core.wait\nfrom entelia import codec\n")
     names = [n for n, _ in imported(probe)]
     assert [n for n in names if n.split(".")[0] not in ALLOWED] == ["entelia_std", "entelia_core.wait"]
+
+
+def test_independent_implementations_import_only_the_sdk():
+    """An independent implementation (independent/<name>/src) is written from Part I and the SDK: it imports the SDK,
+    the standard library and its own package, never SEL."""
+    root = HERE.parent.parent / "independent"
+    bad = []
+    for src in sorted(root.glob("*/src")):
+        own = {p.name for p in src.iterdir() if p.is_dir()}
+        bad += [f"{path.relative_to(root)}:{line}: {name}"
+                for path in sorted(src.rglob("*.py"))
+                for name, line in imported(path)
+                if name.split(".")[0] not in {"entelia", "__future__"} | set(sys.stdlib_module_names) | own]
+    assert bad == [], bad
