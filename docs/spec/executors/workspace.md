@@ -121,7 +121,7 @@ Paths in Part II: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/` i
   never listed (§9).
 - `list`: at most `limit` (default and maximum `list_page`) names, in name order, `next` iff more follow. `glob`:
   `pattern` relative to `path` (default the scope's prefix), with `*`, `**`, `?`, `[...]`; never leaves the scope;
-  path order. `search`: text files below `path`; `next` when `limit` matches or `search_bytes` were read; `skipped`
+  path order; it matches files only **[v0.1]**. `search`: text files below `path`; `next` when `limit` matches or `search_bytes` were read; `skipped`
   names files of this page not searched (`too_large`, `not_text`); only where `abilities.search`.
 - `write`: replaces the whole file atomically; parent directories are made. `exclusive: true` creates only where
   nothing is; the same content again is `ok`. `expected_version`: only if the file is at that version; `null`: only
@@ -167,11 +167,11 @@ operation), `bad_request {field}`, `ending` (after `close`). A refusal is a reas
 | Operation | Its own refusals (nothing changed) |
 |---|---|
 | `stat` | `out_of_scope`, `not_found`, `unavailable` |
-| `read` | `out_of_scope`, `not_found`, `too_large {size, most}`, `not_text`, `unavailable` |
-| `list`, `glob`, `search` | `out_of_scope`, `unavailable`; `glob`, `search`: `bad_request`; `search`: `unsupported` |
-| `write`, `delete` | `read_only`, `out_of_scope`, `exists` (exclusive write, other content), `version_conflict {version}` (current version, or null if absent), `unsupported`, `unavailable` (only when nothing was sent or the storage said it did nothing) |
+| `read` | `out_of_scope`, `not_found`, `not_a_file` **[v0.1]** (a directory), `too_large {size, most}`, `not_text`, `unavailable` |
+| `list`, `glob`, `search` | `out_of_scope`, `unavailable`; `list` **[v0.1]**: `not_found` (no such directory), `not_a_directory` (a file); `glob`, `search`: `bad_request`; `search`: `unsupported` |
+| `write`, `delete` | `read_only`, `out_of_scope`, `not_a_file` **[v0.1]** (the path is a directory), `not_a_directory` **[v0.1]** (`write`: a parent is a file), `exists` (exclusive write, other content), `version_conflict {version}` (current version, or null if absent), `unsupported`, `unavailable` (only when nothing was sent or the storage said it did nothing) |
 | `mkdir` | `read_only`, `out_of_scope`, `not_a_directory`, `unsupported` |
-| `move` | `read_only`, `out_of_scope` (either path), `not_found`, `exists`, `version_conflict {version}`, `unsupported` |
+| `move` | `read_only`, `out_of_scope` (either path), `not_found`, `not_a_file` **[v0.1]** (`from` is a directory), `exists`, `version_conflict {version}`, `unsupported` |
 | `edit` | `no_match {index}`, `ambiguous {index, count}`, `overlap {a, b}`, `version_conflict {version}`, `not_found`, `not_text`, `too_large`, `read_only`, `out_of_scope`, `unsupported` |
 | parts **[v0.1: typed details]** | `wrong_order {next}`, `missing_part {next}`, `beyond_size {size}`, `part_conflict {offset}`, `wrong_sha256`, `exists`, `ended`, `too_large {size, most}`, `too_many_uploads {most}`, `quota {staged, most}`, `not_a_file`, `unsupported` [`d0172a4`: free text after the name; `not_supported`] |
 | `narrow` | `beyond_scope` |

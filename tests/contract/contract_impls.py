@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from contract_harness import HERE, Impl
@@ -109,6 +110,23 @@ SEL = {
 }
 
 IMPLS: dict[str, list[Impl]] = {contract: [impl] for contract, impl in SEL.items()}
+
+
+# ---- independent implementations (independent/<name>/, written from Part I and the SDK only) -----------------
+
+
+def _indep_workspace(ends, env):
+    # the storage directory is named in the creation (this implementation reads no Worker configuration)
+    root = Path(env.dir) / "indep-storage" if env.dir is not None else Path(tempfile.mkdtemp(prefix="indep-ws-"))
+    return {"ws": ("indep.workspace", {
+        "resource": "files", "root": str(root), "effect_class": "nonrepeatable", "conditional": True,
+        "scopes": [{"end": ends.to("ws", "rw"), "prefix": "/", "mode": "rw"},
+                   {"end": ends.to("ws", "r"), "prefix": "/pub", "mode": "r"}],
+        "manage": ends.to("ws", "manage")})}
+
+
+IMPLS["workspace"].append(Impl("indep", ["indep/workspace"], _indep_workspace, not_applicable={
+    "test_upload_in_parts": "no multi-part uploads: describe.abilities.parts is null (workspace.md §4.3)"}))
 
 
 def of(contract: str) -> list[Impl]:

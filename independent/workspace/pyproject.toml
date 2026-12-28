@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "indep-workspace"
+version = "0.1.0"
+description = "An independent implementation of the Workspace contract (docs/spec/executors/workspace.md Part I)"
+requires-python = ">=3.11"
+dependencies = ["entelia"]
+
+[project.entry-points."entelia.programs"]
+"indep.workspace" = "indep_workspace:Workspace"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+indep_workspace = ["entelia.yaml"]

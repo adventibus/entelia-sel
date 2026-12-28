@@ -1,0 +1,11 @@
+apiVersion: entelia.adventibus.com/v1
+kind: WorkerPackage
+metadata: {name: indep/workspace, version: 0.1.0}
+compatibility: {api: v1, sdk: ">=0.1"}
+programs:
+  - type: indep.workspace
+    entrypoint: "indep_workspace:Workspace"
+    provides: [workspace/v1]
+provides: []
+requires: []
+permissions: [storage]

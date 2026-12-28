@@ -9,6 +9,15 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# The independent implementations (independent/<name>/src, each with its entry points beside its package, as
+# tests/thirdparty): known to this process and, through PYTHONPATH, to every Worker it starts.
+_INDEPENDENT = [str(p) for p in sorted((Path(__file__).resolve().parent.parent / "independent").glob("*/src"))]
+if _INDEPENDENT:
+    import os as _os
+    sys.path[1:1] = [p for p in _INDEPENDENT if p not in sys.path]
+    _os.environ["PYTHONPATH"] = _os.pathsep.join(
+        [*_INDEPENDENT, *[p for p in _os.environ.get("PYTHONPATH", "").split(_os.pathsep) if p and p not in _INDEPENDENT]])
+
 pytest_plugins = ["entelia.testing"]
 
 from deployment import deployment  # noqa: E402, F401
