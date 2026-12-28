@@ -31,6 +31,6 @@ def looked_up(out: dict) -> dict:
 
 def decide(name: list, req: dict, got: dict) -> dict:
     """The decision. ``name``: what it is the answer to, never the same twice."""
+    optional = {k: req[k] for k in ("under", "evidence", "note") if req.get(k) is not None}   # absent, never null (tool.md §4.2)
     return {"resolution_id": sha256(name), "call_id": req["call_id"], "disposition": req["disposition"], "by": req["by"],
-            "under": req.get("under"), "at": got["at"], "evidence": req.get("evidence"), "note": req.get("note"),
-            "basis": got["basis"], "retry": RETRY[req["disposition"]]}
+            "at": got["at"], **optional, "basis": got["basis"], "retry": RETRY[req["disposition"]]}

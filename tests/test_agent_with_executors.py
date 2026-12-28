@@ -254,13 +254,12 @@ def test_an_indep_model_worker_lost_mid_call_is_uncertain_and_settled_through_th
     [u] = r.agent().unsettled
     assert u.binding == r.agent().active_bindings["model"], u
     assert u.call_id in json.dumps(out), out
-    # evidence and note given: without them the Agent's Resolution carries ``evidence: null, note: null``, which
-    # tool.md §4.2 types ``evidence?: str``, ``note?: str``, and indep.model refuses ``bad_request`` (reported to the lead)
-    resolved = r.ask({"op": "resolve", "call_id": u.call_id, "disposition": "happened", "by": "alice",
-                      "evidence": "the provider's usage page shows the request", "note": "billed once"})
+    # no evidence and no note: the Resolution leaves both out (tool.md §4.2 `evidence?`, `note?`), never null
+    resolved = r.ask({"op": "resolve", "call_id": u.call_id, "disposition": "happened", "by": "alice"})
     assert resolved == {"ok": {"resolved": u.call_id}}, resolved
     assert r.agent().unsettled == [] and u.call_id in r.agent().settled
     [rec] = [c.req for c in r.s.sent(P.Call) if c.req["op"] == "record_resolution"]
     assert rec["call_id"] == u.call_id and rec["resolution"]["disposition"] == "happened"
+    assert not {"evidence", "note", "under"} & set(rec["resolution"]), rec
     [c] = [c for c in r.s.state("model").calls if c.get("call_id") == u.call_id]
     assert c["unsettled"] is False and c["resolution"]["resolution_id"] == rec["resolution"]["resolution_id"]
