@@ -1,0 +1,24 @@
+apiVersion: entelia.adventibus.com/v1
+kind: WorkerPackage
+metadata: {name: indep/model, version: 0.1.0}
+compatibility: {api: v1, sdk: ">=0.1"}
+interop: {sel: v1}
+programs:
+  - type: indep.model
+    entrypoint: "indep_model:Model"
+    provides: [model/v1]
+    description:
+      kind: model
+      operations:
+        infer:
+          description: One inference of the model this executor serves (model.md §4.1).
+          input_schema: {type: object, required: [messages], properties: {system: {type: string}, messages: {type: array}, tools: {type: array}, wait_s: {type: integer}}}
+        describe:
+          description: What this Model takes and has spent (model.md §4.2).
+          input_schema: {type: object}
+  - type: indep.model.wait
+    entrypoint: "indep_model:Wait"
+provides: []
+requires: []
+permissions: []
+runtime: {language: python}

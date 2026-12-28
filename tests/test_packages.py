@@ -31,7 +31,7 @@ EXPECTED = {
 
 
 def test_the_installed_packages_are_found_by_their_entry_points():
-    found = packages.installed()
+    found = {n: p for n, p in packages.installed().items() if n.startswith("entelia/")}  # SEL's own (independent/: not)
     assert {n: set(p.programs) for n, p in found.items()} == EXPECTED
     # the standard types together leave no interface to others: a property of this set, reported by
     # the diagnostic, never required of a Worker's environment (worker-package.md §4)

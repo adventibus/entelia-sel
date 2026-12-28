@@ -38,7 +38,8 @@ def programs() -> dict[str, type]:
         from acme_echo import Echo
     finally:
         sys.path.remove(str(HERE / "thirdparty"))
-    return {"acme.echo": Echo, **{t: packages.program(t) for p in packages.installed().values() for t in p.programs}}
+    return {"acme.echo": Echo, **{t: packages.program(t) for p in packages.installed().values()
+                                 if p.name.startswith("entelia/") for t in p.programs}}   # SEL's own types
 
 
 def digest(cls: type) -> str:

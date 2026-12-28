@@ -108,8 +108,27 @@ SEL = {
     "interaction": Impl("sel", ["entelia/interaction", "entelia/core"], _sel_interaction),
 }
 
-IMPLS: dict[str, list[Impl]] = {contract: [impl] for contract, impl in SEL.items()}
+# ---- independent implementations (independent/<name>/, written from Part I and the SDK only) ---------------------
+
+
+def _indep_model(ends, env):
+    ends.to("model", "use")
+    return {"model": ("indep.model", {
+        "target": {"endpoint": env.model_url}, "model": getattr(env, "model", "fake"),
+        "effect": getattr(env, "model_effect", "read"), "retry_s": getattr(env, "retry_s", 2),
+        "max_attempts": getattr(env, "max_attempts", 16), "budget": getattr(env, "budget", None),
+        "manage": ends.to("model", "manage")})}
+
+
+INDEPENDENT = {
+    "model": [Impl("indep", ["indep/model"], _indep_model)],
+}
+
+# Every test of tests/contract/test_contract_model.py applies to ``indep``: it declares no part of Part I not offered.
+
+IMPLS: dict[str, list[Impl]] = {contract: [impl, *INDEPENDENT.get(contract, [])] for contract, impl in SEL.items()}
 
 
 def of(contract: str) -> list[Impl]:
     return IMPLS[contract]
+

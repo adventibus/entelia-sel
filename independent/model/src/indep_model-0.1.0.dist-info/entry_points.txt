@@ -1,0 +1,3 @@
+[entelia.programs]
+indep.model = indep_model:Model
+indep.model.wait = indep_model:Wait
