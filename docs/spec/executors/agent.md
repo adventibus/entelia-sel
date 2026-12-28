@@ -254,6 +254,15 @@ To a helper, the Agent passes only what each binding's `delegation` allows:
   exactly the rights of the end duplicated, never more (a duplicate of a narrowed end keeps its narrowing); (2) the
   end carries no authority of the parent's own: no Workspace or Sandbox scope, no credential reference; (3) whoever
   binds it states it, and `inspect` shows it. The Model binding meets them; an MCP binding with a credential does not.
+  **[v0.1] Checked twice** (owner's decision, 28 December). *At bind* (a creation's `delegation`, a `configure` or
+  `task` binding, an offer), from what the binding says: only the `model`, a `listing:<name>` or an offer may be
+  `same` (every other role carries a scope, a credential or the parent's own authority: Workspace, Sandbox, Auth,
+  Interaction, the Registry, a Provider), and no tool entry it states (a listing's `rule`, an offer's `tools`) puts a
+  credential on a call; otherwise `bad_contract: delegation` (a creation stating it is not a valid initial state). *At
+  each delivery*, as the duplicate is made for a helper: the binding is still active and `same`, none of its tool
+  entries as they stand carries a credential, and a listing's source publishes in its latest `describe` that every
+  end carries the same rights (`ends: "open"`; a duplicate of a `bound` end carries nothing). If not, that helper gets
+  nothing of the binding (as `none`) and nothing is derived for it; the next delivery checks again.
 
 - **What a helper gets:** the Model, a narrowed Workspace end, a derived Auth end, and any binding whose `delegation`
   allows it, a listing source included [v0.1: a source's own description never decides it]. It never receives the
@@ -1650,6 +1659,14 @@ regression test, written first. New tests go to `tests/test_agent_wait.py` unles
     standard definition gives its target `delegation: {mcp: {narrow: {op: narrow}}}`. Format 8. Test:
     `tests/test_conversations.py::test_a_subagent_works_with_a_narrowed_workspace_and_its_own_auth_end` (unchanged),
     `tests/test_agent.py::test_a_creation_binding_passes_to_a_helper_as_its_creator_delegates_it`.
+
+16. **`same` is checked at bind and again at each delivery** (owner's decision, 28 December; I.3.3). At `faebed9` no
+    strict condition was checked: any binding stated `same` reached a helper as a duplicate, credentials included.
+    New: `harness.same_refusal` (the conditions), `harness.delegation_ok` (the shape); `Handlers.bindings_error` and
+    `op_offer_tool` refuse `bad_contract: delegation`; `Agent.check` refuses a creation whose `delegation` states
+    `same` for a role that may not have it; `Agent.withheld` re-checks at `make_helper`'s setup and again where the
+    duplicate is made. No state change. Tests (`tests/test_agent.py`):
+    `test_same_is_refused_at_bind_unless_its_strict_conditions_hold`; `test_same_is_checked_again_at_each_delivery`.
 
 ## Open questions
 

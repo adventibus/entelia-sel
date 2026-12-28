@@ -32,6 +32,34 @@ DELEGATION_SCHEMA = {"anyOf": [{"enum": ["none", "same"]},
                                {"type": "object", "additionalProperties": False, "required": ["narrow"],
                                 "properties": {"narrow": {"type": "object", "additionalProperties": False, "required": ["op"],
                                                           "properties": {"op": {"type": "string"}, "fields": {"type": "object"}}}}}]}
+def delegation_ok(d: Any) -> bool:
+    """``d`` is a ``delegation`` (``DELEGATION_SCHEMA``)."""
+    if d in ("none", "same"):
+        return True
+    n = d.get("narrow") if isinstance(d, dict) and set(d) == {"narrow"} else None
+    return isinstance(n, dict) and isinstance(n.get("op"), str) and set(n) <= {"op", "fields"} \
+        and isinstance(n.get("fields", {}), dict)
+
+
+def same_refusal(role: str, rule: Any = None, entries: Any = (), describe: Any = None, delivery: bool = False) -> str | None:
+    """Why ``same`` (I.3.3: a helper gets a duplicate) does not hold for a binding of ``role``, or None. At bind, from
+    what the binding says: only a Model, a listing or an offer may be duplicated (every other role carries a scope, a
+    credential, or the parent's own authority: its Workspace, Sandbox, Auth, Interaction, Registry, Providers), and none
+    of its tool entries (its ``rule``, its offer's ``entries``) puts a credential reference on a call. At each delivery
+    the same again over the entries as they stand, and for a listing its source's published ``describe`` says every end
+    carries the same rights (``ends: "open"``): a duplicate of a ``bound`` end carries nothing."""
+    if role == "model":
+        return None
+    if not role.startswith(("listing:", "offer:")):
+        return "not_duplicable"
+    if isinstance(rule, dict) and rule.get("credential") is not None \
+            or any(isinstance(e, dict) and e.get("credential") is not None for e in entries or ()):
+        return "credential"
+    if delivery and role.startswith("listing:") and (describe or {}).get("ends") != "open":
+        return "not_open"
+    return None
+
+
 FEATURES = {"workspace": True, "instructions": True, "skills": True, "tools": True, "listings": True, "sandbox": True,
             "helpers": True, "relay": False, "archive": True, "compaction": True, "model": True}
 UNKNOWN_MAX = 64                            # unsettled entries plus reserved calls (I.6.3)
