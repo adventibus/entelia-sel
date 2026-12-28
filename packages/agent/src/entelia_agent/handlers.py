@@ -217,6 +217,9 @@ class Handlers(Service[AgentState]):
             ref = v.get("end") if isinstance(v, dict) and "end" in v else v
             if not isinstance(role, str) or not ctx.owns(P.ep(ref)):
                 return "bad_binding"
+            if isinstance(v, dict) and "delegation" in v and (not H.delegation_ok(v["delegation"])
+                                                             or v["delegation"] == "same" and H.same_refusal(role, v.get("rule")) is not None):
+                return "bad_contract: delegation"   # I.3.3: ``same`` only under its strict conditions, checked at bind
         return None
 
     def take_bindings(self, ctx: Any, given: dict) -> list[str]:
@@ -393,6 +396,9 @@ class Handlers(Service[AgentState]):
             why = H.entry_error(e)
             if why is not None:
                 return self.refuse(ctx, job, f"bad_contract: {why}")
+        d = o.get("delegation", "none")
+        if not H.delegation_ok(d) or d == "same" and H.same_refusal("offer:", entries=tools) is not None:
+            return self.refuse(ctx, job, "bad_contract: delegation")    # I.3.3: checked when the offer is accepted
         prior = next((k for k, x in s.offers.items() if x.via == job.via and x.source == o["source"]), None)
         if (prior is None and o["revision"] != 1) or (prior is not None and o["revision"] != s.offers[prior].revision + 1):
             return self.refuse(ctx, job, "stale_revision")

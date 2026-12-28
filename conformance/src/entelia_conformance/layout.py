@@ -269,7 +269,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
     ("std.session", 9): user8,
     ("std.agent", 4): agent, ("std.agent", 5): agent5, ("std.agent", 6): agent6,
-    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
+    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("std.agent", 9): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

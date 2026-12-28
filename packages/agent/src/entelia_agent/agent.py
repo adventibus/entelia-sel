@@ -103,7 +103,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
     def check(self, before: AgentState | None, after: AgentState) -> bool:
         s = after
         if before is None:
-            return super().check(None, s) and P.env_kind(s.env) != "invalid" and s.handover in ("none", "creator", "separate")
+            return super().check(None, s) and P.env_kind(s.env) != "invalid" and s.handover in ("none", "creator", "separate") \
+                and all(v != "same" or H.same_refusal(F.role_of(s, k) if k in s.tools else k) is None   # I.3.3, at bind
+                        for k, v in s.delegation.items())
         purposes = [p.purpose for p in s.pending.values() if p.gen == (s.inference.id if s.inference else -1)]
         gone = {u.call_id for u in before.unsettled if u.call_id and not u.given} \
             - {*s.settled, *(u.call_id for u in s.unsettled if u.call_id)}
@@ -1297,6 +1299,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         kept = {"parts": a["parts"], "binding": p.binding} if "parts" in a else {}
         if "end" in a:
             if i.steer_shown == len(t.steer):
+                t.opaque = kept or None         # kept with the answer event, as an intermediate turn's (change 17)
                 return self.decide(t, a["end"], "completed")
             F.tell(s, "assistant", text=a["end"], calls=[], **kept)     # a steer not shown yet: not final
             if t.inferences >= H.limits(s)["turn_inferences"]:
@@ -1656,6 +1659,17 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         self.ask(ctx, now, c.end, req, P_.HELPER, helper=name, work=n)
         return 1
 
+    @staticmethod
+    def withheld(s: AgentState, role: str) -> str | None:
+        """Why the ``same`` binding of ``role`` may not reach a helper now (I.3.3, checked at each delivery), or None: its
+        strict conditions over its tool entries and its source's ``describe`` as they stand."""
+        bid = s.active_bindings.get(role)
+        b = s.held.get(bid) if bid is not None else None
+        if b is None:
+            return "unbound"
+        entries = [x.entry for x in s.tool_table.values() if x.binding == bid]
+        return H.same_refusal(role, b.rule, entries, s.describes.get(bid), delivery=True)
+
     def make_helper(self, ctx: TransitionContext[AgentState], now: int, n: str, w: Work, inp: dict, once: bool) -> int:
         """``agent__task``/``agent__start``, one step per activation: ``prov``; then the setup ends (Workspace ``narrow``,
         a listing's end only as its ``delegation`` allows: ``narrow {tools}`` or, under ``same``, a duplicate; Auth
@@ -1695,7 +1709,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
                     continue
                 names = [t for t, x in s.tool_table.items() if x.binding == bid and (allow is None or t in allow)]
                 narrow = isinstance(b.delegation, dict) and "narrow" in b.delegation
-                if not names or b.delegation != "same" and not narrow:
+                if not names or b.delegation != "same" and not narrow or b.delegation == "same" and self.withheld(s, role) is not None:
                     continue                    # I.3.3: only as the binding's delegation allows; ``none`` passes nothing
                 resources |= {s.tool_table[t].entry["credential"]["resource"] for t in names if s.tool_table[t].entry.get("credential")}
                 if b.delegation == "same":
@@ -1719,7 +1733,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             ends["model"] = ctx.duplicate(model.end)
         for role in spec.get("same") or []:
             b = H.active(s, role)
-            if b is not None:
+            if b is not None and b.delegation == "same" and self.withheld(s, role) is None:  # checked again as it is sent
                 ends[role] = ctx.duplicate(b.end)
         given = {r: P.ref(e) for r, e in ends.items()}
         if H.relay_on(s):                                               # its questions come back through the Agent
@@ -1784,10 +1798,12 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if s.turn is None or not self.outcome(s):
             return self.go(ctx, now, self.home(s))
         t = s.turn
+        opaque: dict = {}
         if s.closer is not None or t.stopped:
             text, status, reason = "the turn was stopped", "stopped", None
         elif t.end is not None:
             text, status, reason = t.end, t.status, t.reason
+            opaque = t.opaque or {} if status == "completed" else {}
         else:
             text, status, reason = f"the model cannot be had: {self.model_failed(s)}"[:500], "failed", "no_model"
         s.inference, s.compaction = None, None                          # late answers are dropped by H37, H38
@@ -1796,8 +1812,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if s.closer is None:
                 s.closer = Closer()
             s.closer.task, s.closer.result, s.closer.seq, s.closer.text = t.job, said, t.seq, text
+            s.closer.opaque = opaque or None
         else:
-            F.tell(s, "answer", text=text)
+            F.tell(s, "answer", text=text, **opaque)
             untold = [u for u in s.unsettled if not u.told and not u.given]
             for u in untold:
                 u.told = True
@@ -2200,7 +2217,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         designated = s.handover_ep if via is None and s.handover_ep is not None and self.there(ctx, s.handover_ep) else None
         to = via or designated
         if cl.task is not None and cl.text is not None:
-            F.tell(s, "answer", text=cl.text)
+            F.tell(s, "answer", text=cl.text, **(cl.opaque or {}))
         handed = self.hand(ctx, to, last=True)
         self.given_up_ends(ctx, to, s.leftovers)
         leftovers = self.shown_leftovers(s)

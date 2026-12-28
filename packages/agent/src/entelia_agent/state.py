@@ -162,7 +162,7 @@ class Skill(State):
 
 
 class Turn(State):
-    omit_defaults = ("calls", "inferences", "stopped", "end", "reason", "steer", "compact_failed")
+    omit_defaults = ("calls", "inferences", "stopped", "end", "reason", "steer", "compact_failed", "opaque")
     job: Job
     seq: int
     calls: int = 0
@@ -173,6 +173,7 @@ class Turn(State):
     reason: str | None = None
     steer: list[str] = []
     compact_failed: bool = False
+    opaque: dict | None = None              # the final answer's opaque parts and the Model binding that made them
 
 
 class Inference(State):
@@ -319,13 +320,14 @@ class Relay(State):
 
 
 class Closer(State):
-    omit_defaults = ("job", "task", "result", "seq", "text", "stop")
+    omit_defaults = ("job", "task", "result", "seq", "text", "stop", "opaque")
     job: Job | None = None                  # the ``close``
     task: Job | None = None                 # the ``task`` whose turn ended, answered last with ``result``
     result: dict | None = None
     seq: int | None = None                  # that turn's sequence, and its whole text: its answer event comes with
     text: str | None = None                 # the last answer (B3)
     stop: Endpoint | None = None            # a ``Stop``'s end
+    opaque: dict | None = None              # that answer's opaque parts with their binding, kept in its event
 
 
 class Narrow(State):
@@ -359,7 +361,7 @@ class Plan(State):
 
 
 class AgentState(ServiceState):
-    format: int = 8
+    format: int = 9
     phase: Phase = Phase.IDLE
     clock: int = 0                                      # the committed time (ms): never decreases (II.5.0, Time)
 

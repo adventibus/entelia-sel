@@ -8,6 +8,12 @@ A policy for one type is ``{"init": template, "overrides": {field: schema}, "all
   ``{"$ref": "grant:<name>"}`` (``<name>``: one of the provider's grants). Object tokens are
   untouched by a registry's ``create``, which substitutes only the texts ``"$self"`` and
   ``"$grant:…"``, so a provider's templates pass through the definition that creates it.
+- **Only the executor made now is filled** (provider.md §2). A template is filled for the one executor a ``prov``
+  makes: its object tokens at any depth are that executor's ends. A subtree marked ``{"$template": value}`` is not
+  this executor's: it is data for a Provider made here to use later (a ``std.provider`` child's ``policies``), so
+  filling takes the marker off, one level, and keeps ``value`` exactly as written, its tokens unresolved and not
+  counted among the ends this one needs. A further ``$template`` inside it is the next level's. So a right this
+  Provider holds never ends up inside a template another Provider fills.
 - the **overrides** are the fields a caller may set, each with a schema; ``all``, optional, is a
   schema over the final parameters — the template with the caller's ``def`` over it, every end
   token standing for an end — for rules across fields. Schemas are checked by the SDK's
@@ -34,11 +40,19 @@ from entelia import initialization
 from entelia.initialization import InitError
 
 
+TEMPLATE = "$template"
+
+
+def is_template(v: Any) -> bool:
+    """A subtree marked as a later Provider's template: ``{"$template": value}``."""
+    return isinstance(v, dict) and set(v) == {TEMPLATE}
+
+
 def is_token(v: Any) -> bool:
     """An end token of either form: an object ``{"$ref": …}`` or a text ``"$self"``,
-    ``"$handover"``, ``"$grant:…"``."""
+    ``"$handover"``, ``"$grant:…"``; for a caller, a ``$template`` marker counts as one."""
     if isinstance(v, dict):
-        return "$ref" in v
+        return "$ref" in v or TEMPLATE in v
     return isinstance(v, str) and (v in ("$self", "$handover") or v.startswith("$grant:"))
 
 
@@ -59,8 +73,10 @@ def has_token(v: Any) -> bool:
 
 
 def tokens(v: Any) -> set[str]:
-    """The object tokens of a template: ``{"self", "handover", "grant:<name>", …}``."""
+    """The object tokens of a template: ``{"self", "handover", "grant:<name>", …}``; none inside a ``$template``."""
     if isinstance(v, dict):
+        if is_template(v):
+            return set()
         if "$ref" in v:
             return {v["$ref"]} if isinstance(v["$ref"], str) else {""}
         return set().union(*(tokens(w) for w in v.values())) if v else set()
@@ -70,14 +86,26 @@ def tokens(v: Any) -> set[str]:
 
 
 def fill(v: Any, ends: dict[str, Any]) -> Any:
-    """The template with every object token replaced by ``ends[token]``."""
+    """The template with every object token replaced by ``ends[token]``; a ``$template`` subtree unmarked and kept
+    as written."""
     if isinstance(v, dict):
+        if is_template(v):
+            return v[TEMPLATE]
         if "$ref" in v:
             return ends[v["$ref"]]
         return {k: fill(w, ends) for k, w in v.items()}
     if isinstance(v, list):
         return [fill(w, ends) for w in v]
     return v
+
+
+def stray_marker(v: Any) -> bool:
+    """A ``$template`` key beside other keys, outside any ``$template`` (inside one it is the next level's)."""
+    if isinstance(v, dict):
+        if is_template(v):
+            return False
+        return TEMPLATE in v or any(stray_marker(w) for w in v.values())
+    return isinstance(v, list) and any(stray_marker(w) for w in v)
 
 
 def valid(value: Any, schema: Any) -> bool:
@@ -94,6 +122,8 @@ def malformed(pol: Any) -> str | None:
     if not isinstance(pol, dict) or not set(pol) <= {"init", "overrides", "all", "manage"} \
             or not isinstance(pol.get("overrides") or {}, dict) or not isinstance(pol.get("manage", False), bool):
         return "a policy is {init, overrides, all?, manage?: bool}"
+    if stray_marker(pol.get("init")):
+        return "a $template marker is the only key of its map"
     try:
         for field, schema in (pol.get("overrides") or {}).items():
             initialization.check_schema(schema, f"overrides.{field}")

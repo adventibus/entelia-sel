@@ -393,6 +393,38 @@ def test_a_caller_lent_g_cannot_stop_a_managed_child():
     judged(s, ("other",))
 
 
+# ---- provider.md II.9 change 5: only the executor made now is filled; a `$template` is the next Provider's --------------
+
+
+NESTED = {"std.provider": {"init": {"parent": REF("handover"), "policies": {"$template": {
+    W: {"init": {"environment": REF("handover"), "admins": [REF("self")]}, "overrides": {}}}}}, "overrides": {}}}
+
+
+def test_a_nested_template_is_not_resolved_and_a_top_level_ref_is():
+    """change 5: the child Provider's ``parent`` (a top-level token) is filled with the dual of ``g``; the template
+    marked ``$template`` reaches it unmarked and exactly as written, its ``self`` and ``handover`` unresolved and not
+    this Provider's to keep; the child fills them for its own child, with its own ends."""
+    s = made(NESTED)
+    g = P.ep(ask(s, s.p, (1, {"op": "prov", "type": "std.provider"}))[1]["ok"]["ep"])
+    (sub,) = [n for n in s.named("std.provider") if n != "prov"]
+    child = s.state(sub)
+    assert child.parent == g.dual
+    assert child.policies == {W: {"init": {"environment": REF("handover"), "admins": [REF("self")]}, "overrides": {}}}
+    assert kept(s) == set(s.state("prov").below), "only the admin channel below: no spawn end kept for the nested self"
+    g2 = P.ep(ask(s, g, (2, {"op": "prov", "type": W}))[2]["ok"]["ep"])
+    (reg,) = s.named(W)
+    assert s.state(reg).environment == g2.dual and {a.dual for a in s.state(reg).admins} <= s.executors[sub].endpoints
+    judged(s)
+
+
+def test_a_template_marker_beside_other_keys_is_a_malformed_policy():
+    """change 5: ``{"$template": …}`` is a marker only alone in its map; a caller can never send one."""
+    bad = {"std.provider": {"init": {"policies": {"$template": {}, "x": 1}}, "overrides": {}}}
+    s = made(bad)
+    assert ask(s, s.p, (1, {"op": "prov", "type": "std.provider"})) == {1: P.refused("bad_policy")}
+    judged(s)
+
+
 # ---- provider.md II.9 change 2: a silent Provider below (Pattern B) ----------------------------------------------------
 
 

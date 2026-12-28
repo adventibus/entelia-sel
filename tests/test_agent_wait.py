@@ -509,3 +509,32 @@ def test_the_agent_never_reads_opaque_parts():
         sim.settle()
         runs.append(([x for x in sim.sent if x[0] not in ("model", "narrowed")], [r["out"] for r in sim.replies]))
     assert runs[0] == runs[1] == runs[2]
+
+
+def test_a_final_answers_opaque_parts_are_kept_in_the_conversation_record():
+    """agent.md change 17: the final answer's thinking parts are kept with its answer event, as an intermediate turn's
+    are with its assistant event: unread, with the Model binding that made them, sent back unchanged to that Model in
+    the next turn; the answer's text is the caller's as before. A ``task``'s answer, told with its last answer, too."""
+    seen: list = []
+    final = [OPAQUE, {"type": "text", "text": "hello"}]
+
+    def script(req: dict) -> dict:
+        seen.append(req["messages"])
+        return result(parts=final)
+    world = World(script)
+    sim = make(world.script, world)
+    sim.call(1, {"op": "message", "text": "hi"})
+    sim.settle()
+    assert said(sim, 1)["text"] == "hello"
+    [answer] = [e for e in sim.s.events if e["kind"] == "answer"]
+    assert answer["parts"] == final and answer["binding"] == sim.s.active_bindings["model"] and answer["text"] == "hello"
+    sim.call(2, {"op": "message", "text": "again"})
+    sim.settle()
+    assert [m for m in seen[-1] if m["role"] == "assistant"] == [{"role": "assistant", "parts": final}]
+    world = World(script)
+    sim = make(world.script, world, once=True)
+    sim.call(1, {"op": "task", "text": "hi"})
+    sim.settle()
+    assert said(sim, 1)["text"] == "hello"
+    [answer] = [e for e in sim.s.events if e["kind"] == "answer"]
+    assert answer["parts"] == final

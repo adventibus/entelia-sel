@@ -88,6 +88,29 @@ def test_each_provider_gets_an_admin_end_and_withdrawal_is_its_committed_policy(
     assert p["changes"] == []     # no provider below lacks a change (P8)
 
 
+def test_a_withdrawal_reaches_a_sessions_agents_provider_before_the_admins_ok(deployment):
+    """session.md change 1: a session's ``agents`` and ``sandbox`` Providers are provisioned by ``prov`` of the managed
+    ``session_agents`` and ``session_sandboxes``, so each is below one of them: it got its policies from the
+    ``$template`` unresolved (provider.md change 5), its ``parent`` is the dual of its registry entry, and a withdrawal
+    through the Admin User's end is acknowledged ``complete`` only once the session's Provider applied it."""
+    d = deployment
+    sid = d.session(ALICE)
+    (agents,) = [x for x in providers(d).values() if "std.agent" in x["policies"] and x.get("parent") is not None]
+    (boxes,) = [x for x in providers(d).values() if "std.sandbox" in x["policies"] and x.get("parent") is not None]
+    assert boxes["policies"]["std.sandbox"]["init"]["spawn"] == {"$ref": "self"}  # the session Provider's to fill
+    assert boxes["policies"]["std.sandbox"]["init"]["handover"] == {"$ref": "handover"}
+    assert agents["withdrawn"] == [] and agents["admin"] is not None
+    end = "bootstrap:run:admin:session_agents"
+    w1 = {"op": "withdraw", "types": ["std.agent"], "version": 1}
+    assert d.admin("sa-w1", end, w1) == {"ok": {"version": 1, "withdrawn": ["std.agent"], "complete": True}}
+    (agents,) = [x for x in providers(d).values() if "std.agent" in x["policies"] and x.get("parent") is not None]
+    assert agents["withdrawn"] == ["std.agent"] and agents["policy_version"] == 1  # applied before the ok
+    page = d.admin("sa-p", end, {"op": "policy"})["ok"]
+    assert page["complete"] == 1 and [b["version"] for b in page["subs"]] == [1]
+    assert d.admin("sa-a2", end, {"op": "allow", "types": ["std.agent"], "version": 2})["ok"]["complete"] is True
+    assert d.call("GET", f"/v1/sessions/{sid}", ALICE)[0] == 200
+
+
 def test_the_admin_user_holds_auths_settlement_end_and_it_only_settles(deployment):
     """admin.md B.9 change 3: the bootstrap gives the Admin User ``bootstrap:run:settle:auth``, through which Auth's
     ``unsettled`` and ``resolve`` answer and ``session``, ``revoke`` and ``grantAdmin`` are refused ``not_permitted``."""

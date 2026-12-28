@@ -705,6 +705,71 @@ def test_a_creation_binding_passes_to_a_helper_as_its_creator_delegates_it():
         assert (("mcp", {"op": "narrow", "tools": ["word_stats"]}) in sim.sent) is gets
 
 
+def test_same_is_refused_at_bind_unless_its_strict_conditions_hold():
+    """I.3.3, owner's decision of 28 December: ``same`` is checked when the binding or offer is accepted, refused
+    ``bad_contract: delegation``: a role that carries a scope, a credential or the parent's own authority; a listing
+    rule or an offer entry that puts a credential on its calls. A creation stating it for such a role is no state."""
+    sim = helpers(lambda req: result("x"))
+    other = sim.give("workspace")
+    sim.call(1, {"op": "configure", "bindings": {"workspace": {"end": P.ref(other), "delegation": "same"}}})
+    sim.call(2, {"op": "configure", "bindings": {"listing:more": {"end": P.ref(sim.give("mcp")), "delegation": "same",
+                                                                   "rule": MCP_LISTING}}})
+    sim.call(3, {"op": "configure", "bindings": {"listing:more": {"end": P.ref(sim.give("mcp")), "delegation": "always"}}})
+    entry = {"name": "op", "description": "d", "operation": "op", "input_schema": {"type": "object"}, "answer": "result"}
+    offer = lambda end, *entries: {"source": "s", "revision": 1, "endpoint": P.ref(end), "delegation": "same", "tools": list(entries)}  # noqa: E731
+    sim.call(4, {"op": "offer_tool", "offer": offer(sim.give("mcp"), {**entry, "credential": {"resource": "r", "field": "c"}})})
+    sim.call(5, {"op": "offer_tool", "offer": offer(sim.give("mcp"), entry)})
+    sim.call(6, {"op": "configure", "bindings": {"listing:more": {"end": P.ref(sim.give("mcp")), "delegation": "same"}}})
+    sim.settle()
+    for k in (1, 2, 3, 4):
+        assert sim.out(k) == P.refused("bad_contract: delegation"), k
+    assert "ok" in sim.out(5) and "ok" in sim.out(6)       # what is known at bind holds; checked again at delivery
+    assert sim.s.held[sim.s.active_bindings["listing:more"]].delegation == "same"
+    assert not Agent().check(None, AgentState(delegation={"workspace": "same"}))
+    assert not Agent().check(None, AgentState(delegation={"registry": "same"}))
+    assert Agent().check(None, AgentState(delegation={"model": "same", "workspace": NARROW}))
+
+
+def open_mcp(credential: bool):
+    """An MCP source whose ends all carry the same rights (``ends: open``), its listing rule with or without a credential."""
+    rule = MCP_LISTING if credential else {k: v for k, v in MCP_LISTING.items() if k != "credential"}
+
+    def mcp(req: dict) -> Any:
+        if req["op"] == "describe":
+            return P.ok({"resource": "mcp", "ends": "open", "listing": rule, "effects": {"class": "write"}})
+        if req["op"] == "list":
+            return P.ok({"tools": [{"name": "word_stats", "description": "words", "input_schema": {"type": "object"}, "digest": "d1"}]})
+        return P.ok({"content": [{"type": "text", "text": "7 words"}]})
+    return mcp
+
+
+def test_same_is_checked_again_at_each_delivery():
+    """I.3.3: a ``same`` listing accepted at bind reaches a helper as a duplicate only if, as it is sent, its source
+    publishes ``ends: open`` and none of its entries carries a credential; a ``bound`` source, or a rule with a
+    credential learnt after the bind, withholds it (and nothing is derived for it), and the next delivery checks again."""
+    task = ("agent__task", {"text": "sum", "allow": ["mcp__word_stats"]})
+    for mcp, gets in ((None, False), (open_mcp(credential=True), False), (open_mcp(credential=False), True)):
+        world = World(calling(task), entries=[["model", {"kind": "model"}], ["agents", {"kind": "agents"}]])
+        if mcp is not None:
+            world.mcp = mcp  # type: ignore[method-assign]
+        sim = make(world.script, world, ends={"workspace": WS, "mcp": MCP, "auth": AUTH}, delegation={"mcp": "same"})
+        sim.call(1, {"op": "message", "text": "delegate"})
+        sim.settle()
+        assert sim.s.held[sim.s.active_bindings["listing:mcp"]].delegation == "same"
+        [req] = [r for n, r in sim.sent if n == "child" and r["op"] == "task"]
+        assert ("listing:mcp" in req["bindings"]) is gets, mcp
+        assert not any(n == "mcp" and r["op"] in ("narrow", "derive") for n, r in sim.sent)   # a duplicate or nothing
+        assert (("auth", {"op": "derive", "grants": []}) in sim.sent) is True
+    # the same Agent, its source now publishing ``bound`` (as a later describe says): the next delivery withholds it
+    bid = sim.s.active_bindings["listing:mcp"]
+    sim.s.describes[bid] = {**sim.s.describes[bid], "ends": "bound"}
+    assert Agent.withheld(sim.s, "listing:mcp") == "not_open"
+    sim.call(2, {"op": "message", "text": "delegate again"})
+    sim.settle()
+    tasks = [r for n, r in sim.sent if n == "child" and r["op"] == "task"]
+    assert len(tasks) == 2 and "listing:mcp" in tasks[0]["bindings"] and "listing:mcp" not in tasks[1]["bindings"]
+
+
 def test_a_helper_gets_a_narrowed_workspace_derived_ends_and_its_task_and_its_answer_is_the_result():
     """[change 12] the listing's end by its ``delegation`` (``narrow``), not the source's ``describe.ends``."""
     sim = helpers(calling(("agent__task", {"text": "sum", "prefix": "notes", "allow": ["mcp__word_stats"]})), NARROW)
