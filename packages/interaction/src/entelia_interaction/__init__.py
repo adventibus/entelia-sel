@@ -358,7 +358,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             return ctx.enter(RESOLVE)
         if self.withdrawable(ctx):
             return ctx.enter(WITHDRAW)
-        if self.wake_plan(s, timing.clock()) != (None, []):
+        if self.wake_plan(s, timing.clock()) != timing.NOTHING:
             return ctx.enter(WAKE)
         if s.stopping and self.quiet(ctx):
             return ctx.enter(ENDING)
@@ -411,7 +411,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         gives a tracked one's end back. Next: ``SERVE``."""
         s, now = ctx.state, timing.clock()
         self.upkeep(ctx)
-        until, back = self.wake_plan(s, now)
+        until, back, earlier = self.wake_plan(s, now)
         for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
             if self.there(ctx, w.ep):
                 ctx.transfer(w.ep, via=w.ep)
@@ -420,6 +420,10 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
             s.wait_seq += 1
             s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", {"until_ms": until, "id": s.wait_seq}), until))
             s.last_spawn_ms = now
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            w, t = earlier
+            ctx.send(w.ep, P.Earlier(t))
+            s.waits = timing.retimed(s.waits, w, t)
         ctx.enter(SERVE)
 
     @state(ENDING)
@@ -466,7 +470,7 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
                 out.append((iota, k))
         return out
 
-    def wake_plan(self, s: InteractionState, now: int) -> tuple[int | None, list[WaitRec]]:
+    def wake_plan(self, s: InteractionState, now: int) -> timing.Plan:
         """``timing.wait_plan`` over the expiries of the pending questions not withdrawn. Pure."""
         expiries = [q.expires_at for q in s.questions.values()
                     if not q.withdrawn and (k := self.under(s, q)) is not None and k.st is St.INTENT]

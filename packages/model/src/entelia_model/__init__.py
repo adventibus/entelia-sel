@@ -10,8 +10,10 @@ of a call (``dedup_ttl_ms``, ``effect_deadline_ms``); never a Worker's configura
 state** (model.md §6): before each backend call the call's ``Try.attempts`` is committed, so an attempt a lost Worker
 made counts too, and a call gets at most ``max_attempts``. A passing failure is retried within ``retry_s`` from the
 committed ``Try.since``; a call waiting for its next attempt never holds up the others, and its next attempt is woken by
-a ``std.wait`` that ``RETRY`` keeps (timing.md Pattern B). ``spent`` counts what committed answers' ``usage`` said, and
-a spent ``budget`` refuses before anything is sent.
+a ``std.wait`` that ``RETRY`` keeps (timing.md Pattern B). The ``budget`` is a limit on **confirmed usage**, not a cost
+cap: ``spent`` counts only what recorded answers' ``usage`` said (the usage of an answer that was lost, cut or never
+reported, or of a Worker that crashed mid-call, is not counted), and a spent ``budget`` refuses before anything is
+sent. ``max_attempts`` bounds the uncounted attempts.
 
 Control states (``step``; model.md §II.5), one responsibility each, its own on the library (``entelia_std.tool``):
 ``SERVE`` (each new call served once: an ``infer`` attempted once), ``RECOVER`` and ``ADOPT``; ``RETRY`` (each due
@@ -30,7 +32,7 @@ from entelia.errors import ActivationOver
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, State, TransitionContext, handle, state
 
-from entelia_std import decimals, runtime, timing
+from entelia_std import bounds, decimals, effects, runtime, timing
 from entelia_std import protocol as P
 from entelia_std.jcs import sha256
 from entelia_std.keyed import Job
@@ -79,7 +81,10 @@ def poster(stream: Any, attempt: int) -> Any:
 
 class Try(State):
     """An ``infer`` job in ``work`` with an attempt counted (model.md §II.4). ``next`` is null while an attempt is under
-    way: one found so at an activation's start is an attempt a lost Worker left, which counts and may have landed."""
+    way: one found so at an activation's start is an attempt a lost Worker left, which counts and may have landed.
+    ``effect`` and ``dedup_ttl_ms`` are what the call was recorded under at its first attempt: every later attempt, a lost
+    Worker's recovery and the class its ledger row and ``uncertain`` answer carry read them, never the executor's values
+    now nor a Worker's configuration."""
     via: Endpoint
     key: int | str
     attempts: int                   # attempts counted so far, each committed before its backend call
@@ -87,13 +92,16 @@ class Try(State):
     next: int | None = None         # the earliest time of its next attempt (ms); null while one is under way
     last: str = "unavailable"       # what a passed bound answers it: ``rate_limited`` after a 429, else ``unavailable``
     landed: bool = False            # an attempt may have taken effect (a non-read class): giving up is then ``uncertain``
+    effect: str = "read"            # the class the call is recorded under, taken at its first attempt; never changes
+    dedup_ttl_ms: int | None = None  # the backend's guarantee taken with it (``deduplicated``); never changes
 
 
 class Spent(State):
-    """What committed answers' ``usage`` counted (model.md §6): input and output tokens, and their cost at the budget's
-    prices (a decimal text)."""
+    """The confirmed usage (model.md §6): what recorded answers' ``usage`` counted, input and output tokens, and those
+    tokens priced at the budget's prices (a decimal text). Usage no recorded answer reported is not in it: this is not
+    what the backend may bill."""
     tokens: int = 0
-    cost: str = "0"
+    priced: str = "0"
 
 
 _COUNT = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
@@ -105,7 +113,7 @@ RETRY_S_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 86_400}
 ATTEMPTS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 64}
 DECIMAL = {"type": "string", "pattern": "^(0|[1-9][0-9]{0,17})([.][0-9]{1,12})?$"}
 BUDGET_SCHEMA = {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": False, "properties": {
-    "tokens": {"type": "integer", "minimum": 1}, "cost": DECIMAL,
+    "tokens": {"type": "integer", "minimum": 1}, "priced": DECIMAL,
     "price": {"type": "object", "additionalProperties": False, "required": ["input", "output"],
               "properties": {"input": DECIMAL, "output": DECIMAL}}}}]}
 MS_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
@@ -117,20 +125,21 @@ def is_decimal(v: Any) -> bool:
 
 
 def budget_ok(b: Any) -> bool:
-    """A ``Budget`` (model.md §4.2): ``{tokens?, cost?, price?}``, a cost only with its prices; or none."""
+    """A ``Budget`` (model.md §4.2), a limit on confirmed usage: ``{tokens?, priced?, price?}``, ``priced`` only with its
+    prices; or none."""
     if b is None:
         return True
-    if not isinstance(b, dict) or not set(b) <= {"tokens", "cost", "price"}:
+    if not isinstance(b, dict) or not set(b) <= {"tokens", "priced", "price"}:
         return False
     price = b.get("price")
     return ("tokens" not in b or type(b["tokens"]) is int and b["tokens"] >= 1) \
-        and ("cost" not in b or is_decimal(b["cost"]) and price is not None) \
+        and ("priced" not in b or is_decimal(b["priced"]) and price is not None) \
         and (price is None or isinstance(price, dict) and set(price) == {"input", "output"} and all(map(is_decimal, price.values())))
 
 
 class ModelState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step", "trying", "stopping", "spent")
-    format: int = 7
+    format: int = 8
     step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, RETRY, ENDING, ENDED
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
@@ -139,8 +148,8 @@ class ModelState(ToolState):
     limits: dict = {}  # context_tokens, output_tokens, input_parts, tools, streaming: as the creator gave them
     retry_s: int | None = 600  # the bound on retrying passing failures, from a call's first attempt; null: retrying off
     max_attempts: int = MAX_ATTEMPTS  # the most attempts of one call, lost Workers' included
-    budget: dict | None = None  # the executor's spending limit: ``{tokens?, cost?, price?}``
-    spent: Spent = Spent()  # what committed answers' ``usage`` counted; only grows
+    budget: dict | None = None  # the executor's limit on confirmed usage: ``{tokens?, priced?, price?}``; not a cost cap
+    spent: Spent = Spent()  # the confirmed usage: what recorded answers' ``usage`` counted; only grows
     fallback: bool = False  # whether the provider's own fallback may be asked for
     manage: Endpoint | None = None  # the management end: ``describe`` and ``Stop`` only; never lent
     dedup_ttl_ms: int | None = None  # how long the backend knows an idempotency key (``deduplicated``): the creator's,
@@ -185,15 +194,18 @@ class Model(ToolService[ModelState]):
                 and type(after.max_attempts) is int and 1 <= after.max_attempts <= 64
                 and (after.retry_s is None or type(after.retry_s) is int and 1 <= after.retry_s <= 86_400)
                 and budget_ok(after.budget) and type(after.spent.tokens) is int and after.spent.tokens >= 0
-                and is_decimal(after.spent.cost)
-                and all(1 <= t.attempts <= after.max_attempts for t in after.trying)
+                and is_decimal(after.spent.priced)
+                and all(1 <= t.attempts <= after.max_attempts and t.effect in CLASSES and t.effect != "nonrepeatable"
+                        for t in after.trying)
                 and all(any((j.via, j.key) == (t.via, t.key) for j in after.work) for t in after.trying)):
             return False
         return before is None or stricter(before.effect, after.effect) == after.effect \
             and all(getattr(before, f) == getattr(after, f) for f in self.FIXED) \
-            and after.spent.tokens >= before.spent.tokens and Decimal(after.spent.cost) >= Decimal(before.spent.cost) \
+            and after.spent.tokens >= before.spent.tokens and Decimal(after.spent.priced) >= Decimal(before.spent.priced) \
             and after.manage in (before.manage, None) and before.dedup_ttl_ms in (None, after.dedup_ttl_ms) \
-            and (not before.stopping or after.stopping) and (after.stopping or after.step not in (ENDING, ENDED))
+            and (not before.stopping or after.stopping) and (after.stopping or after.step not in (ENDING, ENDED)) \
+            and all((t.since, t.effect, t.dedup_ttl_ms) == (b.since, b.effect, b.dedup_ttl_ms)
+                    for t in after.trying for b in before.trying if (t.via, t.key) == (b.via, b.key))
 
     def class_of(self, s: ModelState) -> str:
         return s.effect
@@ -239,7 +251,7 @@ class Model(ToolService[ModelState]):
         base = super().described(s)
         base["effects"]["repeat_safe"] = ["infer"] if s.effect == "read" else []   # a second charge excluded (§6)
         return {"model": s.model, **self.limits_of(s), "options": s.options, "retry_s": s.retry_s,
-                "max_attempts": s.max_attempts, "budget": s.budget, "spent": {"tokens": s.spent.tokens, "cost": s.spent.cost},
+                "max_attempts": s.max_attempts, "budget": s.budget, "spent": {"tokens": s.spent.tokens, "priced": s.spent.priced},
                 "fallback": s.fallback, **base, "timed": {"retry_s": s.retry_s, "adopt_ms": s.adopt_ms}}
 
     # ---- what arrives (§II.4) -------------------------------------------------------------------------------
@@ -287,7 +299,7 @@ class Model(ToolService[ModelState]):
         """A ``Try`` to look at now: its next attempt has come, a lost Worker left one under way, or its caller is gone."""
         return t.next is None or t.next <= now or not self.there(ctx, t.via)
 
-    def retry_plan(self, ctx: TransitionContext[ModelState], now: int) -> tuple[int | None, list]:
+    def retry_plan(self, ctx: TransitionContext[ModelState], now: int) -> timing.Plan:
         """The retry Wait to spawn and those to give back: ``wait_plan`` over every ``Try.next``, none while ``stopping``."""
         s = ctx.state
         return self.wait_plan(ctx, RETRYING, [] if s.stopping else [t.next for t in s.trying], now)
@@ -298,10 +310,11 @@ class Model(ToolService[ModelState]):
 
     @staticmethod
     def exhausted(s: ModelState) -> bool:
-        """The ``budget`` is spent (counted use only, model.md §6)."""
+        """The ``budget`` is spent: the confirmed usage has reached it (model.md §6). Usage no recorded answer reported
+        is not counted, so this bounds confirmed usage, never the bill."""
         b = s.budget
         return b is not None and ("tokens" in b and s.spent.tokens >= b["tokens"]
-                                  or "cost" in b and Decimal(s.spent.cost) >= Decimal(b["cost"]))
+                                  or "priced" in b and Decimal(s.spent.priced) >= Decimal(b["priced"]))
 
     # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
 
@@ -327,7 +340,7 @@ class Model(ToolService[ModelState]):
         """``SERVE`` (d), a pure lookup, in order: a ``Try`` due, or the retry Wait to change → ``RETRY`` (not while
         ``stopping``); ``stopping`` with only calls with a ``Try`` left → ``ENDING``; the adoption due → ``ADOPT``."""
         s, now = ctx.state, timing.clock()
-        if not s.stopping and (any(self.due(ctx, t, now) for t in s.trying) or self.retry_plan(ctx, now) != (None, [])):
+        if not s.stopping and (any(self.due(ctx, t, now) for t in s.trying) or self.retry_plan(ctx, now) != timing.NOTHING):
             return RETRY
         if s.stopping and len(s.work) == len(s.trying):
             return ENDING
@@ -401,7 +414,7 @@ class Model(ToolService[ModelState]):
             self.count_lost(s)
             for t in list(s.trying):
                 self.give_up(ctx, self.job_of(s, t), t, "ending")
-            self.keep_wait(ctx, None, None, list(s.waits), timing.clock())
+            self.keep_wait(ctx, None, None, list(s.waits), None, timing.clock())
             ctx.commit()
         for e in list(ctx.view.endpoints):                          # (c) calling, resolver and ``manage``
             if not ctx.owns(e):             # closed with its other end just before
@@ -421,7 +434,7 @@ class Model(ToolService[ModelState]):
 
     # ---- the steps the states take --------------------------------------------------------------------------
 
-    def keep_wait(self, ctx: TransitionContext[ModelState], duty: str | None, until: int | None, back: list,
+    def keep_wait(self, ctx: TransitionContext[ModelState], duty: str | None, until: int | None, back: list, earlier,
                   now: int) -> None:
         """What a ``wait_plan`` said, done by the state that owns the duty: each Wait given back (its end over itself;
         one already back with its ``woke`` is only dropped), and the new one spawned and tracked."""
@@ -433,12 +446,14 @@ class Model(ToolService[ModelState]):
         if until is not None and duty is not None:
             wid = self.next_wait_id(s, duty)
             self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
 
     def count_lost(self, s: ModelState) -> None:
         """A ``Try`` with no ``next`` at an activation's start is an attempt a lost Worker left: it is counted already,
         and may have landed (a non-read class)."""
         for t in s.trying:
-            if t.next is None and s.effect != "read":
+            if t.next is None and t.effect != "read":
                 t.landed = True
 
     def serve_call(self, ctx: TransitionContext[ModelState], job: Job) -> None:
@@ -461,7 +476,7 @@ class Model(ToolService[ModelState]):
         if self.over_bound(s, job):
             return self.reply(ctx, job, P.refused("unresolved_effects"))
         self.reachable(s, job)              # 5: a Worker that cannot reach the backend commits nothing
-        t = Try(job.via, job.key, attempts=1, since=timing.clock())
+        t = Try(job.via, job.key, attempts=1, since=timing.clock(), effect=s.effect, dedup_ttl_ms=s.dedup_ttl_ms)
         s.work.append(job)
         s.trying.append(t)
         ctx.commit()                        # (1) the attempt counts from here, on every Worker
@@ -474,7 +489,7 @@ class Model(ToolService[ModelState]):
         s = ctx.state
         k = Kept(job)
         s.record.append(k)
-        out = self.attempt(ctx, k)
+        out = self.attempt(ctx, k, t)
         if isinstance(out, tuple):
             s.record.remove(k)
             t.last, t.landed = out[0], t.landed or out[1]
@@ -487,15 +502,16 @@ class Model(ToolService[ModelState]):
         s.trying.remove(t)
         if out is None or P.outcome(out) == "uncertain":
             ctx.commit()                    # ``uncertain`` is said only of an intent already committed
-            self.recover(ctx, k) if out is None else self.settle(ctx, k, out)
+            self.recover(ctx, k, t) if out is None else self.settle(ctx, k, out, t)
         else:
-            self.settle(ctx, k, out)
+            self.settle(ctx, k, out, t)
 
-    def attempt(self, ctx: TransitionContext[ModelState], k: Kept) -> dict | tuple | None:
+    def attempt(self, ctx: TransitionContext[ModelState], k: Kept, t: Try) -> dict | tuple | None:
         """One attempt, mapped as §II.5.1 says: an answer; ``(last, landed)`` for a passing failure; ``None`` where the
-        ledger allows no further attempt (an expired idempotency key). Interpreted against the call's recorded class."""
+        ledger allows no further attempt (an expired idempotency key). Interpreted against the call's recorded class
+        (``t.effect``), never the executor's now."""
         s, job = ctx.state, k.job
-        if s.effect == "read":
+        if t.effect == "read":
             try:
                 return self.invoke(s, job)
             except (ActivationOver, runtime.NotHere):
@@ -509,7 +525,7 @@ class Model(ToolService[ModelState]):
                     return ("unavailable", False)
                 log.warning("unreadable answer (%s): %s: %s", s.model, type(e).__name__, str(e)[:300])
                 return P.refused("bad_response")
-        call = self.ledger_call(s, k)
+        call = self.ledger_call(s, k, t)
         k.call_id = call.call_id
         if not self.reserve(s, call):
             return None
@@ -545,34 +561,55 @@ class Model(ToolService[ModelState]):
         k = Kept(job)
         s.record.append(k)
         if not t.landed:
-            return self.settle(ctx, k, P.refused(why or t.last))
-        call = self.ledger_call(s, k)
+            return self.settle(ctx, k, P.refused(why or t.last), t)
+        call = self.ledger_call(s, k, t)
         k.call_id = call.call_id
         ctx.commit()
         call.told("uncertain", list(runtime.current_commit()))
-        self.settle(ctx, k, P.uncertain(k.call_id))
+        self.settle(ctx, k, P.uncertain(k.call_id), t)
 
-    def settle(self, ctx: TransitionContext[ModelState], k: Kept, out: dict) -> None:
-        """The answer recorded is the answer sent; an ``infer`` answer's ``usage`` grows ``spent`` in the same commit."""
+    def ledger_call(self, s: ModelState, k: Kept, t: Try | None = None):
+        """The ledger's record of a call; one with a ``Try`` under the class and the backend's guarantee recorded at
+        its first attempt, never the executor's values now (model.md §II.4)."""
+        call = super().ledger_call(s, k)
+        if t is not None:
+            call.class_ = t.effect
+            call.limits = {n: v for n, v in {**call.limits, "dedup_ttl_ms": t.dedup_ttl_ms}.items() if v is not None}
+        return call
+
+    def recover(self, ctx: TransitionContext[ModelState], k: Kept, t: Try | None = None) -> None:
+        """An intent this activation did not make (tool.md §II.3.1): ``uncertain``; a call with a ``Try`` under its
+        recorded class."""
+        if t is None:
+            return super().recover(ctx, k)
+        with effects.reported():
+            self.ledger_call(ctx.state, k, t).unsettled(list(runtime.current_commit()))
+        self.settle(ctx, k, P.uncertain(k.call_id), t)
+
+    def settle(self, ctx: TransitionContext[ModelState], k: Kept, out: dict, t: Try | None = None) -> None:
+        """The answer recorded is the answer sent; an ``infer`` answer's ``usage`` grows ``spent`` in the same commit. A
+        call with a ``Try`` is fitted by its recorded class (an answer too large is cut only if it may have run)."""
         if k.job.req["op"] == "infer" and P.outcome(out) == "ok":
             self.spend(ctx.state, out["ok"].get("usage") if isinstance(out["ok"], dict) else None)
+        if t is not None:
+            out = bounds.fit(out, self.answer_room(k.job.req), ran=t.effect != "read")
         super().settle(ctx, k, out)
 
     @staticmethod
     def spend(s: ModelState, usage: Any) -> None:
-        """``spent`` grown by one answer's ``usage``: its input and output tokens, and their cost at the budget's prices.
-        An answer that counted nothing adds nothing."""
+        """``spent`` grown by one recorded answer's ``usage``: its input and output tokens, and those priced at the
+        budget's prices. An answer that reported nothing adds nothing."""
         if not isinstance(usage, dict):
             return
         given, made = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
         price = (s.budget or {}).get("price")
-        cost = s.spent.cost
+        priced = s.spent.priced
         if price:
             with decimal.localcontext() as c:
                 c.prec = 60
-                total = Decimal(cost) + (Decimal(price["input"]) * given + Decimal(price["output"]) * made) / 1_000_000
-                cost = format(total.normalize(), "f") if total else "0"
-        s.spent = Spent(tokens=s.spent.tokens + given + made, cost=cost)
+                total = Decimal(priced) + (Decimal(price["input"]) * given + Decimal(price["output"]) * made) / 1_000_000
+                priced = format(total.normalize(), "f") if total else "0"
+        s.spent = Spent(tokens=s.spent.tokens + given + made, priced=priced)
 
     def invoke(self, s: ModelState, job: Job) -> dict:
         """The inference: ``ok`` with a result of the contract, or one of the backend's failures (§II.5.1) raised. A

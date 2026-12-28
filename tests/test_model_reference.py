@@ -11,7 +11,7 @@ import entelia_model
 from entelia import codec
 from entelia.errors import ActivationOver
 from entelia.testing.system import crash_everywhere
-from entelia.wire import Comp, Spawn, Xfer
+from entelia.wire import Comp, Endpoint, Init, Spawn, Xfer
 from entelia_model import Model, ModelState, Try, targets
 from entelia_model.protocol import result
 from entelia_std import effects, runtime, timing
@@ -165,7 +165,7 @@ def test_m3_describe_says_what_was_fixed_at_creation_the_same_on_every_worker():
     assert {k: v for k, v in out.items() if k not in ("effects", "ops")} == {
         "model": "m", "context_tokens": 1000, "output_tokens": None, "input_parts": ["text"], "tools": False,
         "streaming": True, "options": {"maxTokens": 5}, "retry_s": 90, "max_attempts": 16, "budget": None,
-        "spent": {"tokens": 0, "cost": "0"}, "fallback": False,
+        "spent": {"tokens": 0, "priced": "0"}, "fallback": False,
         "timed": {"retry_s": 90, "adopt_ms": 60_000}}      # change 2 and tool.md change 3: the retry bound and adoption
     assert out["effects"]["class"] == "read" and out["effects"]["repeat_safe"] == ["infer"] and out["effects"]["reconcile"] is False
     assert out["effects"]["supersedable"] == [] and list(out["ops"]) == ["infer"]
@@ -742,24 +742,100 @@ def test_a_spent_budget_refuses_before_sending():
                                                                       model="m-served"))}
     assert one(b, "a", 3, infer("more")) == P.refused("budget_exhausted")
     assert [t for t, _ in SENT] == ["wait", "spend"]
-    assert one(b, "a", 4, {"op": "describe"})["ok"]["spent"] == {"tokens": 5, "cost": "0"}
+    assert one(b, "a", 4, {"op": "describe"})["ok"]["spent"] == {"tokens": 5, "priced": "0"}
     judged(b.s)
 
 
 def test_spent_grows_by_each_answers_usage():
     """change 6: each answer's commit grows ``spent`` by its ``usage``, the cost at the budget's prices; an answer that
     counted nothing adds nothing; ``max_attempts`` and ``budget`` are constant and ``spent`` never shrinks."""
-    budget = {"cost": "1", "price": {"input": "1000", "output": "2000"}}
+    budget = {"priced": "1", "price": {"input": "1000", "output": "2000"}}
     b = bench(retry_s=600, budget=budget)
     PLAN["quiet"] = ["nousage"]
     for k, text in enumerate(["a", "quiet", "b"], 1):
         assert "ok" in one(b, "a", k, infer(text))
-    assert (b.state.spent.tokens, b.state.spent.cost) == (10, "0.014")    # 2 × (3 × 1000 + 2 × 2000) / 10⁶
+    assert (b.state.spent.tokens, b.state.spent.priced) == (10, "0.014")    # 2 × (3 × 1000 + 2 × 2000) / 10⁶
     out = one(b, "a", 9, {"op": "describe"})["ok"]
-    assert out["budget"] == budget and out["max_attempts"] == 16 and out["spent"] == {"tokens": 10, "cost": "0.014"}
+    assert out["budget"] == budget and out["max_attempts"] == 16 and out["spent"] == {"tokens": 10, "priced": "0.014"}
     m, now = Model(), b.state
-    before = ModelState.from_value({**now.to_value(), "spent": {"tokens": 11, "cost": "0.014"}})
+    before = ModelState.from_value({**now.to_value(), "spent": {"tokens": 11, "priced": "0.014"}})
     assert m.check(now, now) and not m.check(before, now)
     assert not m.check(now, ModelState.from_value({**now.to_value(), "max_attempts": 3}))
-    assert not m.check(None, ModelState(budget={"cost": "1"})) and not m.check(None, ModelState(max_attempts=65))
+    assert not m.check(None, ModelState(budget={"priced": "1"})) and not m.check(None, ModelState(max_attempts=65))
     judged(b.s)
+
+
+# ---- each call's recorded class (§II.4, change 7) -----------------------------------------------------------------
+
+
+def services(**plain) -> None:
+    """The Worker's configuration changed: the ``plain`` service now says ``plain``."""
+    runtime.configure({**runtime.config(), "model_services": {**runtime.config()["model_services"], "plain": plain}})
+
+
+def test_a_retry_reads_the_class_its_call_recorded_at_its_first_attempt_never_the_executors_now(fakes):
+    """change 7: a call first attempted under ``read``; the configuration then says ``idempotent`` and another call
+    makes the executor's class stricter. The first call's retries stay ``read`` (no ledger, never ``landed``), and past
+    the bound it is ``refused(unavailable)``, never ``uncertain``; the second call is served under its own class."""
+    b = bench(retry_s=5)
+    PLAN["x"] = ["lost"] * 100
+    b.send("a", (1, infer("x")))
+    b.s.activate("it")
+    [t] = b.state.trying
+    assert (t.effect, t.landed, b.state.effect) == ("read", False, "read")
+    services(effect="idempotent")
+    b.send("b", (2, infer("y")))
+    b.s.run()                                                           # 2 is served; 1 waits for its next attempt
+    assert b.state.effect == "idempotent" and [x.effect for x in b.state.trying] == ["read"]
+    run(b.s)
+    got = {m.key: m.out for m in b.me.read(P.Reply)}
+    assert got[1] == P.refused("unavailable") and got[2]["ok"]["text"] == "m: y"
+    assert {c for t_, c in SENT if t_ == "x"} == {None} and None not in {c for t_, c in SENT if t_ == "y"}
+    assert [r["class"] for r in rows(fakes)] == ["idempotent"]          # the ledger knows only the second call
+    judged(b.s)
+
+
+def test_a_lost_workers_attempt_is_judged_by_the_class_recorded_before_it(fakes):
+    """change 7: the Worker is lost during a ``read`` call's first attempt; before the call is looked at again the
+    configuration says ``idempotent`` and the executor's class grows. The lost attempt is counted, not taken as
+    landed: the call ends ``refused(unavailable)``."""
+    b = bench(retry_s=5)
+    PLAN["x"] = ["die"] + ["lost"] * 100
+    b.send("a", (1, infer("x")))
+    b.s.activate("it")                                                  # lost during the call: ``next`` is null
+    [t] = b.state.trying
+    assert (t.next, t.effect) == (None, "read")
+    services(effect="idempotent")
+    b.send("b", (2, infer("y")))
+    run(b.s)
+    got = {m.key: m.out for m in b.me.read(P.Reply)}
+    assert b.state.effect == "idempotent" and got[1] == P.refused("unavailable") and "ok" in got[2]
+    assert {c for t_, c in SENT if t_ == "x"} == {None}
+    judged(b.s)
+
+
+def test_a_nonrepeatable_call_lost_with_its_worker_stays_uncertain_whatever_the_driver_says_after(fakes):
+    """change 7: a call recorded ``nonrepeatable`` (its intent first), its Worker lost during the backend call; the
+    driver then says ``read``. It is answered ``uncertain`` and never sent again; the class never weakens."""
+    b = bench(driver="ref-acting")
+    PLAN["x"] = ["die"]
+    b.send("a", (1, infer("x")))
+    b.s.activate("it")
+    assert b.kept() == [(1, "intent")]
+    runtime.configure({**runtime.config(), "model_drivers": {**runtime.config()["model_drivers"], "ref-acting": f"{__name__}:Fake"}})
+    run(b.s)
+    [m] = b.me.read(P.Reply)
+    assert P.uncertain_call(m.out) and [t for t, _ in SENT] == ["x"] and b.state.effect == "nonrepeatable"
+    assert [r["class"] for r in rows(fakes)] == ["nonrepeatable"]
+    judged(b.s)
+
+
+def test_a_try_keeps_its_recorded_class_and_guarantee():
+    """change 7: ``Model.check`` refuses a ``Try`` whose class, guarantee or start changed, and a ``nonrepeatable`` one."""
+    m, a = Model(), Endpoint(Init(1), "+")
+    t = Try(a, 1, attempts=1, since=5, effect="deduplicated", dedup_ttl_ms=30_000)
+    s = ModelState(effect="deduplicated", dedup_ttl_ms=30_000, work=[Job(a, 1, infer())], trying=[t])
+    assert m.check(s, s)
+    for change in ({"effect": "read"}, {"dedup_ttl_ms": 1}, {"since": 6}):
+        assert not m.check(s, ModelState.from_value({**s.to_value(), "trying": [{**t.to_value(), **change}]}))
+    assert not m.check(None, ModelState.from_value({**s.to_value(), "trying": [{**t.to_value(), "effect": "nonrepeatable"}]}))

@@ -3,7 +3,8 @@
 SEL has no shared Timer. An executor with a timed duty keeps its due time in committed state (``Deadline``) and meets
 it in one of two patterns (timing.md §III.2): **A**, a waiting state sleeps in its own activation until the time
 (``wait_until``, then ``RetryLater(0)`` between slices, no commit); **B**, a named state spawns a ``std.wait`` that
-sends ``woke {id}`` once after the time, tracked as a ``WaitRec`` and planned by ``wait_plan``.
+sends ``woke {id}`` once after the time, tracked as a ``WaitRec`` and planned by ``wait_plan`` (spawn, give back, or move
+a tracked one earlier with ``earlier {until_ms}``).
 
 **A helper never spawns, sends, commits or changes the control state**: the calling state does, where it is visible."""
 
@@ -69,24 +70,35 @@ def wait_until(d: Deadline, slice_ms: int = SLICE_MS) -> bool:
     return expired(d, clock())
 
 
+Plan = tuple[int | None, list[WaitRec], tuple[WaitRec, int] | None]
+NOTHING: Plan = (None, [], None)            # a plan with nothing to do
+
+
 def wait_plan(dues: Iterable[int | None], waits: Sequence[WaitRec], max_waits: int, last_spawn_ms: int,
-              now: int) -> tuple[int | None, list[WaitRec]]:
-    """Which Wait to spawn (its ``until_ms``, or None) and which tracked Waits to give back, for one duty's dues and
-    the Waits tracked for it (timing.md §III.2):
+              now: int) -> Plan:
+    """For one duty's dues and the Waits tracked for it (timing.md §III.2): which Wait to spawn (its ``until_ms``, or
+    None), which tracked Waits to give back, and which tracked Wait to move earlier (``(wait, until_ms)``, or None):
 
     - B3: a Wait is kept for the **earliest** due; a new one only for a due earlier than every tracked Wait, at most
-      one per slice after ``last_spawn_ms`` while another is tracked; with none tracked, a due always gets one at once;
+      one per slice after ``last_spawn_ms`` while another is tracked; with none tracked, a due always gets one at once.
+      An earlier due refused a spawn by the slice moves the **newest** tracked Wait to it (``earlier {until_ms}``,
+      which the Wait reads at its next slice): late by at most one slice, and no new Wait;
     - B5: at most ``max_waits``: a new earlier due at the bound gives back the tracked Wait with the latest
       ``until_ms`` first; with no due left, the tracked Waits are given back only once the slice since
       ``last_spawn_ms`` has passed (a due coming in meanwhile keeps them)."""
     times = [t for t in dues if t is not None]
     sliced = now >= last_spawn_ms + SLICE_MS
     if not times:
-        return None, list(waits) if sliced else []
+        return None, list(waits) if sliced else [], None
     due = min(times)
     if any(w.until_ms <= due for w in waits):
-        return None, []                     # covered: that Wait wakes the executor by the due
+        return NOTHING                      # covered: that Wait wakes the executor by the due
     if waits and not sliced:
-        return None, []                     # one new Wait per slice: the tracked one wakes it, and every due is checked then
+        return None, [], (waits[-1], due)   # one new Wait per slice: the newest tracked one is moved to the due
     latest = sorted(waits, key=lambda w: w.until_ms, reverse=True)
-    return due, latest[:max(0, len(waits) - max_waits + 1)]
+    return due, latest[:max(0, len(waits) - max_waits + 1)], None
+
+
+def retimed(waits: Sequence[WaitRec], w: WaitRec, until_ms: int) -> list[WaitRec]:
+    """The tracked Waits with ``w`` moved to ``until_ms`` (in the commit that sends it ``earlier``). Pure."""
+    return [WaitRec(x.id, x.ep, until_ms) if x == w else x for x in waits]

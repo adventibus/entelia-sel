@@ -162,28 +162,28 @@ def test_an_answer_before_its_deadline_closes_the_unneeded_wait(at):
 def test_an_earlier_due_gets_a_second_wait_and_never_more_than_two():
     p, now = Agent(), T0
     s = plan_state([now + 5_000], [(0, now + 50_000)], now - timing.SLICE_MS)
-    assert p.wait_plan(s, now) == (now + 5_000, [])                             # a second Wait for the earlier due
+    assert p.wait_plan(s, now) == (now + 5_000, [], None)                       # a second Wait for the earlier due
     s = plan_state([now + 1_000], [(0, now + 50_000), (1, now + 5_000)], now - timing.SLICE_MS)
-    until, back = p.wait_plan(s, now)
-    assert until == now + 1_000 and [w.id for w in back] == [0]                 # the latest given back: two at most
+    until, back, earlier = p.wait_plan(s, now)
+    assert until == now + 1_000 and [w.id for w in back] == [0] and earlier is None                 # the latest given back: two at most
     s.limits = {"waits": 99}
-    assert harness.limits(s)["waits"] == 4 and p.wait_plan(s, now) == (now + 1_000, [])   # the ceiling: four
+    assert harness.limits(s)["waits"] == 4 and p.wait_plan(s, now) == (now + 1_000, [], None)   # the ceiling: four
 
 
 def test_at_most_one_new_wait_per_slice_and_no_give_back_within_it():
     p, now = Agent(), T0
     s = plan_state([now + 1_000], [(0, now + 50_000)], now - 1)
-    assert p.wait_plan(s, now) == (None, [])                                    # the tracked one wakes it meanwhile
+    assert p.wait_plan(s, now) == (None, [], (s.waits[0], now + 1_000))         # no spawn: the tracked one moved earlier
     s = plan_state([], [(0, now + 50_000)], now - 1)
-    assert p.wait_plan(s, now) == (None, [])                                    # no due: kept within the slice
+    assert p.wait_plan(s, now) == timing.NOTHING                                # no due: kept within the slice
     s = plan_state([], [(0, now + 50_000)], now - timing.SLICE_MS)
     assert [w.id for w in p.wait_plan(s, now)[1]] == [0]
 
 
 def test_a_due_with_no_tracked_wait_always_gets_one():
     p, now = Agent(), T0
-    assert p.wait_plan(plan_state([now + 1_000], [], now - 1), now) == (now + 1_000, [])
-    assert p.wait_plan(plan_state([now - 1], [], None), now) == (None, [])     # one past is acted on, never waited for
+    assert p.wait_plan(plan_state([now + 1_000], [], now - 1), now) == (now + 1_000, [], None)
+    assert p.wait_plan(plan_state([now - 1], [], None), now) == timing.NOTHING  # one past is acted on, never waited for
 
 
 def test_a_stale_or_late_woke_is_ignored(at):

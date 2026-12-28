@@ -8,7 +8,7 @@ programs:
   - {type: std.provider, entrypoint: "entelia_core.provider:ConfiguredProvider", init: init/std.provider.json, state: {version: 6, accepts: [6, 6]}, provides: [provider/v1]}
   - {type: std.admin, entrypoint: "entelia_core.admin:AdminUser", init: init/std.admin.json, state: {version: 6, accepts: [6, 6]}, provides: [admin/v1]}
   - {type: std.configurator, entrypoint: "entelia_core.configurator:Configurator", init: init/std.configurator.json, state: {version: 6, accepts: [6, 6]}, provides: [configurator/v1]}
-  - {type: std.wait, entrypoint: "entelia_core.wait:Wait", init: init/std.wait.json, state: {version: 1, accepts: [1, 1]}, provides: []}
+  - {type: std.wait, entrypoint: "entelia_core.wait:Wait", init: init/std.wait.json, state: {version: 2, accepts: [2, 2]}, provides: []}
 provides: []  # per program above
 requires: []
 permissions: []  # requested, not granted

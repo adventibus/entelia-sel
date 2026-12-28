@@ -509,10 +509,10 @@ class Auth(ToolService[AuthState]):
         check, now = s.ending_check, timing.clock()
         if check is None:
             return END_CHECK
-        if check.todo and (check.wait_ms is None or now >= check.wait_ms or self.end_plan(ctx, ROUND, now) != (None, [])):
+        if check.todo and (check.wait_ms is None or now >= check.wait_ms or self.end_plan(ctx, ROUND, now) != timing.NOTHING):
             return SETTLE
         if check.operator and (check.recheck_ms is None or now >= check.recheck_ms
-                               or self.end_plan(ctx, RECHECK, now) != (None, [])):
+                               or self.end_plan(ctx, RECHECK, now) != timing.NOTHING):
             return END_OPERATOR
         return None if check.todo or check.operator else ENDING
 
@@ -531,7 +531,7 @@ class Auth(ToolService[AuthState]):
     # ---- Waits: spawned and given back by the state that owns the duty (timing.md rules B2, B6) ---------------------
 
     def keep_waits(self, ctx: TransitionContext[AuthState], duty: str, plan: tuple, now: int) -> None:
-        until, back = plan
+        until, back, earlier = plan
         s = ctx.state
         for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
             if self.there(ctx, w.ep):
@@ -540,6 +540,8 @@ class Auth(ToolService[AuthState]):
         if until is not None:
             wid = self.next_wait_id(s, duty)
             self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
 
     # ---- its own states on the library (tool.md §II.12 items 1–3) ------------------------------------------------
 

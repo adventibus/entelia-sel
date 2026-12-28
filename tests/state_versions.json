@@ -21,7 +21,7 @@
   "7": "713cf54f15d17f6345e16dc6dcb05adebf823e22f4ee03d48c5b4de4a113c1cc"
  },
  "std.model": {
-  "7": "515d5d42ee8b3f88ecca6dded85de672d4ef3afbe276ee0aa8fd00b3ee248fdd"
+  "8": "2774c18dc7b64ae26e0c2541d6621cc67df4e0c6676e12562e4b2f594ba2480c"
  },
  "std.provider": {
   "6": "3a8f29b44b1f3149cdc941e3fe2007dc0ed05a571605c5bb779d945746e60e7b"
@@ -42,7 +42,7 @@
   "5": "ab0c5e6e0fe3ba484fe7567a05b4ba24140209b9be55e7cf4d62d7acbddab449"
  },
  "std.wait": {
-  "1": "19e3c30a51d0346f90679057a41bca9417cc57f653139a7218926521a3f44ecd"
+  "2": "791263da3cff93e7704fed37ef7d93a194e6ef328cedb1103299d6853e8b427f"
  },
  "std.workspace": {
   "8": "3f1cc80ced3ad6f2678f83990f7cf7d9ce53593367d7685ebb6b60ca0a32d290"

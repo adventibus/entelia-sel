@@ -853,7 +853,7 @@ class Sandbox(ToolService[SandboxState]):
         self.keep_waits(ctx, ADOPTION, *self.adopt_plan(ctx, now), now)
         ctx.enter(SERVE)
 
-    def keep_waits(self, ctx: TransitionContext[SandboxState], duty: str, until: int | None, back: list, now: int) -> None:
+    def keep_waits(self, ctx: TransitionContext[SandboxState], duty: str, until: int | None, back: list, earlier, now: int) -> None:
         """The Waits of one duty as planned: those not needed given back (one back with its ``woke`` only dropped),
         one spawned for ``until``, recorded in the same commit (timing.md B2)."""
         s = ctx.state
@@ -864,6 +864,8 @@ class Sandbox(ToolService[SandboxState]):
         if until is not None:
             wid = self.next_wait_id(s, duty)
             self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
 
     # ---- WAKE: one Wait for the earliest due -------------------------------------------------------------------
 
@@ -905,7 +907,7 @@ class Sandbox(ToolService[SandboxState]):
                 *(self.command_due(c) for c in s.commands.values() if c.status == "running")]
 
     def wake_wanted(self, ctx: TransitionContext[SandboxState], now: int) -> bool:
-        return self.wait_plan(ctx, DUE, self.due_times(ctx), now) != (None, [])
+        return self.wait_plan(ctx, DUE, self.due_times(ctx), now) != timing.NOTHING
 
     @state(WAKE)
     def waking(self, ctx: TransitionContext[SandboxState]) -> None:

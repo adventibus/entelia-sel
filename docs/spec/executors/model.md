@@ -46,9 +46,13 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
   operations through it are `refused(not_permitted)`. Ending a Model is its creator's business, through that end.
 - **Cost, a trust boundary.** Whoever holds an end can spend the backend's money. A Model binds no budget to an end
   (decision C8 of 27 December). **[v0.1]** Two limits are the executor's, fixed at creation: `max_attempts`, the most
-  backend attempts of one call (§6), and an optional `budget` for the whole executor (tokens, or cost at stated
-  prices); once it is spent, `infer` is `refused(budget_exhausted)`. Beyond them, limiting spend is the Provider's
-  policy (at creation) or the backend account's. An Agent manages its own task budget from the `usage` it is answered.
+  backend attempts of one call (§6), and an optional `budget`, a **limit on the executor's confirmed usage** (tokens,
+  or those tokens priced at stated prices); once the confirmed usage reaches it, `infer` is
+  `refused(budget_exhausted)`. **The budget is not a cost cap:** it counts only the usage that recorded answers report;
+  the usage of an answer that was lost, cut or never reported, or of a Worker that crashed during a call, is not
+  counted, though the backend may bill it (`max_attempts` bounds those attempts). Beyond them, limiting spend is the
+  Provider's policy (at creation) or the backend account's. An Agent manages its own task budget from the `usage` it
+  is answered.
 
 ## 4. Operations
 
@@ -109,12 +113,14 @@ it is never replaced by `{}`.
 - **Request:** `{op: "describe"}`.
 - **Result:** `ok {model: str, context_tokens: int | null, output_tokens: int | null, input_parts: [str], tools: bool,
   streaming: bool, options: {maxTokens?: int, temperature?: number}, retry_s: int | null, max_attempts: int,
-  budget: Budget | null, spent: {tokens: int, cost: str} | null, fallback: bool, effects: Effects,
+  budget: Budget | null, spent: {tokens: int, priced: str} | null, fallback: bool, effects: Effects,
   ops: {infer: {revision: str}}, timed: {retry_s: int | null, adopt_ms: int | null}}`.
   - Every value but `spent` is fixed when the executor is made (decision F1), never taken from a Worker's
-    configuration, so every Worker answers the same. `spent` is what the committed answers' `usage` has counted so far.
-  - **[v0.1]** `Budget` is `{tokens?: int, cost?: str, price?: {input: str, output: str}}`: a token total, and/or a cost
-    (a decimal string) with the price per million input and output tokens it is counted at; `cost` needs `price`.
+    configuration, so every Worker answers the same. `spent` is the confirmed usage: what the recorded answers' `usage`
+    has counted so far (never the usage of an answer that was not recorded).
+  - **[v0.1]** `Budget` is `{tokens?: int, priced?: str, price?: {input: str, output: str}}`, a limit on confirmed
+    usage: a token total, and/or a total of those tokens priced (a decimal string) at the price per million input and
+    output tokens; `priced` needs `price`. Neither is a cap on what the backend bills (§3, §6).
   - `context_tokens`, `output_tokens`: the backend's limits as the creator gave them; `null` if unknown.
   - `input_parts`: always contains `"text"`. `options`: what this executor sends with every request.
   - `effects`: as [`tool.md`](tool.md) §4.3. `repeat_safe` is `["infer"]` for class `read` (a second charge
@@ -146,7 +152,7 @@ answer is `ok` with `stop: "refusal"`, not a refusal of the call.
 | `unknown_model` | the backend does not know the model |
 | `rejected: <status>` | any other answer of the backend that it did nothing |
 | `bad_response` | class `read` only: the backend answered something that cannot be read as a result |
-| `budget_exhausted` **[v0.1]** | the executor's `budget` is spent; nothing was sent |
+| `budget_exhausted` **[v0.1]** | the executor's confirmed usage (recorded answers' `usage`) has reached its `budget`, a limit on confirmed usage and not on the bill; nothing was sent |
 | `unavailable` | class `read` only: the backend could not be reached or did not answer, past the retry bound |
 
 Plus the envelope refusals of [`tool.md`](tool.md) §5, `not_permitted` (an operation through the management end other
@@ -165,7 +171,7 @@ only where the class is not `read`: the request was sent and no usable answer ca
 | `refused(too_long)` | shorten the conversation, then send under a new key |
 | `refused(rate_limited / unavailable)` | try later under a new key, or use another Model executor |
 | `refused(unauthorized / unknown_model / rejected)` | an operator's matter; another Model executor may serve |
-| `refused(budget_exhausted)` | nothing was sent; this executor will spend no more. Use another Model executor or stop |
+| `refused(budget_exhausted)` | nothing was sent; this executor sends nothing more (its confirmed usage reached its `budget`; what the backend billed may be more). Use another Model executor or stop |
 | `refused(ending)` | nothing was sent; this Model takes no new call. Use another Model executor |
 | `uncertain {call_id}` (non-read classes only) | the backend may have acted. A new call under a new key accepts a second charge and is no evidence about the first. Close the first call `happened` (basis `statement`), the usual close for a Model, or settle it as [`tool.md`](tool.md) §6 says |
 
@@ -186,9 +192,11 @@ only where the class is not `read`: the request was sent and no usable answer ca
   and `uncertain` for other classes. An attempt counted with no result committed (a lost Worker) is taken as possibly
   landed. A non-read class is never attempted again after a possible landing unless its class allows it. A new key
   from the caller is always a new, paid inference.
-- **The budget [v0.1].** `spent` grows by each committed answer's `usage`. Before each attempt, a spent budget is
-  `refused(budget_exhausted)`. An attempt whose usage is unknown (lost, cut, not reported) adds nothing, so the budget
-  bounds counted use, not the bill; `max_attempts` bounds the uncounted attempts.
+- **The budget [v0.1]: a limit on confirmed usage, not a cost cap.** `spent` grows by each recorded answer's
+  `usage`, in the answer's commit. Before each attempt, a budget the confirmed usage has reached is
+  `refused(budget_exhausted)`. The usage of an attempt whose answer was not recorded (lost, cut, not reported, or
+  made by a Worker that crashed during the call) is **not counted**, though the backend may bill it; so the budget
+  bounds confirmed usage, never the bill, and `max_attempts` bounds the uncounted attempts.
 - **Settlement specifics.** `infer` is not `supersedable`. `inspected` needs a fence and evidence from the backend
   that decides what the request did.
 - **No fallback inside Entelia:** a Worker that cannot serve the executor's target leaves the call unanswered for
@@ -224,8 +232,8 @@ only where the class is not `read`: the request was sent and no usable answer ca
 - **Late answers [v0.1]** (README §8c). A caller's deadline ends its wait, not the inference: the Model still answers
   and records the answer under the key. A backend answer that arrives after the driver stopped waiting is never read;
   that attempt counts as lost (§9). Every attempt and its answer are interpreted against what the call recorded when it
-  was first served (its class, `wait_s`, its attempt count, its first failure time), never against the executor's
-  values now.
+  was first served (its class and the backend's guarantee, recorded in its `Try`; `wait_s`; its attempt count; its
+  first attempt's time), never against the executor's values now nor a Worker's configuration.
 - **Lifetime and clean-up:** an answer leaves when its key is released or its end given back. Nothing else outlasts a
   call (no conversation, no stream). Unsettled calls (non-read classes only) never leave by clean-up.
 
@@ -346,20 +354,25 @@ A Wait's `woke` (H16) marks no `Try` done: `Model.select` reads `next` against t
 | `limits` [now] | `dict`, `{}` | `context_tokens`, `output_tokens`, `input_parts`, `tools`, `streaming` | creator only | constant |
 | `retry_s` [change 2] | `int \| null`, 600 | the retry bound; `null`: retrying off (README §8b) | creator only | 1..86 400 or `null`, constant |
 | `max_attempts` [change 6] | `int`, 16 | the most attempts of one call | creator only | 1..64, constant |
-| `budget` [change 6] | `Budget \| null`, `null` | the executor's spending limit (§4.2) | creator only | constant; `cost` only with `price` |
-| `spent` [change 6] | `{tokens: int, cost: str}`, zero | what committed answers' `usage` counted | each answer's commit | only grows |
+| `budget` [change 6, 8] | `Budget \| null`, `null` | the executor's limit on confirmed usage (§4.2); not a cost cap | creator only | constant; `priced` only with `price` |
+| `spent` [change 6, 8] | `{tokens: int, priced: str}`, zero | the confirmed usage: what recorded answers' `usage` counted | each answer's commit | only grows |
 | `fallback` [now] | `bool`, `false` | whether the provider's own fallback may be asked for | creator only | constant |
 | `manage` [now] | `Endpoint \| None`, `None` | the management end | creator; cleared when its channel closes | never a calling end |
 | `dedup_ttl_ms`, `effect_deadline_ms` [now] | `int \| None` | what the backend guarantees | creator; `dedup_ttl_ms` also from the driver's promise at a first serving | once set, constant |
 | `stopping` [now] | `bool`, `false` | `Stop` came through `manage` | M8a | only false → true |
 | `trying` [change 6] | `list[Try]`, `[]` | one per `infer` job in `work` with an attempt counted; replaces `retrying` | `SERVE`, `RETRY` add and change; answers, `ENDING`, `closed` remove | ≤ 32; each names a job in `work` |
 
-`Try {via, key, attempts, since, next, last, landed}` [change 6] (was `Retry`). `attempts`: attempts counted so far,
+`Try {via, key, attempts, since, next, last, landed, effect, dedup_ttl_ms}` [change 6, 7] (was `Retry`). `attempts`: attempts counted so far,
 committed before each backend call. `since`: the first attempt (ms, Worker clock); the retry bound counts from it on
 every Worker and it never changes. `next`: the earliest time of the next attempt, or `null` while an attempt is under
 way. `last`: what a passed bound answers (`rate_limited` after a 429, else `unavailable`). `landed`: an attempt may
 have taken effect (non-read class), so giving up is `uncertain`. A `Try` found with `next: null` at an activation's
-start is an attempt a lost Worker left: it counts, and is taken as possibly landed.
+start is an attempt a lost Worker left: it counts, and is taken as possibly landed when its recorded class is not
+`read`. **[change 7]** `effect`: the class the call is recorded under, and `dedup_ttl_ms`: the backend's guarantee
+taken with it (`deduplicated`), both taken at the first attempt and never changed (`Model.check`); never
+`nonrepeatable` (that class has no `Try`). Every later attempt, the judgement of a lost Worker's attempt, `give_up`,
+recovery, the ledger row (its `class` and limits) and the fitting of the answer read them, never the executor's
+`effect` now nor a Worker's configuration, which may since have changed.
 
 No conversation, secret or stream position is ever in the state.
 
@@ -385,9 +398,10 @@ are the `next` of every `Try`, while not `stopping`.
 3. `budget` spent → `refused(budget_exhausted)`, nothing sent [change 6].
 4. `nonrepeatable` → the library's `serve_call` path (intent first). The ledger keeps only `{op}` (`shown`) and no
    result body (`retain_results = False`).
-5. Otherwise the bound (`over_bound`); **commit** `Try {attempts: 1, since: now, next: null}` [change 6]; then one
-   attempt (`try_once` → `attempt`): `reachable`, then for `read` the backend directly; for other classes, reserved in
-   the ledger first.
+5. Otherwise the bound (`over_bound`); **commit** `Try {attempts: 1, since: now, next: null, effect, dedup_ttl_ms}`
+   [change 6, 7], the class and guarantee of step 2; then one
+   attempt (`try_once` → `attempt`): `reachable`, then for a `Try` of class `read` the backend directly; for other
+   classes, reserved in the ledger first, under the `Try`'s class and guarantee (`Model.ledger_call`).
 6. The answer is settled in the call's commit, the `Try` removed and `spent` grown by its `usage`. A passing failure
    (`(last, landed)` from `attempt`) depends on the setting: with `retry_s` set, `next = now + 1 000`; with
    `retry_s: null`, or at `max_attempts`, it is answered at once as a passed bound would be [change 2]. No second
@@ -401,7 +415,8 @@ are the `next` of every `Try`, while not `stopping`.
 - (b) its caller is gone, `now − since ≥ min(retry_s, wait_s)`, or `attempts ≥ max_attempts` → `give_up`:
   `refused(last)`, or `uncertain` with its call's name after an intent committed when `landed`.
 - (c) `budget` spent → `refused(budget_exhausted)` when nothing may have landed, else `give_up` as (b).
-- (d) due → **commit** `attempts += 1`, `next = null`; `try_once`. An answer removes the job and its `Try`. A passing
+- (d) due → **commit** `attempts += 1`, `next = null`; `try_once`, under the `Try`'s recorded class [change 7]. An
+  answer removes the job and its `Try`. A passing
   failure again sets `next = now + min(max(now − since, 1 000), 60 000)`, `last`, `landed`. **Commit.**
 - Then the retry Wait: `wait_plan` over the remaining `next`s and the Waits named `retry`; give back, spawn; one commit
   with `enter(SERVE)`.
@@ -460,9 +475,9 @@ whether another model may stand in (only `fallback`), the retry bound, or when E
   `tool.md` §II.10). A Wait whose `Try` was answered meanwhile is given back by `RETRY` when no due needs it, or wakes
   and its `woke` is dropped (H16). `ENDING` gives back every tracked Wait.
 - **Late answers.** A backend answer after the driver's own wait is never read; the attempt is `Lost` and was already
-  counted. Each attempt is interpreted against the call's own `Try` and recorded class (§8). A stale `woke` is
+  counted. Each attempt is interpreted against the call's own `Try` and the class recorded in it (§8). A stale `woke` is
   digested and dropped. A caller that stopped waiting still gets the recorded answer (README §8c).
-- **Trust boundary:** spend is limited by `max_attempts`, the `budget` (counted use only) and, beyond them, the
+- **Trust boundary:** spend is limited by `max_attempts`, the `budget` (confirmed usage only: not a cost cap) and, beyond them, the
   Provider's policy and the backend account (§3).
 
 ## II.8 Replaceability
@@ -532,6 +547,23 @@ use any backend, retry scheduler or state. Conformance from Part I alone:
    `Model.described` adds them. Regression: `test_a_read_call_lost_with_its_worker_is_attempted_at_most_max_attempts_
    times`; `test_each_attempt_is_counted_in_a_commit_before_the_backend_call`;
    `test_a_spent_budget_refuses_before_sending`; `test_spent_grows_by_each_answers_usage`.
+
+7. **Each call's class recorded in its `Try` (revision 5, P0).** The class and the backend's guarantee were read
+   from the executor's `effect` and `dedup_ttl_ms` at each attempt, so a call first attempted as `read` was retried,
+   judged after a lost Worker and given up under a stricter class another call had brought since (a configuration
+   change). `Try.effect`, `Try.dedup_ttl_ms` (set in `Model.serve_call`); `Model.count_lost`, `Model.attempt`,
+   `Model.give_up`, `Model.recover`, `Model.settle` and the new `Model.ledger_call` read them; `Model.check` keeps them
+   constant and refuses a `nonrepeatable` `Try`. Format 7 → 8 (`entelia.yaml`, `formats.md`, `state_versions.json`,
+   `layout.py` FORMS). Regression (`tests/test_model_reference.py`):
+   `test_a_retry_reads_the_class_its_call_recorded_at_its_first_attempt_never_the_executors_now`;
+   `test_a_lost_workers_attempt_is_judged_by_the_class_recorded_before_it`;
+   `test_a_nonrepeatable_call_lost_with_its_worker_stays_uncertain_whatever_the_driver_says_after`;
+   `test_a_try_keeps_its_recorded_class_and_guarantee`.
+8. **The budget named a limit on confirmed usage (revision 5, P1).** §3, §4.2, §5, §6, II.4 say what it counts and
+   that it is not a cost cap; the field `cost` of `Budget` and `spent` becomes `priced` (those tokens at the stated
+   prices), in `BUDGET_SCHEMA`, `budget_ok`, `Spent`, `Model.exhausted`, `Model.spend`, `Model.described`, the
+   descriptor `init/std.model.json` (format 8, with change 7). Tests: `test_spent_grows_by_each_answers_usage`,
+   `test_a_spent_budget_refuses_before_sending` with `priced`.
 
 **Gaps found in the code** (not changed here):
 - `openai-compatible` streams ask for `usage` only through `stream_options`; a server that ignores it answers

@@ -248,7 +248,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.model", 3): older(tool, TOOL), ("std.model", 4): older(tool, TOOL), ("std.model", 5): older(tool, TOOL6),
     ("std.model", 6): older(tool, {**TOOL, "step": "SERVE", "adopt_ms": 60_000, "adopt_next": 0, "waits": [], "wait_seq": 0,
                                    "last_spawn_ms": 0, "max_waits": 2, "retrying": [], "stopping": False}),
-    ("std.model", 7): tool,
+    ("std.model", 7): tool, ("std.model", 8): tool,
     ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): older(tool, TOOL6), ("std.mcp", 7): tool,
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): older(auth_grants, TOOL6),
     ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants,

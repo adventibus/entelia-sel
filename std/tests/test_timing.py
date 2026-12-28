@@ -7,7 +7,7 @@ import pytest
 from entelia.errors import ActivationOver
 from entelia.wire import Endpoint, Init
 from entelia_std import timing
-from entelia_std.timing import SLICE_MS, Deadline, WaitRec, expired, remaining, wait_plan
+from entelia_std.timing import NOTHING, SLICE_MS, Deadline, WaitRec, expired, remaining, retimed, wait_plan
 
 
 @pytest.fixture
@@ -98,36 +98,58 @@ def test_wait_until_never_commits_nor_raises_retry_later():
 
 
 def test_wait_plan_with_no_due_and_no_wait_does_nothing():
-    assert wait_plan([], [], 2, 0, 10**9) == (None, []) and wait_plan([None], [], 2, 0, 10**9) == (None, [])
+    assert wait_plan([], [], 2, 0, 10**9) == NOTHING and wait_plan([None], [], 2, 0, 10**9) == NOTHING
 
 
 def test_wait_plan_a_due_with_no_wait_tracked_always_gets_one_whatever_the_last_spawn():
     now = 5_000_000
-    assert wait_plan([now + 30_000], [], 2, last_spawn_ms=now - 1, now=now) == (now + 30_000, [])
-    assert wait_plan([now + 90_000, now + 30_000, None], [], 2, now, now) == (now + 30_000, [])     # the earliest
+    assert wait_plan([now + 30_000], [], 2, last_spawn_ms=now - 1, now=now) == (now + 30_000, [], None)
+    assert wait_plan([now + 90_000, now + 30_000, None], [], 2, now, now) == (now + 30_000, [], None)     # the earliest
 
 
 def test_wait_plan_a_due_already_covered_spawns_nothing():
     now, w = 5_000_000, rec(1, 5_020_000)
-    assert wait_plan([5_030_000], [w], 2, 0, now) == (None, [])
-    assert wait_plan([5_020_000], [w], 2, 0, now) == (None, [])         # at the very time of the Wait
+    assert wait_plan([5_030_000], [w], 2, 0, now) == NOTHING
+    assert wait_plan([5_020_000], [w], 2, 0, now) == NOTHING         # at the very time of the Wait
 
 
-def test_wait_plan_a_second_spawn_within_one_slice_is_refused():
+def test_wait_plan_a_second_spawn_within_one_slice_is_refused_and_moves_the_tracked_wait_instead():
     now, w = 5_000_000, rec(1, 5_100_000)
-    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == (None, [])
-    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (5_050_000, [])
+    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == (None, [], (w, 5_050_000))
+    assert wait_plan([5_050_000], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (5_050_000, [], None)
 
 
 def test_wait_plan_an_earlier_due_at_the_bound_gives_back_the_latest_first():
     now = 5_000_000
     early, late = rec(1, 5_200_000), rec(2, 5_300_000)
-    assert wait_plan([5_100_000], [late, early], 2, 0, now) == (5_100_000, [late])
-    assert wait_plan([5_100_000], [late, early], 1, 0, now) == (5_100_000, [late, early])
-    assert wait_plan([5_100_000], [early], 2, 0, now) == (5_100_000, [])           # below the bound: kept
+    assert wait_plan([5_100_000], [late, early], 2, 0, now) == (5_100_000, [late], None)
+    assert wait_plan([5_100_000], [late, early], 1, 0, now) == (5_100_000, [late, early], None)
+    assert wait_plan([5_100_000], [early], 2, 0, now) == (5_100_000, [], None)           # below the bound: kept
 
 
 def test_wait_plan_no_due_left_gives_back_its_waits_only_once_the_slice_has_passed():
     now, w = 5_000_000, rec("adopt:1", 5_200_000)
-    assert wait_plan([], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == (None, [])
-    assert wait_plan([None], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (None, [w])
+    assert wait_plan([], [w], 2, last_spawn_ms=now - SLICE_MS + 1, now=now) == NOTHING
+    assert wait_plan([None], [w], 2, last_spawn_ms=now - SLICE_MS, now=now) == (None, [w], None)
+
+
+def test_wait_plan_the_owners_scenario_moves_the_long_wait_and_spawns_none():
+    """10:00 a Wait for 11:00; 10:00:05 a due at 10:00:15: no second Wait within the slice, and the tracked one is moved
+    to 10:00:15 (it reads ``earlier`` at its next slice: the notice comes by 10:01:05 at the latest, not 11:00)."""
+    ten = 36_000_000
+    w = rec(1, ten + 3_600_000)
+    until, back, earlier = wait_plan([ten + 3_600_000, ten + 15_000], [w], 2, last_spawn_ms=ten, now=ten + 5_000)
+    assert until is None and back == [] and earlier == (w, ten + 15_000)
+    moved = retimed([w], w, ten + 15_000)
+    assert moved == [WaitRec(1, w.ep, ten + 15_000)]
+    assert wait_plan([ten + 3_600_000, ten + 15_000], moved, 2, ten, ten + 6_000) == NOTHING      # covered now
+
+
+def test_wait_plan_moves_the_newest_tracked_wait_earlier_and_never_later():
+    now = 5_000_000
+    old, new = rec(1, 5_400_000), rec(2, 5_300_000)
+    assert wait_plan([5_200_000], [old, new], 2, now - 1, now) == (None, [], (new, 5_200_000))     # the newest
+    moved = retimed([old, new], new, 5_200_000)
+    assert wait_plan([5_100_000], moved, 2, now - 1, now) == (None, [], (moved[1], 5_100_000))    # earlier again
+    assert wait_plan([5_250_000], moved, 2, now - 1, now) == NOTHING                               # later: covered, kept
+    assert retimed(moved, old, 5_000_000)[0].until_ms == 5_000_000 and retimed(moved, old, 5_000_000)[1] == moved[1]

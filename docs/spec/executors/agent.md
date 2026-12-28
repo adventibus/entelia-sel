@@ -862,8 +862,8 @@ What leaves the Agent, and when; nothing in flight, pending or owed leaves:
     with no other traffic. A deadline is never acted on before its time. **No latency bound is promised**: the Wait
     notifies once after the time when it is given a chance to run, and scheduler fairness is not a deadline; lateness
     is an operational metric. While a Wait is tracked the Agent makes at most one new Wait per slice (60 s,
-    `timing.md`): a due that appears earlier than that Wait within the slice is acted on at the next message of any
-    kind, that Wait's `woke` included.
+    `timing.md`): a due that appears earlier than that Wait within the slice moves the newest tracked Wait to it
+    (`earlier {until_ms}`), so it is acted on by its time + one slice, or at the next message of any kind before.
   - **Never evidence.** A call that may have an effect is never forgotten by a deadline: the Agent does not end while
     it is open. A wake-up is never proof that something did or did not happen.
 - **Budgets are in the Model's units**: the input is filled up to the Model's `describe` `context_tokens` less
@@ -1196,14 +1196,15 @@ no answer for the old binding can match.
     transfers its end to a live heir; a `GIVEN_UP` Sandbox binding likewise; an entry leaves only settled or given.
     `ENDED` ⇒ no helper, no binding, no pending call, no live Wait, every entry settled or given.
 25. **Ownership of requests.** A `pending` entry of a purpose is added only in a commit whose control state before it
-    is that purpose's owner (`OWNER`; `prov` and `ws_narrow` by role); a `waits` entry only by `ARM_WAIT`; selectors,
+    is that purpose's owner (`OWNER`; `prov` and `ws_narrow` by role); a `waits` entry (or a move of one's `until_ms`,
+    only ever earlier) only by `ARM_WAIT`; selectors,
     U and the ending states add none.
 26. **Every wait has a class** (II.5.2) [change 5]. A call of the progress, question, helper-work or repeat class has
     `due` set at its send when its setting is on, and `None` when it is off; `abandoned` only once its deadline was
     acted on; `end_next` is a committed deadline. No other wait exists.
 27. **Wake-ups cover the next due** [change 1]. `len(waits) ≤ limits.waits`; while a Wait is tracked, a Wait is
-    spawned or given back only when `last_spawn_ms` is a slice (60 s) old; `last_spawn_ms` is set in the commit of a
-    spawn. Whenever a commit ends in a resting state with `next_due(s)` set, a Wait is tracked (covering it, or kept
+    spawned or given back only when `last_spawn_ms` is a slice (60 s) old (within it the newest is moved earlier
+    instead, `timing.md` rule B3); `last_spawn_ms` is set in the commit of a spawn. Whenever a commit ends in a resting state with `next_due(s)` set, a Wait is tracked (covering it, or kept
     by the slice gate), or `ARM_WAIT`'s start condition holds (it runs before the rest).
 28. **Recorded meaning** [change 13]. Every `PendingCall` has `sent`, set in the commit of its send and never changed;
     reply handlers read it, and `effect_free` reads `sent.may_effect`, never the binding active now.
@@ -1312,15 +1313,17 @@ to it but the slice gate's two points below (no give-back within the slice; a du
 one), without which a Wait given back at the end of one call could leave the next call's due with no wake-up.
 
 - **Slice gate.** `timing.wait_plan(dues, waits, limits.waits, last_spawn_ms, now)` (`timing.md` III.1, rules B3,
-  B5), with `dues` the `next_due(s)` set, says what to spawn and give back. Within a slice (60 s) of `last_spawn_ms`, while a Wait is tracked, `ARM_WAIT` neither spawns nor
-  gives back: the tracked Wait stays, and an earlier due is acted on at the next message of any kind, that Wait's
-  `woke` included (I.9). With no Wait tracked (none yet, or the last one woke), a due always gets one, so no due is
+  B5), with `dues` the `next_due(s)` set, says what to spawn, give back or move earlier. Within a slice (60 s) of
+  `last_spawn_ms`, while a Wait is tracked, `ARM_WAIT` neither spawns nor gives back: the tracked Wait stays, and an
+  earlier due moves the newest tracked Wait to it (`earlier {until_ms}` sent, its `WaitRec.until_ms` set, one commit;
+  revision 5), so that Wait wakes the Agent by the due + one slice; any message before that acts on it too (I.9). With no Wait tracked (none yet, or the last one woke), a due always gets one, so no due is
   left without a wake-up. An unneeded Wait kept by the gate is given back at the first activation after the slice, or
   wakes and is dropped.
 - Entry (`has_arm_wait`): the plan, after the gate, has something to do.
 - One step, one commit: give back each end `wait_plan` names and drop its `WaitRec` (the cancel; the Wait notices at
   its next slice; a `woke` already on its way is ignored by H50); then, if a spawn is asked and allowed, spawn
-  `std.wait {until_ms, id: next_wait}`, add its `WaitRec`, `next_wait += 1`, `last_spawn_ms = now`; then `home(s)`.
+  `std.wait {until_ms, id: next_wait}`, add its `WaitRec`, `next_wait += 1`, `last_spawn_ms = now`; or, if a move is
+  asked, send `earlier {until_ms}` to that Wait and set its `WaitRec.until_ms` (`timing.retimed`); then `home(s)`.
 - The Wait notifies `woke {id}` once after `until_ms` and ends (`timing.md` Part I). H50 drops the `WaitRec`; the
   activation that follows reads `now`, every owner whose deadline is `expired` acts on it (a `woke` is a wake, never
   proof), and `ARM_WAIT` plans again.

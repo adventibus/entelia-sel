@@ -73,6 +73,15 @@ class Woke(StdMessage, tag="woke"):  # timing.md Part I: a ``std.wait`` tells th
     id: Any = None
 
 
+class Earlier(StdMessage, tag="earlier"):  # timing.md Part I: the parent moves its ``std.wait`` to an earlier time
+    until_ms: Any = None
+
+
+def is_earlier(m: Earlier) -> bool:
+    """``until_ms``: ms since the epoch, an integer ≥ 0 (timing.md Part I)."""
+    return type(m.until_ms) is int and m.until_ms >= 0
+
+
 def is_woke(m: Woke) -> bool:
     """``id``: an integer or a text of at most 128 characters (timing.md Part I)."""
     return type(m.id) is int or isinstance(m.id, str) and len(m.id) <= 128
