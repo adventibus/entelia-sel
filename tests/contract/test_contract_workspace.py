@@ -17,8 +17,8 @@ IMPLS = contract_impls.of("workspace")
 
 
 @pytest.fixture(params=IMPLS, ids=repr)
-def ws(request, contract):
-    return contract(request.param)
+def ws(request, system):
+    return system(request.param)
 
 
 # ---- §4.2 ok shapes ----------------------------------------------------------------------------------------------
@@ -122,7 +122,7 @@ def test_upload_in_parts(ws):
     rw = ws.end("rw")
     body = b"0123456789" * 10
     up = {"path": "/big.bin", "upload": "u-1", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
-    # Part I names `data` without its encoding; programs.md §10.1 and every other byte field use base64 (GAPS.md G2)
+    # §4.2: `data` is base64, as every byte field (GAPS.md G2, resolved)
     b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
     gap = ws.ask(rw, {"op": "write_part", **up, "offset": 60, "data": b64(body[60:])})
     assert reason(gap) == "wrong_order" and detail(gap).get("next") == 0
@@ -133,13 +133,11 @@ def test_upload_in_parts(ws):
     end = ok(ws.ask(rw, {"op": "write_end", **up}))
     assert end["size"] == 100
     assert base64.b64decode(ok(ws.ask(rw, {"op": "read", "path": "/big.bin", "encoding": "base64"}))["data"]) == body
-    # §9: /.entelia-resource and /.entelia/uploads are no caller's path: never listed. /.entelia itself is not named
-    # hidden (GAPS.md G5), so it may show, but empty of the staging place.
-    names = ok(ws.ask(rw, {"op": "list", "path": "/"}))["names"]
-    assert "big.bin" in names and ".entelia-resource" not in names and set(names) <= {"big.bin", ".entelia"}
-    if ".entelia" in names:
-        inner = ws.ask(rw, {"op": "list", "path": "/.entelia"})
-        assert reason(inner) == "out_of_scope" if kind(inner) == "refused" else "uploads" not in ok(inner)["names"]
+    # §9: /.entelia-resource and all of /.entelia (the staging place inside it) are no caller's path: never listed,
+    # refused out_of_scope when named (GAPS.md G5, resolved)
+    assert ok(ws.ask(rw, {"op": "list", "path": "/"}))["names"] == ["big.bin"]
+    assert reason(ws.ask(rw, {"op": "list", "path": "/.entelia"})) == "out_of_scope"
+    assert reason(ws.ask(rw, {"op": "list", "path": "/.entelia/uploads"})) == "out_of_scope"
 
 
 def test_management_operations(ws):

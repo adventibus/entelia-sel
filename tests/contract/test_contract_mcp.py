@@ -19,12 +19,20 @@ from contract_harness import until
 IMPLS = contract_impls.of("mcp")
 
 
-@pytest.fixture(params=IMPLS, ids=repr)
-def mcp(request, contract):
-    run = contract(request.param)
-    got = ok(run.ask(run.end("auth"), {"op": "acquireCredential", "resource": "mcp"}))
-    run.cred = got["cred"]
+def _with_cred(run):
+    run.cred = ok(run.ask(run.end("auth"), {"op": "acquireCredential", "resource": "mcp"}))["cred"]
     return run
+
+
+@pytest.fixture(params=IMPLS, ids=repr)
+def mcp(request, system):
+    return _with_cred(system(request.param))
+
+
+@pytest.fixture(params=IMPLS, ids=repr)
+def mcp_composed(request, contract):
+    """On a real Engine: a call in flight on a Worker while the client goes on (one process cannot show it)."""
+    return _with_cred(contract(request.param))
 
 
 def calls(run) -> list[dict]:
@@ -39,10 +47,10 @@ def invoke(run, operation: str, **kw) -> dict:
 # ---- §4 ok shapes ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="GAPS.md G6: mcp.md §4.1 [v0.1] describe carries timed {adopt_ms}; SEL omits it")
 def test_describe_has_timed(mcp):
+    """§4.1 [v0.1]: `timed` is exactly the shared adoption setting `adopt_ms` (GAPS.md G6)."""
     d = ok(mcp.ask(mcp.end("use"), {"op": "describe"}))
-    assert "adopt_ms" in d["timed"]
+    assert set(d["timed"]) == {"adopt_ms"}
 
 
 def test_describe_shape(mcp):
@@ -67,7 +75,7 @@ def test_list_shape_and_pages(mcp):
         assert {"name", "description", "input_schema", "digest"} <= set(t)
         entry = {k: v for k, v in t.items() if k != "digest"}
         canon = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        assert t["digest"].removeprefix("sha256:") == hashlib.sha256(canon.encode()).hexdigest()   # §4.1 digest
+        assert t["digest"] == "sha256:" + hashlib.sha256(canon.encode()).hexdigest()   # §4.1 digest (G8): JCS
     assert isinstance(got["fingerprint"], str) and "next" not in got
     first = ok(mcp.ask(use, {"op": "list", "cred": mcp.cred, "limit": 2}))
     assert len(first["tools"]) == 2 and isinstance(first["next"], str)            # README §7: next iff cut
@@ -188,7 +196,8 @@ def test_stop_only_through_the_management_end(mcp):
     mcp.wait_gone("mcp")
 
 
-def test_call_in_flight_is_answered_after_stop(mcp):
+def test_call_in_flight_is_answered_after_stop(mcp_composed):
+    mcp = mcp_composed
     use = mcp.end("use")
     k = mcp.call(use, invoke(mcp, "slow", input={"s": 2}))
     until(lambda: calls(mcp), 30, "the call reached the server")

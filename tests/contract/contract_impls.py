@@ -29,11 +29,13 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from contract_harness import HERE, Impl
 
 MCP_SECRET = "contract-mcp-secret-41c9"
+
 
 
 # ---- SEL (entelia-sel's reference implementations) ------------------------------------------------------------
@@ -94,18 +96,52 @@ def _secrets(env) -> dict:
             "policy": {"allow": {"alice": ["credential:mcp"]}}, "credential_scopes": {"mcp": "use"}}
 
 
+def _sel_inprocess(config):
+    """SEL in this process: what its Worker runtime (``entelia_std.runtime``) gives an activation, set as the default
+    configuration (the Worker's configuration ``config(env)`` and an effect ledger of its own), each program's commit
+    budget as a Worker gives it, and the MCP server processes it started ended after."""
+    @contextmanager
+    def setup(env, programs):
+        from entelia.budget import Budget
+        from entelia_std import bounds, effects, effects_admin, runtime
+        ledger, ns = env.dir / "effects" / "tools.sqlite", effects.new_namespace()
+        effects_admin.create(ledger, ns)
+        before = dict(runtime.config())
+        budgets = {p: p.__dict__.get("budget") for p in programs}
+        runtime.configure({"effect_ledger": str(ledger), "system_namespace": ns, **config(env)})
+        for p in programs:
+            p.budget = (p.budget or Budget()).over(Budget(bytes=bounds.commit_bytes()))
+        try:
+            yield
+        finally:
+            for p, b in budgets.items():
+                if b is None:
+                    del p.budget
+                else:
+                    p.budget = b
+            runtime.configure(before)
+            if any(p.type == "std.mcp" for p in programs):
+                from entelia_mcp import client
+                client._end_all()
+    return setup
+
+
+def _sel(packages, build, config=lambda env: {}):
+    return Impl("sel", packages, build, config, inprocess=_sel_inprocess(config))
+
+
 SEL = {
-    "workspace": Impl("sel", ["entelia/workspace", "entelia/core"], _sel_workspace,
+    "workspace": _sel(["entelia/workspace", "entelia/core"], _sel_workspace,
                       lambda env: {"storage": {"files": str(env.dir / "storage")}}),
-    "model": Impl("sel", ["entelia/model", "entelia/core"], _sel_model,
+    "model": _sel(["entelia/model", "entelia/core"], _sel_model,
                   lambda env: {"model_endpoints": [env.model_url], "model_timeout_s": 5}),
-    "sandbox": Impl("sel", ["entelia/sandbox", "entelia/core"], _sel_sandbox,
+    "sandbox": _sel(["entelia/sandbox", "entelia/core"], _sel_sandbox,
                     lambda env: {"sandbox_root": str(env.dir / "sandboxes")}),
-    "mcp": Impl("sel", ["entelia/mcp", "entelia/auth", "entelia/core"], _sel_mcp,
+    "mcp": _sel(["entelia/mcp", "entelia/auth", "entelia/core"], _sel_mcp,
                 lambda env: {**_secrets(env), "mcp_servers": {"fake": {
                     "command": [sys.executable, str(HERE / "fakes" / "mcp_fake.py"), str(env.dir)]}}}),
-    "auth": Impl("sel", ["entelia/auth", "entelia/core"], _sel_auth, _secrets),
-    "interaction": Impl("sel", ["entelia/interaction", "entelia/core"], _sel_interaction),
+    "auth": _sel(["entelia/auth", "entelia/core"], _sel_auth, _secrets),
+    "interaction": _sel(["entelia/interaction", "entelia/core"], _sel_interaction),
 }
 
 IMPLS: dict[str, list[Impl]] = {contract: [impl] for contract, impl in SEL.items()}
