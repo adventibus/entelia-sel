@@ -519,7 +519,7 @@ class Model(ToolService[ModelState]):
             except NotSent:
                 return ("unavailable", False)
             except Rejected as e:
-                return ("rate_limited", False) if e.kind == "rate_limited" else P.refused(e.kind)
+                return ("rate_limited", False) if e.kind == "rate_limited" else e.refusal
             except Exception as e:
                 if self.lost(e):
                     return ("unavailable", False)
@@ -539,7 +539,7 @@ class Model(ToolService[ModelState]):
             return ("unavailable", False)
         except Rejected as e:
             call.told("done", commit)
-            return ("rate_limited", False) if e.kind == "rate_limited" else P.refused(e.kind)
+            return ("rate_limited", False) if e.kind == "rate_limited" else e.refusal
         except Exception as e:
             if self.lost(e):
                 return ("unavailable", True)

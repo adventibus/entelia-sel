@@ -78,7 +78,7 @@ n]** (item n of §II.9). Formal, the Engine and the SDK are not changed. Paths i
 
 `Call` is `{id: str, name: str, input: object}`. `Tool` is `{name: str, description?: str, input_schema?: object}`;
 `input_schema` defaults to `{"type": "object"}`. `Part` is `{type: "text", text: str}`; `image` and `document` are
-named so that a request carrying one is refused by name, never dropped: `refused("unsupported: image")`. A backend
+named so that a request carrying one is refused by name, never dropped: `refused(unsupported {what: "image"})`. A backend
 that accepts one lists it in `describe.input_parts` (image input waits, by decision of 25 December). `OutPart` is
 `{type: "text", text} | {type: "call", id, name, input} | {type: "opaque", data: object}` **[v0.1]**.
 
@@ -103,7 +103,7 @@ An opaque part is not text: it never appears in `text`.
 | `opaque_dropped` | `int`, optional **[v0.1]** | opaque parts of the request this backend could not take and left out |
 
 **Carried without loss [v0.1].** Every message, part, call and tool result of a request reaches the backend in order,
-or the request is refused by name (`unsupported: <what>`), with nothing sent. A tool result's `error` reaches the
+or the request is refused by name (`unsupported {what}`), with nothing sent. A tool result's `error` reaches the
 backend: as its own flag where the backend's protocol has one, else inside the content the backend reads. Every text
 and call of the answer is carried, in order. A call whose `input` is not an object makes the answer unreadable (§5);
 it is never replaced by `{}`.
@@ -145,12 +145,12 @@ answer is `ok` with `stop: "refusal"`, not a refusal of the call.
 | `bad_request` | `system` not text, `messages` empty or not a list, `tools` not a list, `wait_s` not an integer in 1..`retry_s` |
 | `bad_message` | a message of none of the forms of §4.1 |
 | `bad_tool` | a tool without a text `name` |
-| `unsupported: <what>` | a part type, `tools`, or an option this backend does not take (`describe` says which) |
+| `unsupported {what}` | a part type, `tools`, or an option this backend does not take (`describe` says which) |
 | `too_long` | the backend said the request exceeds its context |
 | `rate_limited` | the backend kept refusing for load past the retry bound (§9) |
 | `unauthorized` | the backend refused the Worker's credential |
 | `unknown_model` | the backend does not know the model |
-| `rejected: <status>` | any other answer of the backend that it did nothing |
+| `rejected {status}` | any other answer of the backend that it did nothing |
 | `bad_response` | class `read` only: the backend answered something that cannot be read as a result |
 | `budget_exhausted` **[v0.1]** | the executor's confirmed usage (recorded answers' `usage`) has reached its `budget`, a limit on confirmed usage and not on the bill; nothing was sent |
 | `unavailable` | class `read` only: the backend could not be reached or did not answer, past the retry bound |
@@ -434,15 +434,15 @@ says none is not loaded; `deduplicated` also needs `dedup = {ttl_ms, equal, fail
 `nonrepeatable`; an operator may declare a stricter class per service); `__init__(cfg, connection)`;
 `infer(model, request) -> result`; optional `infer_stream(model, request, on_delta)`; optional `limits(model)` (what a
 creator copies into `limits`). It raises `Unresolvable` (no such driver, service, secret or allowed endpoint),
-`NotSent`, `Rejected(kind)` (`too_long`, `rate_limited`, `unauthorized`, `unknown_model`, `unsupported: <what>`,
-`rejected: <status>`), or `Unknown` as `Lost` (sent, then a timeout, a lost connection, 408 or 5xx) or `Unreadable`
+`NotSent`, `Rejected(kind)` (`too_long`, `rate_limited`, `unauthorized`, `unknown_model`, `unsupported {what}`,
+`rejected {status}`), or `Unknown` as `Lost` (sent, then a timeout, a lost connection, 408 or 5xx) or `Unreadable`
 (status 200 with an answer that cannot be read; any other exception after sending counts as this).
 
 | Backend condition | `read` | other classes |
 |---|---|---|
 | target not resolvable on this Worker | no answer; another Worker | same |
 | failed before sending (`NotSent`) | retried within the bound, then `unavailable` | same |
-| 400 "too long", 401/403, 404, other 4xx | `refused(too_long / unauthorized / unknown_model / rejected: <status>)` | same |
+| 400 "too long", 401/403, 404, other 4xx | `refused(too_long / unauthorized / unknown_model / rejected {status})` | same |
 | 429 | retried within the bound, then `refused(rate_limited)` | same |
 | sent, then timeout, lost connection, 408, 5xx (`Lost`) | retried within the bound, then `refused(unavailable)` | retried, `landed`; past the bound `uncertain` |
 | 200 with an answer that cannot be read (`Unreadable`) | `refused(bad_response)` at once | `uncertain` |
@@ -450,7 +450,7 @@ creator copies into `limits`). It raises `Unresolvable` (no such driver, service
 | Driver | Class | Notes |
 |---|---|---|
 | `scripted` | `read` | scripts from `model_scripts`; `echo` built in |
-| `anthropic` | `read` | its SDK's retries off; `temperature` → `Rejected(unsupported: temperature)`; fallback only with `fallback: true`; adaptive thinking on; thinking and redacted-thinking blocks become opaque parts and are sent back as they came [change 4] |
+| `anthropic` | `read` | its SDK's retries off; `temperature` → `Rejected(unsupported {what: "temperature"})`; fallback only with `fallback: true`; adaptive thinking on; thinking and redacted-thinking blocks become opaque parts and are sent back as they came [change 4] |
 | `openai-compatible` | `read` | `model_timeout_s` (default 120) is the Worker's wait; an error inside a stream after status 200 is `Unreadable`; a stream that ends early is `Lost` |
 
 **A backend never decides** the class a call is recorded under after its first serving, the answer to a recorded call,

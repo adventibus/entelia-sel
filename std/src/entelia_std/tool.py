@@ -71,11 +71,15 @@ class NotSent(Exception):
 
 
 class Rejected(Exception):
-    """The other system answered that it did nothing: refused with ``kind``."""
+    """The other system answered that it did nothing: refused with ``kind`` and its typed ``detail`` (README §1)."""
 
-    def __init__(self, kind: str) -> None:
-        super().__init__(kind)
-        self.kind = kind
+    def __init__(self, kind: str, /, **detail: Any) -> None:
+        super().__init__(f"{kind} {detail}" if detail else kind)
+        self.kind, self.detail = kind, detail
+
+    @property
+    def refusal(self) -> dict:
+        return P.refused(self.kind, **self.detail)
 
 
 class Unknown(Exception):
@@ -469,7 +473,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         said = resolution["disposition"]
         k.st = St.DONE
         k.out = P.ok({"resolved": "happened"}) if said == "happened" else \
-            P.ok({"resolved": "superseded", "by": resolution.get("superseded_by")}) if said == "superseded" else P.refused("resolved: " + said)
+            P.ok({"resolved": "superseded", "by": resolution.get("superseded_by")}) if said == "superseded" else P.refused("resolved", disposition=said)
 
     def list_unsettled(self, s, of: Endpoint, r: Resolver | None, req: dict) -> dict:
         """The unsettled calls of the end ``of`` (through a resolver: those it names; through one over every call, every
@@ -595,7 +599,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             return P.refused("unavailable")
         except Rejected as e:               # the other system did nothing
             call.told("done", now)
-            return P.refused(e.kind)
+            return e.refusal
         except Exception as e:              # it started (``Unknown``, or anything else): never repeated
             log.warning("%s: an invocation failed: %s: %s", self.type, type(e).__name__, str(e)[:300])
             log.debug("where", exc_info=True)
@@ -629,7 +633,7 @@ class ToolService(Recorded[T], StandardExecutor[T]):
             except Rejected as e:
                 if reserved is not None:
                     reserved.told("done", list(runtime.current_commit()))
-                return P.refused(e.kind)
+                return e.refusal
             except Exception as e:
                 if runtime.transient(e):
                     raise Transient(f"{type(e).__name__}: {e}"[:300]) from e

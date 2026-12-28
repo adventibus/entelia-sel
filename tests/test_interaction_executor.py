@@ -434,6 +434,20 @@ def test_h13_a_response_naming_another_channel_or_with_no_key_is_a_stray():
     assert b.state.strays == 3 and b.kept() == [(1, "intent")] and told(b, iota) == []
 
 
+def test_h12_a_response_naming_iota_by_an_endpoint_reference_is_refused_bad_request():
+    """interaction.md §4.4: ι is named by its channel name; an endpoint reference of ι is told ``bad_request``, not
+    counted as a stray, and the question stays pending."""
+    b = bench()
+    b.ask("a", (1, ASK))
+    iota = iota_of(b, 1)
+    for n, sign in enumerate("+-", 1):
+        b.send(iota.dual, P.Respond({**P.ref(iota), "sign": sign}, n, "yes", "alice"))
+        b.s.run()
+    assert b.state.strays == 0 and b.kept() == [(1, "intent")]
+    assert told(b, iota) == [(1, "bad_request"), (2, "bad_request")]
+    judged(b.s)
+
+
 def test_a_response_after_its_call_was_released_is_told_unknown_prompt():
     b = bench()
     b.ask("a", (1, ASK))

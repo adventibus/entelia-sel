@@ -506,7 +506,7 @@ def test_superseded_needs_every_condition(effect_ledger):
     # recorded: the call is covered, not undone, and nothing may follow
     assert one(b, "a", 17, decision(first, "superseded", id_="r2")) == P.refused("bad_request")      # no superseded_by
     assert one(b, "a", 18, decision(first, "superseded", superseded_by=by, retry="new_call_allowed")) == P.refused("bad_request")
-    assert one(b, "a", 19, decision(later, "superseded", superseded_by=by)) == P.refused("disallowed: not_superseding")
+    assert one(b, "a", 19, decision(later, "superseded", superseded_by=by)) == P.refused("disallowed", cause="not_superseding")
     assert one(b, "a", 20, decision(first, "superseded", superseded_by=by, retry="none")) == P.ok({"recorded": "r1"})
     assert one(b, "a", 1, {"op": "do", "text": "x", "unsure": True}) == P.ok({"resolved": "superseded", "by": by})
 
@@ -518,14 +518,14 @@ def test_record_resolution_records_only_what_check_effect_allows_now(effect_ledg
     b = bench()
     cid = unsure(b, 1)
     SAID["gone"] = None
-    assert one(b, "a", 2, decision(cid, evidence="looked")) == P.refused("disallowed: may_still_complete")
+    assert one(b, "a", 2, decision(cid, evidence="looked")) == P.refused("disallowed", cause="may_still_complete")
     assert ledger.row(cid)["resolution"] is None and b.kept()[0] == (1, "uncertain")
     SAID["gone"] = True
-    assert one(b, "a", 3, decision(cid)) == P.refused("disallowed: evidence_required")
+    assert one(b, "a", 3, decision(cid)) == P.refused("disallowed", cause="evidence_required")
     assert one(b, "a", 4, decision(cid, evidence="looked")) == P.ok({"recorded": "r1"})
     assert one(b, "a", 5, decision(cid, evidence="looked")) == P.ok({"recorded": "r1"})  # the same again: harmless
     assert one(b, "a", 6, decision(cid, "happened", id_="r2")) == P.refused("already_resolved")
-    assert one(b, "a", 1, {"op": "do", "text": "x", "unsure": True}) == P.refused("resolved: not_happened") and b.kept()[0] == (1, "done")
+    assert one(b, "a", 1, {"op": "do", "text": "x", "unsure": True}) == P.refused("resolved", disposition="not_happened") and b.kept()[0] == (1, "done")
     assert one(b, "a", 7, decision(cid, "maybe", id_="r3")) == P.refused("bad_request")
 
 

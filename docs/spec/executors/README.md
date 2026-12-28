@@ -50,6 +50,14 @@ changes. Part II rows of every specification are marked **[now]** (the code at `
 - **Request [now]:** `call {key, req}` through the caller's own end; `req.op` names the operation.
 - **Answer [now]:** `reply {key, req, out}` on the same channel, matched by end, key and request, in any order. `out` has exactly
   one of `ok`, `refused`, `uncertain`.
+- **Refusal form [v0.1]:** a refusal is a reason name, then its typed detail where it has one, written
+  `name {field, …}` in these specifications. On the wire it is the name alone as a string when it has no detail
+  (`{"refused": "read_only"}`), and `{"why": name, ...detail}` when it has one
+  (`{"refused": {"why": "version_conflict", "version": "v3"}}`). No detail field is named `why`; no reason carries free
+  text after its name (`unsupported_policy {policy}`, never `"unsupported_policy: idle_ms"`). A caller reads the name from
+  the string or from `why`. The settlement refusals of [`tool.md`](tool.md) follow it: `disallowed {cause}`
+  (`{"why": "disallowed", "cause": "may_still_complete"}`) and `resolved {disposition}`
+  (`{"why": "resolved", "disposition": "not_happened"}`).
 - **Repeat [now]:** the same key and request gets the recorded answer. The same key with another request is
   `refused(conflict)`. `release {below}` says which keys the caller will not use again.
 - **Other surfaces, same promises [now]:**
@@ -210,7 +218,10 @@ Option (b), an endpoint on `uncertain`, would change a protocol rule and is not 
 2. **Who observes and who decides:** the holder of a resolver may `check_effect` (observe) and `record_resolution`
    (decide: `happened`, `not_happened` [now] or `superseded` [new]; whether sending again is safe is `repeat_safe`,
    not the decision). The first decision recorded is
-   final; a later different one is `refused(already_resolved)` [now], kept apart from a key's `conflict`.
+   final; a later different one is `refused(already_resolved)` [now], kept apart from a key's `conflict`. A decision
+   the Tool would not allow now is `refused(disallowed {cause})`; the call asked again after `not_happened` is
+   `refused(resolved {disposition: "not_happened"})` (wire form, §1: `{"why": "disallowed", "cause": …}`,
+   `{"why": "resolved", "disposition": "not_happened"}`).
 3. **When the caller does not take it:** the composite keeps the duty. It keeps each unsettled entry in its own state, asks
    the Tool to `reconcile` where the Tool can find out alone, and lists the entry in its own answers (`unknown`) and in any
    `inspect` it offers. Its entries count against its stated bound; at the bound it refuses new effectful requests with
@@ -422,7 +433,8 @@ specification names its own) meets it with the pieces of [`timing.md`](timing.md
   the Wait's end back. An ending executor gives back every tracked Wait.
 - **Settings.** Each timed setting is a duration (milliseconds, or seconds where an existing public name ends in `_s`,
   as Model's `retry_s`) or `null` (off), fixed at creation, and `describe` (or
-  `inspect`, for an executor with no `describe`) repeats it under `timed`. No setting needs a binding: a creation is
+  `inspect`, for an executor with no `describe`) repeats it under `timed`: exactly the timed settings the executor
+  commits, the shared adoption setting `adopt_ms` ([`tool.md`](tool.md) §4.3) included wherever it adopts. No setting needs a binding: a creation is
   never refused for want of a timer.
 - **Precision.** Never before the time; once after it, when the Wait is given a chance to run. No latency bound is
   promised; lateness is an operational metric (`timing.md` Part I). The deployment hosts `std.wait` (`timing.md`

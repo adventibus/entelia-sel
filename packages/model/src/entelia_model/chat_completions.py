@@ -93,7 +93,7 @@ class ChatCompletions:
 
     @staticmethod
     def messages(request: dict) -> list[dict]:
-        """Contract messages as Chat Completions messages; ``Rejected(unsupported: …)`` for one it cannot carry."""
+        """Contract messages as Chat Completions messages; ``Rejected("unsupported", what=…)`` for one it cannot carry."""
         out = [{"role": "system", "content": request["system"]}] if request.get("system") else []
         for m in request["messages"]:
             if m["role"] == "user":
@@ -104,7 +104,7 @@ class ChatCompletions:
                 called = False
                 for p in parts:
                     if p["type"] == "text" and p["text"] and called:
-                        raise Rejected("unsupported: text after a call")      # nothing sent
+                        raise Rejected("unsupported", what="text after a call")      # nothing sent
                     called = called or p["type"] == "call"
                 texts = [p["text"] for p in parts if p["type"] == "text" and p["text"]]
                 calls = [{"id": p["id"], "type": "function",
@@ -169,7 +169,7 @@ class ChatCompletions:
 
     def _infer(self, model: str, request: dict, on_delta: Callable[[str], None] | None) -> dict:
         if (kind := other_part(request)) is not None:
-            raise Rejected(f"unsupported: {kind}")  # nothing sent
+            raise Rejected("unsupported", what=kind)  # nothing sent
         body: dict[str, Any] = {"model": model, "messages": self.messages(request)}
         tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                                                    "parameters": t.get("input_schema", {"type": "object"})}}

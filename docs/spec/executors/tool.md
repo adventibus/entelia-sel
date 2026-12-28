@@ -156,10 +156,10 @@ Every executor's specification adds its own reasons per operation.
 **`record_resolution`.**
 - Refused: `unknown_call`; `not_permitted` (a resolver without `settle`); `bad_request` (no `resolution_id`, a
   disposition outside the three, or too large); `already_resolved` (another `resolution_id` was recorded first: the
-  first decision is final); `disallowed: <why>` when `check_effect` would not allow the same disposition now (not
+  first decision is final); `disallowed {cause}` (`cause`: the `why` `check_effect` would give) when `check_effect` would not allow the same disposition now (not
   `not_allowed`, which README §6 keeps for a policy).
 - After it, the call itself, asked again under its key, is answered `ok {resolved: "happened"}`,
-  `refused("resolved: not_happened")` or `ok {resolved: "superseded", by}`. The call is no longer unsettled and no
+  `refused(resolved {disposition: "not_happened"})` (`{"why": "resolved", "disposition": "not_happened"}`) or `ok {resolved: "superseded", by}`. The call is no longer unsettled and no
   longer counts against the bound. The decision is the caller's; the Tool only records it. Making `resolution_id`
   from the caller's own request identity makes every retry the same.
 
@@ -508,7 +508,7 @@ ending state, which gives back every one (rule B7).
    `uncertain`, or the ledger says "never again": **commit** the intent first, then `settle`. Else `settle`.
 4. **Settlement operations** (`act_local` → `effects.serve`): local, never reserved; the ledger must be usable, else
    `NotHere` and nothing committed. `check_effect` and `unsettled` only read. `record_resolution` tests the same
-   disposition first (`refused(disallowed: <why>)`), then `resolve` in the ledger, then `adopt`. `reconcile`: a
+   disposition first (`refused(disallowed {cause})`), then `resolve` in the ledger, then `adopt`. `reconcile`: a
    resolution already in the ledger answers; else the `reconcile` hook once; a definite answer is written with
    `{resolution_id: "reconcile:" + call_id, by: <this Tool>, basis: "reconciled"}` and adopted; `unknown` writes
    nothing. `resolver`: `make_resolver`. Any ledger write comes before the calling state's commit.

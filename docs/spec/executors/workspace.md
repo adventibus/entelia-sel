@@ -113,7 +113,8 @@ Paths in Part II: `ws/` is `packages/workspace/src/entelia_workspace/`, `std/` i
   over `read_bytes` is refused `too_large {size, most}` before anything is read: read it in parts.
 - **Writing a large file in parts.** A client names an upload: `path`, its own `upload` id, the whole file's `size`
   and `sha256`; every part call carries all four, so two uploads, also to one path, never mix. `write_part` stages
-  the bytes at `offset`, in order, without gaps (the same part again is `ok`). `write_end` publishes the whole file at
+  the bytes `data` (base64, as every byte field: RFC 4648 standard alphabet with padding; anything else is
+  `bad_request {field: "data"}`) at `offset`, in order, without gaps (the same part again is `ok`). `write_end` publishes the whole file at
   `path` in one atomic step if the parts are exactly `size` bytes with that `sha256`, else nothing changes at `path`;
   the same `write_end` again finds its kept answer. `write_end` replaces like a plain `write` (last-writer-wins), or
   with `exclusive: true` creates only where nothing is. `write_status` says where the next part starts (a client
@@ -307,8 +308,9 @@ Files a program's state depends on are written once with `exclusive: true` under
 - **Waiting calls:** at most 32 accepted and unanswered; past that, or past the state bound, a request is left
   unread until there is room, never lost. At 64 unsettled effects of one end, new effects through it are refused
   `unresolved_effects`.
-- **Hidden paths:** `/.entelia-resource` (the resource's identity) and `/.entelia/uploads` (the staging place) are
-  no caller's path, whatever the scope.
+- **Hidden paths:** `/.entelia-resource` (the resource's identity) and all of `/.entelia` (the Workspace's own place;
+  the staging place `/.entelia/uploads` is inside it) are no caller's path, whatever the scope: never listed, never
+  matched by `glob` or `search`, and refused `out_of_scope` when named.
 - **Clean-up:** files stay until someone deletes them; a scope goes with its channel; a recorded answer when its key
   is released or its end given back; abandoned staged parts by the sweep (§8). An unsettled entry, an upload being
   written and a call in flight are never dropped.

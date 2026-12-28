@@ -280,23 +280,23 @@ def test_a_run_id_is_a_name_not_a_right(host):
 
 
 @pytest.mark.parametrize("req, why", [
-    ({"op": "run", "argv": []}, "bad_request: argv"),
-    ({"op": "run", "argv": ["x", 3]}, "bad_request: argv"),
-    ({"op": "run"}, "bad_request: argv"),
-    (run(cwd=3), "bad_request: cwd"),
-    (run(cwd="/abs"), "bad_request: cwd"),         # standalone: relative to the runtime
-    (run(cwd="a/../.."), "bad_request: cwd"),
-    (run(timeout_s=0), "bad_request: timeout_s"),
-    (run(timeout_s="9"), "bad_request: timeout_s"),
-    (run(timeout_s=31), "limit: timeout_s max 30"),
-    (start(timeout_s=3601), "limit: timeout_s max 3600"),
-    (run(env={"ENTELIA_CALL": "x"}), "bad_request: env"),
-    (run(env={"1A": "x"}), "bad_request: env"),
-    (run(env={"A": 1}), "bad_request: env"),
-    (run(env={"A": "x" * 5000}), "limit: env max 4096"),
-    (run(dir="/users/alice"), "bad_request: dir"),  # ``dir`` is now ``cwd``
-    ({"op": "poll", "run": "x"}, "bad_request: run"),
-    ({"op": "cancel"}, "bad_request: run"),
+    ({"op": "run", "argv": []}, P.why("bad_request", field="argv")),
+    ({"op": "run", "argv": ["x", 3]}, P.why("bad_request", field="argv")),
+    ({"op": "run"}, P.why("bad_request", field="argv")),
+    (run(cwd=3), P.why("bad_request", field="cwd")),
+    (run(cwd="/abs"), P.why("bad_request", field="cwd")),         # standalone: relative to the runtime
+    (run(cwd="a/../.."), P.why("bad_request", field="cwd")),
+    (run(timeout_s=0), P.why("bad_request", field="timeout_s")),
+    (run(timeout_s="9"), P.why("bad_request", field="timeout_s")),
+    (run(timeout_s=31), P.why("limit", name="timeout_s", max=30)),
+    (start(timeout_s=3601), P.why("limit", name="timeout_s", max=3600)),
+    (run(env={"ENTELIA_CALL": "x"}), P.why("bad_request", field="env")),
+    (run(env={"1A": "x"}), P.why("bad_request", field="env")),
+    (run(env={"A": 1}), P.why("bad_request", field="env")),
+    (run(env={"A": "x" * 5000}), P.why("limit", name="env", max=4096)),
+    (run(dir="/users/alice"), P.why("bad_request", field="dir")),  # ``dir`` is now ``cwd``
+    ({"op": "poll", "run": "x"}, P.why("bad_request", field="run")),
+    ({"op": "cancel"}, P.why("bad_request", field="run")),
 ])
 def test_a_request_of_the_wrong_form_is_refused_and_nothing_runs(host, req, why):
     b = sandbox(mode="standalone")
@@ -356,7 +356,7 @@ def test_a_refused_bind_gives_the_workspace_end_back_to_its_requester(host, scop
     b.s.executors["ws"].data = codec.typed(Issuer.type, st.to_value())
     b.send("a", (1, {"op": "bind", "ws": P.ref(b.ws)}), (2, run()))   # a run read with it: unbound until answered
     b.me.give(b.ws, via=b.out["a"])
-    assert b.ask("a") == {1: P.refused(f"not_attachable: {why}"), 2: P.refused("unbound")}
+    assert b.ask("a") == {1: P.refused("not_attachable", cause=why), 2: P.refused("unbound")}
     assert b.ws in b.me.endpoints and b.state.binding is None and b.state.ws is None and b.state.returns == []
     judged(b.s)
 
@@ -389,7 +389,7 @@ def test_a_bind_whose_workspace_channel_came_back_unanswered_is_refused(host):
     theirs = b.ws.dual
     b.s.executors["ws"].endpoints.discard(theirs)     # the issuer gives its end back
     b.s.executors["it"].endpoints.add(theirs)
-    assert b.ask("a") == {1: P.refused("not_attachable: closed")}
+    assert b.ask("a") == {1: P.refused("not_attachable", cause="closed")}
     # SEL-4: the attach stays outstanding, as no reply was read; the bind is answered, and never binds
     assert b.state.binding is None and b.state.ws is None and [a.refused for a in b.state.attaching] == [True]
     assert list(b.state.calls) == [b.state.attaching[0].asked] and b.ws in b.s.executors["it"].endpoints
@@ -406,7 +406,7 @@ def test_each_attached_command_is_attached_for_itself_and_stays_within_the_scope
     outs = b.ask("a", (2, run("x")), (3, run("y", cwd="/users/alice/d")), (4, run("z", cwd="/users/bob")),
                  (5, run("z", cwd="/users/alice/../bob")), (6, run("e", cwd="")), (7, run("r", cwd="rel")))
     assert all("ok" in outs[k] for k in (2, 3, 6))
-    assert outs[4] == outs[5] == outs[7] == P.refused("out_of_scope: cwd must be within /users/alice")
+    assert outs[4] == outs[5] == outs[7] == P.refused("out_of_scope", prefix="/users/alice")
     assert sorted(h[:3] for h in host.ran) == [("e", "", "/users/alice"), ("x", "", "/users/alice"), ("y", "d", "/users/alice")]
     assert outs[2]["ok"]["changes"] == CHANGES and attaches(b) == 7 and b.state.attaching == []
     kept = next(k for k in b.state.record if k.job.key == 2)
@@ -420,7 +420,7 @@ def test_an_attachment_that_does_not_fit_refuses_the_command_and_a_refused_attac
     st = b.s.state("ws")
     st.lie = {"kind": "memory/v1"}
     b.s.executors["ws"].data = codec.typed(Issuer.type, st.to_value())
-    assert b.ask("a", (2, run())) == {2: P.refused("not_attachable: kind")}
+    assert b.ask("a", (2, run())) == {2: P.refused("not_attachable", cause="kind")}
     st.lie, st.scopes = {}, []
     b.s.executors["ws"].data = codec.typed(Issuer.type, st.to_value())
     assert b.ask("a", (3, run())) == {3: P.refused("attach_failed")} and host.ran == []
@@ -473,15 +473,15 @@ def test_a_policy_the_driver_can_never_enforce_refuses_all_but_describe_status_a
     b = sandbox(mode="standalone", policy=Policy(isolation="container"))
     outs = b.ask("a", (1, run()), (2, {"op": "narrow"}), (3, {"op": "suspend"}), (4, {"op": "describe"}),
                  (5, {"op": "status"}), (6, {"op": "dispose"}))
-    assert all(outs[k] == P.refused("unsupported_policy: isolation") for k in (1, 2, 3))
+    assert all(outs[k] == P.refused("unsupported_policy", policy="isolation") for k in (1, 2, 3))
     assert all("ok" in outs[k] for k in (4, 5, 6)) and host.ran == [] and b.state.setup == "isolation"
     for field, value in (("memory_mb", 64), ("network", "open")):
         c = sandbox(mode="standalone", policy=Policy(**{field: value}))
-        assert c.ask("a", (1, run()))[1] == P.refused(f"unsupported_policy: {field}")
+        assert c.ask("a", (1, run()))[1] == P.refused("unsupported_policy", policy=field)
     for timed in (Timed(idle_ms=60_000), Timed(lifetime_ms=60_000)):  # change 12: these need ``suspend``
         c = sandbox(mode="standalone", timed=timed)
         name = "idle_ms" if timed.idle_ms else "lifetime_ms"
-        assert c.ask("a", (1, run()))[1] == P.refused(f"unsupported_policy: {name}")
+        assert c.ask("a", (1, run()))[1] == P.refused("unsupported_policy", policy=name)
     c = sandbox(mode="standalone", timed=Timed(lifetime_ms=60_000), policy=Policy(data="disposable"))
     assert "ok" in c.ask("a", (9, run()))[9]           # a disposable runtime's lifetime releases it: no suspend needed
     host.abilities = {**host.abilities, "enforces": [*host.abilities["enforces"], "memory_mb"]}
@@ -509,8 +509,8 @@ def test_the_policy_in_force_is_committed_and_described(host):
     assert d["effects"]["fences"] == ["process_gone"] and "run" not in d["effects"]["repeat_safe"]
     assert {"run", "start", "poll", "cancel"} == {t["name"] for t in d["offer"]["tools"]}
     assert all(t["revision"] == d["ops"][t["operation"]]["revision"] for t in d["offer"]["tools"])
-    assert b.ask("a", (2, run(timeout_s=6)))[2] == P.refused("limit: timeout_s max 5")
-    assert "ok" in b.ask("a", (3, start()))[3] and b.ask("a", (4, start()))[4] == P.refused("too_many_runs: max 1")
+    assert b.ask("a", (2, run(timeout_s=6)))[2] == P.refused("limit", name="timeout_s", max=5)
+    assert "ok" in b.ask("a", (3, start()))[3] and b.ask("a", (4, start()))[4] == P.refused("too_many_runs", max=1)
 
 
 # ---- the runtime (§5.2) --------------------------------------------------------------------------------------------
@@ -531,9 +531,9 @@ def test_a_lost_standalone_runtime_is_never_made_again(host):
     b = sandbox(mode="standalone")
     b.ask("a", (1, run()))
     host.there.clear()
-    assert b.ask("a", (2, run()))[2] == P.refused("runtime_lost: generation 0")
+    assert b.ask("a", (2, run()))[2] == P.refused("runtime_lost", generation=0)
     assert (b.state.runtime.status, b.state.runtime.cause) == ("disposed", "lost") and host.made == 1
-    assert b.ask("a", (3, run()), (4, start())) == {3: P.refused("runtime_lost: generation 0"), 4: P.refused("runtime_lost: generation 0")}
+    assert b.ask("a", (3, run()), (4, start())) == {3: P.refused("runtime_lost", generation=0), 4: P.refused("runtime_lost", generation=0)}
     assert b.ask("a", (5, {"op": "dispose"}))[5] == P.ok({"disposed": False, "processes": None, "home": None})
     assert b.state.runtime.status == "disposed" and host.disposed == []
     judged(b.s)
@@ -562,7 +562,7 @@ def test_an_allocating_runtime_found_again_is_reused_and_one_lost_after_it_was_h
     assert b.ask("a", (3, run()))[3]["ok"]["runtime"] == {"generation": 0, "found": "reused"}
     set_state(b, lambda st: setattr(st.runtime, "status", "allocating"))
     host.there.clear()
-    assert b.ask("a", (4, run()))[4] == P.refused("runtime_lost: generation 0") and host.made == 1
+    assert b.ask("a", (4, run()))[4] == P.refused("runtime_lost", generation=0) and host.made == 1
 
 
 def test_suspend_stops_the_runtime_and_the_next_command_resumes_it(host):
@@ -571,7 +571,7 @@ def test_suspend_stops_the_runtime_and_the_next_command_resumes_it(host):
     assert b.ask("a", (1, {"op": "suspend"}))[1] == P.ok({"status": "suspended"}) and host.suspended == 0  # none yet
     b.ask("a", (2, run()))
     rid = b.ask("a", (3, start()))[3]["ok"]["run"]
-    assert b.ask("a", (4, {"op": "suspend"}))[4] == P.refused("busy: 1 runs")
+    assert b.ask("a", (4, {"op": "suspend"}))[4] == P.refused("busy", runs=1)
     host.runs[rid] = "exited"
     b.ask("a", (5, {"op": "status"}))                 # an activation: its end noticed and synced
     assert b.ask("a", (6, {"op": "suspend"}))[6] == P.ok({"status": "suspended"}) and b.state.runtime.status == "suspended"
@@ -604,8 +604,10 @@ def test_a_returned_execution_end_has_its_runs_cancelled_and_is_closed(host):
     e = narrow(b)
     rid = b.ask(e, (1, start()))[1]["ok"]["run"]
     b.give_back(e)
-    assert host.cancelled == [rid] and rid not in b.state.commands and b.state.ends == {}
+    assert host.cancelled == [rid] and b.state.ends == {}
     assert b.state.runtime.status == "ready"          # its owner still holds the management end
+    polled = b.ask("a", (7, {"op": "poll", "run": rid}))[7]    # §2: the management end still polls it, settled
+    assert polled["ok"]["status"] == "cancelled", polled
     judged(b.s)
 
 
@@ -768,7 +770,7 @@ def test_not_attachable_before_running_is_a_refusal(host):
     b = sandbox()
     bind(b)
     host.fails["ensure"] = NotAttachable("no such storage here", "storage")
-    assert b.ask("a", (2, run())) == {2: P.refused("not_attachable: storage")} and host.ran == []
+    assert b.ask("a", (2, run())) == {2: P.refused("not_attachable", cause="storage")} and host.ran == []
     assert b.state.runtime.status == "unallocated"
     judged(b.s)
 

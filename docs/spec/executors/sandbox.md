@@ -36,7 +36,9 @@ Paths in Part II: `sb/` is `packages/sandbox/src/entelia_sandbox/`, `std/` is `s
   a new channel lent with the `ok`. Only `narrow` and `resolver` answers carry an end.
 - **A duplicate** made by anyone else carries no role (§3).
 - **Giving back** (README §6): the holder transfers its end back; the Sandbox closes the channel. Background runs
-  started through a returned execution end are cancelled once its last open call is answered. When the last
+  started through a returned execution end are cancelled once its last open call is answered. Its commands stay in
+  the record: the management end can `poll` each until it is settled (`cancelled` or otherwise ended), and after that
+  as one of the ended commands kept (§9). When the last
   management end is given back, the Sandbox releases the runtime itself (§8).
 - **The Workspace end** arrives by transfer after the handover: in the initial state, or with `bind`. The Sandbox alone
   holds it; never passed on or shown.
@@ -103,7 +105,7 @@ the attached prefix.
   enforces it (README §8d; the table of §4.3); `worker_limits` are kept by the Sandbox Worker's own code (§9);
   `policy` is the policy in force; `timed` repeats the timed settings (§8).
 - `bind`: management end only, once. The Sandbox asks the Workspace for an attachment at once to check mode and kind;
-  on refusal `refused(not_attachable {why})`. The Workspace end of a refused `bind` goes back to the requester that
+  on refusal `refused(not_attachable {cause})`. The Workspace end of a refused `bind` goes back to the requester that
   sent it, over the end the `bind` came through, whatever the reason; only if that channel already came back does it
   go back over itself to the Workspace. The Sandbox keeps no end of a refused `bind`. Until the `bind` is answered,
   `run` and `start` are refused `unbound`. A Sandbox is never rebound.
@@ -161,13 +163,13 @@ soon; a Worker lost during a command, a write-back and a release, each recovered
 
 **Common refusals** (nothing ran): `unknown_op`, `too_large`, `released`, `conflict`, `bad_request {field}`,
 `no_scope`, `not_permitted`, `unresolved_effects` (64 unsettled effects through this end), `unsupported_policy
-{name}` (every operation but `describe`, `status` and `dispose`, once the committed driver is known unable to
+{policy}` (every operation but `describe`, `status` and `dispose`, once the committed driver is known unable to
 enforce the policy, §9).
 
 | Operation | Its own refusals |
 |---|---|
-| `bind` | `not_bindable` (already bound, or the end not transferred), `standalone`, `not_attachable {why}` |
-| `run`, `start` | `unbound`, `disposed` (a release is under way or done, §8), `attach_failed` (the Workspace refused), `not_attachable {why}` (size, kind, storage away), `out_of_scope` (`cwd`), `limit {name, max}`, `runtime_unknown` (the runtime's state cannot be told now), `runtime_lost {generation}` (standalone); `start` also `too_many_runs {max}` |
+| `bind` | `not_bindable` (already bound, or the end not transferred), `standalone`, `not_attachable {cause}` |
+| `run`, `start` | `unbound`, `disposed` (a release is under way or done, §8), `attach_failed` (the Workspace refused), `not_attachable {cause}` (size, kind, storage away), `out_of_scope {prefix}` (`cwd` outside the attached scope), `limit {name, max}`, `runtime_unknown` (the runtime's state cannot be told now), `runtime_lost {generation}` (standalone); `start` also `too_many_runs {max}` |
 | `poll`, `cancel` | `unknown_run` |
 | `suspend` | `busy {runs}` (a command is in flight), `unsupported`, `disposed` |
 | `dispose` | `unsynced {paths, complete}` **[v0.1]** |
@@ -192,7 +194,7 @@ enforce the policy, §9).
 | `ok` with `changes.pending` | the command ran; its changes are not yet written back (nothing of them was) | treat every file it may touch as stale; the next command writes them back |
 | `ok` with `runtime.found: recreated` | the runtime was lost or released; installed packages and temporary files are gone | install again if needed |
 | `refused(runtime_lost)` | standalone: runtime and files gone; no new one is made | the owner disposes and makes a new Sandbox |
-| `refused(unsupported_policy {name})` | the driver can never enforce that | make a Sandbox with another driver or policy |
+| `refused(unsupported_policy {policy})` | the driver can never enforce that | make a Sandbox with another driver or policy |
 | `refused(runtime_unknown)` | the runtime's state cannot be told now; nothing ran | try later; the owner may `dispose` |
 | `refused(unsynced)` | the copy holds changes the Workspace has changed too | run a command to inspect or keep them, or `dispose {discard: true}` |
 | `uncertain` after `run`/`start` | it may have run and changed files | do not repeat blindly; read the files or poll; settle the `call_id` (README §5) |
@@ -266,6 +268,9 @@ is written back (`finished` → `synced`) in a later step; a `poll` only reads t
 
 - **Creation:** mode, connection, policy, driver, `effect_deadline_ms` and the timed settings are the
   creator's. `mode` and `connection` are the type's public parameters a provider's policy may let a requester choose.
+  `connection` is `null` exactly when `mode` is `standalone` (there is no Workspace to connect to), and `copy` or
+  `direct` otherwise. A Sandbox created otherwise (a standalone one must name `connection: null`, not leave the field
+  out) refuses every operation but `describe`, `status` and `dispose` `unsupported_policy {policy: "connection"}` (§9).
   **One Sandbox per Agent**, made by the Agent's `prov` through a Provider when first needed
   ([`provider.md`](provider.md)); the Agent holds the management end; a User Session hands out execution ends only.
 - **The runtime is made at the first command** and reused; never one per call or turn. Each has a `generation`.
@@ -278,12 +283,12 @@ is written back (`finished` → `synced`) in a later step; a `poll` only reads t
   itself. A due is acted on not before its time; no latency is promised (`timing.md`: a Wait notifies once after
   its time when it is given a chance to run).
   - `idle_ms` (default `null`): a `ready` runtime with no command in flight for `idle_ms` is suspended (needs
-    `capabilities.suspend`, else `unsupported_policy {name: "idle_ms"}`). [`d0172a4`: `policy.idle_s`, kept by the
+    `capabilities.suspend`, else `unsupported_policy {policy: "idle_ms"}`). [`d0172a4`: `policy.idle_s`, kept by the
     backend's `reclaim`.]
   - `lifetime_ms` (default `null`): a runtime `ready` or `suspended` for `lifetime_ms` since it was made or resumed is
     released at the first moment no command is in flight: attached, written back then released (`unallocated`);
     standalone `disposable`, released (`disposed`); standalone `kept`, only suspended (needs `suspend`, else
-    `unsupported_policy {name: "lifetime_ms"}`). [`d0172a4`: `policy.lifetime_s`.]
+    `unsupported_policy {policy: "lifetime_ms"}`). [`d0172a4`: `policy.lifetime_s`.]
   - `release_retry_ms` (default 60,000): after a release attempt that did not confirm absence, the next waits
     `release_retry_ms`, then 5, 15 and 60 times it; after the fifth failed attempt the Sandbox **gives up and hands the
     duty over** (below). `null`: the first such attempt gives up. A backend that can never prove absence (Local)
@@ -329,7 +334,7 @@ is written back (`finished` → `synced`) in a later step; a `poll` only reads t
 
 - **A limit a backend cannot enforce is never ignored.** A Worker whose installation cannot give what the driver
   publishes does not serve the Sandbox, and another Worker does. When the driver's published capabilities say a choice
-  can never be met, every operation but `describe`, `status` and `dispose` is refused `unsupported_policy {name}`.
+  can never be met, every operation but `describe`, `status` and `dispose` is refused `unsupported_policy {policy}`.
 - A request beyond a limit (`timeout_s`, `env` size) is refused `limit {name, max}`. A creation the backend refuses for
   its per-user count refuses the command `limit {name: "runtimes"}`.
 - **No network means no package install and no Git fetch.**
@@ -410,7 +415,7 @@ Every handler only changes state; re-checks happen again in the state that acts.
 | H8 [now] | R5 | shared | `strays += 1`; refusals; a repeat to `work`, answered from the record | `Service.on_call`, `Sandbox.asked` |
 | H9 [now] | R5 no room, same call waiting, earlier key unread | — | **defer** until room, the waiting copy served, the earlier key read | `Service.on_call` |
 | H10 [now; change 9] | R6 `ok` that passes the check (kind asked, mode ours, connection asked) | correlated | the `Attaching` gets `answer`, its job to `work`; for the release's attach: `release.attachment` set | `Sandbox.answered`, `Sandbox.unusable` |
-| H11 [now] | R6 `ok` failing the check, `refused`, `uncertain` | correlated | the `Attaching` removed; `run`/`start`/`poll`: `refused(attach_failed \| not_attachable {why})`; `bind`: `refused(not_attachable {why})`, `returns += {binding, via}`, `binding = null`; the release's attach: `release.attach_failed += 1` | `Sandbox.answered` |
+| H11 [now] | R6 `ok` failing the check, `refused`, `uncertain` | correlated | the `Attaching` removed; `run`/`start`/`poll`: `refused(attach_failed \| not_attachable {cause})`; `bind`: `refused(not_attachable {cause})`, `returns += {binding, via}`, `binding = null`; the release's attach: `release.attach_failed += 1` | `Sandbox.answered` |
 | H12 [now] | R8 uncorrelated `reply`; notice; bytes | — | `strays += 1` | `Service.on_reply`, `Service.on_other` |
 | H13 [now] | R8 `release {below}` | own keys | `low` raised; released `DONE` dropped; **defer** while a call below waits | `Recorded.on_release` |
 | H14 [change 11] | R7 `woke {id}` | `id` in `waits` | that Wait's record dropped (its end has come back with the answer); nothing else: the duty's state re-checks its due | `Sandbox.woke` |

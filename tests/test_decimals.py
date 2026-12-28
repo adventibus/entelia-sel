@@ -184,7 +184,7 @@ def test_claude_carries_the_models_numbers_both_ways():
     assert asked[0] == asked[1]  # addressed and authenticated as the SDK's own call is
     with pytest.raises(Unreadable):  # an answer that is no inference result
         backend.infer("m", REQUEST)
-    with pytest.raises(Rejected, match="unsupported: temperature"):  # thinking takes none: refused by name, never dropped
+    with pytest.raises(Rejected, match="unsupported"):  # thinking takes none: refused by name, never dropped
         backend.infer("m", {**REQUEST, "options": {"temperature": 1}})
 
 

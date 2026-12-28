@@ -145,6 +145,9 @@ def resolution(out: Any) -> str | None:
     if said == "happened":
         return said
     refused = out.get("refused") if isinstance(out, dict) else None
+    if isinstance(refused, dict) and refused.get("why") == "resolved":       # README §1's form
+        return refused.get("disposition")
+    # the text form a history recorded before README §1's refusal form
     return refused.removeprefix("resolved: ") if isinstance(refused, str) and refused.startswith("resolved: ") else None
 
 

@@ -8,7 +8,7 @@ Request ``infer``: ``system`` (text), ``messages``, ``tools``, ``stream`` (a hin
   own ``parts`` sent back as they came) or ``{"role": "tool", "id", "content", "error"?}`` (the result of the call with
   that id, any JSON value; ``error``: the tool reported a failure);
 - a part is ``{"type": "text", "text"}``; ``image`` and ``document`` are named so that they are refused by name
-  (``unsupported: image``) where the executor's ``limits.input_parts`` does not list them, never dropped;
+  (``unsupported {what: "image"}``) where the executor's ``limits.input_parts`` does not list them, never dropped;
 - a call is ``{"id", "name", "input"}``; a tool is ``{"name", "description"?, "input_schema"?}``;
 - an out part is ``{"type": "text", "text"}``, ``{"type": "call", "id", "name", "input"}`` or ``{"type": "opaque",
   "data"}``: a block the backend gave that the caller only sends back (a thinking block and its signature), in the
@@ -31,13 +31,14 @@ from __future__ import annotations
 from typing import Any
 
 from entelia_std import decimals
+from entelia_std import protocol as P
 
 STOPS = ("end", "tool", "refusal", "max_tokens")
 PART_TYPES = ("text", "image", "document")      # the part types the contract names; only ``text`` is always taken
 USAGE = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
-def request_error(req: dict, retry_s: int | None, limits: dict) -> str | None:
+def request_error(req: dict, retry_s: int | None, limits: dict) -> str | dict | None:
     """Why an ``infer`` request is refused before anything is recorded or sent (model.md §5, handler M2), else None.
     ``retry_s`` and ``limits`` are the executor's, fixed at its creation; with retrying off (``retry_s`` null) no
     ``wait_s`` is in range."""
@@ -53,11 +54,11 @@ def request_error(req: dict, retry_s: int | None, limits: dict) -> str | None:
     if not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools):
         return "bad_tool"
     if tools and limits.get("tools", True) is False:
-        return "unsupported: tools"
+        return P.why("unsupported", what="tools")
     return None
 
 
-def message_error(m: Any, parts: list[str]) -> str | None:
+def message_error(m: Any, parts: list[str]) -> str | dict | None:
     role = m.get("role") if isinstance(m, dict) else None
     if role == "user":
         if isinstance(m.get("text"), str) and "parts" not in m:
@@ -71,7 +72,7 @@ def message_error(m: Any, parts: list[str]) -> str | None:
                 continue
             if kind in PART_TYPES and kind != "text":
                 if kind not in parts:
-                    return f"unsupported: {kind}"
+                    return P.why("unsupported", what=kind)
                 continue
             return "bad_message"
         return None

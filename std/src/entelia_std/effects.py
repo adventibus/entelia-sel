@@ -736,7 +736,7 @@ def serve(tool: Any, s: Any, job: Job) -> tuple[dict, dict | None]:
     if row["resolution"] is None:
         allowed = check(tool, s, row, given["disposition"], given.get("evidence"), given.get("superseded_by"))
         if not allowed["allowed"]:
-            return P.refused(f"disallowed: {allowed['why']}"), None
+            return P.refused("disallowed", cause=allowed["why"]), None
     kept = held.resolve(row["call_id"], given)      # the first one recorded stays
     out = P.ok({"recorded": kept["resolution_id"]}) if kept["resolution_id"] == given["resolution_id"] \
         else P.refused("already_resolved")

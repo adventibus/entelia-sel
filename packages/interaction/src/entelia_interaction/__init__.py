@@ -274,14 +274,16 @@ class UserInteraction(Recorded[InteractionState], StandardExecutor[InteractionSt
         via = ctx.via
         assert via is not None  # a message came through an end
         s, q = ctx.state, ctx.state.questions.get(via)
-        if q is None or not P.names_channel(via, m) or not P.is_key(m.request):
+        if q is None or not (P.names_channel(via, m) or P.names_end(via, m)) or not P.is_key(m.request):
             s.strays += 1                                                           # H13
             return
         if any(n.iota == via for n in s.notices):
             ctx.defer()                     # H12a: until the notice owed on ι is written (by this activation's state function)
             return
         k = self.under(s, q)
-        if k is None:                       # its result was released: T0 let the call go
+        if not P.names_channel(via, m):     # ι named by an endpoint reference, not by its channel's name (§4.4)
+            said = {"why": "bad_request"}
+        elif k is None:                     # its result was released: T0 let the call go
             said = {"why": "unknown_prompt"}
         elif not P.may_respond(k.job.req, m.principal):
             said = {"why": "not_responder"}

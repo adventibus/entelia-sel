@@ -251,8 +251,8 @@ def test_what_is_staged_is_no_users_and_no_sandboxs(tmp_path, monkeypatch):
     try:
         ask = lambda req: ws.invoke(s, Job(END, 1, req))  # noqa: E731
         store.write("users", "/", "/.entelia/mine", "x")
-        assert ask({"op": "list", "path": "/.entelia"}) == P.ok({"names": ["mine"]})
-        for path in (parts.STAGE, staged, f"{parts.STAGE}/new"):
+        assert ".entelia" not in ask({"op": "list", "path": "/"})["ok"]["names"]    # workspace.md §9: all of /.entelia
+        for path in ("/.entelia", "/.entelia/mine", parts.STAGE, staged, f"{parts.STAGE}/new"):
             for op in ("list", "stat", "read", "write", "delete", "write_part"):
                 assert ask({"op": op, "path": path, "text": "x"})["refused"]["why"] == "out_of_scope", (op, path)
         root = {"scope": {"prefix": "/", "mode": "rw"}, "excluded": []}   # whatever the issuer excludes

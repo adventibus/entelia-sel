@@ -162,6 +162,8 @@ A presenter is any executor that holds the parent end. It must:
 - for `kind: approve`, show the person the whole `input` and write `approve` only after it was shown whole; for `kind:
   plan`, show every step's `range`, each `{any: reason}` with its reason;
 - write **one `respond {iota, request, answer, principal}` at a time per prompt**, naming ι and a `request` of its own;
+  `iota` is ι's channel name (`{"alloc": [x, n, i]}` or `{"init": k}`), the form `resolved {iota}` echoes; an endpoint
+  reference `{chan, sign}` of ι is refused `not_admitted {why: "bad_request"}`;
   write the next only after the notice for the previous one;
 - treat `resolved` as the only resolution; never resolve a prompt itself;
 - take a prompt as withdrawn only when it holds **both** ends of ι with nothing unread on either; [v0.1] if it read
@@ -214,6 +216,7 @@ was taken here, and none will be. It promises nothing about what the person did 
 | `not_admitted {why: "unknown_prompt"}` | the call is no longer recorded (its asker released it) |
 | `not_admitted {why: "bad_answer"}` | not an answer the question allows (§4.1); the question stays pending |
 | `not_admitted {why: "too_long"}` | the answer is larger than `prompt()` bytes; the question stays pending |
+| `not_admitted {why: "bad_request"}` | `iota` is an endpoint reference of ι, not ι's channel name; nothing changed |
 | `expired {iota}` [v0.1] | nobody answered in time; ι comes back next |
 | ι given back | withdrawn (or, after `expired`, expired): no response gets a result |
 
@@ -377,7 +380,7 @@ Every row changes state only; replies, prompts, notices, spawns, transfers and c
 | H9 | R5 of an unknown key | none of the above | none | `on_withdraw` | [now] |
 | H10 | R6 | shared | raise `low`; drop told `DONE` entries below it, except those with an unwritten notice; **defer** while a call below `below` waits | `Recorded.on_release` | [now] |
 | H11 | R7 admitted | ι in `questions`; names ι; `request` a key; principal admitted (`P.may_respond`); entry `INTENT`; `answer` ≤ `prompt()` bytes and allowed (`fits`; [change 2] `{choices: [...]}` under `select: "many"`) | entry `DONE`, `out = ok {answer, by}`, `answers += out`; `notices += {ι, request, out.ok}` | `on_respond` | [now]; `select` [change 2] |
-| H12 | R7 not admitted | entry gone; principal outside `responders`; bad answer; too large; or already resolved (told its answer) | `notices += {ι, request, why \| the resolution}`; the question stays as it was | `on_respond` | [now] |
+| H12 | R7 not admitted | `iota` an endpoint reference of ι (`bad_request`); entry gone; principal outside `responders`; bad answer; too large; or already resolved (told its answer) | `notices += {ι, request, why \| the resolution}`; the question stays as it was | `on_respond` | [now] |
 | H12a | R7 while a notice for ι is owed | a `notices` entry names ι | none; **defer** until that notice is written | `on_respond` | [now] |
 | H13 | R8 | — | `strays += 1` | `on_respond` | [now] |
 | H14 | R9 from `parent`, not `stopping` | — | `stopping = true`; each job in `work` that is not a repeat removed, with `answers += refused(withdrawn)` if its `withdraw` is unread on its end [change 1], else `refused(ending)` | `on_stop` | [now]; precedence [change 1] |
