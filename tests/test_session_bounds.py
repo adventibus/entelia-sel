@@ -177,6 +177,7 @@ WAYS = [files_in_a_row, files_at_once, reads_at_once, reads_that_never_return, m
         answers_beyond_their_room, many_small, questions, too_large]
 
 
+@pytest.mark.bounds
 @pytest.mark.parametrize("way", WAYS, ids=lambda f: f.__name__)
 def test_a_full_session_still_responds_stops_releases_and_ends(way):
     w = full()
@@ -224,6 +225,7 @@ def test_a_refusal_for_room_is_told_and_the_same_number_is_taken_later():
     assert w.violations() == []
 
 
+@pytest.mark.bounds
 def test_questions_that_the_service_has_no_room_for_wait_and_are_shown_later():
     """The service asks only what it has room for with its answer; the others stay unread with it, and
     are shown as the earlier ones are answered, each with a long answer. None is lost. With an Engine

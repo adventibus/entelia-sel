@@ -571,6 +571,7 @@ def _bounded_run(w: World, rounds: int, keep: int, batch: int = 1) -> int:
     return most
 
 
+@pytest.mark.bounds
 def test_i10_ten_thousand_prompts_stay_bounded():
     """10 000 prompts, 10 at a time, with ``settled_prompts`` 8: U keeps at most the last 8 settled
     ones plus those an unreleased response names; the service's record and identities, and the
@@ -584,6 +585,7 @@ def test_i10_ten_thousand_prompts_stay_bounded():
     assert len(w.u.prompts) == 8 and len(w.u.lanes) <= 3  # the work lane, the open control lane, one closing
 
 
+@pytest.mark.bounds
 def test_i10_a_thousand_prompts_with_the_default_limit():
     """The default ``settled_prompts`` (64), unset in the configuration: 1 000 prompts."""
     runtime.configure({k: v for k, v in runtime.config().items() if k != "session_limits"})

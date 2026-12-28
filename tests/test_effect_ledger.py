@@ -510,6 +510,7 @@ def test_a_process_is_known_by_its_identity():
     assert process.gone(owner) is True
 
 
+@pytest.mark.bounds
 def test_ef10_a_hundred_thousand_calls_with_forget_stay_bounded(effect_ledger, monkeypatch):
     """EF-10: 100 000 calls in ten rounds, each a day on, the Engine's horizon following and an audit
     period of two days: the settled rows go, the 20 unresolved ones stay, the file stays bounded.

@@ -169,6 +169,7 @@ def test_aliases_come_from_a_counter_and_a_retired_id_is_never_taken_again():
     assert n.s.sessions["eeeeeeee"].alias == "session.eeeeeeee-4"           # the refused repeat took no number
 
 
+@pytest.mark.bounds
 def test_two_thousand_principals_keep_the_total_of_created_records():
     n = shared_provider(keep_created_total=50, max_open=250)    # a batch at once: none waits for room
     for k in range(0, 2000, 250):

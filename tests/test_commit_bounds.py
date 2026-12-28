@@ -186,6 +186,7 @@ HUGE = {"limits": {k: 1_000_000 for k in harness.LIMITS}}  # what a user's setti
 
 @pytest.mark.parametrize(("own", "chars"), [({}, 200 << 10), ({}, 15_000), (HUGE, 60_000)],
                          ids=["messages over the limit", "defaults", "every limit set to a million"])
+@pytest.mark.bounds
 def test_an_agent_that_is_given_too_much_keeps_its_commits_in_bounds(own, chars):
     """Long messages, large tool results, five calls at once, long answers, turn after turn."""
     big = "r" * (250 << 10)

@@ -30,7 +30,8 @@ def effect_ledger(tmp_path):
 def pytest_collection_modifyitems(config, items):
     """Two tiers. A test that starts a real ``entelia-server`` (``start_server``, directly or through ``deployment``)
     is ``composed``: Engine, Workers, gateway and the oracle together, run at the merge gate. Every other test is
-    quick (in-process, one unit), run while developing: ``-m "not composed"``."""
+    quick (in-process, one unit), run while developing: ``-m "not composed and not bounds"`` (``bounds``: the size and volume checks, also at the
+    gate)."""
     for item in items:
         if "start_server" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.composed)
