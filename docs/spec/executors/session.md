@@ -44,7 +44,11 @@ executors' external inputs and reads their published (committed) data back. Its 
   `std.provider`: it starts with that Provider's withdrawn types and acknowledges every later withdrawal
   (`provider.md` §4.3). Its handover end `g` is its parent end: `R` holds `g` as the entry and gives it back when `U`
   stops `R`, and that ends the Provider. **[v0.1]** `SP` refuses a configuration with a `session` service whose type is
-  a Provider.
+  a Provider (`session_provider_type`). The managed Provider's policy for `std.provider` gives the child only
+  `parent: {"$ref": "handover"}`; the child's own policies are written as a `$template` (`provider.md` §2), so they
+  reach it unresolved and it fills them, with its own ends, for each Agent or Sandbox it makes: no right of the managed
+  Provider moves into a session's Provider. The session's Provider is a session member (its `R` entry leads to it),
+  and so is every executor it spawns (SEL19).
 
 **User Session.**
 - Takes the requests of one principal `u₀` and of the users `u₀` delegated to, each numbered, recorded once, and
@@ -126,7 +130,7 @@ acknowledge   { op: "acknowledge",   session: str, assertion: str }             
 
 **Configuration** (set at creation only): `grants`, `services`, `descriptions`, `target`, `limits` (`session_limits`
 for every `U`, and `SP`'s own record limits, §9). A configuration that fails its checks (each service well formed,
-each grant present, no `session` service of a Provider type, the target's and the Interaction's creation checks,
+each grant present, no `session` service of a Provider type (`session_provider_type`), the target's and the Interaction's creation checks,
 below) is not a valid initial state. Each service is one of:
 
 | `kind` | Fields | What the session gets |
@@ -134,7 +138,7 @@ below) is not a valid initial state. Each service is one of:
 | `shared` | `name, grant` | an `R` entry: a new end to the grant's service |
 | `scoped` | `name, grant, call` | the end the service answers to `call` (`{principal}` filled in), held by `U` |
 | `provisioned` | `name, grant, call, bind?, end?, lend?` | an `R` entry: the handover end the provider answers. `bind {grant, call, field, op?}`: a second end obtained and sent through the handover end. `end`: the call sent through the handover end when the session ends, or when its creation fails. `lend`: the handover end goes to `U` instead of `R`, and each target gets its own end by this call through it (a Sandbox's `narrow`) |
-| `session` | `name, type, init?` | a new executor of `type` with `parent = U`, made with the session; an `R` entry to it. Not a Provider type |
+| `session` | `name, type, init?` | a new executor of `type` with `parent = U`, made with the session; an `R` entry to it. Not a Provider type (`session_provider_type`) |
 
 `target` is `{type, init?, session_fields?, overrides?, admin?, interaction?}`; `{principal}` is filled in
 everywhere in it.
@@ -706,10 +710,19 @@ target needs only §4.4.
 # Part III: changes from `d0172a4`
 
 1. **A session's Providers are under the managed tree.** `services_error` refuses a `session` service whose type is
-   `std.provider` (or any Provider type the package set marks so); `definitions/standard-agent-system.yaml` makes
-   `sandbox` and `agents` `provisioned` services whose `call` is `prov` of a managed `std.provider`, with no `end` call
-   (giving `g` back ends them). Tests: `tests/test_session_steps.py::test_a_session_service_of_a_provider_type_is_refused`;
-   `tests/test_session_lifecycle.py::test_a_withdrawal_reaches_a_sessions_agents_provider_before_the_admins_ok`.
+   `std.provider` (`PROVIDERS`, the package set's Provider types), naming `session_provider_type`;
+   `definitions/standard-agent-system.yaml` adds two managed Providers, `session_sandboxes` and `session_agents`
+   (Root entries moved into `SP` as its grants `sandboxes`, `agents`), whose one policy, for `std.provider`, is
+   `{parent: {$ref: handover}, policies: {$template: …}}`, and makes `sandbox` and `agents` `provisioned` services whose
+   `call` is `prov {type: std.provider}` of them, with no `end` call (giving `g` back ends them). Blocked until
+   `provider.md` change 5: before it, the managed Provider filled the nested templates' `self` and `handover` with its
+   own ends (and kept the spawn end for `self`), so a session's Provider would have made Sandboxes holding ends of the
+   managed one. Safe under it: the template reaches the session's Provider unresolved and is filled only there; the
+   managed Provider passes no grant down; the session's Provider is a member (`session_members` counts a `provisioned`
+   entry's peer), so SEL19 holds for its children as before. `definitions.types` reads a `$template` policies map,
+   and a definition's policies inside a `$template` are checked when loaded. Tests:
+   `tests/test_session_steps.py::test_a_session_service_of_a_provider_type_is_refused`;
+   `tests/test_package_lifecycle.py::test_a_withdrawal_reaches_a_sessions_agents_provider_before_the_admins_ok`.
 2. **An Interaction's initialization is checked before its spawn.** `spawn` checks the Interaction's probe
    initialization against its descriptor with `takes`, as for the target, and answers `bad_target` with nothing
    spawned. No state change. Test:

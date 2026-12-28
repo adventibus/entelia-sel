@@ -17,7 +17,10 @@ Each service of the configuration (``services``; nothing about any service is wr
   new executor (``{op, <field>: end}``), so it is bound to that end alone;
 - ``session``: a new executor of ``type`` made for this session, with ``init`` if given, whose ``parent`` is ``U``
   (``U`` keeps its spawn end; the table gets a new end to it). Made in the session's creation commit, it is a
-  session member, and so is every executor it spawns (SEL19): e.g. the session's own provider of subagents.
+  session member, and so is every executor it spawns (SEL19). Never a Provider (``session_provider_type``): a
+  session's Provider (its subagents', its Agents' Sandboxes') is ``provisioned`` by ``prov`` of a managed
+  ``std.provider``, so it is below the operator's withdrawals; its entry leads to it, so it and every executor it
+  spawns are session members all the same.
 
 A session goes ``asking → created``, or ``failed`` when a service refuses. When every end has come, one commit
 makes ``R``, with exactly the allowed names, their descriptions and its first admin end, its own spawn end
@@ -141,6 +144,9 @@ class SessionsState(ServiceState):
     retired_exp: int = 0                    # the latest assertion expiry among records that left
 
 
+PROVIDERS = frozenset({"std.provider"})  # the package set's Provider types: never a `session` service (session.md change 1)
+
+
 def limit(s: SessionsState, name: str) -> Any:
     return s.limits.get(name, LIMITS[name])
 
@@ -189,6 +195,8 @@ def services_error(services: Any, grants: dict) -> str | None:
         if svc["kind"] == "session":
             if not isinstance(svc.get("type"), str):
                 return f"service {svc['name']!r}: a type"
+            if svc["type"] in PROVIDERS:     # session.md change 1: a session's Providers are under the managed tree
+                return f"service {svc['name']!r}: session_provider_type: a Provider is provisioned from a managed Provider"
             if not isinstance(svc.get("init", {}), dict) or "parent" in svc.get("init", {}):
                 return f"service {svc['name']!r}: init is an object without parent"
             continue

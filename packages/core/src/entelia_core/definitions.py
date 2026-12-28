@@ -168,11 +168,17 @@ def compile_definition(d: Any, given: dict[str, Any] | None = None, approved: li
             init = {**init, "approved": sorted(approved), "approved_at": approved_at}
         if svc["type"] == "std.sessions" and isinstance(init.get("descriptions"), dict):
             init = {**init, "descriptions": session_descriptions(init, services)}
-        if svc["type"] == "std.provider":  # its policies' schemas, checked when configured
-            for t, pol in (init.get("policies") or {}).items():
-                why = policy.malformed(pol)
-                if why is not None:
-                    raise DefinitionError(f"service {name!r}: the policy for {t}: {why}")
+        if svc["type"] == "std.provider":  # its policies' schemas, checked when configured; and those of the
+            todo = [("", init.get("policies") or {})]  # Providers below, written as a $template (provider.md §2)
+            while todo:
+                at, pols = todo.pop()
+                for t, pol in (pols.items() if isinstance(pols, dict) else ()):
+                    why = policy.malformed(pol)
+                    if why is not None:
+                        raise DefinitionError(f"service {name!r}: the policy for {at}{t}: {why}")
+                    below = (pol.get("init") or {}).get("policies") if t == PROVIDER else None
+                    if policy.is_template(below):
+                        todo.append((f"{at}{t} > ", below[policy.TEMPLATE]))
         needs = sorted(_grants(init))
         unknown = [n for n in needs if n not in services]
         if unknown:
@@ -210,8 +216,10 @@ def types(plan: list[dict]) -> list[str]:
         if isinstance(v, dict):
             if isinstance(v.get("type"), str):
                 found.append(v["type"])
-            if isinstance(v.get("policies"), dict):
-                found.extend(t for t in v["policies"] if isinstance(t, str))
+            pols = v.get("policies")
+            pols = pols[policy.TEMPLATE] if policy.is_template(pols) else pols  # a later Provider's (provider.md §2)
+            if isinstance(pols, dict):
+                found.extend(t for t in pols if isinstance(t, str))
             for k, x in v.items():
                 if k not in SCHEMAS:
                     walk(x)

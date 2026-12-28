@@ -396,3 +396,16 @@ def test_an_interaction_refused_by_its_descriptor_is_bad_target_and_nothing_is_s
     n.settle()
     assert n.s.requests["0"].out == P.refused("bad_target") and n.s.requests["0"].own
     assert n.kids == [] and n.s.conversations == {} and n.own[e] == "WS"
+
+
+def test_a_session_service_of_a_provider_type_is_refused():
+    """session.md change 1: a Provider is never a ``session`` service (``session_provider_type``): it would be outside
+    the managed tree and miss the operator's withdrawals. The same Provider, ``provisioned`` by ``prov`` of a managed
+    ``std.provider``, is a configuration."""
+    p = SessionProvider()
+    box = {"name": "sandbox", "kind": "session", "type": "std.provider", "init": {"policies": {}}}
+    assert "session_provider_type" in sp_.services_error([box], {})
+    assert not p.check(None, SessionsState(services=[box]))
+    provisioned = {"name": "sandbox", "kind": "provisioned", "grant": "sandboxes", "call": {"op": "prov", "type": "std.provider"}}
+    assert sp_.services_error([provisioned], {"sandboxes": None}) is None
+    assert p.check(None, SessionsState(services=[{"name": "ui", "kind": "session", "type": "std.ui"}]))

@@ -42,10 +42,44 @@ services:
   auth:  # its admin end moves to the Session Provider
     type: std.auth
     init: {admins: ["$self"]}
+  # A session's Providers are below these two managed Providers (session.md change 1): each session gets its own by
+  # prov, so every withdrawal the Admin User makes here reaches it. The child's parent end is the dual of its
+  # handover end g (the session's registry entry): giving g back ends it. Its own policies are a $template
+  # (provider.md §2): data for the session's Provider, filled by it for each child it makes, never by these.
+  session_sandboxes:
+    type: std.provider
+    init:
+      policies:
+        std.provider:
+          init:
+            parent: {$ref: handover}
+            policies:
+              $template:
+                # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then);
+                # handover: its management end (sandbox.md §2), which stays with the Agent that made it;
+                # the Agent chooses its mode: attached to its Workspace (rw, r) or standalone (agent.md II.5.12)
+                std.sandbox:
+                  init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}
+                  overrides: {mode: {enum: [standalone, r, rw]}, connection: {enum: [copy, direct, null]}}
+          overrides: {}
+  session_agents:  # subagents (docs/spec/agent.md §5.7): each session's own provider of one-shot Agents
+    type: std.provider
+    init:
+      policies:
+        std.provider:
+          init:
+            parent: {$ref: handover}
+            policies:
+              $template:
+                std.agent:
+                  init: {}
+                  overrides: {limits: {type: object}, once: {type: boolean}, features: {type: object}}
+          overrides: {}
   sessions:  # exposed by its Worker as the alias "sessions"
     type: std.sessions
     init:
-      grants: {model: "$grant:model", workspace: "$grant:workspace", mcp: "$grant:mcp", auth: "$grant:auth"}
+      grants: {model: "$grant:model", workspace: "$grant:workspace", mcp: "$grant:mcp", auth: "$grant:auth",
+               sandboxes: "$grant:session_sandboxes", agents: "$grant:session_agents"}
       # What a session gets, each under Allow(principal, use:<name>); "{principal}" is filled in.
       services:
         - {name: model, kind: shared, grant: model}
@@ -61,26 +95,17 @@ services:
           kind: scoped
           grant: auth
           call: {op: session, principal: "{principal}"}
-        - name: sandbox  # each Agent its own Sandbox (programs.md §10, agent.md II.5.12): the session's managed
-          kind: session  # provider of std.sandbox; an Agent makes one with prov, keeps its handover end, binds it once
-          type: std.provider  # to a Workspace end narrowed from its own, and disposes of it before it ends. No
-          init:  # sandbox role is bound, so no Sandbox is shared between Agents or sessions.
-            policies:
-              # spawn: the Sandbox's own spawn end, so that it can tell when nobody can reach it (it ends then);
-              # handover: its management end (sandbox.md §2), which stays with the Agent that made it;
-              # the Agent chooses its mode: attached to its Workspace (rw, r) or standalone (agent.md II.5.12)
-              std.sandbox:
-                init: {driver: "${sandbox_driver}", spawn: {$ref: self}, handover: {$ref: handover}}
-                overrides: {mode: {enum: [standalone, r, rw]}, connection: {enum: [copy, direct, null]}}
+        - name: sandbox  # each Agent its own Sandbox (programs.md §10, agent.md II.5.12): the session's own
+          kind: provisioned  # provider of std.sandbox, below session_sandboxes; an Agent makes one with prov, keeps
+          grant: sandboxes  # its handover end, binds it once to a Workspace end narrowed from its own, and disposes
+          call: {op: prov, type: std.provider}  # of it before it ends. No sandbox role is bound, so no Sandbox is
+          # shared between Agents or sessions. No end call: R gives the entry back when the session ends, and that
+          # ends the Provider.
         - {name: ui, kind: session, type: std.ui}
-        - name: agents  # subagents (docs/spec/agent.md §5.7): the session's own provider of one-shot
-          kind: session  # Agents, so that each child is a session member (SEL19: spawned within H)
-          type: std.provider
-          init:
-            policies:
-              std.agent:
-                init: {}
-                overrides: {limits: {type: object}, once: {type: boolean}, features: {type: object}}
+        - name: agents  # subagents (docs/spec/agent.md §5.7): the session's own provider of one-shot Agents, below
+          kind: provisioned  # session_agents; its entry leads to it, so it and each child are session members
+          grant: agents  # (SEL19: spawned within H)
+          call: {op: prov, type: std.provider}
       # each over its type's own description (its package's operations), filled in by the loader
       descriptions: {model: {kind: model}, mcp: {kind: mcp}, sandbox: {kind: provider}, ui: {kind: interaction},
                      workspace: {kind: workspace}, agents: {kind: agents}}
@@ -92,4 +117,4 @@ services:
                delegation: {mcp: {narrow: {op: narrow}}}}
         session_fields: [home, descs, once, stream]  # what the session adds for each conversation (building-on-sel.md)
         overrides: {limits: {type: object}}  # what a user's <home>/settings.json may set (proposals/package-lifecycle.md §2)
-    move: [workspace, auth, mcp]
+    move: [workspace, auth, mcp, session_sandboxes, session_agents]
