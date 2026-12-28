@@ -25,6 +25,10 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if here in Path(str(item.fspath)).resolve().parents and "contract" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.composed)
+        for impl in getattr(getattr(item, "callspec", None), "params", {}).values():
+            why = getattr(impl, "not_applicable", {}).get(getattr(item, "originalname", item.name))
+            if why is not None:
+                item.add_marker(pytest.mark.skip(reason=f"not applicable to {impl!r}: {why}"))
 
 
 @pytest.fixture

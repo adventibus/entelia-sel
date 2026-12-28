@@ -77,12 +77,15 @@ class Impl:
 
     ``build(ends, env)`` returns ``{name: (type, init)}``, each init plain data, the ends it names made by ``ends``
     with the roles the contract's tests ask for. ``config(env)`` is the Worker configuration beside the shared keys
-    (the effect ledger). ``packages`` are the Worker packages that host it."""
+    (the effect ledger). ``packages`` are the Worker packages that host it. ``not_applicable`` declares the tests of
+    a capability the implementation does not offer (test name -> the reason, naming what its ``describe`` says);
+    they are reported skipped with that reason, never run against it."""
 
     name: str
     packages: list[str]
     build: Callable[[Ends, Any], dict[str, tuple[str, dict]]]
     config: Callable[[Any], dict] = lambda env: {}
+    not_applicable: dict[str, str] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         return self.name

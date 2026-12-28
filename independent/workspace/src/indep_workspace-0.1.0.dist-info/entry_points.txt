@@ -1,0 +1,2 @@
+[entelia.programs]
+indep.workspace = indep_workspace:Workspace
