@@ -469,7 +469,8 @@ def test_a_paused_worker_resumed_after_its_lease_starts_nothing_and_writes_nothi
     pool, paused = name.rsplit("-", 1)[0], d.workers[name]
     paused.send_signal(signal.SIGSTOP)
     try:
-        time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
+        assert d.rights(name)  # it holds the Sandbox's right, mid-activation
+        until(lambda: not d.rights(name), 30, "the paused Worker's lease over")  # lease_ms 2000, no renewal
         d.start_worker(f"{pool}-2", pool)
         out = d.done(ALICE, sid, "m1")["result"]["ok"]
         assert [u["what"]["tool"] for u in out.get("unknown", [])] == ["sandbox__run"], out
@@ -554,7 +555,8 @@ def test_a_partitioned_worker_healed_after_its_lease_starts_nothing_and_writes_n
                {"op": "message", "conversation": "c1", "text": "sh echo stale > partitioned.txt"})
         until(lambda: log.exists() and log.read_text().strip(), 60, "the run about to start")
         net.cut()
-        time.sleep(3 * 2.0)  # three lease periods (lease_ms 2000): the lease is over
+        assert d.rights(f"{pool}-p")  # it holds the Sandbox's right, mid-activation
+        until(lambda: not d.rights(f"{pool}-p"), 30, "the partitioned Worker's lease over")  # lease_ms 2000, no renewal
         d.start_worker(f"{pool}-2", pool)
         out = d.done(ALICE, sid, "m1")["result"]["ok"]
         assert [u["what"]["tool"] for u in out.get("unknown", [])] == ["sandbox__run"], out

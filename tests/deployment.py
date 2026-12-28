@@ -170,12 +170,14 @@ class Deployment:
 
     def stop(self) -> list[str]:
         problems = []
-        for name, p in list(self.workers.items()):
+        for p in self.workers.values():  # every Worker told first, so they stop together
             p.terminate()
+        for p in self.workers.values():
             try:
                 p.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait()
         for log in self.logs:
             text = log.read_text(errors="replace")
             if "Traceback" in text or "ProgramError" in text:
@@ -183,6 +185,13 @@ class Deployment:
             if "no program for" in text:  # offered an executor of a type its pool does not host
                 problems.append(f"{log.name}: offered a type it does not host:\n{text[-2000:]}")
         return problems
+
+    def rights(self, worker: str) -> list[dict]:
+        """The rights the Worker holds (operator's view, not recorded): one whose lease is over is gone."""
+        r = httpx.get(f"{self.server.direct_url}/v1/admin/rights", params={"worker": worker}, timeout=30,
+                      headers={"Authorization": f"Bearer {self.server.token('admin.token')}"})
+        r.raise_for_status()
+        return r.json()["rights"]
 
     def states(self) -> list[tuple[str, Any, Any, bool]]:
         """Every executor's decoded state, read by the test (operator's view, not recorded)."""
