@@ -842,6 +842,8 @@ def messages(s: AgentState) -> list[dict]:
     for e in s.events:
         if e["kind"] in ("user", "note"):
             out.append({"role": "user", "text": e["text"]})
+        elif e["kind"] == "answer" and "parts" in e and e.get("binding") == s.active_bindings.get("model"):
+            out.append({"role": "assistant", "parts": e["parts"]})          # the final answer's too (change 17)
         elif e["kind"] == "answer":
             out.append({"role": "assistant", "text": e["text"], "calls": []})
         elif e["kind"] == "assistant":

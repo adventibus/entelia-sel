@@ -1299,6 +1299,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         kept = {"parts": a["parts"], "binding": p.binding} if "parts" in a else {}
         if "end" in a:
             if i.steer_shown == len(t.steer):
+                t.opaque = kept or None         # kept with the answer event, as an intermediate turn's (change 17)
                 return self.decide(t, a["end"], "completed")
             F.tell(s, "assistant", text=a["end"], calls=[], **kept)     # a steer not shown yet: not final
             if t.inferences >= H.limits(s)["turn_inferences"]:
@@ -1797,10 +1798,12 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         if s.turn is None or not self.outcome(s):
             return self.go(ctx, now, self.home(s))
         t = s.turn
+        opaque: dict = {}
         if s.closer is not None or t.stopped:
             text, status, reason = "the turn was stopped", "stopped", None
         elif t.end is not None:
             text, status, reason = t.end, t.status, t.reason
+            opaque = t.opaque or {} if status == "completed" else {}
         else:
             text, status, reason = f"the model cannot be had: {self.model_failed(s)}"[:500], "failed", "no_model"
         s.inference, s.compaction = None, None                          # late answers are dropped by H37, H38
@@ -1809,8 +1812,9 @@ class Agent(Handlers, StandardExecutor[AgentState]):
             if s.closer is None:
                 s.closer = Closer()
             s.closer.task, s.closer.result, s.closer.seq, s.closer.text = t.job, said, t.seq, text
+            s.closer.opaque = opaque or None
         else:
-            F.tell(s, "answer", text=text)
+            F.tell(s, "answer", text=text, **opaque)
             untold = [u for u in s.unsettled if not u.told and not u.given]
             for u in untold:
                 u.told = True
@@ -2213,7 +2217,7 @@ class Agent(Handlers, StandardExecutor[AgentState]):
         designated = s.handover_ep if via is None and s.handover_ep is not None and self.there(ctx, s.handover_ep) else None
         to = via or designated
         if cl.task is not None and cl.text is not None:
-            F.tell(s, "answer", text=cl.text)
+            F.tell(s, "answer", text=cl.text, **(cl.opaque or {}))
         handed = self.hand(ctx, to, last=True)
         self.given_up_ends(ctx, to, s.leftovers)
         leftovers = self.shown_leftovers(s)

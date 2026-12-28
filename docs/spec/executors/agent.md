@@ -105,7 +105,8 @@ whole, last first, and the cut is named in the input and in `inspect`. Item 6 is
 
 **Opaque parts** [v0.1]. A Model answer may carry opaque content parts (thinking or reasoning blocks, `model.md`).
 The Agent keeps them with the answer's event, uninterpreted, and passes them back unchanged in later inferences to the
-same Model binding that produced them; it never reads them, never shows them to the Model as text, and leaves them out
+same Model binding that produced them; **[v0.1]** a final answer's too: they are kept in its answer event in the
+conversation record, as an intermediate turn's are, while the caller gets its text; it never reads them, never shows them to the Model as text, and leaves them out
 after the `model` role changes binding or once their round is compacted. They count toward the input budget. It
 knows no provider format.
 
@@ -1074,7 +1075,7 @@ commits `timing` (the defaults, or the creator's values; `harness.timing`), bind
 ## II.4 Private state
 
 `AgentState` (`state.py`) extends `ServiceState` (`next_key`, `calls`, `links`, `answers`, `strays`, shared meaning).
-**Format 8** [change 15; format 7: change 1, 13, 14, was 6, one bump for all three]. Only the fields that are new or
+**Format 9** [change 17; format 8: change 15; format 7: change 1, 13, 14, was 6, one bump for all three]. Only the fields that are new or
 changed are marked.
 
 ```
@@ -1104,7 +1105,8 @@ inbox: [Job]   refresh: Refresh | None   turn: Turn | None   inference: Inferenc
 compaction: Compaction | None   work: {cid: Work}   next_work   pending: {CallId: PendingCall}
 started: [Started]  next_started   helpers: {name: Child}  next_helper   relayed: {key: Relay}  relay_ends: {Endpoint: name}
 withdrawals, sent_withdrawals: [CallId]   notices: [Notice]   returns: [Return]   narrows: [Narrow]
-events: [dict]  # an assistant event may hold opaque parts with the Model binding that made them [change 14]
+events: [dict]  # an assistant event may hold opaque parts with the Model binding that made them [change 14]; an answer event too [change 17]
+Turn.opaque, Closer.opaque: {parts, binding} | None   # the final answer's opaque parts until its answer event [change 17]
 next_seq  summary  summary_through  archived_through  archive_head  last_input: dict | None
 unsettled: [Unsettled]   settled: [call_id] (last 64)   heir: Endpoint | None   askers: [Job] (≤ 8)
 last_sent: bool   closer: Closer | None   leftovers: [dict] (≤ 32)   joined: bool   init_failed: str | None
@@ -1667,6 +1669,14 @@ regression test, written first. New tests go to `tests/test_agent_wait.py` unles
     `same` for a role that may not have it; `Agent.withheld` re-checks at `make_helper`'s setup and again where the
     duplicate is made. No state change. Tests (`tests/test_agent.py`):
     `test_same_is_refused_at_bind_unless_its_strict_conditions_hold`; `test_same_is_checked_again_at_each_delivery`.
+
+17. **A final answer's opaque parts are kept in the conversation record** (owner's decision, 28 December; I.1.3). At
+    `faebed9`, `take_answer` dropped the opaque parts of a final answer (only an intermediate turn's assistant event
+    kept them), so the next turn sent the Model its own final answer without its thinking. New: `Turn.opaque` set by
+    `take_answer` for a completed final answer, `Closer.opaque` for a `task`'s; the `ANSWER` state and the closer tell
+    the answer event with `parts` and `binding`; `harness.messages` sends an answer event's parts back unchanged to the
+    Model binding that made them, as for an assistant event (dropped after a rebinding or compaction as before). Format
+    9. Test: `tests/test_agent_wait.py::test_a_final_answers_opaque_parts_are_kept_in_the_conversation_record`.
 
 ## Open questions
 
