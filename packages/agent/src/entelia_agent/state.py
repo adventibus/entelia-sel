@@ -460,6 +460,7 @@ class AgentState(ServiceState):
     waits: list[WaitRec] = []                           # the tracked std.wait wake-ups (II.5.3), ≤ limits.waits
     next_wait: int = 0                                  # the next Wait's id
     last_spawn_ms: int | None = None                    # when the last Wait was spawned (timing.md rule B3)
+    slice_ms: int = 60_000                              # the slice in force at that spawn (timing.md §III.3): its gate
 
     INITS: ClassVar[tuple[str, ...]] = (
         "bindings", "tools", "delegation", "descs", "env", "owner", "lookups", "system", "user_instructions", "features", "limits",
@@ -472,4 +473,4 @@ class AgentState(ServiceState):
                      "pending", "started", "next_started", "helpers", "next_helper", "relayed", "withdrawals", "sent_withdrawals", "notices", "returns",
                      "narrows", "relay_ends", "files_read", "located", "events", "next_seq", "summary", "summary_through", "archived_through",
                      "archive_head", "last_input", "unsettled", "settled", "heir", "askers", "last_sent", "closer", "leftovers",
-                     "joined", "init_failed", "turns", "waits", "next_wait", "last_spawn_ms")
+                     "joined", "init_failed", "turns", "waits", "next_wait", "last_spawn_ms", "slice_ms")

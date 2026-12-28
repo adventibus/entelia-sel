@@ -302,24 +302,25 @@ class ToolService(Recorded[T], StandardExecutor[T]):
         """An ``ADOPT`` state's entry condition (tool.md §II.8): the ledger is due to be read for orphans, or the
         adoption's Wait is to be spawned or given back."""
         now = timing.clock()
-        return self.adopt_due(ctx, now) or self.adopt_plan(ctx, now) != (None, [])
+        return self.adopt_due(ctx, now) or self.adopt_plan(ctx, now) != timing.NOTHING
 
     def waits_of(self, s, duty: str) -> list[WaitRec]:
         """The tracked Waits of one duty."""
         return [w for w in s.waits if isinstance(w.id, str) and w.id.startswith(duty + ":")]
 
-    def wait_plan(self, ctx: TransitionContext[T], duty: str, dues: list[int | None], now: int) -> tuple[int | None, list[WaitRec]]:
+    def wait_plan(self, ctx: TransitionContext[T], duty: str, dues: list[int | None], now: int) -> timing.Plan:
         """``timing.wait_plan`` for one duty: its dues against its own tracked Waits, every tracked Wait counted against
         ``max_waits`` (tool.md §II.2.7, "Waits of several duties"). Pure."""
         s, mine = ctx.state, self.waits_of(ctx.state, duty)
-        return timing.wait_plan(dues, mine, max(1, s.max_waits - (len(s.waits) - len(mine))), s.last_spawn_ms, now)
+        return timing.wait_plan(dues, mine, max(1, s.max_waits - (len(s.waits) - len(mine))), s.last_spawn_ms, now,
+                                timing.slice_ms())
 
-    def adopt_plan(self, ctx: TransitionContext[T], now: int) -> tuple[int | None, list[WaitRec]]:
+    def adopt_plan(self, ctx: TransitionContext[T], now: int) -> timing.Plan:
         """The Wait of adoption to spawn and those to give back (``wait_plan`` over the adoption due; none once no orphan
         is left). Pure."""
         return self.wait_plan(ctx, ADOPTION, [self.adoption_due(ctx)], now)
 
-    # ---- the records of Waits: state changes only (the calling state spawns and gives back) -----------------------
+    # ---- the records of Waits: state changes (the calling state spawns, gives back and moves) -----------------------
 
     def next_wait_id(self, s, duty: str) -> str:
         s.wait_seq += 1
@@ -333,6 +334,12 @@ class ToolService(Recorded[T], StandardExecutor[T]):
     def untrack(self, s, w: WaitRec) -> None:
         """The Wait whose end the calling state has given back (or that came back with its ``woke``)."""
         s.waits = [x for x in s.waits if x != w]
+
+    def retime(self, ctx: TransitionContext[T], w: WaitRec, until_ms: int) -> None:
+        """A tracked Wait moved earlier (timing.md rule B3): ``earlier {until_ms}`` sent to it and its record changed,
+        in one commit of the calling state. Called only by the state that owns the duty."""
+        ctx.send(w.ep, P.Earlier(until_ms))
+        ctx.state.waits = timing.retimed(ctx.state.waits, w, until_ms)
 
     # ---- reading the ledger --------------------------------------------------------------------------------
 
@@ -709,12 +716,14 @@ class Tool(ToolService[S_]):
         if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
             self.adopt_found(ctx)
             s.adopt_next = now + s.adopt_ms
-        until, back = self.adopt_plan(ctx, now)
+        until, back, earlier = self.adopt_plan(ctx, now)
         for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
             if self.there(ctx, w.ep):
                 ctx.transfer(w.ep, via=w.ep)
             self.untrack(s, w)
         if until is not None:
             wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+            self.track(s, wid, ctx.spawn("std.wait", timing.wait_init(until, wid)), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
         ctx.enter(SERVE)

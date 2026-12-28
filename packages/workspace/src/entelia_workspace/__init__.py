@@ -376,7 +376,7 @@ class Workspace(ToolService[WorkspaceState]):
         """The sweep's due (Part II §4, derived): ``swept_at · 1000 + sweep_ms`` while ``sweeps``; else none."""
         return s.swept_at * 1000 + s.sweep_ms if self.sweeps(s) and s.sweep_ms is not None else None
 
-    def sweep_plan(self, ctx: TransitionContext[WorkspaceState], now: int) -> tuple[int | None, list]:
+    def sweep_plan(self, ctx: TransitionContext[WorkspaceState], now: int) -> timing.Plan:
         """The sweep's Wait to spawn and those to give back (``wait_plan`` over the sweep's due). Pure."""
         return self.wait_plan(ctx, SWEEPING, [self.sweep_due(ctx.state)], now)
 
@@ -386,7 +386,7 @@ class Workspace(ToolService[WorkspaceState]):
         if ctx.state.stage != "open":
             return False
         now, due = timing.clock(), self.sweep_due(ctx.state)
-        return due is not None and now >= due or self.sweep_plan(ctx, now) != (None, [])
+        return due is not None and now >= due or self.sweep_plan(ctx, now) != timing.NOTHING
 
     def kind_of(self, job: Job) -> str:
         """Which state serves the call: ``UPLOAD`` the upload calls, ``ISSUE`` an ``attach``, ``SERVE`` every other."""
@@ -410,7 +410,7 @@ class Workspace(ToolService[WorkspaceState]):
                 return read
         return mine[0]
 
-    def keep_waits(self, ctx: TransitionContext[WorkspaceState], duty: str, until: int | None, back: list, now: int) -> None:
+    def keep_waits(self, ctx: TransitionContext[WorkspaceState], duty: str, until: int | None, back: list, earlier, now: int) -> None:
         """Rules B2, B6: the Waits a plan gives back (their ends back; one already back with its ``woke`` is only
         dropped), and the one it spawns, recorded in the same commit."""
         s = ctx.state
@@ -420,7 +420,9 @@ class Workspace(ToolService[WorkspaceState]):
             self.untrack(s, w)
         if until is not None:
             wid = self.next_wait_id(s, duty)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+            self.track(s, wid, ctx.spawn("std.wait", timing.wait_init(until, wid)), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
 
     # ---- its own states on the library (tool.md §II.12 items 1–3): SERVE, RECOVER, ADOPT ------------------------
 

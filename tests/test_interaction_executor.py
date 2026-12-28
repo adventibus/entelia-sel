@@ -929,27 +929,115 @@ def test_a_resolved_question_gives_its_wait_back():
 
 
 def test_an_earlier_expiry_gets_a_second_wait_and_never_more_than_two():
-    """rules B3, B5: a Wait for the earliest due; a new one only for an earlier due, at most one per slice; at the bound
-    the latest is given back first."""
+    """rules B3, B5: a Wait for the earliest due; a new one only for an earlier due, at most one per slice (within it,
+    the newest tracked Wait is moved earlier instead); at the bound the latest is given back first."""
     b = bench()
     b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
     [w1] = b.state.waits
     b.ask("a", (2, {**ASK, "expiry_ms": 7_200_000}))         # later: covered by the tracked Wait
     assert b.state.waits == [w1]
-    b.ask("a", (3, {**ASK, "expiry_ms": 600_000}))           # earlier, within the slice: none yet
-    assert b.state.waits == [w1]
+    b.ask("a", (3, {**ASK, "expiry_ms": 600_000}))           # earlier, within the slice: w1 moved to it, none spawned
+    q3 = b.state.questions[iota_of(b, 3)].expires_at
+    assert b.state.waits == [timing.WaitRec(w1.id, w1.ep, q3)] and len(b.s.named("std.wait")) == 1
+    assert [m.until_ms for m in b.s.sent(P.Earlier)] == [q3]
     b.s.time += timing.SLICE_MS + 1
-    b.ask("a", (4, {**ASK, "expiry_ms": 1_800_000}))         # any activation after the slice covers the earliest
+    b.ask("a", (4, {**ASK, "expiry_ms": 1_800_000}))         # later than the moved Wait: covered
+    assert [w.until_ms for w in b.state.waits] == [q3]
+    b.ask("a", (5, {**ASK, "expiry_ms": 300_000}))           # earlier, after the slice: a second Wait
     w1_, w2 = b.state.waits
-    assert w1_ == w1 and w2.until_ms == b.state.questions[iota_of(b, 3)].expires_at and w2.id == 2
+    assert w1_.id == w1.id and w2.until_ms == b.state.questions[iota_of(b, 5)].expires_at and w2.id == 2
     b.s.time += timing.SLICE_MS + 1
-    b.ask("a", (5, {**ASK, "expiry_ms": 300_000}))           # earlier again, at the bound: the latest (w1) given back
-    assert [w.id for w in b.state.waits] == [2, 3] and b.state.waits[1].until_ms == b.state.questions[iota_of(b, 5)].expires_at
+    b.ask("a", (6, {**ASK, "expiry_ms": 120_000}))           # earlier again, at the bound: the latest (w1) given back
+    assert [w.id for w in b.state.waits] == [2, 3] and b.state.waits[1].until_ms == b.state.questions[iota_of(b, 6)].expires_at
     assert all(len(x.get("waits", [])) <= 2 for x in states(b))
     assert len(b.s.named("std.wait")) <= 3                   # live: the bound and those cancelled within the slice
     b.s.time += timing.SLICE_MS + 1
     b.s.run()
     assert len(b.s.named("std.wait")) == 2
+    judged(b.s)
+
+
+def spawns(b: Bench) -> int:
+    return len([x for n, _, st in b.s.journal if n == "it" for x in st if type(x).__name__ == "Spawn"])
+
+
+def test_an_earlier_due_within_the_slice_is_met_by_the_long_wait_moved_earlier():
+    """The owner's scenario (timing.md rule B3): at t a question expiring in an hour, its Wait for t + 1 h; at t + 5 s a
+    question expiring in 10 s. No second Wait within the slice: the tracked one gets ``earlier`` and reads it at its
+    next slice, so the expiry is written by its due + one slice, never at t + 1 h."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
+    [w] = b.state.waits
+    b.s.time += 5_000
+    b.ask("a", (2, {**ASK, "expiry_ms": 10_000}))
+    due = b.state.questions[iota_of(b, 2)].expires_at
+    assert b.state.waits == [timing.WaitRec(w.id, w.ep, due)] and spawns(b) == 1 and len(b.s.named("std.wait")) == 1
+    [name] = b.s.named("std.wait")
+    b.s.time = due - BASE                   # the due: the Wait still sleeps out the slice it was told in (the worst case)
+    b.s.run()
+    assert replies(b) == []
+    b.s.time = b.s.mail_at[name] + timing.SLICE_MS          # its next slice: it reads ``earlier``, its time has passed
+    b.s.run()
+    assert replies(b) == [(2, P.refused("expired"))] and b.kept() == [(1, "intent"), (2, "done")]
+    assert b.s.time <= due - BASE + timing.SLICE_MS and len(b.s.sent(P.Woke)) == 1    # by the due + one slice
+    assert spawns(b) == 2 and [x.until_ms for x in b.state.waits] == [b.state.questions[iota_of(b, 1)].expires_at]
+    judged(b.s)
+
+
+def test_with_a_short_slice_the_waits_and_their_gate_follow_the_workers_setting():
+    """timing.md §III.3: a Worker's ``timing.slice_ms`` of 2 s: the Wait is spawned with it, an ``earlier`` is read by
+    its due + 2 s, and a second Wait for an earlier due is spawned once 2 s have passed since the first."""
+    from entelia_std import runtime
+    kept = dict(runtime.config())
+    runtime.configure({**kept, "timing": {"slice_ms": 2_000}})
+    try:
+        b = bench()
+        b.ask("a", (1, {**ASK, "expiry_ms": 3_600_000}))
+        [w] = b.state.waits
+        [name] = b.s.named("std.wait")
+        assert b.s.state(name).slice_ms == 2_000
+        b.s.time += 500
+        b.ask("a", (2, {**ASK, "expiry_ms": 1_000}))           # within the slice: w moved earlier
+        due = b.state.questions[iota_of(b, 2)].expires_at
+        assert b.state.waits == [timing.WaitRec(w.id, w.ep, due)] and spawns(b) == 1
+        b.s.time = b.s.mail_at[name] + 2_000
+        b.s.run()
+        assert replies(b) == [(2, P.refused("expired"))] and b.s.time <= due - BASE + 2_000
+        b.s.time += 2_001
+        b.ask("a", (3, {**ASK, "expiry_ms": 1_000}))           # the slice passed: a Wait of its own, at once
+        assert spawns(b) == 3 and min(x.until_ms for x in b.state.waits) == b.state.questions[iota_of(b, 3)].expires_at
+        judged(b.s)
+    finally:
+        runtime.configure(kept)
+
+
+def test_a_wait_moved_earlier_while_it_answers_for_its_old_time_is_harmless():
+    """A retarget racing the Wait's own answer (the Interaction's Worker clock 5 s behind the Wait's): the ``woke`` it
+    sends for its old time drops the record (rule B4), the expiry not yet come is checked again, and a new Wait is
+    spawned for it at once (none tracked)."""
+    b = bench()
+    b.ask("a", (1, {**ASK, "expiry_ms": 20_000}))
+    [w] = b.state.waits
+    [name] = b.s.named("std.wait")
+    b.s.time = w.until_ms - BASE
+    b.s.activate(name)                      # its time came: ``ANSWER`` entered, ``woke`` not sent yet
+    assert b.s.state(name).step == "ANSWER"
+    b.s.time -= 5_000                       # the Interaction's clock
+    b.send("a", (2, {**ASK, "expiry_ms": 1_000}))
+    for _ in range(10):                     # the Interaction alone, until it has moved the Wait
+        if b.s.sent(P.Earlier):
+            break
+        b.s.activate("it")
+    due = b.state.questions[iota_of(b, 2)].expires_at
+    assert due < w.until_ms and len(b.s.sent(P.Earlier)) == 1 and b.s.state(name).step == "ANSWER"
+    assert b.state.waits == [timing.WaitRec(w.id, w.ep, due)]
+    b.s.run()
+    assert replies(b) == [] and len(b.s.sent(P.Woke)) == 1      # woke for its old time: nothing expired yet
+    [w2] = b.state.waits
+    assert w2.until_ms == due and w2.id != w.id and spawns(b) == 2
+    b.s.time = due - BASE
+    b.s.run()
+    assert replies(b) == [(2, P.refused("expired"))] and b.kept() == [(1, "intent"), (2, "done")]
     judged(b.s)
 
 

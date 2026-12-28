@@ -417,7 +417,8 @@ specification names its own) meets it with the pieces of [`timing.md`](timing.md
 - **A wake is not proof.** `woke` never comes early, but it is never evidence that something did not happen: the
   state that owns the duty re-checks it against its committed due time (`expired`).
 - **Bounded, cancellable.** At most `max_waits` tracked Waits per executor (default 2), at most one new Wait per
-  60 s slice; live Waits ≤ `max_waits` + those cancelled within the last slice (`timing.md` rule B5). Cancel is giving
+  60 s slice (within it, an earlier due moves the newest tracked Wait earlier with `earlier {until_ms}`, met late by at
+  most one slice; `timing.md` rule B3); live Waits ≤ `max_waits` + those cancelled within the last slice (`timing.md` rule B5). Cancel is giving
   the Wait's end back. An ending executor gives back every tracked Wait.
 - **Settings.** Each timed setting is a duration (milliseconds, or seconds where an existing public name ends in `_s`,
   as Model's `retry_s`) or `null` (off), fixed at creation, and `describe` (or

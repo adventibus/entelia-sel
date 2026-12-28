@@ -2,7 +2,9 @@
 
 The caller spawns it with ``{until_ms, id}`` and keeps the parent end. It **never** sends ``woke {id}`` before
 ``until_ms`` by its Worker's clock; it sends it **once** after that, when it is given a chance to run; it never sends
-after it has seen its cancel (the caller giving the parent end back). Anything it receives is read and dropped. After
+after it has seen its cancel (the caller giving the parent end back). It accepts one message, ``earlier {until_ms}``,
+read at the start of its next slice: it moves ``until_ms`` earlier, never later (a later one is dropped). Anything
+else it receives is read and dropped. After
 ``woke`` it gives its end back and terminates; cancelled, it closes the channel and terminates. It has no outside
 effect, and holds one Worker activation slot while it sleeps.
 
@@ -27,12 +29,12 @@ ID_LONGEST = 128
 
 
 class WaitState(State):
-    format: int = 1
+    format: int = 2
     step: str = SLEEP                       # the control state
-    until_ms: int = 0                       # from creation, never changes: ms since the epoch
+    until_ms: int = 0                       # from creation; only ever moved earlier (``earlier``): ms since the epoch
     id: int | str = 0                       # from creation, never changes: what ``woke`` carries
     slice_ms: int = timing.SLICE_MS         # the longest nap of one activation: 0 < slice_ms ≤ 60 000
-    strays: int = 0                         # messages read and dropped: it accepts nothing
+    strays: int = 0                         # messages read and dropped: all but a valid ``earlier``
 
 
 class Wait(StandardExecutor[WaitState]):
@@ -48,19 +50,30 @@ class Wait(StandardExecutor[WaitState]):
         return {**initialization.describe(cls, {n: own[n] for n in cls.INIT}), "public": {}}
 
     def check(self, before: Any, after: Any) -> bool:
-        fixed = ("until_ms", "id", "slice_ms")
+        fixed = ("id", "slice_ms")
         if before is None:
             return after.step == SLEEP and after.strays == 0 and type(after.until_ms) is int and after.until_ms >= 0 \
                 and (type(after.id) is int or isinstance(after.id, str) and len(after.id) <= ID_LONGEST) \
                 and type(after.slice_ms) is int and 0 < after.slice_ms <= timing.SLICE_MS
         return all(getattr(before, f) == getattr(after, f) for f in fixed) and after.strays >= before.strays \
+            and type(after.until_ms) is int and 0 <= after.until_ms <= before.until_ms \
             and (before.step != ENDED or after.step == ENDED)
 
     # ---- what arrives ---------------------------------------------------------------------------------
 
+    @handle(P.Earlier)
+    def on_earlier(self, ctx: HandlerContext[WaitState], m):
+        """``earlier {until_ms}``: ``until_ms`` moved to it if earlier; one not earlier (or malformed) is read and
+        dropped as a stray (timing.md Part I). Read at the start of an activation, so at the next slice at the latest."""
+        s = ctx.state
+        if P.is_earlier(m) and m.until_ms < s.until_ms:
+            s.until_ms = m.until_ms
+        else:
+            s.strays += 1
+
     @handle()
     def on_any(self, ctx: HandlerContext[WaitState], m):
-        """Any message: read and dropped (timing.md Part I: a Wait accepts nothing)."""
+        """Any other message: read and dropped (timing.md Part I)."""
         ctx.state.strays += 1
 
     # ---- its states ------------------------------------------------------------------------------------

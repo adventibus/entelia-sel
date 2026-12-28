@@ -54,6 +54,11 @@ def commits(s: System) -> list:
     return [steps for name, _, steps in s.journal if name == "w" and steps]
 
 
+def last(s: System) -> dict:
+    """The Wait's last committed state, from the retained history (it may have terminated since)."""
+    return [P.state_of(h["executors"]["w"]["data"])[1] for h in s.history if "w" in h["executors"]][-1]
+
+
 def woke(u, mine) -> list:
     return [m.id for m in u.read(P.Woke, mine)]
 
@@ -148,6 +153,43 @@ def test_what_it_receives_is_read_and_dropped(clock):
     assert woke(u, mine) == [7] and u.read(P.Reply, mine) == [] and "w" not in s.executors
 
 
+def test_earlier_moves_its_time_at_its_next_slice_and_is_never_early(clock):
+    """timing.md Part I: ``earlier {until_ms}`` is read at the start of the next slice and moves ``until_ms`` earlier:
+    the 1 h Wait told at 1 s to wake at 15 s sends ``woke`` at 15 s, not after an hour."""
+    seen = []
+    s, u, mine = made(START + 3_600_000, slice_ms=1_000)
+    s.activate("w")                         # one slice slept: the time is START + 1 s
+    u.send(mine, P.Earlier(START + 15_000))
+    s.before_commit = lambda name, steps: seen.append(clock["now"])
+    s.run()
+    assert woke(u, mine) == [7] and clock["now"] == START + 15_000 and min(seen) >= START + 15_000
+    assert last(s)["until_ms"] == START + 15_000 and last(s).get("strays", 0) == 0
+
+
+def test_earlier_then_later_keeps_the_earlier_and_a_later_one_is_dropped(clock):
+    s, u, mine = made(START + 3_600_000, slice_ms=1_000)
+    u.send(mine, P.Earlier(START + 20_000))
+    s.activate("w")                         # read at once: the first slice
+    u.send(mine, P.Earlier(START + 10_000))
+    u.send(mine, P.Earlier(START + 30_000))  # later than its time now: dropped
+    u.send(mine, P.Earlier(-1))              # malformed: dropped
+    s.run()
+    assert woke(u, mine) == [7] and clock["now"] == START + 10_000
+    assert last(s)["until_ms"] == START + 10_000
+    assert last(s)["strays"] >= 2           # the later and the malformed; 20 s too if read after 10 s
+
+
+def test_earlier_after_its_time_has_come_changes_nothing(clock):
+    """A retarget racing its own ``woke``: in ``ANSWER`` it sends ``woke`` once all the same; the parent re-checks its
+    due (rule B4)."""
+    s, u, mine = made(START + 10)
+    s.activate("w")
+    assert s.state("w").step == ANSWER
+    u.send(mine, P.Earlier(START + 5))
+    s.run()
+    assert woke(u, mine) == [7] and "w" not in s.executors and len(commits(s)) == 3
+
+
 def test_a_worker_lost_after_each_commit_still_wakes_once(clock):
     def build():
         clock["now"] = START
@@ -169,6 +211,7 @@ def test_its_state_is_checked():
     assert not w.check(None, WaitState(until_ms=-1)) and not w.check(None, WaitState(id="x" * 129))
     assert not w.check(None, WaitState(slice_ms=0)) and not w.check(None, WaitState(slice_ms=timing.SLICE_MS + 1))
     assert not w.check(None, WaitState(step=ANSWER)) and not w.check(None, WaitState(id=True))
-    assert not w.check(WaitState(until_ms=5), WaitState(until_ms=6))
+    assert not w.check(WaitState(until_ms=5), WaitState(until_ms=6))                 # never later
+    assert w.check(WaitState(until_ms=5), WaitState(until_ms=4)) and not w.check(WaitState(until_ms=5), WaitState(until_ms=-1))
     assert not w.check(WaitState(step=ENDED), WaitState(step=SLEEP)) and not w.check(WaitState(strays=2), WaitState(strays=1))
     assert Wait.budget.stall_ms > timing.SLICE_MS

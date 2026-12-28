@@ -443,15 +443,15 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         return [e for e, b in s.below.items() if b.detaching == "due"
                 or b.detaching is None and s.on_silence == "detach" and self.silent(s, e, b, now)]
 
-    def wait_wanted(self, s, now: int) -> tuple[int | None, list[WaitRec]]:
+    def wait_wanted(self, s, now: int) -> timing.Plan:
         """The Wait to spawn and those to give back (timing.md §III.2): over the ``due_ms`` of calls out not yet past,
         stopping too: a stopping Provider ends only once each call out is answered or silent (``quiet``), and only a
         Wait wakes it at a silent one's due. Stopping with no such due, every tracked Wait goes back (rule B7)."""
         asked = {c.to for c in s.calls.values()}
         dues = [b.due_ms for e, b in s.below.items() if e in asked and b.due_ms is not None and now < b.due_ms]
         if s.stopping and not dues:
-            return None, list(s.waits)
-        return timing.wait_plan(dues, s.waits, s.max_waits, s.last_spawn_ms, now)
+            return None, list(s.waits), None
+        return timing.wait_plan(dues, s.waits, s.max_waits, s.last_spawn_ms, now, timing.slice_ms())
 
     def quiet(self, ctx: TransitionContext[ProviderState]) -> bool:
         """Nothing owed, no live Wait, no channel back unclosed, and no call out but to a silent Provider below."""
@@ -466,7 +466,7 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
             return Phase.DETACH
         if any(self.there(ctx, e) and self.due(s, e, b) for e, b in s.below.items()):
             return Phase.PASS_ON
-        if self.wait_wanted(s, now) != (None, []):
+        if self.wait_wanted(s, now) != timing.NOTHING:
             return Phase.WAKE
         if s.passing and self.tree_settled(s, now):
             return Phase.ANSWER
@@ -533,15 +533,19 @@ class ConfiguredProvider(Service[ProviderState], StandardExecutor[ProviderState]
         reports and detaches nothing (ANSWER and DETACH do, from ``due_ms`` against the clock). Next: SERVE."""
         s, now = ctx.state, timing.clock()
         self.upkeep(ctx)
-        until, back = self.wait_wanted(s, now)
+        until, back, earlier = self.wait_wanted(s, now)
         for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
             if self.there(ctx, w.ep):
                 ctx.transfer(w.ep, via=w.ep)
             s.waits = [x for x in s.waits if x != w]
         if until is not None:
             s.wait_seq += 1
-            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", {"until_ms": until, "id": s.wait_seq}), until))
+            s.waits.append(WaitRec(s.wait_seq, ctx.spawn("std.wait", timing.wait_init(until, s.wait_seq)), until))
             s.last_spawn_ms = now
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            w, t = earlier
+            ctx.send(w.ep, P.Earlier(t))
+            s.waits = timing.retimed(s.waits, w, t)
         ctx.enter(Phase.SERVE)
 
     @state(Phase.ANSWER)

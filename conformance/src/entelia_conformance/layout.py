@@ -203,7 +203,7 @@ def agent5(x: dict) -> dict:
 def agent6(x: dict) -> dict:
     """Format 6 (agent.md Part II, one logical step per activation): as format 5, with the helper calls of CANCEL_WORK
     and CLOSE_HELPERS under their own purposes, and closing read from ``closer`` (the duty states run while closing).
-    Formats 7 (its own Waits, ``pending[].sent``) and 8 (``delegation``) are read the same: what they add is no field the
+    Formats 7 (its own Waits, ``pending[].sent``), 8 (``delegation``) and 9 (``slice_ms``) are read the same: what they add is no field the
     checkers read."""
     out = agent5(x)
     for c in out["calls"]:
@@ -248,7 +248,7 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.model", 3): older(tool, TOOL), ("std.model", 4): older(tool, TOOL), ("std.model", 5): older(tool, TOOL6),
     ("std.model", 6): older(tool, {**TOOL, "step": "SERVE", "adopt_ms": 60_000, "adopt_next": 0, "waits": [], "wait_seq": 0,
                                    "last_spawn_ms": 0, "max_waits": 2, "retrying": [], "stopping": False}),
-    ("std.model", 7): tool,
+    ("std.model", 7): tool, ("std.model", 8): tool,
     ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): older(tool, TOOL6), ("std.mcp", 7): tool,
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): older(auth_grants, TOOL6),
     ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants,

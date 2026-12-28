@@ -23,6 +23,7 @@ import retained
 import yaml
 
 HERE = Path(__file__).resolve().parent
+SLICE_MS = 2_000                # the Workers' timing.slice_ms in a deployment (timing.md §III.3): a slice waited for is short
 # Worker pools (platform-design.md §4): disjoint sets of installed packages, each its own Workers.
 # Every package must be installed in the environment (entry points); none is imported by name here.
 POOLS = {
@@ -568,6 +569,7 @@ def deployment(request, start_server, tmp_path: Path):
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
         **secret_store, "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
+        "timing": {"slice_ms": SLICE_MS},   # short slices (timing.md §III.3); the in-process benches keep the default
         "model_log": str(d / "model.log"), "model_hold_file": str(d / "model-hold"),
         **storage,
         "mcp_servers": {"tools": mcp_tools}, "oauth": oauth,

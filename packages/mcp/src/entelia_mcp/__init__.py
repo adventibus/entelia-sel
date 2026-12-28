@@ -455,14 +455,16 @@ class Mcp(ToolService[McpState]):
         if self.adopt_due(ctx, now):        # an unusable ledger: NotHere, nothing committed; another activation looks
             self.adopt_found(ctx)
             s.adopt_next = now + s.adopt_ms
-        until, back = self.adopt_plan(ctx, now)
+        until, back, earlier = self.adopt_plan(ctx, now)
         for w in back:                      # cancelled: its end back (one already back with its ``woke`` is only dropped)
             if self.there(ctx, w.ep):
                 ctx.transfer(w.ep, via=w.ep)
             self.untrack(s, w)
         if until is not None:
             wid = self.next_wait_id(s, ADOPTION)
-            self.track(s, wid, ctx.spawn("std.wait", {"until_ms": until, "id": wid}), until, now)
+            self.track(s, wid, ctx.spawn("std.wait", timing.wait_init(until, wid)), until, now)
+        if earlier is not None:             # B3: the newest tracked Wait moved to an earlier due, no new Wait
+            self.retime(ctx, *earlier)
         ctx.enter(SERVE)
 
     @state(ENDING)

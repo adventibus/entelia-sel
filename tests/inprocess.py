@@ -42,7 +42,9 @@ class Timed(System):
 
     A ``std.wait`` (timing.md) sleeping before its ``until_ms`` by ``timing.clock`` is not activated: it rests, as a
     Worker's sleeping activation commits nothing, until the test moves the clock past its time or its channel closes.
-    It is always among the programs."""
+    An ``earlier`` sent to it is read at the start of its next slice: here at the latest, ``slice_ms`` of the system's
+    time after it was first seen; from then on it sleeps until the earliest time it was told (a Worker's activation
+    would read it each slice and sleep on). It is always among the programs."""
 
     def __init__(self, programs, *a, **kw) -> None:
         programs = list(programs)
@@ -51,14 +53,21 @@ class Timed(System):
         self.idle: dict[str, object] = {}       # one whose wake by its time changed nothing: that context
         self.rested_at: dict[str, int] = {}     # when it last rested with a hint
         self.at: list[int] = []                 # the time of each entry of ``journal``
+        self.mail_at: dict[str, int] = {}       # a sleeping Wait with a message unread: when it was first seen
 
     def sleeping(self, name: str) -> bool:
         """A ``std.wait`` in ``SLEEP`` before its time, with its channel open: its activation would only sleep."""
         found = codec.decode_typed(self.executors[name].data)
         if found is None or found[0] != Wait.type:
             return False
-        w = self.state(name)
-        return w.step == SLEEP and w.until_ms > timing.clock() and not self.context(name).closed()
+        w, until = self.state(name), self.state(name).until_ms
+        mail = [m for p in self.executors[name].endpoints for m, _ in self.incoming[p].items()]
+        if not mail:
+            self.mail_at.pop(name, None)
+        elif self.time >= self.mail_at.setdefault(name, self.time) + w.slice_ms:     # its next slice has begun
+            told = [x.until_ms for m in mail if isinstance(x := P.Earlier.from_bytes(m), P.Earlier) and P.is_earlier(x)]
+            until = min([until, *told])
+        return w.step == SLEEP and until > timing.clock() and not self.context(name).closed()
 
     def activate(self, name: str) -> None:
         e, seen, commits = self.executors[name], self.context(name), len(self.journal)

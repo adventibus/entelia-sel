@@ -611,8 +611,9 @@ then `Tool.select`: enter what it names, or rest with no hint. A message wakes i
 `adopt_next` while orphans exist and `adopt_ms` is set, else none.
 
 **`ADOPT` in order** (`Tool.adopting`): upkeep; if `adopt_due`: `adopt_found`, then `adopt_next = now + adopt_ms`; then
-`wait_plan` over the adoption due (none once no orphan is left): give back each Wait it names, spawn the one it names;
-one commit with `enter(SERVE)`. An unusable ledger ends the activation with `NotHere` and nothing committed.
+`wait_plan` over the adoption due (none once no orphan is left): give back each Wait it names, spawn the one it names,
+or move the tracked one it names earlier (`retime`: `earlier {until_ms}` sent, its `WaitRec` changed; `timing.md` rule
+B3); one commit with `enter(SERVE)`. An unusable ledger ends the activation with `NotHere` and nothing committed.
 
 ## II.9 Ends
 
