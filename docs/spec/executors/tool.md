@@ -469,7 +469,9 @@ handler, not sent; with `work`, < 32 before a new call is read); `strays` (a cou
 `RecordState` (`record.py`) [now]: `work: list[Job]` (read, not served); `record: list[Kept]` (one per `(via, key)`
 served and kept, within `bounds.state()`); `low: dict[Endpoint, int]` (released keys, only grows). **`Kept`**: `job`;
 `st` (`INTENT` → `UNCERTAIN` → `DONE`, or `INTENT` → `DONE`); `out` (the answer sent); `call_id`; `made` (`[right,
-commit]` of its intent); `given` (what `prepare` put aside).
+commit]` of its intent); `given` (what `prepare` put aside); **[change 7]** `target` and `req_digest`: the identity's
+target (the `target` hook's: identifiers, never a secret) and `sha256` of the request as identified, set with `call_id` by
+`Kept.named(call)` wherever a call is first named, so committed with the intent.
 
 `ToolState` (`tool.py`):
 
@@ -501,7 +503,7 @@ ending state, which gives back every one (rule B7).
 1. `repeated` → the recorded answer, or `refused(conflict)`. Ends.
 2. **`nonrepeatable`** (`serve_once`): for an invocation, `unfit` → the 64 bound (`over_bound`) → `reachable` →
    `activation_live` → `commits_left(2)` → the ledger identity (`ledger_call`, `unfenced`). Then append `Kept`
-   (`INTENT`, `call_id`, `given = prepare`), **commit** the intent, `invoke_once` or `act_local`, `settle`. The calling
+   (`INTENT`, `call_id`, `target`, `req_digest` [change 7], `given = prepare`), **commit** the intent, `invoke_once` or `act_local`, `settle`. The calling
    state's next commit holds the result and the reply. Formal SEL4: the result of a `nonrepeatable` call is committed
    only over its intent committed before (T2), and `uncertain` is answered only for such an intent (T3).
 3. **`read`, `idempotent`, `deduplicated`**: the bound; append `Kept`; `act_local`, or `invoke_again`. If the outcome is
@@ -721,6 +723,18 @@ needed; a Tool restart is seen only through the three answers.
    `list_unsettled` lists every end's; `make_resolver` through it names any of them; `end_resolvers` never gives it
    back; `adopt` leaves it as it is. Only the executor's creator gives one, at creation. Regression:
    `test_a_resolver_over_every_call_settles_any_end_and_is_never_given_back`.
+7. **A record entry names its call's identity** (owner's decision, 28 December, option a). At `650142e`,
+   `effects_admin.recover` wrote, for an open call whose row the recovered ledger lacked, a row with `target: None` and
+   the digest of the whole request (an MCP credential reference and a Model's `stream` included), so the row did not
+   hash to its `call_id` (X1; seen as `test_cb_a_lost_ledger_is_recovered_from_its_backup` failing when a Worker was
+   killed with an archive write open). New: `Kept.target`, `Kept.req_digest`, set by `Kept.named(call)` in
+   `serve_once`, `invoke_again`, `Sandbox.serve_call` and `Model.attempt`/`give_up`; `effects_admin._blocked` builds the
+   identity from them. Only identifiers are kept: the target is the `target` hook's, which names no secret (MCP: the
+   principal and scope a reference stands for, never the reference or its secret); the request appears only as its
+   digest. `Kept` is in every Tool's state and the Interaction's, so each bumps its format: `std.model` 9, `std.mcp` 8,
+   `std.auth` 9, `std.workspace` 9, `std.sandbox` 9, `std.ui` 6 (and `acme.echo` 6, `acme.pdf` 6). Regression:
+   `tests/test_effect_tools.py::test_a_recovered_row_of_an_open_intent_is_the_call_its_call_id_names` (Workspace,
+   Auth, MCP, Model), `tests/test_sandbox_calls.py::test_a_recovered_row_of_an_open_run_is_the_call_its_call_id_names`.
 
 **Gaps found in the code** (beyond the changes): none open in the shared code. Every earlier gap of this file (the
 deferred notices, `record_resolution` without a check, the fences allowing `not_happened`, the unchecked

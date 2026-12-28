@@ -139,7 +139,7 @@ def budget_ok(b: Any) -> bool:
 
 class ModelState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step", "trying", "stopping", "spent")
-    format: int = 8
+    format: int = 9
     step: str = SERVE  # the control state: SERVE, RECOVER, ADOPT, RETRY, ENDING, ENDED
     target: dict = {"driver": "scripted"}  # which backend: driver, and service or endpoint (targets)
     model: str = "echo"  # the model, by its backend's name for it
@@ -526,7 +526,7 @@ class Model(ToolService[ModelState]):
                 log.warning("unreadable answer (%s): %s: %s", s.model, type(e).__name__, str(e)[:300])
                 return P.refused("bad_response")
         call = self.ledger_call(s, k, t)
-        k.call_id = call.call_id
+        k.named(call)
         if not self.reserve(s, call):
             return None
         commit = list(runtime.current_commit())
@@ -563,7 +563,7 @@ class Model(ToolService[ModelState]):
         if not t.landed:
             return self.settle(ctx, k, P.refused(why or t.last), t)
         call = self.ledger_call(s, k, t)
-        k.call_id = call.call_id
+        k.named(call)
         ctx.commit()
         call.told("uncertain", list(runtime.current_commit()))
         self.settle(ctx, k, P.uncertain(k.call_id), t)

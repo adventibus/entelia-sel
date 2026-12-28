@@ -195,7 +195,7 @@ class Notice(State):
 class InteractionState(RecordState):
     omit_defaults = (*RecordState.omit_defaults, "questions", "notices", "step", "stopping", "waits", "wait_seq",
                      "last_spawn_ms", "max_waits")
-    format: int = 5
+    format: int = 6
     parent: Endpoint | None = None  # the end toward the presenter, fixed at creation
     expiry_ms: int | None = EXPIRY_MS  # a shown question's default expiry; None: questions never expire unless they say so
     questions: dict[Endpoint, Question] = {}  # by ι, as long as the call is recorded or ι is open

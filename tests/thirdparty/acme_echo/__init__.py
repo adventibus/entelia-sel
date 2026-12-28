@@ -8,7 +8,7 @@ from entelia_std.tool import Tool, ToolSteps
 
 
 class EchoState(ToolSteps):
-    format: int = 5
+    format: int = 6
 
 
 class Echo(Tool[EchoState]):

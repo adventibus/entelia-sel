@@ -91,7 +91,7 @@ def sandbox6(x: dict) -> dict:
 
 
 def interaction4(x: dict) -> dict:
-    """Formats 4 and 5: ``stopping`` and the control state ``ENDED`` say how far it has ended (format 5's expiries and
+    """Formats 4 to 6: ``stopping`` and the control state ``ENDED`` say how far it has ended (format 5's expiries and
     Waits are the executor's own)."""
     return interaction({**x, "phase": "ended" if x["step"] == "ENDED" else "stopping" if x["stopping"] else "open"})
 
@@ -215,6 +215,9 @@ def agent6(x: dict) -> dict:
 
 
 # What a ``Tool`` (``record.RecordState``, ``tool.ToolState``) leaves out when it is at its default.
+# (A record entry is written whole; the target and request digest its intent keeps from 2026-12-28 (std.model 9,
+# std.mcp 8, std.auth 9, std.workspace 9, std.sandbox 9, std.ui 6, acme.echo 6) are read by no form: the formats before
+# are read the same.)
 TOOL = {**KEYED, "work": [], "record": [], "low": {}, "resolvers": {}, "ledger_id": "", "ledger_seq": 0}
 # And at the formats before tool.md's library (2026-12-28: std.model 5, std.mcp 6, std.auth 6, std.workspace 6, std.sandbox 6,
 # acme.echo 4): the shared control field ``step`` and the adoption's wait, left out at their defaults too.
@@ -248,28 +251,28 @@ FORMS: dict[tuple[str, object], Callable[[dict], dict]] = {
     ("std.model", 3): older(tool, TOOL), ("std.model", 4): older(tool, TOOL), ("std.model", 5): older(tool, TOOL6),
     ("std.model", 6): older(tool, {**TOOL, "step": "SERVE", "adopt_ms": 60_000, "adopt_next": 0, "waits": [], "wait_seq": 0,
                                    "last_spawn_ms": 0, "max_waits": 2, "retrying": [], "stopping": False}),
-    ("std.model", 7): tool, ("std.model", 8): tool,
-    ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): older(tool, TOOL6), ("std.mcp", 7): tool,
+    ("std.model", 7): tool, ("std.model", 8): tool, ("std.model", 9): tool,
+    ("std.mcp", 4): older(tool, TOOL), ("std.mcp", 5): older(tool, TOOL), ("std.mcp", 6): older(tool, TOOL6), ("std.mcp", 7): tool, ("std.mcp", 8): tool,
     ("std.auth", 4): older(auth, TOOL), ("std.auth", 5): older(auth_grants, TOOL), ("std.auth", 6): older(auth_grants, TOOL6),
-    ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants,
+    ("std.auth", 7): older(auth_grants, TOOL), ("std.auth", 8): auth_grants, ("std.auth", 9): auth_grants,
     ("std.workspace", 4): older(workspace, TOOL), ("std.workspace", 5): older(workspace5, TOOL),
     ("std.workspace", 6): older(workspace6, TOOL6), ("std.workspace", 7): older(workspace6, TOOL7),
-    ("std.workspace", 8): workspace6,
+    ("std.workspace", 8): workspace6, ("std.workspace", 9): workspace6,
     ("std.sandbox", 4): older(sandbox, {**TOOL, "runtime": None, "attaching": [], "ended": False}),
     ("std.sandbox", 5): older(sandbox, {**TOOL, "attaching": [], "ended": False}),
     ("std.sandbox", 6): older(sandbox6, {**TOOL6, "step": "CHECK", "attaching": [], "ends": {}, "returns": [], "commands": {},
                                          "binding": None, "retry_at": 0, "effect_deadline_ms": None}),
     ("std.sandbox", 7): older(sandbox6, {**TOOL7, "step": "CHECK", "attaching": [], "ends": {}, "returns": [], "commands": {},
                                          "binding": None, "retry_at": 0, "effect_deadline_ms": None}),
-    ("std.sandbox", 8): sandbox6,
+    ("std.sandbox", 8): sandbox6, ("std.sandbox", 9): sandbox6,
     ("std.ui", 3): older(interaction, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "phase": "open"}),
     ("std.ui", 4): older(interaction4, {**KEYED, "work": [], "record": [], "low": {}, "questions": {}, "notices": [], "step": "SERVE",
                                         "stopping": False}),
-    ("std.ui", 5): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
+    ("std.ui", 5): interaction4, ("std.ui", 6): interaction4, ("std.sessions", 3): sessions, ("std.sessions", 4): sessions, ("std.sessions", 5): sessions, ("std.sessions", 6): sessions,
     ("std.session", 4): user, ("std.session", 5): user, ("std.session", 6): user, ("std.session", 7): user, ("std.session", 8): user8,
     ("std.session", 9): user8,
     ("std.agent", 4): agent, ("std.agent", 5): agent5, ("std.agent", 6): agent6,
-    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("std.agent", 9): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool}
+    ("std.agent", 7): agent6, ("std.agent", 8): agent6, ("std.agent", 9): agent6, ("acme.echo", 3): older(tool, TOOL), ("acme.echo", 4): older(tool, TOOL6), ("acme.echo", 5): tool, ("acme.echo", 6): tool}
 
 
 def shown(type_: str, state: Any) -> Any:

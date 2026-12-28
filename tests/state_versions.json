@@ -1,6 +1,6 @@
 {
  "acme.echo": {
-  "5": "22c4bcebbcc371d1e90d3d5761f4336ed481883e630ac1209e0b728a7efd3b51"
+  "6": "6b0a971e05df51b48d3a68ea140ea5754025bd74938c1609f872b439276f09e4"
  },
  "effect ledger": {
   "1": "5e14154756c3989c5b1bbc300c691e35e319edbdc124b181b1e959834dc3d742"
@@ -12,16 +12,16 @@
   "9": "b7f9eefbfa818b73c2fe5a8b9eefd77a85aa223d09c590c3bbd4f4719d8fba29"
  },
  "std.auth": {
-  "8": "354e9977c5eeefd58d074eb5e4f12e6262cef125299c26be4cb86749f457ade5"
+  "9": "6f1c6cce26fa481ff66d56633b21e23187a00de596d8168c215cdfeaae54fde2"
  },
  "std.configurator": {
   "6": "212c6c8f83c0b7a53086d82f69818d64f40ac0e537dda5798d0213bb4ee5e747"
  },
  "std.mcp": {
-  "7": "713cf54f15d17f6345e16dc6dcb05adebf823e22f4ee03d48c5b4de4a113c1cc"
+  "8": "4132f9662e8a3d45dc407e2c85ed24cba788160b99ff067dcb3a9888f339082e"
  },
  "std.model": {
-  "8": "2774c18dc7b64ae26e0c2541d6621cc67df4e0c6676e12562e4b2f594ba2480c"
+  "9": "abe5f9fae6417827c67afbf13706b24e3e8215b3843a8ec0dcaa9eea180db938"
  },
  "std.provider": {
   "6": "3a8f29b44b1f3149cdc941e3fe2007dc0ed05a571605c5bb779d945746e60e7b"
@@ -30,7 +30,7 @@
   "6": "2be4437065ca3e09c9a43ee1dabd6aff9478277a1a93e9a681baebd8cad8eca9"
  },
  "std.sandbox": {
-  "8": "54b52c2d0a5ad7e88c7bdc46feb36fb8b612768fcac3dbcaa617bbe5e8ce5109"
+  "9": "5b352d7de035d0139821d71a0bc2c17f93404d60ac7623f8aa7d4f6ca86a361d"
  },
  "std.session": {
   "9": "9bde11b45d44d8bd45f6ced43c6d7d71b5817c14643bc529853ca2e2ce9d49ae"
@@ -39,12 +39,12 @@
   "6": "2a799218e69480634194db7f7e5454d6e249d7aeed9bae15b19f725ce8cc6f9f"
  },
  "std.ui": {
-  "5": "ab0c5e6e0fe3ba484fe7567a05b4ba24140209b9be55e7cf4d62d7acbddab449"
+  "6": "5d21b2f1d003a6e052ffdd7c52f47fda34418f2640ec5b85b7104e631cc7952d"
  },
  "std.wait": {
   "2": "791263da3cff93e7704fed37ef7d93a194e6ef328cedb1103299d6853e8b427f"
  },
  "std.workspace": {
-  "8": "3f1cc80ced3ad6f2678f83990f7cf7d9ce53593367d7685ebb6b60ca0a32d290"
+  "9": "96ba17a1128aef17ee7e537abb9a66024a293140955a9eb341c39bbf84af6196"
  }
 }

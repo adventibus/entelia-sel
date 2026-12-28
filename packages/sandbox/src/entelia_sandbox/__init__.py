@@ -172,7 +172,7 @@ class Return(State):
 class SandboxState(ToolState):
     omit_defaults = (*ToolState.omit_defaults, "step", "attaching", "ends", "returns", "commands", "binding",
                      "effect_deadline_ms", "release", "cancel_next_ms", "cancel_attempts")
-    format: int = 8
+    format: int = 9
     step: str = CHECK               # the control state: first the policy check
     mode: str = "rw"                # standalone | r | rw, fixed at creation
     connection: str | None = "copy"  # copy | direct; null iff standalone
@@ -632,7 +632,8 @@ class Sandbox(ToolService[SandboxState]):
         with effects.reported():            # a ledger that cannot be used: no intent, no answer
             call = self.ledger_call(s, k)
             call.unfenced()
-        s.ledger_id, k.call_id, k.given = call.ledger_id, call.call_id, self.prepare(s, job)
+        s.ledger_id, k.given = call.ledger_id, self.prepare(s, job)
+        k.named(call)
         s.record.append(k)
         op, now = job.req["op"], timing.clock()
         if op in COMMANDS:

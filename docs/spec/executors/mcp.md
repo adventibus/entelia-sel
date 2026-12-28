@@ -529,6 +529,12 @@ alone:
    -32601, and the client goes on waiting for its own response. Regression (`tests/test_mcp_reference.py`, `tests/test_mcp_http.py`):
    `test_a_server_ping_during_a_call_is_answered_and_the_call_completes`;
    `test_a_sampling_request_from_the_server_is_refused_with_method_not_found`.
+5. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+   `Kept.target`, `Kept.req_digest` in `McpState`'s `record`: the target of §7 (the principal and scope a credential
+   reference stands for, never the reference nor its secret), the request without `cred` by its digest. Its calls name
+   them where the library does (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
+   names. Format 7 → 8 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
+   conformance layout). Tests: tool.md change 7's.
 
 **Gaps found in the code:** none open beyond these. Every gap of the earlier version of this file (notices never read,
 pagination ignored, non-text parts, `isError` refused, connect errors named `tool_error`, `input` unchecked, another

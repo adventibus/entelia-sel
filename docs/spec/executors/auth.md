@@ -609,3 +609,8 @@ regression tests of §9.
    operator end. Regression: `test_the_operator_end_settles_any_call_at_any_time_and_can_do_nothing_else` (before and
    after `Stop`; `session`, `revoke`, `grantAdmin`, `Stop` through it → `not_permitted` or no effect);
    `test_an_admin_end_cannot_resolve`.
+9. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+   `Kept.target`, `Kept.req_digest` in `AuthState`'s `record`. Its calls name them where the library does
+   (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
+   names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
+   conformance layout). Tests: tool.md change 7's.

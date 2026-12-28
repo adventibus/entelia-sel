@@ -564,6 +564,11 @@ use any backend, retry scheduler or state. Conformance from Part I alone:
    prices), in `BUDGET_SCHEMA`, `budget_ok`, `Spent`, `Model.exhausted`, `Model.spend`, `Model.described`, the
    descriptor `init/std.model.json` (format 8, with change 7). Tests: `test_spent_grows_by_each_answers_usage`,
    `test_a_spent_budget_refuses_before_sending` with `priced`.
+9. **Each record entry keeps its call's target and request digest** ([`tool.md`](tool.md) §II.12 change 7).
+   `Kept.target`, `Kept.req_digest` in `ModelState`'s `record`. Its calls name them where the library does
+   (`Kept.named`), so an operator's recovery of a lost ledger rebuilds an open call's row as the call its `call_id`
+   names. Format 8 → 9 (`entelia.yaml`, the descriptor's `format`, `formats.md`, `state_versions.json`, the
+   conformance layout). Tests: tool.md change 7's.
 
 **Gaps found in the code** (not changed here):
 - `openai-compatible` streams ask for `usage` only through `stream_options`; a server that ignores it answers

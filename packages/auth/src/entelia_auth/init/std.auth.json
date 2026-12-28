@@ -126,7 +126,7 @@
   "end_lookups": 5,
   "end_retry_ms": 30000,
   "ending_check": null,
-  "format": 8,
+  "format": 9,
   "operator_recheck_ms": 60000,
   "pending": []
  },

@@ -8,7 +8,7 @@ only says that the caller has been told. A resolution (``tool.ToolService``, ``r
 from __future__ import annotations
 
 import enum
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from entelia.raw import Endpoint
 from entelia.standard import HandlerContext, TransitionContext, handle
@@ -16,6 +16,7 @@ from entelia.standard import State
 
 from . import bounds
 from . import protocol as P
+from .jcs import sha256
 from .keyed import Job, Service, ServiceState, mentioned
 
 
@@ -32,6 +33,13 @@ class Kept(State):
     call_id: str | None = None              # an external call's name in the effect ledger
     made: list = []                         # the commit of its intent: [right, number in it]
     given: dict = {}                        # what it is done with, besides the request (``ToolService.prepare``)
+    target: Any = None                      # its call's identity: the target (never a secret) and the digest of the
+    req_digest: str | None = None           # request as identified (X1), from which an operator's recovery rebuilds its row
+
+    def named(self, call: Any) -> None:
+        """Its call in the effect ledger (``effects.Call``), with what of its identity the job does not say: kept with the
+        intent, so a ledger recovered without this call's row makes it again under the same ``call_id``."""
+        self.call_id, self.target, self.req_digest = call.call_id, call.identity["target"], sha256(call.identity["req"])
 
 
 class RecordState(ServiceState):

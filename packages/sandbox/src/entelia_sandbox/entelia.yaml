@@ -7,7 +7,7 @@ programs:
   - type: std.sandbox
     entrypoint: "entelia_sandbox:Sandbox"
     init: init/std.sandbox.json
-    state: {version: 8, accepts: [8, 8]}
+    state: {version: 9, accepts: [9, 9]}
     description:
       kind: sandbox
       operations:  # reference information (owner decision D2); the contract is sandbox.md Part I, and `describe`
