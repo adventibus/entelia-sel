@@ -34,6 +34,9 @@ POOLS = {
 # other layouts a test may start instead (the Agent alone: its Worker can fail on its own)
 SPLIT = {"agent": ["entelia/agent"], "assist": ["entelia/model", "entelia/interaction"]}
 THIRD_PARTY = {"acme": ["acme/echo"]}  # tests/thirdparty: its code only in its own pool's environment
+# every SEL package: what a Worker hosting the whole SEL names. A Worker started without --packages hosts every
+# installed package, the independent implementations too (conftest), whose manifests name another runtime.
+SEL_PACKAGES = sorted({p for ps in POOLS.values() for p in ps})
 
 from fixtures import fake_inference  # noqa: E402
 from entelia_core.bootstrap import DEFINITION, bootstrap, m0

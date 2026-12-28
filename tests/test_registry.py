@@ -15,7 +15,7 @@ import sys
 import httpx
 import pytest
 import retained
-from deployment import until
+from deployment import SEL_PACKAGES, until
 from entelia_core.admin import AdminUser
 from entelia_core.bootstrap import init_ref
 from entelia_core.registry import Registry
@@ -45,8 +45,8 @@ def system(start_server, tmp_path):
     server = start_server(m0(), {"lease.reaper_interval_ms": 200})
     cfg = tmp_path / "worker.json"
     cfg.write_text(json.dumps({"lease_ms": 2000}))
-    workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
-                                 str(server.dir / "worker.token"), str(cfg), f"w{i}"],
+    workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join(SEL_PACKAGES),
+                                 server.url, str(server.dir / "worker.token"), str(cfg), f"w{i}"],
                                 env=os.environ,
                                 stdout=open(tmp_path / f"w{i}.log", "ab"), stderr=subprocess.STDOUT)
                for i in range(2)]

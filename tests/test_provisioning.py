@@ -14,7 +14,7 @@ import sys
 import httpx
 import pytest
 import retained
-from deployment import until
+from deployment import SEL_PACKAGES, until
 from entelia_core.admin import AdminUser
 from entelia_core.bootstrap import init_ref
 from entelia_core.provider import ConfiguredProvider
@@ -57,8 +57,8 @@ def system(start_server, tmp_path, effect_ledger):
     (tmp_path / "ws").mkdir(exist_ok=True)
     (tmp_path / "ws" / ".entelia-resource").write_text('{"resource": "files"}')  # its identity, as deployed
     cfg.write_text(json.dumps({"lease_ms": 2000, "storage": {"files": str(tmp_path / "ws")}, **effect_ledger}))
-    workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", server.url,
-                                 str(server.dir / "worker.token"), str(cfg), f"w{i}"],
+    workers = [subprocess.Popen([sys.executable, "-m", "entelia.worker_cli", "--packages", ",".join(SEL_PACKAGES),
+                                 server.url, str(server.dir / "worker.token"), str(cfg), f"w{i}"],
                                 env=os.environ,
                                 stdout=open(tmp_path / f"w{i}.log", "ab"), stderr=subprocess.STDOUT)
                for i in range(2)]
