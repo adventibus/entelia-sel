@@ -27,6 +27,15 @@ def effect_ledger(tmp_path):
     runtime.configure({k: v for k, v in runtime.config().items() if k not in settings})
 
 
+def pytest_collection_modifyitems(config, items):
+    """Two tiers. A test that starts a real ``entelia-server`` (``start_server``, directly or through ``deployment``)
+    is ``composed``: Engine, Workers, gateway and the oracle together, run at the merge gate. Every other test is
+    quick (in-process, one unit), run while developing: ``-m "not composed"``."""
+    for item in items:
+        if "start_server" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.composed)
+
+
 def pytest_runtest_setup(item):
     """An ``artifacts`` test needs scripts/artifacts.py's output: skipped, never failed, without it."""
     import os
